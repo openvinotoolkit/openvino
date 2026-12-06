@@ -1984,6 +1984,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::ExpandBroadcastReshapeSDPAFusion>();
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
+        manager.register_pass<ov::intel_gpu::ConvertStridedSlicesToVariadicSplit>();
         manager.register_pass<ov::pass::GLUFusion>();
         // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
         manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();
@@ -2003,8 +2004,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             ov::op::v0::MatMul::get_type_info_static(),
             ov::op::v1::Transpose::get_type_info_static(),
         });
-
-        manager.register_pass<ov::intel_gpu::ConvertStridedSlicesToVariadicSplit>();
 
         const size_t zp_pad_size = device_info.supports_immad ? 16 : 32;
         manager.register_pass<ov::intel_gpu::BroadcastAndPadZeroPointBuffers>(zp_pad_size, device_info.supports_immad);

@@ -58,11 +58,30 @@ public:
     ParamsKey GetSupportedKey() const override;
 
 protected:
+    explicit StridedSliceKernelRef(const std::string& name) : KernelBaseOpenCL(name) {}
     bool Validate(const Params& p) const override;
     void GetUpdateDispatchDataFunc(KernelData& kd) const override;
 
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
         return { FusedOpType::ACTIVATION };
     }
+};
+
+// Coalesced, shape-agnostic vectorized StridedSlice kernel for planar 4D/5D/6D tensors
+// when the contiguous innermost dimension (X, or Y when X == 1 without X padding) is static
+// and divisible by the vector width (8/4/2).
+class StridedSliceKernelOpt : public StridedSliceKernelRef {
+public:
+    StridedSliceKernelOpt() : StridedSliceKernelRef("strided_slice_opt") {}
+    ~StridedSliceKernelOpt() override = default;
+
+    JitConstants GetJitConstants(const strided_slice_params& params) const override;
+    CommonDispatchData SetDefault(const strided_slice_params& params) const override;
+    KernelsData GetKernelsData(const Params& params) const override;
+    KernelsPriority GetKernelsPriority(const Params& params) const override;
+    ParamsKey GetSupportedKey() const override;
+
+protected:
+    bool Validate(const Params& p) const override;
 };
 }  // namespace kernel_selector

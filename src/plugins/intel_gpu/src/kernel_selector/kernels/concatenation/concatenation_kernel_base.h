@@ -54,6 +54,9 @@ protected:
     virtual size_t GetAlignment(const concatenation_params& /*params*/) const {
         return 1;
     }
+    virtual std::string GetKernelTemplateName() const {
+        return kernelName;
+    }
     void GetUpdateDispatchDataFunc(KernelData& kd) const override;
 };
 }  // namespace kernel_selector

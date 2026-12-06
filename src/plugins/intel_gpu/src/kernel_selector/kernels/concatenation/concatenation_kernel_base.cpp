@@ -177,10 +177,11 @@ KernelsData ConcatenationKernelBase::GetCommonKernelsData(const Params& params) 
         auto& kernel = kd.kernels[i];
         DispatchData dispatchData = SetDefault(newParams);
         auto cldnnJit = GetJitConstants(newParams);
+        const auto templateName = GetKernelTemplateName();
         auto entryPoint = GetEntryPoint(kernelName, newParams.layerID, params, i);
-        auto jit = CreateJit(kernelName, cldnnJit, entryPoint);
+        auto jit = CreateJit(templateName, cldnnJit, entryPoint);
 
-        kernel.code.kernelString = GetKernelString(kernelName, jit, entryPoint, params.engineInfo);
+        kernel.code.kernelString = GetKernelString(templateName, jit, entryPoint, params.engineInfo);
         kernel.params.workGroups.global = dispatchData.gws;
         kernel.params.workGroups.local = dispatchData.lws;
         kernel.skip_execution = KernelData::SkipKernelExecution(newParams);

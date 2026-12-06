@@ -7,7 +7,10 @@
 
 namespace kernel_selector {
 
-strided_slice_kernel_selector::strided_slice_kernel_selector() { Attach<StridedSliceKernelRef>(); }
+strided_slice_kernel_selector::strided_slice_kernel_selector() {
+    Attach<StridedSliceKernelOpt>();
+    Attach<StridedSliceKernelRef>();
+}
 
 KernelsData strided_slice_kernel_selector::GetBestKernels(const Params& params) const {
     return GetNaiveBestKernel(params, KernelType::STRIDED_SLICE);

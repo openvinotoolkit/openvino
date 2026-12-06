@@ -12,6 +12,8 @@
 #include <intel_gpu/primitives/data.hpp>
 #include "strided_slice_inst.h"
 
+#include <limits>
+
 using namespace cldnn;
 using namespace ::tests;
 
@@ -3121,4 +3123,239 @@ TEST(strided_slice_gpu_mark_skippable, full_end_mask_is_skippable) {
     auto& ss_node = prog->get_node("strided_slice");
     // All dims are full-slice, so it should be runtime skippable
     ASSERT_TRUE(ss_node.is_runtime_skippable());
+}
+
+namespace {
+template <typename T>
+void run_dynamic_partial_rope_slice_test(int64_t begin_x,
+                                         int64_t end_x,
+                                         int64_t head_dim,
+                                         const char* expected_kernel_prefix,
+                                         bool is_caching_test,
+                                         bool with_dynamic_f_padding = false) {
+    auto& engine = get_test_engine();
+    const auto dt = ov::element::from<T>();
+    constexpr int64_t heads = 8;
+    const int64_t slice_width = end_x - begin_x;
+
+    padding::DynamicDimsMask dyn_pad_mask = padding::EMPTY_MASK;
+    if (with_dynamic_f_padding) {
+        dyn_pad_mask[1] = true;
+    }
+    layout dyn_in_layout{ov::PartialShape{-1, heads, 1, head_dim}, dt, format::bfyx, padding({0, 0, 0, 0}, {0, 0, 0, 0}, dyn_pad_mask)};
+
+    auto begin_mem = engine.allocate_memory({ov::PartialShape{4}, data_types::i32, format::bfyx});
+    auto end_mem = engine.allocate_memory({ov::PartialShape{4}, data_types::i32, format::bfyx});
+    auto stride_mem = engine.allocate_memory({ov::PartialShape{4}, data_types::i32, format::bfyx});
+    set_values<int32_t>(begin_mem, {0, 0, 0, static_cast<int32_t>(begin_x)});
+    set_values<int32_t>(end_mem, {0, 0, 0, static_cast<int32_t>(end_x)});
+    set_values<int32_t>(stride_mem, {1, 1, 1, 1});
+
+    topology topo;
+    topo.add(input_layout("input", dyn_in_layout));
+    topo.add(data("begin", begin_mem));
+    topo.add(data("end", end_mem));
+    topo.add(data("stride", stride_mem));
+    topo.add(strided_slice("strided_slice",
+                           input_info("input"),
+                           input_info("begin"),
+                           input_info("end"),
+                           input_info("stride"),
+                           {1, 1, 1, 0},
+                           {1, 1, 1, 0},
+                           {},
+                           {},
+                           {},
+                           {}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), is_caching_test);
+
+    // Exercise both prime-length prefill (B=17) and single-token decode (B=1).
+    for (int64_t batch_len : {int64_t{17}, int64_t{1}}) {
+        const ov::Dimension::value_type pad_before_f = with_dynamic_f_padding ? 4 : 0;
+        const ov::Dimension::value_type pad_after_f = with_dynamic_f_padding ? 8 : 0;
+        const int64_t total_f = heads + pad_before_f + pad_after_f;
+
+        padding rt_pad({0, pad_before_f, 0, 0}, {0, pad_after_f, 0, 0}, dyn_pad_mask);
+        layout rt_in_layout{ov::PartialShape{batch_len, heads, 1, head_dim}, dt, format::bfyx, rt_pad};
+        auto in_mem = engine.allocate_memory(rt_in_layout);
+        {
+            cldnn::mem_lock<T, mem_lock_type::write> in_ptr(in_mem, get_test_stream());
+            // Fill padded regions with NaN sentinel to ensure padded heads are never read.
+            for (size_t idx = 0; idx < in_ptr.size(); ++idx) {
+                in_ptr[idx] = static_cast<T>(std::numeric_limits<float>::quiet_NaN());
+            }
+            for (int64_t b = 0; b < batch_len; ++b) {
+                for (int64_t h = 0; h < heads; ++h) {
+                    const size_t base = static_cast<size_t>((b * total_f + (h + pad_before_f)) * head_dim);
+                    for (int64_t x = 0; x < head_dim; ++x) {
+                        const float val = static_cast<float>(((b * heads + h) * head_dim + x) % 251) * 0.125f - 15.0f;
+                        in_ptr[base + static_cast<size_t>(x)] = static_cast<T>(val);
+                    }
+                }
+            }
+        }
+
+        net->set_input_data("input", in_mem);
+        auto outputs = net->execute();
+        ASSERT_EQ(outputs.size(), 1u);
+
+        auto inst = net->get_primitive("strided_slice");
+        ASSERT_NE(inst->get_impl(), nullptr);
+        const std::string entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+        EXPECT_EQ(entries.rfind(expected_kernel_prefix, 0), 0u) << "Unexpected kernel entry: " << entries;
+
+        auto out_mem = outputs.at("strided_slice").get_memory();
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{batch_len, heads, 1, slice_width}));
+
+        cldnn::mem_lock<T, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (int64_t b = 0; b < batch_len; ++b) {
+            for (int64_t h = 0; h < heads; ++h) {
+                for (int64_t x = 0; x < slice_width; ++x) {
+                    const size_t out_idx = static_cast<size_t>((b * heads + h) * slice_width + x);
+                    const T expected = static_cast<T>(
+                        static_cast<float>(((b * heads + h) * head_dim + (begin_x + x)) % 251) * 0.125f - 15.0f);
+                    ASSERT_EQ(out_ptr[out_idx], expected) << "b=" << b << " h=" << h << " x=" << x;
+                }
+            }
+        }
+    }
+}
+}  // namespace
+
+TEST(strided_slice_vec_opt_gpu, dynamic_partial_rope_96_32_f16) {
+    run_dynamic_partial_rope_slice_test<ov::float16>(0, 96, 128, "strided_slice_opt_", false, false);
+    run_dynamic_partial_rope_slice_test<ov::float16>(96, 128, 128, "strided_slice_opt_", false, false);
+}
+
+TEST(strided_slice_vec_opt_gpu, dynamic_partial_rope_with_dyn_f_pad_and_cache_f16) {
+    run_dynamic_partial_rope_slice_test<ov::float16>(0, 96, 128, "strided_slice_opt_", true, true);
+    run_dynamic_partial_rope_slice_test<ov::float16>(96, 128, 128, "strided_slice_opt_", false, true);
+}
+
+TEST(strided_slice_vec_opt_gpu, dynamic_partial_rope_f32_and_unaligned_fallback) {
+    run_dynamic_partial_rope_slice_test<float>(0, 96, 128, "strided_slice_opt_", false, false);
+    // Width 30 is not divisible by 4 -> must cleanly fall back to strided_slice_ref_.
+    run_dynamic_partial_rope_slice_test<ov::float16>(0, 30, 128, "strided_slice_ref_", false, false);
+}
+
+TEST(strided_slice_vec_opt_gpu, dynamic_3d_mode_y_f16) {
+    auto& engine = get_test_engine();
+    layout dyn_in_layout{ov::PartialShape{-1, 1, 256}, data_types::f16, format::bfyx};
+
+    auto begin_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i32, format::bfyx});
+    auto end_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i32, format::bfyx});
+    auto stride_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i32, format::bfyx});
+    set_values<int32_t>(begin_mem, {0, 0, 64});
+    set_values<int32_t>(end_mem, {0, 0, 192});
+    set_values<int32_t>(stride_mem, {1, 1, 1});
+
+    topology topo;
+    topo.add(input_layout("input", dyn_in_layout));
+    topo.add(data("begin", begin_mem));
+    topo.add(data("end", end_mem));
+    topo.add(data("stride", stride_mem));
+    topo.add(strided_slice("strided_slice",
+                           input_info("input"),
+                           input_info("begin"),
+                           input_info("end"),
+                           input_info("stride"),
+                           {1, 1, 0},
+                           {1, 1, 0},
+                           {},
+                           {},
+                           {},
+                           {}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto net = cldnn::network::build_network(engine, topo, config);
+    auto in_mem = engine.allocate_memory({ov::PartialShape{13, 1, 256}, data_types::f16, format::bfyx});
+    {
+        cldnn::mem_lock<ov::float16, mem_lock_type::write> in_ptr(in_mem, get_test_stream());
+        for (size_t i = 0; i < in_ptr.size(); ++i) {
+            in_ptr[i] = ov::float16(static_cast<float>(i % 199) * 0.25f);
+        }
+    }
+
+    net->set_input_data("input", in_mem);
+    auto outputs = net->execute();
+    auto inst = net->get_primitive("strided_slice");
+    const std::string entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    EXPECT_EQ(entries.rfind("strided_slice_opt_", 0), 0u) << "Unexpected kernel entry: " << entries;
+
+    auto out_mem = outputs.at("strided_slice").get_memory();
+    ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{13, 1, 128}));
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t b = 0; b < 13; ++b) {
+        for (size_t y = 0; y < 128; ++y) {
+            const ov::float16 expected(static_cast<float>((b * 256 + 64 + y) % 199) * 0.25f);
+            ASSERT_EQ(out_ptr[b * 128 + y], expected) << "b=" << b << " y=" << y;
+        }
+    }
+}
+
+TEST(strided_slice_vec_opt_gpu, static_const_params_negative_batch_stride_and_cache_f16) {
+    auto& engine = get_test_engine();
+    constexpr int32_t B = 5, F = 8, Y = 1, X = 128;
+    constexpr int32_t begin_x = 32, out_X = X - begin_x;
+
+    for (bool is_caching_test : {false, true}) {
+        auto input = engine.allocate_memory({data_types::f16, format::bfyx, {B, F, X, Y}});
+        {
+            cldnn::mem_lock<ov::float16, mem_lock_type::write> in_ptr(input, get_test_stream());
+            for (int32_t b = 0; b < B; ++b) {
+                for (int32_t f = 0; f < F; ++f) {
+                    for (int32_t x = 0; x < X; ++x) {
+                        in_ptr[static_cast<size_t>((b * F + f) * X + x)] =
+                            ov::float16(static_cast<float>(((b * F + f) * X + x) % 211) * 0.25f);
+                    }
+                }
+            }
+        }
+
+        topology topo;
+        topo.add(input_layout("input", input->get_layout()));
+        topo.add(strided_slice("strided_slice",
+                               input_info("input"),
+                               {0, 0, 0, begin_x},
+                               {B, F, Y, X},
+                               {-1, 1, 1, 1},
+                               {},
+                               {},
+                               {},
+                               {},
+                               {},
+                               {B, F, Y, out_X}));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(false));
+
+        cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), is_caching_test);
+        net->set_input_data("input", input);
+        auto outputs = net->execute();
+
+        auto inst = net->get_primitive("strided_slice");
+        const std::string entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+        EXPECT_EQ(entries.rfind("strided_slice_opt_", 0), 0u) << "Unexpected kernel entry: " << entries;
+
+        auto out_mem = outputs.at("strided_slice").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (int32_t b = 0; b < B; ++b) {
+            const int32_t src_b = (B - 1) - b;
+            for (int32_t f = 0; f < F; ++f) {
+                for (int32_t x = 0; x < out_X; ++x) {
+                    const ov::float16 expected(static_cast<float>(((src_b * F + f) * X + begin_x + x) % 211) * 0.25f);
+                    ASSERT_EQ(out_ptr[static_cast<size_t>((b * F + f) * out_X + x)], expected)
+                        << "b=" << b << " f=" << f << " x=" << x;
+                }
+            }
+        }
+    }
 }

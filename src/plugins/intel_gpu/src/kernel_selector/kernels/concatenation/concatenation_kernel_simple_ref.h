@@ -30,4 +30,26 @@ protected:
         };
     }
 };
+
+// Coalesced, shape-agnostic vectorized Concatenation kernel for planar bfyx/bfzyx/bfwzyx tensors
+// when the contiguous innermost dimension (X, or Y when X == 1 without X padding) is static
+// and divisible by the vector width (8/4/2).
+class ConcatenationKernel_bfyx_opt : public ConcatenationKernelBase {
+public:
+    ConcatenationKernel_bfyx_opt() : ConcatenationKernelBase("concatenation_gpu_bfyx_opt") {}
+    ~ConcatenationKernel_bfyx_opt() override = default;
+
+    KernelsData GetKernelsData(const Params& params) const override;
+    KernelsPriority GetKernelsPriority(const Params& params) const override;
+    JitConstants GetJitConstants(const concatenation_params& params) const override;
+    DispatchData SetDefault(const concatenation_params& params) const override;
+    bool Validate(const Params& p) const override;
+
+protected:
+    ParamsKey GetSupportedKey() const override;
+    void GetUpdateDispatchDataFunc(KernelData& kd) const override;
+    std::string GetKernelTemplateName() const override {
+        return "concatenation_gpu_simple_ref";
+    }
+};
 }  // namespace kernel_selector

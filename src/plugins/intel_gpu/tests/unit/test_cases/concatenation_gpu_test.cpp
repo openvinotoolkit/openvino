@@ -16,9 +16,12 @@
 #include <intel_gpu/primitives/reorder.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <iomanip>
+#include <limits>
+#include <sstream>
 #include <thread>
 #include <type_traits>
 #include <fstream>
@@ -2865,5 +2868,397 @@ TEST_P(concat_2dtype_gpu_test, batch_axis_3_inputs) {
                 << "Mismatch at offset=" << offset + i;
         }
         offset += src_data.size();
+    }
+}
+
+namespace {
+template <typename T>
+void run_dynamic_partial_rope_concat_test(bool is_caching_test, bool with_dynamic_f_padding) {
+    auto& engine = get_test_engine();
+    const auto dt = ov::element::from<T>();
+    constexpr int64_t heads = 8;
+    constexpr int64_t rot_dim = 96;
+    constexpr int64_t pass_dim = 32;
+    constexpr int64_t head_dim = rot_dim + pass_dim;
+
+    padding::DynamicDimsMask dyn_pad_mask = padding::EMPTY_MASK;
+    if (with_dynamic_f_padding) {
+        dyn_pad_mask[1] = true;
+    }
+    layout dyn_in0{ov::PartialShape{-1, heads, 1, rot_dim}, dt, format::bfyx, padding({0, 0, 0, 0}, {0, 0, 0, 0}, dyn_pad_mask)};
+    layout dyn_in1{ov::PartialShape{-1, heads, 1, pass_dim}, dt, format::bfyx};
+
+    topology topo(
+        input_layout("in_rot", dyn_in0),
+        input_layout("in_pass", dyn_in1),
+        concatenation("concat", {input_info("in_rot"), input_info("in_pass")}, 3, dt));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), is_caching_test);
+
+    for (int64_t batch_len : {int64_t{17}, int64_t{1}}) {
+        const ov::Dimension::value_type pad_before_f = with_dynamic_f_padding ? 4 : 0;
+        const ov::Dimension::value_type pad_after_f = with_dynamic_f_padding ? 4 : 0;
+        const int64_t total_f0 = heads + pad_before_f + pad_after_f;
+
+        padding rt_pad0({0, pad_before_f, 0, 0}, {0, pad_after_f, 0, 0}, dyn_pad_mask);
+        auto mem0 = engine.allocate_memory({ov::PartialShape{batch_len, heads, 1, rot_dim}, dt, format::bfyx, rt_pad0});
+        auto mem1 = engine.allocate_memory({ov::PartialShape{batch_len, heads, 1, pass_dim}, dt, format::bfyx});
+
+        {
+            cldnn::mem_lock<T, mem_lock_type::write> ptr0(mem0, get_test_stream());
+            for (size_t i = 0; i < ptr0.size(); ++i) {
+                ptr0[i] = static_cast<T>(std::numeric_limits<float>::quiet_NaN());
+            }
+            for (int64_t b = 0; b < batch_len; ++b) {
+                for (int64_t h = 0; h < heads; ++h) {
+                    const size_t base = static_cast<size_t>((b * total_f0 + (h + pad_before_f)) * rot_dim);
+                    for (int64_t x = 0; x < rot_dim; ++x) {
+                        ptr0[base + static_cast<size_t>(x)] =
+                            static_cast<T>(static_cast<float>(((b * heads + h) * head_dim + x) % 127) * 0.25f);
+                    }
+                }
+            }
+        }
+        {
+            cldnn::mem_lock<T, mem_lock_type::write> ptr1(mem1, get_test_stream());
+            for (int64_t b = 0; b < batch_len; ++b) {
+                for (int64_t h = 0; h < heads; ++h) {
+                    const size_t base = static_cast<size_t>((b * heads + h) * pass_dim);
+                    for (int64_t x = 0; x < pass_dim; ++x) {
+                        ptr1[base + static_cast<size_t>(x)] =
+                            static_cast<T>(static_cast<float>(((b * heads + h) * head_dim + rot_dim + x) % 127) * 0.25f);
+                    }
+                }
+            }
+        }
+
+        net->set_input_data("in_rot", mem0);
+        net->set_input_data("in_pass", mem1);
+        auto outputs = net->execute();
+
+        auto inst = net->get_primitive("concat");
+        ASSERT_NE(inst->get_impl(), nullptr);
+        std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+        size_t stage_cnt = 0;
+        for (std::string kname; entries >> kname;) {
+            EXPECT_EQ(kname.rfind("concatenation_gpu_bfyx_opt_", 0), 0u) << "Unexpected kernel entry: " << kname;
+            ++stage_cnt;
+        }
+        EXPECT_EQ(stage_cnt, 1u);
+
+        auto out_mem = outputs.at("concat").get_memory();
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{batch_len, heads, 1, head_dim}));
+
+        cldnn::mem_lock<T, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (int64_t b = 0; b < batch_len; ++b) {
+            for (int64_t h = 0; h < heads; ++h) {
+                for (int64_t x = 0; x < head_dim; ++x) {
+                    const size_t out_idx = static_cast<size_t>((b * heads + h) * head_dim + x);
+                    const T expected = static_cast<T>(static_cast<float>(((b * heads + h) * head_dim + x) % 127) * 0.25f);
+                    ASSERT_EQ(out_ptr[out_idx], expected) << "b=" << b << " h=" << h << " x=" << x;
+                }
+            }
+        }
+    }
+}
+}  // namespace
+
+TEST(concat_vec_opt_gpu, dynamic_partial_rope_96_32_f16_and_bf16) {
+    run_dynamic_partial_rope_concat_test<ov::float16>(false, false);
+    run_dynamic_partial_rope_concat_test<ov::bfloat16>(false, false);
+}
+
+TEST(concat_vec_opt_gpu, dynamic_partial_rope_dyn_pad_and_cache_f16) {
+    run_dynamic_partial_rope_concat_test<ov::float16>(true, true);
+}
+
+TEST(concat_vec_opt_gpu, dynamic_3d_rotary_emb_mode_y_f32) {
+    auto& engine = get_test_engine();
+    layout dyn_in{ov::PartialShape{-1, 1, 48}, data_types::f32, format::bfyx};
+
+    topology topo(
+        input_layout("in0", dyn_in),
+        input_layout("in1", dyn_in),
+        concatenation("concat", {input_info("in0"), input_info("in1")}, 2, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto net = cldnn::network::build_network(engine, topo, config);
+    auto mem0 = engine.allocate_memory({ov::PartialShape{19, 1, 48}, data_types::f32, format::bfyx});
+    auto mem1 = engine.allocate_memory({ov::PartialShape{19, 1, 48}, data_types::f32, format::bfyx});
+    {
+        cldnn::mem_lock<float, mem_lock_type::write> ptr0(mem0, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::write> ptr1(mem1, get_test_stream());
+        for (size_t i = 0; i < ptr0.size(); ++i) {
+            ptr0[i] = static_cast<float>(i) * 0.5f;
+            ptr1[i] = -static_cast<float>(i) * 0.5f;
+        }
+    }
+
+    net->set_input_data("in0", mem0);
+    net->set_input_data("in1", mem1);
+    auto outputs = net->execute();
+
+    auto inst = net->get_primitive("concat");
+    std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+    size_t stage_cnt = 0;
+    for (std::string kname; entries >> kname;) {
+        EXPECT_EQ(kname.rfind("concatenation_gpu_bfyx_opt_", 0), 0u) << "Unexpected kernel entry: " << kname;
+        ++stage_cnt;
+    }
+    EXPECT_EQ(stage_cnt, 1u);
+
+    auto out_mem = outputs.at("concat").get_memory();
+    ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{19, 1, 96}));
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t b = 0; b < 19; ++b) {
+        for (size_t y = 0; y < 48; ++y) {
+            ASSERT_EQ(out_ptr[b * 96 + y], static_cast<float>(b * 48 + y) * 0.5f);
+            ASSERT_EQ(out_ptr[b * 96 + 48 + y], -static_cast<float>(b * 48 + y) * 0.5f);
+        }
+    }
+}
+
+TEST(concat_vec_opt_gpu, dynamic_3_and_4_input_single_kernel_with_cache_f16) {
+    auto& engine = get_test_engine();
+
+    // 3-way inner-X concat with mixed vec-4 / vec-8 widths (12 + 20 + 16 = 48 -> VEC_SIZE = 4) + model cache export/import.
+    {
+        constexpr int64_t heads = 4;
+        constexpr int64_t w0 = 12, w1 = 20, w2 = 16;
+        constexpr int64_t out_w = w0 + w1 + w2;
+        topology topo(
+            input_layout("in0", layout{ov::PartialShape{-1, heads, 1, w0}, data_types::f16, format::bfyx}),
+            input_layout("in1", layout{ov::PartialShape{-1, heads, 1, w1}, data_types::f16, format::bfyx}),
+            input_layout("in2", layout{ov::PartialShape{-1, heads, 1, w2}, data_types::f16, format::bfyx}),
+            concatenation("concat", {input_info("in0"), input_info("in1"), input_info("in2")}, 3, data_types::f16));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(false));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), true);
+
+        for (int64_t batch_len : {int64_t{11}, int64_t{1}}) {
+            auto mem0 = engine.allocate_memory({ov::PartialShape{batch_len, heads, 1, w0}, data_types::f16, format::bfyx});
+            auto mem1 = engine.allocate_memory({ov::PartialShape{batch_len, heads, 1, w1}, data_types::f16, format::bfyx});
+            auto mem2 = engine.allocate_memory({ov::PartialShape{batch_len, heads, 1, w2}, data_types::f16, format::bfyx});
+
+            {
+                cldnn::mem_lock<ov::float16, mem_lock_type::write> p0(mem0, get_test_stream());
+                cldnn::mem_lock<ov::float16, mem_lock_type::write> p1(mem1, get_test_stream());
+                cldnn::mem_lock<ov::float16, mem_lock_type::write> p2(mem2, get_test_stream());
+                for (int64_t b = 0; b < batch_len; ++b) {
+                    for (int64_t h = 0; h < heads; ++h) {
+                        const int64_t row = b * heads + h;
+                        for (int64_t x = 0; x < w0; ++x) {
+                            p0[static_cast<size_t>(row * w0 + x)] = ov::float16(static_cast<float>((row * out_w + x) % 113) * 0.25f);
+                        }
+                        for (int64_t x = 0; x < w1; ++x) {
+                            p1[static_cast<size_t>(row * w1 + x)] = ov::float16(static_cast<float>((row * out_w + w0 + x) % 113) * 0.25f);
+                        }
+                        for (int64_t x = 0; x < w2; ++x) {
+                            p2[static_cast<size_t>(row * w2 + x)] = ov::float16(static_cast<float>((row * out_w + w0 + w1 + x) % 113) * 0.25f);
+                        }
+                    }
+                }
+            }
+
+            net->set_input_data("in0", mem0);
+            net->set_input_data("in1", mem1);
+            net->set_input_data("in2", mem2);
+            auto outputs = net->execute();
+
+            auto inst = net->get_primitive("concat");
+            std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+            size_t stage_cnt = 0;
+            for (std::string kname; entries >> kname;) {
+                EXPECT_EQ(kname.rfind("concatenation_gpu_bfyx_opt_", 0), 0u) << "Unexpected kernel entry: " << kname;
+                ++stage_cnt;
+            }
+            EXPECT_EQ(stage_cnt, 1u);
+
+            auto out_mem = outputs.at("concat").get_memory();
+            ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{batch_len, heads, 1, out_w}));
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            for (int64_t row = 0; row < batch_len * heads; ++row) {
+                for (int64_t x = 0; x < out_w; ++x) {
+                    const ov::float16 expected(static_cast<float>((row * out_w + x) % 113) * 0.25f);
+                    ASSERT_EQ(out_ptr[static_cast<size_t>(row * out_w + x)], expected) << "row=" << row << " x=" << x;
+                }
+            }
+        }
+    }
+
+    // 4-way dynamic FEATURE-axis concat (including a runtime zero-feature input -> per-input vectorized path
+    // so stateless_kv / kv_cache dynamic-concat-axis callers retain per-input sub-kernels).
+    {
+        constexpr int64_t width = 16;
+        layout dyn_lay{ov::PartialShape{-1, -1, 1, width}, data_types::f16, format::bfyx};
+        topology topo(
+            input_layout("in0", dyn_lay),
+            input_layout("in1", dyn_lay),
+            input_layout("in2", dyn_lay),
+            input_layout("in3", dyn_lay),
+            concatenation("concat", {input_info("in0"), input_info("in1"), input_info("in2"), input_info("in3")}, 1, data_types::f16));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(false));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        auto net = cldnn::network::build_network(engine, topo, config);
+
+        for (const auto& f_sizes : {std::array<int64_t, 4>{3, 5, 2, 6}, std::array<int64_t, 4>{3, 0, 2, 4}}) {
+            constexpr int64_t batch_len = 3;
+            const int64_t total_f = f_sizes[0] + f_sizes[1] + f_sizes[2] + f_sizes[3];
+            size_t expected_stages = 0;
+            std::array<memory::ptr, 4> mems;
+            for (size_t i = 0; i < 4; ++i) {
+                mems[i] = engine.allocate_memory({ov::PartialShape{batch_len, f_sizes[i], 1, width}, data_types::f16, format::bfyx});
+                if (f_sizes[i] > 0) {
+                    ++expected_stages;
+                    cldnn::mem_lock<ov::float16, mem_lock_type::write> ptr(mems[i], get_test_stream());
+                    for (int64_t b = 0; b < batch_len; ++b) {
+                        for (int64_t f = 0; f < f_sizes[i]; ++f) {
+                            for (int64_t x = 0; x < width; ++x) {
+                                ptr[static_cast<size_t>((b * f_sizes[i] + f) * width + x)] =
+                                    ov::float16(static_cast<float>((i + 1) * 100 + b * 17 + f * 3 + x) * 0.125f);
+                            }
+                        }
+                    }
+                }
+                net->set_input_data("in" + std::to_string(i), mems[i]);
+            }
+
+            auto outputs = net->execute();
+            auto inst = net->get_primitive("concat");
+            std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+            size_t stage_cnt = 0;
+            for (std::string kname; entries >> kname;) {
+                EXPECT_EQ(kname.rfind("concatenation_gpu_bfyx_opt_", 0), 0u) << "Unexpected kernel entry: " << kname;
+                ++stage_cnt;
+            }
+            EXPECT_EQ(stage_cnt, expected_stages);
+
+            auto out_mem = outputs.at("concat").get_memory();
+            ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{batch_len, total_f, 1, width}));
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            for (int64_t b = 0; b < batch_len; ++b) {
+                int64_t f_prefix = 0;
+                for (size_t i = 0; i < 4; ++i) {
+                    for (int64_t f = 0; f < f_sizes[i]; ++f) {
+                        for (int64_t x = 0; x < width; ++x) {
+                            const ov::float16 expected(static_cast<float>((i + 1) * 100 + b * 17 + f * 3 + x) * 0.125f);
+                            ASSERT_EQ(out_ptr[static_cast<size_t>((b * total_f + f_prefix + f) * width + x)], expected);
+                        }
+                    }
+                    f_prefix += f_sizes[i];
+                }
+            }
+        }
+    }
+}
+
+TEST(concat_vec_opt_gpu, mixed_dtype_and_5_input_per_input_fallback) {
+    auto& engine = get_test_engine();
+
+    // Mixed u8 + i8 -> f16 must use per-input fallback (2 dispatches of concatenation_gpu_bfyx_opt_).
+    {
+        topology topo(
+            input_layout("in0", layout{ov::PartialShape{-1, 2, 1, 16}, data_types::u8, format::bfyx}),
+            input_layout("in1", layout{ov::PartialShape{-1, 2, 1, 16}, data_types::i8, format::bfyx}),
+            concatenation("concat", {input_info("in0"), input_info("in1")}, 3, data_types::f16));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(false));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        cldnn::network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), true);
+        auto mem0 = engine.allocate_memory({ov::PartialShape{3, 2, 1, 16}, data_types::u8, format::bfyx});
+        auto mem1 = engine.allocate_memory({ov::PartialShape{3, 2, 1, 16}, data_types::i8, format::bfyx});
+        {
+            cldnn::mem_lock<uint8_t, mem_lock_type::write> p0(mem0, get_test_stream());
+            cldnn::mem_lock<int8_t, mem_lock_type::write> p1(mem1, get_test_stream());
+            for (size_t i = 0; i < p0.size(); ++i) {
+                p0[i] = static_cast<uint8_t>(i % 200);
+                p1[i] = static_cast<int8_t>(-static_cast<int>(i % 100));
+            }
+        }
+
+        net->set_input_data("in0", mem0);
+        net->set_input_data("in1", mem1);
+        auto outputs = net->execute();
+
+        auto inst = net->get_primitive("concat");
+        std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+        size_t stage_cnt = 0;
+        for (std::string kname; entries >> kname;) {
+            EXPECT_EQ(kname.rfind("concatenation_gpu_bfyx_opt_", 0), 0u) << "Unexpected kernel entry: " << kname;
+            ++stage_cnt;
+        }
+        EXPECT_EQ(stage_cnt, 2u);
+
+        auto out_mem = outputs.at("concat").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (size_t row = 0; row < 6; ++row) {
+            for (size_t x = 0; x < 16; ++x) {
+                ASSERT_EQ(out_ptr[row * 32 + x], ov::float16(static_cast<float>((row * 16 + x) % 200)));
+                ASSERT_EQ(out_ptr[row * 32 + 16 + x], ov::float16(-static_cast<float>((row * 16 + x) % 100)));
+            }
+        }
+    }
+
+    // 5 inputs (> 4) must cleanly fall back to per-input GetCommonKernelsData (5 dispatches).
+    {
+        topology topo;
+        std::vector<input_info> in_infos;
+        for (size_t i = 0; i < 5; ++i) {
+            const std::string name = "in" + std::to_string(i);
+            topo.add(input_layout(name, layout{ov::PartialShape{-1, 2, 1, 16}, data_types::f16, format::bfyx}));
+            in_infos.emplace_back(name);
+        }
+        topo.add(concatenation("concat", in_infos, 3, data_types::f16));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(false));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        auto net = cldnn::network::build_network(engine, topo, config);
+        std::array<memory::ptr, 5> mems;
+        for (size_t i = 0; i < 5; ++i) {
+            mems[i] = engine.allocate_memory({ov::PartialShape{2, 2, 1, 16}, data_types::f16, format::bfyx});
+            cldnn::mem_lock<ov::float16, mem_lock_type::write> ptr(mems[i], get_test_stream());
+            for (size_t k = 0; k < ptr.size(); ++k) {
+                ptr[k] = ov::float16(static_cast<float>(i * 50 + k) * 0.5f);
+            }
+            net->set_input_data("in" + std::to_string(i), mems[i]);
+        }
+
+        auto outputs = net->execute();
+        auto inst = net->get_primitive("concat");
+        std::istringstream entries(inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries());
+        size_t stage_cnt = 0;
+        for (std::string kname; entries >> kname;) {
+            EXPECT_EQ(kname.rfind("concatenation_gpu_bfyx_opt_", 0), 0u) << "Unexpected kernel entry: " << kname;
+            ++stage_cnt;
+        }
+        EXPECT_EQ(stage_cnt, 5u);
+
+        auto out_mem = outputs.at("concat").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (size_t row = 0; row < 4; ++row) {
+            for (size_t i = 0; i < 5; ++i) {
+                for (size_t x = 0; x < 16; ++x) {
+                    const ov::float16 expected(static_cast<float>(i * 50 + row * 16 + x) * 0.5f);
+                    ASSERT_EQ(out_ptr[row * 80 + i * 16 + x], expected);
+                }
+            }
+        }
     }
 }

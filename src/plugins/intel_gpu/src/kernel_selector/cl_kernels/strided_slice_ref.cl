@@ -70,27 +70,16 @@ inline void FUNC(get_slice_end)(OPTIONAL_SHAPE_INFO_ARG
     const uint y_index = DIM_IDX_Y;
     const uint x_index = DIM_IDX_X;
 #endif
-    END_TYPE batch = batch_index < END_DIMS ? end[batch_index] : 0;
-    END_TYPE feature = feature_index < END_DIMS ? end[feature_index] : 0;
+    *end_batch = (END_BATCH == 0) ? (batch_index < END_DIMS ? end[batch_index] : 0) : TO_END_TYPE(out_batch_num);
+    *end_feature = (END_FEATURE == 0) ? (feature_index < END_DIMS ? end[feature_index] : 0) : TO_END_TYPE(out_feature_num);
 #if OUTPUT_DIMS == 6
-    END_TYPE w = w_index < END_DIMS ? end[w_index] : 0;
-    END_TYPE z = z_index < END_DIMS ? end[z_index] : 0;
+    *end_w = (END_W == 0) ? (w_index < END_DIMS ? end[w_index] : 0) : TO_END_TYPE(out_w_num);
+    *end_z = (END_Z == 0) ? (z_index < END_DIMS ? end[z_index] : 0) : TO_END_TYPE(out_z_num);
 #elif OUTPUT_DIMS == 5
-    END_TYPE z = z_index < END_DIMS ? end[z_index] : 0;
+    *end_z = (END_Z == 0) ? (z_index < END_DIMS ? end[z_index] : 0) : TO_END_TYPE(out_z_num);
 #endif
-    END_TYPE y = y_index < END_DIMS ? end[y_index] : 0;
-    END_TYPE x = x_index < END_DIMS ? end[x_index] : 0;
-
-    *end_batch = (END_BATCH == 0) ? batch : TO_END_TYPE(out_batch_num);
-    *end_feature = (END_FEATURE == 0) ? feature : TO_END_TYPE(out_feature_num);
-#if OUTPUT_DIMS == 6
-    *end_w = (END_W == 0) ? w: TO_END_TYPE(out_w_num);
-    *end_z = (END_Z == 0) ? z: TO_END_TYPE(out_z_num);
-#elif OUTPUT_DIMS == 5
-    *end_z = (END_Z == 0) ? z: TO_END_TYPE(out_z_num);
-#endif
-    *end_y = (END_Y == 0) ? y : TO_END_TYPE(out_y_num);
-    *end_x = (END_X == 0) ? x : TO_END_TYPE(out_x_num);
+    *end_y = (END_Y == 0) ? (y_index < END_DIMS ? end[y_index] : 0) : TO_END_TYPE(out_y_num);
+    *end_x = (END_X == 0) ? (x_index < END_DIMS ? end[x_index] : 0) : TO_END_TYPE(out_x_num);
 }
 #endif // END_TYPE
 
@@ -116,27 +105,16 @@ inline void FUNC(get_slice_begin)(OPTIONAL_SHAPE_INFO_ARG
     const uint x_index = DIM_IDX_X;
 #endif
 
-    BEGIN_TYPE batch = batch_index < BEGIN_DIMS ? begin[batch_index] : 0;
-    BEGIN_TYPE feature = feature_index < BEGIN_DIMS ? begin[feature_index] : 0;
+    *begin_batch = (BEGIN_BATCH == 0) ? (batch_index < BEGIN_DIMS ? begin[batch_index] : 0) : 0;
+    *begin_feature = (BEGIN_FEATURE == 0) ? (feature_index < BEGIN_DIMS ? begin[feature_index] : 0) : 0;
 #if OUTPUT_DIMS == 6
-    BEGIN_TYPE w = w_index < BEGIN_DIMS ? begin[w_index] : 0;
-    BEGIN_TYPE z = z_index < BEGIN_DIMS ? begin[z_index] : 0;
+    *begin_w = (BEGIN_W == 0) ? (w_index < BEGIN_DIMS ? begin[w_index] : 0) : 0;
+    *begin_z = (BEGIN_Z == 0) ? (z_index < BEGIN_DIMS ? begin[z_index] : 0) : 0;
 #elif OUTPUT_DIMS == 5
-    BEGIN_TYPE z = z_index < BEGIN_DIMS ? begin[z_index] : 0;
+    *begin_z = (BEGIN_Z == 0) ? (z_index < BEGIN_DIMS ? begin[z_index] : 0) : 0;
 #endif
-    BEGIN_TYPE y = y_index < BEGIN_DIMS ? begin[y_index] : 0;
-    BEGIN_TYPE x = x_index < BEGIN_DIMS ? begin[x_index] : 0;
-
-    *begin_batch = (BEGIN_BATCH == 0) ? batch : 0;
-    *begin_feature = (BEGIN_FEATURE == 0) ? feature : 0;
-#if OUTPUT_DIMS == 6
-    *begin_w = (BEGIN_W == 0) ? w: 0;
-    *begin_z = (BEGIN_Z == 0) ? z: 0;
-#elif OUTPUT_DIMS == 5
-    *begin_z = (BEGIN_Z == 0) ? z: 0;
-#endif
-    *begin_y = (BEGIN_Y == 0) ? y : 0;
-    *begin_x = (BEGIN_X == 0) ? x : 0;
+    *begin_y = (BEGIN_Y == 0) ? (y_index < BEGIN_DIMS ? begin[y_index] : 0) : 0;
+    *begin_x = (BEGIN_X == 0) ? (x_index < BEGIN_DIMS ? begin[x_index] : 0) : 0;
 }
 #endif // BEGIN_TYPE
 
@@ -187,6 +165,284 @@ inline void FUNC(calculate_index)(int* step, int* begin_num, int* end_num, const
     }
 }
 
+#ifdef STRIDED_SLICE_VEC_OPT
+#if !STATIC_SLICE_PARAMS
+inline void FUNC(calculate_index_opt)(int* step, int* begin_num, int* end_num, const uint out_num)
+{
+    if (*step == 1 && *begin_num >= 0 && *end_num >= *begin_num) {
+        *begin_num = min((int)out_num, *begin_num);
+        return;
+    }
+    FUNC_CALL(calculate_index)(step, begin_num, end_num, out_num);
+}
+#endif
+
+KERNEL(strided_slice_opt)(OPTIONAL_SHAPE_INFO_ARG
+                          const __global INPUT0_TYPE* input,
+#ifdef BEGIN_TYPE
+                          const __global BEGIN_TYPE* begin,
+#endif
+#ifdef END_TYPE
+                          const __global END_TYPE* end,
+#endif
+#ifdef STRIDE_TYPE
+                          const __global STRIDE_TYPE* stride,
+#endif
+                          __global OUTPUT_TYPE* output)
+{
+    const ulong linear_id = (ulong)get_global_id(0);
+#if VEC_AXIS_X
+    const ulong vec_blocks = (ulong)OUTPUT_SIZE_X / VEC_SIZE;
+    const ulong total_spatial = (ulong)OUTPUT_SIZE_Y * (ulong)OUTPUT_SIZE_Z * (ulong)OUTPUT_SIZE_W;
+#else
+    const ulong vec_blocks = (ulong)OUTPUT_SIZE_Y / VEC_SIZE;
+    const ulong total_spatial = (ulong)OUTPUT_SIZE_Z * (ulong)OUTPUT_SIZE_W;
+#endif
+    const ulong total_vec_blocks = (ulong)OUTPUT_BATCH_NUM * (ulong)OUTPUT_FEATURE_NUM * total_spatial * vec_blocks;
+    if (linear_id >= total_vec_blocks) {
+        return;
+    }
+
+#if STATIC_SLICE_PARAMS
+    const int begin_batch = STATIC_BEGIN_BATCH;
+    const int begin_feature = STATIC_BEGIN_FEATURE;
+    const int begin_w = STATIC_BEGIN_W;
+    const int begin_z = STATIC_BEGIN_Z;
+    const int begin_y = STATIC_BEGIN_Y;
+    const int begin_x = STATIC_BEGIN_X;
+    const int step_batch = STATIC_STEP_BATCH;
+    const int step_feature = STATIC_STEP_FEATURE;
+    const int step_w = STATIC_STEP_W;
+    const int step_z = STATIC_STEP_Z;
+    const int step_y = STATIC_STEP_Y;
+    const int step_x = STATIC_STEP_X;
+#else
+    int step_batch = 0, step_feature = 0, step_w = 0, step_z = 0, step_y = 0, step_x = 0;
+    int begin_batch = 0, begin_feature = 0, begin_w = 0, begin_z = 0, begin_y = 0, begin_x = 0;
+    int end_batch = 0, end_feature = 0, end_w = 0, end_z = 0, end_y = 0, end_x = 0;
+
+#ifdef STRIDE_TYPE
+    FUNC_CALL(get_slice_step)(OPTIONAL_SHAPE_INFO_TENSOR stride, &step_batch, &step_feature, &step_w, &step_z, &step_y, &step_x);
+#else
+    step_batch = SLICE_STEPS_BATCH;
+    step_feature = SLICE_STEPS_FEATURE;
+    step_w = SLICE_STEPS_W;
+    step_z = SLICE_STEPS_Z;
+    step_y = SLICE_STEPS_Y;
+    step_x = SLICE_STEPS_X;
+#endif
+
+#ifdef BEGIN_TYPE
+    FUNC_CALL(get_slice_begin)(OPTIONAL_SHAPE_INFO_TENSOR begin, &begin_batch, &begin_feature, &begin_w, &begin_z, &begin_y, &begin_x);
+#else
+    begin_batch = SLICE_BEGIN_BATCH;
+    begin_feature = SLICE_BEGIN_FEATURE;
+    begin_w = SLICE_BEGIN_W;
+    begin_z = SLICE_BEGIN_Z;
+    begin_y = SLICE_BEGIN_Y;
+    begin_x = SLICE_BEGIN_X;
+#endif
+
+#ifdef END_TYPE
+    FUNC_CALL(get_slice_end)(OPTIONAL_SHAPE_INFO_TENSOR end, &end_batch, &end_feature, &end_w, &end_z, &end_y, &end_x);
+#else
+    end_batch = SLICE_END_BATCH;
+    end_feature = SLICE_END_FEATURE;
+    end_w = SLICE_END_W;
+    end_z = SLICE_END_Z;
+    end_y = SLICE_END_Y;
+    end_x = SLICE_END_X;
+#endif
+
+#if defined(BEGIN_TYPE) && defined(END_TYPE) && (BEGIN_BATCH != 0) && (END_BATCH != 0)
+    if (step_batch != 1) {
+        FUNC_CALL(calculate_index_opt)(&step_batch, &begin_batch, &end_batch, INPUT0_BATCH_NUM);
+    }
+#else
+    FUNC_CALL(calculate_index_opt)(&step_batch, &begin_batch, &end_batch, INPUT0_BATCH_NUM);
+#endif
+
+#if defined(BEGIN_TYPE) && defined(END_TYPE) && (BEGIN_FEATURE != 0) && (END_FEATURE != 0)
+    if (step_feature != 1) {
+        FUNC_CALL(calculate_index_opt)(&step_feature, &begin_feature, &end_feature, INPUT0_FEATURE_NUM);
+    }
+#else
+    FUNC_CALL(calculate_index_opt)(&step_feature, &begin_feature, &end_feature, INPUT0_FEATURE_NUM);
+#endif
+
+#if OUTPUT_DIMS == 6
+#if defined(BEGIN_TYPE) && defined(END_TYPE) && (BEGIN_W != 0) && (END_W != 0)
+    if (step_w != 1) {
+        FUNC_CALL(calculate_index_opt)(&step_w, &begin_w, &end_w, INPUT0_SIZE_W);
+    }
+#else
+    FUNC_CALL(calculate_index_opt)(&step_w, &begin_w, &end_w, INPUT0_SIZE_W);
+#endif
+#endif
+
+#if OUTPUT_DIMS >= 5
+#if defined(BEGIN_TYPE) && defined(END_TYPE) && (BEGIN_Z != 0) && (END_Z != 0)
+    if (step_z != 1) {
+        FUNC_CALL(calculate_index_opt)(&step_z, &begin_z, &end_z, INPUT0_SIZE_Z);
+    }
+#else
+    FUNC_CALL(calculate_index_opt)(&step_z, &begin_z, &end_z, INPUT0_SIZE_Z);
+#endif
+#endif
+
+#if defined(BEGIN_TYPE) && defined(END_TYPE) && (BEGIN_Y != 0) && (END_Y != 0)
+    if (step_y != 1) {
+        FUNC_CALL(calculate_index_opt)(&step_y, &begin_y, &end_y, INPUT0_SIZE_Y);
+    }
+#else
+    FUNC_CALL(calculate_index_opt)(&step_y, &begin_y, &end_y, INPUT0_SIZE_Y);
+#endif
+
+#if defined(BEGIN_TYPE) && defined(END_TYPE) && (BEGIN_X != 0) && (END_X != 0)
+    if (step_x != 1) {
+        FUNC_CALL(calculate_index_opt)(&step_x, &begin_x, &end_x, INPUT0_SIZE_X);
+    }
+#else
+    FUNC_CALL(calculate_index_opt)(&step_x, &begin_x, &end_x, INPUT0_SIZE_X);
+#endif
+#endif // STATIC_SLICE_PARAMS
+
+    uint x = 0;
+    uint y = 0;
+#if OUTPUT_DIMS >= 5
+    uint z = 0;
+#endif
+#if OUTPUT_DIMS == 6
+    uint w = 0;
+#endif
+    uint feature = 0;
+    uint batch = 0;
+
+    if (total_vec_blocks <= (ulong)0xffffffffu) {
+        const uint lid32 = (uint)linear_id;
+        const uint vb32 = (uint)vec_blocks;
+#if VEC_AXIS_X
+        x = (lid32 % vb32) * VEC_SIZE;
+        uint rem = lid32 / vb32;
+        y = rem % (uint)OUTPUT_SIZE_Y;
+        rem /= (uint)OUTPUT_SIZE_Y;
+#else
+        y = (lid32 % vb32) * VEC_SIZE;
+        uint rem = lid32 / vb32;
+#endif
+#if OUTPUT_DIMS == 5
+        z = rem % (uint)OUTPUT_SIZE_Z;
+        rem /= (uint)OUTPUT_SIZE_Z;
+#elif OUTPUT_DIMS == 6
+        z = rem % (uint)OUTPUT_SIZE_Z;
+        rem /= (uint)OUTPUT_SIZE_Z;
+        w = rem % (uint)OUTPUT_SIZE_W;
+        rem /= (uint)OUTPUT_SIZE_W;
+#endif
+        feature = rem % (uint)OUTPUT_FEATURE_NUM;
+        batch = rem / (uint)OUTPUT_FEATURE_NUM;
+    } else {
+#if VEC_AXIS_X
+        x = (uint)(linear_id % vec_blocks) * VEC_SIZE;
+        ulong rem = linear_id / vec_blocks;
+        y = (uint)(rem % (ulong)OUTPUT_SIZE_Y);
+        rem /= (ulong)OUTPUT_SIZE_Y;
+#else
+        y = (uint)(linear_id % vec_blocks) * VEC_SIZE;
+        ulong rem = linear_id / vec_blocks;
+#endif
+#if OUTPUT_DIMS == 5
+        z = (uint)(rem % (ulong)OUTPUT_SIZE_Z);
+        rem /= (ulong)OUTPUT_SIZE_Z;
+#elif OUTPUT_DIMS == 6
+        z = (uint)(rem % (ulong)OUTPUT_SIZE_Z);
+        rem /= (ulong)OUTPUT_SIZE_Z;
+        w = (uint)(rem % (ulong)OUTPUT_SIZE_W);
+        rem /= (ulong)OUTPUT_SIZE_W;
+#endif
+        feature = (uint)(rem % (ulong)OUTPUT_FEATURE_NUM);
+        batch = (uint)(rem / (ulong)OUTPUT_FEATURE_NUM);
+    }
+
+#if OUTPUT_DIMS == 4
+    const ulong output_index = (ulong)OUTPUT_GET_INDEX((ulong)batch, (ulong)feature, (ulong)y, (ulong)x);
+#elif OUTPUT_DIMS == 5
+    const ulong output_index = (ulong)OUTPUT_GET_INDEX((ulong)batch, (ulong)feature, (ulong)z, (ulong)y, (ulong)x);
+#elif OUTPUT_DIMS == 6
+    const ulong output_index = (ulong)OUTPUT_GET_INDEX((ulong)batch, (ulong)feature, (ulong)w, (ulong)z, (ulong)y, (ulong)x);
+#endif
+
+    const ulong in_b = (ulong)(uint)(begin_batch + (int)batch * step_batch);
+    const ulong in_f = (ulong)(uint)(begin_feature + (int)feature * step_feature);
+#if OUTPUT_DIMS >= 5
+    const ulong in_z = (ulong)(uint)(begin_z + (int)z * step_z);
+#endif
+#if OUTPUT_DIMS == 6
+    const ulong in_w = (ulong)(uint)(begin_w + (int)w * step_w);
+#endif
+
+#if VEC_AXIS_X
+    const bool unit_vec_stride = (step_x == 1);
+#else
+    const bool unit_vec_stride = (step_y == 1);
+#endif
+
+    if (unit_vec_stride) {
+        const ulong in_y = (ulong)(uint)(begin_y + (int)y * step_y);
+        const ulong in_x = (ulong)(uint)(begin_x + (int)x * step_x);
+#if OUTPUT_DIMS == 4
+        const ulong input_index = (ulong)INPUT0_GET_INDEX(in_b, in_f, in_y, in_x);
+#elif OUTPUT_DIMS == 5
+        const ulong input_index = (ulong)INPUT0_GET_INDEX(in_b, in_f, in_z, in_y, in_x);
+#elif OUTPUT_DIMS == 6
+        const ulong input_index = (ulong)INPUT0_GET_INDEX(in_b, in_f, in_w, in_z, in_y, in_x);
+#endif
+        MAKE_VECTOR_TYPE(INPUT0_TYPE, VEC_SIZE) in_vec = CAT(vload, VEC_SIZE)(0, input + (size_t)input_index);
+#if PURE_VECTOR_COPY
+        CAT(vstore, VEC_SIZE)(in_vec, 0, output + (size_t)output_index);
+#else
+        MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out_vec;
+        out_vec.s0 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s0), ACTIVATION_PARAMS));
+        out_vec.s1 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s1), ACTIVATION_PARAMS));
+#if VEC_SIZE >= 4
+        out_vec.s2 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s2), ACTIVATION_PARAMS));
+        out_vec.s3 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s3), ACTIVATION_PARAMS));
+#endif
+#if VEC_SIZE >= 8
+        out_vec.s4 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s4), ACTIVATION_PARAMS));
+        out_vec.s5 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s5), ACTIVATION_PARAMS));
+        out_vec.s6 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s6), ACTIVATION_PARAMS));
+        out_vec.s7 = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(in_vec.s7), ACTIVATION_PARAMS));
+#endif
+        CAT(vstore, VEC_SIZE)(out_vec, 0, output + (size_t)output_index);
+#endif
+    } else {
+        // Dynamic runtime stride != 1 fallback (handles non-unit and negative reverse strides).
+        unroll_for (uint v = 0; v < VEC_SIZE; ++v) {
+#if VEC_AXIS_X
+            const ulong cur_y = (ulong)y;
+            const ulong cur_x = (ulong)(x + v);
+#else
+            const ulong cur_y = (ulong)(y + v);
+            const ulong cur_x = (ulong)x;
+#endif
+            const ulong cur_in_y = (ulong)(uint)(begin_y + (int)cur_y * step_y);
+            const ulong cur_in_x = (ulong)(uint)(begin_x + (int)cur_x * step_x);
+#if OUTPUT_DIMS == 4
+            const ulong cur_in_idx = (ulong)INPUT0_GET_INDEX(in_b, in_f, cur_in_y, cur_in_x);
+            const ulong cur_out_idx = (ulong)OUTPUT_GET_INDEX((ulong)batch, (ulong)feature, cur_y, cur_x);
+#elif OUTPUT_DIMS == 5
+            const ulong cur_in_idx = (ulong)INPUT0_GET_INDEX(in_b, in_f, in_z, cur_in_y, cur_in_x);
+            const ulong cur_out_idx = (ulong)OUTPUT_GET_INDEX((ulong)batch, (ulong)feature, (ulong)z, cur_y, cur_x);
+#elif OUTPUT_DIMS == 6
+            const ulong cur_in_idx = (ulong)INPUT0_GET_INDEX(in_b, in_f, in_w, in_z, cur_in_y, cur_in_x);
+            const ulong cur_out_idx = (ulong)OUTPUT_GET_INDEX((ulong)batch, (ulong)feature, (ulong)w, (ulong)z, cur_y, cur_x);
+#endif
+            output[cur_out_idx] = TO_OUTPUT_TYPE(ACTIVATION(DECODE_INPUT0_COMPUTE_TYPE(input[cur_in_idx]), ACTIVATION_PARAMS));
+        }
+    }
+}
+#else // STRIDED_SLICE_VEC_OPT
 KERNEL(strided_slice_ref)(OPTIONAL_SHAPE_INFO_ARG
                           const __global INPUT0_TYPE* input,
 #ifdef BEGIN_TYPE
@@ -430,3 +686,4 @@ KERNEL(strided_slice_ref)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 #endif // NEW_AXIS_MODE
 }
+#endif // STRIDED_SLICE_VEC_OPT

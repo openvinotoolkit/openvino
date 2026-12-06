@@ -14,6 +14,7 @@ namespace kernel_selector {
 concatenation_kernel_selector::concatenation_kernel_selector() {
     Attach<ConcatenationKernelRef>();
     Attach<ConcatenationKernel_simple_Ref>();
+    Attach<ConcatenationKernel_bfyx_opt>();
     Attach<ConcatenationKernel_depth_bfyx_no_pitch>();
     Attach<ConcatenationKernel_b_fs_yx_fsv16>();
     Attach<ConcatenationKernel_b_fs_yx_fsv32>();
