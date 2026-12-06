@@ -25,6 +25,7 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "openvino/op/prelu.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
@@ -33,6 +34,10 @@
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "utils/general_utils.h"
+
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#endif
 
 using namespace ov::pass::pattern;
 
@@ -53,6 +58,73 @@ bool is_per_tensor_input(const ov::Output<ov::Node>& input) {
     const auto constant = ov::as_type_ptr<const ov::op::v0::Constant>(input.get_node_shared_ptr());
     return constant != nullptr && shape_size(constant->get_shape()) == 1;
 }
+
+#if defined(OPENVINO_ARCH_ARM64)
+// Verify that Add applies a scalar or per-output-channel constant bias (NUMPY or directional PDPD broadcast).
+// Required for Conv->Add->PRelu admission because LPT treats Add as convolution bias and would mis-pair
+// per-channel dequantization scales with a spatially broadcast constant.
+bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& conv,
+                         const std::shared_ptr<const ov::op::v1::Add>& add) {
+    const auto& out_pshape = conv->get_output_partial_shape(0);
+    if (!out_pshape.rank().is_static()) {
+        return false;
+    }
+    const size_t conv_input = add->get_input_node_ptr(0) == conv.get() ? 0 : 1;
+    const size_t bias_input = 1 - conv_input;
+    const auto& bias_pshape = add->get_input_partial_shape(bias_input);
+    if (!bias_pshape.is_static() ||
+        !ov::pass::low_precision::NetworkHelper::isConstantPath(add->get_input_node_shared_ptr(bias_input))) {
+        return false;
+    }
+    const auto shape = bias_pshape.to_shape();
+    const size_t out_rank = static_cast<size_t>(out_pshape.rank().get_length());
+    if (shape.size() > out_rank) {
+        return false;
+    }
+    const size_t max_offset = out_rank - shape.size();
+    size_t offset = max_offset;
+    const auto& broadcast = add->get_autob();
+    if (broadcast.m_type == ov::op::AutoBroadcastType::PDPD) {
+        if (conv_input != 0 || broadcast.m_axis < -1 || broadcast.m_axis > static_cast<int64_t>(max_offset)) {
+            return false;
+        }
+        if (broadcast.m_axis != -1) {
+            offset = static_cast<size_t>(broadcast.m_axis);
+        }
+    } else if (broadcast.m_type != ov::op::AutoBroadcastType::NUMPY) {
+        return false;
+    }
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+        if (shape[axis] != 1 &&
+            (offset + axis != 1 ||
+             (out_pshape[1].is_static() && shape[axis] != static_cast<size_t>(out_pshape[1].get_length())))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Admits U8Oc16-backed Conv->Add->PRelu chains and temporarily exempts them from match_conv_stride_oc_ic_limit.
+// TODO: Remove the match_conv_stride_oc_ic_limit exemption when match_conv_stride_oc_ic_limit is removed in #40778.
+bool is_arm64_u8_oc16_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
+    if (conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} || conv->get_dilations() != ov::Strides{1, 1} ||
+        conv->get_pads_begin() != ov::CoordinateDiff{1, 1} || conv->get_pads_end() != ov::CoordinateDiff{1, 1}) {
+        return false;
+    }
+    using ov::pass::low_precision::NetworkHelper;
+    const auto act_dq = NetworkHelper::getDequantization(conv);
+    const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
+    const bool is_u8_act_no_zp =
+        act_dq.data.get_node() != nullptr && !act_dq.subtract && act_dq.data.get_element_type() == ov::element::u8;
+    const bool is_i8_const_wei = wei_dq.data.get_node() != nullptr && !wei_dq.subtract &&
+                                 wei_dq.data.get_element_type() == ov::element::i8 &&
+                                 ov::is_type<ov::op::v0::Constant>(wei_dq.data.get_node_shared_ptr());
+    return is_u8_act_no_zp && is_i8_const_wei &&
+           aarch64::Int8ConvolutionExecutor::supportsU8Oc16Geometry(conv->get_input_shape(0),
+                                                                    conv->get_input_shape(1),
+                                                                    conv->get_output_shape(0));
+}
+#endif
 
 }  // namespace
 
@@ -183,7 +255,7 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
         return false;
     }
 
-    // Accept Conv->FQ, Conv->Add->FQ, and Conv->Add->Swish->FQ (ACL i8/u8->f32 path).
+    // Accept Conv->FQ, Conv->Add->FQ, Conv->Add->Swish->FQ and Conv->Add->PRelu (no FQ required).
     const auto second_consumer = get_consumer(add->output(0));
     if (!second_consumer) {
         return false;
@@ -191,6 +263,15 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
 
     if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
         return true;
+    }
+
+    if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {
+#if defined(OPENVINO_ARCH_ARM64)
+        return is_channel_bias_add(conv, add) && second_consumer->get_input_node_ptr(0) == add.get() &&
+               is_arm64_u8_oc16_conv(conv);
+#else
+        return false;
+#endif
     }
 
     if (ov::is_type<ov::op::v4::Swish>(second_consumer)) {
@@ -205,6 +286,12 @@ bool match_conv_stride_oc_ic_limit(const std::shared_ptr<const ov::Node>& node,
                                    const std::vector<int64_t>& strides,
                                    const ov::Shape& kernel_shape,
                                    size_t oc_ic_limit) {
+#if defined(OPENVINO_ARCH_ARM64)
+    // Temporary per-PR exemption for ARM64 Int8ConvolutionExecutor; match_conv_stride_oc_ic_limit is removed in #40778.
+    if (const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node); conv && is_arm64_u8_oc16_conv(conv)) {
+        return false;
+    }
+#endif
     const auto weights_shape = "OC, IC, " + std::to_string(kernel_shape[0]) + ", " + std::to_string(kernel_shape[1]);
     const auto weights_m = any_input(has_static_shape() && shape_matches(weights_shape));
     const auto conv_m = wrap_type<ov::op::v1::Convolution>({any_input(), weights_m}, {{"strides", strides}});

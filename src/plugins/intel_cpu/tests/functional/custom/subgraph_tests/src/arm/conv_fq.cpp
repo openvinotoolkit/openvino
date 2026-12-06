@@ -5,9 +5,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
+#include <vector>
 
 #include "common_test_utils/node_builders/activation.hpp"
 #include "common_test_utils/node_builders/group_convolution.hpp"
+#include "internal_properties.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -17,9 +20,12 @@
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/prelu.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "openvino/util/common_util.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
@@ -139,13 +145,13 @@ protected:
         const auto& inputIntervals = quantizationParams.inputIntervals;
         const auto& outputIntervals = quantizationParams.outputIntervals;
         const auto fq_before = utils::make_fake_quantize(input_params[0],
-                                                        inputPrecision,
-                                                        256,
-                                                        quantizationParams.fqConstShapes,
-                                                        inputIntervals[0],
-                                                        inputIntervals[1],
-                                                        inputIntervals[2],
-                                                        inputIntervals[3]);
+                                                         inputPrecision,
+                                                         256,
+                                                         quantizationParams.fqConstShapes,
+                                                         inputIntervals[0],
+                                                         inputIntervals[1],
+                                                         inputIntervals[2],
+                                                         inputIntervals[3]);
 
         const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
         const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
@@ -237,6 +243,233 @@ TEST_P(ConvAndFQ, CompareWithRefs) {
 namespace {
 
 #if defined(OPENVINO_ARCH_ARM64)
+auto sdotScalar(float value) {
+    return op::v0::Constant::create(element::f32, Shape{}, {value});
+}
+
+class ConvAndFQSdotU8Oc16Direct : public testing::WithParamInterface<size_t>,
+                                  public SubgraphBaseTest,
+                                  public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<size_t>& obj) {
+        return "OC=" + std::to_string(obj.param);
+    }
+
+protected:
+    void SetUp() override {
+        const size_t oc = GetParam();
+        constexpr size_t batch = 2;
+        constexpr size_t ic = 3;
+        constexpr size_t height = 16;
+        constexpr size_t width = 65;
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = "jit_I8";
+        configuration = {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)};
+        const Shape inShape{batch, ic, height, width};
+        init_input_shapes(static_partial_shapes_to_test_representation({inShape}));
+
+        const auto param = std::make_shared<op::v0::Parameter>(element::u8, inShape);
+        constexpr size_t weightStride = 19;
+        constexpr size_t weightOffset = 7;
+        constexpr int weightMaxAbs = 15;
+        constexpr size_t weightValueCount = 2 * weightMaxAbs + 1;
+        std::vector<int8_t> wData(oc * ic * 3 * 3);
+        for (size_t i = 0; i < wData.size(); ++i) {
+            wData[i] = static_cast<int8_t>(static_cast<int>((i * weightStride + weightOffset) % weightValueCount) -
+                                           weightMaxAbs);
+        }
+        const Shape filterShape{oc, ic, 3, 3};
+        const auto weights = op::v0::Constant::create(element::i8, filterShape, wData);
+        const auto conv = std::make_shared<op::TypeRelaxed<op::v1::Convolution>>(
+            element::TypeVector{element::f32, element::f32},
+            element::TypeVector{element::f32},
+            op::TemporaryReplaceOutputType(param, element::f32).get(),
+            op::TemporaryReplaceOutputType(weights, element::f32).get(),
+            Strides{1, 1},
+            CoordinateDiff{1, 1},
+            CoordinateDiff{1, 1},
+            Strides{1, 1});
+        function = std::make_shared<Model>(OutputVector{conv}, ParameterVector{param});
+
+        const auto refData = std::make_shared<op::v0::Convert>(param, element::f32);
+        const auto refWeights = op::v0::Constant::create(element::f32, filterShape, wData);
+        const auto refConv = std::make_shared<op::v1::Convolution>(refData,
+                                                                   refWeights,
+                                                                   Strides{1, 1},
+                                                                   CoordinateDiff{1, 1},
+                                                                   CoordinateDiff{1, 1},
+                                                                   Strides{1, 1});
+        functionRefs = std::make_shared<Model>(OutputVector{refConv}, ParameterVector{param})->clone();
+        abs_threshold = 1e-5;
+        rel_threshold = 1e-5;
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        const auto param = function->get_parameters().front();
+        Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
+        auto* inPtr = tensor.data<uint8_t>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            inPtr[i] = static_cast<uint8_t>((i * 37 + 13) & 0xff);
+        }
+        inputs = {{param, tensor}};
+    }
+};
+
+TEST_P(ConvAndFQSdotU8Oc16Direct, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+    run();
+    CheckPluginRelatedResults(compiledModel, "Convolution");
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Direct,
+                         ConvAndFQSdotU8Oc16Direct,
+                         testing::Values(16U, 32U, 64U),
+                         ConvAndFQSdotU8Oc16Direct::getTestCaseName);
+
+struct SdotU8Oc16PreluParams {
+    size_t oc;
+    float inputLow;
+    bool biasFirst;
+    bool pdpdBias;
+    bool spatialBias;
+    bool disableSnippets;
+    bool expectJit;
+};
+
+class ConvAndFQSdotU8Oc16Prelu : public testing::WithParamInterface<SdotU8Oc16PreluParams>,
+                                 public SubgraphBaseTest,
+                                 public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<SdotU8Oc16PreluParams>& obj) {
+        const auto& p = obj.param;
+        std::ostringstream os;
+        os << "OC=" << p.oc << "_low=" << p.inputLow << "_biasFirst=" << p.biasFirst << "_pdpd=" << p.pdpdBias
+           << "_spatialBias=" << p.spatialBias << "_noSnippets=" << p.disableSnippets;
+        return os.str();
+    }
+
+protected:
+    void SetUp() override {
+        const auto& p = GetParam();
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = p.expectJit ? "jit_I8" : CPUTestsBase::any_type;
+        if (p.spatialBias) {
+            configuration = {ov::hint::inference_precision(element::f32)};
+        } else {
+            configuration = {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)};
+        }
+        if (p.disableSnippets) {
+            configuration.emplace(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        }
+
+        const size_t batches = p.spatialBias ? 2U : 1U;
+        const size_t height = p.spatialBias ? 8U : 32U;
+        const size_t width = p.spatialBias ? 128U : 65U;
+        const Shape inShape{batches, 3, height, width};
+        init_input_shapes(static_partial_shapes_to_test_representation({inShape}));
+
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+        const auto lo = sdotScalar(p.inputLow);
+        const auto hi = sdotScalar(p.inputLow + 2.55F);
+        const auto data = std::make_shared<op::v0::FakeQuantize>(param, lo, hi, lo, hi, 256);
+
+        constexpr size_t weightValueCount = 5;
+        constexpr int weightShift = 1;
+        std::vector<int8_t> wData(p.oc * 3 * 3 * 3);
+        for (size_t i = 0; i < wData.size(); ++i) {
+            wData[i] = static_cast<int8_t>(static_cast<int>(i % weightValueCount) - weightShift);
+        }
+        const auto weights = op::v0::Constant::create(element::i8, Shape{p.oc, 3, 3, 3}, wData);
+        const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+        std::shared_ptr<Node> scales;
+        if (p.spatialBias) {
+            std::vector<float> channelScales(p.oc);
+            for (size_t c = 0; c < p.oc; ++c) {
+                channelScales[c] = 0.02F * static_cast<float>(c + 1);
+            }
+            scales = op::v0::Constant::create(element::f32, Shape{p.oc, 1, 1, 1}, channelScales);
+        } else {
+            scales = sdotScalar(0.02F);
+        }
+        const auto scaled = std::make_shared<op::v1::Multiply>(convert, scales);
+        const auto conv = std::make_shared<op::v1::Convolution>(data,
+                                                                scaled,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+
+        std::shared_ptr<Node> biasValue;
+        if (p.spatialBias) {
+            std::vector<float> biasValues(batches * height);
+            for (size_t row = 0; row < biasValues.size(); ++row) {
+                biasValues[row] = static_cast<float>(row + 1);
+            }
+            biasValue = op::v0::Constant::create(element::f32, Shape{batches, 1, height, 1}, biasValues);
+        } else if (p.pdpdBias) {
+            biasValue = op::v0::Constant::create(element::f32, Shape{1, p.oc, 1, 1}, std::vector<float>(p.oc, -0.2F));
+        } else {
+            biasValue = sdotScalar(-0.2F);
+        }
+        const auto broadcast = p.pdpdBias ? op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 0)
+                                          : op::AutoBroadcastSpec(op::AutoBroadcastType::NUMPY);
+        const auto add = p.biasFirst ? std::make_shared<op::v1::Add>(biasValue, conv, broadcast)
+                                     : std::make_shared<op::v1::Add>(conv, biasValue, broadcast);
+        const auto prelu = std::make_shared<op::v0::PRelu>(add, sdotScalar(0.1F));
+        function = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
+        abs_threshold = p.spatialBias ? 1e-4 : 1e-2;
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        const auto& p = GetParam();
+        const auto param = function->get_parameters().front();
+        Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
+        auto* inPtr = tensor.data<float>();
+        if (p.spatialBias) {
+            std::fill_n(inPtr, tensor.get_size(), 0.F);
+        } else {
+            for (size_t i = 0; i < tensor.get_size(); ++i) {
+                inPtr[i] = p.inputLow + 0.01F * static_cast<float>((i * 29 + 7) % 256);
+            }
+        }
+        inputs = {{param, tensor}};
+    }
+};
+
+TEST_P(ConvAndFQSdotU8Oc16Prelu, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+    run();
+    CheckPluginRelatedResults(compiledModel, "Convolution");
+    if (!GetParam().expectJit) {
+        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1U);
+        EXPECT_NE(convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>(), "jit_I8");
+    }
+}
+
+const std::vector<SdotU8Oc16PreluParams> sdotU8Oc16PreluCases{
+    {16U, 0.F, false, false, false, false, true},      // standard u8 zp=0 -> jit_I8
+    {16U, 0.F, true, false, false, false, true},       // Add(bias, conv) -> jit_I8
+    {16U, 0.F, false, true, false, false, true},       // PDPD axis=0 bias -> jit_I8
+    {16U, -0.32F, false, false, false, false, false},  // non-zero zp -> fallback
+    {16U, 0.F, false, false, false, true, true},       // Snippets disabled (fused bias + dqScales) -> jit_I8
+    {32U, 0.F, false, false, false, false, true},      // multi-block OC=32 -> jit_I8
+    {64U, 0.F, false, false, false, false, true},      // multi-block OC=64 -> jit_I8
+    {16U, 0.F, false, false, true, false, false},      // spatial bias Add(conv, bias) -> rejected
+    {16U, 0.F, true, false, true, false, false},       // spatial bias Add(bias, conv) -> rejected
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,
+                         ConvAndFQSdotU8Oc16Prelu,
+                         testing::ValuesIn(sdotU8Oc16PreluCases),
+                         ConvAndFQSdotU8Oc16Prelu::getTestCaseName);
+
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
     void SetUp() override {
