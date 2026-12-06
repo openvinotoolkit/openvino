@@ -34,6 +34,7 @@
 #include "low_precision/multiply_to_group_convolution.hpp"
 #include "low_precision/mvn.hpp"
 #include "low_precision/network_helper.hpp"
+#include "low_precision/quantization_details.hpp"
 #include "low_precision/recurrent_cell.hpp"
 #include "low_precision/reshape.hpp"
 #include "low_precision/prelu.hpp"
@@ -752,7 +753,11 @@ bool carries_dequantization(const ov::Input<ov::Node>& input, const ov::element:
         other = other.get_node()->input_value(0);
     }
     const auto source = other.get_node_shared_ptr();
-    return ov::is_type_any_of<ov::op::v0::Constant, ov::op::v0::FakeQuantize>(source) ||
+    if (const auto fake_quantize = ov::as_type_ptr<ov::op::v0::FakeQuantize>(source)) {
+        // LPT decomposes a FakeQuantize into a dequantization only with constant ranges and supported levels.
+        return ov::pass::low_precision::NetworkHelper::isQuantizeSupported(fake_quantize);
+    }
+    return ov::is_type<ov::op::v0::Constant>(source) ||
            !ov::pass::low_precision::NetworkHelper::getDequantization(source, default_precisions, 0, true).empty();
 }
 
@@ -765,7 +770,8 @@ bool carries_dequantization(const ov::Input<ov::Node>& input, const ov::element:
 // bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
 bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split, const ov::element::TypeVector& default_precisions) {
     const auto fake_quantize_data = [](const ov::Input<ov::Node>& input) {
-        return ov::is_type<ov::op::v0::FakeQuantize>(input.get_node()) && input.get_index() == 0;
+        const auto fake_quantize = ov::as_type_ptr<ov::op::v0::FakeQuantize>(input.get_node()->shared_from_this());
+        return fake_quantize && input.get_index() == 0 && ov::pass::low_precision::QuantizationDetails::outputLayoutIsSupported(fake_quantize);
     };
     const auto carries = [&default_precisions](const ov::Input<ov::Node>& input) {
         return carries_dequantization(input, default_precisions);
@@ -780,9 +786,10 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
             return true;
         }
         // A FakeQuantize, which requantizes the data: LPT folds the dequantization into it, or the plugin
-        // fuses both into one kernel. Also behind Add/Multiply which LPT carries the dequantization through,
-        // such as a residual Add or a gate Multiply. Data movement ops behind them are not followed, so the
-        // typical case above keeps the dequantization above the split also with a quantized attention input.
+        // fuses both into one kernel, and both only with constant ranges. Also behind Add/Multiply which LPT
+        // carries the dequantization through, such as a residual Add or a gate Multiply. Data movement ops behind
+        // them are not followed, so the typical case above keeps the dequantization above the split also with a
+        // quantized attention input.
         return fake_quantize_data(input) || (carries(input) && reaches_absorbing_input(*input.get_node(), fake_quantize_data, carries));
     };
     // Data movement ops LPT propagates the dequantization further through, so a consumer behind them is
