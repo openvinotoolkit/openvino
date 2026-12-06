@@ -16,6 +16,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
@@ -314,9 +315,18 @@ TEST_F(PreventF32DequantizeReshapeNonMVN, smoke_GPU_PreventF32DequantizeReshapeN
 
 class PreventF32DequantizeVariadicSplitBase : public PreventF32DequantizeTestBase {
 protected:
-    void set_up_model(bool with_absorber, size_t concat_count, ov::element::Type expected_split_type) {
+    // Consumer of the first split output, behind concat_count Concats.
+    enum class Consumer {
+        Add,                   // Add(const): nothing absorbs the dequantization.
+        MatMul,                // MatMul with quantized weights.
+        FakeQuantize,          // Requantizing FakeQuantize, as in the GLU of gMixer.
+        AddFakeQuantize,       // Add(residual) -> FakeQuantize, as in DPN.
+        MultiplyFakeQuantize,  // Multiply(gate) -> FakeQuantize, as in the gating unit of gMLP.
+    };
+
+    void set_up_model(Consumer consumer_type, size_t concat_count, ov::element::Type expected_split_type) {
         PreventF32DequantizeTestBase::SetUp();
-        has_absorber = with_absorber;
+        consumer = consumer_type;
         split_type = expected_split_type;
         const auto type = ov::element::f16;
         ov::ParameterVector parameters;
@@ -340,20 +350,38 @@ protected:
             ++current_shape[concat_axis];
         }
 
-        if (has_absorber) {
+        if (consumer == Consumer::MatMul) {
             auto weights = ov::op::v0::Constant::create(type, ov::Shape{current_shape[1], 16}, {0.5f});
             auto weights_fq = ov::test::utils::make_fake_quantize(weights, type, 256ul, {}, {-1.0f}, {127.0f / 128}, {-1.0f}, {127.0f / 128});
             auto matmul = std::make_shared<ov::op::v0::MatMul>(branch0, weights_fq);
             matmul->set_friendly_name("matmul");
             branch0 = matmul->output(0);
-        } else {
+        } else if (consumer == Consumer::Add) {
             auto bias = ov::op::v0::Constant::create(type, ov::Shape{}, {1.0f});
             auto add = std::make_shared<ov::op::v1::Add>(branch0, bias);
             add->set_friendly_name("branch0_add");
             branch0 = add->output(0);
+        } else {
+            // LPT carries the dequantization through Add and Multiply into the FakeQuantize.
+            if (consumer == Consumer::AddFakeQuantize) {
+                auto residual = make_quantized_input(current_shape, "residual", parameters);
+                auto add = std::make_shared<ov::op::v1::Add>(branch0, residual);
+                add->set_friendly_name("branch0_add");
+                branch0 = add->output(0);
+            } else if (consumer == Consumer::MultiplyFakeQuantize) {
+                auto gate = make_quantized_input(current_shape, "gate", parameters);
+                auto multiply = std::make_shared<ov::op::v1::Multiply>(branch0, gate);
+                multiply->set_friendly_name("branch0_multiply");
+                branch0 = multiply->output(0);
+            }
+            // The grid of the quantized inputs: data on the 1/128 grid stays on it or is clamped, so the
+            // requantization never rounds and the comparison with the reference is exact.
+            auto fq = ov::test::utils::make_fake_quantize(branch0, type, 256ul, {}, {0.0f}, {255.0f / 128}, {0.0f}, {255.0f / 128});
+            fq->set_friendly_name("branch0_fq");
+            branch0 = fq->output(0);
         }
 
-        // This non-absorbing branch consumes one visit in the split callback's BFS budget.
+        // This non-absorbing branch consumes visits in the split callback's BFS budget: the Add, and its Result.
         auto bias = ov::op::v0::Constant::create(type, ov::Shape{}, {2.0f});
         auto branch1 = std::make_shared<ov::op::v1::Add>(split->output(1), bias);
         branch1->set_friendly_name("branch1_add");
@@ -386,7 +414,7 @@ protected:
             EXPECT_EQ(crop->get_output_element_type(0), split_type);
         }
 
-        if (has_absorber) {
+        if (consumer == Consumer::MatMul) {
             const auto matmul = find_runtime_node(runtime_model, "FullyConnected", "matmul");
             ASSERT_NE(matmul, nullptr);
             ASSERT_GE(matmul->get_input_size(), 1u);
@@ -395,14 +423,14 @@ protected:
     }
 
 private:
-    bool has_absorber = false;
+    Consumer consumer = Consumer::Add;
     ov::element::Type split_type = ov::element::dynamic;
 };
 
 class PreventF32DequantizeVariadicSplitNoAbsorbingConsumer : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        set_up_model(false, 0, ov::element::f16);
+        set_up_model(Consumer::Add, 0, ov::element::f16);
     }
 };
 
@@ -413,7 +441,7 @@ TEST_F(PreventF32DequantizeVariadicSplitNoAbsorbingConsumer, smoke_GPU_VariadicS
 class PreventF32DequantizeVariadicSplitWithAbsorbingConsumer : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        set_up_model(true, 0, ov::element::u8);
+        set_up_model(Consumer::MatMul, 0, ov::element::u8);
     }
 };
 
@@ -421,11 +449,59 @@ TEST_F(PreventF32DequantizeVariadicSplitWithAbsorbingConsumer, smoke_GPU_Variadi
     run();
 }
 
+class PreventF32DequantizeVariadicSplitWithFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::FakeQuantize, 0, ov::element::u8);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithAddFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::AddFakeQuantize, 0, ov::element::u8);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithAddFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithAddFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithMultiplyFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::MultiplyFakeQuantize, 0, ov::element::u8);
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        PreventF32DequantizeVariadicSplitBase::generate_inputs(target_input_static_shapes);
+        // A 0/1 gate keeps the products on the 1/128 grid of the FakeQuantize. Other gate values put products
+        // between grid points, some near a rounding boundary, where the f16 reference and the GPU can round
+        // to different quantization steps.
+        for (auto& [parameter, tensor] : inputs) {
+            if (parameter->get_friendly_name() == "gate") {
+                auto* data = tensor.data<ov::float16>();
+                for (size_t i = 0; i < tensor.get_size(); ++i) {
+                    data[i] = ov::float16(static_cast<float>(i % 2));
+                }
+            }
+        }
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithMultiplyFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithMultiplyFakeQuantize) {
+    run();
+}
+
 class PreventF32DequantizeVariadicSplitWithinBudget : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        // 30 Concats + the other branch's Add + MatMul fit exactly in the 32-visit budget.
-        set_up_model(true, 30, ov::element::u8);
+        // 29 Concats + the other branch's Add and Result + MatMul fit exactly in the 32-visit budget.
+        set_up_model(Consumer::MatMul, 29, ov::element::u8);
     }
 };
 
@@ -436,8 +512,8 @@ TEST_F(PreventF32DequantizeVariadicSplitWithinBudget, smoke_GPU_VariadicSplitWit
 class PreventF32DequantizeVariadicSplitBudgetExhaustion : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        // 31 Concats + the other branch's Add exhaust the budget before MatMul is visited.
-        set_up_model(true, 31, ov::element::f16);
+        // 30 Concats + the other branch's Add and Result exhaust the budget before MatMul is visited.
+        set_up_model(Consumer::MatMul, 30, ov::element::f16);
         // When the budget is exhausted, MatMul executes in FP16 without quantization.
         // Summing 47 FP16 products accumulates minor ULP differences (~0.26% / 4 ULPs)
         // between CPU reference (accumulated in FP32) and discrete GPU (accumulated in FP16).
