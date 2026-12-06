@@ -4,6 +4,7 @@
 
 #include "low_precision/avg_pool.hpp"
 
+#include <algorithm>
 #include <memory>
 
 #include "itt.hpp"
@@ -55,7 +56,36 @@ bool AvgPoolTransformation::canBeTransformed(const std::shared_ptr<Node>& operat
 
     auto dequantization = NetworkHelper::getDequantization(operation, defaultPrecisions);
 
-    return !dequantization.empty();
+    if (dequantization.empty()) {
+        return false;
+    }
+
+    const auto pooling = ov::as_type_ptr<opset1::AvgPool>(operation);
+    if (pooling && !pooling->get_exclude_pad() && dequantization.subtract) {
+        const auto has_padding = [](const Shape& pads) {
+            return std::any_of(pads.begin(), pads.end(), [](size_t pad) {
+                return pad != 0;
+            });
+        };
+        const auto auto_pad = pooling->get_auto_pad();
+        const bool may_include_padding =
+            auto_pad == op::PadType::SAME_UPPER || auto_pad == op::PadType::SAME_LOWER ||
+            has_padding(pooling->get_pads_begin()) || has_padding(pooling->get_pads_end()) ||
+            pooling->get_rounding_type() != op::RoundingType::FLOOR;
+        if (may_include_padding) {
+            // Moving a nonzero shift after pooling would apply it to padding that is zero in real space.
+            if (!dequantization.subtractConstant) {
+                return false;
+            }
+            const auto shifts = dequantization.subtractConstant->cast_vector<float>();
+            if (std::any_of(shifts.begin(), shifts.end(), [](float shift) {
+                    return shift != 0.0f;
+                })) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool AvgPoolTransformation::isPrecisionPreserved(std::shared_ptr<Node> layer) const {
