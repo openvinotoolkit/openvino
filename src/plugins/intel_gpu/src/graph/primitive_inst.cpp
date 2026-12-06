@@ -13,6 +13,7 @@
 
 #include "arg_max_min_inst.h"
 #include "assign_inst.h"
+#include "border_inst.h"
 #include "broadcast_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
@@ -1715,7 +1716,20 @@ bool primitive_inst::use_async_compilation() {
         }
     }
 
-    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls ||
+    // Some shape-agnostic kernels are much slower than the static kernels of the same primitive (e.g. resample_ref and
+    // resample_opt for blocked layouts, or the reference and the blocked depthwise deconvolution), so repeated shapes
+    // get a static impl compiled in the background. Border, concatenation and permute have had shape-agnostic kernels
+    // for planar layouts before, so only their b_fs_yx_fsv16 ones do this.
+    const auto* selected_impl = node.get_selected_impl();
+    const auto is_fsv16 = [](const layout& l) {
+        return l.format == format::b_fs_yx_fsv16;
+    };
+    const bool compile_static_impls = selected_impl != nullptr && selected_impl->is_dynamic() &&
+                                      (node.is_type<resample>() || node.is_type<deconvolution>() ||
+                                       ((node.is_type<border>() || node.is_type<concatenation>() || node.is_type<permute>()) &&
+                                        (is_fsv16(node.get_input_layout(0)) || is_fsv16(node.get_output_layout()))));
+
+    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls || compile_static_impls ||
             (get_node().is_type<softmax>() && (get_node().get_selected_impl() != nullptr) &&
              get_node().get_selected_impl()->get_kernel_name().find("softmax_gpu_ref") != std::string::npos));
 }
