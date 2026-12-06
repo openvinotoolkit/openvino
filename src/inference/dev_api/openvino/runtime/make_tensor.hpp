@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <optional>
 
 #include "openvino/runtime/allocator.hpp"
@@ -144,5 +145,23 @@ OPENVINO_RUNTIME_API void set_tensor_source_id(ov::Tensor& tensor, uint64_t id);
  *         a buffer other than a file mapping.
  */
 OPENVINO_RUNTIME_API std::shared_ptr<ov::util::IMemoryHints> get_memory_hints(const ov::Tensor& tensor);
+
+/**
+ * @brief Location of tensor data in a file.
+ */
+struct TensorFileRegion {
+    std::filesystem::path path;  //!< mapped file
+    uint64_t offset = 0;         //!< offset in the file of the first tensor byte
+};
+
+/**
+ * @brief Returns the file region that a tensor views when its data is a file mapping, e.g. to read it with direct file
+ * I/O instead of through the mapping.
+ *
+ * @param tensor OpenVINO Tensor.
+ *
+ * @return The region, or std::nullopt if the tensor does not view a file mapping made from a path or is not continuous.
+ */
+OPENVINO_RUNTIME_API std::optional<TensorFileRegion> get_tensor_file_region(const ov::Tensor& tensor);
 
 }  // namespace ov

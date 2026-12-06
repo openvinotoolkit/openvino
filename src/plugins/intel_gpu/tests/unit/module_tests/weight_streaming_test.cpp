@@ -208,6 +208,14 @@ TEST(weight_streaming_model, streamed_from_file_with_cache_dir) {
         const auto actual = infer(compiled);
         ASSERT_EQ(actual.size(), expected.size());
         EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float))) << "from cache " << from_cache;
+        if (from_cache) {
+            // Weights read from the cache file are exported again from there.
+            std::stringstream blob;
+            compiled.export_model(blob);
+            auto imported = core.import_model(blob, "GPU", streaming(4 * layer_bytes));
+            const auto reimported = infer(imported);
+            EXPECT_EQ(0, std::memcmp(reimported.data(), expected.data(), reimported.size() * sizeof(float)));
+        }
     }
 }
 #endif
@@ -569,13 +577,21 @@ TEST(weight_streaming_model, real_language_model_matches_resident) {
     } else {
         config.insert(ov::intel_gpu::weights_streaming_budget(std::stoull(value)));
     }
-    auto compiled = core.compile_model(model, "GPU", config);
-    std::cout << "streamable_bytes=" << compiled.get_property(ov::intel_gpu::weights_streaming_streamable_bytes)
-              << " min_budget=" << compiled.get_property(ov::intel_gpu::weights_streaming_min_budget) << std::endl;
-    const auto actual = run(compiled);
-    ASSERT_EQ(actual.size(), expected.size());
-    for (size_t step = 0; step < expected.size(); ++step) {
-        EXPECT_TRUE(actual[step] == expected[step]) << "step " << step;
+    // With OV_GPU_WS_TEST_CACHE_DIR the model is compiled twice, the second time from the cache blob.
+    const char* cache_dir = std::getenv("OV_GPU_WS_TEST_CACHE_DIR");
+    if (cache_dir && *cache_dir) {
+        core.set_property(ov::cache_dir(cache_dir));
+    }
+    for (size_t pass = 0; pass < (cache_dir && *cache_dir ? 2u : 1u); ++pass) {
+        auto compiled = core.compile_model(model, "GPU", config);
+        std::cout << "pass=" << pass << " from_cache=" << compiled.get_property(ov::loaded_from_cache)
+                  << " streamable_bytes=" << compiled.get_property(ov::intel_gpu::weights_streaming_streamable_bytes)
+                  << " min_budget=" << compiled.get_property(ov::intel_gpu::weights_streaming_min_budget) << std::endl;
+        const auto actual = run(compiled);
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t step = 0; step < expected.size(); ++step) {
+            EXPECT_TRUE(actual[step] == expected[step]) << "pass " << pass << " step " << step;
+        }
     }
 }
 

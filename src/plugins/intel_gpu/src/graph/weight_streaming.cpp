@@ -127,6 +127,7 @@ struct state::file_source {
     std::vector<std::vector<HANDLE>> io_events;
     char* export_buffer = nullptr;  // sector-aligned copy of one unit for export
     size_t export_unit = SIZE_MAX;
+    std::map<std::filesystem::path, HANDLE> blob_files;  // imported blobs that units are read from
 
     std::mutex mutex;
     std::condition_variable wake;
@@ -152,6 +153,9 @@ struct state::file_source {
         }
         if (export_buffer != nullptr) {
             VirtualFree(export_buffer, 0, MEM_RELEASE);
+        }
+        for (const auto& [path, blob] : blob_files) {
+            CloseHandle(blob);
         }
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
@@ -339,9 +343,38 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     const double host_share = direct || streamed == 0 ? 0.0 : std::min(1.0, static_cast<double>(host_budget) / streamed);
     double credit = 0;
     size_t host_bytes = 0;
+    size_t blob_bytes = 0;
     uint64_t position = 0;
     std::vector<size_t> file_units;
     std::vector<uint64_t> file_offset(s.units.size());
+    // Reads of a unit whose constants are all sector-aligned in an imported blob file; empty if any of them is not.
+    auto blob_reads = [&](const state::unit& unit) {
+        std::vector<state::file_source::read_op> ops;
+        for (const auto& segment : unit.segments) {
+            const auto* in_blob = dynamic_cast<const blob_file_memory*>(segment.host.get());
+            if (in_blob == nullptr || in_blob->file_offset % sector != 0) {
+                return std::vector<state::file_source::read_op>{};
+            }
+            auto& blob = file->blob_files[*in_blob->file];
+            if (blob == nullptr) {
+                blob = CreateFileW(in_blob->file->c_str(),
+                                   GENERIC_READ,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr,
+                                   OPEN_EXISTING,
+                                   FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+                                   nullptr);
+                OPENVINO_ASSERT(blob != INVALID_HANDLE_VALUE, "[GPU] Weight streaming cannot open ", in_blob->file->string(), ": error ", GetLastError());
+            }
+            const size_t size = segment.host->size();
+            const size_t padded = (size + sector - 1) / sector * sector;
+            for (size_t offset = 0; offset < padded; offset += state::file_source::chunk) {
+                const size_t n = std::min(state::file_source::chunk, padded - offset);
+                ops.push_back({blob, in_blob->file_offset + offset, segment.offset + offset, n, std::min(n, size - std::min(size, offset))});
+            }
+        }
+        return ops;
+    };
     // Host tier units are written too: an export reads every unit back from the file.
     for (size_t u = 0; u < s.units.size(); ++u) {
         auto& unit = s.units[u];
@@ -358,6 +391,12 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
                                 : materialize(p.get_engine(), p.get_stream(), *segment.host, allocation_type::usm_host);
                 file->host_tier.back().push_back({host, segment.offset});
             }
+        }
+        if (auto ops = blob_reads(unit); !ops.empty()) {
+            file->reads.push_back(std::move(ops));
+            blob_bytes += unit.bytes;
+            unit.segments.clear();
+            continue;
         }
         file_offset[u] = position;
         std::vector<state::file_source::read_op> ops;
@@ -491,7 +530,7 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
         const auto write_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - write_start).count();
         std::cerr << "[GPU] weight streaming tiers: host_units=" << std::count_if(file->host_tier.begin(), file->host_tier.end(), [](const auto& v) {
             return !v.empty();
-        }) << " host_bytes=" << host_bytes << " file_bytes=" << position << " write_ms=" << static_cast<int64_t>(write_ms)
+        }) << " host_bytes=" << host_bytes << " blob_bytes=" << blob_bytes << " file_bytes=" << position << " write_ms=" << static_cast<int64_t>(write_ms)
                   << " gather_ms=" << static_cast<int64_t>(gather_ms) << std::endl;
     }
 

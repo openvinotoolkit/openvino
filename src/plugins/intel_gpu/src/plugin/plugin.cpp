@@ -612,6 +612,11 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
             ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(*model, engine, encryption_callbacks.decrypt)
             : std::make_unique<cldnn::BinaryInputBuffer>(*model, engine, tensor_base);
         ib = ib_ptr.get();
+        if (blob != nullptr && !encryption_callbacks.decrypt) {
+            if (auto region = ov::get_tensor_file_region(*blob)) {
+                ib->set_file(std::move(region->path), region->offset);
+            }
+        }
         *ib >> cldnn::make_data(&loaded_cache_mode, sizeof(ov::CacheMode));
     }
 

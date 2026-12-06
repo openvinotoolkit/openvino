@@ -1959,10 +1959,13 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
         if (_weight_streaming && node.second->is_type<data>()) {
             const auto& layout = node.second->as<data>().get_attached_memory().get_layout();
             if (auto source = _weight_streaming->export_source(node.first, layout, get_engine())) {
-                auto& prim_mem = node.second->as<data>().typed_desc()->mem;
+                auto desc = node.second->as<data>().typed_desc();
+                auto& prim_mem = desc->mem;
                 prim_mem = source;
+                desc->file_aligned = true;
                 ob << true;
                 ob << node.second->desc;
+                desc->file_aligned = false;
                 prim_mem.reset();
                 continue;
             }
@@ -2123,6 +2126,8 @@ void program::load(cldnn::BinaryInputBuffer& ib,
     }
 
     memory_ptr host_buffer_base_ptr = nullptr;
+    // Streamed weights then stay in the blob file and are read from it for every pass.
+    ib.set_reference_file(!_config.get_weights_streaming_ssd_dir().empty() && weight_streaming::requested(_config));
 
     if (_config.get_enable_zero_copy_cache_load() && ib.get_engine().can_use_host_usm_zero_copy() && !_config.get_enable_weightless() &&
         ib.is_tensor_aligned(ov::util::min_page_alignment)) {
