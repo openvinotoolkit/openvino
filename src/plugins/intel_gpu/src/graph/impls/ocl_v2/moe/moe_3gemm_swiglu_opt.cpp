@@ -1432,10 +1432,12 @@ public:
         if (needs_grouped_gpu_mask_gen()) {
             add_stage(uses_int3_gemm() ? int3_grouped_gemm_mask_gen : grouped_gemm_mask_gen, params);
         }
-        if (decode_impl == MoeGemmImpl::batched_gemv && params.prog->get_config().get_moe_lookahead_prefetch() && cur_moe->_otd.lru_expert_num > 0) {
+        if (decode_impl == MoeGemmImpl::batched_gemv && cur_moe->_otd.lru_expert_num > 0) {
             add_stage(mlp_gate_up_masked, params);
             add_stage(mlp_down_masked, params);
-            add_stage(mlp_reduce_expert_order, params);
+            if (params.prog->get_config().get_moe_lookahead_prefetch()) {
+                add_stage(mlp_reduce_expert_order, params);
+            }
         }
     }
 
@@ -2081,7 +2083,8 @@ public:
                                 scratch.topk_id->get_layout().to_short_string());
             }
         }
-        if (split_les && token_num > 1 && std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _weight_provider->resident_capacity()) {
+        if (split_les && _has_shared_expert && token_num > 1 &&
+            std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _weight_provider->resident_capacity()) {
             return exec_split_onednn_waves(events, stream, instance, scratch, experts, token_num);
         }
         if (!split_les) {
@@ -2112,8 +2115,12 @@ public:
                 _lookahead->prefetch(&instance);
             }
 #    endif
-            if (!batch_mem_ptr) {
+            if (!batch_mem_ptr &&
+                (predict || token_num == 1 || _has_shared_expert || !mlp_gate_up_masked->kernel || _weight_provider->resident_capacity() == 0)) {
                 return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+            }
+            if (!batch_mem_ptr) {
+                set_otd_weight_pointers(instance, scratch);
             }
         }
 
@@ -2213,6 +2220,37 @@ public:
             };
 
             event::ptr ret_event;
+            if (!batch_mem_ptr && !split_les) {
+                const size_t pair_count = token_num * static_cast<size_t>(max_topk);
+                std::vector<uint32_t> routed(pair_count);
+                scratch.topk_id->copy_to(stream, routed.data(), 0, 0, routed.size() * sizeof(uint32_t), true);
+                const auto make_metadata = [&](size_t count) {
+                    const auto layout = cldnn::layout({1, 1, 1, static_cast<int64_t>(count)}, ov::element::i32, format::bfyx);
+                    return cur_net.get_engine().allocate_memory(layout, allocation_type::usm_host, false);
+                };
+                auto indices = make_metadata(pair_count);
+                auto mask = make_metadata(pair_count);
+                for (const auto& [first, last] : moe::plan_expert_waves(routed, _weight_provider->resident_capacity())) {
+                    if (ret_event) {
+                        stream.flush();
+                        ret_event->wait();
+                    }
+                    const std::vector<uint32_t> wave(routed.begin() + first, routed.begin() + last);
+                    const auto lease = _weight_provider->try_acquire_simultaneous(wave, get_routed_inputs(instance), get_slot_views(instance), stream);
+                    OPENVINO_ASSERT(lease && lease->size() == wave.size(), "Cannot acquire batched GEMV wave slots");
+                    std::vector<int32_t> slots(pair_count, 0), active(pair_count, 0);
+                    for (size_t pair = first; pair < last; ++pair) {
+                        slots[pair] = static_cast<int32_t>((*lease)[pair - first]);
+                        active[pair] = 1;
+                    }
+                    indices->copy_from(stream, slots.data(), 0, 0, slots.size() * sizeof(int32_t), true);
+                    mask->copy_from(stream, active.data(), 0, 0, active.size() * sizeof(int32_t), true);
+                    ret_event = enqueue_pairs(ret_event ? std::vector<event::ptr>{ret_event} : events, indices, mask);
+                }
+                stream.flush();
+                ret_event->wait();
+                return exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+            }
 #    ifdef OV_GPU_WITH_OCL_RT
             if (!split_les) {
                 ret_event = enqueue_pairs(events, batch_mem_ptr, nullptr);
