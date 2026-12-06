@@ -32,8 +32,7 @@ ov::util::MemoryView BatchSizeSection::encode() const {
     return ov::util::as_memory_view(m_batch_size);
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> BatchSizeSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> BatchSizeSection::decode(const ov::runtime::hsm::Section& section) {
     const Logger logger("BatchSizeSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::BATCH_SIZE),
                     "Logic error: the decoder received a section of the wrong type");

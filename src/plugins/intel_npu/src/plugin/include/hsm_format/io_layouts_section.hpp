@@ -34,7 +34,7 @@ public:
      * <input layout 1 size> <input layout 1 value> ... <input layout n size> <input layout n value>
      * <output layout 1 size> <output layout 1 value> ... <output layout n size> <output layout n value>
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
 private:
     std::vector<ov::Layout> m_input_layouts;

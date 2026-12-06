@@ -46,7 +46,7 @@ public:
 
     ov::util::MemoryView encode() const override;
 
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
     std::optional<std::string> get_individual_runtime_requirements() const override;
 

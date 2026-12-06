@@ -35,8 +35,8 @@ void EncryptedSchedulesFlagSection::set_flag(const bool new_value) {
     m_flag = new_value;
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
+    const ov::runtime::hsm::Section& section) {
     const Logger logger("EncryptedSchedulesFlagSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG),
                     "Logic error: the decoder received a section of the wrong type");

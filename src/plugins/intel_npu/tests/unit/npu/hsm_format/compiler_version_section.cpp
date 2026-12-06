@@ -14,6 +14,11 @@
 
 using namespace intel_npu;
 
+static_assert(
+    std::is_convertible_v<decltype(&CompilerVersionSection::decode),
+                          ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
+    "CompilerVersionSection::decode must be convertible to SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 class CompilerVersionSectionTest : public ::testing::Test {
 protected:
     void SetUp() override {

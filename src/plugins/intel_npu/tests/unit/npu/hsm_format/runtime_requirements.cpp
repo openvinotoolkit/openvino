@@ -19,6 +19,11 @@ using ReadParams = std::
 
 namespace {
 
+static_assert(std::is_convertible_v<decltype(&RuntimeRequirementsSection::decode),
+                                    ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
+              "RuntimeRequirementsSection::decode must be convertible to "
+              "SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 const auto MOCK_INSTANCE_EVALUATOR = std::make_shared<MockInstanceEvaluator>();
 const auto MOCK_TYPE_EVALUATOR_TRUE = std::make_shared<MockTypeEvaluator>(true);
 const auto MOCK_TYPE_EVALUATOR_FALSE = std::make_shared<MockTypeEvaluator>(false);

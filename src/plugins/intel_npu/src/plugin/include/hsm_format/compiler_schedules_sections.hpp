@@ -76,7 +76,7 @@ public:
      * @note No decryption is performed at this stage. Decryption should be requested separately using the @ref decrypt
      * call.
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
     /**
      * @brief Decrypts the ov::Tensor held by this object.
@@ -177,7 +177,7 @@ public:
      * @note No decryption is performed at this stage. Decryption should be requested separately using the @ref decrypt
      * call.
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
     /**
      * @brief Decrypts the tensors held by this object.
@@ -264,7 +264,7 @@ public:
      * @note No decryption is performed at this stage. Decryption should be requested separately using the @ref decrypt
      * call.
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
     /**
      * @brief Decrypts the ov::Tensor held by this object.

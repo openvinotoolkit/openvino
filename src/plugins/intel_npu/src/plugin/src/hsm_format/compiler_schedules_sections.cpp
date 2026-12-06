@@ -113,8 +113,7 @@ void ELFMainScheduleSection::decrypt(const std::function<std::string(const std::
     utils::decrypt_payload(*schedule, decryption_callback, m_logger);
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFMainScheduleSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> ELFMainScheduleSection::decode(const ov::runtime::hsm::Section& section) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFMainScheduleSection::decode");
     const Logger logger("ELFMainScheduleSection", Logger::global().level());
     // The dynamic schedule section leverages the ELF main schedule one. So, the tag of the section may be either of
@@ -259,8 +258,7 @@ void ELFInitSchedulesSection::decrypt(const std::function<std::string(const std:
     }
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> ELFInitSchedulesSection::decode(const ov::runtime::hsm::Section& section) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "ELFInitSchedulesSection::decode");
     Logger logger("ELFInitSchedulesSection", Logger::global().level());
 
@@ -353,7 +351,7 @@ DynamicScheduleSection::DynamicScheduleSection(
     const std::shared_ptr<IGraph>& graph,
     const std::function<std::string(const std::string&)>& encryption_callback)
     : ISection(SectionTypeCode::DYNAMIC_SCHEDULE, PAGE_ALIGNED_BEGINNING),
-      m_impl(std::static_pointer_cast<IGraph>(graph), encryption_callback),
+      m_impl(graph, encryption_callback),
       m_logger("DynamicScheduleSection", Logger::global().level()) {
     OPENVINO_ASSERT(graph, NULL_GRAPH_MESSAGE);
     OPENVINO_ASSERT(graph->get_kind() == GraphKind::Dynamic);
@@ -399,8 +397,7 @@ void DynamicScheduleSection::decrypt(const std::function<std::string(const std::
     m_impl.decrypt(decryption_callback);
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> DynamicScheduleSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> DynamicScheduleSection::decode(const ov::runtime::hsm::Section& section) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "DynamicScheduleSection::decode");
     const Logger logger("DynamicScheduleSection", Logger::global().level());
 

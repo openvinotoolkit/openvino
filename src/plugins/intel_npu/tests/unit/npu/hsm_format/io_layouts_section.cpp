@@ -14,9 +14,15 @@
 
 namespace {
 
+static_assert(
+    std::is_convertible_v<decltype(&intel_npu::IOLayoutsSection::decode),
+                          ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<intel_npu::ISection>>>>,
+    "IOLayoutsSection::decode must be convertible to "
+    "SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 constexpr size_t LAYOUTS_COUNT_SIZE = sizeof(uint32_t);
 
-}
+}  // namespace
 
 using namespace intel_npu;
 

@@ -36,7 +36,7 @@ public:
     /**
      * @brief Reads the raw batch size value to create a new section instance.
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
 private:
     int64_t m_batch_size;

@@ -156,8 +156,7 @@ RuntimeRequirements RuntimeRequirementsSection::get_runtime_requirements() const
     return m_runtime_requirements;
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> RuntimeRequirementsSection::decode(const ov::runtime::hsm::Section& section) {
     Logger logger("RuntimeRequirementsSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS),
                     "Logic error: the decoder received a section of the wrong type");

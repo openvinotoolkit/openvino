@@ -14,6 +14,11 @@
 
 using namespace intel_npu;
 
+static_assert(std::is_convertible_v<decltype(&EncryptedSchedulesFlagSection::decode),
+                                    ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
+              "EncryptedSchedulesFlagSection::decode must be convertible to "
+              "SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 class EncryptedSchedulesFlagSectionTest : public testing::TestWithParam<bool> {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<bool>& obj) {

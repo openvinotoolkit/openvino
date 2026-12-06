@@ -26,7 +26,7 @@ public:
     /**
      * @brief Reads the raw compiler version value to create a new section instance.
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
 private:
     int32_t m_compiler_version;

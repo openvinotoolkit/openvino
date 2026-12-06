@@ -56,8 +56,7 @@ std::vector<ov::Layout> IOLayoutsSection::get_output_layouts() const {
     return m_output_layouts;
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> IOLayoutsSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runtime::hsm::Section& section) {
     const Logger logger("IOLayoutsSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::IO_LAYOUTS),
                     "Logic error: the decoder received a section of the wrong type");

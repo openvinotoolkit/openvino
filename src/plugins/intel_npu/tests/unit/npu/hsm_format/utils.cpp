@@ -58,8 +58,7 @@ ov::util::MemoryView MockSection::encode() const {
     return m_payload;
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> MockSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> MockSection::decode(const ov::runtime::hsm::Section& /*section*/) {
     return std::make_shared<MockSection>(std::vector<std::shared_ptr<CREToken>>(), std::nullopt);
 };
 
@@ -68,7 +67,7 @@ std::optional<std::string> MockSection::get_individual_runtime_requirements() co
 }
 
 std::vector<std::shared_ptr<CREToken>> MockSection::get_cre_tokens(
-    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const {
+    const std::unordered_map<SectionID, std::shared_ptr<ISection>>& /*all_registered_sections*/) const {
     return m_cre_tokens;
 }
 

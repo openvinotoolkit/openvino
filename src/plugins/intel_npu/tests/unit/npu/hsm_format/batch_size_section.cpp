@@ -14,6 +14,11 @@
 
 using namespace intel_npu;
 
+static_assert(
+    std::is_convertible_v<decltype(&BatchSizeSection::decode),
+                          ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
+    "BatchSizeSection::decode must be convertible to SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 class BatchSizeSectionTest : public ::testing::Test {
 protected:
     void SetUp() override {

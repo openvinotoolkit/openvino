@@ -325,7 +325,7 @@ public:
         case GraphKind::Weightless: {
             hsm_sections_registry.register_section(
                 std::make_shared<ELFInitSchedulesSection>(m_graph, encryption_callback));
-            // break omitted on purpose, since in the weightless case we also need to register a main schedule
+            [[fallthrough]];
         }
         case GraphKind::Weightful: {
             hsm_sections_registry.register_section(

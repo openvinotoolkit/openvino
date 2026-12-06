@@ -298,7 +298,6 @@ std::vector<uint64_t> WeightlessGraph::export_init_blobs(const ov::runtime::hsm:
         initSizes.push_back(sizeWithPadding);
 
         if (hash.has_value()) {
-            // TODO test logs
             _wgLogger.info("Init part %zu blob size: %zu, hash: %x", initIndex, size, hash.value());
 
             if (!hashAllInits.has_value()) {

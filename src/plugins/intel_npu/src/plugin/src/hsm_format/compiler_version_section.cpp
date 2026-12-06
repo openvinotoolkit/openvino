@@ -25,8 +25,7 @@ int32_t CompilerVersionSection::get_compiler_version() const {
     return m_compiler_version;
 }
 
-ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> CompilerVersionSection::decode =
-    [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
+std::optional<std::shared_ptr<ISection>> CompilerVersionSection::decode(const ov::runtime::hsm::Section& section) {
     const Logger logger("CompilerVersionSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::COMPILER_VERSION),
                     "Logic error: the decoder received a section of the wrong type");

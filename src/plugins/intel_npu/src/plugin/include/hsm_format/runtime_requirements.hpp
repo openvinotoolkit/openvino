@@ -112,7 +112,7 @@ public:
      * previous minor versions should be supported. The CRE is empty if the "cre" entry is missing. The remaining
      * entries correspond to individual requirements of sections. The order of the entries doesn't matter.
      */
-    static ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> decode;
+    static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
 private:
     RuntimeRequirements m_runtime_requirements;

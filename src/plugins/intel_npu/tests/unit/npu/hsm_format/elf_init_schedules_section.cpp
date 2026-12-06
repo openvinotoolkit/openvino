@@ -19,6 +19,11 @@ using namespace intel_npu;
 
 namespace {
 
+static_assert(
+    std::is_convertible_v<decltype(&ELFInitSchedulesSection::decode),
+                          ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
+    "ELFInitSchedulesSection::decode must be convertible to SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 constexpr std::array<std::string_view, 2> COMPILER_SCHEDULES_CONTENT{"dummy1", "dumy2"};
 constexpr uint16_t NO_INIT_SCHEDULE_SERIALIZED_VALUE = 0;
 constexpr uint16_t TWO_INIT_SCHEDULES_SERIALIZED_VALUE = 2;

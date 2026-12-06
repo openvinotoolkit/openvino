@@ -42,7 +42,6 @@ private:
     uint16_t m_minor;
 };
 
-const MajorMinorVersion CURRENT_BLOB_FORMAT_VERSION(3, 0);
 const MajorMinorVersion CURRENT_RUNTIME_REQUIREMENTS_VERSION(3, 0);
 
 std::ostream& operator<<(std::ostream& out, const MajorMinorVersion& version);

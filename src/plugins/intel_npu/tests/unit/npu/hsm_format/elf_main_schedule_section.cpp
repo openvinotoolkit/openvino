@@ -19,6 +19,11 @@ using namespace intel_npu;
 
 namespace {
 
+static_assert(
+    std::is_convertible_v<decltype(&ELFMainScheduleSection::decode),
+                          ov::runtime::hsm::SectionDecoder<std::optional<std::shared_ptr<ISection>>>>,
+    "ELFMainScheduleSection::decode must be convertible to SectionDecoder<std::optional<std::shared_ptr<ISection>>>");
+
 constexpr std::string_view COMPILER_SCHEDULE_CONTENT = "dummy";
 constexpr size_t FIRST_REGISTERED_SECTION_ID = 0;
 constexpr size_t SECOND_REGISTERED_SECTION_ID = 1;

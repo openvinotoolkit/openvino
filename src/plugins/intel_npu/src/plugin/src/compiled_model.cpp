@@ -83,7 +83,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         switch (graph->get_kind()) {
         case GraphKind::Weightless:
             _HSMSectionsRegistry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
-            // break omitted on purpose, since in the weightless case we also need to register a main schedule
+            [[fallthrough]];
         case GraphKind::Weightful:
             _HSMSectionsRegistry.register_section(std::make_shared<ELFMainScheduleSection>(graph));
             break;
