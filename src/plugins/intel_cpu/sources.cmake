@@ -1040,6 +1040,13 @@ set(CPU_PLUGIN_AARCH64_SRCS
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/verbose.hpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.cpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.hpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/arm_int8_conv_utils.hpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/oc1_dot_convolution.cpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/oc1_dot_convolution.hpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/u8_oc16_dot_convolution.cpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/u8_oc16_dot_convolution.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/aarch64/jit_sdot_convolution.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/aarch64/jit_sdot_convolution.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.cpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_cpu.cpp
