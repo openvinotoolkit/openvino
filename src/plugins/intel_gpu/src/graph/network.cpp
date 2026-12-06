@@ -1212,7 +1212,7 @@ void network::invalidate_recording() {
 
 void network::prepare_record_replay() {
     bool use_record_replay = get_config().get_record_replay();
-    bool skip_model_check = GPU_DEBUG_VALUE_OR(get_config().get_record_replay_dynamic(), false);
+    bool skip_model_check = get_config().get_record_replay_dynamic();
     bool should_use_record_replay = !_internal && (use_record_replay || skip_model_check);
     if (!should_use_record_replay) {
         return;
