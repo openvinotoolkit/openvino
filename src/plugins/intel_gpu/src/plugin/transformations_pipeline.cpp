@@ -733,32 +733,61 @@ bool reaches_absorbing_input(const ov::Node& start, const Absorbs& absorbs, cons
     return false;
 }
 
+// Skips the data movement ops and splits in front of `output`, which LPT moves a dequantization through. The model
+// behind the split is not transformed yet, so a quantized input may still have its dequantization, or its
+// FakeQuantize, in front of them.
+ov::Output<ov::Node> skip_data_movement(ov::Output<ov::Node> output) {
+    while (ov::is_type_any_of<ov::op::v1::Reshape,
+                              ov::op::v1::Transpose,
+                              ov::op::v0::Squeeze,
+                              ov::op::v0::Unsqueeze,
+                              ov::op::v1::Split,
+                              ov::op::v1::VariadicSplit>(output.get_node())) {
+        output = output.get_node()->input_value(0);
+    }
+    return output;
+}
+
 // LPT carries a dequantization through an Add or Multiply without a new eltwise only if it folds it into
 // a constant other input or merges it with the dequantization of a quantized one: it rescales an unquantized
-// Add input with a Multiply and does not transform a Multiply with one. The model behind the split is not
-// transformed yet, so a quantized input may still be a FakeQuantize output, behind data movement ops or a split.
+// Add input with a Multiply and does not transform a Multiply with one.
 bool carries_dequantization(const ov::Input<ov::Node>& input, const ov::element::TypeVector& default_precisions) {
     const auto* eltwise = input.get_node();
     if (!ov::is_type_any_of<ov::op::v1::Add, ov::op::v1::Multiply>(eltwise)) {
         return false;
     }
 
-    auto other = eltwise->input_value(1 - input.get_index());
-    while (ov::is_type_any_of<ov::op::v1::Reshape,
-                              ov::op::v1::Transpose,
-                              ov::op::v0::Squeeze,
-                              ov::op::v0::Unsqueeze,
-                              ov::op::v1::Split,
-                              ov::op::v1::VariadicSplit>(other.get_node())) {
-        other = other.get_node()->input_value(0);
-    }
-    const auto source = other.get_node_shared_ptr();
+    const auto source = skip_data_movement(eltwise->input_value(1 - input.get_index())).get_node_shared_ptr();
     if (const auto fake_quantize = ov::as_type_ptr<ov::op::v0::FakeQuantize>(source)) {
         // LPT decomposes a FakeQuantize into a dequantization only with constant ranges and supported levels.
         return ov::pass::low_precision::NetworkHelper::isQuantizeSupported(fake_quantize);
     }
     return ov::is_type<ov::op::v0::Constant>(source) ||
            !ov::pass::low_precision::NetworkHelper::getDequantization(source, default_precisions, 0, true).empty();
+}
+
+// ConcatTransformation moves the dequantization below a Concat only if every input has a dequantization of low
+// precision data. True if each input of the Concat other than `input` has one, or comes from a FakeQuantize that LPT
+// decomposes into one, also through data movement ops or a split.
+bool other_concat_inputs_quantized(const ov::Input<ov::Node>& input, const ov::element::TypeVector& default_precisions) {
+    const auto* concat = input.get_node();
+    for (size_t i = 0; i < concat->get_input_size(); ++i) {
+        if (i == input.get_index()) {
+            continue;
+        }
+        const auto source = skip_data_movement(concat->input_value(i)).get_node_shared_ptr();
+        if (const auto fake_quantize = ov::as_type_ptr<ov::op::v0::FakeQuantize>(source)) {
+            if (!ov::pass::low_precision::NetworkHelper::isQuantizeSupported(fake_quantize)) {
+                return false;
+            }
+            continue;
+        }
+        const auto dequantization = ov::pass::low_precision::NetworkHelper::getDequantization(source, default_precisions, 0, true);
+        if (dequantization.empty() || !dequantization.isLowPrecision()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
@@ -769,6 +798,28 @@ bool carries_dequantization(const ov::Input<ov::Node>& input, const ov::element:
 // Typical case: the QKV VariadicSplit of a transformer block, whose outputs feed
 // bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
 bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split, const ov::element::TypeVector& default_precisions) {
+    // A layer with quantized weights.
+    const auto quantized_layer = [](const ov::Input<ov::Node>& input) {
+        return ov::is_type_any_of<ov::op::v0::MatMul,
+                                  ov::op::v1::Convolution,
+                                  ov::op::v1::GroupConvolution,
+                                  ov::op::v1::ConvolutionBackpropData,
+                                  ov::op::v1::GroupConvolutionBackpropData>(input.get_node());
+    };
+    // Data movement ops LPT propagates the dequantization further through, so a consumer behind them is
+    // still reachable.
+    const auto moves_data = [](const ov::Input<ov::Node>& input) {
+        return ov::is_type_any_of<ov::op::v0::Concat, ov::op::v1::Reshape, ov::op::v1::Transpose, ov::op::v0::Squeeze, ov::op::v0::Unsqueeze>(input.get_node());
+    };
+    if (reaches_absorbing_input(*split, quantized_layer, moves_data)) {
+        return true;
+    }
+
+    // A FakeQuantize, which requantizes the data: LPT folds the dequantization into it, or the plugin
+    // fuses both into one kernel, and both only with constant ranges. Also behind Add/Multiply which LPT
+    // carries the dequantization through, such as a residual Add or a gate Multiply. Data movement ops behind
+    // them are not followed, so the typical case above keeps the dequantization above the split also with a
+    // quantized attention input.
     const auto fake_quantize_data = [](const ov::Input<ov::Node>& input) {
         const auto fake_quantize = ov::as_type_ptr<ov::op::v0::FakeQuantize>(input.get_node()->shared_from_this());
         return fake_quantize && input.get_index() == 0 && ov::pass::low_precision::QuantizationDetails::outputLayoutIsSupported(fake_quantize);
@@ -776,28 +827,16 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
     const auto carries = [&default_precisions](const ov::Input<ov::Node>& input) {
         return carries_dequantization(input, default_precisions);
     };
-    const auto absorbs = [&](const ov::Input<ov::Node>& input) {
-        // A layer with quantized weights.
-        if (ov::is_type_any_of<ov::op::v0::MatMul,
-                               ov::op::v1::Convolution,
-                               ov::op::v1::GroupConvolution,
-                               ov::op::v1::ConvolutionBackpropData,
-                               ov::op::v1::GroupConvolutionBackpropData>(input.get_node())) {
-            return true;
-        }
-        // A FakeQuantize, which requantizes the data: LPT folds the dequantization into it, or the plugin
-        // fuses both into one kernel, and both only with constant ranges. Also behind Add/Multiply which LPT
-        // carries the dequantization through, such as a residual Add or a gate Multiply. Data movement ops behind
-        // them are not followed, so the typical case above keeps the dequantization above the split also with a
-        // quantized attention input.
+    const auto requantizes = [&](const ov::Input<ov::Node>& input) {
         return fake_quantize_data(input) || (carries(input) && reaches_absorbing_input(*input.get_node(), fake_quantize_data, carries));
     };
-    // Data movement ops LPT propagates the dequantization further through, so a consumer behind them is
-    // still reachable.
-    const auto moves_data = [](const ov::Input<ov::Node>& input) {
-        return ov::is_type_any_of<ov::op::v0::Concat, ov::op::v1::Reshape, ov::op::v1::Transpose, ov::op::v0::Squeeze, ov::op::v0::Unsqueeze>(input.get_node());
+    // The dequantization reaches such a FakeQuantize behind a Concat only if ConcatTransformation moves it below the
+    // Concat. MoveFakeQuantize, which runs before this callback, leaves a FakeQuantize behind a Concat that has other
+    // consumers.
+    const auto moves_dequantization = [&](const ov::Input<ov::Node>& input) {
+        return moves_data(input) && (!ov::is_type<ov::op::v0::Concat>(input.get_node()) || other_concat_inputs_quantized(input, default_precisions));
     };
-    return reaches_absorbing_input(*split, absorbs, moves_data);
+    return reaches_absorbing_input(*split, requantizes, moves_dequantization);
 }
 
 // 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 activations, so it is decomposed into MatMuls for
