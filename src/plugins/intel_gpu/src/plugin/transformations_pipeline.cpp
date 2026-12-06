@@ -696,11 +696,14 @@ bool is_hybrid_linear_attention_model(const ov::Model& model) {
 
 // Breadth-first search from the outputs of `start` through the nodes whose input `traverses` accepts,
 // over at most 32 distinct nodes: true if `absorbs` accepts an input through which a node is reached.
+// Both predicates depend on the input, so a node is checked through every input it is reached through,
+// and its users are pushed once, through the first input that `traverses` accepts.
 template <typename Absorbs, typename Traverses>
 bool reaches_absorbing_input(const ov::Node& start, const Absorbs& absorbs, const Traverses& traverses) {
     constexpr size_t max_visited = 32;
     std::deque<ov::Input<ov::Node>> queue;
     std::unordered_set<const ov::Node*> visited;
+    std::unordered_set<const ov::Node*> expanded;
     const auto push_users = [&queue](const ov::Node& node) {
         for (const auto& output : node.outputs()) {
             for (const auto& input : output.get_target_inputs()) {
@@ -710,14 +713,20 @@ bool reaches_absorbing_input(const ov::Node& start, const Absorbs& absorbs, cons
     };
 
     push_users(start);
-    while (!queue.empty() && visited.size() < max_visited) {
+    while (!queue.empty()) {
         const auto input = queue.front();
         queue.pop_front();
+        const auto* node = input.get_node();
+        // Once the budget is spent, only the nodes visited before are checked through their other inputs.
+        if (visited.size() >= max_visited && visited.count(node) == 0) {
+            continue;
+        }
+        visited.insert(node);
         if (absorbs(input)) {
             return true;
         }
-        if (visited.insert(input.get_node()).second && traverses(input)) {
-            push_users(*input.get_node());
+        if (traverses(input) && expanded.insert(node).second) {
+            push_users(*node);
         }
     }
     return false;
