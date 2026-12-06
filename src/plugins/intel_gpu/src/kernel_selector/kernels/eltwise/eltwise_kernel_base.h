@@ -105,7 +105,10 @@ public:
 protected:
     bool Validate(const Params& p) const override;
     virtual JitConstants GetJitConstants(const eltwise_params& params) const;
-    virtual JitConstants GetOperationsJitConstants(const eltwise_params& params, bool useVload8, size_t blockSize = 1) const;
+    virtual JitConstants GetOperationsJitConstants(const eltwise_params& params,
+                                                   bool useVload8,
+                                                   size_t blockSize = 1,
+                                                   const std::string& name_suffix = "") const;
     virtual JitConstants MakeLoadJitConstants(const eltwise_params& params, bool useVload8) const;
     virtual std::string GetVload8InputIndex(const eltwise_params& params, size_t input_idx) const;
     virtual JitConstants MakeIndexJitConstants(const eltwise_params& params, bool useVload8) const;
