@@ -3145,4 +3145,25 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
     OV_EXPECT_THROW_HAS_SUBSTRING(res.eval(), ov::AssertFailure, "[NPU] ORC weight offset/size out of range");
 }
 
+TEST(SerializationTest, MmapWeights_releases_provider_handle) {
+    // FileHandleProvider hands over handle ownership to mmap_weights().
+    const std::vector<uint8_t> file_bytes(64, 0x5Au);
+    const ScopedFile weights_file = write_binary_file("handle_provider", file_bytes);
+
+    ov::FileHandle last_handle{};
+    const ov::FileHandleProvider provider = [&] {
+        last_handle = ov::test::utils::open_ro_file(weights_file.path);
+        return last_handle;
+    };
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        {
+            auto mapped = ov::npuw::s11n::mmap_weights(provider);
+            ASSERT_NE(mapped, nullptr);
+            ASSERT_EQ(mapped->size(), file_bytes.size());
+        }
+        EXPECT_FALSE(ov::test::utils::is_file_handle_open(last_handle)) << "cycle " << cycle;
+    }
+}
+
 // TODO: add tests on CompiledModel and LLMCompiledModel once tests have access to any model to test on
