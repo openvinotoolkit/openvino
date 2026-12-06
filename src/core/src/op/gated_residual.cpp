@@ -53,6 +53,9 @@ static bool is_compressed_weight_type(const ov::element::Type& t) {
 }  // namespace gated_residual_detail
 
 std::optional<GatedResidual::ReadLayout> GatedResidual::get_read_layout() const {
+    if (m_config.kind != Kind::GATED) {
+        return std::nullopt;
+    }
     return gated_residual_detail::read_layout(get_input_size(), m_config.produce_write_gate);
 }
 
@@ -73,6 +76,12 @@ bool GatedResidual::visit_attributes(ov::AttributeVisitor& visitor) {
     visitor.on_attribute("lowrank", m_config.lowrank);
     visitor.on_attribute("epsilon", m_config.epsilon);
     visitor.on_attribute("produce_write_gate", m_config.produce_write_gate);
+    // An IR without "kind" reads as GATED; the MANIFOLD attributes are only written for that kind.
+    visitor.on_attribute("kind", m_config.kind);
+    if (m_config.kind == Kind::MANIFOLD) {
+        visitor.on_attribute("sinkhorn_iterations", m_config.sinkhorn_iterations);
+        visitor.on_attribute("mix_eps", m_config.mix_eps);
+    }
     return true;
 }
 
@@ -86,6 +95,11 @@ void GatedResidual::validate_and_infer_types() {
                           ov::util::contains(std::array{Mode::READ, Mode::WRITE, Mode::FINAL_MIX}, m_config.mode),
                           "GatedResidual got an unknown mode: ",
                           static_cast<int>(m_config.mode));
+
+    NODE_VALIDATION_CHECK(this,
+                          ov::util::contains(std::array{Kind::GATED, Kind::MANIFOLD}, m_config.kind),
+                          "GatedResidual got an unknown kind: ",
+                          static_cast<int>(m_config.kind));
 
     NODE_VALIDATION_CHECK(this, m_config.hc_count > 0, "GatedResidual requires a positive branch count C.");
     NODE_VALIDATION_CHECK(this, m_config.hidden_size > 0, "GatedResidual requires a positive hidden size D.");
@@ -106,6 +120,11 @@ void GatedResidual::validate_and_infer_types() {
                           out_et.is_dynamic() || out_et.is_real(),
                           "GatedResidual residual must have a floating-point element type, got ",
                           out_et);
+
+    if (m_config.kind == Kind::MANIFOLD) {
+        validate_manifold();
+        return;
+    }
 
     if (m_config.mode == Mode::WRITE) {
         NODE_VALIDATION_CHECK(this, input_size == 3, "GatedResidual (WRITE) expects 3 inputs, got ", input_size);
@@ -189,6 +208,31 @@ void GatedResidual::validate_and_infer_types() {
     }
 }
 
+void GatedResidual::validate_manifold() {
+    const auto input_size = get_input_size();
+    NODE_VALIDATION_CHECK(this,
+                          m_config.mode == Mode::WRITE,
+                          "GatedResidual (MANIFOLD) supports the WRITE mode only, got mode ",
+                          static_cast<int>(m_config.mode));
+    NODE_VALIDATION_CHECK(this, m_config.lowrank == 0, "GatedResidual (MANIFOLD) has no low rank; L must be 0.");
+    NODE_VALIDATION_CHECK(this,
+                          m_config.sinkhorn_iterations > 0,
+                          "GatedResidual (MANIFOLD) requires at least one Sinkhorn iteration.");
+
+    NODE_VALIDATION_CHECK(this,
+                          input_size == 4,
+                          "GatedResidual (MANIFOLD WRITE) expects 4 inputs (residual, Y, post, comb), got ",
+                          input_size);
+    auto merged_et = get_input_element_type(0);
+    for (size_t i = 1; i < input_size; ++i) {
+        NODE_VALIDATION_CHECK(this,
+                              ov::element::Type::merge(merged_et, merged_et, get_input_element_type(i)),
+                              "GatedResidual (MANIFOLD WRITE) inputs must share the residual element type.");
+    }
+    const auto output_shapes = shape_infer(this, ov::util::get_node_input_partial_shapes(*this));
+    set_output_type(0, merged_et, output_shapes[0]);
+}
+
 std::shared_ptr<Node> GatedResidual::clone_with_new_inputs(const ov::OutputVector& new_args) const {
     OV_OP_SCOPE(internal_GatedResidual_clone_with_new_inputs);
     check_new_args_count(this, new_args);
@@ -211,6 +255,21 @@ OPENVINO_API EnumNames<ov::op::internal::GatedResidual::Mode>& EnumNames<ov::op:
             {"read", ov::op::internal::GatedResidual::Mode::READ},
             {"write", ov::op::internal::GatedResidual::Mode::WRITE},
             {"final_mix", ov::op::internal::GatedResidual::Mode::FINAL_MIX},
+        });
+    return enum_names;
+}
+
+std::ostream& operator<<(std::ostream& s, const ov::op::internal::GatedResidual::Kind& kind) {
+    return s << as_string(kind);
+}
+
+template <>
+OPENVINO_API EnumNames<ov::op::internal::GatedResidual::Kind>& EnumNames<ov::op::internal::GatedResidual::Kind>::get() {
+    static auto enum_names = EnumNames<ov::op::internal::GatedResidual::Kind>(
+        "ov::op::internal::GatedResidual::Kind",
+        {
+            {"gated", ov::op::internal::GatedResidual::Kind::GATED},
+            {"manifold", ov::op::internal::GatedResidual::Kind::MANIFOLD},
         });
     return enum_names;
 }

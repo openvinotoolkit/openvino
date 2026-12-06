@@ -24,7 +24,7 @@ TEST(attributes, gated_residual_read_default_attrs) {
     NodeBuilder builder(op, {residual, norm_weight, w_down, w_up});
     auto g_op = ov::as_type_ptr<op::internal::GatedResidual>(builder.create());
 
-    constexpr auto expected_attr_count = 6;
+    constexpr auto expected_attr_count = 7;  // with kind
     EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
 
     EXPECT_EQ(g_op->get_config().mode, op->get_config().mode);
@@ -55,7 +55,7 @@ TEST(attributes, gated_residual_read_compressed_weights_attrs) {
     NodeBuilder builder(op, args);
     auto g_op = ov::as_type_ptr<op::internal::GatedResidual>(builder.create());
 
-    constexpr auto expected_attr_count = 6;
+    constexpr auto expected_attr_count = 7;  // with kind
     EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
 
     const auto layout = g_op->get_read_layout();
@@ -77,7 +77,7 @@ TEST(attributes, gated_residual_write_non_default_attrs) {
     NodeBuilder builder(op, {residual, sublayer_y, write_gate});
     auto g_op = ov::as_type_ptr<op::internal::GatedResidual>(builder.create());
 
-    constexpr auto expected_attr_count = 6;
+    constexpr auto expected_attr_count = 7;  // with kind
     EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
 
     EXPECT_EQ(g_op->get_config().mode, op::internal::GatedResidual::Mode::WRITE);
@@ -93,6 +93,34 @@ TEST(attributes, gated_residual_write_non_default_attrs) {
     EXPECT_EQ(g_op->get_config().lowrank, op->get_config().lowrank);
     EXPECT_FLOAT_EQ(g_op->get_config().epsilon, op->get_config().epsilon);
     EXPECT_EQ(g_op->get_config().produce_write_gate, op->get_config().produce_write_gate);
+}
+
+TEST(attributes, gated_residual_manifold_write_attrs) {
+    NodeBuilder::opset().insert<op::internal::GatedResidual>();
+    const auto residual = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 3, 16});
+    const auto sublayer_y = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 3, 4});
+    const auto post = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 3, 4});
+    const auto comb = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{2, 3, 4, 4});
+
+    op::internal::GatedResidual::Config config{op::internal::GatedResidual::Mode::WRITE, 4, 4, 0, 1e-6F, false};
+    config.kind = op::internal::GatedResidual::Kind::MANIFOLD;
+    config.sinkhorn_iterations = 7;
+    config.mix_eps = 1e-5F;
+    const auto op =
+        std::make_shared<op::internal::GatedResidual>(OutputVector{residual, sublayer_y, post, comb}, config);
+
+    NodeBuilder builder(op, {residual, sublayer_y, post, comb});
+    auto g_op = ov::as_type_ptr<op::internal::GatedResidual>(builder.create());
+
+    constexpr auto expected_attr_count = 9;  // with kind, sinkhorn_iterations and mix_eps
+    EXPECT_EQ(builder.get_value_map_size(), expected_attr_count);
+
+    EXPECT_EQ(g_op->get_config().kind, op::internal::GatedResidual::Kind::MANIFOLD);
+    EXPECT_EQ(g_op->get_config().mode, op::internal::GatedResidual::Mode::WRITE);
+    EXPECT_EQ(g_op->get_config().hc_count, 4U);
+    EXPECT_EQ(g_op->get_config().hidden_size, 4U);
+    EXPECT_EQ(g_op->get_config().sinkhorn_iterations, 7U);
+    EXPECT_FLOAT_EQ(g_op->get_config().mix_eps, 1e-5F);
 }
 
 }  // namespace ov::test
