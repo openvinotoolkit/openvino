@@ -66,4 +66,30 @@ private:
     InputLayout m_inputLayout;
 };
 
+class Oc1DotKernel : public Xbyak_aarch64::CodeGenerator {
+public:
+    static constexpr size_t mr = 4;
+
+    Oc1DotKernel(size_t channels, bool unsignedInput, bool useI8mm);
+
+    // Processes count4 * 4 consecutive output pixels directly from 3 NHWC input rows.
+    // Any row pointer may be nullptr when that vertical tap lies in padding; caller adjusts correction accordingly.
+    void operator()(const int8_t* row0,
+                    const int8_t* row1,
+                    const int8_t* row2,
+                    const int8_t* weights,
+                    float* dst,
+                    size_t count4,
+                    int32_t correction,
+                    float scale,
+                    float bias) const;
+
+    [[nodiscard]] bool usesI8mm() const {
+        return m_useI8mm;
+    }
+
+private:
+    bool m_useI8mm;
+};
+
 }  // namespace ov::intel_cpu::aarch64
