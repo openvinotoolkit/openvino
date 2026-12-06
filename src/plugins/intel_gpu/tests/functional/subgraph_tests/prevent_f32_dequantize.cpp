@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
@@ -86,12 +88,14 @@ bool has_original_name(const std::shared_ptr<ov::Node>& node, const std::string&
     return false;
 }
 
+// An empty layer_type or original_name matches any.
 std::vector<std::shared_ptr<ov::Node>> find_runtime_nodes(const std::shared_ptr<const ov::Model>& model,
                                                           const std::string& layer_type,
                                                           const std::string& original_name = {}) {
     std::vector<std::shared_ptr<ov::Node>> nodes;
     for (const auto& node : model->get_ordered_ops()) {
-        if (runtime_info(node, ov::exec_model_info::LAYER_TYPE) == layer_type && (original_name.empty() || has_original_name(node, original_name))) {
+        if ((layer_type.empty() || runtime_info(node, ov::exec_model_info::LAYER_TYPE) == layer_type) &&
+            (original_name.empty() || has_original_name(node, original_name))) {
             nodes.push_back(node);
         }
     }
@@ -124,11 +128,16 @@ std::string describe_runtime_model(const std::shared_ptr<const ov::Model>& model
     return description.str();
 }
 
-std::shared_ptr<ov::Node> make_quantized_input(const ov::Shape& shape, const std::string& name, ov::ParameterVector& parameters) {
-    const auto type = ov::element::f16;
-    auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
+std::shared_ptr<ov::Node> make_input(const ov::Shape& shape, const std::string& name, ov::ParameterVector& parameters) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
     input->set_friendly_name(name);
     parameters.push_back(input);
+    return input;
+}
+
+std::shared_ptr<ov::Node> make_quantized_input(const ov::Shape& shape, const std::string& name, ov::ParameterVector& parameters) {
+    const auto type = ov::element::f16;
+    auto input = make_input(shape, name, parameters);
     // The quantization step (1/128) and both endpoints are exactly representable in f16.
     auto fq = ov::test::utils::make_fake_quantize(input, type, 256ul, {}, {0.0f}, {255.0f / 128}, {0.0f}, {255.0f / 128});
     fq->set_friendly_name(name + "_fq");
@@ -322,12 +331,26 @@ protected:
         FakeQuantize,          // Requantizing FakeQuantize, as in the GLU of gMixer.
         AddFakeQuantize,       // Add(residual) -> FakeQuantize, as in DPN.
         MultiplyFakeQuantize,  // Multiply(gate) -> FakeQuantize, as in the gating unit of gMLP.
+        // For the following consumers, the dequantization stays above the split.
+        // Multiply(unquantized activation) -> FakeQuantize: LPT can't carry the dequantization through the Multiply,
+        // as through the gate Multiply behind a fused gate_up MatMul.
+        UnquantizedMultiplyFakeQuantize,
+        // Add(bias) -> MatMul(activation): the MatMul has no quantized weights, as the attention MatMul behind the
+        // bias Add of a QKV split.
+        AddMatMul,
+        // Add(bias) -> Reshape -> FakeQuantize: the search doesn't follow data movement ops behind an Add, which lead
+        // to the attention behind the bias Add of a QKV split. Here the attention input is quantized.
+        AddReshapeFakeQuantize,
+        // The split output is the output_high of a FakeQuantize: only the data input of a FakeQuantize absorbs it.
+        FakeQuantizeRange,
     };
 
-    void set_up_model(Consumer consumer_type, size_t concat_count, ov::element::Type expected_split_type) {
+    // With join_split_outputs, Concat(out1, out0) feeds the Concat chain instead of out0, so both split outputs reach it.
+    void set_up_model(Consumer consumer_type, size_t concat_count, ov::element::Type expected_split_type, bool join_split_outputs = false) {
         PreventF32DequantizeTestBase::SetUp();
         consumer = consumer_type;
         split_type = expected_split_type;
+        joined = join_split_outputs;
         const auto type = ov::element::f16;
         ov::ParameterVector parameters;
         auto fq = make_quantized_input({1, 64}, "source", parameters);
@@ -338,6 +361,13 @@ protected:
 
         ov::Output<ov::Node> branch0 = split->output(0);
         ov::Shape current_shape{1, 32};
+        if (joined) {
+            // The swapped order keeps passes such as EliminateSplitConcat from removing the Concat and the split.
+            auto join = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{split->output(1), split->output(0)}, 1);
+            join->set_friendly_name("join_concat");
+            branch0 = join->output(0);
+            current_shape[1] = 64;
+        }
         for (size_t i = 0; i < concat_count; ++i) {
             // Alternating axes prevent CommonOptimizations from flattening the Concat chain.
             const auto concat_axis = i % 2;
@@ -361,8 +391,26 @@ protected:
             auto add = std::make_shared<ov::op::v1::Add>(branch0, bias);
             add->set_friendly_name("branch0_add");
             branch0 = add->output(0);
+        } else if (consumer == Consumer::AddMatMul) {
+            auto bias = ov::op::v0::Constant::create(type, ov::Shape{}, {1.0f});
+            auto add = std::make_shared<ov::op::v1::Add>(branch0, bias);
+            add->set_friendly_name("branch0_add");
+            auto selection = make_input({current_shape[1], 16}, "selection", parameters);
+            auto matmul = std::make_shared<ov::op::v0::MatMul>(add, selection);
+            matmul->set_friendly_name("branch0_matmul");
+            branch0 = matmul->output(0);
+        } else if (consumer == Consumer::FakeQuantizeRange) {
+            // With 2 levels, the input range [0, 1] and the output range [0, split output], 0/1 data selects 0 or
+            // the split output, exactly.
+            auto data = make_input(current_shape, "fq_data", parameters);
+            auto zero = ov::op::v0::Constant::create(type, ov::Shape{}, {0.0f});
+            auto one = ov::op::v0::Constant::create(type, ov::Shape{}, {1.0f});
+            auto range_fq = std::make_shared<ov::op::v0::FakeQuantize>(data, zero, one, zero, branch0, 2);
+            range_fq->set_friendly_name("branch0_range_fq");
+            branch0 = range_fq->output(0);
         } else {
-            // LPT carries the dequantization through Add and Multiply into the FakeQuantize.
+            // For FakeQuantize, AddFakeQuantize and MultiplyFakeQuantize, LPT carries the dequantization through
+            // the Add or Multiply into the FakeQuantize.
             if (consumer == Consumer::AddFakeQuantize) {
                 auto residual = make_quantized_input(current_shape, "residual", parameters);
                 auto add = std::make_shared<ov::op::v1::Add>(branch0, residual);
@@ -373,6 +421,20 @@ protected:
                 auto multiply = std::make_shared<ov::op::v1::Multiply>(branch0, gate);
                 multiply->set_friendly_name("branch0_multiply");
                 branch0 = multiply->output(0);
+            } else if (consumer == Consumer::UnquantizedMultiplyFakeQuantize) {
+                auto multiplier = make_input(current_shape, "multiplier", parameters);
+                auto multiply = std::make_shared<ov::op::v1::Multiply>(branch0, multiplier);
+                multiply->set_friendly_name("branch0_multiply");
+                branch0 = multiply->output(0);
+            } else if (consumer == Consumer::AddReshapeFakeQuantize) {
+                auto bias = ov::op::v0::Constant::create(type, ov::Shape{}, {0.5f});
+                auto add = std::make_shared<ov::op::v1::Add>(branch0, bias);
+                add->set_friendly_name("branch0_add");
+                // [1, 32] -> [1, 4, 8]: the heads of the attention input.
+                auto target_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 4, -1});
+                auto reshape = std::make_shared<ov::op::v1::Reshape>(add, target_shape, true);
+                reshape->set_friendly_name("branch0_reshape");
+                branch0 = reshape->output(0);
             }
             // The grid of the quantized inputs: data on the 1/128 grid stays on it or is clamped, so the
             // requantization never rounds and the comparison with the reference is exact.
@@ -381,7 +443,7 @@ protected:
             branch0 = fq->output(0);
         }
 
-        // This non-absorbing branch consumes visits in the split callback's BFS budget: the Add, and its Result.
+        // This non-absorbing branch consumes one visit in the split callback's BFS budget.
         auto bias = ov::op::v0::Constant::create(type, ov::Shape{}, {2.0f});
         auto branch1 = std::make_shared<ov::op::v1::Add>(split->output(1), bias);
         branch1->set_friendly_name("branch1_add");
@@ -390,8 +452,39 @@ protected:
         function = std::make_shared<ov::Model>(ov::ResultVector{result0, result1}, parameters, "PreventF32DequantizeSplit");
     }
 
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        PreventF32DequantizeTestBase::generate_inputs(target_input_static_shapes);
+        for (auto& [parameter, tensor] : inputs) {
+            const auto& name = parameter->get_friendly_name();
+            auto* data = tensor.data<ov::float16>();
+            if (name == "gate" || name == "multiplier" || name == "fq_data") {
+                // A 0/1 factor keeps the products on the 1/128 grid of the FakeQuantize. Other factors put products
+                // between grid points, some near a rounding boundary, where the f16 reference and the GPU can round
+                // to different quantization steps.
+                for (size_t i = 0; i < tensor.get_size(); ++i) {
+                    data[i] = ov::float16(static_cast<float>(i % 2));
+                }
+            } else if (name == "selection") {
+                // Output column c selects row 2c, so each MatMul output is one input element, exact in any
+                // precision and order of accumulation.
+                const auto& shape = tensor.get_shape();
+                for (size_t row = 0; row < shape[0]; ++row) {
+                    for (size_t column = 0; column < shape[1]; ++column) {
+                        data[row * shape[1] + column] = ov::float16(row == 2 * column ? 1.0f : 0.0f);
+                    }
+                }
+            }
+        }
+    }
+
     void validate() override {
+        // The runtime graph is checked first, so that a split in the wrong precision is reported as such, also
+        // when the comparison with the reference fails too (an f16 MatMul in place of a u8 one).
+        check_runtime_model();
         ov::test::SubgraphBaseStaticTest::validate();
+    }
+
+    void check_runtime_model() {
         const auto runtime_model = compiledModel.get_runtime_model();
         ASSERT_NE(runtime_model, nullptr);
         SCOPED_TRACE(describe_runtime_model(runtime_model));
@@ -413,6 +506,19 @@ protected:
             EXPECT_EQ(crop->get_input_element_type(0), split_type);
             EXPECT_EQ(crop->get_output_element_type(0), split_type);
         }
+        const auto reads_split = [&crops](const ov::Output<ov::Node>& input) {
+            return std::find(crops.begin(), crops.end(), input.get_node_shared_ptr()) != crops.end();
+        };
+
+        if (joined) {
+            // Both split outputs still reach the join.
+            const auto join = find_runtime_node(runtime_model, "Concat", "join_concat");
+            ASSERT_NE(join, nullptr);
+            const auto inputs = join->input_values();
+            ASSERT_EQ(inputs.size(), 2u);
+            EXPECT_TRUE(std::all_of(inputs.begin(), inputs.end(), reads_split));
+            EXPECT_NE(inputs[0].get_node(), inputs[1].get_node());
+        }
 
         if (consumer == Consumer::MatMul) {
             const auto matmul = find_runtime_node(runtime_model, "FullyConnected", "matmul");
@@ -420,11 +526,28 @@ protected:
             ASSERT_GE(matmul->get_input_size(), 1u);
             EXPECT_EQ(matmul->get_input_element_type(0), split_type);
         }
+
+        if (consumer == Consumer::FakeQuantize || consumer == Consumer::AddFakeQuantize || consumer == Consumer::MultiplyFakeQuantize) {
+            // The moved dequantization doesn't run as a node of its own: the node that runs branch0_fq, with the Add
+            // or Multiply in front of it fused into it, reads the split output in u8.
+            std::vector<std::shared_ptr<ov::Node>> requantizations;
+            for (const auto& node : find_runtime_nodes(runtime_model, "", "branch0_fq")) {
+                if (!ov::is_type<ov::op::v0::Result>(node)) {
+                    requantizations.push_back(node);
+                }
+            }
+            ASSERT_EQ(requantizations.size(), 1u);
+            const auto inputs = requantizations.front()->input_values();
+            const auto split_output = std::find_if(inputs.begin(), inputs.end(), reads_split);
+            ASSERT_NE(split_output, inputs.end());
+            EXPECT_EQ(split_output->get_element_type(), ov::element::u8);
+        }
     }
 
 private:
     Consumer consumer = Consumer::Add;
     ov::element::Type split_type = ov::element::dynamic;
+    bool joined = false;
 };
 
 class PreventF32DequantizeVariadicSplitNoAbsorbingConsumer : public PreventF32DequantizeVariadicSplitBase {
@@ -476,32 +599,62 @@ protected:
     void SetUp() override {
         set_up_model(Consumer::MultiplyFakeQuantize, 0, ov::element::u8);
     }
-
-    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
-        PreventF32DequantizeVariadicSplitBase::generate_inputs(target_input_static_shapes);
-        // A 0/1 gate keeps the products on the 1/128 grid of the FakeQuantize. Other gate values put products
-        // between grid points, some near a rounding boundary, where the f16 reference and the GPU can round
-        // to different quantization steps.
-        for (auto& [parameter, tensor] : inputs) {
-            if (parameter->get_friendly_name() == "gate") {
-                auto* data = tensor.data<ov::float16>();
-                for (size_t i = 0; i < tensor.get_size(); ++i) {
-                    data[i] = ov::float16(static_cast<float>(i % 2));
-                }
-            }
-        }
-    }
 };
 
 TEST_F(PreventF32DequantizeVariadicSplitWithMultiplyFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithMultiplyFakeQuantize) {
     run();
 }
 
+class PreventF32DequantizeVariadicSplitWithUnquantizedMultiplyFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::UnquantizedMultiplyFakeQuantize, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithUnquantizedMultiplyFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithUnquantizedMultiplyFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithAddMatMulConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::AddMatMul, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithAddMatMulConsumer, smoke_GPU_VariadicSplitWithAddMatMul) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithAddReshapeFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::AddReshapeFakeQuantize, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithAddReshapeFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithAddReshapeFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithFakeQuantizeRangeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::FakeQuantizeRange, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithFakeQuantizeRangeConsumer, smoke_GPU_VariadicSplitWithFakeQuantizeRange) {
+    run();
+}
+
 class PreventF32DequantizeVariadicSplitWithinBudget : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        // 29 Concats + the other branch's Add and Result + MatMul fit exactly in the 32-visit budget.
-        set_up_model(Consumer::MatMul, 29, ov::element::u8);
+        // 30 Concats + the other branch's Add + MatMul fit exactly in the 32-visit budget.
+        // The Add's Result costs no visit: the search doesn't traverse an Add.
+        set_up_model(Consumer::MatMul, 30, ov::element::u8);
     }
 };
 
@@ -509,11 +662,26 @@ TEST_F(PreventF32DequantizeVariadicSplitWithinBudget, smoke_GPU_VariadicSplitWit
     run();
 }
 
+class PreventF32DequantizeVariadicSplitJoinedOutputsWithinBudget : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        // Both split outputs reach the join Concat. A node costs one visit of the 32-visit budget, however many
+        // inputs it is reached through: the join, the other branch's Add and 20 Concats are 22 visits, and the
+        // MatMul is visit 23. If a node cost one visit per path, the join and the 20 Concats behind it would cost
+        // two each, and the MatMul would be visit 2 * 21 + 1 + 1 = 44, beyond the budget.
+        set_up_model(Consumer::MatMul, 20, ov::element::u8, true);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitJoinedOutputsWithinBudget, smoke_GPU_VariadicSplitJoinedOutputsWithinBudget) {
+    run();
+}
+
 class PreventF32DequantizeVariadicSplitBudgetExhaustion : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
-        // 30 Concats + the other branch's Add and Result exhaust the budget before MatMul is visited.
-        set_up_model(Consumer::MatMul, 30, ov::element::f16);
+        // 31 Concats + the other branch's Add exhaust the budget before MatMul is visited.
+        set_up_model(Consumer::MatMul, 31, ov::element::f16);
         // When the budget is exhausted, MatMul executes in FP16 without quantization.
         // Summing 47 FP16 products accumulates minor ULP differences (~0.26% / 4 ULPs)
         // between CPU reference (accumulated in FP32) and discrete GPU (accumulated in FP16).
