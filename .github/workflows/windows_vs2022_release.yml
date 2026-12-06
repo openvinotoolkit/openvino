@@ -109,8 +109,11 @@ jobs:
       GTEST_TOTAL_SHARDS: '1'
       GTEST_SHARD_INDEX: ${{ matrix.shard }}
       NEO_CACHE_PERSISTENT: '1'
-      NEO_CACHE_MAX_SIZE: 16106127360 # 15GB
+      NEO_CACHE_MAX_SIZE: '10737418240' # 10 GB
       NEO_CACHE_STATS: '1'
+      PARALLEL_TEST_SCRIPT: "${{ github.workspace }}\\install\\tests\\functional_test_utils\\layer_tests_summary\\run_parallel.py"
+      PARALLEL_TEST_CACHE: "${{ github.workspace }}\\install\\tests\\test_cache_gpu_func_ptl.lst"
+      TEST_RESULTS_DIR: "${{ github.workspace }}\\install\\tests\\gpu_func_tests"
     steps:
       - name: Download OpenVINO package
         uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
@@ -128,6 +131,16 @@ jobs:
         run: |
           Expand-Archive "${{ env.INSTALL_DIR }}\\openvino_package.zip" -DestinationPath "${{ env.INSTALL_DIR }}" -Force
           Expand-Archive "${{ env.INSTALL_TEST_DIR }}\\openvino_tests.zip" -DestinationPath "${{ env.INSTALL_DIR }}" -Force
+
+      - name: Setup Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install python dependencies for run_parallel.py
+        env:
+          PIP_CERT: ${{ env.REQUESTS_CA_BUNDLE }}
+        run: python -m pip install -r "$env:INSTALL_TEST_DIR\functional_test_utils\layer_tests_summary\requirements.txt"
 
       - name: Check NEO cache dir size
         run: |
@@ -151,12 +164,27 @@ jobs:
             Write-Host "NEO stats file not found: $statsFile"
           }
 
+      - name: Restore tests execution time
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PARALLEL_TEST_CACHE }}
+          key: ${{ runner.os }}-${{ runner.arch }}-tests-gpu-func-ptl-stamp-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-tests-gpu-func-ptl-stamp-
+              
       - name: Run GPU functional smoke tests
         run: |
           . "${{ env.INSTALL_DIR }}\\setupvars.ps1"
           & "${{ env.INSTALL_TEST_DIR }}\\ov_gpu_func_tests.exe" "--gtest_filter=*smoke*" "--gtest_output=xml:${{ env.INSTALL_TEST_DIR }}\\TEST-gpu-functional-${{ matrix.shard }}.xml"
-        timeout-minutes: 180
+        timeout-minutes: 240
 
+      - name: Save tests execution time
+        if: github.ref_name == 'master'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.PARALLEL_TEST_CACHE }}
+          key: ${{ runner.os }}-${{ runner.arch }}-tests-gpu-func-ptl-stamp-${{ github.sha }}
+          
       - name: Print NEO STATS file content
         if: always()
         run: |
