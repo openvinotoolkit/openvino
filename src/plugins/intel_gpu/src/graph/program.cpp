@@ -1951,17 +1951,16 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
     // Streamed constants are serialized from their host copies; the device slot only holds the module that ran last.
     OPENVINO_ASSERT(!_weight_streaming || _config.get_cache_mode() == ov::CacheMode::OPTIMIZE_SPEED,
                     "[GPU] A model with weight streaming can only be exported with CacheMode::OPTIMIZE_SPEED");
-    OPENVINO_ASSERT(!_weight_streaming || !_weight_streaming->file, "[GPU] A model that streams weights from a file cannot be exported");
     ob << nodes_map.size();
 
     for (const auto& node : nodes_map) {
         ob.setKernelImplParams(node.second->get_kernel_impl_params().get());
 
         if (_weight_streaming && node.second->is_type<data>()) {
-            const auto source = _weight_streaming->host_sources.find(node.first);
-            if (source != _weight_streaming->host_sources.end()) {
+            const auto& layout = node.second->as<data>().get_attached_memory().get_layout();
+            if (auto source = _weight_streaming->export_source(node.first, layout, get_engine())) {
                 auto& prim_mem = node.second->as<data>().typed_desc()->mem;
-                prim_mem = source->second;
+                prim_mem = source;
                 ob << true;
                 ob << node.second->desc;
                 prim_mem.reset();

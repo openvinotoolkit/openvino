@@ -109,14 +109,24 @@ struct state::file_source {
     };
 
     HANDLE handle = INVALID_HANDLE_VALUE;
-    std::vector<uint64_t> offsets;  // file offset of each unit
-    std::vector<size_t> sizes;      // bytes of each unit, padded to the sector alignment
+    // A read of `bytes` (sector multiple) at `offset` of `file` into the slot at `slot_offset`; at least `need` must arrive.
+    struct read_op {
+        HANDLE file;
+        uint64_t offset;
+        size_t slot_offset;
+        size_t bytes;
+        size_t need;
+    };
+    std::vector<std::vector<read_op>> reads;  // per unit
+    std::vector<size_t> sizes;                // bytes of each unit, padded to the sector alignment
     std::vector<std::vector<state::segment>> host_tier;  // per unit: pinned host copies, empty when the unit is in the file
     std::vector<memory::ptr> slots;
     std::vector<memory::ptr> staging;  // empty when the reads go straight into the slots
     stream::ptr copy_stream;
-    std::vector<std::vector<OVERLAPPED>> io;  // per slot, per chunk
+    std::vector<std::vector<OVERLAPPED>> io;  // per slot, per read
     std::vector<std::vector<HANDLE>> io_events;
+    char* export_buffer = nullptr;  // sector-aligned copy of one unit for export
+    size_t export_unit = SIZE_MAX;
 
     std::mutex mutex;
     std::condition_variable wake;
@@ -139,6 +149,9 @@ struct state::file_source {
             for (auto e : events) {
                 CloseHandle(e);
             }
+        }
+        if (export_buffer != nullptr) {
+            VirtualFree(export_buffer, 0, MEM_RELEASE);
         }
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
@@ -179,16 +192,14 @@ struct state::file_source {
             return true;
         }
         char* dst = target(j.slot);
-        const size_t bytes = sizes[j.unit];
-        for (size_t c = 0, offset = 0; offset < bytes; ++c, offset += chunk) {
-            auto& o = io[j.slot][c];
-            const uint64_t pos = offsets[j.unit] + offset;
+        const auto& ops = reads[j.unit];
+        for (size_t i = 0; i < ops.size(); ++i) {
+            auto& o = io[j.slot][i];
             o = {};
-            o.Offset = static_cast<DWORD>(pos);
-            o.OffsetHigh = static_cast<DWORD>(pos >> 32);
-            o.hEvent = io_events[j.slot][c];
-            const DWORD n = static_cast<DWORD>(std::min(chunk, bytes - offset));
-            if (!ReadFile(handle, dst + offset, n, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
+            o.Offset = static_cast<DWORD>(ops[i].offset);
+            o.OffsetHigh = static_cast<DWORD>(ops[i].offset >> 32);
+            o.hEvent = io_events[j.slot][i];
+            if (!ReadFile(ops[i].file, dst + ops[i].slot_offset, static_cast<DWORD>(ops[i].bytes), nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
                 error = "ReadFile error " + std::to_string(GetLastError());
                 return false;
             }
@@ -204,18 +215,54 @@ struct state::file_source {
             copy_stream->finish();
             return true;
         }
-        const size_t bytes = sizes[j.unit];
-        for (size_t c = 0, offset = 0; offset < bytes; ++c, offset += chunk) {
+        const auto& ops = reads[j.unit];
+        for (size_t i = 0; i < ops.size(); ++i) {
             DWORD got = 0;
-            if (!GetOverlappedResult(handle, &io[j.slot][c], &got, TRUE) || got != std::min(chunk, bytes - offset)) {
+            if (!GetOverlappedResult(ops[i].file, &io[j.slot][i], &got, TRUE) || got < ops[i].need) {
                 error = "read error " + std::to_string(GetLastError());
                 return false;
             }
         }
         if (!staging.empty()) {
-            slots[j.slot]->copy_from(*copy_stream, *staging[j.slot], 0, 0, bytes, true);
+            slots[j.slot]->copy_from(*copy_stream, *staging[j.slot], 0, 0, sizes[j.unit], true);
         }
         return true;
+    }
+
+    // Blocking read of a whole unit into `dst` (sector aligned, at least sizes[unit] bytes), independent of the reader.
+    void read_unit(size_t unit, char* dst) {
+        const auto& ops = reads[unit];
+        std::vector<OVERLAPPED> o(ops.size());
+        std::vector<HANDLE> events(ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            events[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            o[i].Offset = static_cast<DWORD>(ops[i].offset);
+            o[i].OffsetHigh = static_cast<DWORD>(ops[i].offset >> 32);
+            o[i].hEvent = events[i];
+            const bool started = ReadFile(ops[i].file, dst + ops[i].slot_offset, static_cast<DWORD>(ops[i].bytes), nullptr, &o[i]) ||
+                                 GetLastError() == ERROR_IO_PENDING;
+            OPENVINO_ASSERT(started, "[GPU] Weight streaming read failed: error ", GetLastError());
+        }
+        for (size_t i = 0; i < ops.size(); ++i) {
+            DWORD got = 0;
+            const bool ok = GetOverlappedResult(ops[i].file, &o[i], &got, TRUE) && got >= ops[i].need;
+            CloseHandle(events[i]);
+            OPENVINO_ASSERT(ok, "[GPU] Weight streaming read failed: error ", GetLastError());
+        }
+    }
+
+    // Bytes of one streamed constant, read from the file; the unit stays cached for the next constants of the same unit.
+    const char* exported_bytes(size_t unit, size_t offset) {
+        if (export_buffer == nullptr) {
+            const size_t largest = *std::max_element(sizes.begin(), sizes.end());
+            export_buffer = static_cast<char*>(VirtualAlloc(nullptr, largest, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            OPENVINO_ASSERT(export_buffer != nullptr, "[GPU] Weight streaming cannot allocate the export buffer");
+        }
+        if (export_unit != unit) {
+            read_unit(unit, export_buffer);
+            export_unit = unit;
+        }
+        return export_buffer + offset;
     }
 
     void run() {
@@ -294,26 +341,31 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     size_t host_bytes = 0;
     uint64_t position = 0;
     std::vector<size_t> file_units;
+    std::vector<uint64_t> file_offset(s.units.size());
+    // Host tier units are written too: an export reads every unit back from the file.
     for (size_t u = 0; u < s.units.size(); ++u) {
         auto& unit = s.units[u];
         const size_t bytes = (unit.bytes + sector - 1) / sector * sector;
         file->sizes.push_back(bytes);
+        file->host_tier.emplace_back();
         credit += host_share * unit.bytes;
         if (credit >= unit.bytes && host_bytes + unit.bytes <= host_budget) {
             credit -= unit.bytes;
             host_bytes += unit.bytes;
-            for (auto& segment : unit.segments) {
-                if (segment.host->get_allocation_type() != allocation_type::usm_host) {
-                    segment.host = materialize(p.get_engine(), p.get_stream(), *segment.host, allocation_type::usm_host);
-                }
+            for (const auto& segment : unit.segments) {
+                auto host = segment.host->get_allocation_type() == allocation_type::usm_host
+                                ? segment.host
+                                : materialize(p.get_engine(), p.get_stream(), *segment.host, allocation_type::usm_host);
+                file->host_tier.back().push_back({host, segment.offset});
             }
-            file->offsets.push_back(0);
-            file->host_tier.push_back(std::move(unit.segments));
-            unit.segments.clear();
-            continue;
         }
-        file->offsets.push_back(position);
-        file->host_tier.emplace_back();
+        file_offset[u] = position;
+        std::vector<state::file_source::read_op> ops;
+        for (size_t offset = 0; offset < bytes; offset += state::file_source::chunk) {
+            const size_t n = std::min(state::file_source::chunk, bytes - offset);
+            ops.push_back({file->handle, position + offset, offset, n, n});
+        }
+        file->reads.push_back(std::move(ops));
         file_units.push_back(u);
         position += bytes;
     }
@@ -420,7 +472,7 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
         {
             std::lock_guard<std::mutex> lock(write_mutex);
             busy[b] = true;
-            write_jobs.push_back({b, file->offsets[u], bytes});
+            write_jobs.push_back({b, file_offset[u], bytes});
         }
         write_cv.notify_all();
     }
@@ -454,9 +506,12 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
         copy_config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
         file->copy_stream = engine.create_stream(copy_config);
     }
-    const size_t chunks = (slot_bytes + state::file_source::chunk - 1) / state::file_source::chunk;
-    file->io.assign(s.slots.size(), std::vector<OVERLAPPED>(chunks));
-    file->io_events.assign(s.slots.size(), std::vector<HANDLE>(chunks));
+    size_t max_reads = 0;
+    for (const auto& ops : file->reads) {
+        max_reads = std::max(max_reads, ops.size());
+    }
+    file->io.assign(s.slots.size(), std::vector<OVERLAPPED>(max_reads));
+    file->io_events.assign(s.slots.size(), std::vector<HANDLE>(max_reads));
     for (auto& events : file->io_events) {
         for (auto& e : events) {
             e = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -479,6 +534,9 @@ struct state::file_source {
     };
     void post(job) {}
     void wait_ready(const event::ptr&) {}
+    const char* exported_bytes(size_t, size_t) {
+        return nullptr;
+    }
 };
 
 namespace {
@@ -672,9 +730,8 @@ void pack_modules(program& p) {
                 continue;
             }
             auto memory = data->get_attached_memory_ptr();
-            const auto type = memory->get_allocation_type();
-            const bool host = type == allocation_type::usm_host || is_host_view(*memory);
-            OPENVINO_ASSERT(type == allocation_type::usm_device || host, "[GPU] Weight streaming expects device or host USM constants: ", data->id());
+            // Imported blobs may hold constants as sub-buffers of the mapped cache file; anything not on the device is a host source.
+            const bool host = memory->get_allocation_type() != allocation_type::usm_device;
             auto& entries = by_module[key];
             if (entries.empty()) {
                 module_order.push_back(key);
@@ -824,6 +881,7 @@ void pack_modules(program& p) {
             unit.segments.push_back({source, offsets[u].back()});
             streaming->host_sources[e.node->id()] = source;
             streaming->unit_of_constant[e.node->id()] = u;
+            streaming->offset_of_constant[e.node->id()] = offsets[u].back();
         }
         slot_bytes = std::max(slot_bytes, unit.bytes);
         streamed_bytes += unit.bytes;
@@ -885,6 +943,19 @@ void pack_modules(program& p) {
 }
 
 }  // namespace
+
+memory::ptr state::export_source(const std::string& id, const layout& layout, engine& engine) {
+    if (const auto it = host_sources.find(id); it != host_sources.end()) {
+        return it->second;
+    }
+    const auto unit = unit_of_constant.find(id);
+    if (!file || unit == unit_of_constant.end()) {
+        return nullptr;
+    }
+    auto mem = engine.allocate_memory(layout, allocation_type::usm_host, false);
+    std::memcpy(mem->buffer_ptr(), file->exported_bytes(unit->second, offset_of_constant.at(id)), mem->size());
+    return mem;
+}
 
 void state::prepare(const std::vector<exec_node>& exec_order) {
     last_use.resize(slots.size());

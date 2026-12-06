@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <set>
 
 #include "intel_gpu/op/gated_residual.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
@@ -188,16 +189,25 @@ ExecutionConfig ExecutionConfig::clone() const {
 }
 
 bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
-    // The envelope selector is not part of the existing positional graph codec.
+    // The envelope selector is not part of the existing positional graph codec, and where streamed weights are kept is a
+    // property of the machine that imports the blob.
+    static const std::set<std::string> not_serialized = {ov::intel_gpu::export_hsm_format.name(),
+                                                         ov::intel_gpu::weights_streaming_ssd_dir.name(),
+                                                         ov::intel_gpu::weights_streaming_host_budget.name(),
+                                                         ov::intel_gpu::weights_streaming_ssd_direct.name()};
     auto properties = m_user_properties;
-    properties.erase(ov::intel_gpu::export_hsm_format.name());
-    visitor.on_attribute("m_user_properties", properties);
-    if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
-        properties.insert(*it);
+    ov::AnyMap kept;
+    for (const auto& name : not_serialized) {
+        if (const auto it = properties.find(name); it != properties.end()) {
+            kept.insert(*it);
+            properties.erase(it);
+        }
     }
+    visitor.on_attribute("m_user_properties", properties);
+    properties.insert(kept.begin(), kept.end());
     m_user_properties = std::move(properties);
     for (auto& [name, option] : m_options_map) {
-        if (name != ov::intel_gpu::export_hsm_format.name()) {
+        if (not_serialized.count(name) == 0) {
             visitor.on_attribute(name + "__internal", option);
         }
     }

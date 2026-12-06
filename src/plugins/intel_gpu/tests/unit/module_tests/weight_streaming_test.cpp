@@ -163,9 +163,51 @@ TEST(weight_streaming_model, streamed_from_file_matches_resident) {
             ASSERT_EQ(actual.size(), expected.size());
             EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)))
                 << "direct " << direct << " host " << host << " budget " << budget;
+            // The export reads the streamed weights back from the file; the import streams them again or keeps them resident.
             std::stringstream blob;
-            EXPECT_ANY_THROW(compiled.export_model(blob));
+            compiled.export_model(blob);
+            for (const bool to_file : {true, false}) {
+                std::stringstream stream(blob.str());
+                auto import_config = streaming(budget);
+                if (to_file) {
+                    import_config.insert(ov::intel_gpu::weights_streaming_ssd_dir(dir));
+                }
+                auto imported = core.import_model(stream, "GPU", import_config);
+                const auto reimported = infer(imported);
+                EXPECT_EQ(0, std::memcmp(reimported.data(), expected.data(), reimported.size() * sizeof(float)))
+                    << "import to_file " << to_file << " direct " << direct << " host " << host << " budget " << budget;
+            }
         }
+    }
+}
+
+// With a cache directory the first compile exports the blob and the second one imports it, both streaming from a file.
+TEST(weight_streaming_model, streamed_from_file_with_cache_dir) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    const auto temp = std::filesystem::temp_directory_path();
+    const auto cache_dir = temp / ("ov_gpu_ws_cache_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(cache_dir);
+    std::shared_ptr<void> cleanup(nullptr, [&](void*) {
+        std::filesystem::remove_all(cache_dir);
+    });
+    auto config = streaming(4 * layer_bytes);
+    config.insert(ov::cache_dir(cache_dir.string()));
+    config.insert(ov::intel_gpu::weights_streaming_ssd_dir(temp.string()));
+    for (const bool from_cache : {false, true}) {
+        auto compiled = core.compile_model(model, "GPU", config);
+        EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), from_cache);
+        const auto actual = infer(compiled);
+        ASSERT_EQ(actual.size(), expected.size());
+        EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float))) << "from cache " << from_cache;
     }
 }
 #endif
