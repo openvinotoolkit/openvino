@@ -829,9 +829,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
         lm_head->input(0).replace_source_output(hidden_3d);
         lm_head->revalidate_and_infer_types();
-        if (ov::is_type<ov::op::internal::FullyConnectedCompressed>(lm_head)) {
-            lm_head->get_rt_info()["gguf_lm_head"] = true;
-        }
+        lm_head->get_rt_info()["gguf_lm_head"] = true;
         // Softcap: scalar constants keep the chain rank-3, and the scale feeding Tanh becomes x / cap.
         for (auto it = head_chain.rbegin(); it != head_chain.rend(); ++it) {
             auto node = *it;

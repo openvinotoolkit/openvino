@@ -1622,7 +1622,10 @@ TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     ASSERT_NO_THROW(m.model->validate_nodes_and_infer_types());
     ASSERT_EQ(m.model->get_results().size(), 1);
-    ASSERT_NE(find_genai_lm_head(m.model, tail), nullptr);
+    const auto head = find_genai_lm_head(m.model, tail);
+    ASSERT_NE(head, nullptr);
+    ASSERT_EQ(head->get_rt_info().count("gguf_lm_head"), 1u);
+    EXPECT_TRUE(head->get_rt_info().at("gguf_lm_head").as<bool>());
     if (has_softcap(tail)) {
         const auto tanh = m.model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
         const auto divisor = ov::as_type_ptr<v0::Constant>(tanh->get_input_node_ptr(0)->get_input_node_shared_ptr(1));
