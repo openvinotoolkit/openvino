@@ -12,6 +12,7 @@
 
 #include "openvino/openvino.hpp"
 #include "openvino/opsets/opset13.hpp"
+#include "utils/infer_request_reuse.hpp"
 
 namespace ov {
 namespace test {
@@ -82,6 +83,20 @@ TEST_P(ConstantResultInPlaceTest, PreserveConstantResultAcrossInferences) {
         {"SNIPPETS_MODE", enable_snippets ? "ENABLE" : "DISABLE"},
     };
     auto compiled = core.compile_model(model, "CPU", config);
+    auto make_inputs = [&](float scale) {
+        std::vector<ov::Tensor> inputs{ov::Tensor(ov::element::f32, shape)};
+        std::transform(input_values.begin(), input_values.end(), inputs[0].data<float>(), [scale](float x) {
+            return x * scale;
+        });
+        if (!constant_branch) {
+            inputs.emplace_back(ov::element::f32, shape);
+            std::copy(constant_values.begin(), constant_values.end(), inputs.back().data<float>());
+        }
+        return inputs;
+    };
+    ASSERT_NO_FATAL_FAILURE(
+        CPUTestUtils::check_reused_request(core, model, config, compiled, make_inputs(1.f), make_inputs(1.25f)));
+
     std::vector<float> baseline;
     for (size_t call = 0; call < 10; ++call) {
         auto request = compiled.create_infer_request();
