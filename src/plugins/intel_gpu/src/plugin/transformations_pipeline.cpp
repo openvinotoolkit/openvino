@@ -70,6 +70,7 @@
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -77,6 +78,7 @@
 #include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -644,50 +646,94 @@ bool is_hybrid_linear_attention_model(const ov::Model& model) {
     });
 }
 
-// LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
-// below it, once per split output. That only pays off if the moved dequantization is absorbed
-// further down: by a layer with quantized weights, or by a FakeQuantize which requantizes the
-// data (LPT folds the dequantization into it, or the plugin fuses both into one kernel). If it
-// is not, the plugin is left with one standalone per-channel eltwise per split output and, on
-// top of that, the single original dequantization can no longer be fused into the producer.
-// Typical case: the QKV VariadicSplit of a transformer block, whose outputs feed
-// bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
-bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split) {
+// Breadth-first search from the outputs of `start` through the nodes whose input `traverses` accepts,
+// over at most 32 distinct nodes: true if `absorbs` accepts an input through which a node is reached.
+template <typename Absorbs, typename Traverses>
+bool reaches_absorbing_input(const ov::Node& start, const Absorbs& absorbs, const Traverses& traverses) {
     constexpr size_t max_visited = 32;
-    std::deque<std::shared_ptr<ov::Node>> queue;
-    for (const auto& user : split->get_users()) {
-        queue.push_back(user);
-    }
+    std::deque<ov::Input<ov::Node>> queue;
+    std::unordered_set<const ov::Node*> visited;
+    const auto push_users = [&queue](const ov::Node& node) {
+        for (const auto& output : node.outputs()) {
+            for (const auto& input : output.get_target_inputs()) {
+                queue.push_back(input);
+            }
+        }
+    };
 
-    for (size_t visited = 0; !queue.empty() && visited < max_visited; ++visited) {
-        const auto node = queue.front();
+    push_users(start);
+    while (!queue.empty() && visited.size() < max_visited) {
+        const auto input = queue.front();
         queue.pop_front();
-
-        if (is_type_any_of<ov::op::v0::MatMul,
-                           ov::op::v1::Convolution,
-                           ov::op::v1::GroupConvolution,
-                           ov::op::v1::ConvolutionBackpropData,
-                           ov::op::v1::GroupConvolutionBackpropData,
-                           ov::op::v0::FakeQuantize>(node)) {
+        if (absorbs(input)) {
             return true;
         }
-
-        // Ops LPT propagates the dequantization further through: data movement, and Add/Multiply,
-        // which fold it into their constant or merge it with the dequantization of their other
-        // input. An absorbing consumer behind them is still reachable.
-        if (is_type_any_of<ov::op::v0::Concat,
-                           ov::op::v1::Reshape,
-                           ov::op::v1::Transpose,
-                           ov::op::v0::Squeeze,
-                           ov::op::v0::Unsqueeze,
-                           ov::op::v1::Add,
-                           ov::op::v1::Multiply>(node)) {
-            for (const auto& user : node->get_users()) {
-                queue.push_back(user);
-            }
+        if (visited.insert(input.get_node()).second && traverses(input)) {
+            push_users(*input.get_node());
         }
     }
     return false;
+}
+
+// LPT carries a dequantization through an Add or Multiply without a new eltwise only if it folds it into
+// a constant other input or merges it with the dequantization of a quantized one: it rescales an unquantized
+// Add input with a Multiply and does not transform a Multiply with one. The model behind the split is not
+// transformed yet, so a quantized input may still be a FakeQuantize output, behind data movement ops or a split.
+bool carries_dequantization(const ov::Input<ov::Node>& input, const ov::element::TypeVector& default_precisions) {
+    const auto* eltwise = input.get_node();
+    if (!ov::is_type_any_of<ov::op::v1::Add, ov::op::v1::Multiply>(eltwise)) {
+        return false;
+    }
+
+    auto other = eltwise->input_value(1 - input.get_index());
+    while (ov::is_type_any_of<ov::op::v1::Reshape,
+                              ov::op::v1::Transpose,
+                              ov::op::v0::Squeeze,
+                              ov::op::v0::Unsqueeze,
+                              ov::op::v1::Split,
+                              ov::op::v1::VariadicSplit>(other.get_node())) {
+        other = other.get_node()->input_value(0);
+    }
+    const auto source = other.get_node_shared_ptr();
+    return ov::is_type_any_of<ov::op::v0::Constant, ov::op::v0::FakeQuantize>(source) ||
+           !ov::pass::low_precision::NetworkHelper::getDequantization(source, default_precisions, 0, true).empty();
+}
+
+// LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
+// below it, once per split output. That only pays off if the moved dequantization can be
+// absorbed by one of the consumers. If it cannot, the plugin is left with one standalone
+// per-channel eltwise per split output and, on top of that, the single original dequantization
+// can no longer be fused into the producer.
+// Typical case: the QKV VariadicSplit of a transformer block, whose outputs feed
+// bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
+bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split, const ov::element::TypeVector& default_precisions) {
+    const auto fake_quantize_data = [](const ov::Input<ov::Node>& input) {
+        return ov::is_type<ov::op::v0::FakeQuantize>(input.get_node()) && input.get_index() == 0;
+    };
+    const auto carries = [&default_precisions](const ov::Input<ov::Node>& input) {
+        return carries_dequantization(input, default_precisions);
+    };
+    const auto absorbs = [&](const ov::Input<ov::Node>& input) {
+        // A layer with quantized weights.
+        if (ov::is_type_any_of<ov::op::v0::MatMul,
+                               ov::op::v1::Convolution,
+                               ov::op::v1::GroupConvolution,
+                               ov::op::v1::ConvolutionBackpropData,
+                               ov::op::v1::GroupConvolutionBackpropData>(input.get_node())) {
+            return true;
+        }
+        // A FakeQuantize, which requantizes the data: LPT folds the dequantization into it, or the plugin
+        // fuses both into one kernel. Also behind Add/Multiply which LPT carries the dequantization through,
+        // such as a residual Add or a gate Multiply. Data movement ops behind them are not followed, so the
+        // typical case above keeps the dequantization above the split also with a quantized attention input.
+        return fake_quantize_data(input) || (carries(input) && reaches_absorbing_input(*input.get_node(), fake_quantize_data, carries));
+    };
+    // Data movement ops LPT propagates the dequantization further through, so a consumer behind them is
+    // still reachable.
+    const auto moves_data = [](const ov::Input<ov::Node>& input) {
+        return ov::is_type_any_of<ov::op::v0::Concat, ov::op::v1::Reshape, ov::op::v1::Transpose, ov::op::v0::Squeeze, ov::op::v0::Unsqueeze>(input.get_node());
+    };
+    return reaches_absorbing_input(*split, absorbs, moves_data);
 }
 
 // 2Dx3D GroupedMatMul runs on oneDNN grouped_gemm, which supports only f16 activations, so it is decomposed into MatMuls for
@@ -796,8 +842,8 @@ void TransformationsPipeline::apply_low_precision_transformations(const std::sha
     lptPassConfig->disable<ov::pass::low_precision::RecurrentCellTransformation>();
     // Ticket 168015: Low precision PRelu is not supported on GPU
     lptPassConfig->disable<ov::pass::low_precision::PReluTransformation>();
-    lptPassConfig->set_callback<SplitTransformation, VariadicSplitTransformation>([](const_node_ptr& node) -> bool {
-        return !has_dequantization_absorbing_consumer(node);
+    lptPassConfig->set_callback<SplitTransformation, VariadicSplitTransformation>([default_precisions](const_node_ptr& node) -> bool {
+        return !has_dequantization_absorbing_consumer(node, default_precisions);
     });
     auto isFp32LptAddWithFp16Scale = [default_precisions](const_node_ptr& node) -> bool {
         const auto dequantization = NetworkHelper::getDequantization(node, default_precisions);
