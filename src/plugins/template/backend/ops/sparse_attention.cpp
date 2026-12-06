@@ -25,7 +25,8 @@ bool evaluate_node<ov::op::v17::SparseAttention>(std::shared_ptr<ov::Node> node,
                                                  const ov::TensorVector& inputs) {
     const auto op = ov::as_type_ptr<ov::op::v17::SparseAttention>(node);
 
-    if (inputs[0].get_element_type() != ov::element::f32 && inputs[0].get_element_type() != ov::element::f16)
+    const auto data_type = inputs[0].get_element_type();
+    if (data_type != ov::element::f32 && data_type != ov::element::f16 && data_type != ov::element::bf16)
         return false;
     const auto& qs = inputs[0].get_shape();      // [N, H, L, E]
     const auto& kshape = inputs[1].get_shape();  // [N, Hkv, S, E]
@@ -95,5 +96,12 @@ bool evaluate_node<ov::op::v17::SparseAttention>(std::shared_ptr<ov::Node> node,
         }
         return true;
     };
-    return inputs[0].get_element_type() == element::f32 ? dispatch_sink(float{}) : dispatch_sink(ov::float16{});
+    switch (data_type) {
+    case element::f32:
+        return dispatch_sink(float{});
+    case element::f16:
+        return dispatch_sink(ov::float16{});
+    default:
+        return dispatch_sink(ov::bfloat16{});
+    }
 }
