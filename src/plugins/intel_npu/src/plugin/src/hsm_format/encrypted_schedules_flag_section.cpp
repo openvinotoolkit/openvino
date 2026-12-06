@@ -40,10 +40,21 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> EncryptedSchedulesFl
     const Logger logger("EncryptedSchedulesFlagSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG),
                     "Logic error: the decoder received a section of the wrong type");
-    OPENVINO_ASSERT(section.tag().is_inline() && section.size() >= sizeof(bool),
-                    "Logic error: the payload is not inline or the size is not sufficiently large");
 
     bool flag;
+    if (section.tag().is_pointer()) {
+        logger.warning("Malformed section tag: the received tag has pointer type instead of inline");
+        return std::nullopt;
+    }
+    // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
+    // to be equal
+    if (section.size() < sizeof(flag)) {
+        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %lu",
+                       section.size(),
+                       sizeof(flag));
+        return std::nullopt;
+    }
+
     section.read(0, sizeof(flag), &flag);
     logger.debug("Read the encryption flag %d", flag);
 

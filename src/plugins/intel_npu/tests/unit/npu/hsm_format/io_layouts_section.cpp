@@ -110,14 +110,14 @@ TEST_F(IOLayoutsSectionRead, WrongTagToDecoder) {
 }
 
 /**
- * @brief The decoder should throw if it receives a section argument that is not inline.
+ * @brief The decoder should return nullopt if it receives a section argument that is not inline.
  */
 TEST_F(IOLayoutsSectionRead, InlineTagToDecoder) {
     std::vector<uint8_t> payload(8, 0);
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS, true);
     std::memcpy(&manifest_entry.inline_bytes, payload.data(), payload.size());
 
-    OV_EXPECT_THROW(IOLayoutsSection::decode(ov::runtime::hsm::Section(manifest_entry)), ov::Exception, testing::_);
+    EXPECT_EQ(IOLayoutsSection::decode(ov::runtime::hsm::Section(manifest_entry)), std::nullopt);
 }
 
 /**

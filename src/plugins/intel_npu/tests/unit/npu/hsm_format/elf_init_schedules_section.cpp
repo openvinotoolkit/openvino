@@ -296,9 +296,7 @@ TEST_F(ELFInitSchedulesSectionTest, InlineTagToDecoder) {
         create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES, true);
     std::memcpy(&manifest_entry.inline_bytes, payload.data(), payload.size());
 
-    OV_EXPECT_THROW(ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(manifest_entry)),
-                    ov::Exception,
-                    testing::_);
+    EXPECT_EQ(ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(manifest_entry)), std::nullopt);
 }
 
 class ELFInitSchedulesSectionReadTest : public testing::TestWithParam<std::tuple<bool, bool>> {

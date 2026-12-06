@@ -129,9 +129,7 @@ TEST_P(EncryptedSchedulesFlagSectionTest, NotInline) {
         create_manifest_entry_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG, false);
     std::memcpy(&manifest_entry.inline_bytes, &encrypted_flag, sizeof(encrypted_flag));
 
-    OV_EXPECT_THROW(EncryptedSchedulesFlagSection::decode(ov::runtime::hsm::Section(manifest_entry)),
-                    ov::Exception,
-                    testing::_);
+    EXPECT_EQ(EncryptedSchedulesFlagSection::decode(ov::runtime::hsm::Section(manifest_entry)), std::nullopt);
 }
 
 INSTANTIATE_TEST_SUITE_P(UnitTests,

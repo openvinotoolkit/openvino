@@ -30,10 +30,21 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> CompilerVersionSecti
     const Logger logger("CompilerVersionSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::COMPILER_VERSION),
                     "Logic error: the decoder received a section of the wrong type");
-    OPENVINO_ASSERT(section.tag().is_inline() && section.size() >= sizeof(int32_t),
-                    "Logic error: the payload is not inline or the size is not sufficiently large");
 
     int32_t compiler_version;
+    if (section.tag().is_pointer()) {
+        logger.warning("Malformed section tag: the received tag has pointer type instead of inline");
+        return std::nullopt;
+    }
+    // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
+    // to be equal
+    if (section.size() < sizeof(compiler_version)) {
+        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %lu",
+                       section.size(),
+                       sizeof(compiler_version));
+        return std::nullopt;
+    }
+
     section.read(0, sizeof(compiler_version), &compiler_version);
     logger.debug("Read compiler version %" PRId32, compiler_version);
 

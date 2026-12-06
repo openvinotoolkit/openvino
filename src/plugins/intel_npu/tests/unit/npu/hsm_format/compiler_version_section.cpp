@@ -101,14 +101,12 @@ TEST_F(CompilerVersionSectionTest, WrongTagToDecoder) {
 }
 
 /**
- * @brief Passign a section that is not inline to the decoder should throw.
+ * @brief Passign a section that is not inline to the decoder should yield nullopt.
  */
 TEST_F(CompilerVersionSectionTest, NotInline) {
     ov::runtime::hsm::ManifestEntry manifest_entry =
         create_manifest_entry_of_type(SectionTypeCode::COMPILER_VERSION, false);
     std::memcpy(&manifest_entry.inline_bytes, &compiler_version, sizeof(compiler_version));
 
-    OV_EXPECT_THROW(CompilerVersionSection::decode(ov::runtime::hsm::Section(manifest_entry)),
-                    ov::Exception,
-                    testing::_);
+    EXPECT_EQ(CompilerVersionSection::decode(ov::runtime::hsm::Section(manifest_entry)), std::nullopt);
 }

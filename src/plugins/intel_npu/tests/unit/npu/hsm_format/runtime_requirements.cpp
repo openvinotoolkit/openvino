@@ -416,7 +416,7 @@ TEST_F(RuntimeRequirementsSectionTest, InlineTagToDecoder) {
         create_manifest_entry_of_type(SectionTypeCode::RUNTIME_REQUIREMENTS, true);
     std::memcpy(&manifest_entry.inline_bytes, payload.data(), payload.size());
 
-    OV_EXPECT_THROW(RuntimeRequirementsSection::decode(ov::runtime::hsm::Section(manifest_entry)), ov::Exception, _);
+    EXPECT_EQ(RuntimeRequirementsSection::decode(ov::runtime::hsm::Section(manifest_entry)), std::nullopt);
 }
 
 class RuntimeRequirementsSectionReadTest : public testing::TestWithParam<ReadParams> {

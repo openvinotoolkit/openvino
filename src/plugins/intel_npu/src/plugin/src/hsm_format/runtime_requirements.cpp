@@ -161,7 +161,10 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
     Logger logger("RuntimeRequirementsSection", Logger::global().level());
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS),
                     "Logic error: the decoder received a section of the wrong type");
-    OPENVINO_ASSERT(section.tag().is_pointer(), "Logic error: the payload is inline");
+    if (section.tag().is_inline()) {
+        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        return std::nullopt;
+    }
 
     const size_t section_length = section.size();
     if (section_length < MINIMUM_RUNTIME_REQUIREMENTS_SIZE) {
@@ -170,12 +173,21 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
     }
 
     // Use the parser
-    std::string full_payload(section_length, 0);
-    section.read(full_payload.data());
+    std::string full_payload;
+    std::string_view full_payload_view;
+
+    if (const ov::util::MemoryView section_view = section.view(); !section_view.empty()) {
+        full_payload_view = std::string_view(reinterpret_cast<const char*>(section_view.data()), section_view.size());
+    } else {
+        full_payload = std::string(section_length, 0);
+        section.read(full_payload.data());
+
+        full_payload_view = full_payload;
+    }
 
     compat::Parser::attr_map_type parsed_content;
     try {
-        compat::Parser parser(full_payload, std::vector<std::string>());
+        compat::Parser parser(full_payload_view, std::vector<std::string>());
         parsed_content = parser.getAttributes();
     } catch (const std::exception& ex) {
         logger.warning("The content of the runtime requirements section is malformed: %s", ex.what());

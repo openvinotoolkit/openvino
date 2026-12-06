@@ -122,24 +122,26 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFMainScheduleSecti
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::ELF_MAIN_SCHEDULE) ||
                         section.tag().id() == static_cast<uint32_t>(SectionTypeCode::DYNAMIC_SCHEDULE),
                     "Logic error: the decoder received a section of the wrong type");
-    OPENVINO_ASSERT(section.tag().is_pointer(), "Logic error: the payload is inline");
+    if (section.tag().is_inline()) {
+        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        return std::nullopt;
+    }
 
     const size_t main_schedule_size = section.size();
     std::shared_ptr<ELFMainScheduleSection> result;
-    const ov::util::MemoryView content_view = section.view();
     logger.debug("Reading the schedule, size: %zu", main_schedule_size);
 
-    if (content_view.empty()) {
+    if (const ov::util::MemoryView content_view = section.view(); !content_view.empty()) {
+        result = std::make_shared<ELFMainScheduleSection>(
+            ov::Tensor(ov::element::Type_t::u8, ov::Shape({content_view.size()}), content_view.data()),
+            nullptr);
+        logger.debug("A view tensor containing the schedule has been created");
+    } else {
         ov::Tensor main_schedule = utils::allocate_aligned_tensor(main_schedule_size);
         section.read(main_schedule.data());
 
         logger.info(NEW_PAGE_ALIGNED_BUFFER_MESSAGE.data(), main_schedule_size);
         result = std::make_shared<ELFMainScheduleSection>(std::move(main_schedule), nullptr);
-    } else {
-        result = std::make_shared<ELFMainScheduleSection>(
-            ov::Tensor(ov::element::Type_t::u8, ov::Shape({content_view.size()}), content_view.data()),
-            nullptr);
-        logger.debug("A view tensor containing the schedule has been created");
     }
 
     return result;
@@ -262,7 +264,10 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
 
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::ELF_INIT_SCHEDULES),
                     "Logic error: the decoder received a section of the wrong type");
-    OPENVINO_ASSERT(section.tag().is_pointer(), "Logic error: the payload is inline");
+    if (section.tag().is_inline()) {
+        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        return std::nullopt;
+    }
     if (section.size() < MINIMUM_INIT_SCHEDULES_SECTION_SIZE) {
         logger.error(SECTION_TOO_SHORT_MESSAGE.data());
         return std::nullopt;
@@ -314,21 +319,20 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
         return std::nullopt;
     }
 
-    const ov::util::MemoryView content_view = section.view();
     offset = 0;
 
     for (const auto& init_size : init_sizes) {
         ov::Tensor init_schedule;
 
-        if (content_view.empty()) {
+        if (const ov::util::MemoryView content_view = section.view(); !content_view.empty()) {
+            init_schedule = ov::Tensor(ov::element::Type_t::u8, ov::Shape({init_size}), content_view.data() + offset);
+            offset += init_size;
+        } else {
             init_schedule = utils::allocate_aligned_tensor(init_size);
             section.read(offset, init_size, init_schedule.data());
             offset += init_size;
 
             logger.info(NEW_PAGE_ALIGNED_BUFFER_MESSAGE.data(), init_size);
-        } else {
-            init_schedule = ov::Tensor(ov::element::Type_t::u8, ov::Shape({init_size}), content_view.data() + offset);
-            offset += init_size;
         }
 
         init_schedules.push_back(std::move(init_schedule));
@@ -390,11 +394,16 @@ void DynamicScheduleSection::decrypt(const std::function<std::string(const std::
 ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> DynamicScheduleSection::decode =
     [](const ov::runtime::hsm::Section& section) -> std::optional<std::shared_ptr<ISection>> {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "DynamicScheduleSection::decode");
+    const Logger logger("DynamicScheduleSection", Logger::global().level());
+
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::DYNAMIC_SCHEDULE),
                     "Logic error: the decoder received a section of the wrong type");
-    OPENVINO_ASSERT(section.tag().is_pointer(), "Logic error: the payload is inline");
+    if (section.tag().is_inline()) {
+        logger.warning("Malformed section tag: the received tag has inline type instead of pointer");
+        return std::nullopt;
+    }
 
-    Logger("DynamicScheduleSection", Logger::global().level()).debug("Reusing the main schedule section decoder");
+    logger.debug("Reusing the main schedule section decoder");
     const auto main_schedule_section = ELFMainScheduleSection::decode(section);
     if (!main_schedule_section.has_value()) {
         return std::nullopt;

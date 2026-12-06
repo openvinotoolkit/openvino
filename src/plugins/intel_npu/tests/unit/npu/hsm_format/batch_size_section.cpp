@@ -105,11 +105,11 @@ TEST_F(BatchSizeSectionTest, WrongTagToDecoder) {
 
 /**
  * @brief The batch size section is an inline one. If the decoder receives a pointer type of section, then the decoder
- * should throw.
+ * should return nullopt.
  */
 TEST_F(BatchSizeSectionTest, NotInline) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::BATCH_SIZE, false);
     std::memcpy(&manifest_entry.inline_bytes, &batch_size, sizeof(batch_size));
 
-    OV_EXPECT_THROW(BatchSizeSection::decode(ov::runtime::hsm::Section(manifest_entry)), ov::Exception, testing::_);
+    EXPECT_EQ(BatchSizeSection::decode(ov::runtime::hsm::Section(manifest_entry)), std::nullopt);
 }
