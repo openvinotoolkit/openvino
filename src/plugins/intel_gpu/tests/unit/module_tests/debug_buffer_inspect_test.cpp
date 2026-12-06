@@ -463,34 +463,44 @@ void run_gpu_layout_suite(buffer_inspect_gpu_context& ctx) {
     }
 }
 
-TEST(debug_buffer_inspect_gpu, matches_host_f32) {
+// The GPU statistics kernel runs only on OpenCL (run() rejects the other runtimes)
+class debug_buffer_inspect_gpu : public ::testing::Test {
+protected:
+    void SetUp() override {
+        if (get_test_engine().runtime_type() != runtime_types::ocl) {
+            GTEST_SKIP() << "GPU statistics kernel is not yet validated on Level Zero / SYCL";
+        }
+    }
+};
+
+TEST_F(debug_buffer_inspect_gpu, matches_host_f32) {
     buffer_inspect_gpu_context ctx(get_test_engine(), false);
     run_gpu_layout_suite<float>(ctx);
 }
 
-TEST(debug_buffer_inspect_gpu, matches_host_f16) {
+TEST_F(debug_buffer_inspect_gpu, matches_host_f16) {
     buffer_inspect_gpu_context ctx(get_test_engine(), false);
     run_gpu_layout_suite<ov::float16>(ctx);
 }
 
-TEST(debug_buffer_inspect_gpu, matches_host_bf16) {
+TEST_F(debug_buffer_inspect_gpu, matches_host_bf16) {
     buffer_inspect_gpu_context ctx(get_test_engine(), false);
     run_gpu_layout_suite<ov::bfloat16>(ctx);
 }
 
-TEST(debug_buffer_inspect_gpu, matches_host_i8) {
+TEST_F(debug_buffer_inspect_gpu, matches_host_i8) {
     buffer_inspect_gpu_context ctx(get_test_engine(), false);
     run_gpu_layout_suite<int8_t>(ctx);
 }
 
-TEST(debug_buffer_inspect_gpu, matches_host_u8) {
+TEST_F(debug_buffer_inspect_gpu, matches_host_u8) {
     buffer_inspect_gpu_context ctx(get_test_engine(), false);
     run_gpu_layout_suite<uint8_t>(ctx);
 }
 
 // Not packed (x padding), 16.8M elements: the number of work-groups is capped at the maximum, so every work-item
 // enumerates many elements (term steps with carries across rows)
-TEST(debug_buffer_inspect_gpu, not_packed_max_groups_many_elems_per_item) {
+TEST_F(debug_buffer_inspect_gpu, not_packed_max_groups_many_elems_per_item) {
     buffer_inspect_gpu_context ctx(get_test_engine(), false);
     run_gpu_case<ov::float16>(ctx,
                               layout(PS{1, 1, 4100, 4100}, data_types::f16, format::bfyx, padding(VP{0, 0, 0, 0}, VP{0, 0, 0, 3})),
@@ -500,7 +510,7 @@ TEST(debug_buffer_inspect_gpu, not_packed_max_groups_many_elems_per_item) {
 }
 
 // Defensive paths of run(): validate_data_range() never passes an empty buffer or an unsupported data type
-TEST(debug_buffer_inspect_gpu, defensive_empty_and_unsupported_type) {
+TEST_F(debug_buffer_inspect_gpu, defensive_empty_and_unsupported_type) {
     auto& eng = get_test_engine();
     buffer_inspect_gpu_context ctx(eng, false);
     buffer_range_result res;
