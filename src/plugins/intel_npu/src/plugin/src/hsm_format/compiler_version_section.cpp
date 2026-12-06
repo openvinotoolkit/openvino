@@ -45,7 +45,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> CompilerVersionSecti
         return std::nullopt;
     }
 
-    section.read(0, sizeof(compiler_version), &compiler_version);
+    if (!section.read(0, sizeof(compiler_version), &compiler_version)) {
+        return std::nullopt;
+    }
     logger.debug("Read compiler version %" PRId32, compiler_version);
 
     return std::make_shared<CompilerVersionSection>(compiler_version);

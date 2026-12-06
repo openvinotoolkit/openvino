@@ -77,9 +77,15 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> IOLayoutsSection::de
     size_t offset = 0;
     uint32_t number_of_input_layouts;
     uint32_t number_of_output_layouts;
-    section.read(offset, sizeof(number_of_input_layouts), &number_of_input_layouts);
+
+    if (!section.read(offset, sizeof(number_of_input_layouts), &number_of_input_layouts)) {
+        return std::nullopt;
+    }
     offset += sizeof(number_of_input_layouts);
-    section.read(offset, sizeof(number_of_output_layouts), &number_of_output_layouts);
+
+    if (!section.read(offset, sizeof(number_of_output_layouts), &number_of_output_layouts)) {
+        return std::nullopt;
+    }
     offset += sizeof(number_of_output_layouts);
 
     const size_t max_layouts =
@@ -102,7 +108,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> IOLayoutsSection::de
         uint16_t string_length;
         layouts.reserve(number_of_layouts);
         for (uint32_t layout_index = 0; layout_index < number_of_layouts; ++layout_index) {
-            section.read(offset, sizeof(string_length), &string_length);
+            if (!section.read(offset, sizeof(string_length), &string_length)) {
+                OPENVINO_THROW("");
+            }
             offset += sizeof(string_length);
             if (string_length > section_length - offset) {
                 logger.error("The size of at least one layout exceeds the limit of the section");
@@ -110,7 +118,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> IOLayoutsSection::de
             }
 
             std::string layout_string(string_length, 0);
-            section.read(offset, string_length, const_cast<char*>(layout_string.c_str()));
+            if (!section.read(offset, string_length, const_cast<char*>(layout_string.c_str()))) {
+                OPENVINO_THROW("");
+            }
             offset += string_length;
 
             try {

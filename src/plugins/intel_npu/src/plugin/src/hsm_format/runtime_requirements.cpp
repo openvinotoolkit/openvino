@@ -180,7 +180,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
         full_payload_view = std::string_view(reinterpret_cast<const char*>(section_view.data()), section_view.size());
     } else {
         full_payload = std::string(section_length, 0);
-        section.read(full_payload.data());
+        if (!section.read(full_payload.data())) {
+            return std::nullopt;
+        }
 
         full_payload_view = full_payload;
     }

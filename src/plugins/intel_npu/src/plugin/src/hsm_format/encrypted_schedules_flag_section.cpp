@@ -55,7 +55,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> EncryptedSchedulesFl
         return std::nullopt;
     }
 
-    section.read(0, sizeof(flag), &flag);
+    if (!section.read(0, sizeof(flag), &flag)) {
+        return std::nullopt;
+    }
     logger.debug("Read the encryption flag %d", flag);
 
     return std::make_shared<EncryptedSchedulesFlagSection>(flag);

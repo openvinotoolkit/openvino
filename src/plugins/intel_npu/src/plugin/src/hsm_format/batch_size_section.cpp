@@ -52,7 +52,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> BatchSizeSection::de
         return std::nullopt;
     }
 
-    section.read(0, sizeof(batch_size), &batch_size);
+    if (!section.read(0, sizeof(batch_size), &batch_size)) {
+        return std::nullopt;
+    }
     logger.debug("Read batch size %" PRId64, batch_size);
 
     return std::make_shared<BatchSizeSection>(batch_size);

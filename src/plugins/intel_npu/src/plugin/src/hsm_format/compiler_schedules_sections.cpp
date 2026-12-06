@@ -138,7 +138,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFMainScheduleSecti
         logger.debug("A view tensor containing the schedule has been created");
     } else {
         ov::Tensor main_schedule = utils::allocate_aligned_tensor(main_schedule_size);
-        section.read(main_schedule.data());
+        if (!section.read(main_schedule.data())) {
+            return std::nullopt;
+        }
 
         logger.info(NEW_PAGE_ALIGNED_BUFFER_MESSAGE.data(), main_schedule_size);
         result = std::make_shared<ELFMainScheduleSection>(std::move(main_schedule), nullptr);
@@ -276,7 +278,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
     // The number of schedules is found at the end
     uint16_t number_of_inits;
     size_t offset = section.size() - sizeof(number_of_inits);
-    section.read(offset, sizeof(number_of_inits), &number_of_inits);
+    if (!section.read(offset, sizeof(number_of_inits), &number_of_inits)) {
+        return std::nullopt;
+    }
     if (number_of_inits > (section.size() - sizeof(number_of_inits)) / SIZE_OF_INIT_SCHEDULE_SIZE) {
         logger.error(
             "The number of init schedules read from the blob is too great relative to the size of the section");
@@ -301,7 +305,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
     std::vector<uint64_t> init_sizes;
     uint64_t value;
     while (remaining_inits--) {
-        section.read(offset, sizeof(value), &value);
+        if (!section.read(offset, sizeof(value), &value)) {
+            return std::nullopt;
+        }
         offset += sizeof(value);
         init_sizes.push_back(value);
 
@@ -329,7 +335,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
             offset += init_size;
         } else {
             init_schedule = utils::allocate_aligned_tensor(init_size);
-            section.read(offset, init_size, init_schedule.data());
+            if (!section.read(offset, init_size, init_schedule.data())) {
+                return std::nullopt;
+            }
             offset += init_size;
 
             logger.info(NEW_PAGE_ALIGNED_BUFFER_MESSAGE.data(), init_size);
