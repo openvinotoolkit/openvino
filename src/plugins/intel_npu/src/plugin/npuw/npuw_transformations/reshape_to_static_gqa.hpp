@@ -14,8 +14,8 @@ namespace ov::npuw {
 // Reshapes a GQA model's dynamic KV-cache (past_key/past_value) and attention-bias/mask
 // Parameters to a static capacity, as required for NPU compilation. Most layers get the
 // model-wide `max_seq_len`; a sliding-window layer gets its own, smaller capacity instead,
-// resolved in priority order (rt_info metadata, op attributes, seqlens-name fallback --
-// see the .cpp for details).
+// resolved in priority order (rt_info metadata, op attributes, seqlens-name fallback,
+// application-managed window -- see the .cpp for details).
 // Intended to run on a private clone of the original (still-dynamic) model, since it
 // mutates the model it's given in place -- the caller keeps the original around for
 // tensor-shape bookkeeping.

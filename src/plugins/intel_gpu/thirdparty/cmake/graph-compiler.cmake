@@ -11,7 +11,7 @@ find_package(GraphCompiler QUIET CONFIG)
 if (NOT GraphCompiler_FOUND)
   option(GRAPH_COMPILER_DYLINK "Use dynamic linking with GraphCompiler" OFF)
   set(GRAPH_COMPILER_REPO "https://github.com/aobolensk/graph-compiler" CACHE STRING "GraphCompiler repository URL")
-  set(GRAPH_COMPILER_TAG "aafa51519f13e701de2c701bf37fba209ae4a6aa" CACHE STRING "GraphCompiler git revision")
+  set(GRAPH_COMPILER_TAG "e4103ef500f0e8bd7c8bdfbf741361a47ff1ad52" CACHE STRING "GraphCompiler git revision")
   message(STATUS "GraphCompiler not found, fetching from: ${GRAPH_COMPILER_REPO}")
   include(FetchContent)
   FetchContent_Declare(

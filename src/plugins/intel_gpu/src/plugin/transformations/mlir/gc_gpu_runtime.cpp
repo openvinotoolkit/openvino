@@ -25,6 +25,7 @@
 #    include "runtime/ocl/ocl_memory.hpp"
 #    include "runtime/ocl/ocl_stream.hpp"
 #endif
+#include "intel_gpu/primitives/mlir_primitive.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/kernel.hpp"
 #include "intel_gpu/runtime/kernel_args.hpp"
@@ -175,12 +176,15 @@ public:
 
     Event* memcpy(const Memory* src, Memory* dst, size_t size, Event* const* deps, uint32_t n_deps) override {
         return guard([&] {
-            // copy_from() takes no dependencies, order the copy after them on the queue.
-            if (const auto& evs = collect_events(deps, n_deps); !evs.empty()) {
-                gpuStream.enqueue_barrier(evs);
-            }
-            eventScratch.clear();
+            enqueue_copy_barrier(deps, n_deps);
             return store_event((*dst)->copy_from(gpuStream, **src, 0, 0, size, /*blocking=*/false));
+        });
+    }
+
+    Event* memcpyFromHost(const void* src, Memory* dst, size_t size, Event* const* deps, uint32_t n_deps) override {
+        return guard([&] {
+            enqueue_copy_barrier(deps, n_deps);
+            return store_event((*dst)->copy_from(gpuStream, src, 0, 0, size, /*blocking=*/false));
         });
     }
 
@@ -220,6 +224,13 @@ public:
     }
 
 private:
+    void enqueue_copy_barrier(Event* const* deps, uint32_t n_deps) {
+        if (const auto& evs = collect_events(deps, n_deps); !evs.empty()) {
+            gpuStream.enqueue_barrier(evs);
+        }
+        eventScratch.clear();
+    }
+
     struct KernelData {
         cldnn::kernel::ptr kernel;
         // The argument and scalar descriptors are built once, only the values change per launch.
@@ -243,7 +254,10 @@ private:
 
         KernelData kd;
         std::vector<cldnn::kernel::ptr> built;
-        gpuEngine.create_kernel_builder()->build_kernels(kernel.bin, kernel.size, cldnn::KernelFormat::NATIVE_BIN, "", built);
+        constexpr uint8_t spirv_magic[] = {0x03, 0x02, 0x23, 0x07};
+        const bool is_spirv = kernel.size >= sizeof(spirv_magic) && std::memcmp(kernel.bin, spirv_magic, sizeof(spirv_magic)) == 0;
+        const auto format = is_spirv ? cldnn::KernelFormat::SPIRV : cldnn::KernelFormat::NATIVE_BIN;
+        gpuEngine.create_kernel_builder()->build_kernels(kernel.bin, kernel.size, format, "", built);
         auto found = std::find_if(built.begin(), built.end(), [&kernel](const cldnn::kernel::ptr& k) {
             return k->get_id() == kernel.name;
         });
@@ -347,7 +361,8 @@ private:
 
 class GcGpuProgram final : public MLIRGpuProgram {
 public:
-    GcGpuProgram(::gc::gpu::GpuCompiler& compiler, ::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id) {
+    GcGpuProgram(::gc::gpu::GpuCompiler& compiler, ::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id, InputOrders input_orders)
+        : MLIRGpuProgram(std::move(input_orders)) {
         const bool dump = is_debug();
         if (dump) {
             OPENVINO_MLIR_DEBUG_PRINT("-------------- Source MLIR --------------");
@@ -399,7 +414,15 @@ public:
             };
 
             const auto& layout = mem->get_layout();
-            OPENVINO_ASSERT(cldnn::format::is_default_format(layout.format), "[GPU] Only plain layouts are supported by mlir_primitive '", instance.id(), "'");
+            // Input formats are validated against the program's requirements in mlir_primitive_impl::execute_impl;
+            // Here we only validate that the format can be expressed as memref strides (is supported by gc-runtime).
+            OPENVINO_ASSERT(cldnn::mlir_primitive::is_strided_format(layout.format),
+                            "[GPU] mlir_primitive '",
+                            instance.id(),
+                            "', ",
+                            argument(),
+                            ": blocked formats are not supported, got ",
+                            layout.format.to_string());
             OPENVINO_ASSERT(!layout.data_padding, "[GPU] mlir_primitive '", instance.id(), "', ", argument(), ": padded buffers are not supported");
             OPENVINO_ASSERT(mem->buffer_ptr() != nullptr, "[GPU] mlir_primitive '", instance.id(), "' requires USM buffers");
             OPENVINO_ASSERT(layout.data_type == type,
@@ -415,9 +438,6 @@ public:
 
             const auto& ps = layout.get_partial_shape();
             OPENVINO_ASSERT(ps.size() >= rank, "[GPU] mlir_primitive '", instance.id(), "': expected rank ", rank, ", got ", ps.size());
-            // A plain unpadded layout is dense row-major: the strides are the trailing dimension products.
-            llvm::SmallVector<int64_t, 12> strides(ps.size());
-            int64_t stride = 1;
             for (size_t i = ps.size(); i--;) {
                 OPENVINO_ASSERT(ps[i].is_static(), "[GPU] mlir_primitive '", instance.id(), "' requires static buffer dimensions");
                 OPENVINO_ASSERT(i < rank || ps[i].get_length() == 1,
@@ -428,9 +448,10 @@ public:
                                 " of ",
                                 argument(),
                                 " is not 1");
-                strides[i] = stride;
-                stride *= ps[i].get_length();
             }
+            // Element strides in logical order, derived from the format.
+            const auto pitches = layout.get_pitches();
+            OPENVINO_ASSERT(pitches.size() >= rank, "[GPU] mlir_primitive '", instance.id(), "', ", argument(), ": unexpected pitches rank ", pitches.size());
 
             builder.storeMemref(
                 held,
@@ -439,7 +460,7 @@ public:
                     return ps[i].get_length();
                 },
                 [&](unsigned i) {
-                    return strides[i];
+                    return static_cast<int64_t>(pitches[i]);
                 });
         };
 
@@ -521,7 +542,8 @@ private:
 
 class GcOclProgram final : public MLIRGpuProgram {
 public:
-    GcOclProgram(::gc::gpu::GpuCompiler& compiler, ::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id) {
+    GcOclProgram(::gc::gpu::GpuCompiler& compiler, ::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id, InputOrders input_orders)
+        : MLIRGpuProgram(std::move(input_orders)) {
         const bool dump = is_debug();
         if (dump) {
             OPENVINO_MLIR_DEBUG_PRINT("-------------- Source MLIR --------------");
@@ -532,7 +554,7 @@ public:
         ::gc::gpu::GpuCompiler::Options opts(device_id);
         opts.wait = false;
         opts.dump = dump;
-        opts.source = true;
+        opts.backend = ::gc::gpu::GpuBackend::OpenCL;
         future = compiler.compile<::gc::gpu::OclRuntime>(std::move(module), opts);
     }
 
@@ -554,7 +576,8 @@ public:
         OPENVINO_ASSERT(op.get_input_size() == instance.inputs_memory_count(), "[GPU] mlir_primitive '", instance.id(), "': input count mismatch");
         OPENVINO_ASSERT(op.get_output_size() == instance.outputs_memory_count(), "[GPU] mlir_primitive '", instance.id(), "': output count mismatch");
         auto& rt = static_cast<GcOclRuntime&>(runtime);
-        ::gc::gpu::ArgsBuilder<ProgramArgs, ProgramArgStorage> builder(args, arg_storage);
+        std::deque<::gc::gpu::OclMemory> buffers;
+        ::gc::gpu::SmallBuilder<> builder;
 
         const auto store_memref = [&](const cldnn::memory::ptr& mem, size_t idx, bool input, unsigned rank, ov::element::Type type) {
             const auto argument = [&]() -> std::string {
@@ -581,7 +604,7 @@ public:
                             layout.data_type,
                             " vs ",
                             type);
-            auto* held = rt.runtime().importBuffer(handle);
+            auto* held = &buffers.emplace_back(handle);
 
             const auto& ps = layout.get_partial_shape();
             OPENVINO_ASSERT(ps.size() >= rank, "[GPU] mlir_primitive '", instance.id(), "': expected rank ", rank, ", got ", ps.size());
@@ -643,8 +666,6 @@ public:
 private:
     ::gc::gpu::FutureProgram future;
     std::shared_ptr<::gc::gpu::Program> program;
-    ProgramArgs args;
-    ProgramArgStorage arg_storage;
 };
 #endif
 
@@ -658,11 +679,11 @@ void register_mlir_gpu_runtime() {
 #endif
 }
 
-std::shared_ptr<MLIRGpuProgram> create_gpu_program(::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id) {
+std::shared_ptr<MLIRGpuProgram> create_gpu_program(::mlir::OwningOpRef<::mlir::ModuleOp> module, uint32_t device_id, InputOrders input_orders) {
 #if !GC_ENABLE_IGC && GC_ENABLE_OCL
-    return std::make_shared<GcOclProgram>(::gc::gpu::GpuCompiler::get(), std::move(module), device_id);
+    return std::make_shared<GcOclProgram>(::gc::gpu::GpuCompiler::get(), std::move(module), device_id, std::move(input_orders));
 #else
-    return std::make_shared<GcGpuProgram>(::gc::gpu::GpuCompiler::get(), std::move(module), device_id);
+    return std::make_shared<GcGpuProgram>(::gc::gpu::GpuCompiler::get(), std::move(module), device_id, std::move(input_orders));
 #endif
 }
 
