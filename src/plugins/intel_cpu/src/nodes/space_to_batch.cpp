@@ -58,6 +58,15 @@ SpaceToBatch::SpaceToBatch(const std::shared_ptr<ov::Node>& op, const GraphConte
     CPU_NODE_ASSERT(srcRank == dstRank, "has incorrect number of input/output dimensions");
 }
 
+void SpaceToBatch::createPrimitive() {
+    hasOutputShapeDataDependency = isDynamicNode() && outputShapeDataDependency();
+    Node::createPrimitive();
+}
+
+bool SpaceToBatch::needShapeInfer() const {
+    return Node::needShapeInfer() || hasOutputShapeDataDependency;
+}
+
 void SpaceToBatch::initSupportedPrimitiveDescriptors() {
     if (!supportedPrimitiveDescriptors.empty()) {
         return;
