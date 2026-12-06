@@ -6,6 +6,7 @@
 
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
+#include "utils/kernel_generator.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
@@ -17,6 +18,11 @@ struct SliceScatter : public ImplementationManager {
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
+        // The opt kernel uses sub-groups, and the manager picks between the opt and ref kernels internally, so the
+        // whole manager is rejected on devices without sub-groups.
+        if (!supports_sub_groups(node)) {
+            return false;
+        }
         static constexpr std::array supported_types = {
             ov::element::f32,
             ov::element::f16,

@@ -44,7 +44,7 @@ class Kernels2CHeaders(object):
     # they are not to be included in each kernel, but to be included only once at the beginning of each batch.
     #
     # The headers under batch_headers/nvidia/ are needed only by the NVIDIA SYCL backend and are added only when
-    # include_nvidia_headers is set. Their keys keep the "nvidia/" prefix (e.g. "nvidia/compat_sg"), which the runtime
+    # include_nvidia_headers is set. Their keys keep the "nvidia/" prefix (e.g. "nvidia/compat_wg"), which the runtime
     # uses to tell them apart from the common batch headers.
     def find_and_set_batch_headers(self):
         batch_headers_dir = os.path.join(self.kernels_folder, "include/batch_headers")

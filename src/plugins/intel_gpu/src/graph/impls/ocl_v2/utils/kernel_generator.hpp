@@ -11,7 +11,16 @@
 #include "common_utils/kernel_generator_base.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 
+namespace cldnn {
+struct program_node;
+}  // namespace cldnn
+
 namespace ov::intel_gpu::ocl {
+
+// True when the device can run kernels that use sub-group built-ins. When sub_group_size is non-zero, the device must
+// also support a required sub-group size and that size must be one of the supported SIMD sizes.
+bool supports_sub_groups(const cldnn::device_info& info, size_t sub_group_size = 0);
+bool supports_sub_groups(const cldnn::program_node& node, size_t sub_group_size = 0);
 
 class KernelGenerator : public KernelGeneratorBase {
 public:

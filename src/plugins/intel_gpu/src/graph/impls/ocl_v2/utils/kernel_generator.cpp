@@ -4,6 +4,7 @@
 
 #include "kernel_generator.hpp"
 
+#include <algorithm>
 #include <cctype>
 
 #include "common_utils/kernel_generator_base.hpp"
@@ -12,8 +13,27 @@
 #include "intel_gpu/runtime/kernel_args.hpp"
 #include "jitter.hpp"
 #include "kernels_db.hpp"
+#include "program_node.h"
 
 namespace ov::intel_gpu::ocl {
+
+bool supports_sub_groups(const cldnn::device_info& info, size_t sub_group_size) {
+    if (!info.supports_intel_subgroups && !info.supports_khr_subgroups) {
+        return false;
+    }
+    if (sub_group_size == 0) {
+        return true;
+    }
+    if (!info.supports_intel_required_subgroup_size) {
+        return false;
+    }
+    const auto& simd_sizes = info.supported_simd_sizes;
+    return std::find(simd_sizes.begin(), simd_sizes.end(), sub_group_size) != simd_sizes.end();
+}
+
+bool supports_sub_groups(const cldnn::program_node& node, size_t sub_group_size) {
+    return supports_sub_groups(node.get_program().get_engine().get_device_info(), sub_group_size);
+}
 
 JitConstants KernelGenerator::make_tensors_jit_constants(const RuntimeParams& params) {
     static std::map<size_t, JitConstants> tensors_jit_constants_cache;

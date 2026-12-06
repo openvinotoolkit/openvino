@@ -9,7 +9,6 @@
 // kernels_cache.cpp puts the prelude ahead of the batch headers, in the order of nvidia_prelude_names:
 //     nvidia/compat_common.cl   this file
 //     nvidia/compat_half.cl     half limits, math, conversions, reinterprets, vload/vstore, relational, atomics
-//     nvidia/compat_sg.cl       sub-group emulation
 //     nvidia/compat_wg.cl       work-group collectives
 // Each file relies only on the ones before it, and lists them instead of #including them: primitive_db_gen.py strips
 // #include from batch headers, and its dependency sort fails on include graphs that reach a header along two paths.
@@ -20,13 +19,6 @@
 #ifndef cl_khr_fp16
 #define cl_khr_fp16 1
 #endif
-// sycl_device.cpp reports supports_intel_subgroups_short for NVIDIA devices, so kernels whose body sits under
-// #if defined(cl_intel_subgroups_short) can be picked; the NVIDIA compiler never defines the macro, and without it those
-// kernels would preprocess to nothing. compat_sg.cl provides the 16-bit accessors the extension would.
-#ifndef cl_intel_subgroups_short
-#define cl_intel_subgroups_short 1
-#endif
-
 // Work-item ids.
 // The PTX is launched with cuLaunchKernel, which never sets the %envreg registers the NVIDIA OpenCL runtime fills in;
 // the ones the built-ins read are replaced before the PTX runs (%envreg0-8 by sycl_kernel_builder.cpp, %envreg9, the
@@ -35,14 +27,14 @@
 // in the plain block layout (see below), so the helpers below replace the work-item built-ins and read the special
 // registers instead, directly or through the layout placeholders below. OpenVINO always launches with a zero global
 // offset.
-// The asm is not volatile, here and for ov_nv_laneid in compat_sg.cl: these registers do not change while a work-item
+// The asm is not volatile, here and for ov_nv_laneid in compat_wg.cl: these registers do not change while a work-item
 // runs, so repeated reads may be folded. Kernels whose SLM accesses are not synchronised can change behaviour with it.
 
 // Work-group layout on CUDA.
 // CUDA allows at most 64 threads along blockDim.z, so sycl_ptx_kernel.cpp launches a work-group of local size
 // (X, Y, Z) with Z > 64 as the CUDA block (X, Z, Y): dimensions 1 and 2 fold into one axis of Y * Z work-items,
 // counted by r = tid.y + ntid.y * tid.z, with Y kept in %ntid.z. The hardware still numbers the threads x fastest, so
-// the linear local id - and the warp lanes the sub-group emulation relies on - stay those of the OpenCL work-group,
+// the linear local id stays that of the OpenCL work-group,
 // and the local ids are r % Y and r / Y (a plain exchange of the two axes when Y is 1).
 //
 // So that one PTX serves every layout, the values that depend on it are read from %envreg27-31, which neither

@@ -33,10 +33,16 @@ KERNEL (count_nonzero_ref)(
         workitem_nonzero_count += count;
     }
 
+#if USE_SUB_GROUPS
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
     uint subgroup_nonzero_count = sub_group_reduce_add(workitem_nonzero_count);
 
     barrier(CLK_GLOBAL_MEM_FENCE);
     if (get_sub_group_local_id() == 0)
         atomic_add(&(output[0]), subgroup_nonzero_count);
+#else
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (workitem_nonzero_count != 0)
+        atomic_add(&(output[0]), workitem_nonzero_count);
+#endif
 }

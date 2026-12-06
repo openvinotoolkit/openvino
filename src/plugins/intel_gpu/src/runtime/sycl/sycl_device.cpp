@@ -240,17 +240,14 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
     } else if (info.vendor_id == NVIDIA_VENDOR_ID) {
         info.gfx_ver = {0, 0, 0}; // no corresponding info in SYCL
 
-        // Warps are 32 wide, but nvidia/compat_sg.cl emulates sub-groups of 8 and 16 within a warp, along with the
-        // cl_intel_subgroups built-ins and their 16-bit variants. The kernel selector asks these flags whether the
-        // built-ins are available, not whether the extension is.
-        info.supports_intel_subgroups = true;
-        info.supports_intel_subgroups_short = true;
-
-        // Add the emulated widths to what the hardware reports, keeping the list sorted and free of duplicates.
-        auto& simd_sizes = info.supported_simd_sizes;
-        simd_sizes.insert(simd_sizes.end(), {8, 16});
-        std::sort(simd_sizes.begin(), simd_sizes.end());
-        simd_sizes.erase(std::unique(simd_sizes.begin(), simd_sizes.end()), simd_sizes.end());
+        // The NVIDIA OpenCL compiler has no sub-group built-ins (neither cl_khr_subgroups nor cl_intel_subgroups), so
+        // kernels that use sub-groups are not selected.
+        info.supports_khr_subgroups = false;
+        info.supports_intel_subgroups = false;
+        info.supports_intel_subgroups_short = false;
+        info.supports_intel_subgroups_char = false;
+        info.supports_intel_required_subgroup_size = false;
+        info.supported_simd_sizes.clear();
     } else {
         info.gfx_ver = {0, 0, 0};
         info.device_id = driver_dev_id(get_pci_bus_info(device));

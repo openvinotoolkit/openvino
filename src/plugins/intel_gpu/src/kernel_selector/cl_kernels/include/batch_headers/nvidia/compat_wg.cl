@@ -19,9 +19,16 @@
 //
 // Depends on:
 //     nvidia/compat_common.cl   ov_nv_get_linear_tid / ov_nv_get_total_threads (work-item ids)
-//     nvidia/compat_sg.cl       ov_nv_laneid
 
 #ifdef __NV_CL_C_VERSION
+
+// %laneid does not change while a work-item runs, so like the work-item ids in compat_common.cl this asm is not
+// volatile and repeated reads may be folded.
+static inline uint ov_nv_laneid(void){
+    uint lane;
+    __asm__("mov.u32 %0, %%laneid;" : "=r"(lane));
+    return lane;
+}
 
 // sycl_device.cpp keeps this buffer out of max_local_mem_size (nvidia_reserved_local_mem_size): update both together.
 __asm__(".shared .align 4 .b8 ov_nv_wg_collective_smem[128];");

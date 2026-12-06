@@ -85,7 +85,19 @@ struct PagedAttentionOpt : public ImplementationManager {
             return false;
         }
 
-        return one_of(q_layout.data_type, supported_q_types) && one_of(out_layout.data_type, supported_q_types);
+        if (!one_of(q_layout.data_type, supported_q_types) || !one_of(out_layout.data_type, supported_q_types)) {
+            return false;
+        }
+
+        // This optimized kernel hardcodes SUBGROUP_SIZE=16 and is compiled with
+        // REQD_SUB_GROUP_SIZE(16); its sub-group reductions and work-group/loop bounds all
+        // assume a 16-wide sub-group.
+        if (!supports_sub_groups(node, 16)) {
+            GPU_DEBUG_TRACE_DETAIL << "validate_impl() - false because the device does not support a 16-wide sub-group. " << std::endl;
+            return false;
+        }
+
+        return true;
     }
 };
 

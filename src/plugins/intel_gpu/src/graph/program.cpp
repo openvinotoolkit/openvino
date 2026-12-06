@@ -1786,24 +1786,26 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
                                   total_dw_splitted_conv_layers == 0 &&
                                   total_dw_conv_layers == 0;
 
-    if (should_use_fs_b_yx_fsv32_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
-    }
+    // The blocked fsv16 / fsv32 kernels exist only in sub-group form, so a device without sub-groups stays on planar
+    // layouts.
+    const auto& device_info = get_engine().get_device_info();
+    const bool supports_sub_groups = device_info.supports_intel_subgroups || device_info.supports_khr_subgroups;
 
-    if (should_use_b_fs_zyx_fsv32_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv32_network, 1);
-    }
+    if (supports_sub_groups) {
+        if (should_use_fs_b_yx_fsv32_conv)
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
 
-    if (should_use_b_fs_yx_fsv16_conv) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_yx_fsv16_network, 1);
-    }
+        if (should_use_b_fs_zyx_fsv32_conv)
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv32_network, 1);
 
-    if (lo.get_optimized_conv_count({format::b_fs_zyx_fsv16, false}) >= 1 || opt_deconv_layers_b_fs_zyx_fsv16 >= 1) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv16_network, 1);
-    }
+        if (should_use_b_fs_yx_fsv16_conv)
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_yx_fsv16_network, 1);
 
-    if (should_use_bs_fs_yx_bsv16_fsv16) {
-        lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network, 1);
+        if (lo.get_optimized_conv_count({format::b_fs_zyx_fsv16, false}) >= 1 || opt_deconv_layers_b_fs_zyx_fsv16 >= 1)
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::b_fs_zyx_fsv16_network, 1);
+
+        if (should_use_bs_fs_yx_bsv16_fsv16)
+            lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::bs_fs_yx_bsv16_fsv16_network, 1);
     }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
