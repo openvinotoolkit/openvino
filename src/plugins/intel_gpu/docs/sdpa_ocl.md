@@ -832,14 +832,12 @@ A negative control that passes its suite means the suite does not observe the fe
 
 ### Test failures on non-XMX devices
 
-On the UHD 770 (2026-11-27), 13 of 152 `sdpa_gpu*` tests fail, all on `sdpa_opt`. Master fails the same 13 with
-bit-identical errors. They skip on devices without XMX (`SKIP_ON_NON_XMX_SDPA_OPT()` in `sdpa_gpu_test.cpp`) until a
-separate fix lands:
+On the UHD 770 (2026-12-07), 2 of 152 `sdpa_gpu*` tests fail, both on `sdpa_opt` (master failed both on 2026-11-27).
+They skip on devices without XMX (`SKIP_ON_NON_XMX_SDPA_OPT()` in `sdpa_gpu_test.cpp`) until a separate fix lands:
 
-- 12 tests this branch added (`sdpa_gpu_causal_mask.prefill_static_*`, `sdpa_gpu_noncausal_tail`,
-  `sdpa_gpu_plain_decode.prompt_then_decode_*`) have errors of 4.2e-3 to 8.2e-3 against the 4e-3 bound. The
-  FlashAttention-2 stage of `sdpa_opt` still accumulates Q.K^T in f16. With `OV_GPU_COULD_USE_FLASHATTN_V2=0`, 11 of the
-  12 pass.
+- `sdpa_gpu_noncausal_tail.static_2q_2kv_333q_777kv_d512` has an error of 5.3e-3 against the 4e-3 bound, the same on
+  the B70 with `OV_GPU_ENABLE_SDPA_MICRO=0`. It passes with `OV_GPU_COULD_USE_FLASHATTN_V2=0`. The FlashAttention-2
+  stage of `sdpa_opt` accumulates Q.K^T in f32 since #39812, but still accumulates the unnormalized P.V in f16.
 - `sdpa_gpu_custom.static_mismatched_kv_head_size_multi_token_uses_sg_scale_factor_2` (K head 16, V head 32): 3831 of
   4096 outputs are wrong. The generated source is byte-identical to the B70's, where the result is right, so the cause
   depends on the device or its compiler. Only the value check skips.
