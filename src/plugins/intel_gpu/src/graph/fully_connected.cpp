@@ -424,10 +424,12 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
         return false;
     }
 
-    // Only support i4/u4 weight so far
+    // Support i4/u4 (B=1) and i8/u8 (1 <= B <= 6) GEMV without fake-aligning batch up to 8
+    bool is_int8 = false;
     if (impl_param.weights_layout) {
         auto weights_layout_dt = impl_param.weights_layout.value().data_type;
-        if (weights_layout_dt != data_types::i4 && weights_layout_dt != data_types::u4) {
+        is_int8 = (weights_layout_dt == data_types::i8 || weights_layout_dt == data_types::u8);
+        if (weights_layout_dt != data_types::i4 && weights_layout_dt != data_types::u4 && !is_int8) {
             return false;
         }
     }
@@ -441,9 +443,14 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
         }
     }
 
-    // Single batch
+    // Single batch (i4/u4) or small multi-token batch <= 6 (i8/u8)
     auto shape = impl_param.output_layouts[0].get_partial_shape().to_shape();
     auto shape_size = ov::shape_size(shape);
+    if (is_int8 && !shape.empty()) {
+        size_t n = shape.back();
+        size_t batch = (n > 0) ? (shape_size / n) : 0;
+        return batch >= 1 && batch <= 6 && (n % 32 == 0);
+    }
     return one_of(shape_size, shape) && (shape_size % 16 == 0);
 }
 
