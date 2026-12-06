@@ -245,25 +245,13 @@ void MapHolder::set(const std::filesystem::path& path, size_t offset, size_t siz
 }
 
 void MapHolder::set_from_handle(FileHandle handle, size_t offset, size_t size) {
-    if (!HandleHolder::valid(static_cast<HANDLE>(handle))) {
+    // Ownership is transferred: the handle is closed here, also when mapping fails.
+    HandleHolder owned{static_cast<HANDLE>(handle)};
+    if (!owned.valid()) {
         throw std::runtime_error{"Invalid handle provided to load_mmap_object"};
     }
-    // Duplicate the caller's handle so MapHolder independently owns its lifetime.
-    // The original handle remains valid for the caller to reuse.
-    HANDLE dup = INVALID_HANDLE_VALUE;
-    if (!::DuplicateHandle(::GetCurrentProcess(),
-                           static_cast<HANDLE>(handle),
-                           ::GetCurrentProcess(),
-                           &dup,
-                           0,
-                           FALSE,
-                           DUPLICATE_SAME_ACCESS)) {
-        throw std::runtime_error{"DuplicateHandle failed: " + std::to_string(::GetLastError())};
-    }
-    HandleHolder owned{dup};
+    // m_handle keeps the file data accessible after the file handle is closed.
     setup(owned.get(), offset, size, MmapMode::READ);
-    // owned goes out of scope here: file handle closed.
-    // m_handle (section object) keeps the file data accessible independently.
 }
 
 namespace {

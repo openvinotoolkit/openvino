@@ -7,7 +7,7 @@ import warnings
 import pytest
 import torch
 from models_hub_common.constants import hf_cache_dir, clean_hf_cache_dir
-from models_hub_common.utils import cleanup_dir, npu_compile_only, retry
+from models_hub_common.utils import cleanup_new_hf_cache_entries, list_hf_cache_entries, npu_compile_only, retry
 from openvino import Core, PartialShape, convert_model
 
 from torch_utils import TestTorchConvertModel, flattenize_tuples
@@ -119,6 +119,12 @@ def skip_if_platform_skipped(model_name, skipped_platforms):
     npu_platform = os.environ.get("NPU_PLATFORM")
     if npu_platform and npu_platform in (skipped_platforms or []):
         pytest.skip(f"{model_name}: known NPU compilation failure on platform {npu_platform}")
+
+
+def skip_if_dynamo_in_infer_mode(dynamo):
+    # torch.export conversion has not been run on a real NPU yet
+    if dynamo and os.environ.get("NPU_TEST_MODE") == "infer":
+        pytest.skip("dynamo=True is not run on real NPU hardware yet")
 
 
 def skip_if_infer_skipped(model_name, ie_device, infer_skipped_platforms):
@@ -299,21 +305,28 @@ class TestNpuModels(TestTorchConvertModel):
         return convert_model(model_obj,
                              example_input=example,
                              input=[PartialShape(list(t.shape)) for t in tensors],
-                             verbose=True)
+                             verbose=True,
+                             dynamo=self.dynamo)
+
+    def setup_method(self):
+        self.hf_cache_entries = list_hf_cache_entries(hf_cache_dir) if clean_hf_cache_dir else set()
 
     def teardown_method(self):
         if clean_hf_cache_dir:
-            cleanup_dir(hf_cache_dir)
+            cleanup_new_hf_cache_entries(hf_cache_dir, self.hf_cache_entries)
 
         super().teardown_method()
 
     @pytest.mark.parametrize("model_id", [case["id"] for case in NPU_MODELS])
+    @pytest.mark.parametrize("dynamo", [False, True])
     @pytest.mark.precommit
     @pytest.mark.nightly
-    def test_compile_model(self, model_id, ie_device):
+    def test_compile_model(self, model_id, dynamo, ie_device):
         case = get_case(model_id)
+        skip_if_dynamo_in_infer_mode(dynamo)
         skip_if_cpu_precision_unsupported(ie_device)
         skip_if_not_enough_ram(model_id, case["ram_gb"])
         skip_if_platform_skipped(model_id, case.get("skipped_platforms"))
         skip_if_infer_skipped(model_id, ie_device, case.get("infer_skipped_platforms"))
+        self.dynamo = dynamo
         self.run(model_id, case["repo"], ie_device)
