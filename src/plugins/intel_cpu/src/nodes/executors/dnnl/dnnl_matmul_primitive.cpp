@@ -433,11 +433,11 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
     swapTranspDims(minDims0, minDims1);
     swapTranspDims(maxDims0, maxDims1);
 
-    auto fillDummy = [&](size_t idx0, size_t idx1) {
+    auto fillDummy = [&](size_t idx0, size_t idx1, Dim fallback) {
         if (inDims0[idx0] == Shape::UNDEFINED_DIM && inDims1[idx1] == Shape::UNDEFINED_DIM) {
-            inDims0[idx0] = inDims1[idx1] = std::min(std::min(maxDims0[idx0], maxDims1[idx1]),
-                                                     std::max(std::max(minDims0[idx0], minDims1[idx1]),
-                                                              static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
+            inDims0[idx0] = inDims1[idx1] =
+                std::min(std::min(maxDims0[idx0], maxDims1[idx1]),
+                         std::max(std::max(minDims0[idx0], minDims1[idx1]), static_cast<Dim>(fallback)));
         } else {
             if (inDims0[idx0] == Shape::UNDEFINED_DIM && inDims1[idx1] != Shape::UNDEFINED_DIM) {
                 if (inDims1[idx1] == 1 && minDims0[idx0] != Shape::UNDEFINED_DIM) {
@@ -456,7 +456,7 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
     };
 
     // fill k
-    fillDummy(inDims0.size() - 1, inDims1.size() - 2);
+    fillDummy(inDims0.size() - 1, inDims1.size() - 2, MemoryDescUtils::DEFAULT_DUMMY_VAL);
 
     // fill m, n
     if (outDims[outDims.size() - 2] != Shape::UNDEFINED_DIM) {
@@ -475,17 +475,37 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
                      std::max(minDims1[inDims1.size() - 1], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
     }
 
+    // Kernels such as ACL GEMM flatten all batch dimensions and support a two-sided batch broadcast only
+    // when the flattened batch of one operand is 1 (e.g. [N, 1] vs [N, M]). If the batch dimensions
+    // already contain a broadcast, prefer the smallest values allowed by the dynamic ranges for the
+    // remaining batch dimensions instead of the default dummy value, so that a supported shape is picked
+    // whenever the ranges contain one (e.g. [1..2, 4, 32, 32] x [1..2, 1, 32, 16] with dummy 2 becomes
+    // src batch 8 vs 2 and is rejected, while dummy 1 keeps src batch 4 vs 1 and is supported).
+    bool hasBatchBroadcast = false;
+    if (inDims0.size() == 4) {
+        for (size_t i = 0; i < 2; i++) {
+            if ((inDims0[i] == 1 && inDims1[i] != 1) || (inDims1[i] == 1 && inDims0[i] != 1)) {
+                hasBatchBroadcast = true;
+                break;
+            }
+        }
+    }
+    const Dim batchFallback = hasBatchBroadcast ? 1 : MemoryDescUtils::DEFAULT_DUMMY_VAL;
+    auto lowDummy = [](Dim minDim, Dim maxDim) {
+        return std::min(maxDim, std::max<Dim>(minDim, 1));
+    };
+
     // fill batches
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
         if (outDims[i] != Shape::UNDEFINED_DIM) {
             if (inDims0[i] == Shape::UNDEFINED_DIM) {
-                inDims0[i] = outDims[i];
+                inDims0[i] = hasBatchBroadcast ? lowDummy(minDims0[i], maxDims0[i]) : outDims[i];
             }
             if (inDims1[i] == Shape::UNDEFINED_DIM) {
-                inDims1[i] = outDims[i];
+                inDims1[i] = hasBatchBroadcast ? lowDummy(minDims1[i], maxDims1[i]) : outDims[i];
             }
         } else {
-            fillDummy(i, i);
+            fillDummy(i, i, batchFallback);
         }
     }
 
