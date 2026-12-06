@@ -134,13 +134,14 @@ void dump_perf_data_raw(std::string dump_path, bool per_iter_mode, const std::li
                     return a_info.memalloc_info.length() < b_info.memalloc_info.length();
                 }
 
+                // count() throws for dynamic layouts, which the entries of dynamic loop bodies can have
                 size_t total_out_size_a = 0;
                 size_t total_out_size_b = 0;
                 for (const auto& ol : a_info.output_layouts) {
-                    total_out_size_a += ol.count();
+                    total_out_size_a += ol.is_static() ? ol.count() : 0;
                 }
                 for (const auto& ol : b_info.output_layouts) {
-                    total_out_size_b += ol.count();
+                    total_out_size_b += ol.is_static() ? ol.count() : 0;
                 }
                 return total_out_size_a < total_out_size_b;
             });
