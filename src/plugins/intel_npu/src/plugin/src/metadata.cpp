@@ -359,7 +359,7 @@ void Metadata<METADATA_VERSION_2_0>::read_as_text(const std::map<std::string, st
     std::vector<uint16_t> ovParts;
     try {
         ovParts = parse_dotted_version(it->second, OV_VERSION_PARTS);
-    } catch (const ov::Exception&) {
+    } catch (const std::exception&) {
         OPENVINO_THROW("Human-readable metadata: '" + std::string(MetadataTextKeys::OV) +
                        "' is not in MAJOR.MINOR.PATCH format: " + it->second);
     }
@@ -616,7 +616,7 @@ std::unique_ptr<MetadataBase> read_as_text(std::string_view input) {
     std::vector<uint16_t> metaParts;
     try {
         metaParts = parse_dotted_version(versionStr, METADATA_VERSION_PARTS);
-    } catch (const ov::Exception&) {
+    } catch (const std::exception&) {
         OPENVINO_THROW("NPU compatibility string is malformed: 'meta' must be in MAJOR.MINOR format: ", versionStr);
     }
     const uint32_t metaVersion = MetadataBase::make_version(metaParts[0], metaParts[1]);

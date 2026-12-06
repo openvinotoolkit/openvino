@@ -205,7 +205,13 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
     const std::string& serialized_version = parsed_content.at(VERSION_KEY.data());
     logger.debug("Parsing the version %s", serialized_version.data());
 
-    const MajorMinorVersion parsed_version = MajorMinorVersion::from_string(serialized_version);
+    MajorMinorVersion parsed_version(0, 0);
+    try {
+        parsed_version = MajorMinorVersion::from_string(serialized_version);
+    } catch (const std::exception& ex) {
+        logger.warning("Failed to parse the runtime requirements version. Exception: %s", ex.what());
+        return std::nullopt;
+    }
     if (parsed_version.get_major() != CURRENT_RUNTIME_REQUIREMENTS_VERSION.get_major() ||
         parsed_version.get_minor() > CURRENT_RUNTIME_REQUIREMENTS_VERSION.get_minor()) {
         logger.warning("Unsupported runtime requirements version: %s", parsed_version.to_string().data());
@@ -237,11 +243,20 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
     logger.debug("Parsing the sections requirements");
     std::map<SectionID, std::string> sections_requirements;
     std::unordered_map<SectionID, SectionType> section_id_to_type;
+    SectionType section_type(SectionTypeCode::UNKNOWN);
+    std::optional<SectionID> section_id;
 
     for (const auto& [section_type_and_id_string, value] : parsed_content) {
         logger.trace("Parsing the key %s and value %s", section_type_and_id_string.data(), value.data());
 
-        const auto [section_type, section_id] = section_type_and_id_from_string(section_type_and_id_string);
+        try {
+            std::tie(section_type, section_id) = section_type_and_id_from_string(section_type_and_id_string);
+        } catch (const std::exception& ex) {
+            logger.warning("Failed to parse the runtime requiements key %s. Exception: %s",
+                           section_type_and_id_string.data(),
+                           ex.what());
+            return std::nullopt;
+        }
         if (!section_id.has_value()) {
             logger.warning(
                 "Missing section ID. The keys within the NPU plugin runtime requirements should contain both "
