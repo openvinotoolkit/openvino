@@ -10,6 +10,9 @@
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
+
+#include "permute_inst.h"
 
 #include <algorithm>
 #include <cmath>
@@ -873,6 +876,123 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, permute_eltwise_reorder, ::testing::Values
     permute_reorder_params{ CASE_PERMUTE_REORDER_TILED_BF16_11, 3, 5 },
     permute_reorder_params{ CASE_PERMUTE_REORDER_TILED_BF16_12, 3, 5 },
 }));
+
+// -----------------------------------------------------------------------------
+// timm PosEmbedRel (CVS-194064): Transpose bfzyx with OV order {0,3,1,4,2}, Add with a peer of the transposed shape and
+// Reshape to a lower rank. In legacy shape infer, the Add and the rank-reducing reorder in front of the Reshape are fused
+// into permute_ref. Its output x is the input z, so a work item computes OUT_VEC_SIZE values of z, reads the peer and
+// stores them at once. The result is compared with a host reference.
+namespace {
+struct permute_eltwise_reshape_params {
+    ov::Shape in_shape;    // bfzyx
+    data_types data_type;
+    int64_t out_vec_size;  // -1: one value per work item
+};
+
+// JIT of the impl that the kernel selector creates for the node
+std::string get_kernels_jit(const program_node& node) {
+    std::string jit;
+    for (const auto& source : node.type()->create_impl(node)->get_kernels_source()) {
+        if (source) {
+            jit += source->jit;
+        }
+    }
+    return jit;
+}
+
+// Integer value of "#define name ..." in the jit, -1 when it is not defined
+int64_t get_jit_int(const std::string& jit, const std::string& name) {
+    const std::string key = "#define " + name + " ";
+    const auto pos = jit.find(key);
+    return pos == std::string::npos ? -1 : std::stoll(jit.substr(pos + key.size()));
+}
+
+class permute_eltwise_reshape_out_vec : public ::testing::TestWithParam<permute_eltwise_reshape_params> {
+public:
+    template <typename T>
+    void run_test(const permute_eltwise_reshape_params& p) {
+        auto& engine = get_test_engine();
+        tests::random_generator rg(GET_SUITE_NAME);
+        const std::vector<uint16_t> order{0, 3, 1, 4, 2};
+        ov::Shape out_shape(order.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            out_shape[i] = p.in_shape[order[i]];
+        }
+        const auto count = ov::shape_size(p.in_shape);
+
+        auto input = engine.allocate_memory(layout{ov::PartialShape(p.in_shape), p.data_type, format::bfzyx});
+        auto peer = engine.allocate_memory(layout{ov::PartialShape(out_shape), p.data_type, format::bfzyx});
+        auto input_data = rg.generate_random_1d<T>(count, -8, 8);
+        auto peer_data = rg.generate_random_1d<T>(count, -8, 8);
+        set_values(input, input_data);
+        set_values(peer, peer_data);
+
+        // As the GPU plugin translates a Reshape to a lower rank in legacy shape infer: a reorder to bfyx, which merges the
+        // output z and y ([B, H, C, W, D] -> [B, H, C * W, D]), then the reshape, here to [B, H * C, W * D].
+        const auto& s = out_shape;
+        topology topology(input_layout("input", input->get_layout()),
+                          data("peer", peer),
+                          permute("permute", input_info("input"), order),
+                          eltwise("add", input_info("permute"), input_info("peer"), eltwise_mode::sum),
+                          reorder("reorder", input_info("add"), format::bfyx, p.data_type),
+                          reshape("reshape", input_info("reorder"), tensor(batch(s[0]), feature(s[1] * s[2]), spatial(1, s[3] * s[4]))));
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+
+        auto inst = network.get_primitive("permute");
+        ASSERT_EQ(inst->get_impl()->get_kernel_name(), "permute_ref");
+        const auto& node = inst->get_node();
+        ASSERT_EQ(node.get_fused_primitives().size(), size_t(1));
+        ASSERT_TRUE(node.get_fused_primitives()[0].is_type<eltwise>());
+        ASSERT_EQ(node.get_input_layout(0).format, format::bfzyx);
+        ASSERT_EQ(node.get_output_layout().format, format::bfyx) << "reorder to 4D is not fused";
+        const auto jit = get_kernels_jit(node);
+        EXPECT_EQ(get_jit_int(jit, "OUT_VEC_SIZE"), p.out_vec_size);
+        if (p.out_vec_size > 0) {
+            EXPECT_NE(jit.find("#define OUT_VEC_AXIS z\n"), std::string::npos);
+        }
+
+        auto output = network.execute().at("reshape").get_memory();
+        ASSERT_EQ(output->count(), count);
+        const auto in_strides = ov::row_major_strides(p.in_shape);
+        const auto out_strides = ov::row_major_strides(out_shape);
+        const float tolerance = std::is_same<T, ov::float16>::value ? 2e-2f : 1e-5f;
+        cldnn::mem_lock<T, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (size_t out_idx = 0; out_idx < count; ++out_idx) {
+            size_t in_idx = 0;
+            for (size_t d = 0; d < out_shape.size(); ++d) {
+                in_idx += (out_idx / out_strides[d] % out_shape[d]) * in_strides[order[d]];
+            }
+            const auto expected = static_cast<T>(static_cast<float>(input_data[in_idx]) + static_cast<float>(peer_data[out_idx]));
+            ASSERT_NEAR(static_cast<float>(output_ptr[out_idx]), static_cast<float>(expected), tolerance) << "out_idx " << out_idx;
+        }
+    }
+};
+}  // namespace
+
+TEST_P(permute_eltwise_reshape_out_vec, basic) {
+    const auto& p = GetParam();
+    if (p.data_type == data_types::f16) {
+        run_test<ov::float16>(p);
+    } else {
+        run_test<float>(p);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, permute_eltwise_reshape_out_vec, ::testing::ValuesIn(std::vector<permute_eltwise_reshape_params>{
+    permute_eltwise_reshape_params{ { 4, 32, 32, 32, 32 }, data_types::f16, 8 },  // timm PosEmbedRel of sebotnet33ts_256
+    permute_eltwise_reshape_params{ { 2, 4, 12, 6, 16 }, data_types::f32, 4 },
+    permute_eltwise_reshape_params{ { 2, 3, 6, 5, 4 }, data_types::f16, 2 },
+    permute_eltwise_reshape_params{ { 1, 3, 5, 4, 6 }, data_types::f32, -1 },
+}), [](const ::testing::TestParamInfo<permute_eltwise_reshape_params>& info) {
+    std::string name = "in";
+    for (const auto dim : info.param.in_shape) {
+        name += "_" + std::to_string(dim);
+    }
+    return name + "_" + ov::element::Type(info.param.data_type).get_type_name();
+});
 
 // -----------------------------------------------------------------------------
 // Regression coverage for fold_higher_rank_fused_peer() (kernel_selector_helper.h):

@@ -2938,3 +2938,156 @@ TEST(permute_gpu_dynamic, shape_agnostic_021_to_fsv16_f16) {
 TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
     test_permute_dynamic_to_fsv16({0, 3, 1, 2}, {1, -1, -1, 24}, {{1, 4, 6, 24}, {1, 7, 3, 24}, {1, 4, 6, 24}});
 }
+
+// permute_ref dispatches its work items along the input x. When the output x is another spatial input axis, a static
+// planar permute_ref computes OUT_VEC_SIZE (8, 4 or 2) consecutive values of that axis per work item and stores them at
+// once. Other cases (an axis size not divisible by 2, an output x taken from b, f or x) store one value per work item.
+namespace {
+// JIT of the impl that the kernel selector creates for the node with the given (static or dynamic) params
+std::string get_kernels_jit(const program_node& node, const kernel_impl_params& params) {
+    auto impl_manager = node.type()->choose_impl(node, ImplementationManager::get_shape_type(params));
+    OPENVINO_ASSERT(impl_manager != nullptr, "No implementation for ", node.id());
+    std::string jit;
+    for (const auto& source : impl_manager->create(node, params)->get_kernels_source()) {
+        if (source) {
+            jit += source->jit;
+        }
+    }
+    return jit;
+}
+
+// Integer value of "#define name ..." in the jit, -1 when it is not defined
+int64_t get_jit_int(const std::string& jit, const std::string& name) {
+    const std::string key = "#define " + name + " ";
+    const auto pos = jit.find(key);
+    return pos == std::string::npos ? -1 : std::stoll(jit.substr(pos + key.size()));
+}
+
+// Compares a plain permute output with the input transposed on the host
+template <typename T>
+void check_permute_output(const memory::ptr& output, const std::vector<T>& input_data, const ov::Shape& shape, const std::vector<uint16_t>& order) {
+    ov::Shape out_shape(shape.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+        out_shape[i] = shape[order[i]];
+    }
+    ASSERT_EQ(output->get_layout().get_partial_shape(), ov::PartialShape(out_shape));
+
+    const auto in_strides = ov::row_major_strides(shape);
+    const auto out_strides = ov::row_major_strides(out_shape);
+    cldnn::mem_lock<T, mem_lock_type::read> output_ptr(output, get_test_stream());
+    for (size_t out_idx = 0; out_idx < ov::shape_size(out_shape); ++out_idx) {
+        size_t in_idx = 0;
+        for (size_t d = 0; d < out_shape.size(); ++d) {
+            in_idx += (out_idx / out_strides[d] % out_shape[d]) * in_strides[order[d]];
+        }
+        ASSERT_EQ(output_ptr[out_idx], input_data[in_idx]) << "shape " << shape << ", out_idx " << out_idx;
+    }
+}
+
+struct permute_ref_out_vec_param {
+    ov::Shape shape;
+    std::vector<uint16_t> order;
+    data_types dt;
+    int64_t out_vec_size;  // -1: one value per work item
+};
+
+class permute_ref_out_vec : public ::testing::TestWithParam<permute_ref_out_vec_param> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<permute_ref_out_vec_param>& info) {
+        std::ostringstream result;
+        result << "shape";
+        for (const auto dim : info.param.shape) {
+            result << "_" << dim;
+        }
+        result << "_order";
+        for (const auto axis : info.param.order) {
+            result << "_" << axis;
+        }
+        result << "_" << ov::element::Type(info.param.dt);
+        return result.str();
+    }
+
+    template <typename T>
+    void run_test(const permute_ref_out_vec_param& p) {
+        auto& engine = get_test_engine();
+        tests::random_generator rg(GET_SUITE_NAME);
+        const auto fmt = format::get_default_format(p.shape.size());
+        auto input = engine.allocate_memory(layout{ov::PartialShape(p.shape), p.dt, fmt});
+        auto input_data = rg.generate_random_1d<T>(input->count(), -8, 8);
+        set_values(input, input_data);
+
+        topology topology(input_layout("input", input->get_layout()), permute("permute", input_info("input"), p.order));
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"permute", {fmt, "permute_ref"}}}));
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+
+        auto inst = network.get_primitive("permute");
+        ASSERT_EQ(inst->get_impl()->get_kernel_name(), "permute_ref");
+        const auto& node = inst->get_node();
+        EXPECT_EQ(get_jit_int(get_kernels_jit(node, *node.get_kernel_impl_params()), "OUT_VEC_SIZE"), p.out_vec_size);
+
+        auto output = network.execute().at("permute").get_memory();
+        check_permute_output(output, input_data, p.shape, p.order);
+    }
+};
+}  // namespace
+
+TEST_P(permute_ref_out_vec, static_planar) {
+    const auto& p = GetParam();
+    if (p.dt == data_types::f16) {
+        run_test<ov::float16>(p);
+    } else {
+        run_test<float>(p);
+    }
+}
+
+// Orders are OV orders. The output x is the input axis order.back().
+INSTANTIATE_TEST_SUITE_P(smoke_permute_ref_out_vec,
+                         permute_ref_out_vec,
+                         ::testing::ValuesIn(std::vector<permute_ref_out_vec_param>{
+                             // timm PosEmbedRel order: output x = input z
+                             {{2, 4, 8, 6, 16}, {0, 3, 1, 4, 2}, data_types::f16, 8},
+                             {{2, 4, 6, 6, 10}, {0, 3, 1, 4, 2}, data_types::f32, 2},
+                             // output x = input y
+                             {{1, 2, 8, 8, 8}, {0, 1, 2, 4, 3}, data_types::f32, 8},
+                             {{2, 3, 12, 5}, {0, 3, 1, 2}, data_types::f32, 4},
+                             {{1, 3, 7, 5}, {0, 3, 1, 2}, data_types::f16, -1},
+                             // 6D, output x = input z, which is between y and w in the work item decomposition
+                             {{1, 2, 3, 4, 6, 5}, {0, 2, 5, 1, 4, 3}, data_types::f16, 4},
+                             // output x = input f
+                             {{2, 16, 4, 8}, {0, 2, 3, 1}, data_types::f32, -1},
+                         }),
+                         permute_ref_out_vec::get_test_case_name);
+
+// A dynamic planar permute runs the shape-agnostic permute_ref for every shape. It is compiled before the shape is known,
+// so it stores one value per work item, and the dispatch that is updated for each shape must not be divided either.
+// A static impl for the same shapes would vectorize (out_vec_size).
+TEST(permute_ref_out_vec_dynamic, shape_agnostic_stays_scalar) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const std::vector<uint16_t> order{0, 3, 1, 4, 2};
+
+    topology topology(input_layout("input", layout{ov::PartialShape::dynamic(order.size()), data_types::f16, format::bfzyx}),
+                      permute("permute", input_info("input"), order));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+
+    const std::vector<std::pair<ov::Shape, int64_t>> shapes = {{{2, 4, 8, 6, 16}, 8}, {{1, 3, 4, 5, 6}, 4}};
+    for (const auto& [shape, out_vec_size] : shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f16, format::bfzyx});
+        auto input_data = rg.generate_random_1d<ov::float16>(input->count(), -8, 8);
+        set_values(input, input_data);
+        network.set_input_data("input", input);
+
+        auto output = network.execute().at("permute").get_memory();
+        auto inst = network.get_primitive("permute");
+        ASSERT_TRUE(inst->get_impl()->is_dynamic()) << "shape " << shape;
+        ASSERT_EQ(inst->get_impl()->get_kernel_name(), "permute_ref");
+        const auto& node = inst->get_node();
+        EXPECT_EQ(get_jit_int(get_kernels_jit(node, *node.get_kernel_impl_params()), "OUT_VEC_SIZE"), -1);
+        EXPECT_EQ(get_jit_int(get_kernels_jit(node, *inst->get_impl_params()), "OUT_VEC_SIZE"), out_vec_size) << "shape " << shape;
+        ASSERT_NO_FATAL_FAILURE(check_permute_output(output, input_data, shape, order));
+    }
+}
