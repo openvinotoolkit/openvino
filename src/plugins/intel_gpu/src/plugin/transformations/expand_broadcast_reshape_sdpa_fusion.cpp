@@ -4,6 +4,7 @@
 
 #include "expand_broadcast_reshape_sdpa_fusion.hpp"
 
+#include <algorithm>
 #include <optional>
 
 #include "intel_gpu/op/kv_cache.hpp"
@@ -25,6 +26,34 @@
 
 namespace ov::intel_gpu {
 using ov::pass::pattern::op::Or;
+
+namespace {
+// True when the 5D expansion only inserts a unit axis into its source; otherwise it also splits or merges
+// dimensions (e.g. flat [1, 1, L*H, S] cache rows into [1, L, H, 1, S]) and its source cannot replace it.
+bool only_inserts_unit_axis(const ov::Node& expansion) {
+    const auto& in = expansion.get_input_partial_shape(0);
+    const auto& out = expansion.get_output_partial_shape(0);
+    if (in.rank().is_dynamic() || out.rank().is_dynamic() || out.size() != in.size() + 1) {
+        return false;
+    }
+    auto same_dim = [](const ov::Dimension& a, const ov::Dimension& b) {
+        return a.is_static() ? b.is_static() && a.get_length() == b.get_length() : b.is_dynamic();
+    };
+    for (size_t axis = 0; axis < out.size(); ++axis) {
+        if (out[axis].is_dynamic() || out[axis].get_length() != 1) {
+            continue;
+        }
+        bool same = true;
+        for (size_t i = 0; i < in.size() && same; ++i) {
+            same = same_dim(in[i], out[i < axis ? i : i + 1]);
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
 
 ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
     using namespace ov::pass::pattern;
@@ -203,7 +232,8 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
                 auto key_source = reshape_k->input_value(0);
                 auto value_source = reshape_v->input_value(0);
                 if (!rank_matches_order(key_source, sdpa->get_input1_transpose_order().size()) ||
-                    !rank_matches_order(value_source, sdpa->get_input2_transpose_order().size())) {
+                    !rank_matches_order(value_source, sdpa->get_input2_transpose_order().size()) ||
+                    !only_inserts_unit_axis(*reshape_k) || !only_inserts_unit_axis(*reshape_v)) {
                     return false;
                 }
                 sdpa->input(1).replace_source_output(key_source);
@@ -263,7 +293,7 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
             const auto& pshape = input.get_partial_shape();
 
             // If it's already 4D, we don't need to do anything
-            if (pshape.rank().is_static() && pshape.rank().get_length() == 4) {
+            if (pshape.rank().is_static() && pshape.rank().get_length() == 4 && only_inserts_unit_axis(*orig_5d_expansion)) {
                 return input;
             }
 
@@ -299,6 +329,9 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
                 }
                 // Remove the broadcast axis
                 shape_vec.erase(shape_vec.begin() + broadcast_axis);
+                if (std::count(shape_vec.begin(), shape_vec.end(), -1) > 1) {
+                    return std::nullopt;
+                }
 
                 auto new_shape_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, shape_vec);
                 auto new_reshape = std::make_shared<ov::op::v1::Reshape>(input, new_shape_const, orig_special_zero);
