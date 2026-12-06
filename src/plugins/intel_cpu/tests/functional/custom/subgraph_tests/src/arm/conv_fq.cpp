@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <vector>
+#include <cstdlib>
+#include <string_view>
+#include <tuple>
 
 #include "common_test_utils/node_builders/activation.hpp"
 #include "common_test_utils/node_builders/group_convolution.hpp"
@@ -241,9 +243,13 @@ TEST_P(ConvAndFQ, CompareWithRefs) {
     runAndCheckConvolution();
 }
 
+#if defined(OPENVINO_ARCH_ARM64)
 namespace {
 
-#if defined(OPENVINO_ARCH_ARM64)
+auto sdotScalar(float value) {
+    return op::v0::Constant::create(element::f32, Shape{}, {value});
+}
+
 TEST(smoke_SdotConvolutionCPU, U8Oc16DirectExecution) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     if (!ov::with_cpu_arm_dotprod()) {
@@ -322,8 +328,113 @@ TEST(smoke_SdotConvolutionCPU, U8Oc16DirectExecution) {
     }
 }
 
-auto sdotScalar(float value) {
-    return op::v0::Constant::create(element::f32, Shape{}, {value});
+TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+
+    ov::Core core;
+    for (const auto& [low, biasFirst, pdpd] : {std::tuple{0.F, false, false},
+                                               std::tuple{0.F, true, false},
+                                               std::tuple{-0.32F, false, false},
+                                               std::tuple{0.F, false, true}}) {
+        SCOPED_TRACE(::testing::Message() << "low=" << low << ", biasFirst=" << biasFirst << ", pdpd=" << pdpd);
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 3, 32, 65});
+        const auto lo = sdotScalar(low);
+        const auto hi = sdotScalar(low + 2.55F);
+        const auto data = std::make_shared<op::v0::FakeQuantize>(param, lo, hi, lo, hi, 256);
+        const auto weights = op::v0::Constant::create(element::i8, Shape{16, 3, 3, 3}, {1});
+        const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+        const auto scaled = std::make_shared<op::v1::Multiply>(convert, sdotScalar(0.02F));
+        const auto conv = std::make_shared<op::v1::Convolution>(data,
+                                                                scaled,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+        const auto biasValue =
+            pdpd ? op::v0::Constant::create(element::f32, Shape{1, 16, 1, 1}, {-0.2F}) : sdotScalar(-0.2F);
+        const auto broadcast = pdpd ? op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 0)
+                                    : op::AutoBroadcastSpec(op::AutoBroadcastType::NUMPY);
+        const auto bias = biasFirst ? std::make_shared<op::v1::Add>(biasValue, conv, broadcast)
+                                    : std::make_shared<op::v1::Add>(conv, biasValue, broadcast);
+        const auto prelu = std::make_shared<op::v0::PRelu>(bias, sdotScalar(0.1F));
+        const auto model = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        auto request = compiled.create_infer_request();
+        auto input = request.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 1.F);
+        request.infer();
+
+        const auto convolutions = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1U);
+        const auto impl = convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+#    if defined(ANDROID) || defined(__ANDROID__)
+        EXPECT_NE(impl, "jit_I8");
+#    else
+        EXPECT_EQ(impl == "jit_I8", low == 0.F);
+#    endif
+        const auto output = request.get_output_tensor();
+        EXPECT_NEAR(output.data<const float>()[0], 0.04F, 0.002F);
+        EXPECT_NEAR(output.data<const float>()[66], 0.34F, 0.002F);
+    }
+}
+
+TEST(smoke_SdotConvolutionCPU, SpatialAddMatchesReference) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+
+    constexpr size_t batches = 2, channels = 16, height = 8, width = 128;
+    const auto param = std::make_shared<op::v0::Parameter>(element::f32, Shape{batches, 3, height, width});
+    const auto low = sdotScalar(0.F);
+    const auto high = sdotScalar(2.55F);
+    const auto data = std::make_shared<op::v0::FakeQuantize>(param, low, high, low, high, 256);
+    const auto weights = op::v0::Constant::create(element::i8, Shape{channels, 3, 3, 3}, {1});
+    const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+    std::vector<float> channelScales(channels);
+    for (size_t channel = 0; channel < channels; ++channel) {
+        channelScales[channel] = 0.02F * static_cast<float>(channel + 1);
+    }
+    const auto scales = op::v0::Constant::create(element::f32, Shape{channels, 1, 1, 1}, channelScales);
+    const auto scaled = std::make_shared<op::v1::Multiply>(convert, scales);
+    const auto conv = std::make_shared<op::v1::Convolution>(data,
+                                                            scaled,
+                                                            Strides{1, 1},
+                                                            CoordinateDiff{1, 1},
+                                                            CoordinateDiff{1, 1},
+                                                            Strides{1, 1});
+    std::vector<float> biasValues(batches * height);
+    for (size_t row = 0; row < biasValues.size(); ++row) {
+        biasValues[row] = static_cast<float>(row + 1);
+    }
+    const auto spatialBias = op::v0::Constant::create(element::f32, Shape{batches, 1, height, 1}, biasValues);
+    ov::Core core;
+    for (const bool biasFirst : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "biasFirst=" << biasFirst);
+        const auto add = biasFirst ? std::make_shared<op::v1::Add>(spatialBias, conv)
+                                   : std::make_shared<op::v1::Add>(conv, spatialBias);
+        const auto prelu = std::make_shared<op::v0::PRelu>(add, sdotScalar(0.1F));
+        const auto model = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
+        auto compiled = core.compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+        auto request = compiled.create_infer_request();
+        auto input = request.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 0.F);
+        request.infer();
+
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), (Shape{batches, channels, height, width}));
+        const auto* values = output.data<const float>();
+        for (size_t index = 0; index < output.get_size(); ++index) {
+            const auto batch = index / (channels * height * width);
+            const auto row = (index / width) % height;
+            ASSERT_FLOAT_EQ(values[index], biasValues[batch * height + row]) << "index=" << index;
+        }
+    }
 }
 
 class ConvAndFQSdotOc1 : public testing::WithParamInterface<bool>, public SubgraphBaseTest, public CPUTestsBase {
@@ -429,6 +540,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotSignedOc1, ConvAndFQSdotOc1, testin
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1, ConvAndFQSdotOc1, testing::Values(true));
 #    endif
 
+}  // namespace
+#endif
+
+namespace {
+
+#if defined(OPENVINO_ARCH_ARM64)
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
     void SetUp() override {
@@ -565,6 +682,146 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
                                             ::testing::Values(ConvType::Regular),
                                             ::testing::Values(utils::DEVICE_CPU)),
                          ConvAndFQChainedI8ZeroPoint::getTestCaseName);
+
+TEST(smoke_SdotConvolutionCPU, MultiBlockOutputChannels) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+
+    ov::Core core;
+    for (const size_t oc : {32U, 64U}) {
+        SCOPED_TRACE(::testing::Message() << "oc=" << oc);
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 3, 32, 65});
+        const auto data = std::make_shared<op::v0::FakeQuantize>(param,
+                                                                 sdotScalar(0.F),
+                                                                 sdotScalar(2.55F),
+                                                                 sdotScalar(0.F),
+                                                                 sdotScalar(2.55F),
+                                                                 256);
+        std::vector<int8_t> wData(oc * 3 * 3 * 3);
+        for (size_t i = 0; i < wData.size(); ++i) {
+            wData[i] = static_cast<int8_t>(static_cast<int>(i % 5) - 1);
+        }
+        const auto weights = op::v0::Constant::create(element::i8, Shape{oc, 3, 3, 3}, wData);
+        const auto scaled = std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(weights, element::f32),
+                                                               sdotScalar(0.02F));
+        const auto conv = std::make_shared<op::v1::Convolution>(data,
+                                                                scaled,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+        const auto bias = std::make_shared<op::v1::Add>(conv, sdotScalar(-0.2F));
+        const auto prelu = std::make_shared<op::v0::PRelu>(bias, sdotScalar(0.1F));
+        const auto model = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
+
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        const auto convs = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convs.size(), 1U);
+#    if defined(ANDROID) || defined(__ANDROID__)
+        EXPECT_NE(convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>(), "jit_I8");
+#    else
+        EXPECT_EQ(convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>(), "jit_I8");
+#    endif
+        auto req = compiled.create_infer_request();
+        auto input = req.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 1.F);
+        req.infer();
+        const auto output = req.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), (Shape{1, oc, 32, 65}));
+        for (size_t i = 0; i < output.get_size(); ++i) {
+            ASSERT_TRUE(std::isfinite(output.data<const float>()[i]));
+        }
+    }
+}
+
+#    if defined(OV_CPU_WITH_ACL) && !defined(ANDROID) && !defined(__ANDROID__) && !defined(_MSC_VER)
+TEST(smoke_SparseI8mmConvolutionCPU, U8AndF32DispatchAndAccuracy) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
+    }
+    const auto* disableI8mmEnv = std::getenv("OV_CPU_ARM_DISABLE_I8MM");
+    const bool i8mmEnabled = !disableI8mmEnv || std::string_view(disableI8mmEnv) != "1";
+
+    ov::Core core;
+    // 1. Requantized U8 output (< 512 channels, no LPT channel gate): 64 -> 64, W%4 == 1 tail.
+    for (const auto& [inLo, inHi, withRelu] : {std::tuple{0.F, 25.5F, true}, std::tuple{-2.0F, 13.9375F, false}}) {
+        SCOPED_TRACE(::testing::Message() << "inLo=" << inLo << " withRelu=" << withRelu);
+        const Shape inShape{1, 64, 16, 65};
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+        const auto fqIn = utils::make_fake_quantize(param, element::f32, 256, {}, {inLo}, {inHi}, {inLo}, {inHi});
+        const auto wei = op::v0::Constant::create(element::i8, Shape{64, 64, 3, 3}, {2});
+        const auto wMul = std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(wei, element::f32),
+                                                             sdotScalar(0.001F));
+        const auto conv = std::make_shared<op::v1::Convolution>(fqIn,
+                                                                wMul,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+        const auto bias = op::v0::Constant::create(element::f32, Shape{1, 64, 1, 1}, std::vector<float>(64, 0.1F));
+        std::shared_ptr<Node> cur = std::make_shared<op::v1::Add>(conv, bias);
+        if (withRelu) {
+            cur = std::make_shared<op::v0::Relu>(cur);
+        }
+        const auto fqOut = utils::make_fake_quantize(cur, element::f32, 256, {}, {0.F}, {19.07F}, {0.F}, {19.07F});
+        const auto pool =
+            std::make_shared<op::v1::MaxPool>(fqOut, Strides{1, 1}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
+        const auto model = std::make_shared<Model>(OutputVector{pool}, ParameterVector{param});
+
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        const auto convs = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convs.size(), 1U);
+        const auto impl = convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_EQ(impl, i8mmEnabled ? "jit_I8" : "winograd_acl_f16");
+        auto req = compiled.create_infer_request();
+        auto input = req.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 1.F);
+        req.infer();
+        const auto out = req.get_output_tensor();
+        for (size_t i = 0; i < out.get_size(); ++i) {
+            ASSERT_TRUE(std::isfinite(out.data<const float>()[i]));
+        }
+    }
+
+    // 2. FP32 output with PRelu + asymmetric zero point: 16 -> 32 -> jit_I8 (I8MM) / f16 (DotProd); 64 -> 128 -> f16.
+    for (const auto& [ic, oc, expectJitOnI8mm] : {std::tuple{16U, 32U, true}, std::tuple{64U, 128U, false}}) {
+        SCOPED_TRACE(::testing::Message() << "ic=" << ic << " oc=" << oc);
+        const Shape inShape{1, ic, 32, 65};
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+        const auto fqIn = utils::make_fake_quantize(param, element::f32, 256, {}, {-0.32F}, {2.23F}, {-0.32F}, {2.23F});
+        const auto wei = op::v0::Constant::create(element::i8, Shape{oc, ic, 3, 3}, {1});
+        const auto wMul =
+            std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(wei, element::f32), sdotScalar(0.02F));
+        const auto conv = std::make_shared<op::v1::Convolution>(fqIn,
+                                                                wMul,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+        const auto bias = op::v0::Constant::create(element::f32, Shape{1, oc, 1, 1}, std::vector<float>(oc, -0.2F));
+        const auto add = std::make_shared<op::v1::Add>(conv, bias);
+        const auto prelu = std::make_shared<op::v0::PRelu>(add, sdotScalar(0.1F));
+        const auto fqOut = utils::make_fake_quantize(prelu, element::f32, 256, {}, {-1.F}, {5.F}, {-1.F}, {5.F});
+        const auto model = std::make_shared<Model>(OutputVector{fqOut}, ParameterVector{param});
+
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        const auto convs = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convs.size(), 1U);
+        const auto impl = convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_EQ(impl == "jit_I8", i8mmEnabled && expectJitOnI8mm) << "impl=" << impl;
+        EXPECT_EQ(impl.find("f32"), std::string::npos) << "unexpected f32 fallback: " << impl;
+    }
+}
+#    endif
 #endif
 
 std::vector<InputShape> inputShapes{{{}, {{4, 3, 2, 2}}}, {{-1, 3, -1, 2}, {{1, 3, 4, 2}}}};
