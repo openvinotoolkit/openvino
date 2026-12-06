@@ -44,7 +44,8 @@ class TRANSFORMATIONS_API StackedWeightedSumToMatMul;
  *                                                        └──────────────┘
  *
  * A weighted sum is rewritten when:
- *  - the stack is a floating-point Concat on axis 0 of tensors unsqueezed on axis 0, so it is a contiguous [n, D] matrix;
+ *  - the stack is a floating-point Concat on axis 0 of tensors unsqueezed on axis 0,
+ *    so it is a contiguous [n, D] matrix;
  *  - W_k is constant and has one value per part (it varies along axis 0 only), so it is one row of W;
  *  - the Multiply only feeds the ReduceSum, otherwise the broadcast product would still be computed;
  *  - ReduceSum reduces axis 0 with keep_dims = false.
