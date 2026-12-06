@@ -27,8 +27,21 @@ namespace ov::op::internal {
 ///
 /// Kind MANIFOLD (manifold-constrained hyper-connections, mHC): the WRITE mixes the branches with a C x C matrix
 /// comb laid out [src][dst], which READ derives per token:
+///   READ (branch merge), with x = R as one C*D vector:
+///     xbar   = x / sqrt(mean(x^2) + epsilon) * gain   (one RMSNorm over all C*D channels)
+///     logits = fn * xbar                              (fn [(2+C)*C, C*D])
+///     pre    = sigmoid(logits[0:C] * scale[0] + base[0:C]) + mix_eps
+///     post   = 2 * sigmoid(logits[C:2C] * scale[1] + base[C:2C])
+///     comb   = sinkhorn(logits[2C:] * scale[2] + base[2C:])   viewed as [src][dst]
+///     mixed  = sum_c pre_c * R_c                      (the branches as they are, not normalized)
+///     sinkhorn: softmax over dst, + mix_eps, then divide every column by (its sum + mix_eps); then
+///     (sinkhorn_iterations - 1) times: the same for every row, then for every column.
+///     Inputs: residual [.., C*D], gain [C*D], fn, scale [3], base [(2+C)*C].
+///     Outputs: mixed [.., D], post [.., C], comb [.., C, C]. produce_write_gate must be true: post and comb are the
+///     write gate of this kind.
 ///   WRITE (branch update): R'_d = post_d * Y + sum_s comb[s][d] * R_s
-///   Inputs: residual [.., C*D], Y [.., D], post [.., C], comb [.., C, C].
+///     Inputs: residual [.., C*D], Y [.., D], post [.., C], comb [.., C, C].
+///   FINAL_MIX is not defined for this kind.
 ///
 /// \ingroup ov_ops_cpp_api
 class OPENVINO_API GatedResidual : public ov::op::Op {
@@ -45,6 +58,15 @@ public:
     enum class Kind {
         GATED = 0,     ///< low-rank channel-wise read gate, per-branch scalar write gate, no cross-branch mixing
         MANIFOLD = 1,  ///< mHC: the write mixes the branches with a Sinkhorn-normalized C x C matrix
+    };
+
+    /// Input indices of a MANIFOLD READ node.
+    struct ManifoldReadInput {
+        static constexpr size_t RESIDUAL = 0;     ///< [.., C*D]
+        static constexpr size_t NORM_WEIGHT = 1;  ///< [C*D]
+        static constexpr size_t FN = 2;           ///< [(2+C)*C, C*D]
+        static constexpr size_t SCALE = 3;        ///< [3]
+        static constexpr size_t BASE = 4;         ///< [(2+C)*C]
     };
 
     /// Input indices of a MANIFOLD WRITE node.

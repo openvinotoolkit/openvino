@@ -347,15 +347,48 @@ sizes, or the compressed-weight form, and is expected to reject or not fuse the 
 
 **Kind MANIFOLD (manifold-constrained hyper-connections)**
 
-With ``kind="manifold"`` the operation is a manifold-constrained hyper-connection (mHC). Its WRITE
-mixes the branches with a ``C x C`` matrix ``comb`` (laid out ``[src][dst]``) and scales the
-sub-layer output per branch with ``post``:
+With ``kind="manifold"`` the operation is a manifold-constrained hyper-connection (mHC). READ
+normalizes all ``C*D`` channels of the residual row together, projects them to ``(2 + C) * C``
+logits, and derives three coefficient sets: ``pre`` weights that merge the branches, ``post``
+weights that scale the sub-layer output on WRITE, and a ``C x C`` matrix ``comb`` (laid out
+``[src][dst]``) that WRITE uses to mix the branches. ``comb`` is normalized towards a doubly
+stochastic matrix with Sinkhorn iterations.
 
 .. math::
 
+   \bar{x} = \frac{R}{\sqrt{\operatorname{mean}(R^2) + \epsilon}} \odot \gamma
+   \qquad z = \mathrm{fn}\, \bar{x}
+
+   \mathrm{pre}_c = \operatorname{sigmoid}(z_c s_0 + b_c) + \epsilon_{mix}
+   \qquad \mathrm{post}_c = 2\,\operatorname{sigmoid}(z_{C+c} s_1 + b_{C+c})
+
+   M = \sum_{c=0}^{C-1} \mathrm{pre}_c\, R_c
+
    R'_d = \mathrm{post}_d\, Y + \sum_{s=0}^{C-1} \mathrm{comb}_{s,d}\, R_s
 
+The mean is over all ``C*D`` channels, and ``M`` merges the branches as they are, not normalized.
+
 .. code-block:: py
+
+   def sinkhorn(c, iterations, eps):
+       # c: [..., C, C] as [src][dst]; the first column normalization counts as one iteration
+       c = torch.softmax(c, dim=-1) + eps
+       c = c / (c.sum(dim=-2, keepdim=True) + eps)
+       for _ in range(iterations - 1):
+           c = c / (c.sum(dim=-1, keepdim=True) + eps)
+           c = c / (c.sum(dim=-2, keepdim=True) + eps)
+       return c
+
+   def manifold_read(residual, norm_weight, fn, scale, base, C, D, epsilon, sinkhorn_iterations, mix_eps):
+       # residual: [..., C*D], norm_weight: [C*D], fn: [(2+C)*C, C*D], scale: [3], base: [(2+C)*C]
+       x = residual.float()
+       x_bar = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + epsilon) * norm_weight.float()
+       z = F.linear(x_bar, fn.float())                                   # [..., (2+C)*C]
+       pre = torch.sigmoid(z[..., :C] * scale[0] + base[:C]) + mix_eps
+       post = 2.0 * torch.sigmoid(z[..., C:2 * C] * scale[1] + base[C:2 * C])
+       comb = sinkhorn((z[..., 2 * C:] * scale[2] + base[2 * C:]).unflatten(-1, (C, C)), sinkhorn_iterations, mix_eps)
+       mixed = (pre.unsqueeze(-1) * x.unflatten(-1, (C, D))).sum(dim=-2)  # [..., D]
+       return mixed.to(residual.dtype), post.to(residual.dtype), comb.to(residual.dtype)
 
    def manifold_write(residual, sublayer_y, post, comb, C, D):
        # residual: [..., C*D], sublayer_y: [..., D], post: [..., C], comb: [..., C, C] as [src][dst]
@@ -363,12 +396,17 @@ sub-layer output per branch with ``post``:
        out = post.float().unsqueeze(-1) * sublayer_y.float().unsqueeze(-2) + torch.einsum("...sd,...se->...de", comb.float(), r)
        return out.flatten(-2).to(residual.dtype)        # [..., C*D]
 
+* **MANIFOLD READ inputs**: ``residual`` ``[B, T, C*D]`` (0), ``norm_weight`` ``[C*D]`` (1),
+  ``fn`` ``[(2+C)*C, C*D]`` (2), ``scale`` ``[3]`` (3), ``base`` ``[(2+C)*C]`` (4). Inputs 1-4 may
+  have their own floating-point element types.
+* **MANIFOLD READ outputs**: ``mixed`` ``[B, T, D]`` (0), ``post`` ``[B, T, C]`` (1), ``comb``
+  ``[B, T, C, C]`` (2), all with the residual element type. ``post`` and ``comb`` are the write gate of
+  this kind, so ``produce_write_gate`` must be ``true``.
 * **MANIFOLD WRITE inputs**: ``residual`` ``[B, T, C*D]`` (0), ``sublayer_y`` ``[B, T, D]`` (1),
   ``post`` ``[B, T, C]`` (2), ``comb`` ``[B, T, C, C]`` (3). All share the residual element type and
   the leading dimensions.
 * **MANIFOLD WRITE output 0**: ``residual_out`` with the residual shape ``[B, T, C*D]``.
 * ``lowrank`` must be 0. The ``FINAL_MIX`` mode is not defined for this kind.
-
 
 **Example**
 

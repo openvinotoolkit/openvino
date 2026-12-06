@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
@@ -20,7 +22,7 @@ using GatedResidual = ov::op::internal::GatedResidual;
 using GatedResidualManifoldParams = std::tuple<GatedResidual::Mode,
                                                size_t,  // tokens T of a [1, T, C*D] residual
                                                size_t,  // D
-                                               bool>;   // unused by WRITE
+                                               bool>;   // READ: a norm gain other than ones
 
 class GatedResidualManifoldTest : public testing::WithParamInterface<GatedResidualManifoldParams>, public ov::test::TestsCommon {
 public:
@@ -48,9 +50,21 @@ protected:
         auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, tokens, C * hidden});
         ov::ParameterVector params{residual};
         ov::OutputVector args{residual};
-        for (const auto& shape : {ov::Shape{1, tokens, hidden}, ov::Shape{1, tokens, C}, ov::Shape{1, tokens, C, C}}) {
-            params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
-            args.push_back(params.back());
+        if (mode == GatedResidual::Mode::READ) {
+            const size_t logits = (2 + C) * C;
+            auto norm = random_tensor({C * hidden}, 0.5, 1, 11);
+            if (!gain) {
+                std::fill_n(norm.data<float>(), norm.get_size(), 1.0F);
+            }
+            args.push_back(std::make_shared<ov::op::v0::Constant>(norm));
+            args.push_back(std::make_shared<ov::op::v0::Constant>(random_tensor({logits, C * hidden}, -0.5, 1, 12)));
+            args.push_back(std::make_shared<ov::op::v0::Constant>(random_tensor({3}, 0.5, 1, 13)));
+            args.push_back(std::make_shared<ov::op::v0::Constant>(random_tensor({logits}, -0.3, 1, 14)));
+        } else {
+            for (const auto& shape : {ov::Shape{1, tokens, hidden}, ov::Shape{1, tokens, C}, ov::Shape{1, tokens, C, C}}) {
+                params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
+                args.push_back(params.back());
+            }
         }
         const auto op = std::make_shared<GatedResidual>(args, config);
         ov::ResultVector results;
@@ -87,6 +101,12 @@ INSTANTIATE_TEST_SUITE_P(
     smoke_GatedResidualManifoldWrite,
     GatedResidualManifoldTest,
     ::testing::Combine(::testing::Values(GatedResidual::Mode::WRITE), ::testing::Values(1, 7), ::testing::Values(64, 256), ::testing::Values(false)),
+    GatedResidualManifoldTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_GatedResidualManifoldRead,
+    GatedResidualManifoldTest,
+    ::testing::Combine(::testing::Values(GatedResidual::Mode::READ), ::testing::Values(1, 7), ::testing::Values(64, 256), ::testing::Values(false, true)),
     GatedResidualManifoldTest::getTestCaseName);
 
 }  // namespace

@@ -356,6 +356,28 @@ TEST_F(ConvertGatedResidualToCompressedTests, PerTensorScaleIsKept) {
     model_ref = getModelRef(opt);
 }
 
+// The pass compresses the low-rank gate weights of the GATED kind only: a MANIFOLD read keeps its projection as it is,
+// even when that projection is a compressed weight.
+TEST_F(ConvertGatedResidualToCompressedTests, ManifoldKindIsNotConverted) {
+    const ModelOptions opt;
+    auto residual = std::make_shared<op::v0::Parameter>(opt.data_type, PartialShape{-1, static_cast<int64_t>(CD)});
+    auto gain = std::make_shared<op::v0::Parameter>(opt.data_type, Shape{CD});
+    const size_t n_logits = (2 + C) * C;
+    OutputVector inputs{residual,
+                        gain,
+                        compressed_weight(n_logits, CD, opt, opt.zp),
+                        float_constant(opt.data_type, Shape{3}, 1.0F),
+                        float_constant(opt.data_type, Shape{n_logits}, 0.0F)};
+    Gr::Config config{Gr::Mode::READ, C, D, 0, EPS, true};
+    config.kind = Gr::Kind::MANIFOLD;
+    auto gr = std::make_shared<Gr>(inputs, config);
+    model = std::make_shared<Model>(
+        ResultVector{std::make_shared<op::v0::Result>(gr->output(0)),
+                     std::make_shared<op::v0::Result>(gr->output(1)),
+                     std::make_shared<op::v0::Result>(gr->output(2))},
+        ParameterVector{residual, gain});
+}
+
 class ConvertGatedResidualToCompressedUnsupportedTypeTests : public ConvertGatedResidualToCompressedTests {
 protected:
     element::TypeVector supported_weights_types() const override {

@@ -211,26 +211,54 @@ void GatedResidual::validate_and_infer_types() {
 void GatedResidual::validate_manifold() {
     const auto input_size = get_input_size();
     NODE_VALIDATION_CHECK(this,
-                          m_config.mode == Mode::WRITE,
-                          "GatedResidual (MANIFOLD) supports the WRITE mode only, got mode ",
+                          m_config.mode == Mode::READ || m_config.mode == Mode::WRITE,
+                          "GatedResidual (MANIFOLD) supports the READ and WRITE modes only, got mode ",
                           static_cast<int>(m_config.mode));
     NODE_VALIDATION_CHECK(this, m_config.lowrank == 0, "GatedResidual (MANIFOLD) has no low rank; L must be 0.");
     NODE_VALIDATION_CHECK(this,
                           m_config.sinkhorn_iterations > 0,
                           "GatedResidual (MANIFOLD) requires at least one Sinkhorn iteration.");
 
-    NODE_VALIDATION_CHECK(this,
-                          input_size == 4,
-                          "GatedResidual (MANIFOLD WRITE) expects 4 inputs (residual, Y, post, comb), got ",
-                          input_size);
-    auto merged_et = get_input_element_type(0);
-    for (size_t i = 1; i < input_size; ++i) {
+    if (m_config.mode == Mode::WRITE) {
         NODE_VALIDATION_CHECK(this,
-                              ov::element::Type::merge(merged_et, merged_et, get_input_element_type(i)),
-                              "GatedResidual (MANIFOLD WRITE) inputs must share the residual element type.");
+                              input_size == 4,
+                              "GatedResidual (MANIFOLD WRITE) expects 4 inputs (residual, Y, post, comb), got ",
+                              input_size);
+        auto merged_et = get_input_element_type(0);
+        for (size_t i = 1; i < input_size; ++i) {
+            NODE_VALIDATION_CHECK(this,
+                                  ov::element::Type::merge(merged_et, merged_et, get_input_element_type(i)),
+                                  "GatedResidual (MANIFOLD WRITE) inputs must share the residual element type.");
+        }
+        const auto output_shapes = shape_infer(this, ov::util::get_node_input_partial_shapes(*this));
+        set_output_type(0, merged_et, output_shapes[0]);
+        return;
     }
+
+    NODE_VALIDATION_CHECK(this,
+                          input_size == 5,
+                          "GatedResidual (MANIFOLD READ) expects 5 inputs (residual, norm, fn, scale, base), got ",
+                          input_size);
+    NODE_VALIDATION_CHECK(
+        this,
+        m_config.produce_write_gate,
+        "GatedResidual (MANIFOLD READ) always produces post and comb; produce_write_gate must be true.");
+    // The parameters may have their own floating-point types (for example a lower-precision fn).
+    for (size_t i = 1; i < input_size; ++i) {
+        const auto et = get_input_element_type(i);
+        NODE_VALIDATION_CHECK(this,
+                              et.is_dynamic() || et.is_real(),
+                              "GatedResidual (MANIFOLD READ) input ",
+                              i,
+                              " must have a floating-point element type, got ",
+                              et);
+    }
+    const auto out_et = get_input_element_type(0);
     const auto output_shapes = shape_infer(this, ov::util::get_node_input_partial_shapes(*this));
-    set_output_type(0, merged_et, output_shapes[0]);
+    set_output_size(output_shapes.size());
+    for (size_t i = 0; i < output_shapes.size(); ++i) {
+        set_output_type(i, out_et, output_shapes[i]);
+    }
 }
 
 std::shared_ptr<Node> GatedResidual::clone_with_new_inputs(const ov::OutputVector& new_args) const {
