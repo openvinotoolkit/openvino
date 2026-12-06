@@ -10,6 +10,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sparse_attention.hpp"
 #include "openvino/op/subtract.hpp"
@@ -195,11 +196,17 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     manager.register_pass<PositionIDsReplacerLFM2>(position_ids);
     manager.register_pass<PositionIDsReplacerGranite>(unsqueezed_position_ids);
     manager.register_pass<PositionIDsReplacerQwen3_5>(unsqueezed_position_ids);
+    // Frontends such as GGUF emit SelectiveSSM directly, so SelectiveSSMFusion does not count them.
+    const auto ops = model->get_ops();
+    const auto existing_ssm = std::count_if(ops.begin(), ops.end(), [](const auto& op) {
+        return ov::is_type<ov::op::internal::SelectiveSSM>(op);
+    });
     manager.run_passes(model);
 
-    OPENVINO_ASSERT(ssm_fusion->get_fused_count() == paged_ssm_fusion->get_fused_count(),
-                    "SelectiveSSMFusion fused ",
-                    ssm_fusion->get_fused_count(),
+    const auto expected_ssm = static_cast<size_t>(existing_ssm) + ssm_fusion->get_fused_count();
+    OPENVINO_ASSERT(expected_ssm == paged_ssm_fusion->get_fused_count(),
+                    "Model has ",
+                    expected_ssm,
                     " SelectiveSSM node(s), but PagedSelectiveSSMFusion converted ",
                     paged_ssm_fusion->get_fused_count(),
                     ". Stateful SSM nodes cannot be left in the graph.");
