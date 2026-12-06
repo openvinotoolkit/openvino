@@ -43,6 +43,8 @@ static inline uint ov_nv_wg_smem_base(void){
 // ov_nv_wg_collective_smem. A lane folds in its partner only when the partner exists, so short warps stay correct.
 // The runtime's reduce_max / reduce_min fold a 0 into the result on sm_80 (driver 590.48.01), so all three are
 // defined here.
+// No public NVIDIA bug report was found; reproduce with work_group_reduce_max over all-negative floats (returns 0),
+// and remove the max / min overrides once the built-ins return the true extremum on the supported drivers.
 #define OV_NV_WG_REDUCE_F(name, combine)                                                                              \
 inline float __attribute__((overloadable)) name(float x){                                                             \
     const uint total = ov_nv_get_total_threads();                                                                     \

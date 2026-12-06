@@ -53,6 +53,8 @@
 // The NVIDIA compiler (A100, driver 590.48.01) miscompiles a half8 -> float8 __builtin_convertvector whose operand
 // comes straight from a vector load, leaving lanes 0-5 unconverted. convert_float8 therefore widens lane by lane, and
 // the helpers below widen half vectors through convert_float<w>; the other widths convert correctly on the builtin.
+// No public NVIDIA bug report was found; reproduce with vload8 of half data followed by __builtin_convertvector(v, float8), and
+// remove the workaround once a driver converts all eight lanes.
 
 #undef convert_float
 #define convert_float(x)   ((float)(x))
@@ -131,7 +133,8 @@ OV_NV_H_BINARY_BCAST(fn,2) OV_NV_H_BINARY_BCAST(fn,3) OV_NV_H_BINARY_BCAST(fn,4)
 // exponents therefore go through pown and 0.5 through sqrt, both correctly rounded for every half base; -1 and -0.5,
 // common from Divide and from RMS / MVN patterns, take 1 / a and rsqrt, about ten times faster. fabs and the -inf
 // cases keep the results pow gives for -0 and -inf. Half pow is the only caller, and a constant exponent folds the
-// tests away.
+// tests away. No public NVIDIA bug report was found; remove once pow(114.0f, 2.0f) returns 12996.0f exactly on the
+// supported drivers.
 static inline float __attribute__((overloadable)) ov_nv_pow_f(float a, float b) {
     if (b == 0.5f)
         return (a == -INFINITY) ? INFINITY : fabs(sqrt(a));
@@ -188,7 +191,8 @@ OV_NV_H_TERNARY(mix)
 
 // fma rounds once, which going through float does not guarantee: rounding to float first can make the second
 // rounding pick the other half neighbour (fma(48, 64.0625, -2^-13) gives 3076 instead of 3074). fma.rn.f16 (sm_53
-// and later) rounds once; vectors apply it lane by lane.
+// and later) rounds once; vectors apply it lane by lane. The double rounding comes from the compiler having no half
+// fma of its own; drop this overload once the built-in half fma lowers to fma.rn.f16.
 static inline half __attribute__((overloadable)) fma(half a, half b, half c) {
     ushort r;
     __asm__("fma.rn.f16 %0, %1, %2, %3;"

@@ -12,6 +12,13 @@
 //     nvidia/compat_wg.cl       work-group collectives
 // Each file relies only on the ones before it, and lists them instead of #including them: primitive_db_gen.py strips
 // #include from batch headers, and its dependency sort fails on include graphs that reach a header along two paths.
+//
+// Minimum compute capability: sm_70. The prelude emits fma.rn.f16 (sm_53+, PTX ISA "Half Precision Floating Point
+// Instructions: fma"), atom.cas.b16 and fence.sc.gpu (sm_70+, PTX ISA "atom" and "membar / fence").
+//
+// Driver workarounds: the half8 -> float8 conversion and pow (compat_half.cl), half fma (compat_half.cl) and
+// work_group_reduce_max / min (compat_wg.cl) work around behaviour seen on A100 (sm_80) with driver 590.48.01. No public
+// NVIDIA bug report was found for them; each comment states how to reproduce it and when the workaround can go.
 
 #ifdef __NV_CL_C_VERSION
 
