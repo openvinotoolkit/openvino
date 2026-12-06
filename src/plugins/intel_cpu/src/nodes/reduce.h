@@ -156,6 +156,7 @@ private:
     void blocked2ncsp(const uint8_t* proc_ptr, uint8_t* out_ptr) const;
     void setPostOps(dnnl::primitive_attr& attr, const VectorDims& postOpDims, bool initWeights = false);
     void setJITBeyond5D();
+    int get_post_ops_channel_axis() const;
     std::vector<int> update_src_dims();
     bool canApplyJIT(const ov::element::Type& input_prec, const ov::element::Type& output_prec) const;
 
@@ -192,6 +193,10 @@ private:
     VectorDims src_dims;
     VectorDims process_dst_dims;
     VectorDims axes_for_reduction;
+    bool split_3d_post_ops = false;
+    size_t post_ops_outer = 1;
+    size_t post_ops_channel = 1;
+    size_t post_ops_inner = 1;
     std::vector<int> raw_axes;
     std::vector<uint8_t> intermediate_buf;
 
