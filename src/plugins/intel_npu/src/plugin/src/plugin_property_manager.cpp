@@ -797,10 +797,14 @@ void PluginPropertyManager::registerProperties() {
     register_property(ov::internal::caching_with_mmap.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return true;
     }, readOnlySetter);
+    register_property(ov::internal::emit_hsm_format.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
+        return true;
+    }, readOnlySetter);
     register_property(ov::internal::supported_properties.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return std::vector<ov::PropertyName>{ov::internal::caching_properties.name(),
                                              ov::internal::caching_with_mmap.name(),
-                                             ov::internal::cache_header_alignment.name()};
+                                             ov::internal::cache_header_alignment.name(),
+                                             ov::internal::emit_hsm_format.name()};
     }, readOnlySetter);
     register_property(ov::internal::cache_header_alignment.name(), false, ov::PropertyMutability::RO, alwaysSupported, [](const ov::AnyMap&) {
         return utils::STANDARD_PAGE_SIZE;
