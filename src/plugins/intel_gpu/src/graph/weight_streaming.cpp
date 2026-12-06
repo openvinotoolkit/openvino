@@ -5,15 +5,34 @@
 #include "weight_streaming.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <thread>
+
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
+#endif
 
 #include "data_inst.h"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/parallel.hpp"
 #include "program_node.h"
 
 namespace cldnn::weight_streaming {
@@ -23,6 +42,16 @@ namespace {
 using data_node = typed_program_node<data>;
 
 constexpr size_t slot_alignment = 4096;
+
+// Like ov::wsh::Extension::hint_evict: model pages that were read once leave the working set and stay reclaimable.
+void release_pages(const void* ptr, size_t bytes) {
+#ifdef _WIN32
+    constexpr uintptr_t page = 4096;
+    const auto begin = reinterpret_cast<uintptr_t>(ptr) & ~(page - 1);
+    const auto end = (reinterpret_cast<uintptr_t>(ptr) + bytes + page - 1) & ~(page - 1);
+    ::VirtualUnlock(reinterpret_cast<void*>(begin), end - begin);
+#endif
+}
 
 // Data node that only this consumer reads and that is not needed on the host, i.e. a candidate for a streamed module.
 data_node* exclusive_constant(program_node* dep) {
@@ -57,12 +86,419 @@ bool reads_constants_from_host(program& p) {
         if (mem->get_allocation_type() == allocation_type::usm_device) {
             return false;
         }
-        host = host || mem->get_allocation_type() == allocation_type::usm_host;
+        host = host || mem->get_allocation_type() == allocation_type::usm_host || is_host_view(*mem);
     }
     return host;
 }
 
 }  // namespace
+
+#ifdef _WIN32
+// Units are written once to an unbuffered file and read back for every pass with overlapped I/O that bypasses the page
+// cache. A reader thread fills the slots in unit order: it waits until the slot is no longer read by the compute queue,
+// reads the unit (straight into the slot, or into pinned staging that is then copied to a device slot) and sets the user
+// event the compute queue waits for.
+struct state::file_source {
+    static constexpr size_t chunk = 4 * 1024 * 1024;
+
+    struct job {
+        size_t unit;
+        size_t slot;
+        event::ptr slot_free;
+        event::ptr ready;
+    };
+
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::vector<uint64_t> offsets;  // file offset of each unit
+    std::vector<size_t> sizes;      // bytes of each unit, padded to the sector alignment
+    std::vector<std::vector<state::segment>> host_tier;  // per unit: pinned host copies, empty when the unit is in the file
+    std::vector<memory::ptr> slots;
+    std::vector<memory::ptr> staging;  // empty when the reads go straight into the slots
+    stream::ptr copy_stream;
+    std::vector<std::vector<OVERLAPPED>> io;  // per slot, per chunk
+    std::vector<std::vector<HANDLE>> io_events;
+
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::condition_variable done;
+    std::deque<job> queue;
+    bool stop = false;
+    std::string error;
+    std::thread worker;
+
+    ~file_source() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        wake.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+        for (auto& events : io_events) {
+            for (auto e : events) {
+                CloseHandle(e);
+            }
+        }
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+    }
+
+    void post(job j) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            OPENVINO_ASSERT(error.empty(), "[GPU] Weight streaming read failed: ", error);
+            queue.push_back(std::move(j));
+        }
+        wake.notify_all();
+    }
+
+    void wait_ready(const event::ptr& ready) {
+        std::unique_lock<std::mutex> lock(mutex);
+        done.wait(lock, [&] {
+            return ready->is_set();
+        });
+        OPENVINO_ASSERT(error.empty(), "[GPU] Weight streaming read failed: ", error);
+    }
+
+    void mark_ready(const event::ptr& ready) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ready->set();
+        }
+        done.notify_all();
+    }
+
+    char* target(size_t slot) const {
+        return static_cast<char*>((staging.empty() ? slots[slot] : staging[slot])->buffer_ptr());
+    }
+
+    bool issue(const job& j) {
+        if (!host_tier[j.unit].empty()) {
+            return true;
+        }
+        char* dst = target(j.slot);
+        const size_t bytes = sizes[j.unit];
+        for (size_t c = 0, offset = 0; offset < bytes; ++c, offset += chunk) {
+            auto& o = io[j.slot][c];
+            const uint64_t pos = offsets[j.unit] + offset;
+            o = {};
+            o.Offset = static_cast<DWORD>(pos);
+            o.OffsetHigh = static_cast<DWORD>(pos >> 32);
+            o.hEvent = io_events[j.slot][c];
+            const DWORD n = static_cast<DWORD>(std::min(chunk, bytes - offset));
+            if (!ReadFile(handle, dst + offset, n, nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
+                error = "ReadFile error " + std::to_string(GetLastError());
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool complete(const job& j) {
+        if (!host_tier[j.unit].empty()) {
+            for (const auto& segment : host_tier[j.unit]) {
+                slots[j.slot]->copy_from(*copy_stream, *segment.host, 0, segment.offset, segment.host->size(), false);
+            }
+            copy_stream->finish();
+            return true;
+        }
+        const size_t bytes = sizes[j.unit];
+        for (size_t c = 0, offset = 0; offset < bytes; ++c, offset += chunk) {
+            DWORD got = 0;
+            if (!GetOverlappedResult(handle, &io[j.slot][c], &got, TRUE) || got != std::min(chunk, bytes - offset)) {
+                error = "read error " + std::to_string(GetLastError());
+                return false;
+            }
+        }
+        if (!staging.empty()) {
+            slots[j.slot]->copy_from(*copy_stream, *staging[j.slot], 0, 0, bytes, true);
+        }
+        return true;
+    }
+
+    void run() {
+        std::deque<job> in_flight;
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            wake.wait(lock, [&] {
+                return stop || !queue.empty() || !in_flight.empty();
+            });
+            if (stop) {
+                break;
+            }
+            // Keep a read going for every slot whose previous unit has finished computing.
+            while (!queue.empty() && in_flight.size() < slots.size()) {
+                auto& next = queue.front();
+                if (next.slot_free && !next.slot_free->is_set()) {
+                    if (!in_flight.empty()) {
+                        break;
+                    }
+                    auto slot_free = next.slot_free;
+                    lock.unlock();
+                    slot_free->wait();
+                    lock.lock();
+                }
+                job j = std::move(queue.front());
+                queue.pop_front();
+                lock.unlock();
+                const bool ok = error.empty() && issue(j);
+                lock.lock();
+                if (!ok) {
+                    j.ready->set();
+                    done.notify_all();
+                    continue;
+                }
+                in_flight.push_back(std::move(j));
+            }
+            if (in_flight.empty()) {
+                continue;
+            }
+            job j = std::move(in_flight.front());
+            in_flight.pop_front();
+            lock.unlock();
+            complete(j);
+            // Set even after an error so that nothing waits forever; the error is reported to the host.
+            mark_ready(j.ready);
+            lock.lock();
+        }
+    }
+};
+
+namespace {
+
+const char* env(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? value : nullptr;
+}
+
+// Writes every unit to a new file in `dir` that is deleted when it is closed, and releases the host copies. With a device
+// slot, units worth up to `host_budget` bytes, spread evenly over the order, stay in pinned host memory instead.
+std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const std::string& dir, bool direct, size_t slot_bytes, uint64_t host_budget) {
+    constexpr size_t sector = 4096;
+    auto file = std::make_shared<state::file_source>();
+    static std::atomic<unsigned> counter{0};
+    const std::string path = dir + "\\ov_gpu_weight_streaming_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(counter++) + ".bin";
+    file->handle = CreateFileA(path.c_str(),
+                               GENERIC_READ | GENERIC_WRITE,
+                               0,
+                               nullptr,
+                               CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE,
+                               nullptr);
+    OPENVINO_ASSERT(file->handle != INVALID_HANDLE_VALUE, "[GPU] Weight streaming cannot create ", path, ": error ", GetLastError());
+
+    const auto write_start = std::chrono::steady_clock::now();
+    size_t streamed = 0;
+    for (const auto& unit : s.units) {
+        streamed += unit.bytes;
+    }
+    const double host_share = direct || streamed == 0 ? 0.0 : std::min(1.0, static_cast<double>(host_budget) / streamed);
+    double credit = 0;
+    size_t host_bytes = 0;
+    uint64_t position = 0;
+    std::vector<size_t> file_units;
+    for (size_t u = 0; u < s.units.size(); ++u) {
+        auto& unit = s.units[u];
+        const size_t bytes = (unit.bytes + sector - 1) / sector * sector;
+        file->sizes.push_back(bytes);
+        credit += host_share * unit.bytes;
+        if (credit >= unit.bytes && host_bytes + unit.bytes <= host_budget) {
+            credit -= unit.bytes;
+            host_bytes += unit.bytes;
+            for (auto& segment : unit.segments) {
+                if (segment.host->get_allocation_type() != allocation_type::usm_host) {
+                    segment.host = materialize(p.get_engine(), p.get_stream(), *segment.host, allocation_type::usm_host);
+                }
+            }
+            file->offsets.push_back(0);
+            file->host_tier.push_back(std::move(unit.segments));
+            unit.segments.clear();
+            continue;
+        }
+        file->offsets.push_back(position);
+        file->host_tier.emplace_back();
+        file_units.push_back(u);
+        position += bytes;
+    }
+
+    // NTFS serializes writes that extend a file, so one writer thread drains the buffers while the next units are
+    // gathered. Gathering copies in parallel pieces, which keeps several page faults on the model file in flight.
+    constexpr size_t buffers = 3;
+    constexpr size_t prefetch_ahead = 2;
+    constexpr size_t piece = 1024 * 1024;
+    std::array<char*, buffers> buffer{};
+    for (auto& b : buffer) {
+        b = static_cast<char*>(VirtualAlloc(nullptr, slot_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        OPENVINO_ASSERT(b != nullptr, "[GPU] Weight streaming cannot allocate the write buffer");
+    }
+    struct write_job {
+        size_t buffer;
+        uint64_t offset;
+        size_t bytes;
+    };
+    std::mutex write_mutex;
+    std::condition_variable write_cv;
+    std::deque<write_job> write_jobs;
+    std::array<bool, buffers> busy{};
+    bool gathering = true;
+    DWORD write_error = 0;
+    std::thread writer([&] {
+        HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::unique_lock<std::mutex> lock(write_mutex);
+        while (true) {
+            write_cv.wait(lock, [&] {
+                return !write_jobs.empty() || !gathering;
+            });
+            if (write_jobs.empty()) {
+                break;
+            }
+            const auto job = write_jobs.front();
+            write_jobs.pop_front();
+            lock.unlock();
+            OVERLAPPED o{};
+            o.Offset = static_cast<DWORD>(job.offset);
+            o.OffsetHigh = static_cast<DWORD>(job.offset >> 32);
+            o.hEvent = event;
+            DWORD written = 0;
+            const bool ok = (WriteFile(file->handle, buffer[job.buffer], static_cast<DWORD>(job.bytes), nullptr, &o) || GetLastError() == ERROR_IO_PENDING) &&
+                            GetOverlappedResult(file->handle, &o, &written, TRUE) && written == job.bytes;
+            lock.lock();
+            if (!ok && write_error == 0) {
+                write_error = GetLastError() != 0 ? GetLastError() : ERROR_WRITE_FAULT;
+            }
+            busy[job.buffer] = false;
+            write_cv.notify_all();
+        }
+        CloseHandle(event);
+    });
+    auto prefetch = [&](size_t u) {
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+        for (const auto& segment : s.units[u].segments) {
+            if (is_host_view(*segment.host)) {
+                ranges.push_back({segment.host->lock(p.get_stream(), mem_lock_type::read), segment.host->size()});
+                segment.host->unlock(p.get_stream());
+            }
+        }
+        if (!ranges.empty()) {
+            PrefetchVirtualMemory(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
+        }
+    };
+    double gather_ms = 0;
+    for (size_t i = 0; i < std::min(prefetch_ahead, file_units.size()); ++i) {
+        prefetch(file_units[i]);
+    }
+    for (size_t i = 0; i < file_units.size(); ++i) {
+        const size_t u = file_units[i];
+        auto& unit = s.units[u];
+        if (i + prefetch_ahead < file_units.size()) {
+            prefetch(file_units[i + prefetch_ahead]);
+        }
+        const size_t b = i % buffers;
+        {
+            std::unique_lock<std::mutex> lock(write_mutex);
+            write_cv.wait(lock, [&] {
+                return !busy[b];
+            });
+        }
+        const auto gather_start = std::chrono::steady_clock::now();
+        const size_t bytes = file->sizes[u];
+        size_t filled = 0;
+        for (const auto& segment : unit.segments) {
+            std::memset(buffer[b] + filled, 0, segment.offset - filled);
+            mem_lock<char, mem_lock_type::read> lock(segment.host, p.get_stream());
+            const char* src = lock.data();
+            char* dst = buffer[b] + segment.offset;
+            const size_t size = segment.host->size();
+            ov::parallel_for((size + piece - 1) / piece, [&](size_t c) {
+                std::memcpy(dst + c * piece, src + c * piece, std::min(piece, size - c * piece));
+            });
+            if (is_host_view(*segment.host)) {
+                release_pages(src, size);
+            }
+            filled = segment.offset + size;
+        }
+        std::memset(buffer[b] + filled, 0, bytes - filled);
+        gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gather_start).count();
+        unit.segments.clear();
+        {
+            std::lock_guard<std::mutex> lock(write_mutex);
+            busy[b] = true;
+            write_jobs.push_back({b, file->offsets[u], bytes});
+        }
+        write_cv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(write_mutex);
+        gathering = false;
+    }
+    write_cv.notify_all();
+    writer.join();
+    for (auto b : buffer) {
+        VirtualFree(b, 0, MEM_RELEASE);
+    }
+    OPENVINO_ASSERT(write_error == 0, "[GPU] Weight streaming cannot write ", path, ": error ", write_error);
+    s.host_sources.clear();
+    if (p.get_config().get_weights_streaming_verbose()) {
+        const auto write_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - write_start).count();
+        std::cerr << "[GPU] weight streaming tiers: host_units=" << std::count_if(file->host_tier.begin(), file->host_tier.end(), [](const auto& v) {
+            return !v.empty();
+        }) << " host_bytes=" << host_bytes << " file_bytes=" << position << " write_ms=" << static_cast<int64_t>(write_ms)
+                  << " gather_ms=" << static_cast<int64_t>(gather_ms) << std::endl;
+    }
+
+    file->slots = s.slots;
+    auto& engine = p.get_engine();
+    if (!direct) {
+        const layout staging_layout{ov::PartialShape{static_cast<int64_t>(slot_bytes)}, data_types::u8, format::bfyx};
+        for (size_t i = 0; i < s.slots.size(); ++i) {
+            file->staging.push_back(engine.allocate_memory(staging_layout, allocation_type::usm_host, false));
+        }
+        ExecutionConfig copy_config;
+        copy_config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+        file->copy_stream = engine.create_stream(copy_config);
+    }
+    const size_t chunks = (slot_bytes + state::file_source::chunk - 1) / state::file_source::chunk;
+    file->io.assign(s.slots.size(), std::vector<OVERLAPPED>(chunks));
+    file->io_events.assign(s.slots.size(), std::vector<HANDLE>(chunks));
+    for (auto& events : file->io_events) {
+        for (auto& e : events) {
+            e = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        }
+    }
+    file->worker = std::thread([raw = file.get()] {
+        raw->run();
+    });
+    return file;
+}
+
+}  // namespace
+#else
+struct state::file_source {
+    struct job {
+        size_t unit;
+        size_t slot;
+        event::ptr slot_free;
+        event::ptr ready;
+    };
+    void post(job) {}
+    void wait_ready(const event::ptr&) {}
+};
+
+namespace {
+
+const char* env(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' ? value : nullptr;
+}
+
+std::shared_ptr<state::file_source> make_file_source(program&, state&, const std::string&, bool, size_t, uint64_t) {
+    OPENVINO_THROW("[GPU] Weight streaming from a file is only implemented on Windows");
+}
+
+}  // namespace
+#endif
 
 bool is_supported(engine& engine, const ExecutionConfig& config) {
     if (engine.type() != engine_types::ocl) {
@@ -161,7 +597,11 @@ std::set<std::string> streamed_modules(program& p) {
     }
     for (auto* node : p.get_processing_order()) {
         auto* data = exclusive_constant(node);
-        if (data == nullptr || data->get_attached_memory_ptr()->get_allocation_type() != allocation_type::usm_host) {
+        if (data == nullptr) {
+            continue;
+        }
+        const auto& mem = *data->get_attached_memory_ptr();
+        if (mem.get_allocation_type() != allocation_type::usm_host && !is_host_view(mem)) {
             continue;
         }
         for (const auto* user : data->get_users()) {
@@ -173,7 +613,51 @@ std::set<std::string> streamed_modules(program& p) {
     return modules;
 }
 
+memory::ptr materialize(engine& engine, stream& stream, memory& source, allocation_type type) {
+    auto mem = engine.allocate_memory(source.get_layout(), type, false);
+    const void* bytes = source.lock(stream, mem_lock_type::read);
+    mem->copy_from(stream, bytes, 0, 0, source.size(), true);
+    if (is_host_view(source)) {
+        release_pages(bytes, source.size());
+    }
+    source.unlock(stream);
+    return mem;
+}
+
+namespace {
+
+void pack_modules(program& p);
+
+// Host views that pack_modules() did not write to the file get device memory, or lockable memory when read on the host.
+void materialize_host_views(program& p) {
+    auto& engine = p.get_engine();
+    const bool device = device_constants(engine, p.get_config());
+    for (auto* node : p.get_processing_order()) {
+        if (!node->is_type<data>()) {
+            continue;
+        }
+        auto& constant = node->as<data>();
+        const auto mem = constant.get_attached_memory_ptr();
+        if (!mem || !is_host_view(*mem)) {
+            continue;
+        }
+        const bool host_read = node->is_shape_infer_dep() || node->need_lockable_memory();
+        const auto type = device && !host_read ? allocation_type::usm_device : engine.get_lockable_preferred_memory_allocation_type(false);
+        constant.attach_memory(materialize(engine, p.get_stream(), *mem, type), false);
+        const_cast<memory::ptr&>(constant.get_primitive()->mem).reset();
+    }
+}
+
+}  // namespace
+
 void pack(program& p) {
+    pack_modules(p);
+    materialize_host_views(p);
+}
+
+namespace {
+
+void pack_modules(program& p) {
     auto& engine = p.get_engine();
     if (p.get_weight_streaming() || !is_supported(engine, p.get_config()) || reads_constants_from_host(p)) {
         return;
@@ -199,14 +683,13 @@ void pack(program& p) {
             }
             auto memory = data->get_attached_memory_ptr();
             const auto type = memory->get_allocation_type();
-            OPENVINO_ASSERT(type == allocation_type::usm_device || type == allocation_type::usm_host,
-                            "[GPU] Weight streaming expects device or host USM constants: ",
-                            data->id());
+            const bool host = type == allocation_type::usm_host || is_host_view(*memory);
+            OPENVINO_ASSERT(type == allocation_type::usm_device || host, "[GPU] Weight streaming expects device or host USM constants: ", data->id());
             auto& entries = by_module[key];
             if (entries.empty()) {
                 module_order.push_back(key);
             }
-            if (type == allocation_type::usm_host) {
+            if (host) {
                 host_modules.insert(key);
             }
             entries.push_back({data, std::move(memory)});
@@ -238,7 +721,7 @@ void pack(program& p) {
             continue;
         }
         const auto mem = node->as<data>().get_attached_memory_ptr();
-        if (mem && mem->get_allocation_type() == allocation_type::usm_device) {
+        if (mem && (mem->get_allocation_type() == allocation_type::usm_device || is_host_view(*mem))) {
             total += mem->size();
         }
     }
@@ -288,6 +771,12 @@ void pack(program& p) {
             continue;
         }
         for (auto& e : by_module[key]) {
+            if (is_host_view(*e.mem)) {
+                e.mem = materialize(engine, p.get_stream(), *e.mem, allocation_type::usm_device);
+                e.node->attach_memory(e.mem, false);
+                const_cast<memory::ptr&>(e.node->get_primitive()->mem).reset();
+                continue;
+            }
             if (e.mem->get_allocation_type() != allocation_type::usm_host) {
                 continue;
             }
@@ -318,6 +807,12 @@ void pack(program& p) {
 
     OPENVINO_ASSERT(config.get_num_streams() == 1 && !config.get_record_replay(), "[GPU] Weight streaming requires one stream and no record/replay");
 
+    // PoC: with OV_GPU_WEIGHTS_STREAMING_SSD_DIR the units are read from a file there for every pass. Integrated GPUs (or
+    // OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT=1) read into three host slots that the kernels use in place; discrete GPUs read
+    // into pinned staging and copy to two device slots.
+    const char* file_dir = env("OV_GPU_WEIGHTS_STREAMING_SSD_DIR");
+    const bool direct = file_dir != nullptr && (engine.get_device_info().dev_type == device_type::integrated_gpu || env("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT"));
+
     std::vector<std::vector<size_t>> offsets(modules.size());
     size_t slot_bytes = 0;
     size_t streamed_bytes = 0;
@@ -329,8 +824,9 @@ void pack(program& p) {
             unit.bytes += e.mem->size();
 
             // Constants that are not in host memory yet get a host copy, so that the slot holds the only device copy.
+            // The file is written from any memory, and the copies would only raise the peak.
             auto source = e.mem;
-            if (source->get_allocation_type() != allocation_type::usm_host) {
+            if (file_dir == nullptr && source->get_allocation_type() != allocation_type::usm_host) {
                 source = engine.allocate_memory(source->get_layout(), allocation_type::usm_host, false);
                 source->copy_from(p.get_stream(), *e.mem, 0, 0, e.mem->size(), true);
             }
@@ -343,12 +839,16 @@ void pack(program& p) {
     }
     p.get_stream().finish();
 
-    const size_t slot_count = modules.size() > 1 ? 2 : 1;
+    size_t slot_count = modules.size() > 1 ? 2 : 1;
+    if (file_dir != nullptr) {
+        slot_bytes = (slot_bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
+        slot_count = std::min<size_t>(modules.size(), direct ? 3 : 2);
+    }
     const layout slot_layout{ov::PartialShape{static_cast<int64_t>(slot_bytes)}, data_types::u8, format::bfyx};
     for (size_t i = 0; i < slot_count; ++i) {
-        streaming->slots[i] = engine.allocate_memory(slot_layout, allocation_type::usm_device, false);
+        streaming->slots.push_back(engine.allocate_memory(slot_layout, direct ? allocation_type::usm_host : allocation_type::usm_device, false));
     }
-    if (slot_count == 2) {
+    if (slot_count == 2 && file_dir == nullptr) {
         ExecutionConfig copy_config;
         copy_config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
         streaming->copy_stream = engine.create_stream(copy_config);
@@ -365,10 +865,14 @@ void pack(program& p) {
         }
     }
     modules.clear();
+    if (file_dir != nullptr) {
+        const char* host_budget = env("OV_GPU_WEIGHTS_STREAMING_HOST_BUDGET");
+        streaming->file = make_file_source(p, *streaming, file_dir, direct, slot_bytes, host_budget ? std::stoull(host_budget) : 0);
+    }
 
     size_t resident_bytes = 0;
     for (auto* node : p.get_processing_order()) {
-        if (!node->is_type<data>() || streaming->host_sources.count(node->id()) != 0) {
+        if (!node->is_type<data>() || streaming->unit_of_constant.count(node->id()) != 0) {
             continue;
         }
         const auto mem = node->as<data>().get_attached_memory_ptr();
@@ -376,11 +880,11 @@ void pack(program& p) {
             resident_bytes += mem->size();
         }
     }
-    const size_t device_bytes = resident_bytes + slot_bytes * slot_count;
+    const size_t device_bytes = resident_bytes + (direct ? 0 : slot_bytes * slot_count);
     if (verbose) {
         std::cerr << "[GPU] weight streaming packed: units=" << streaming->units.size() << " streamed_bytes=" << streamed_bytes << " slots=" << slot_count
                   << " slot_bytes=" << slot_bytes << " resident_bytes=" << resident_bytes << " device_bytes=" << device_bytes << " budget=" << budget
-                  << std::endl;
+                  << " source=" << (file_dir == nullptr ? "host" : direct ? "file->host slots" : "file->staging->device slots") << std::endl;
     }
     OPENVINO_ASSERT(budget == 0 || device_bytes <= budget,
                     "[GPU] Weight streaming needs ",
@@ -390,7 +894,11 @@ void pack(program& p) {
     p.set_weight_streaming(std::move(streaming));
 }
 
+}  // namespace
+
 void state::prepare(const std::vector<exec_node>& exec_order) {
+    last_use.resize(slots.size());
+    ready.resize(slots.size());
     std::map<size_t, std::string> last_user;
     std::vector<bool> seen(units.size(), false);
     std::optional<size_t> current;
@@ -442,8 +950,13 @@ event::ptr state::upload(size_t unit_index, memory& slot, stream& target) const 
 }
 
 void state::submit(size_t unit_index, stream& compute) {
-    const auto slot = unit_index % 2;
+    const auto slot = unit_index % slots.size();
     compute.flush();
+    if (file) {
+        ready[slot] = compute.create_user_event(false);
+        file->post({unit_index, slot, last_use[slot], ready[slot]});
+        return;
+    }
     if (last_use[slot]) {
         copy_stream->enqueue_barrier({last_use[slot]});
     }
@@ -454,9 +967,10 @@ void state::submit(size_t unit_index, stream& compute) {
 
 void state::begin_pass(stream& compute) {
     OPENVINO_ASSERT(compute.get_queue_type() == QueueTypes::in_order, "[GPU] Weight streaming requires an in-order queue");
-    if (copy_stream) {
-        submit(0, compute);
-        submit(1, compute);
+    if (asynchronous()) {
+        for (size_t u = 0; u < std::min(slots.size(), units.size()); ++u) {
+            submit(u, compute);
+        }
     }
 }
 
@@ -465,8 +979,11 @@ void state::before_exec(const std::string& node_id, stream& compute) {
     if (it == triggers.end()) {
         return;
     }
-    if (copy_stream) {
-        compute.enqueue_barrier({ready[it->second % 2]});
+    if (file) {
+        // The host waits instead of the queue: kernels queued behind an unset user event make the driver hold memory.
+        file->wait_ready(ready[it->second % slots.size()]);
+    } else if (copy_stream) {
+        compute.enqueue_barrier({ready[it->second % slots.size()]});
     } else {
         // The in-order compute queue puts the copy after the previous kernels.
         upload(it->second, *slots[0], compute);
@@ -474,7 +991,7 @@ void state::before_exec(const std::string& node_id, stream& compute) {
 }
 
 void state::after_exec(const std::string& node_id, stream& compute) {
-    if (!copy_stream) {
+    if (!asynchronous()) {
         return;
     }
     const auto it = finals.find(node_id);
@@ -482,10 +999,11 @@ void state::after_exec(const std::string& node_id, stream& compute) {
         return;
     }
     const auto unit_index = it->second;
-    last_use[unit_index % 2] = compute.enqueue_marker({}, true);
-    OPENVINO_ASSERT(last_use[unit_index % 2], "[GPU] Weight streaming: no compute marker");
-    if (unit_index + 2 < units.size()) {
-        submit(unit_index + 2, compute);
+    const auto slot = unit_index % slots.size();
+    last_use[slot] = compute.enqueue_marker({}, true);
+    OPENVINO_ASSERT(last_use[slot], "[GPU] Weight streaming: no compute marker");
+    if (unit_index + slots.size() < units.size()) {
+        submit(unit_index + slots.size(), compute);
     }
 }
 

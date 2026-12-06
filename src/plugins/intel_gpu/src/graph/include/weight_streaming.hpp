@@ -124,12 +124,16 @@ struct state {
         std::vector<std::string> dependencies;
     };
 
+    // PoC: streamed units live in a file and are read from the SSD every pass (OV_GPU_WEIGHTS_STREAMING_SSD_DIR).
+    struct file_source;
+
     std::vector<unit> units;
     std::map<std::string, size_t> unit_of_constant;   // data node id -> index in units
     std::map<std::string, memory::ptr> host_sources;  // data node id -> host memory with the original bytes
-    std::array<memory::ptr, 2> slots;                 // slots[1] is empty when there is a single unit
-    std::vector<memory::ptr> views;                   // sub-buffers of the slots bound to the data nodes
+    std::vector<memory::ptr> slots;
+    std::vector<memory::ptr> views;  // sub-buffers of the slots bound to the data nodes
     stream::ptr copy_stream;
+    std::shared_ptr<file_source> file;
 
     // Finds the first and the last node that uses each unit; must be called once before the first pass.
     void prepare(const std::vector<exec_node>& exec_order);
@@ -145,10 +149,14 @@ private:
     void submit(size_t unit_index, stream& compute);
     event::ptr upload(size_t unit_index, memory& slot, stream& target) const;
 
+    bool asynchronous() const {
+        return copy_stream != nullptr || file != nullptr;
+    }
+
     std::map<std::string, size_t> triggers;  // node id -> unit that must be resident before the node runs
     std::map<std::string, size_t> finals;    // node id -> unit that is no longer read after the node
-    std::array<event::ptr, 2> last_use;
-    std::array<event::ptr, 2> ready;
+    std::vector<event::ptr> last_use;
+    std::vector<event::ptr> ready;
 };
 
 // Decoder modules whose constants are placed in host memory; their folded constants have to stay there too.
@@ -156,6 +164,14 @@ std::set<std::string> streamed_modules(program& p);
 
 // Binds every streamed module to the shared slots. Does nothing when no decoder module has constants in host memory.
 void pack(program& p);
+
+// PoC file mode: streamed constants reference the model data on the host until pack() writes them to the file.
+inline bool is_host_view(const memory& mem) {
+    return mem.get_allocation_type() == allocation_type::unknown && mem.size() > 0;
+}
+
+// New memory of the given type with the bytes of `source`, which may be a host view.
+memory::ptr materialize(engine& engine, stream& stream, memory& source, allocation_type type);
 
 }  // namespace weight_streaming
 }  // namespace cldnn

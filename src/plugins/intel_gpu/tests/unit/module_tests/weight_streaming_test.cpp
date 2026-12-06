@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -131,6 +132,44 @@ TEST(weight_streaming_model, streamed_matches_resident) {
         EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float))) << prefix;
     }
 }
+
+#ifdef _WIN32
+// PoC: units are written to a file and read back for every pass, either through pinned staging into device slots or
+// straight into host slots that the kernels read (the integrated GPU path).
+TEST(weight_streaming_model, streamed_from_file_matches_resident) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    const auto dir = std::filesystem::temp_directory_path().string();
+    const auto host_budget = std::to_string(2 * layer_bytes);
+    for (const auto& [direct, host] : std::vector<std::pair<std::string, std::string>>{{"", ""}, {"", host_budget}, {"1", ""}}) {
+        _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIR", dir.c_str());
+        _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT", direct.c_str());
+        _putenv_s("OV_GPU_WEIGHTS_STREAMING_HOST_BUDGET", host.c_str());
+        std::shared_ptr<void> restore(nullptr, [](void*) {
+            _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIR", "");
+            _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT", "");
+            _putenv_s("OV_GPU_WEIGHTS_STREAMING_HOST_BUDGET", "");
+        });
+        for (const uint64_t budget : {4 * layer_bytes, 3 * layer_bytes + layer_bytes / 8}) {
+            auto compiled = core.compile_model(model, "GPU", streaming(budget));
+            const auto actual = infer(compiled);
+            ASSERT_EQ(actual.size(), expected.size());
+            EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)))
+                << "direct '" << direct << "' host '" << host << "' budget " << budget;
+            std::stringstream blob;
+            EXPECT_ANY_THROW(compiled.export_model(blob));
+        }
+    }
+}
+#endif
 
 TEST(weight_streaming_model, export_import_keeps_streaming) {
     ov::Core core;

@@ -100,6 +100,14 @@ struct ConstProperties {
     bool needsBatchInterpretation;
 };
 
+// Host view of the data of a model constant that keeps the constant alive.
+struct constant_view : cldnn::simple_attached_memory {
+    constant_view(const cldnn::layout& layout, std::shared_ptr<ov::op::v0::Constant> constant)
+        : cldnn::simple_attached_memory(layout, const_cast<void*>(constant->get_data_ptr())),
+          owner(std::move(constant)) {}
+    std::shared_ptr<ov::op::v0::Constant> owner;
+};
+
 // Copies host data to usm_device memory through the builder's usm_host staging buffer, in pieces of at most 64 MiB.
 // The data may be a memory-mapped model file, which some drivers cannot copy to usm_device directly (DG2 on Windows:
 // clEnqueueMemcpyINTEL returns CL_OUT_OF_RESOURCES).
@@ -188,8 +196,15 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
             return;
         }
         auto partial_upload = try_prepare_partial_upload(p.get_engine(), p.get_config(), op, const_shape, out_dtype, constFormat, constLayout);
+        const bool same_type = op->get_output_element_type(0) == ov::element::Type(out_dtype);
+        // PoC: weights streamed from a file are written there at the end of the build, so until then they only
+        // reference the model data; weight_streaming::pack() gives the remaining ones real memory.
+        const bool reference_model_data =
+            keep_on_host && same_type && !partial_upload.enabled && constLayout.bytes_count() > 0 && std::getenv("OV_GPU_WEIGHTS_STREAMING_SSD_DIR") != nullptr;
 
-        if (partial_upload.enabled) {
+        if (reference_model_data) {
+            mem = std::make_shared<constant_view>(constLayout, op);
+        } else if (partial_upload.enabled) {
             keep_on_host = false;
             mem = partial_upload.memory;
         } else if (constLayout.bytes_count() > 0) {
@@ -218,7 +233,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         GPU_DEBUG_LOG << "[" << initialconstPrimID << ": constant] layout: " << constLayout.to_short_string() << ", mem_ptr(" << mem << ", " << mem->size()
                       << " bytes)" << std::endl;
 
-        if (!partial_upload.enabled) {
+        if (!partial_upload.enabled && !reference_model_data) {
             auto& stream = p.get_engine().get_service_stream();
             auto bufSize = constLayout.bytes_count();
             auto upload_count = ov::shape_size(const_shape);

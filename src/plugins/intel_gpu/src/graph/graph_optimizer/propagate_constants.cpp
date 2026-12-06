@@ -263,7 +263,12 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
     network::ptr net = network::allocate_network(engine, prog, true, true);
     std::map<primitive_id, cache_tuple> weightless_cache_map;
     for (auto& cin : const_inputs) {
-        net->set_input_data(cin->id(), cin->get_attached_memory_ptr());
+        auto input = cin->get_attached_memory_ptr();
+        if (weight_streaming::is_host_view(*input)) {
+            // Only folded here, so the device gets a temporary copy.
+            input = weight_streaming::materialize(engine, engine.get_service_stream(), *input, allocation_type::usm_host);
+        }
+        net->set_input_data(cin->id(), input);
 
         auto users = cin->get_users();
         if (users.size() == 1 && users.front()->is_type<reorder>()) {
