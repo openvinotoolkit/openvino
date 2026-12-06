@@ -205,7 +205,11 @@ bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
 
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
-    PluginConfig::finalize(ctx.get(), nullptr);
+    finalize(ctx.get(), nullptr);
+}
+
+void ExecutionConfig::finalize(const IRemoteContext* context, const ov::Model* model) {
+    PluginConfig::finalize(context, model);
 }
 
 void ExecutionConfig::apply_weightless_options() {

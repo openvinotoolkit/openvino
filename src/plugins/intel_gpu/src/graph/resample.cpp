@@ -31,11 +31,16 @@ void rebind_onednn_reuse_optimized_dst_if_needed(primitive_inst& inst) {
         if (user_inst->dependencies().at(reused_eltwmem_idx).first != &inst) {
             continue;
         }
-        if (engine.is_the_same_buffer(*user_inst->output_memory_ptr(), *output)) {
+        auto user_output = user_inst->output_memory_ptr();
+        if (!user_output || engine.is_the_same_buffer(*user_output, *output)) {
+            continue;
+        }
+        // F17: a mul user may only alias dst onto this buffer while its actual impl is compiled with binary_mul_inplace
+        if (!user_inst->reused_eltw_alias_allowed(reused_eltwmem_idx)) {
             continue;
         }
         auto new_mem = engine.reinterpret_buffer(*output, user_inst->get_output_layout());
-        user_inst->set_output_memory(new_mem, false);
+        user_inst->bind_output_as_reused_eltw_alias(new_mem);
     }
 }
 
@@ -275,12 +280,7 @@ void resample_inst::update_output_memory() {
         return;
     }
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) && get_node().get_program().get_config().get_enable_memory_pool()) {
-        get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), get_network_id());
-    }
-    _outputs[0] = _network.get_engine().reinterpret_buffer(input_memory(), _impl_params->get_output_layout());
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     rebind_onednn_reuse_optimized_dst_if_needed(*this);
     _mem_allocated = false;
 }

@@ -64,6 +64,7 @@ event::ptr input_layout_inst::set_data(memory::ptr mem, bool need_to_check_memor
         // That keeps a stale memory object/layout on input_layout and breaks
         // dynamic stateful flows that feed previous outputs back as inputs.
         _outputs[0] = mem;
+        note_output_state(0, port_mem_state::aliased_borrowed);
         _max_output_layout_count[0] = mem->get_layout().get_linear_size();
     } else {
         if (_outputs.empty()) {

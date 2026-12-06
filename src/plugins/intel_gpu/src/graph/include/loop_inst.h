@@ -323,6 +323,11 @@ private:
     static std::vector<layout> calc_output_layouts(loop_node const& /*node*/, kernel_impl_params const& impl_param);
     static layout calc_output_layout(const loop_node& /*node*/, kernel_impl_params const& impl_param);
     bool preproc_memories_done = false;
+    // UIA-1b (NEW-3b): identity (tracker, buffer address) of the external input buffers that the last preprocessing bound into the body network.
+    // preprocess_*() runs once per shape; when the caller swaps an external buffer without changing its layout the body keeps reading the old one.
+    std::vector<std::pair<const void*, const void*>> preproc_input_snapshot;
+    void snapshot_external_inputs();
+    bool external_inputs_rebound() const;
     std::vector<backedge_memory_mapping> backedge_memory_mappings;
     std::vector<concatenated_memory_mapping::ptr> concatenated_input_mem_mappings;
     std::vector<concatenated_memory_mapping::ptr> concatenated_output_mem_mappings;
