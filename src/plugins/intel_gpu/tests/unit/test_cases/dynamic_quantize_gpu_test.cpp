@@ -17,6 +17,15 @@
 
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "fully_connected_inst.h"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/pass/manager.hpp"
+#include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 
 #include <cmath>
 #include <limits>
@@ -872,3 +881,264 @@ INSTANTIATE_TEST_SUITE_P(
         name += p.storage_type == OutputStorageType::InterleavedScalesZP ? "_asym_interleaved" : "_asym_planar";
         return name + (p.zp_dt == data_types::i8 ? "_i8_zp" : "_bf16_zp");
     });
+
+namespace {
+
+size_t count_ops_of_type_dq(const std::shared_ptr<ov::Model>& model) {
+    size_t count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::internal::DynamicQuantize>(op)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+}  // namespace
+
+// Verify DynamicQuantizeFullyConnected directly deduplicates identical sibling u4 FCs without needing SharedOpOptimization.
+TEST_F(dynamic_quantization_gpu_tests, sibling_fc_dedup_identical_u4) {
+    constexpr size_t K = 4096;
+    constexpr size_t N = 1024;
+    constexpr size_t gs = 128;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, static_cast<int64_t>(K)});
+    auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+
+    auto make_u4_fc = [&](size_t out_n) {
+        auto wei = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{out_n, K}, {1});
+        auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{out_n, K / gs}, {0.5f});
+        auto zp = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{out_n, K / gs}, {8});
+        return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, wei, bias, scale, zp);
+    };
+
+    auto fc_q = make_u4_fc(K);
+    auto fc_k = make_u4_fc(N);
+    auto fc_v = make_u4_fc(N);
+    auto model = std::make_shared<ov::Model>(
+        ov::ResultVector{std::make_shared<ov::op::v0::Result>(fc_q),
+                         std::make_shared<ov::op::v0::Result>(fc_k),
+                         std::make_shared<ov::op::v0::Result>(fc_v)},
+        ov::ParameterVector{input});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::DynamicQuantizeFullyConnected>(UINT64_MAX, false, true, true, false);
+    manager.run_passes(model);
+
+    EXPECT_EQ(count_ops_of_type_dq(model), 1u);
+}
+
+// Verify mixed u4 (q/k_proj) + u8 (v_proj) sibling FCs on the same input share a single gs=128 DynamicQuantize
+// regardless of whether u4 or u8 FC is visited first in topological order.
+TEST_F(dynamic_quantization_gpu_tests, sibling_fc_dedup_mixed_u4_u8_gs128_both_orders) {
+    constexpr size_t K = 4096;
+    constexpr size_t N = 1024;
+    constexpr size_t gs = 128;
+
+    for (const bool u4_first : {true, false}) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, static_cast<int64_t>(K)});
+        auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+
+        auto make_u4_fc = [&](size_t out_n) {
+            auto wei = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{out_n, K}, {1});
+            auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{out_n, K / gs}, {0.5f});
+            auto zp = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{out_n, K / gs}, {8});
+            return std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, wei, bias, scale, zp);
+        };
+
+        auto wei_u8 = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{N, K}, {128});
+        auto scale_u8 = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{N, K / gs}, {0.25f});
+        auto zp_u8 = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{N, K / gs}, {128});
+        auto fc_v_u8 = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, wei_u8, bias, scale_u8, zp_u8);
+        auto fc_q_u4 = make_u4_fc(K);
+        auto fc_k_u4 = make_u4_fc(N);
+
+        ov::ResultVector results = u4_first
+            ? ov::ResultVector{std::make_shared<ov::op::v0::Result>(fc_q_u4),
+                               std::make_shared<ov::op::v0::Result>(fc_k_u4),
+                               std::make_shared<ov::op::v0::Result>(fc_v_u8)}
+            : ov::ResultVector{std::make_shared<ov::op::v0::Result>(fc_v_u8),
+                               std::make_shared<ov::op::v0::Result>(fc_q_u4),
+                               std::make_shared<ov::op::v0::Result>(fc_k_u4)};
+
+        auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+
+        ov::pass::Manager manager;
+        manager.register_pass<ov::intel_gpu::DynamicQuantizeFullyConnected>(UINT64_MAX, false, true, true, false);
+        manager.run_passes(model);
+
+        EXPECT_EQ(count_ops_of_type_dq(model), 1u) << "u4_first=" << u4_first;
+
+        std::shared_ptr<ov::op::internal::DynamicQuantize> shared_dq;
+        size_t fcs_with_precomputed_reduction = 0;
+        size_t fcs_without_precomputed_reduction = 0;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (auto dq = ov::as_type_ptr<ov::op::internal::DynamicQuantize>(op)) {
+                shared_dq = dq;
+            } else if (auto fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(op)) {
+                ASSERT_EQ(fc->get_input_size(), 8u);
+                if (ov::is_type<ov::intel_gpu::op::Placeholder>(fc->get_input_node_shared_ptr(7))) {
+                    ++fcs_without_precomputed_reduction;
+                } else {
+                    ++fcs_with_precomputed_reduction;
+                }
+            }
+        }
+        ASSERT_NE(shared_dq, nullptr);
+        EXPECT_EQ(shared_dq->get_attrs().group_sizes, (std::vector<uint64_t>{1, 1, 128}));
+        EXPECT_TRUE(shared_dq->get_attrs().precomputed_reduction);
+        EXPECT_EQ(fcs_with_precomputed_reduction, 1u);
+        EXPECT_EQ(fcs_without_precomputed_reduction, 2u);
+    }
+}
+
+// Verify non-matching explicit group sizes (64 vs 128) are NOT merged.
+TEST_F(dynamic_quantization_gpu_tests, sibling_fc_no_dedup_mismatched_group_sizes) {
+    constexpr size_t K = 1024;
+    constexpr size_t N = 256;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, static_cast<int64_t>(K)});
+    auto bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
+
+    // u8 FC with weight group_size=64 adjusts explicit group_size=128 down to 64
+    auto wei_u8 = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{N, K}, {128});
+    auto scale_u8 = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{N, K / 64}, {0.25f});
+    auto zp_u8 = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{N, K / 64}, {128});
+    auto fc_u8 = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, wei_u8, bias, scale_u8, zp_u8);
+
+    // u4 FC without precomputed_reduction keeps explicit group_size=128
+    auto wei_u4 = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{N, K}, {1});
+    auto scale_u4 = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{N, K / 128}, {0.5f});
+    auto zp_u4 = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{N, K / 128}, {8});
+    auto fc_u4 = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(input, wei_u4, bias, scale_u4, zp_u4);
+
+    auto model = std::make_shared<ov::Model>(
+        ov::ResultVector{std::make_shared<ov::op::v0::Result>(fc_u8),
+                         std::make_shared<ov::op::v0::Result>(fc_u4)},
+        ov::ParameterVector{input});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::DynamicQuantizeFullyConnected>(128, false, true, false, false);
+    manager.run_passes(model);
+
+    EXPECT_EQ(count_ops_of_type_dq(model), 2u);
+}
+
+// Verify a shared DynamicQuantize feeding two sibling compressed FCs STILL skips execution at M=1 (decode)
+// via should_skip_execution() and executes cleanly at M=128 (prefill).
+TEST_F(dynamic_quantization_gpu_tests, shared_dq_sibling_fc_skips_at_m1_and_executes_at_prefill) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Requires XMX/oneDNN compressed FC support";
+    }
+
+    constexpr int64_t K = 256;
+    constexpr int64_t N = 64;
+    constexpr int64_t gs = 128;
+
+    auto wei1_mem = engine.allocate_memory({{N, K}, data_types::i8, format::bfyx});
+    auto scale1_mem = engine.allocate_memory({{N, K / gs}, data_types::f16, format::bfyx});
+    auto wei2_mem = engine.allocate_memory({{N, K}, data_types::i8, format::bfyx});
+    auto scale2_mem = engine.allocate_memory({{N, K / gs}, data_types::f16, format::bfyx});
+
+    std::vector<int8_t> w1(N * K, 1);
+    std::vector<int8_t> w2(N * K, 2);
+    std::vector<ov::float16> s1(N * (K / gs), ov::float16(0.0625f));
+    std::vector<ov::float16> s2(N * (K / gs), ov::float16(0.03125f));
+    set_values(wei1_mem, w1);
+    set_values(wei2_mem, w2);
+    set_values(scale1_mem, s1);
+    set_values(scale2_mem, s2);
+
+    dynamic_quantize::Attributes dq_config;
+    dq_config.quantization_type = QuantizationType::Symmetric;
+    dq_config.quantization_dt = data_types::i8;
+    dq_config.scale_dt = data_types::f16;
+    dq_config.zp_dt = data_types::dynamic;
+    dq_config.group_sizes = {1, 1, static_cast<uint64_t>(gs)};
+    dq_config.scales_zp_output_order = {0, 1, 2};
+    dq_config.output_storage_type = OutputStorageType::Planar;
+
+    topology topo;
+    topo.add(input_layout("input", layout{ov::PartialShape{-1, 1, K}, data_types::f16, format::bfyx}));
+    topo.add(data("wei1", wei1_mem));
+    topo.add(data("scale1", scale1_mem));
+    topo.add(data("wei2", wei2_mem));
+    topo.add(data("scale2", scale2_mem));
+    topo.add(dynamic_quantize("dyn_quan", input_info("input"), dq_config));
+    topo.add(fully_connected("fc1",
+                             input_info("dyn_quan", 0),
+                             "wei1",
+                             "",
+                             "scale1",
+                             "",
+                             input_info("dyn_quan", 1),
+                             input_info(),
+                             input_info(),
+                             data_types::f16,
+                             3,
+                             2));
+    topo.add(fully_connected("fc2",
+                             input_info("dyn_quan", 0),
+                             "wei2",
+                             "",
+                             "scale2",
+                             "",
+                             input_info("dyn_quan", 1),
+                             input_info(),
+                             input_info(),
+                             data_types::f16,
+                             3,
+                             2));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+
+    // 1) Decode (M = 1 <= threshold 64): shared dyn_quan MUST be skipped at runtime
+    {
+        auto in_m1 = engine.allocate_memory({ov::PartialShape{1, 1, K}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> in_vals(K, ov::float16(1.0f));
+        set_values(in_m1, in_vals);
+        net.set_input_data("input", in_m1);
+        auto outputs = net.execute();
+        EXPECT_TRUE(net.get_primitive("dyn_quan")->can_be_optimized());
+
+        auto out1_mem = outputs.at("fc1").get_memory();
+        auto out2_mem = outputs.at("fc2").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out1(out1_mem, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out2(out2_mem, get_test_stream());
+        ASSERT_EQ(outputs.at("fc1").get_layout().count(), static_cast<size_t>(N));
+        ASSERT_GE(out1.size(), static_cast<size_t>(N));
+        ASSERT_EQ(outputs.at("fc2").get_layout().count(), static_cast<size_t>(N));
+        ASSERT_GE(out2.size(), static_cast<size_t>(N));
+        for (int64_t n = 0; n < N; ++n) {
+            EXPECT_NEAR(static_cast<float>(out1[n]), static_cast<float>(K) * 1.0f * 0.0625f, 0.25f);
+            EXPECT_NEAR(static_cast<float>(out2[n]), static_cast<float>(K) * 2.0f * 0.03125f, 0.25f);
+        }
+    }
+
+    // 2) Prefill (M = 128 > threshold 64): shared dyn_quan MUST execute once and feed both FCs
+    {
+        constexpr int64_t M = 128;
+        auto in_prefill = engine.allocate_memory({ov::PartialShape{M, 1, K}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> in_vals(M * K, ov::float16(1.0f));
+        set_values(in_prefill, in_vals);
+        net.set_input_data("input", in_prefill);
+        auto outputs = net.execute();
+        EXPECT_FALSE(net.get_primitive("dyn_quan")->can_be_optimized());
+
+        auto out1_mem = outputs.at("fc1").get_memory();
+        auto out2_mem = outputs.at("fc2").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out1(out1_mem, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out2(out2_mem, get_test_stream());
+        const size_t expected_count = static_cast<size_t>(M * N);
+        ASSERT_EQ(outputs.at("fc1").get_layout().count(), expected_count);
+        ASSERT_GE(out1.size(), expected_count);
+        ASSERT_EQ(outputs.at("fc2").get_layout().count(), expected_count);
+        ASSERT_GE(out2.size(), expected_count);
+        for (int64_t idx = 0; idx < M * N; ++idx) {
+            EXPECT_NEAR(static_cast<float>(out1[idx]), static_cast<float>(K) * 1.0f * 0.0625f, 0.5f);
+            EXPECT_NEAR(static_cast<float>(out2[idx]), static_cast<float>(K) * 2.0f * 0.03125f, 0.5f);
+        }
+    }
+}

@@ -1595,6 +1595,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
             auto attrs = dyn_quan_prim->attrs;
 
+            // Only fuse unconditional MXFP8 (gs=32, f8e8m0 scale) dynamic quantization into RMS:
+            // 1) Integer (i8/u8) DynamicQuantize is runtime-skippable when batch <= dynamic_quantization_threshold (64),
+            //    passing through FP16 activations for 1-token decode GEMV; static fusion into RMS would force i8 output
+            //    at M=1 and bypass primitive_inst::realloc_if_needed fake-aligned scale buffer sizing.
+            // 2) Asymmetric 8-bit weights require 3-output precomputed_reduction, whereas rms_inst supports 2 outputs.
             bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
                             (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
 
