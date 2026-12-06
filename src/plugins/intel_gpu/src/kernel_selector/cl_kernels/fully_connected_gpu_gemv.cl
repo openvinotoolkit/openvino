@@ -603,6 +603,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
 #elif KERNEL_LAYOUT_OS_IYX_OSV32
     // global:[N/2, 1, 16], local:[16, 1, 16]
     // Per-channel/per-tensor INT8/UINT8 K-split GEMV on os_iyx_osv32 layout [N/32, K, 32].
+    // Supports single-token (GEMV_BATCH_M == 1) and multi-token speculative verification (2 <= GEMV_BATCH_M <= 8).
+    // Uses algebraic ZP hoisting: sum_k a_k*(w_{n,k} - zp_n) = (sum_k a_k*w_{n,k}) - zp_n*(sum_k a_k).
     int n_base = (int)get_group_id(0) * 32;
     int thr_id = (int)get_local_id(2);         // 0..15
     int thr_num = (int)get_local_size(2);      // 16
@@ -618,45 +620,35 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
     int n0 = n_base + wi_id;
     int n1 = n_base + 16 + wi_id;
 
-#    if DECOMPRESSION_ZP_TERM
-#        if DECOMPRESSION_ZP_SCALAR
-    const float zp0 = (float)(DECOMPRESSION_ZP_VALUE);
-    const float zp1 = zp0;
-#        elif DECOMPRESSION_ZP_LENGTH > 1
-    const float zp0 = convert_float(zps[n0]);
-    const float zp1 = convert_float(zps[n1]);
-#        else
-    const float zp0 = convert_float(zps[0]);
-    const float zp1 = zp0;
-#        endif
-    const float4 zpx4 = (float4)(zp0, zp1, zp0, zp1);
-#    endif
+    const __global uchar* w_base = (const __global uchar*)weights + (size_t)n_base * WEIGHTS_K;
 
+#    if GEMV_BATCH_M == 1
     float sum0 = 0.0f;
     float sum1 = 0.0f;
     float sum2 = 0.0f;
     float sum3 = 0.0f;
-
-    const __global uchar* w_base = (const __global uchar*)weights + (size_t)n_base * WEIGHTS_K;
+#        if DECOMPRESSION_ZP_TERM
+    float a_lane_sum = 0.0f;
+#        endif
 
     __attribute__((opencl_unroll_hint(2)))
     for (int kb = kb0; kb < kb1; ++kb) {
         int k = kb * 16;
         GEMV_INPUT_VEC_TYPE input_value = GEMV_INPUT_BLOCK_READ(input, k);
+#        if DECOMPRESSION_ZP_TERM
+        a_lane_sum += convert_float(as_half(input_value));
+#        endif
 
         const __global uchar* wp = w_base + (size_t)k * 32;
         unroll_for (int ks = 0; ks < 16; ks += 8) {
             uchar16 w16_u = BLOCK_READN(uchar, 16, wp, ks * 32);
 
             {
-#    if WEI_UINT8
+#        if WEI_UINT8
                 float4 w4 = convert_float4(w16_u.s0123);
-#    else
+#        else
                 float4 w4 = convert_float4(as_char4(w16_u.s0123));
-#    endif
-#    if DECOMPRESSION_ZP_TERM
-                w4 -= zpx4;
-#    endif
+#        endif
                 float a0 = convert_float(as_half(sub_group_broadcast(input_value, ks + 0)));
                 float a1 = convert_float(as_half(sub_group_broadcast(input_value, ks + 1)));
                 sum0 = fma(a0, w4.s0, sum0);
@@ -665,14 +657,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
                 sum3 = fma(a1, w4.s3, sum3);
             }
             {
-#    if WEI_UINT8
+#        if WEI_UINT8
                 float4 w4 = convert_float4(w16_u.s4567);
-#    else
+#        else
                 float4 w4 = convert_float4(as_char4(w16_u.s4567));
-#    endif
-#    if DECOMPRESSION_ZP_TERM
-                w4 -= zpx4;
-#    endif
+#        endif
                 float a2 = convert_float(as_half(sub_group_broadcast(input_value, ks + 2)));
                 float a3 = convert_float(as_half(sub_group_broadcast(input_value, ks + 3)));
                 sum0 = fma(a2, w4.s0, sum0);
@@ -681,14 +670,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
                 sum3 = fma(a3, w4.s3, sum3);
             }
             {
-#    if WEI_UINT8
+#        if WEI_UINT8
                 float4 w4 = convert_float4(w16_u.s89ab);
-#    else
+#        else
                 float4 w4 = convert_float4(as_char4(w16_u.s89ab));
-#    endif
-#    if DECOMPRESSION_ZP_TERM
-                w4 -= zpx4;
-#    endif
+#        endif
                 float a4 = convert_float(as_half(sub_group_broadcast(input_value, ks + 4)));
                 float a5 = convert_float(as_half(sub_group_broadcast(input_value, ks + 5)));
                 sum0 = fma(a4, w4.s0, sum0);
@@ -697,14 +683,11 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
                 sum3 = fma(a5, w4.s3, sum3);
             }
             {
-#    if WEI_UINT8
+#        if WEI_UINT8
                 float4 w4 = convert_float4(w16_u.scdef);
-#    else
+#        else
                 float4 w4 = convert_float4(as_char4(w16_u.scdef));
-#    endif
-#    if DECOMPRESSION_ZP_TERM
-                w4 -= zpx4;
-#    endif
+#        endif
                 float a6 = convert_float(as_half(sub_group_broadcast(input_value, ks + 6)));
                 float a7 = convert_float(as_half(sub_group_broadcast(input_value, ks + 7)));
                 sum0 = fma(a6, w4.s0, sum0);
@@ -717,17 +700,32 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
 
     float tot0 = sum0 + sum2;
     float tot1 = sum1 + sum3;
-#    if DECOMPRESSION_SCALE_TERM
-#        if DECOMPRESSION_SCALE_LENGTH > 1
+#        if DECOMPRESSION_ZP_TERM
+    float a_sum = sub_group_reduce_add(a_lane_sum);
+#            if DECOMPRESSION_ZP_SCALAR
+    const float zp0 = (float)(DECOMPRESSION_ZP_VALUE);
+    const float zp1 = zp0;
+#            elif DECOMPRESSION_ZP_LENGTH > 1
+    const float zp0 = convert_float(zps[n0]);
+    const float zp1 = convert_float(zps[n1]);
+#            else
+    const float zp0 = convert_float(zps[0]);
+    const float zp1 = zp0;
+#            endif
+    tot0 = fma(-zp0, a_sum, tot0);
+    tot1 = fma(-zp1, a_sum, tot1);
+#        endif
+#        if DECOMPRESSION_SCALE_TERM
+#            if DECOMPRESSION_SCALE_LENGTH > 1
     float sc0 = convert_float(scales[n0]);
     float sc1 = convert_float(scales[n1]);
-#        else
+#            else
     float sc0 = convert_float(scales[0]);
     float sc1 = sc0;
-#        endif
+#            endif
     tot0 *= sc0;
     tot1 *= sc1;
-#    endif
+#        endif
 
     all_sum0[wi_id][thr_id] = tot0;
     all_sum1[wi_id][thr_id] = tot1;
@@ -741,20 +739,176 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
 
     if (wi_id == 0) {
         int cur_n = n_base + thr_id;
-#    if BIAS_TERM
+#        if BIAS_TERM
         sum_value[0] += convert_float(bias[cur_n]);
         sum_value[1] += convert_float(bias[cur_n + 16]);
-#    endif
-#    if HAS_FUSED_OPS
+#        endif
+#        if HAS_FUSED_OPS
         for (int i = 0; i < 2; i++) {
             FUSED_OPS_VEC
             output[cur_n + 16 * i] = FUSED_OPS_RESULT_VEC;
         }
-#    else
+#        else
         output[cur_n] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[0], ACTIVATION_PARAMS_TYPED));
         output[cur_n + 16] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[1], ACTIVATION_PARAMS_TYPED));
-#    endif
+#        endif
     }
+#    else
+    // Multi-token (2 <= GEMV_BATCH_M <= 8): read each 256B weight burst ONCE, multiply against all M tokens.
+    float sum0[GEMV_BATCH_M];
+    float sum1[GEMV_BATCH_M];
+#        if DECOMPRESSION_ZP_TERM
+    float a_lane_sum[GEMV_BATCH_M];
+#        endif
+    unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+        sum0[m] = 0.0f;
+        sum1[m] = 0.0f;
+#        if DECOMPRESSION_ZP_TERM
+        a_lane_sum[m] = 0.0f;
+#        endif
+    }
+
+    for (int kb = kb0; kb < kb1; ++kb) {
+        int k = kb * 16;
+        GEMV_INPUT_VEC_TYPE in_val[GEMV_BATCH_M];
+        unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+            in_val[m] = GEMV_INPUT_BLOCK_READ(input, (size_t)m * WEIGHTS_K + k);
+#        if DECOMPRESSION_ZP_TERM
+            a_lane_sum[m] += convert_float(as_half(in_val[m]));
+#        endif
+        }
+
+        const __global uchar* wp = w_base + (size_t)k * 32;
+        unroll_for (int ks = 0; ks < 16; ks += 8) {
+            uchar16 w16_u = BLOCK_READN(uchar, 16, wp, ks * 32);
+
+            {
+#        if WEI_UINT8
+                float4 w4 = convert_float4(w16_u.s0123);
+#        else
+                float4 w4 = convert_float4(as_char4(w16_u.s0123));
+#        endif
+                unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+                    float a0 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 0)));
+                    float a1 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 1)));
+                    sum0[m] = fma(a0, w4.s0, sum0[m]);
+                    sum1[m] = fma(a0, w4.s1, sum1[m]);
+                    sum0[m] = fma(a1, w4.s2, sum0[m]);
+                    sum1[m] = fma(a1, w4.s3, sum1[m]);
+                }
+            }
+            {
+#        if WEI_UINT8
+                float4 w4 = convert_float4(w16_u.s4567);
+#        else
+                float4 w4 = convert_float4(as_char4(w16_u.s4567));
+#        endif
+                unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+                    float a2 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 2)));
+                    float a3 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 3)));
+                    sum0[m] = fma(a2, w4.s0, sum0[m]);
+                    sum1[m] = fma(a2, w4.s1, sum1[m]);
+                    sum0[m] = fma(a3, w4.s2, sum0[m]);
+                    sum1[m] = fma(a3, w4.s3, sum1[m]);
+                }
+            }
+            {
+#        if WEI_UINT8
+                float4 w4 = convert_float4(w16_u.s89ab);
+#        else
+                float4 w4 = convert_float4(as_char4(w16_u.s89ab));
+#        endif
+                unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+                    float a4 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 4)));
+                    float a5 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 5)));
+                    sum0[m] = fma(a4, w4.s0, sum0[m]);
+                    sum1[m] = fma(a4, w4.s1, sum1[m]);
+                    sum0[m] = fma(a5, w4.s2, sum0[m]);
+                    sum1[m] = fma(a5, w4.s3, sum1[m]);
+                }
+            }
+            {
+#        if WEI_UINT8
+                float4 w4 = convert_float4(w16_u.scdef);
+#        else
+                float4 w4 = convert_float4(as_char4(w16_u.scdef));
+#        endif
+                unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+                    float a6 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 6)));
+                    float a7 = convert_float(as_half(sub_group_broadcast(in_val[m], ks + 7)));
+                    sum0[m] = fma(a6, w4.s0, sum0[m]);
+                    sum1[m] = fma(a6, w4.s1, sum1[m]);
+                    sum0[m] = fma(a7, w4.s2, sum0[m]);
+                    sum1[m] = fma(a7, w4.s3, sum1[m]);
+                }
+            }
+        }
+    }
+
+#        if DECOMPRESSION_ZP_TERM
+#            if DECOMPRESSION_ZP_SCALAR
+    const float zp0 = (float)(DECOMPRESSION_ZP_VALUE);
+    const float zp1 = zp0;
+#            elif DECOMPRESSION_ZP_LENGTH > 1
+    const float zp0 = convert_float(zps[n0]);
+    const float zp1 = convert_float(zps[n1]);
+#            else
+    const float zp0 = convert_float(zps[0]);
+    const float zp1 = zp0;
+#            endif
+#        endif
+#        if DECOMPRESSION_SCALE_TERM
+#            if DECOMPRESSION_SCALE_LENGTH > 1
+    const float sc0 = convert_float(scales[n0]);
+    const float sc1 = convert_float(scales[n1]);
+#            else
+    const float sc0 = convert_float(scales[0]);
+    const float sc1 = sc0;
+#            endif
+#        endif
+
+    unroll_for (int m = 0; m < GEMV_BATCH_M; ++m) {
+        float tot0 = sum0[m];
+        float tot1 = sum1[m];
+#        if DECOMPRESSION_ZP_TERM
+        float a_sum = sub_group_reduce_add(a_lane_sum[m]);
+        tot0 = fma(-zp0, a_sum, tot0);
+        tot1 = fma(-zp1, a_sum, tot1);
+#        endif
+#        if DECOMPRESSION_SCALE_TERM
+        tot0 *= sc0;
+        tot1 *= sc1;
+#        endif
+        all_sum0[wi_id][thr_id] = tot0;
+        all_sum1[wi_id][thr_id] = tot1;
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float2 sum_value;
+        sum_value[0] = as_float(_sub_group_block_read_slm((const __local uint*)all_sum0[thr_id]));
+        sum_value[1] = as_float(_sub_group_block_read_slm((const __local uint*)all_sum1[thr_id]));
+        sum_value[0] = sub_group_reduce_add(sum_value[0]);
+        sum_value[1] = sub_group_reduce_add(sum_value[1]);
+
+        if (wi_id == 0) {
+            int cur_n = n_base + thr_id;
+            size_t out_off = (size_t)m * WEIGHTS_N + (size_t)cur_n;
+#        if BIAS_TERM
+            sum_value[0] += convert_float(bias[cur_n]);
+            sum_value[1] += convert_float(bias[cur_n + 16]);
+#        endif
+#        if HAS_FUSED_OPS
+            for (int i = 0; i < 2; i++) {
+                FUSED_OPS_VEC
+                output[out_off + 16 * i] = FUSED_OPS_RESULT_VEC;
+            }
+#        else
+            output[out_off] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[0], ACTIVATION_PARAMS_TYPED));
+            output[out_off + 16] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[1], ACTIVATION_PARAMS_TYPED));
+#        endif
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#    endif
 }
 #endif
 

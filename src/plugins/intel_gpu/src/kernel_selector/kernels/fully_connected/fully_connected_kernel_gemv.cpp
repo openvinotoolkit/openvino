@@ -135,9 +135,11 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
-    // Only support vector data as input, the data size should be aligned by 16 elements
+    // Support single-token (i4/u4) or small multi-token batch <= 6 (i8/u8); K must be aligned by 16 elements
     auto input_size = get_input_bf_size(fc_params);
-    if (input_size.first > 1 || input_size.second == 0 || input_size.second % 16 != 0 || weights.IFM().v % 16 != 0) {
+    const size_t max_batch = is_int8 ? 6 : 1;
+    if (input_size.first == 0 || input_size.first > max_batch || input_size.second == 0 ||
+        input_size.second % 16 != 0 || weights.IFM().v % 16 != 0) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
@@ -157,7 +159,7 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
         if (fc_params.engineInfo.supports_immad || fc_params.engineInfo.deviceType == dev_type::discrete_gpu) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
-        if (input_size.first != 1 || input_size.second != weights.IFM().v) {
+        if (input_size.first < 1 || input_size.first > 6 || input_size.second != weights.IFM().v) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
         // Require at least one 16-element K-block per K-split subgroup (16 * 16 = 256).
@@ -246,7 +248,10 @@ KernelsPriority FullyConnected_GEMV::GetKernelsPriority(const Params& params) co
     auto priority = FORCE_PRIORITY_9;
     if (!params.is_shape_agnostic) {
         auto output_size = get_output_aligned_bf_size(fc_params, false);
-        if (output_size.first == 1 && output_size.second % 16 == 0) {
+        const auto wt = fc_params.weights.GetDType();
+        const bool is_int8 = (wt == WeightsType::INT8 || wt == WeightsType::UINT8);
+        if ((output_size.first == 1 && output_size.second % 16 == 0) ||
+            (is_int8 && output_size.first >= 2 && output_size.first <= 6 && output_size.second % 32 == 0)) {
             priority = FORCE_PRIORITY_2;
         }
     }
@@ -296,7 +301,10 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
                        static_cast<size_t>(params.weights.GetDType()));
     }
 
+    const auto gemv_input_size = get_input_bf_size(params);
+    const size_t gemv_batch_m = (gemv_input_size.first >= 1 && gemv_input_size.first <= 6) ? gemv_input_size.first : 1;
     jit.AddConstant(MakeJitConstant("SIMD", simd));
+    jit.AddConstant(MakeJitConstant("GEMV_BATCH_M", gemv_batch_m));
     jit.AddConstant(MakeJitConstant("WEIGHTS_K", params.weights.IFM().v));
     jit.AddConstant(MakeJitConstant("WEIGHTS_N", params.weights.OFM().v));
 
@@ -309,10 +317,14 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
     jit.Merge(MakeActivationJitConstants(params.activations, activation_dt, "_TYPED"));
 
     if (!params.fused_ops.empty() && !is_swiglu_fused(params)) {
-        std::vector<std::string> idx_order = {"0", "0", "(cur_n + 16 * i)", "0"};
-        if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) {
-            idx_order = {"0", "0", "(cur_n + i)", "0"};
-        }
+        const std::string n_idx =
+            (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) ? "(cur_n + i)" : "(cur_n + 16 * i)";
+        const std::string m_idx = (gemv_batch_m > 1) ? "m" : "0";
+        const bool is_2d = (params.outputs[0].GetLayout() == DataLayout::bf) ||
+                           (params.outputs[0].Y().v == 1 && params.outputs[0].Feature().v == params.weights.OFM().v);
+        std::vector<std::string> idx_order =
+            is_2d ? std::vector<std::string>{m_idx, n_idx, "0", "0"}
+                  : std::vector<std::string>{"0", m_idx, n_idx, "0"};
         FusedOpsConfiguration conf_vec = {"_VEC", idx_order, "sum_value[i]", activation_dt, 1};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_vec}));
     }
