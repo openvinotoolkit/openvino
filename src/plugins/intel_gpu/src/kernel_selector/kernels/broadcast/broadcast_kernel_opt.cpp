@@ -15,6 +15,7 @@ static constexpr size_t kOptVecSize = 8;
 static constexpr size_t kMinXForOpt = 32;
 static constexpr size_t kBatchRepeatInputBytesThreshold = 16 * 1024;
 static constexpr size_t kWIsPerRow = 32;
+static constexpr size_t kMinRowLenForYXSwap = 256;
 
 ParamsKey BroadcastKernelOpt::GetSupportedKey() const {
     ParamsKey k;
@@ -87,6 +88,41 @@ OptChoices PickStaticChoices(const broadcast_params& p) {
     return c;
 }
 
+// A last-axis expand such as rank-3 [M, N, 1] -> [M, N, K] maps to bfyx with X == 1 on both sides and a
+// Y-broadcast, which the ref kernel writes element by element. With no padding this is memory-equivalent
+// to the X-broadcast splat once Y and X are swapped, so it can take the vectorized splat path.
+// The splat path runs one work-group per row, while the ref kernel spreads the long Y axis over many
+// work-items, so the swap is only taken when there are enough rows to occupy every compute unit, and
+// when each row is long and 4-byte aligned enough to stay on the block-write path; otherwise ref is faster.
+bool IsSwappableYSplat(const broadcast_params& p) {
+    if (p.has_dynamic_tensors() || p.is_explicit_mode) {
+        return false;
+    }
+    const auto& input = p.inputs[0];
+    const auto& output = p.outputs[0];
+    const auto is_unpadded_bfyx = [](const DataTensor& t) {
+        return t.GetLayout() == DataLayout::bfyx && !t.PitchesDifferFromLogicalDims() && t.GetFirstElementOffset() == 0;
+    };
+    if (!is_unpadded_bfyx(input) || !is_unpadded_bfyx(output)) {
+        return false;
+    }
+    if (input.X().v != 1 || output.X().v != 1 || input.Y().v != 1) {
+        return false;
+    }
+    const size_t num_rows = output.Batch().v * output.Feature().v;
+    const size_t row_len = output.Y().v;
+    const bool row_4byte_aligned = (row_len * BytesPerElement(output.GetDType())) % 4 == 0;
+    return num_rows >= p.engineInfo.computeUnitsCount && row_len >= kMinRowLenForYXSwap && row_4byte_aligned;
+}
+
+// The swapped params have output Y == 1, so they never match IsSwappableYSplat again.
+broadcast_params SwapYXForSplat(const broadcast_params& p) {
+    broadcast_params swapped = p;
+    swapped.inputs[0].SwapXY();
+    swapped.outputs[0].SwapXY();
+    return swapped;
+}
+
 CommonDispatchData ComputeDispatch(const OptChoices& c) {
     CommonDispatchData dispatchData;
     if (c.x_broadcast_block_write) {
@@ -116,6 +152,9 @@ DeviceFeaturesKey BroadcastKernelOpt::get_required_device_features_key(const Par
 
 bool BroadcastKernelOpt::Validate(const Params& params) const {
     const auto& p = static_cast<const broadcast_params&>(params);
+    if (IsSwappableYSplat(p)) {
+        return Validate(SwapYXForSplat(p));
+    }
     const auto& input = p.inputs[0];
     const auto& output = p.outputs[0];
 
@@ -229,6 +268,10 @@ KernelsData BroadcastKernelOpt::GetKernelsData(const Params& params) const {
 
     if (!Validate(params)) {
         return {};
+    }
+
+    if (IsSwappableYSplat(prim_params)) {
+        return GetKernelsData(SwapYXForSplat(prim_params));
     }
 
     OptChoices choices;
