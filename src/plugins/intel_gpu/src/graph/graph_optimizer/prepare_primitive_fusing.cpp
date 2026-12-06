@@ -223,7 +223,7 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
     while (itr != p.get_processing_order().end()) {
         auto node_itr = itr++;
         const auto& node = (*node_itr);
-        if (!node->is_type<swiglu>()) {
+        if (!node->is_type<swiglu>() || node->has_fused_primitives()) {
             continue;
         }
 
@@ -992,6 +992,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             should_fuse |= input.is_type<lora>() && lora_supports_fusings(input.as<lora>());
 
+            should_fuse |= input.is_type<swiglu>();
+
             bool legacy_fusion = activation_node.get_dependencies().size() == 1 &&
                                  !input.can_be_optimized() &&
                                  !activation_node.is_constant() &&
@@ -1246,8 +1248,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                       (parents[i].first->is_type<lrn>()) ||
                                       (parents[i].first->is_type<lora>() &&
                                        lora_supports_fusings(parents[i].first->as<lora>())) ||
-                                       (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>()));
+                                      (parents[i].first->is_type<broadcast>() &&
+                                       broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                                      parents[i].first->is_type<swiglu>();
             }
 
             // Disable fusion to a node on constant path when second input is in data flow

@@ -52,39 +52,43 @@ struct mvn_impl : typed_primitive_impl_ocl<mvn> {
 
         auto& input_layout = updated_impl_params.input_layouts[0];
         auto input_pshape = input_layout.get_partial_shape();
+        if (input_pshape.rank().is_dynamic()) {
+            return updated_impl_params;
+        }
         auto input_rank = input_pshape.size();
 
         if (prim->requires_alignment(input_pshape)) {
             auto axes = prim->reduction_axes;
+            const auto rank = static_cast<int64_t>(input_rank);
+            std::for_each(axes.begin(), axes.end(), [rank](int64_t& v) {
+                if (v < 0) {
+                    v += rank;
+                }
+            });
             auto min_it = std::min_element(axes.begin(), axes.end());
             auto min = min_it == axes.end() ? 1 : *min_it;
 
             auto new_rank = std::max<size_t>(4, input_rank);
-            ov::PartialShape shape = ov::PartialShape::dynamic(new_rank);
+            ov::PartialShape shape(std::vector<ov::Dimension>(new_rank, 1));
 
             auto& output_layout = updated_impl_params.output_layouts[0];
 
-            if (input_pshape.is_static()) {
-                size_t flatten_axis = 0;
-                // Change flatten axis if the format is single fsv.
-                auto block_sizes = format::block_sizes(input_layout.format);
-                if (block_sizes.size() == 1
-                    && (input_pshape[block_sizes[0].first].get_length() % block_sizes[0].second == 0)
-                    && (std::count(axes.begin(), axes.end(), block_sizes[0].first) == 0)
-                    && block_sizes[0].first == 1) {
-                    flatten_axis = 1;
-                }
+            size_t flatten_axis = 0;
+            // Change flatten axis if the format is single fsv.
+            auto block_sizes = format::block_sizes(input_layout.format);
+            if (block_sizes.size() == 1
+                && input_pshape[block_sizes[0].first].is_static()
+                && (input_pshape[block_sizes[0].first].get_length() % block_sizes[0].second == 0)
+                && (std::count(axes.begin(), axes.end(), block_sizes[0].first) == 0)
+                && block_sizes[0].first == 1) {
+                flatten_axis = 1;
+            }
 
-                for (size_t i = 0; i < new_rank; i++) {
-                    shape[i] = 1;
-                }
-
-                // Split all dimensions into 2 parts:
-                // 1. normalized dimensions which are flattened and written to the last dim
-                // 2. not normalized dims which are flattened and written to the first dim
-                for (size_t i = 0; i < input_rank; i++) {
-                    shape[static_cast<int64_t>(i) < min ? flatten_axis : (new_rank - 1)] *= input_pshape[i];
-                }
+            // Split all dimensions into 2 parts:
+            // 1. normalized dimensions which are flattened and written to the last dim
+            // 2. not normalized dims which are flattened and written to the first dim
+            for (size_t i = 0; i < input_rank; i++) {
+                shape[static_cast<int64_t>(i) < min ? flatten_axis : (new_rank - 1)] *= input_pshape[i];
             }
 
             input_layout.set_partial_shape(shape);

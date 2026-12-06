@@ -14,6 +14,7 @@
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/concatenation.hpp>
 
 #include <pass_manager.h>
 #include <program_wrapper.h>
@@ -2863,4 +2864,151 @@ TEST(permute_gpu_u2, bf_swap_packed_output_matches_permutation) {
     for (size_t i = 0; i < expected_data.size(); ++i) {
         EXPECT_EQ(expected_data[i], output_ptr[i]) << "mismatch at packed byte " << i;
     }
+}
+
+namespace {
+
+void run_sd35_dynamic_permute_f_y_axes_test(bool is_caching_test) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP();
+    }
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    constexpr int64_t heads = 38;
+    constexpr int64_t head_dim = 64;
+
+    layout img_v_in_dyn_layout{ov::PartialShape{-1, -1, heads, head_dim},
+                               data_types::f16,
+                               format::bfyx};
+    layout txt_qkv_dyn_layout{ov::PartialShape{-1, -1, 3 * heads, head_dim},
+                              data_types::f16,
+                              format::bfyx};
+
+    // Graph mirrors SD3.5 V-branch:
+    //   1) v_img_in [-1, -1, 38, 64] -> permute("v_img_perm", {0, 2, 1, 3})
+    //   2) v_txt_qkv [-1, -1, 114, 64] -> crop("v_txt_crop", variadic_split axis=2) -> permute("v_txt_perm", {0, 2, 1, 3})
+    //   3) concatenation("v_concat", {v_img_perm, v_txt_perm}, axis=2) -> permute("out", {0, 2, 1, 3})
+    // Both concat predecessors are available_pred permutes and v_concat is non-output (permute consumer
+    // avoids remove_redundant_reorders fusing a trailing type-conversion reorder into v_concat), so
+    // v_txt_perm gets BOTH dynamic input padding (from in-place crop) AND dynamic output padding (from in-place concat).
+    // Allocate fresh data(...) buffers per topology so dGPU weight/constant transfer never shares them across networks.
+    auto make_topo = [&]() {
+        auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+        auto splits_len_mem = engine.allocate_memory({{3}, data_types::i64, format::bfyx});
+        set_values<int64_t>(axis_mem, {2});
+        set_values<int64_t>(splits_len_mem, {heads, heads, heads});
+
+        return topology(
+            input_layout("v_img_in", img_v_in_dyn_layout),
+            permute("v_img_perm", input_info("v_img_in"), {0, 2, 1, 3}),
+            input_layout("v_txt_qkv", txt_qkv_dyn_layout),
+            data("axis", axis_mem),
+            data("splits_len", splits_len_mem),
+            crop("v_txt_crop",
+                 {input_info("v_txt_qkv"), input_info("axis"), input_info("splits_len")},
+                 tensor(1),
+                 tensor(0),
+                 crop_ngraph_op_mode::variadic_split,
+                 1,
+                 2),
+            permute("v_txt_perm", input_info("v_txt_crop"), {0, 2, 1, 3}),
+            concatenation("v_concat", {input_info("v_img_perm"), input_info("v_txt_perm")}, 2, data_types::f16),
+            permute("out", input_info("v_concat"), {0, 2, 1, 3})
+        );
+    };
+
+    ExecutionConfig config_opt = get_test_default_config(engine);
+    config_opt.set_property(ov::intel_gpu::optimize_data(true));
+    config_opt.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    ExecutionConfig config_ref = get_test_default_config(engine);
+    config_ref.set_property(ov::intel_gpu::optimize_data(false));
+    config_ref.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config_ref.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"v_img_perm", {format::bfyx, "permute_ref"}},
+        {"v_txt_perm", {format::bfyx, "permute_ref"}},
+        {"out", {format::bfyx, "permute_ref"}},
+    }));
+
+    auto topo_opt = make_topo();
+    auto topo_ref = make_topo();
+    auto net_opt = get_network(engine, topo_opt, config_opt, get_test_stream_ptr(), is_caching_test);
+    network net_ref(engine, topo_ref, config_ref);
+
+    auto verify_shape = [&](int64_t batch, int64_t seq_img, int64_t seq_txt) {
+        layout v_img_lay{ov::PartialShape{batch, seq_img, heads, head_dim}, data_types::f16, format::bfyx};
+        layout v_txt_qkv_lay{ov::PartialShape{batch, seq_txt, 3 * heads, head_dim}, data_types::f16, format::bfyx};
+
+        auto mem_img = engine.allocate_memory(v_img_lay);
+        auto mem_txt_qkv = engine.allocate_memory(v_txt_qkv_lay);
+
+        auto data_img = rg.generate_random_1d<ov::float16>(mem_img->count(), -2.0f, 2.0f, 256);
+        auto data_txt = rg.generate_random_1d<ov::float16>(mem_txt_qkv->count(), -2.0f, 2.0f, 256);
+        set_values(mem_img, data_img);
+        set_values(mem_txt_qkv, data_txt);
+
+        net_opt->set_input_data("v_img_in", mem_img);
+        net_opt->set_input_data("v_txt_qkv", mem_txt_qkv);
+        auto out_opt = net_opt->execute().at("out").get_memory();
+
+        auto crop_inst = net_opt->get_primitive("v_txt_crop");
+        auto concat_inst = net_opt->get_primitive("v_concat");
+        auto img_perm_inst = net_opt->get_primitive("v_img_perm");
+        auto perm_inst = net_opt->get_primitive("v_txt_perm");
+        ASSERT_NE(crop_inst, nullptr);
+        ASSERT_NE(concat_inst, nullptr);
+        ASSERT_NE(img_perm_inst, nullptr);
+        ASSERT_NE(perm_inst, nullptr);
+        EXPECT_TRUE(crop_inst->can_be_optimized());
+        EXPECT_TRUE(concat_inst->can_be_optimized());
+        ASSERT_NE(img_perm_inst->get_impl(), nullptr);
+        EXPECT_TRUE(img_perm_inst->get_impl()->is_dynamic());
+        EXPECT_EQ(img_perm_inst->get_impl()->get_kernel_name(), "permute_f_y_axes");
+        EXPECT_TRUE(img_perm_inst->get_output_layout(0).data_padding.is_dynamic());
+
+        ASSERT_NE(perm_inst->get_impl(), nullptr);
+        EXPECT_TRUE(perm_inst->get_impl()->is_dynamic());
+        EXPECT_EQ(perm_inst->get_impl()->get_kernel_name(), "permute_f_y_axes");
+        EXPECT_TRUE(perm_inst->get_input_layout(0).data_padding.is_dynamic());
+        EXPECT_TRUE(perm_inst->get_output_layout(0).data_padding.is_dynamic());
+
+        ASSERT_NE(crop_inst->output_memory_ptr(), nullptr);
+        ASSERT_NE(concat_inst->output_memory_ptr(), nullptr);
+        ASSERT_NE(img_perm_inst->output_memory_ptr(), nullptr);
+        ASSERT_NE(perm_inst->output_memory_ptr(), nullptr);
+        EXPECT_TRUE(engine.is_the_same_buffer(*mem_txt_qkv, *crop_inst->output_memory_ptr()));
+        EXPECT_TRUE(engine.is_the_same_buffer(*concat_inst->output_memory_ptr(), *img_perm_inst->output_memory_ptr()));
+        EXPECT_TRUE(engine.is_the_same_buffer(*concat_inst->output_memory_ptr(), *perm_inst->output_memory_ptr()));
+
+        net_ref.set_input_data("v_img_in", mem_img);
+        net_ref.set_input_data("v_txt_qkv", mem_txt_qkv);
+        auto out_ref = net_ref.execute().at("out").get_memory();
+
+        ASSERT_EQ(out_opt->get_layout().get_partial_shape(),
+                  (ov::PartialShape{batch, seq_img + seq_txt, heads, head_dim}));
+        ASSERT_EQ(out_opt->count(), out_ref->count());
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(out_opt, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(out_ref, get_test_stream());
+        for (size_t i = 0; i < out_opt->count(); ++i) {
+            ASSERT_EQ(opt_ptr[i], ref_ptr[i]) << "Bit-exact mismatch at index " << i;
+        }
+    };
+
+    verify_shape(1, 256, 154);
+    if (!is_caching_test) {
+        verify_shape(2, 128, 77);
+        verify_shape(1, 64, 1);
+    }
+}
+
+}  // namespace
+
+TEST(permute_f_y_axes_dynamic, sd35_bfyx_0_2_1_3_dyn_pad_in_and_out) {
+    run_sd35_dynamic_permute_f_y_axes_test(false);
+}
+
+TEST(permute_f_y_axes_dynamic, sd35_bfyx_0_2_1_3_dyn_pad_in_and_out_cached) {
+    run_sd35_dynamic_permute_f_y_axes_test(true);
 }

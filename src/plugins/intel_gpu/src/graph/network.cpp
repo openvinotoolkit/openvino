@@ -379,7 +379,17 @@ void network::preallocate_shape_info_buffers() {
     }
 
     auto& engine = get_engine();
-    _shape_info_ptr = engine.allocate_memory(layout{{sum}, data_types::i32, format::bfyx}, false);
+    const bool stage_to_device = should_stage_shape_info_to_device(engine, get_stream());
+    if (stage_to_device) {
+        _shape_info_ptr = engine.allocate_memory(layout{{sum}, data_types::i32, format::bfyx}, allocation_type::usm_device, false);
+        _shape_info_staging_ptr = engine.allocate_memory(layout{{sum * static_cast<int64_t>(kShapeInfoStagingSlots)}, data_types::i32, format::bfyx},
+                                                         allocation_type::usm_host,
+                                                         false);
+    } else {
+        _shape_info_ptr = engine.allocate_memory(layout{{sum}, data_types::i32, format::bfyx}, false);
+        _shape_info_staging_ptr = nullptr;
+    }
+
     size_t offset = 0;
     for (const auto& prim : _exec_order) {
         const auto& node = prim->get_node();
@@ -390,7 +400,13 @@ void network::preallocate_shape_info_buffers() {
         }
 
         auto new_mem = engine.create_subbuffer(*_shape_info_ptr, layout{{shape_elements}, data_types::i32, format::bfyx}, offset);
-        prim->set_shape_info_memory(new_mem);
+        memory::ptr new_staging_mem = nullptr;
+        if (stage_to_device) {
+            new_staging_mem = engine.create_subbuffer(*_shape_info_staging_ptr,
+                                                      layout{{shape_elements * static_cast<int64_t>(kShapeInfoStagingSlots)}, data_types::i32, format::bfyx},
+                                                      offset * kShapeInfoStagingSlots);
+        }
+        prim->set_shape_info_memory(new_mem, new_staging_mem);
 
         offset += align_to(shape_elements, alignment) * sizeof(int32_t);
     }

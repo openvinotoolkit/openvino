@@ -2385,6 +2385,82 @@ TEST(activation_f32_fw_gpu, bfyx_prelu_dyn) {
     }
 }
 
+TEST(activation_f16_fw_gpu, dynamic_activation_opt_swish_gelu) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "float16 is not supported on this device.";
+    }
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const layout dyn_in{ov::PartialShape{-1, 1, 4096}, data_types::f16, format::bfyx};
+    const std::vector<std::pair<activation_func, activation_additional_params>> funcs = {
+        {activation_func::swish, {1.0f, 0.0f}},
+        {activation_func::gelu, {0.0f, 0.0f}},
+    };
+
+    for (const auto& [func, act_params] : funcs) {
+        topology topo(input_layout("input", dyn_in),
+                      activation("act", input_info("input"), func, act_params));
+
+        ExecutionConfig ref_cfg = get_test_default_config(engine);
+        ref_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, topo, ref_cfg);
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto opt_net = get_network(engine, topo, opt_cfg, get_test_stream_ptr(), true);
+
+        const auto* opt_impl = opt_net->get_primitive("act")->get_impl();
+        ASSERT_NE(opt_impl, nullptr);
+        ASSERT_TRUE(opt_impl->is_dynamic());
+        ASSERT_EQ(opt_impl->get_kernel_name(), "activation_opt");
+
+        for (int64_t b : {1, 3}) {
+            const layout mem_l{ov::PartialShape{b, 1, 4096}, data_types::f16, format::bfyx};
+            auto mem_in = engine.allocate_memory(mem_l);
+            set_values(mem_in, rg.generate_random_1d<ov::float16>(mem_l.get_linear_size(), -3, 3, 4));
+
+            ref_net.set_input_data("input", mem_in);
+            auto ref_out = ref_net.execute().at("act").get_memory();
+
+            opt_net->set_input_data("input", mem_in);
+            auto opt_out = opt_net->execute().at("act").get_memory();
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+            ASSERT_EQ(opt_ptr.size(), ref_ptr.size());
+            for (size_t i = 0; i < opt_ptr.size(); ++i) {
+                ASSERT_NEAR(static_cast<float>(opt_ptr[i]), static_cast<float>(ref_ptr[i]), 2e-3f) << "b=" << b << " i=" << i;
+            }
+        }
+    }
+}
+
+TEST(activation_f32_fw_gpu, dynamic_activation_opt_fallbacks) {
+    auto& engine = get_test_engine();
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    // Unaligned static dim (4095 % 4 != 0) must fall back to activation_ref
+    {
+        topology topo(input_layout("input", layout{ov::PartialShape{-1, 1, 4095}, data_types::f32, format::bfyx}),
+                      activation("act", input_info("input"), activation_func::swish, {1.0f, 0.0f}));
+        network net(engine, topo, cfg);
+        ASSERT_EQ(net.get_primitive("act")->get_impl()->get_kernel_name(), "activation_ref");
+    }
+
+    // Fully dynamic [-1, -1, -1, -1] must fall back to activation_ref
+    {
+        topology topo(input_layout("input", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}),
+                      activation("act", input_info("input"), activation_func::gelu));
+        network net(engine, topo, cfg);
+        ASSERT_EQ(net.get_primitive("act")->get_impl()->get_kernel_name(), "activation_ref");
+    }
+}
+
 using activation_random_test_params = std::tuple<data_types,
                                                  format::type,                  // input_format
                                                  tensor,                        // input_size

@@ -3122,3 +3122,267 @@ TEST(strided_slice_gpu_mark_skippable, full_end_mask_is_skippable) {
     // All dims are full-slice, so it should be runtime skippable
     ASSERT_TRUE(ss_node.is_runtime_skippable());
 }
+
+namespace {
+void run_sd35_dynamic_strided_slice_opt_test(int64_t begin_seq, int64_t end_seq, bool is_caching_test) {
+    auto& engine = get_test_engine();
+    constexpr size_t batch = 1;
+    constexpr size_t in_seq = 1178;
+    constexpr size_t channels = 2432;
+    const size_t out_seq = static_cast<size_t>(end_seq - begin_seq);
+
+    auto dyn_in_layout = layout{ov::PartialShape{-1, -1, static_cast<int64_t>(channels)}, data_types::f16, format::bfyx};
+    auto in_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(batch),
+                                                           static_cast<int64_t>(in_seq),
+                                                           static_cast<int64_t>(channels)},
+                                          data_types::f16,
+                                          format::bfyx});
+    auto begin_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+    auto end_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+    auto stride_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+
+    std::vector<ov::float16> in_vals(batch * in_seq * channels);
+    for (size_t s = 0; s < in_seq; ++s) {
+        for (size_t c = 0; c < channels; ++c) {
+            in_vals[s * channels + c] = ov::float16(static_cast<float>((s * 17 + c) % 512) * 0.125f - 32.0f);
+        }
+    }
+    set_values(in_mem, in_vals);
+    set_values<int64_t>(begin_mem, {0, begin_seq, 0});
+    set_values<int64_t>(end_mem, {0, end_seq, 0});
+    set_values<int64_t>(stride_mem, {1, 1, 1});
+
+    topology topology;
+    topology.add(input_layout("input", dyn_in_layout));
+    topology.add(data("begin", begin_mem));
+    topology.add(data("end", end_mem));
+    topology.add(data("stride", stride_mem));
+    topology.add(strided_slice("strided_slice",
+                               input_info("input"),
+                               input_info("begin"),
+                               input_info("end"),
+                               input_info("stride"),
+                               {1, 0, 1},
+                               {1, 0, 1},
+                               {},
+                               {},
+                               {},
+                               {}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    cldnn::network::ptr network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+    network->set_input_data("input", in_mem);
+
+    auto outputs = network->execute();
+    ASSERT_EQ(outputs.size(), 1u);
+
+    auto inst = network->get_primitive("strided_slice");
+    ASSERT_NE(inst, nullptr);
+    ASSERT_NE(inst->get_impl(), nullptr);
+    EXPECT_TRUE(inst->get_impl()->is_dynamic());
+    EXPECT_EQ(inst->get_impl()->get_kernel_name(), "strided_slice_opt");
+
+    auto out_mem = outputs.at("strided_slice").get_memory();
+    auto expected_ps = ov::PartialShape{static_cast<int64_t>(batch),
+                                        static_cast<int64_t>(out_seq),
+                                        static_cast<int64_t>(channels)};
+    ASSERT_EQ(out_mem->get_layout().get_partial_shape(), expected_ps);
+
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t s = 0; s < out_seq; ++s) {
+        const size_t src_s = static_cast<size_t>(begin_seq) + s;
+        for (size_t c = 0; c < channels; ++c) {
+            ASSERT_EQ(out_ptr[s * channels + c], in_vals[src_s * channels + c])
+                << "Mismatch at s=" << s << ", c=" << c;
+        }
+    }
+}
+}  // namespace
+
+TEST(strided_slice_gpu_opt, sd35_dynamic_slice_1024x2432) {
+    run_sd35_dynamic_strided_slice_opt_test(0, 1024, false);
+}
+
+TEST(strided_slice_gpu_opt, sd35_dynamic_slice_154x2432) {
+    run_sd35_dynamic_strided_slice_opt_test(1024, 1178, false);
+}
+
+TEST(strided_slice_gpu_opt, sd35_dynamic_slice_cached) {
+    run_sd35_dynamic_strided_slice_opt_test(0, 1024, true);
+    run_sd35_dynamic_strided_slice_opt_test(1024, 1178, true);
+}
+
+TEST(strided_slice_gpu_opt, dynamic_runtime_non_unit_and_negative_step) {
+    auto& engine = get_test_engine();
+
+    // Case 1: dynamic [-1, -1, 16] with runtime step = -1 along innermost axis (hits gather fallback in strided_slice_opt)
+    {
+        auto dyn_in_layout = layout{ov::PartialShape{-1, -1, 16}, data_types::f16, format::bfyx};
+        auto in_mem = engine.allocate_memory({ov::PartialShape{2, 3, 16}, data_types::f16, format::bfyx});
+        auto begin_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+        auto end_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+        auto stride_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+
+        std::vector<ov::float16> in_vals(2 * 3 * 16);
+        for (size_t i = 0; i < in_vals.size(); ++i) {
+            in_vals[i] = ov::float16(static_cast<float>(i));
+        }
+        set_values(in_mem, in_vals);
+        set_values<int64_t>(begin_mem, {0, 0, -1});
+        set_values<int64_t>(end_mem, {0, 0, -17});
+        set_values<int64_t>(stride_mem, {1, 1, -1});
+
+        topology topology;
+        topology.add(input_layout("input", dyn_in_layout));
+        topology.add(data("begin", begin_mem));
+        topology.add(data("end", end_mem));
+        topology.add(data("stride", stride_mem));
+        topology.add(strided_slice("strided_slice",
+                                   input_info("input"),
+                                   input_info("begin"),
+                                   input_info("end"),
+                                   input_info("stride"),
+                                   {1, 1, 0},
+                                   {1, 1, 0},
+                                   {},
+                                   {},
+                                   {},
+                                   {}));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+        network->set_input_data("input", in_mem);
+        auto outputs = network->execute();
+
+        auto inst = network->get_primitive("strided_slice");
+        ASSERT_NE(inst->get_impl(), nullptr);
+        EXPECT_EQ(inst->get_impl()->get_kernel_name(), "strided_slice_opt");
+
+        auto out_mem = outputs.at("strided_slice").get_memory();
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{2, 3, 16}));
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (size_t row = 0; row < 6; ++row) {
+            for (size_t c = 0; c < 16; ++c) {
+                ASSERT_EQ(out_ptr[row * 16 + c], in_vals[row * 16 + (15 - c)])
+                    << "Mismatch for step=-1 at row=" << row << ", c=" << c;
+            }
+        }
+    }
+
+    // Case 2: dynamic [-1, -1, 32] -> [-1, -1, 16] with runtime step = 2 along innermost axis
+    {
+        auto dyn_in_layout = layout{ov::PartialShape{-1, -1, 32}, data_types::f16, format::bfyx};
+        auto in_mem = engine.allocate_memory({ov::PartialShape{2, 3, 32}, data_types::f16, format::bfyx});
+        auto begin_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+        auto end_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+        auto stride_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+
+        std::vector<ov::float16> in_vals(2 * 3 * 32);
+        for (size_t i = 0; i < in_vals.size(); ++i) {
+            in_vals[i] = ov::float16(static_cast<float>(i) * 0.5f);
+        }
+        set_values(in_mem, in_vals);
+        set_values<int64_t>(begin_mem, {0, 0, 1});
+        set_values<int64_t>(end_mem, {0, 0, 32});
+        set_values<int64_t>(stride_mem, {1, 1, 2});
+
+        topology topology;
+        topology.add(input_layout("input", dyn_in_layout));
+        topology.add(data("begin", begin_mem));
+        topology.add(data("end", end_mem));
+        topology.add(data("stride", stride_mem));
+        topology.add(strided_slice("strided_slice",
+                                   input_info("input"),
+                                   input_info("begin"),
+                                   input_info("end"),
+                                   input_info("stride"),
+                                   {1, 1, 0},
+                                   {1, 1, 0},
+                                   {},
+                                   {},
+                                   {},
+                                   {}));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+        network->set_input_data("input", in_mem);
+        auto outputs = network->execute();
+
+        auto inst = network->get_primitive("strided_slice");
+        ASSERT_NE(inst->get_impl(), nullptr);
+        EXPECT_EQ(inst->get_impl()->get_kernel_name(), "strided_slice_opt");
+
+        auto out_mem = outputs.at("strided_slice").get_memory();
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{2, 3, 16}));
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (size_t row = 0; row < 6; ++row) {
+            for (size_t c = 0; c < 16; ++c) {
+                ASSERT_EQ(out_ptr[row * 16 + c], in_vals[row * 32 + 1 + c * 2])
+                    << "Mismatch for step=2 at row=" << row << ", c=" << c;
+            }
+        }
+    }
+}
+
+TEST(strided_slice_gpu_opt, dynamic_2d_feature_vec_axis) {
+    auto& engine = get_test_engine();
+    auto dyn_in_layout = layout{ov::PartialShape{-1, 2432}, data_types::f32, format::bfyx};
+    auto in_mem = engine.allocate_memory({ov::PartialShape{3, 2432}, data_types::f32, format::bfyx});
+    auto begin_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+    auto end_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+    auto stride_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+
+    std::vector<float> in_vals(3 * 2432);
+    for (size_t i = 0; i < in_vals.size(); ++i) {
+        in_vals[i] = static_cast<float>(i) * 0.25f - 100.0f;
+    }
+    set_values(in_mem, in_vals);
+    set_values<int64_t>(begin_mem, {0, 512});
+    set_values<int64_t>(end_mem, {0, 1536});
+    set_values<int64_t>(stride_mem, {1, 1});
+
+    topology topology;
+    topology.add(input_layout("input", dyn_in_layout));
+    topology.add(data("begin", begin_mem));
+    topology.add(data("end", end_mem));
+    topology.add(data("stride", stride_mem));
+    topology.add(strided_slice("strided_slice",
+                               input_info("input"),
+                               input_info("begin"),
+                               input_info("end"),
+                               input_info("stride"),
+                               {1, 0},
+                               {1, 0},
+                               {},
+                               {},
+                               {},
+                               {}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+    network->set_input_data("input", in_mem);
+    auto outputs = network->execute();
+
+    auto inst = network->get_primitive("strided_slice");
+    ASSERT_NE(inst->get_impl(), nullptr);
+    EXPECT_EQ(inst->get_impl()->get_kernel_name(), "strided_slice_opt");
+
+    auto out_mem = outputs.at("strided_slice").get_memory();
+    ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{3, 1024}));
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t b = 0; b < 3; ++b) {
+        for (size_t f = 0; f < 1024; ++f) {
+            ASSERT_EQ(out_ptr[b * 1024 + f], in_vals[b * 2432 + 512 + f])
+                << "Mismatch at b=" << b << ", f=" << f;
+        }
+    }
+}

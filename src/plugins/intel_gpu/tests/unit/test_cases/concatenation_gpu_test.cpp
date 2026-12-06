@@ -2867,3 +2867,143 @@ TEST_P(concat_2dtype_gpu_test, batch_axis_3_inputs) {
         offset += src_data.size();
     }
 }
+
+namespace {
+void run_sd35_dynamic_concat_bfyx_opt_test(bool is_caching_test) {
+    auto& engine = get_test_engine();
+    constexpr int64_t heads = 38;
+    constexpr int64_t head_dim = 64;
+
+    layout layout0_dyn = {ov::PartialShape{-1, heads, -1, head_dim}, data_types::f16, format::bfyx};
+    layout layout1_dyn = {ov::PartialShape{-1, heads, -1, head_dim}, data_types::f16, format::bfyx};
+
+    topology topology(
+        input_layout("input0", layout0_dyn),
+        input_layout("input1", layout1_dyn),
+        concatenation("concat", {input_info("input0"), input_info("input1")}, 2, data_types::f16)
+    );
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), is_caching_test);
+
+    auto verify_run = [&](int64_t batch, int64_t seq0, int64_t seq1) {
+        layout in0_lay = {ov::PartialShape{batch, heads, seq0, head_dim}, data_types::f16, format::bfyx};
+        layout in1_lay = {ov::PartialShape{batch, heads, seq1, head_dim}, data_types::f16, format::bfyx};
+        auto input0 = engine.allocate_memory(in0_lay);
+        auto input1 = engine.allocate_memory(in1_lay);
+
+        std::vector<ov::float16> data0(in0_lay.count());
+        std::vector<ov::float16> data1(in1_lay.count());
+        for (size_t i = 0; i < data0.size(); ++i) {
+            data0[i] = ov::float16(static_cast<float>((i * 7) % 256) * 0.125f - 16.0f);
+        }
+        for (size_t i = 0; i < data1.size(); ++i) {
+            data1[i] = ov::float16(static_cast<float>((i * 11 + 3) % 256) * 0.125f - 8.0f);
+        }
+        set_values(input0, data0);
+        set_values(input1, data1);
+
+        network->set_input_data("input0", input0);
+        network->set_input_data("input1", input1);
+
+        auto outputs = network->execute();
+        ASSERT_EQ(outputs.size(), 1u);
+
+        auto concat_inst = network->get_primitive("concat");
+        ASSERT_NE(concat_inst, nullptr);
+        ASSERT_NE(concat_inst->get_impl(), nullptr);
+        EXPECT_TRUE(concat_inst->get_impl()->is_dynamic());
+        EXPECT_EQ(concat_inst->get_impl()->get_kernel_name(), "concatenation_gpu_bfyx_opt");
+
+        auto out_mem = outputs.at("concat").get_memory();
+        const int64_t out_seq = seq0 + seq1;
+        ASSERT_EQ(out_mem->get_layout().get_partial_shape(),
+                  (ov::PartialShape{batch, heads, out_seq, head_dim}));
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (int64_t b = 0; b < batch; ++b) {
+            for (int64_t h = 0; h < heads; ++h) {
+                const size_t bh_idx = static_cast<size_t>(b * heads + h);
+                const size_t out_bh_base = bh_idx * static_cast<size_t>(out_seq * head_dim);
+                const size_t in0_bh_base = bh_idx * static_cast<size_t>(seq0 * head_dim);
+                const size_t in1_bh_base = bh_idx * static_cast<size_t>(seq1 * head_dim);
+                for (size_t i = 0; i < static_cast<size_t>(seq0 * head_dim); ++i) {
+                    ASSERT_EQ(out_ptr[out_bh_base + i], data0[in0_bh_base + i])
+                        << "Mismatch in input0 region at b=" << b << ", h=" << h << ", i=" << i;
+                }
+                for (size_t i = 0; i < static_cast<size_t>(seq1 * head_dim); ++i) {
+                    ASSERT_EQ(out_ptr[out_bh_base + static_cast<size_t>(seq0 * head_dim) + i], data1[in1_bh_base + i])
+                        << "Mismatch in input1 region at b=" << b << ", h=" << h << ", i=" << i;
+                }
+            }
+        }
+    };
+
+    verify_run(1, 1024, 154);
+    if (!is_caching_test) {
+        verify_run(2, 64, 32);
+    }
+}
+}  // namespace
+
+TEST(concat_gpu_bfyx_opt, sd35_dynamic_axis2_1024_154x64) {
+    run_sd35_dynamic_concat_bfyx_opt_test(false);
+}
+
+TEST(concat_gpu_bfyx_opt, sd35_dynamic_axis2_cached) {
+    run_sd35_dynamic_concat_bfyx_opt_test(true);
+}
+
+TEST(concat_gpu_bfyx_opt, dynamic_2d_feature_axis) {
+    auto& engine = get_test_engine();
+    layout layout0_dyn = {ov::PartialShape{-1, 1024}, data_types::f16, format::bfyx};
+    layout layout1_dyn = {ov::PartialShape{-1, 512}, data_types::f16, format::bfyx};
+
+    topology topology(
+        input_layout("input0", layout0_dyn),
+        input_layout("input1", layout1_dyn),
+        concatenation("concat", {input_info("input0"), input_info("input1")}, 1, data_types::f16)
+    );
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    auto input0 = engine.allocate_memory({ov::PartialShape{3, 1024}, data_types::f16, format::bfyx});
+    auto input1 = engine.allocate_memory({ov::PartialShape{3, 512}, data_types::f16, format::bfyx});
+    std::vector<ov::float16> data0(3 * 1024);
+    std::vector<ov::float16> data1(3 * 512);
+    for (size_t i = 0; i < data0.size(); ++i) {
+        data0[i] = ov::float16(static_cast<float>(i % 128) * 0.25f);
+    }
+    for (size_t i = 0; i < data1.size(); ++i) {
+        data1[i] = ov::float16(-static_cast<float>((i % 128) + 1) * 0.25f);
+    }
+    set_values(input0, data0);
+    set_values(input1, data1);
+
+    network->set_input_data("input0", input0);
+    network->set_input_data("input1", input1);
+    auto outputs = network->execute();
+
+    auto concat_inst = network->get_primitive("concat");
+    ASSERT_NE(concat_inst->get_impl(), nullptr);
+    EXPECT_EQ(concat_inst->get_impl()->get_kernel_name(), "concatenation_gpu_bfyx_opt");
+
+    auto out_mem = outputs.at("concat").get_memory();
+    ASSERT_EQ(out_mem->get_layout().get_partial_shape(), (ov::PartialShape{3, 1536}));
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    for (size_t b = 0; b < 3; ++b) {
+        for (size_t f = 0; f < 1024; ++f) {
+            ASSERT_EQ(out_ptr[b * 1536 + f], data0[b * 1024 + f]);
+        }
+        for (size_t f = 0; f < 512; ++f) {
+            ASSERT_EQ(out_ptr[b * 1536 + 1024 + f], data1[b * 512 + f]);
+        }
+    }
+}

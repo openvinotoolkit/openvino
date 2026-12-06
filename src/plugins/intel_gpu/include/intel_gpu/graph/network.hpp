@@ -272,6 +272,7 @@ private:
 
     /* Common memory pointer for shape_info */
     memory::ptr _shape_info_ptr;
+    memory::ptr _shape_info_staging_ptr;
 
     std::unordered_map<primitive_id, memory::ptr> _output_remote_mem_ptrs;
     // Unlike _output_remote_mem_ptrs, kept after wait(): primitives still hold this memory until released.

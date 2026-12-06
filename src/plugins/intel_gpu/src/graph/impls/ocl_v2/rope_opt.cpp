@@ -59,6 +59,18 @@ bool fused_rms_enabled(const RuntimeParams& params) {
     return true;
 }
 
+size_t get_effective_head_size(const RuntimeParams& params) {
+    auto desc = params.typed_desc<rope>();
+    size_t head_size = desc->config.head_size;
+    if (!desc->config.is_qwen && !desc->config.is_chatglm && !desc->config.is_ltx_video && !params.output_layouts.empty()) {
+        const auto& out_ps = params.output_layouts[0].get_partial_shape();
+        if (out_ps.rank().is_static() && out_ps.rank().get_length() == 4 && out_ps[3].is_static()) {
+            head_size = std::max<size_t>(head_size, static_cast<size_t>(out_ps[3].get_length()));
+        }
+    }
+    return head_size;
+}
+
 class RopeGenerator : public KernelGenerator {
 public:
     RopeGenerator() : KernelGenerator("rope_opt") {}
@@ -69,13 +81,14 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        jit.make("HEAD_SIZE", desc->config.head_size);
+        const size_t effective_head_size = get_effective_head_size(params);
+        jit.make("HEAD_SIZE", effective_head_size);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
 
-        if (desc->config.head_size > desc->config.rotary_ndims) {
+        if (effective_head_size > desc->config.rotary_ndims) {
             jit.make("ENABLE_IO_COPY", true);
         }
 

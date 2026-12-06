@@ -503,6 +503,12 @@ uint cos_sin_p = p;
     sinv = DECODE_INPUT2_COMPUTE_TYPE(sin[sin_idx + COS_SIN_TABLE_OFFSET + r]);
     res = cosv * in2 + sinv * in1;
     output[output_idx + HALF_ROTARY_NDIMS + r] = TO_OUTPUT_TYPE(res);
+
+#ifdef ENABLE_IO_COPY
+    for (uint tail_off = ROTARY_NDIMS + r; tail_off < HEAD_SIZE; tail_off += HALF_ROTARY_NDIMS) {
+        output[output_idx + tail_off] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[input_idx + tail_off]));
+    }
+#endif
 #else
 #ifdef INPUT_INTERLEAVED
     const uint packed_offset = input_idx + 2 * r;
@@ -532,8 +538,13 @@ uint cos_sin_p = p;
     UNPACK_FLOAT_VEC_2(in2, packed1, packed2);
     #endif
 #else
+    #if defined(ENABLE_IO_COPY) && (HEAD_SIZE % VEC_SIZE != 0)
+    INPUT_VEC_TYPE in1 = CAT(vload, VEC_SIZE)(0, input + input_idx + r);
+    INPUT_VEC_TYPE in2 = CAT(vload, VEC_SIZE)(0, input + input_idx + HALF_ROTARY_NDIMS + r);
+    #else
     INPUT_VEC_TYPE in1 = *(INPUT_VEC_TYPE*)(input + input_idx + r);
     INPUT_VEC_TYPE in2 = *(INPUT_VEC_TYPE*)(input + input_idx + HALF_ROTARY_NDIMS + r);
+    #endif
 #ifdef FUSE_RMS_NORM
     {
         // Mirror rms_gpu_bfyx_opt.cl arithmetic so the fused path matches the standalone RMSNorm.
@@ -577,14 +588,45 @@ uint cos_sin_p = p;
     MAKE_VECTOR_TYPE(float, VEC_SIZE) out1 = dcos1 * din1 - dsin1 * din2;
     MAKE_VECTOR_TYPE(float, VEC_SIZE) out2 = dcos2 * din2 + dsin2 * din1;
 
+    #if defined(ENABLE_IO_COPY) && (HEAD_SIZE % VEC_SIZE != 0)
+    CAT(vstore, VEC_SIZE)(CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE), 0, output + output_idx + r);
+    CAT(vstore, VEC_SIZE)(CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE), 0, output + output_idx + HALF_ROTARY_NDIMS + r);
+    #else
     *(INPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE);
     *(INPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE);
+    #endif
     #else
     OUTPUT_VEC_TYPE out1 = cos1 * in1 - sin1 * in2;
     OUTPUT_VEC_TYPE out2 = cos2 * in2 + sin2 * in1;
 
+    #if defined(ENABLE_IO_COPY) && (HEAD_SIZE % VEC_SIZE != 0)
+    CAT(vstore, VEC_SIZE)(out1, 0, output + output_idx + r);
+    CAT(vstore, VEC_SIZE)(out2, 0, output + output_idx + HALF_ROTARY_NDIMS + r);
+    #else
     *(OUTPUT_VEC_TYPE*)(output + output_idx + r) = out1;
     *(OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
+    #endif
+    #endif
+
+    #ifdef ENABLE_IO_COPY
+    for (uint tail_off = ROTARY_NDIMS + r; tail_off < HEAD_SIZE; tail_off += HALF_ROTARY_NDIMS) {
+        if (tail_off + VEC_SIZE <= HEAD_SIZE) {
+            INPUT_VEC_TYPE tail_in = CAT(vload, VEC_SIZE)(0, input + input_idx + tail_off);
+        #if (INPUT0_IS_BF16 == OUTPUT_IS_BF16) && (INPUT0_TYPE_SIZE == OUTPUT_TYPE_SIZE)
+            CAT(vstore, VEC_SIZE)(tail_in, 0, output + output_idx + tail_off);
+        #else
+            OUTPUT_VEC_TYPE tail_out;
+            unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
+                tail_out[i] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(tail_in[i]));
+            }
+            CAT(vstore, VEC_SIZE)(tail_out, 0, output + output_idx + tail_off);
+        #endif
+        } else {
+            for (uint k = tail_off; k < HEAD_SIZE; ++k) {
+                output[output_idx + k] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[input_idx + k]));
+            }
+        }
+    }
     #endif
 #endif
 
@@ -633,6 +675,12 @@ KERNEL(rope_opt)(
 
     output[output_idx + r] = TO_OUTPUT_TYPE(DECODE_INPUT1_COMPUTE_TYPE(cos[cos_idx + r]) * in1 - DECODE_INPUT2_COMPUTE_TYPE(sin[sin_idx + r]) * in2);
     output[output_idx + r + 1] = TO_OUTPUT_TYPE(DECODE_INPUT1_COMPUTE_TYPE(cos[cos_idx + r + 1]) * in2 + DECODE_INPUT2_COMPUTE_TYPE(sin[sin_idx + r + 1]) * in1);
+
+#ifdef ENABLE_IO_COPY
+    for (uint tail_off = ROTARY_NDIMS + (r >> 1); tail_off < HEAD_SIZE; tail_off += HALF_ROTARY_NDIMS) {
+        output[output_idx + tail_off] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[input_idx + tail_off]));
+    }
+#endif
 #elif VEC_SIZE == 8
     INPUT_VEC_TYPE inv1 = *(INPUT_VEC_TYPE*)(input + input_idx + r);
     INPUT_VEC_TYPE inv2 = *(INPUT_VEC_TYPE*)(input + input_idx + r + VEC_SIZE);
@@ -701,6 +749,27 @@ KERNEL(rope_opt)(
     *(half16*)(output + output_idx + r) = outputv1;
     *(half16*)(output + output_idx + r + VEC_SIZE) = outputv2;
     #endif
+#endif
+
+#if VEC_SIZE != 1 && defined(ENABLE_IO_COPY)
+    for (uint tail_off = ROTARY_NDIMS + (r >> 1); tail_off < HEAD_SIZE; tail_off += HALF_ROTARY_NDIMS) {
+        if (tail_off + VEC_SIZE <= HEAD_SIZE) {
+            INPUT_VEC_TYPE tail_in = CAT(vload, VEC_SIZE)(0, input + input_idx + tail_off);
+        #if (INPUT0_IS_BF16 == OUTPUT_IS_BF16) && (INPUT0_TYPE_SIZE == OUTPUT_TYPE_SIZE)
+            CAT(vstore, VEC_SIZE)(tail_in, 0, output + output_idx + tail_off);
+        #else
+            OUTPUT_VEC_TYPE tail_out;
+            unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
+                tail_out[i] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(tail_in[i]));
+            }
+            CAT(vstore, VEC_SIZE)(tail_out, 0, output + output_idx + tail_off);
+        #endif
+        } else {
+            for (uint k = tail_off; k < HEAD_SIZE; ++k) {
+                output[output_idx + k] = TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[input_idx + k]));
+            }
+        }
+    }
 #endif
 }
 #endif
