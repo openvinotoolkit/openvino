@@ -33,6 +33,61 @@ bool Process_F_First(const permute_params& params) {
     return (f_to_x(params.order) && is_fsv(in_layout) && SimpleLayout(out_layout));
 }
 
+bool IsPlanarLayout(DataLayout layout) {
+    return layout == DataLayout::bfyx || layout == DataLayout::bfzyx || layout == DataLayout::bfwzyx ||
+           layout == DataLayout::bfuwzyx || layout == DataLayout::bfvuwzyx;
+}
+
+// Work items follow the input x so that the input reads are coalesced. When the permute moves another spatial input axis
+// to the output x, the stores and the reads of a fused eltwise peer, which has the output layout, are strided by an output
+// row instead. Returns how many consecutive values of that axis a work item computes, so that it stores them and reads the
+// peer contiguously (1: one element per work item).
+size_t GetOutputVectorSize(const permute_params& params) {
+    if (params.is_shape_agnostic || params.has_dynamic_tensors()) {
+        return 1;
+    }
+    const auto& input = params.inputs[0];
+    if (!IsPlanarLayout(input.GetLayout()) || !IsPlanarLayout(params.outputs[0].GetLayout())) {
+        return 1;
+    }
+    // The input axis that becomes the output x, also with a fused reorder to another rank, numbered b, f, x, y, z, w, u, v
+    const size_t axis = params.order[2];
+    if (axis < 3) {
+        return 1;
+    }
+    const size_t spatial_sizes[] = {input.Y().v, input.Z().v, input.W().v, input.U().v, input.V().v};
+    for (size_t vec_size = 8; vec_size > 1; vec_size /= 2) {
+        if (spatial_sizes[axis - 3] % vec_size == 0) {
+            return vec_size;
+        }
+    }
+    return 1;
+}
+
+// Declares the input coordinates y, z, ... of the work item gid_0 of the dispatch gws(x, y * z * ..., b * f), where the axis
+// vec_axis counts blocks of vec_size values: its coordinate is declared as out_vec_block, the index of the block.
+std::string GetOutputVectorCoords(const std::vector<std::string>& in_idx, size_t vec_axis, size_t vec_size) {
+    const std::vector<std::string> size_names = {"INPUT0_BATCH_NUM", "INPUT0_FEATURE_NUM", "INPUT0_SIZE_X", "INPUT0_SIZE_Y",
+                                                 "INPUT0_SIZE_Z", "INPUT0_SIZE_W", "INPUT0_SIZE_U", "INPUT0_SIZE_V"};
+    std::string coords;
+    std::string pitch;
+    for (size_t i = 3; i < in_idx.size(); ++i) {
+        std::string name = in_idx[i];
+        std::string size = size_names[i];
+        if (i == vec_axis) {
+            name = "out_vec_block";
+            size = "(" + size + " / " + toCodeString(vec_size) + ")";
+        }
+        std::string coord = pitch.empty() ? "gid_0" : "gid_0 / (" + pitch + ")";
+        if (i + 1 < in_idx.size()) {
+            coord = "(" + coord + ") % " + size;
+        }
+        coords += "const uint " + name + " = " + coord + ";";
+        pitch += (pitch.empty() ? "" : " * ") + size;
+    }
+    return coords;
+}
+
 void GetOrderVector(std::string s, std::vector<std::string>* res) {
     size_t pos_start = 0, pos_end;
     std::string token;
@@ -145,7 +200,8 @@ CommonDispatchData PermuteKernelRef::SetDefault(const permute_params& params) co
                                                                         {Tensor::DataChannelName::Y, Tensor::DataChannelName::Z, Tensor::DataChannelName::W,
                                                                          Tensor::DataChannelName::U, Tensor::DataChannelName::V},
                                                                         {Tensor::DataChannelName::FEATURE, Tensor::DataChannelName::BATCH}};
-        dispatchData.gws = {in.X().v, in.Y().v * in.Z().v * in.W().v * in.U().v  * in.V().v , in.Feature().v * in.Batch().v};
+        const size_t out_vec_size = GetOutputVectorSize(params);
+        dispatchData.gws = {in.X().v, in.Y().v * in.Z().v * in.W().v * in.U().v  * in.V().v / out_vec_size, in.Feature().v * in.Batch().v};
         dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo, in_layout, out_layout, dims_by_gws);
     }
 
@@ -203,6 +259,13 @@ JitConstants PermuteKernelRef::GetJitConstants(const permute_params& params, con
     jit.AddConstant(MakeJitConstant("IN_IDX", "INPUT0_GET_INDEX(" + input_order + ")"));
     if (Process_F_First(params)) {
         jit.AddConstant(MakeJitConstant("F_FIRST", 1));
+    }
+    const size_t out_vec_size = GetOutputVectorSize(params);
+    if (out_vec_size > 1) {
+        const size_t out_vec_axis = params.order[2];
+        jit.AddConstant(MakeJitConstant("OUT_VEC_SIZE", out_vec_size));
+        jit.AddConstant(MakeJitConstant("OUT_VEC_AXIS", in_idx[out_vec_axis]));
+        jit.AddConstant(MakeJitConstant("OUT_VEC_COORDS", GetOutputVectorCoords(in_idx, out_vec_axis, out_vec_size)));
     }
     if (reorder_to_different_dim) {
         auto reordered_order = GetReorderedOutputOrder(params, permute_out_idx, dim_change);
