@@ -71,6 +71,14 @@ const auto is_scalar_node = [](const ov::Output<ov::Node>& output) -> bool {
 const auto is_non_const_node = [](const ov::Output<ov::Node>& output) -> bool {
     return !ov::is_type<v0::Constant>(output.get_node());
 };
+
+// rt_info key set on ops that ScaleDownSingleLayer has already scaled, so that
+// running the pass again leaves them unchanged.
+const char* const scaled_by_activations_scaling = "scaled_by_activations_scaling";
+
+const auto is_not_scaled_yet = [](const ov::Output<ov::Node>& output) -> bool {
+    return output.get_node()->get_rt_info().count(scaled_by_activations_scaling) == 0;
+};
 }  // namespace
 
 activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_factor, ov::element::Type scaled_prec) {
@@ -78,9 +86,9 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
 
     auto activation_m = pattern::any_input();
     auto weights_m = pattern::any_input();
-    auto convolution_m = pattern::wrap_type<v1::Convolution>({activation_m, weights_m});
-    auto matmul_m = pattern::wrap_type<v0::MatMul>({activation_m, weights_m});
-    auto moe_m = ov::pass::pattern::wrap_type<ov::op::internal::MOECompressed>();
+    auto convolution_m = pattern::wrap_type<v1::Convolution>({activation_m, weights_m}, is_not_scaled_yet);
+    auto matmul_m = pattern::wrap_type<v0::MatMul>({activation_m, weights_m}, is_not_scaled_yet);
+    auto moe_m = ov::pass::pattern::wrap_type<ov::op::internal::MOECompressed>(is_not_scaled_yet);
     auto scaled_op_m = convolution_m | matmul_m | moe_m;
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
@@ -213,6 +221,9 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
         for (auto& in : target_inputs) {
             in.replace_source_output(scale_up);
         }
+
+        // Set after copy_runtime_info above, so that only the scaled op carries the mark.
+        scaled_op->get_rt_info()[scaled_by_activations_scaling] = true;
 
         return true;
     };
