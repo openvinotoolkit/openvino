@@ -1075,8 +1075,25 @@ struct PagedAttentionReference {
         std::vector<ov::float16> ref_scores_output;
         std::vector<ov::float16> ref_diversity_output;
         size_t qq_bias_offset = 0;
+        size_t total_tokens = 0;
+        for (const auto& subsequence_desc : pam.subsequence_descs) {
+            total_tokens += subsequence_desc.num_tokens;
+        }
+        OPENVINO_ASSERT(pam.token_type_ids.empty() || pam.token_type_ids.size() == total_tokens,
+                        "token_type_ids size (",
+                        pam.token_type_ids.size(),
+                        ") must match the number of scheduled tokens (",
+                        total_tokens,
+                        ")");
+        size_t token_offset = 0;
         for (size_t i = 0; i < pam.subsequence_descs.size(); i++) {
             const auto& subsequence_desc = pam.subsequence_descs[i];
+            std::vector<int> token_type_ids;
+            if (!pam.token_type_ids.empty()) {
+                const auto subsequence_begin = pam.token_type_ids.begin() + token_offset;
+                token_type_ids.assign(subsequence_begin, subsequence_begin + subsequence_desc.num_tokens);
+            }
+            token_offset += subsequence_desc.num_tokens;
             const auto kv_seq_len = subsequence_desc.num_tokens + subsequence_desc.past_len;
 
             auto key_data = pam.key_data[i];
@@ -1141,7 +1158,8 @@ struct PagedAttentionReference {
                                                          pam.get_default_scale(),
                                                          xattn_threshold,
                                                          xattn_block_size,
-                                                         qq_bias_ptr);
+                                                         qq_bias_ptr,
+                                                         token_type_ids);
 
             // concatenate all subsequences into one vector
             ref_data_output.insert(ref_data_output.end(), subsequence_ref_results.first.begin(), subsequence_ref_results.first.end());
@@ -1172,6 +1190,7 @@ private:
                                                                                 double xattention_threshold,
                                                                                 size_t block_size,
                                                                                 const std::vector<uint8_t>* qq_bias = nullptr,
+                                                                                const std::vector<int>& token_type_ids = {},
                                                                                 size_t stride = 16) {
         auto query_shape = ov::PartialShape{1, num_queries, num_heads, k_head_size};
         auto key_shape = ov::PartialShape{1, num_keys, num_kv_heads, k_head_size};
@@ -1295,7 +1314,8 @@ private:
                                                          sliding_window_size,
                                                          retained_blocks,
                                                          static_cast<int>(block_size),
-                                                         qq_bias);
+                                                         qq_bias,
+                                                         token_type_ids);
         cldnn::topology topology;
         if (num_heads == num_kv_heads) {
             topology.add(
@@ -1389,7 +1409,8 @@ private:
                                                         int sliding_window_size,
                                                         const ov::reference::XAttentionRetainedBlockIndicesForAllHeads& retained_blocks,
                                                         int block_size,
-                                                        const std::vector<uint8_t>* qq_bias) {
+                                                        const std::vector<uint8_t>* qq_bias,
+                                                        const std::vector<int>& token_type_ids = {}) {
         int heads_per_kv = num_heads / num_kv_heads;
 
         ov::PartialShape mask_shape;
@@ -1431,6 +1452,22 @@ private:
 
                         mem_ptr[i * num_keys + j] = is_min ? std::numeric_limits<ov::float16>::lowest() : ov::float16(0.f);
                     }
+                }
+            }
+            // A type-1 query also sees its whole run of type-1 tokens, inside a sliding window as well
+            if (!token_type_ids.empty()) {
+                const int past = num_keys - num_queries;
+                for (int i = 0; i < num_queries; i++) {
+                    if (token_type_ids[i] != 1)
+                        continue;
+                    int begin = i;
+                    while (begin > 0 && token_type_ids[begin - 1] == 1)
+                        begin--;
+                    int end = i + 1;
+                    while (end < num_queries && token_type_ids[end] == 1)
+                        end++;
+                    for (int j = past + begin; j < past + end; j++)
+                        mem_ptr[i * num_keys + j] = ov::float16(0.f);
                 }
             }
         } else {
@@ -2208,6 +2245,9 @@ public:
         if (kv_cache_precision != ov::element::dynamic) {
             config.set_property(ov::hint::kv_cache_precision(kv_cache_precision));
         }
+        if (p.disable_sdpa_micro) {
+            config.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+        }
         cldnn::network::ptr network = tests::get_network(tests::get_test_engine(), topology, config, tests::get_test_stream_ptr(), false);
         network->set_input_data("query", query_mem);
         network->set_input_data("key", key_mem);
@@ -2337,14 +2377,21 @@ public:
             mismatch_count = stats.mismatch_count;
 
             // Print detailed statistics on failure
-            if (mismatch_count > int(data_output_mem->count() * 0.04)) {
+            if (stats.actual_nan_count > 0 || stats.actual_inf_count > 0 || stats.expected_nan_count > 0 || stats.expected_inf_count > 0 ||
+                mismatch_count > int(data_output_mem->count() * 0.04)) {
                 print_xattention_error_details(stats, mem_ptr.data(), std::get<0>(ref_data), num_heads, head_size, tolerance);
             }
+            ASSERT_EQ(stats.actual_nan_count + stats.actual_inf_count, 0)
+                << "Non-finite output detected (NaN=" << stats.actual_nan_count << ", Inf=" << stats.actual_inf_count << ")";
+            ASSERT_EQ(stats.expected_nan_count + stats.expected_inf_count, 0)
+                << "Non-finite reference detected (NaN=" << stats.expected_nan_count << ", Inf=" << stats.expected_inf_count << ")";
 #else
             // Simple counting when verbose debug is disabled
             for (size_t i = 0; i < data_output_mem->count(); i++) {
                 float actual = static_cast<float>(mem_ptr[i]);
                 float expected = static_cast<float>(std::get<0>(ref_data)[i]);
+                ASSERT_TRUE(std::isfinite(actual)) << "Non-finite output at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
+                ASSERT_TRUE(std::isfinite(expected)) << "Non-finite reference at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
                 float error = std::fabs(actual - expected);
                 if (error > tolerance) {
                     mismatch_count++;
@@ -2360,7 +2407,12 @@ public:
             cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> mem_ptr(scores_output_mem, tests::get_test_stream());
             int mismatch_count = 0;
             for (size_t i = 0; i < scores_output_mem->count(); i++) {
-                if (std::fabs(static_cast<float>(mem_ptr[i]) - static_cast<float>(std::get<1>(ref_data)[i])) > tolerance) {
+                float actual = static_cast<float>(mem_ptr[i]);
+                float expected = static_cast<float>(std::get<1>(ref_data)[i]);
+                ASSERT_TRUE(std::isfinite(actual)) << "Non-finite score output at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
+                ASSERT_TRUE(std::isfinite(expected)) << "Non-finite score reference at index=" << i << " (actual=" << actual << ", expected=" << expected
+                                                     << ")";
+                if (std::fabs(actual - expected) > tolerance) {
                     mismatch_count++;
                 }
             }
@@ -2779,14 +2831,16 @@ private:
                 stats.large_error_count++;
             }
 
-            if (error > tolerance) {
+            if (!std::isfinite(actual) || !std::isfinite(expected) || error > tolerance) {
                 if (!stats.found_first) {
                     stats.first_mismatch_idx = i;
                     stats.first_mismatch_actual = actual;
                     stats.first_mismatch_expected = expected;
                     stats.found_first = true;
                 }
-                stats.avg_mismatch_error += error;
+                if (std::isfinite(error)) {
+                    stats.avg_mismatch_error += error;
+                }
                 stats.mismatch_count++;
             }
         }
@@ -3027,6 +3081,8 @@ struct paged_attention_test_params {
     std::optional<std::vector<ov::float16>> sink_values = std::nullopt;
     // When true, forces could_use_flashattn_v2(true) to guarantee the FA_V2 kernel path.
     bool force_flashattn_v2 = false;
+    // When true, disables micro SDPA (GPU_ENABLE_SDPA_MICRO=false) so the OCL kernels run.
+    bool disable_sdpa_micro = false;
 
     // Replaces generated Key inputs with zeros and validates BY_CHANNEL cache scales.
     bool zero_key_data = false;
