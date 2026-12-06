@@ -111,13 +111,14 @@ std::shared_ptr<ISection> HSMSectionsRegistry::build_runtime_requirements_sectio
 
     // Each section can register a compatibility substring, as well as a compatiblity subexpression (between sections)
     for (const std::shared_ptr<ISection>& section : m_write_queue) {
+        OPENVINO_ASSERT(section->get_id().has_value());
         const std::optional<std::string> individual_requirements = section->get_individual_runtime_requirements();
         if (individual_requirements.has_value()) {
-            sections_requirements.emplace(section->get_id(), individual_requirements.value());
+            sections_requirements.emplace(section->get_id().value(), individual_requirements.value());
         }
 
         cre.append_to_expression(section->get_cre_tokens(m_ids_to_sections));
-        section_id_to_type.emplace(section->get_id(), section->get_type());
+        section_id_to_type.emplace(section->get_id().value(), section->get_type());
     }
 
     const auto section = std::make_shared<RuntimeRequirementsSection>(
