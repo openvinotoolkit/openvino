@@ -12,7 +12,7 @@
 
 #include "openvino/openvino.hpp"
 
-namespace ov::test {
+namespace CPUTestUtils {
 
 // Check deterministic, stateless graphs with f32 outputs. Compile the reference independently
 // so an in-place write in the reused request cannot also corrupt the reference.
@@ -57,4 +57,4 @@ inline void check_reused_request(ov::Core& core,
     }
 }
 
-}  // namespace ov::test
+}  // namespace CPUTestUtils

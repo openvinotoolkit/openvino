@@ -62,8 +62,10 @@ public:
         // convolution
         std::vector<float> weightValuesFP32(12);
         ov::Shape convFilterShape = {1, 12, 1, 1};
+        // Start at sin(1) so every channel, including the constant's channel 0, has a nonzero weight
+        // and a wrong constant value changes the output.
         for (size_t i = 0; i < weightValuesFP32.size(); i++) {
-            weightValuesFP32.data()[i] = sin(static_cast<float>(i));
+            weightValuesFP32.data()[i] = sin(static_cast<float>(i + 1));
         }
         auto weightsNode = std::make_shared<ov::op::v0::Constant>(ov::element::f32, convFilterShape, weightValuesFP32);
         std::shared_ptr<ov::Node> conv = std::make_shared<ov::op::v1::Convolution>(concat,
@@ -103,7 +105,7 @@ TEST_P(ConcatConstantInPlaceTest, ReuseRequestWithAlternatingInputs) {
         a.data<float>()[i] = static_cast<float>(i);
         b.data<float>()[i] = -static_cast<float>(i);
     }
-    check_reused_request(*core, function, configuration, compiled, {a}, {b});
+    CPUTestUtils::check_reused_request(*core, function, configuration, compiled, {a}, {b});
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConcatConstantInPlaceTest_CPU,
