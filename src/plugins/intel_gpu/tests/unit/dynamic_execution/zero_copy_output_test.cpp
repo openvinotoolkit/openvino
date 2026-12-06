@@ -571,7 +571,15 @@ protected:
             auto topk_inst = net->get_primitive("topk");
             ASSERT_NE(topk_inst->output_memory_ptr(0), nullptr);
             ASSERT_NE(topk_inst->output_memory_ptr(1), nullptr);
-            ASSERT_EQ(output_block.memory(), nullptr) << "OutputMemoryBlock should NOT be allocated for a multi-output producer";
+            // This branch binds the Result port of a multi-output producer per (instance, port) (UIA-3a-ii), so the registered block may be
+            // filled zero-copy by that port. The port that feeds no Result must keep its own, distinct buffer (no aliasing of the block),
+            // and the two producer ports must never share a buffer.
+            if (binding == OutputBinding::ext_block && output_block.memory() != nullptr) {
+                const size_t other = port == 0 ? 1 : 0;
+                ASSERT_FALSE(engine.is_the_same_buffer(*topk_inst->output_memory_ptr(other), *output_block.memory()))
+                    << "the unconsumed producer port must not alias the ext block of the other port";
+            }
+            ASSERT_FALSE(engine.is_the_same_buffer(*topk_inst->output_memory_ptr(0), *topk_inst->output_memory_ptr(1)));
 
             const auto [ref_values, ref_indices] = reference_topk(input_data, M);
             auto output_mem = outputs.at("output").get_memory();
@@ -633,6 +641,66 @@ protected:
         }
     }
 };
+
+// Both ports of the multi-output producer feed a network output, each with its own registered ext block: every port must be written
+// into a distinct, valid buffer and both results must be numerically correct in every round.
+TEST_F(ZeroCopyMultiOutputProducerTest, both_ports_are_outputs_distinct_blocks) {
+    auto input_layout_dyn = layout{ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(L)}, data_types::f32, format::bfyx};
+    auto topk = arg_max_min("topk", {input_info("input")}, ov::op::TopKMode::MAX, top_k, 1, ov::op::TopKSortType::SORT_VALUES, true, false, data_types::f32, 2);
+    topk.output_data_types = {data_types::f32, data_types::i32};
+
+    topology topo;
+    topo.add(input_layout("input", input_layout_dyn));
+    topo.add(topk);
+    topo.add(reorder("output0", input_info("topk", 0), format::bfyx, data_types::f32));
+    topo.add(reorder("output1", input_info("topk", 1), format::bfyx, data_types::i32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+    ov::intel_gpu::OutputMemoryBlock block0(engine), block1(engine);
+    net->register_output_memory_block("output0", &block0);
+    net->register_output_memory_block("output1", &block1);
+
+    for (size_t M : {1, 5, 3, 5}) {
+        SCOPED_TRACE("M = " + std::to_string(M));
+        const auto input_data = make_input(M);
+        auto input_mem = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(M), static_cast<int64_t>(L)}, data_types::f32, format::bfyx});
+        set_values(input_mem, input_data);
+        net->set_input_data("input", input_mem);
+
+        std::map<primitive_id, network_output> outputs;
+        OV_ASSERT_NO_THROW(outputs = net->execute());
+
+        auto topk_inst = net->get_primitive("topk");
+        ASSERT_NE(topk_inst->output_memory_ptr(0), nullptr);
+        ASSERT_NE(topk_inst->output_memory_ptr(1), nullptr);
+        ASSERT_FALSE(engine.is_the_same_buffer(*topk_inst->output_memory_ptr(0), *topk_inst->output_memory_ptr(1)));
+        if (block0.memory() != nullptr && block1.memory() != nullptr) {
+            ASSERT_FALSE(engine.is_the_same_buffer(*block0.memory(), *block1.memory())) << "the two ext blocks must be distinct buffers";
+        }
+
+        const auto [ref_values, ref_indices] = reference_topk(input_data, M);
+        auto values_mem = outputs.at("output0").get_memory();
+        auto indices_mem = outputs.at("output1").get_memory();
+        ASSERT_NE(values_mem, nullptr);
+        ASSERT_NE(indices_mem, nullptr);
+        ASSERT_FALSE(engine.is_the_same_buffer(*values_mem, *indices_mem));
+        {
+            cldnn::mem_lock<float, mem_lock_type::read> lock(values_mem, get_test_stream());
+            for (size_t i = 0; i < ref_values.size(); ++i)
+                ASSERT_EQ(lock[i], ref_values[i]) << "values mismatch at index " << i;
+        }
+        {
+            cldnn::mem_lock<int32_t, mem_lock_type::read> lock(indices_mem, get_test_stream());
+            for (size_t i = 0; i < ref_indices.size(); ++i)
+                ASSERT_EQ(lock[i], ref_indices[i]) << "indices mismatch at index " << i;
+        }
+    }
+    net->clear_output_memory_blocks();
+}
 
 TEST_F(ZeroCopyMultiOutputProducerTest, values_only) {
     run(0, OutputBinding::ext_block);

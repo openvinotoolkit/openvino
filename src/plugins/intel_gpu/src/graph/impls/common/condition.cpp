@@ -84,8 +84,9 @@ struct condition_impl : typed_primitive_impl<condition> {
                                 if (events.size() > dep_idx) {
                                     output_events.push_back(events[dep_idx]);
                                 }
+                                const auto& dep = instance.dependencies()[dep_idx];
                                 output_mem_ptr = instance.input_memory_ptr(dep_idx);
-                                output_layout = instance.dependencies()[dep_idx].first->get_output_layout();
+                                output_layout = dep.first->get_impl_params()->get_output_layout(dep.second);
                                 break;
                             }
                         }

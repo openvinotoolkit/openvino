@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include "inplace_contract.h"
 #include "memory_dependency_set.h"
 #include "registry/implementation_manager.hpp"
 
@@ -156,8 +158,8 @@ public:
                                                                                  out_layouts,
                                                                                  get_fused_primitives()));
         params->memory_deps = get_const_memory_deps();
-        params->_can_be_optimized = this->optimized;
-        params->_runtime_skippable = this->runtime_skippable;
+        params->_can_be_optimized = this->can_be_optimized();
+        params->_runtime_skippable = this->is_runtime_skippable();
         params->in_port_to_shape_info_offset = get_input_port_to_shape_info_offset_map();
         params->out_port_to_shape_info_offset = get_output_port_to_shape_info_offset_map();
         auto deps = get_dependencies();
@@ -268,7 +270,7 @@ public:
     // 1. constant nodes
     // 2. read_value nodes that are optimized out to reuse from Variables.
     bool may_use_mempool() const {
-        return !is_constant() && (!is_type<read_value>() || !optimized);
+        return !is_constant() && (!is_type<read_value>() || !can_be_optimized());
     }
 
     template <class PType>
@@ -349,11 +351,52 @@ public:
     bool is_endpoint() const {
         return users.empty();
     }
+    // UIA-3a-i: `output` is the node-level "any port is a network output" flag (legacy consumers keep reading it); `output_ports_mask` says which ports.
+    // set_output(true) marks port 0 unless some port is already marked; set_output(false) clears every port.
     void set_output(bool out) {
+        if (!out) {
+            output_ports_mask.clear();
+        } else if (std::none_of(output_ports_mask.begin(), output_ports_mask.end(), [](bool b) { return b; })) {
+            output_ports_mask.assign(std::max<size_t>(output_ports_mask.size(), 1), false);
+            output_ports_mask[0] = true;
+        }
         output = out;
     }
     bool is_output() const {
         return output;
+    }
+    void set_output_port(size_t port, bool out) {
+        if (output_ports_mask.size() <= port) {
+            if (!out) {
+                return;
+            }
+            output_ports_mask.resize(port + 1, false);
+        }
+        output_ports_mask[port] = out;
+        output = std::any_of(output_ports_mask.begin(), output_ports_mask.end(), [](bool b) { return b; });
+    }
+    bool is_output_port(size_t port) const {
+        return port < output_ports_mask.size() && output_ports_mask[port];
+    }
+    void copy_output_ports_from(const program_node& other) {
+        output_ports_mask = other.output_ports_mask;
+        output = other.output;
+    }
+    const std::vector<bool>& get_output_ports_mask() const {
+        return output_ports_mask;
+    }
+    // Number of distinct users that read output `port` of this node.
+    size_t get_port_users_count(size_t port) const {
+        size_t cnt = 0;
+        for (const auto* u : users) {
+            for (const auto& d : u->get_dependencies()) {
+                if (d.first == this && static_cast<size_t>(d.second) == port) {
+                    ++cnt;
+                    break;
+                }
+            }
+        }
+        return cnt;
     }
 
     bool is_valid_output_layout(size_t idx = 0) const {
@@ -384,20 +427,59 @@ public:
         return in_shape_of_subgraph;
     }
 
+    exec_mode get_exec_mode() const {
+        return optimized.mode;
+    }
+    void set_exec_mode(exec_mode mode) {
+        optimized.mode = mode;
+    }
+
     // check/set if the node can be optimized out (removed from the network)
     bool can_be_optimized() const {
-        return optimized;
+        return optimized.mode != exec_mode::run_kernel;
     }
-    void can_be_optimized(bool opt) {
-        optimized = opt;
-    }
+    void can_be_optimized(bool opt);
 
     // check/set if the node is runtime skippable
     bool is_runtime_skippable() const {
-        return runtime_skippable;
+        return optimized.mode == exec_mode::conditional_skip;
     }
     void set_runtime_skippable(bool skippable) {
-        runtime_skippable = skippable;
+        if (skippable) {
+            optimized.mode = exec_mode::conditional_skip;
+        } else if (optimized.mode == exec_mode::conditional_skip) {
+            optimized.mode = exec_mode::noop_skip;
+        }
+    }
+
+    const std::vector<port_binding_spec>& get_port_binding_specs() const {
+        return port_binding_specs;
+    }
+    std::vector<port_binding_spec>& get_port_binding_specs() {
+        return port_binding_specs;
+    }
+    const port_binding_spec& get_port_binding(size_t port = 0) const {
+        static const port_binding_spec kDefault{};
+        return port < port_binding_specs.size() ? port_binding_specs[port] : kDefault;
+    }
+    void set_port_binding(size_t port, const port_binding_spec& spec) {
+        if (port >= port_binding_specs.size()) {
+            port_binding_specs.resize(port + 1);
+        }
+        port_binding_specs[port] = spec;
+    }
+
+    bool get_orig_share_buffer() const {
+        return orig_share_buffer;
+    }
+    void set_orig_share_buffer(bool share) {
+        orig_share_buffer = share;
+    }
+    bool has_orig_share_buffer_snapshot() const {
+        return has_orig_share_buffer;
+    }
+    void set_has_orig_share_buffer_snapshot(bool v) {
+        has_orig_share_buffer = v;
     }
 
     // check/set if the node's buffer can be shared during the memory pool optimization
@@ -406,6 +488,25 @@ public:
     }
     void can_share_buffer(bool share) {
         share_buffer = share;
+    }
+
+    // P1-B-S class-level pool flags (written only by class_level_memory_dependencies, read by primitive_inst::allocation_route).
+    // Both are serialized. Default: not a class root, no alias pool root.
+    static constexpr uint32_t invalid_alias_pool_root_uid = std::numeric_limits<uint32_t>::max();
+    bool is_pool_class_root() const {
+        return pool_class_root;
+    }
+    void set_pool_class_root(bool v) {
+        pool_class_root = v;
+    }
+    uint32_t get_alias_pool_root_uid() const {
+        return alias_pool_root_uid;
+    }
+    bool has_alias_pool_root() const {
+        return alias_pool_root_uid != invalid_alias_pool_root_uid;
+    }
+    void set_alias_pool_root_uid(uint32_t uid) {
+        alias_pool_root_uid = uid;
     }
 
     // Sets padding support for all axis
@@ -526,6 +627,34 @@ public:
         return fused_prims_onednn;
     }
 
+    // The oneDNN binary post-op descriptor for the fused eltwise input `in` (shared by the freeze and by the F5 sum -> binary_add downgrade).
+    struct onednn_binary_post_op {
+        dnnl::memory::desc md;
+        dnnl::memory::format_tag tag = dnnl::memory::format_tag::undef;
+        bool flatten = false;
+        dnnl::memory::dims dims;
+        dnnl::memory::data_type dt = dnnl::memory::data_type::undef;
+    };
+    onednn_binary_post_op make_onednn_binary_post_op(layout in, const layout& out) const;
+
+    // F5: patches, in place and without re-running the attribute construction (that would fold the constant bin+eltw coefficients a
+    // second time), the frozen in-place sum whose outer dependency is `mem_dep` into a binary_add: the list entry (all fields, so that a
+    // cache import rebuilds the same md), and a new dnnl::primitive_attr whose post-op chain differs only in that slot. The impl is NOT
+    // rebuilt here. Returns false if there is no frozen sum for mem_dep. Throws if the compiled chain does not match the list.
+    bool downgrade_onednn_sum_to_binary_add(size_t mem_dep);
+
+    // F5 (B1): for a node whose selected impl is not oneDNN (OCL/CPU nodes can carry a lazily frozen list too): only relabels the frozen
+    // sum entry as binary_add. No md is built, attrs and impl are untouched, nothing can throw on an unconvertible dtype/format.
+    bool relabel_frozen_sum_as_binary_add(size_t mem_dep);
+
+    // Phase 1a-2: the veto of a frozen binary_mul_inplace (the frozen list is the veto flag; nothing new is serialized). The list entry is
+    // relabelled binary_mul (all other fields are shared by both kinds) and, for the oneDNN variant, the compiled chain gets a binary_mul at
+    // the same slot in a new dnnl::primitive_attr. The impl is NOT rebuilt here. Both return false if there is no frozen binary_mul_inplace
+    // for mem_dep; the oneDNN variant throws if the compiled chain does not match the list.
+    bool downgrade_onednn_mul_inplace_to_binary_mul(size_t mem_dep);
+    // non-oneDNN impl (OCL can carry a lazily frozen list, F17 G-impl): only relabels the entry, attrs and impl are untouched.
+    bool relabel_frozen_mul_inplace_as_binary_mul(size_t mem_dep);
+
     void init_onednn_primitive_attributes();
     void create_onednn_primitive_attributes(const std::vector<fused_primitive_desc>& cldnn_post_ops,
                                             std::shared_ptr<dnnl::primitive_attr>& attrs,
@@ -567,16 +696,10 @@ public:
         return unique_id;
     }
 
-    void set_unique_id() {
-        unique_id = cur_id++;
-    }
+    void set_unique_id();
 
     void set_unique_id(size_t _id) {
         unique_id = _id;
-    }
-
-    static void reset_unique_id() {
-        cur_id = 0;
     }
 
     std::vector<format::type> get_preferred_input_fmts() const {
@@ -613,7 +736,6 @@ public:
 
 protected:
     size_t unique_id = 0;
-    static thread_local size_t cur_id;
 
     std::shared_ptr<primitive> desc;
     program& myprog;
@@ -637,14 +759,26 @@ protected:
     bool constant = false;
     bool data_flow = false;
     bool in_shape_of_subgraph = false;
-    bool runtime_skippable = false;
+    struct exec_mode_cbo_shim {
+        exec_mode mode = exec_mode::run_kernel;
+        constexpr explicit operator bool() const noexcept {
+            return mode != exec_mode::run_kernel;
+        }
+        exec_mode_cbo_shim& operator=(bool) = delete;
+    } optimized;
+    static_assert(sizeof(exec_mode_cbo_shim) == sizeof(exec_mode), "exec_mode_cbo_shim must remain 1 byte");
+    std::vector<port_binding_spec> port_binding_specs;
 
     std::set<const program_node*> dependant_shape_of_nodes;
 
     bool output = false;
+    std::vector<bool> output_ports_mask;
     uint8_t user_mark = 0;
-    bool optimized = false;
     bool share_buffer = true;
+    bool orig_share_buffer = true;
+    bool has_orig_share_buffer = false;
+    bool pool_class_root = false;
+    uint32_t alias_pool_root_uid = std::numeric_limits<uint32_t>::max();
     bool share_internal_buffer = true;
     std::array<bool, tensor_dim_max> _support_padding_in_axis;
 
