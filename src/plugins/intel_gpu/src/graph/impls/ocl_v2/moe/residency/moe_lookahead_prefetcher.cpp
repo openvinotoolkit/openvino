@@ -85,15 +85,6 @@ size_t worker_count() {
     return 8;
 }
 
-size_t speculative_upload_limit() {
-    const auto* value = std::getenv("MOE_LES_SPECULATIVE_UPLOAD_LIMIT");
-    if (value == nullptr || std::string_view(value) == "0") {
-        return 0;
-    }
-    OPENVINO_ASSERT(std::string_view(value) == "2", "MOE_LES_SPECULATIVE_UPLOAD_LIMIT must be 0 (unlimited) or 2");
-    return 2;
-}
-
 }  // namespace
 
 struct ExpertPrefetcher::State {
@@ -131,7 +122,6 @@ struct ExpertPrefetcher::State {
         std::shared_ptr<Batch> batch;
         uint64_t generation = 0;
         uint32_t layer = 0;
-        bool speculative_upload = false;
     };
     struct Worker {
         moe_otd::LookaheadStagingPool staging;
@@ -319,11 +309,6 @@ struct ExpertPrefetcher::State {
         }
         {
             std::lock_guard<std::mutex> lock(wakeup->mutex);
-            for (const auto& upload : pending) {
-                if (upload.job.speculative_upload) {
-                    --active_speculative;
-                }
-            }
             active -= pending.size();
             pending.clear();
         }
@@ -339,7 +324,6 @@ struct ExpertPrefetcher::State {
         constexpr size_t max_pending = 2;
         std::vector<PendingUpload> pending;
         bool running_job = false;
-        bool running_speculative = false;
         try {
             if (pipeline_uploads) {
                 pending.reserve(max_pending);
@@ -439,12 +423,9 @@ struct ExpertPrefetcher::State {
                             break;
                         }
                         auto hint_load = std::find_if(speculative.begin(), speculative.end(), eligible);
-                        if (hint_load != speculative.end() && demand.empty() && (max_speculative == 0 || active_speculative < max_speculative)) {
+                        if (hint_load != speculative.end() && demand.empty()) {
                             selected = *hint_load;
-                            selected->speculative_upload = true;
                             speculative.erase(hint_load);
-                            running_speculative = true;
-                            ++active_speculative;
                             ++active;
                             break;
                         }
@@ -465,7 +446,6 @@ struct ExpertPrefetcher::State {
                 if (completed) {
                     auto upload = std::move(pending[*completed]);
                     pending.erase(pending.begin() + *completed);
-                    running_speculative = upload.job.speculative_upload;
                     const auto succeeded = std::all_of(upload.events.begin(), upload.events.end(), [](const auto& event) {
                         return event_status(event) == CL_COMPLETE;
                     });
@@ -488,7 +468,6 @@ struct ExpertPrefetcher::State {
                         if (pipeline_uploads) {
                             pending.push_back({*selected, std::move(events)});
                             running_job = false;
-                            running_speculative = false;
                             for (const auto& event : pending.back().events) {
                                 watch(event);
                             }
@@ -566,11 +545,7 @@ struct ExpertPrefetcher::State {
                     if (running_job) {
                         --active;
                     }
-                    if (running_speculative) {
-                        --active_speculative;
-                    }
                     running_job = false;
-                    running_speculative = false;
                 }
                 wakeup->notify();
             }
@@ -591,9 +566,6 @@ struct ExpertPrefetcher::State {
             {
                 std::lock_guard<std::mutex> lock(wakeup->mutex);
                 --active;
-                if (running_speculative) {
-                    --active_speculative;
-                }
             }
             wakeup->notify();
             return true;
@@ -620,8 +592,6 @@ struct ExpertPrefetcher::State {
     bool cancelled = false;
     bool recovery_requested = false;
     size_t active = 0;
-    const size_t max_speculative = speculative_upload_limit();
-    size_t active_speculative = 0;
     std::exception_ptr error;
     std::vector<Worker> workers;
 };
