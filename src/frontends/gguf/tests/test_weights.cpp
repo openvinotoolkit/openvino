@@ -162,6 +162,95 @@ TEST(GGUFWeight, Q8_1KeepsCodesAndScaleBitsForAllWeightNames) {
     }
 }
 
+namespace {
+
+struct WeightLayout {
+    size_t i8_weights = 0;
+    size_t f16_constants = 0;
+    size_t scale_groups = 0;
+};
+
+WeightLayout weight_layout(const std::shared_ptr<ov::Model>& model) {
+    WeightLayout layout;
+    for (const auto& op : model->get_ordered_ops()) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+        if (!constant)
+            continue;
+        if (constant->get_element_type() == ov::element::i8) {
+            ++layout.i8_weights;
+        } else if (constant->get_element_type() == ov::element::f16) {
+            ++layout.f16_constants;
+            layout.scale_groups = ov::shape_size(constant->get_shape());
+        }
+    }
+    return layout;
+}
+
+}  // namespace
+
+// GPU GatherMatmul needs scale groups that are multiples of 32 and no fractional zero point, so
+// MoE expert weights in Q6_K (group 16) or Q5_1 (f16 zero point) are re-quantized to Q8_0.
+TEST(GGUFWeight, MoeExpertWeightsRequantizeToQ8_0Groups) {
+    using namespace ov::frontend::gguf;
+    const std::string name = "blk.0.ffn_down_exps.weight";
+    const auto check = [&](const std::shared_ptr<ov::Node>& node, const std::vector<float>& ref) {
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+        const auto layout = weight_layout(model);
+        EXPECT_EQ(layout.i8_weights, 1);
+        EXPECT_EQ(layout.f16_constants, 1) << "expected scales only, no zero point";
+        EXPECT_EQ(layout.scale_groups, kRows * kCols / 32);
+
+        const auto out = run_on_cpu(model, {});
+        ASSERT_EQ(out.get_size(), ref.size());
+        float max_diff = 0.f;
+        for (size_t i = 0; i < ref.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(out.data<float>()[i] - ref[i]));
+        EXPECT_LE(max_diff, kTolRequant);
+    };
+    {
+        SCOPED_TRACE("Q6_K");
+        const auto bytes = load_npy<uint8_t>("q6_k_qbytes");
+        check(make_weight_node(bytes_to_u8_tensor(bytes), "Q6_K", {kRows, kCols}, name), load_npy<float>("q6_k_deq"));
+    }
+    {
+        SCOPED_TRACE("Q5_1");
+        const auto bytes = load_npy<uint8_t>("q5_1_qbytes");
+        GgufTensor tensor;
+        tensor.type = GGUF_TYPE_Q5_1;
+        tensor.bsize = bytes.size();
+        tensor.num_weights = kRows * kCols;
+        tensor.weights_data = bytes.data();
+        WeightTensors extracted{ov::Tensor(ov::element::u8, {kRows, kCols}),
+                                ov::Tensor(ov::element::f16, {kRows, kCols / 32}),
+                                ov::Tensor(gguf_zero_point_type(name, GGUF_TYPE_Q5_1), {kRows, kCols / 32})};
+        ASSERT_EQ(extracted.zero_point.get_element_type(), ov::element::f16);
+        gguf_fill_asym(tensor, extracted.weight, extracted.scales, extracted.zero_point);
+        check(make_weight_node(extracted, GGUF_TYPE_Q5_1, name), load_npy<float>("q5_1_deq"));
+    }
+}
+
+TEST(GGUFWeight, MoeExpertRequantKeepsF32ArithmeticOutsideF16Range) {
+    // One Q6_K block: d = 32, sub-scales 127, codes -32, so every weight is -130048.
+    std::vector<uint8_t> block(210, 0);
+    std::fill(block.begin() + 192, block.begin() + 208, static_cast<uint8_t>(127));
+    const uint16_t d = ov::float16(32.f).to_bits();
+    std::memcpy(block.data() + 208, &d, sizeof(d));
+    const auto node = make_weight_node(bytes_to_u8_tensor(block), "Q6_K", {1, 256}, "blk.0.ffn_down_exps.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    EXPECT_EQ(weight_layout(model).scale_groups, 256 / 32);
+    const auto out = run_on_cpu(model, {});
+    ASSERT_EQ(out.get_size(), 256);
+    for (size_t i = 0; i < out.get_size(); ++i)
+        ASSERT_EQ(out.data<float>()[i], -130048.f) << i;
+}
+
+TEST(GGUFWeight, DenseQ6KKeepsGroup16Scales) {
+    const auto bytes = load_npy<uint8_t>("q6_k_qbytes");
+    const auto node = make_weight_node(bytes_to_u8_tensor(bytes), "Q6_K", {kRows, kCols}, "blk.0.ffn_down.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    EXPECT_EQ(weight_layout(model).scale_groups, kRows * kCols / 16);
+}
+
 TEST(GGUFWeight, Q8_1SuppliedDecoderPreservesHigherRankShape) {
     const auto bytes = load_npy<uint8_t>("q8_1_qbytes");
     const auto reference = load_npy<float>("q8_1_deq");
@@ -775,6 +864,53 @@ TEST(GGUFWeight, Q1_0PreservesFiniteScaleRange) {
     for (size_t i = 0; i < output.get_size(); ++i) {
         const float scale = static_cast<float>(scales[i / 128]);
         EXPECT_FLOAT_EQ(output.data<const float>()[i], i % 2 == 0 ? scale : -scale);
+    }
+}
+
+TEST(GGUFWeight, Q3_KKeepsFaithfulCodesForAllWeightNames) {
+    const auto bytes = load_npy<uint8_t>("q3_k_qbytes");
+    const auto reference = load_npy<float>("q3_k_deq");
+    for (const std::string name : {"blk.0.attn_q.weight", "token_embd.weight", "output.weight"}) {
+        SCOPED_TRACE(name);
+        const bool embedding = name == "token_embd.weight";
+        const auto node = make_weight_node(bytes_to_u8_tensor(bytes), "Q3_K", {kRows, kCols}, name);
+        const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+        size_t packed_bytes = 0;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op)) {
+                EXPECT_NE(constant->get_element_type(), embedding ? ov::element::u3 : ov::element::i4);
+                EXPECT_NE(constant->get_element_type(), ov::element::i8);
+                if (constant->get_element_type() == (embedding ? ov::element::i4 : ov::element::u3))
+                    packed_bytes += constant->get_byte_size();
+            }
+        }
+        EXPECT_EQ(packed_bytes, embedding ? kRows * kCols / 2 : kRows * kCols * 3 / 8);
+        const auto output = run_on_cpu(model, {});
+        ASSERT_EQ(output.get_size(), reference.size());
+        for (size_t i = 0; i < reference.size(); ++i)
+            EXPECT_NEAR(output.data<const float>()[i], reference[i], kTolFaithful);
+    }
+}
+
+TEST(GGUFWeight, Q3_KMatMulMatchesGgmlWeights) {
+    const auto bytes = load_npy<uint8_t>("q3_k_qbytes");
+    const auto reference = load_npy<float>("q3_k_deq");
+    const auto weights = make_weight_node(bytes_to_u8_tensor(bytes), "Q3_K", {kRows, kCols});
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, kCols});
+    input->output(0).set_names({"input"});
+    const auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, true);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+    ov::Tensor values(ov::element::f32, {2, kCols});
+    for (size_t i = 0; i < values.get_size(); ++i)
+        values.data<float>()[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 16;
+    const auto output = run_on_cpu(model, {{"input", values}});
+    for (size_t row = 0; row < 2; ++row) {
+        for (size_t col = 0; col < kRows; ++col) {
+            float expected = 0;
+            for (size_t k = 0; k < kCols; ++k)
+                expected += values.data<float>()[row * kCols + k] * reference[col * kCols + k];
+            EXPECT_NEAR(output.data<const float>()[row * kRows + col], expected, kTolFaithful);
+        }
     }
 }
 
