@@ -25,7 +25,7 @@ The `doxygen` and `latex` must be installed in addition to usual build dependenc
 apt-get install texlive-full graphviz
 ```
 
-* goxygen version >= 1.8.20:
+* doxygen version >= 1.8.20:
 
 ```
 $ git clone https://github.com/doxygen/doxygen.git
@@ -47,9 +47,10 @@ cmake -DLATEX_COMPILER="C:/Program Files/MiKTeX/miktex/bin/x64/latex.exe" \
       -DDOXYGEN_DOT_EXECUTABLE="C:/Program Files (x86)/Graphviz2.38/bin/dot.exe" \
       -DDOXYGEN_EXECUTABLE="C:/Program Files/doxygen/bin/doxygen.exe" \
       -DENABLE_DOCS=ON \
+      <path/to/openvino>
 ```
 
-Once the dependencies are found, the project must generated using CMake. The target `openvino_docs` must be built to generate doxygen documentation, the generated files can be found at `<binary dir>/docs/html/index.html`
+Once the dependencies are found, the project must be generated using CMake. The target `sphinx_docs` must be built to generate the documentation (including Doxygen API documentation when `-DENABLE_CPP_API=ON` is set); the generated files can be found at `<binary dir>/docs/_build/index.html`.
 
 ## See also
 
