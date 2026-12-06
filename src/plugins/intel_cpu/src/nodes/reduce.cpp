@@ -2976,19 +2976,68 @@ inline void Reduce::reduce_kernel_post_process(uint8_t* out_ptr) {
     const size_t integerDivisor = empty_input ? 1 : IB * IC * ID * IH * IW / (OB * OC * OD * OH * OW);
     const auto divisor = static_cast<float>(integerDivisor);
     if (layout == ReduceLayoutType::reduce_ncsp) {
-        cpu_parallel->parallel_for2d(OB, OC, [&](size_t ob, size_t oc) {
-            const uint8_t* in_p = in_ptr + (ob * OC + oc) * OD * OH * OW * intermediate_data_size;
-            uint8_t* out_p = out_ptr + (ob * OC + oc) * OD * OH * OW * dst_data_size;
-            auto arg = jit_reduce_post_call_args();
-            arg.src = static_cast<const void*>(in_p);
-            arg.dst = static_cast<void*>(out_p);
-            arg.oc_off = oc * sizeof(float);
-            arg.channel_size = OC;
-            arg.work_amount = OD * OH * OW;
-            arg.divisor = &divisor;
-            arg.post_op_data = postOpsDataPtrs.data();
-            (*reduce_post_kernel)(&arg);
-        });
+        const bool has_post_ops = attr.get()->post_ops_.len() != 0;
+        if (has_post_ops && post_ops_channel_axis == PostOpsChannelAxis::H && jcp.fuse_broadcast) {
+            cpu_parallel->parallel_for3d(OB, OC, OH, [&](size_t ob, size_t oc, size_t oh) {
+                const size_t offset = ((ob * OC + oc) * OH + oh) * OW;
+                const uint8_t* in_p = in_ptr + offset * intermediate_data_size;
+                uint8_t* out_p = out_ptr + offset * dst_data_size;
+                auto arg = jit_reduce_post_call_args();
+                arg.src = static_cast<const void*>(in_p);
+                arg.dst = static_cast<void*>(out_p);
+                arg.oc_off = oh * sizeof(float);
+                arg.channel_size = OH;
+                arg.work_amount = OW;
+                arg.divisor = &divisor;
+                arg.post_op_data = postOpsDataPtrs.data();
+                (*reduce_post_kernel)(&arg);
+            });
+        } else if (has_post_ops && post_ops_channel_axis == PostOpsChannelAxis::W && OH > 1) {
+            cpu_parallel->parallel_for3d(OB, OC, OH, [&](size_t ob, size_t oc, size_t oh) {
+                const size_t offset = ((ob * OC + oc) * OH + oh) * OW;
+                const uint8_t* in_p = in_ptr + offset * intermediate_data_size;
+                uint8_t* out_p = out_ptr + offset * dst_data_size;
+                auto arg = jit_reduce_post_call_args();
+                arg.src = static_cast<const void*>(in_p);
+                arg.dst = static_cast<void*>(out_p);
+                arg.oc_off = 0;
+                arg.channel_size = OW;
+                arg.work_amount = OW;
+                arg.divisor = &divisor;
+                arg.post_op_data = postOpsDataPtrs.data();
+                (*reduce_post_kernel)(&arg);
+            });
+        } else {
+            cpu_parallel->parallel_for2d(OB, OC, [&](size_t ob, size_t oc) {
+                const uint8_t* in_p = in_ptr + (ob * OC + oc) * OD * OH * OW * intermediate_data_size;
+                uint8_t* out_p = out_ptr + (ob * OC + oc) * OD * OH * OW * dst_data_size;
+                auto arg = jit_reduce_post_call_args();
+                arg.src = static_cast<const void*>(in_p);
+                arg.dst = static_cast<void*>(out_p);
+                switch (post_ops_channel_axis) {
+                case PostOpsChannelAxis::H:
+                    arg.oc_off = 0;
+                    arg.channel_size = OH;
+                    break;
+                case PostOpsChannelAxis::W:
+                    arg.oc_off = 0;
+                    arg.channel_size = OW;
+                    break;
+                case PostOpsChannelAxis::Scalar:
+                    arg.oc_off = 0;
+                    arg.channel_size = 1;
+                    break;
+                case PostOpsChannelAxis::C:
+                    arg.oc_off = oc * sizeof(float);
+                    arg.channel_size = OC;
+                    break;
+                }
+                arg.work_amount = OD * OH * OW;
+                arg.divisor = &divisor;
+                arg.post_op_data = postOpsDataPtrs.data();
+                (*reduce_post_kernel)(&arg);
+            });
+        }
     } else if (layout == ReduceLayoutType::reduce_nspc) {
         const auto num_threads = static_cast<size_t>(parallel_get_max_threads());
         size_t OP = OB * OC >= num_threads ? OB * OC : OB * OC * OD;
@@ -3414,6 +3463,28 @@ inline void Reduce::calc_process_dst_dims(std::vector<int>& reduce_axes, const V
 
 inline void Reduce::set_reduce_dim_flags() {
     size_t dims_size = src_dims.size();
+    post_ops_channel_axis = PostOpsChannelAxis::C;
+    if (dims_size == 3 && !jit_beyond_5D && layout == ReduceLayoutType::reduce_ncsp) {
+        const auto actual_out_rank = getOutputShapeAtPort(0).getRank();
+        if (actual_out_rank == 3) {
+            post_ops_channel_axis = PostOpsChannelAxis::H;
+        } else if (actual_out_rank == 2) {
+            const bool axis_2_reduced =
+                std::find(axes_for_reduction.begin(), axes_for_reduction.end(), 2) != axes_for_reduction.end();
+            const bool has_fq_post_op = std::any_of(fusedWith.begin(), fusedWith.end(), [](const NodePtr& node) {
+                return dynamic_cast<FakeQuantize*>(node.get()) != nullptr;
+            });
+            if (axis_2_reduced) {
+                post_ops_channel_axis = PostOpsChannelAxis::H;
+            } else if (has_fq_post_op || getFusingAxis() == 1) {
+                post_ops_channel_axis = PostOpsChannelAxis::W;
+            } else {
+                post_ops_channel_axis = getFusingAxis() == 0 ? PostOpsChannelAxis::H : PostOpsChannelAxis::Scalar;
+            }
+        } else {
+            post_ops_channel_axis = PostOpsChannelAxis::Scalar;
+        }
+    }
     if (dims_size == 5) {
         SET_SRC_DIM_VALUE(src_dims[0], src_dims[1], src_dims[2], src_dims[3], src_dims[4]);
         SET_DST_DIM_VALUE(process_dst_dims[0],
@@ -3436,7 +3507,21 @@ inline void Reduce::set_reduce_dim_flags() {
     }
 
     // Depthwise fusion can be computed like eltwise fusion without broadcast, if is_depthwise_compatible is true.
-    bool is_depthwise_compatible = dims_size > 1 && process_dst_dims[1] == OC * OD * OH * OW;
+    bool is_depthwise_compatible = false;
+    switch (post_ops_channel_axis) {
+    case PostOpsChannelAxis::H:
+        is_depthwise_compatible = OH == 1;
+        break;
+    case PostOpsChannelAxis::W:
+        is_depthwise_compatible = true;
+        break;
+    case PostOpsChannelAxis::Scalar:
+        is_depthwise_compatible = false;
+        break;
+    case PostOpsChannelAxis::C:
+        is_depthwise_compatible = dims_size > 1 && process_dst_dims[1] == OC * OD * OH * OW;
+        break;
+    }
     jcp.fuse_broadcast = jcp.layout == ReduceLayoutType::reduce_ncsp && !is_depthwise_compatible;
 
     // must be done before the following dimension change
