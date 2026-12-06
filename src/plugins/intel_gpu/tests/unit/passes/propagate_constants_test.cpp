@@ -925,7 +925,7 @@ TEST(propagate_constants, connected_topk_nodes_do_not_share_scratch_buffers) {
     config.set_property(ov::intel_gpu::optimize_data(true));
     network network(engine, topology, config);
 
-    auto expected_indices = [](const std::vector<float>& values) {
+    auto expected_indices = [&](const std::vector<float>& values) {
         std::vector<size_t> indices(values.size());
         std::iota(indices.begin(), indices.end(), 0);
         std::partial_sort(indices.begin(), indices.begin() + k, indices.end(), [&](size_t lhs, size_t rhs) {
