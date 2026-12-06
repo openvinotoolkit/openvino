@@ -1657,7 +1657,8 @@ protected:
             .WillByDefault([this](std::istream& stream, const std::string&, const ov::AnyMap&) {
                 size_t id = 0;
                 ov::npuw::s11n::read(stream, id);
-                auto cpu = m_cpu.import_model(stream, "CPU");
+                auto cpu =
+                    m_cpu.import_model(stream, "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}});
                 return ov::SoPtr<ov::ICompiledModel>{
                     std::make_shared<HFACpuCompiledModel>(m_models.at(id), m_plugin, std::move(cpu), id)};
             });
@@ -2083,6 +2084,10 @@ public:
     const std::shared_ptr<ov::npuw::ICompiledModel_v0>& prefill() const {
         return m_prefill_compiled;
     }
+
+    static const std::shared_ptr<ov::npuw::ICompiledModel_v0>& prefill(const ov::npuw::LLMCompiledModel& model) {
+        return model.*(&HFAHostMaskLLMCompiledModel::m_prefill_compiled);
+    }
 };
 
 class HFAHostMaskBindingTest : public HostFlashAttentionRuntimeTest {
@@ -2123,22 +2128,7 @@ protected:
         }
         ASSERT_EQ(attention_count, config.num_layers);
         model->validate_nodes_and_infer_types();
-
-        auto compile_llm = [&](bool host_mask) {
-            return std::make_shared<HFAHostMaskLLMCompiledModel>(
-                model->clone(),
-                m_plugin,
-                ov::AnyMap{{"NPUW_LLM", "YES"},
-                           {"NPUW_DEVICES", "CPU"},
-                           {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
-                           {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
-                           {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
-                           {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(chunk_size)},
-                           {"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
-                           {"NPUW_ATTN_HFA_FUSED", "NO"},
-                           {"NPUW_ATTN_HFA_HOST_MASK", host_mask ? "YES" : "NO"},
-                           {"NPUW_FALLBACK_EXEC", "NO"}});
-        };
+        m_source_model = model;
         m_on = compile_llm(true);
         m_off = compile_llm(false);
         const auto host_name = std::string(ov::npuw::NPUW_HFA_HOST_MASK_INPUT) + "_f32";
@@ -2148,6 +2138,21 @@ protected:
         ASSERT_TRUE(m_off->get_property("NPUW_LLM_ENABLE_CONTINUOUS_PREFILL").as<bool>());
         m_on_request = m_on->create_infer_request();
         m_off_request = m_off->create_infer_request();
+    }
+
+    std::shared_ptr<HFAHostMaskLLMCompiledModel> compile_llm(bool host_mask, const ov::AnyMap& additional_props = {}) {
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_DEVICES", "CPU"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                         {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(chunk_size)},
+                         {"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
+                         {"NPUW_ATTN_HFA_FUSED", "NO"},
+                         {"NPUW_ATTN_HFA_HOST_MASK", host_mask ? "YES" : "NO"},
+                         {"NPUW_FALLBACK_EXEC", "NO"}};
+        props.insert(additional_props.begin(), additional_props.end());
+        return std::make_shared<HFAHostMaskLLMCompiledModel>(m_source_model->clone(), m_plugin, props);
     }
 
     void compare(size_t tokens, size_t history = 0, int64_t seed = 1) {
@@ -2221,6 +2226,7 @@ protected:
 
     std::shared_ptr<HFAHostMaskLLMCompiledModel> m_on;
     std::shared_ptr<HFAHostMaskLLMCompiledModel> m_off;
+    std::shared_ptr<ov::Model> m_source_model;
     ov::SoPtr<ov::IAsyncInferRequest> m_on_request;
     ov::SoPtr<ov::IAsyncInferRequest> m_off_request;
 };
@@ -2253,6 +2259,25 @@ TEST_F(HFAHostMaskBindingTest, BindingTwoRequestsOfOneModelAreIsolated) {
     reset();
     ASSERT_NO_FATAL_FAILURE(compare(5, 0, 53));
     compare(on_request, off_request, 2 * chunk_size + 7, 0, 79);
+}
+
+TEST_F(HFAHostMaskBindingTest, BindingAfterExportImportMatchesOff) {
+    // Keep tagged attention functions, but do not fold the synthetic model's other repeated blocks.
+    const ov::AnyMap props{{"NPUW_FUNCALL_FOR_ALL", "NO"},
+                           {"NPUW_ONLINE_KEEP_BLOCKS", "100"},
+                           {"NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "attn"},
+                           {ov::cache_mode.name(), ov::CacheMode::OPTIMIZE_SPEED}};
+    auto on = compile_llm(true, props);
+    auto off = compile_llm(false, props);
+    const auto host_name = std::string(ov::npuw::NPUW_HFA_HOST_MASK_INPUT) + "_f32";
+    ASSERT_TRUE(ov::npuw::util::find_port_by_name(on->prefill()->inputs(), host_name).has_value());
+    ASSERT_FALSE(ov::npuw::util::find_port_by_name(off->prefill()->inputs(), host_name).has_value());
+    std::stringstream blob;
+    on->export_model(blob);
+    auto imported = ov::npuw::LLMCompiledModel::import_model(blob, m_plugin, {});
+    ASSERT_TRUE(ov::npuw::util::find_port_by_name(HFAHostMaskLLMCompiledModel::prefill(*imported)->inputs(), host_name)
+                    .has_value());
+    compare(imported->create_infer_request(), off->create_infer_request(), 2 * chunk_size + 3);
 }
 
 TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
