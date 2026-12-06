@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "common_test_utils/node_builders/activation.hpp"
 #include "common_test_utils/node_builders/group_convolution.hpp"
@@ -19,7 +20,9 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "openvino/util/common_util.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
@@ -139,13 +142,13 @@ protected:
         const auto& inputIntervals = quantizationParams.inputIntervals;
         const auto& outputIntervals = quantizationParams.outputIntervals;
         const auto fq_before = utils::make_fake_quantize(input_params[0],
-                                                        inputPrecision,
-                                                        256,
-                                                        quantizationParams.fqConstShapes,
-                                                        inputIntervals[0],
-                                                        inputIntervals[1],
-                                                        inputIntervals[2],
-                                                        inputIntervals[3]);
+                                                         inputPrecision,
+                                                         256,
+                                                         quantizationParams.fqConstShapes,
+                                                         inputIntervals[0],
+                                                         inputIntervals[1],
+                                                         inputIntervals[2],
+                                                         inputIntervals[3]);
 
         const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
         const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
@@ -237,6 +240,84 @@ TEST_P(ConvAndFQ, CompareWithRefs) {
 namespace {
 
 #if defined(OPENVINO_ARCH_ARM64)
+TEST(smoke_SdotConvolutionCPU, U8Oc16DirectExecution) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+
+    ov::Core core;
+    constexpr size_t batch = 2;
+    constexpr size_t ic = 3;
+    constexpr size_t height = 16;
+    constexpr size_t width = 65;
+    for (const size_t oc : {16U, 32U, 64U}) {
+        SCOPED_TRACE(::testing::Message() << "oc=" << oc);
+        const Shape inShape{batch, ic, height, width};
+        const auto param = std::make_shared<op::v0::Parameter>(element::u8, inShape);
+        std::vector<int8_t> wData(oc * ic * 3 * 3);
+        for (size_t i = 0; i < wData.size(); ++i) {
+            wData[i] = static_cast<int8_t>(static_cast<int>((i * 19 + 7) % 31) - 15);
+        }
+        const auto weights = op::v0::Constant::create(element::i8, Shape{oc, ic, 3, 3}, wData);
+        const auto conv = std::make_shared<op::TypeRelaxed<op::v1::Convolution>>(
+            element::TypeVector{element::f32, element::f32},
+            element::TypeVector{element::f32},
+            op::TemporaryReplaceOutputType(param, element::f32).get(),
+            op::TemporaryReplaceOutputType(weights, element::f32).get(),
+            Strides{1, 1},
+            CoordinateDiff{1, 1},
+            CoordinateDiff{1, 1},
+            Strides{1, 1});
+        const auto model = std::make_shared<Model>(OutputVector{conv}, ParameterVector{param});
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        const auto convs = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convs.size(), 1U);
+        EXPECT_EQ(convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>(), "jit_I8");
+        auto req = compiled.create_infer_request();
+        auto input = req.get_input_tensor();
+        auto* inPtr = input.data<uint8_t>();
+        for (size_t i = 0; i < input.get_size(); ++i) {
+            inPtr[i] = static_cast<uint8_t>((i * 37 + 13) & 0xff);
+        }
+        req.infer();
+        const auto output = req.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), (Shape{batch, oc, height, width}));
+        const auto* outPtr = output.data<const float>();
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t cOut = 0; cOut < oc; ++cOut) {
+                for (size_t y = 0; y < height; ++y) {
+                    for (size_t x = 0; x < width; ++x) {
+                        int32_t acc = 0;
+                        for (size_t cIn = 0; cIn < ic; ++cIn) {
+                            for (size_t ky = 0; ky < 3; ++ky) {
+                                const size_t iy = y + ky - 1;
+                                if (iy >= height) {
+                                    continue;
+                                }
+                                for (size_t kx = 0; kx < 3; ++kx) {
+                                    const size_t ix = x + kx - 1;
+                                    if (ix >= width) {
+                                        continue;
+                                    }
+                                    const uint8_t a = inPtr[((b * ic + cIn) * height + iy) * width + ix];
+                                    const int8_t w = wData[((cOut * ic + cIn) * 3 + ky) * 3 + kx];
+                                    acc += static_cast<int32_t>(a) * static_cast<int32_t>(w);
+                                }
+                            }
+                        }
+                        const size_t idx = ((b * oc + cOut) * height + y) * width + x;
+                        ASSERT_FLOAT_EQ(outPtr[idx], static_cast<float>(acc))
+                            << "b=" << b << " oc=" << cOut << " y=" << y << " x=" << x;
+                    }
+                }
+            }
+        }
+    }
+}
+
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
     void SetUp() override {

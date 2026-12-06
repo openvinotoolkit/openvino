@@ -25,12 +25,16 @@
 #    include "post_ops.hpp"
 #endif
 
-#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64) || defined(OV_CPU_WITH_ACL)
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64) || \
+    defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/executor.hpp"
 #endif
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_conv.hpp"
+#endif
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/jit/u8_oc16_dot_convolution.hpp"
 #endif
 
 namespace ov::intel_cpu {
@@ -97,6 +101,14 @@ struct CreateOptimalConfigAclLowp {
 
     LayoutConfig layoutConfig;
 };
+
+#if defined(OPENVINO_ARCH_ARM64)
+static const TypeMapping sdotConvTypeMapping{
+    {{_any, _any, _any, _any}, {bypass(), bypass(), bypass(), bypass()}},
+};
+static const LayoutConfig sdotConvNcspLayout{LayoutType::ncsp, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc};
+static const LayoutConfig sdotConvLayout{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc};
+#endif
 
 [[maybe_unused]] static inline bool isQuantized(const ConvConfig& config) {
     return any_of(config.descs.at(ARG_SRC)->getPrecision(), ov::element::u8, ov::element::i8) &&
@@ -251,6 +263,35 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             CreateOptimalConfigDefault{{LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc, LayoutType::nspc}},
             AcceptsAnyShape<ConvAttrs>,
             CreateDnnlDefault<DnnlConvolutionPrimitive, ConvAttrs>{}
+            )
+        // Prefer planar-input SDOT for 3-channel RGB inputs to avoid an upfront NCHW->NHWC reorder.
+        OV_CPU_INSTANCE_ARM64(
+            "convolution_sdot_ncsp", ExecutorType::Jit, OperationType::Convolution,
+            [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+                VERIFY(aarch64::U8Oc16DotConvolution::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                return MatchesMemoryFormatFilter(config.descs, sdotConvNcspLayout,
+                                                 memoryFormatFilter, dnnlConvolutionMappingNotation);
+            },
+            [](const ConvConfig& config) {
+                return createOptimalConfigCommon(config, sdotConvTypeMapping, sdotConvNcspLayout,
+                                                 dnnlConvolutionMappingNotation, /*requireDense=*/true);
+            },
+            AcceptsAnyShape<ConvAttrs>,
+            CreateDefault<aarch64::U8Oc16DotConvolution, ConvAttrs>{}
+            )
+        OV_CPU_INSTANCE_ARM64(
+            "convolution_sdot", ExecutorType::Jit, OperationType::Convolution,
+            [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+                VERIFY(aarch64::U8Oc16DotConvolution::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                return MatchesMemoryFormatFilter(config.descs, sdotConvLayout,
+                                                 memoryFormatFilter, dnnlConvolutionMappingNotation);
+            },
+            [](const ConvConfig& config) {
+                return createOptimalConfigCommon(config, sdotConvTypeMapping, sdotConvLayout,
+                                                 dnnlConvolutionMappingNotation, /*requireDense=*/true);
+            },
+            AcceptsAnyShape<ConvAttrs>,
+            CreateDefault<aarch64::U8Oc16DotConvolution, ConvAttrs>{}
             )
         OV_CPU_INSTANCE_ACL(
             "convolution_acl_lowp", ExecutorType::Acl, OperationType::Convolution,
