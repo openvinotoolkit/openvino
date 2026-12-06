@@ -268,11 +268,6 @@ struct state::file_source {
 
 namespace {
 
-const char* env(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && *value != '\0' ? value : nullptr;
-}
-
 // Writes every unit to a new file in `dir` that is deleted when it is closed, and releases the host copies. With a device
 // slot, units worth up to `host_budget` bytes, spread evenly over the order, stay in pinned host memory instead.
 std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const std::string& dir, bool direct, size_t slot_bytes, uint64_t host_budget) {
@@ -487,11 +482,6 @@ struct state::file_source {
 };
 
 namespace {
-
-const char* env(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && *value != '\0' ? value : nullptr;
-}
 
 std::shared_ptr<state::file_source> make_file_source(program&, state&, const std::string&, bool, size_t, uint64_t) {
     OPENVINO_THROW("[GPU] Weight streaming from a file is only implemented on Windows");
@@ -807,11 +797,12 @@ void pack_modules(program& p) {
 
     OPENVINO_ASSERT(config.get_num_streams() == 1 && !config.get_record_replay(), "[GPU] Weight streaming requires one stream and no record/replay");
 
-    // PoC: with OV_GPU_WEIGHTS_STREAMING_SSD_DIR the units are read from a file there for every pass. Integrated GPUs (or
-    // OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT=1) read into three host slots that the kernels use in place; discrete GPUs read
+    // With weights_streaming_ssd_dir the units are read from a file there for every pass. Integrated GPUs (or
+    // weights_streaming_ssd_direct) read into three host slots that the kernels use in place; discrete GPUs read
     // into pinned staging and copy to two device slots.
-    const char* file_dir = env("OV_GPU_WEIGHTS_STREAMING_SSD_DIR");
-    const bool direct = file_dir != nullptr && (engine.get_device_info().dev_type == device_type::integrated_gpu || env("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT"));
+    const auto& ssd_dir = config.get_weights_streaming_ssd_dir();
+    const char* file_dir = ssd_dir.empty() ? nullptr : ssd_dir.c_str();
+    const bool direct = file_dir != nullptr && (engine.get_device_info().dev_type == device_type::integrated_gpu || config.get_weights_streaming_ssd_direct());
 
     std::vector<std::vector<size_t>> offsets(modules.size());
     size_t slot_bytes = 0;
@@ -866,8 +857,7 @@ void pack_modules(program& p) {
     }
     modules.clear();
     if (file_dir != nullptr) {
-        const char* host_budget = env("OV_GPU_WEIGHTS_STREAMING_HOST_BUDGET");
-        streaming->file = make_file_source(p, *streaming, file_dir, direct, slot_bytes, host_budget ? std::stoull(host_budget) : 0);
+        streaming->file = make_file_source(p, *streaming, file_dir, direct, slot_bytes, config.get_weights_streaming_host_budget());
     }
 
     size_t resident_bytes = 0;

@@ -134,7 +134,7 @@ TEST(weight_streaming_model, streamed_matches_resident) {
 }
 
 #ifdef _WIN32
-// PoC: units are written to a file and read back for every pass, either through pinned staging into device slots or
+// Units are written to a file and read back for every pass, either through pinned staging into device slots or
 // straight into host slots that the kernels read (the integrated GPU path).
 TEST(weight_streaming_model, streamed_from_file_matches_resident) {
     ov::Core core;
@@ -148,22 +148,21 @@ TEST(weight_streaming_model, streamed_from_file_matches_resident) {
         expected = infer(compiled);
     }
     const auto dir = std::filesystem::temp_directory_path().string();
-    const auto host_budget = std::to_string(2 * layer_bytes);
-    for (const auto& [direct, host] : std::vector<std::pair<std::string, std::string>>{{"", ""}, {"", host_budget}, {"1", ""}}) {
-        _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIR", dir.c_str());
-        _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT", direct.c_str());
-        _putenv_s("OV_GPU_WEIGHTS_STREAMING_HOST_BUDGET", host.c_str());
+    for (const auto& [direct, host] : std::vector<std::pair<bool, uint64_t>>{{false, 0}, {false, 2 * layer_bytes}, {true, 0}}) {
+        // weights_streaming_ssd_direct is internal: only the environment sets it.
+        _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT", direct ? "1" : "");
         std::shared_ptr<void> restore(nullptr, [](void*) {
-            _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIR", "");
             _putenv_s("OV_GPU_WEIGHTS_STREAMING_SSD_DIRECT", "");
-            _putenv_s("OV_GPU_WEIGHTS_STREAMING_HOST_BUDGET", "");
         });
         for (const uint64_t budget : {4 * layer_bytes, 3 * layer_bytes + layer_bytes / 8}) {
-            auto compiled = core.compile_model(model, "GPU", streaming(budget));
+            auto config = streaming(budget);
+            config.insert(ov::intel_gpu::weights_streaming_ssd_dir(dir));
+            config.insert(ov::intel_gpu::weights_streaming_host_budget(host));
+            auto compiled = core.compile_model(model, "GPU", config);
             const auto actual = infer(compiled);
             ASSERT_EQ(actual.size(), expected.size());
             EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)))
-                << "direct '" << direct << "' host '" << host << "' budget " << budget;
+                << "direct " << direct << " host " << host << " budget " << budget;
             std::stringstream blob;
             EXPECT_ANY_THROW(compiled.export_model(blob));
         }

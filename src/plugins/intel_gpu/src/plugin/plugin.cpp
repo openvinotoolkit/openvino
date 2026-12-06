@@ -1035,6 +1035,8 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
         ov::PropertyName{ov::intel_gpu::weights_streaming_budget_percent.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::weights_streaming_host_gather.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::weights_streaming_host_model_match.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_ssd_dir.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_budget.name(), PropertyMutability::RW},
     };
 
     return supported_properties;

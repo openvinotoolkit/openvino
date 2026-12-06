@@ -197,10 +197,10 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         }
         auto partial_upload = try_prepare_partial_upload(p.get_engine(), p.get_config(), op, const_shape, out_dtype, constFormat, constLayout);
         const bool same_type = op->get_output_element_type(0) == ov::element::Type(out_dtype);
-        // PoC: weights streamed from a file are written there at the end of the build, so until then they only
+        // Weights streamed from a file are written there at the end of the build, so until then they only
         // reference the model data; weight_streaming::pack() gives the remaining ones real memory.
         const bool reference_model_data =
-            keep_on_host && same_type && !partial_upload.enabled && constLayout.bytes_count() > 0 && std::getenv("OV_GPU_WEIGHTS_STREAMING_SSD_DIR") != nullptr;
+            keep_on_host && same_type && !partial_upload.enabled && constLayout.bytes_count() > 0 && !p.get_config().get_weights_streaming_ssd_dir().empty();
 
         if (reference_model_data) {
             mem = std::make_shared<constant_view>(constLayout, op);

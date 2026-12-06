@@ -124,7 +124,7 @@ struct state {
         std::vector<std::string> dependencies;
     };
 
-    // PoC: streamed units live in a file and are read from the SSD every pass (OV_GPU_WEIGHTS_STREAMING_SSD_DIR).
+    // Streamed units live in a file and are read from the SSD every pass (weights_streaming_ssd_dir).
     struct file_source;
 
     std::vector<unit> units;
