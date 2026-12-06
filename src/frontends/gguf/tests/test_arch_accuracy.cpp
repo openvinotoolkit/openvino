@@ -638,6 +638,58 @@ TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
     }
 }
 
+// Flint folds its F16 activation bound into the quantized up-expert scales and the routing weights, which keeps
+// the MoE fusion pattern and the routed output intact.
+TEST(GGUFMoE, FlintQuantizedExpertsFuseWithStaticRescale) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/flint-rescale.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto convert = [&](bool quantize) {
+        auto loaded = get_gguf_data(temporary.path);
+        auto& weights = std::get<1>(loaded);
+        if (quantize) {
+            for (auto& [name, weight] : std::vector<std::pair<std::string, GgufWeight>>(weights.begin(), weights.end()))
+                if (name.find("ffn_gate_exps") != std::string::npos || name.find("ffn_up_exps") != std::string::npos)
+                    ov_gguf_test::quantize_weight(weights, name, GGUF_TYPE_Q8_0);
+        }
+        const detail::MetadataStore store{std::get<0>(loaded)};
+        const GgufMetadata meta(store);
+        const auto definition = ArchRegistry{}.find(meta);
+        OPENVINO_ASSERT(definition);
+        detail::WeightStore tensors{weights};
+        const auto builder = definition->factory(BuildContext{meta, "flint", &tensors});
+        std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(builder->build());
+        FrontEnd frontend;
+        frontend.add_extension(std::make_shared<GenAIExtension>());
+        return frontend.convert(frontend.load(decoder));
+    };
+    const auto logits = [](const std::shared_ptr<ov::Model>& model) {
+        ov::Core core;
+        auto request = core.compile_model(model,
+                                          "CPU",
+                                          ov::hint::inference_precision(ov::element::f32),
+                                          ov::hint::dynamic_quantization_group_size(0))
+                           .create_infer_request();
+        set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
+        set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
+        set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
+        request.infer();
+        return ov_gguf_test::last_position_logits(request.get_tensor("logits"));
+    };
+    const auto quantized = convert(true);
+    const auto expected = logits(convert(false));
+    const auto actual = logits(quantized);
+    ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(actual.data(), expected.data(), expected.size()), 1e-3);
+
+    auto fused = quantized->clone();
+    ov::pass::MoeOpFusion().run_on_model(fused);
+    size_t moes = 0;
+    for (const auto& node : fused->get_ops())
+        moes += ov::is_type<ov::op::internal::MOE>(node) ? 1 : 0;
+    EXPECT_EQ(moes, 3);
+}
+
 TEST(GGUFAFMoE, MissingAndZeroRoutingUseSigmoidDefaults) {
     using namespace ov::frontend::gguf;
     const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/afmoe.npz");
