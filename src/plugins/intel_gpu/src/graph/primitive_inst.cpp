@@ -2185,11 +2185,14 @@ void primitive_inst::do_runtime_in_place_concat() const {
     if (_update_shape_done_by_other) {
         return;
     }
-    if (get_users().size() != 1) {
+    // The detached instances propagate_constants runs have no user instances (network::add_detached_instance does not
+    // build them), so they cannot be concatenated in place at runtime
+    const auto& user_insts = get_user_insts();
+    if (get_users().size() != 1 || user_insts.size() != 1) {
         return;
     }
 
-    auto* concat_inst = get_user_insts().front();
+    auto* concat_inst = user_insts.front();
 
     if (!concat_inst->get_node().is_type<concatenation>() || !concat_inst->get_node().can_be_optimized() || !concat_inst->get_node().is_runtime_skippable()) {
         return;

@@ -251,6 +251,7 @@ public:
     propagate_constants() : base_pass("propagate_constants") {}
 
 private:
+    friend class PropagateConstantsTestHelper;
     using cache_tuple = std::tuple<std::shared_ptr<weightless_cache_manager>, std::shared_ptr<layout>, std::shared_ptr<reorder>>;
 
     void run(program& p) override;

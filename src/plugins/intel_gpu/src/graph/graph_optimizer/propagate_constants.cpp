@@ -379,25 +379,28 @@ std::vector<std::pair<program_node*, memory::ptr>> propagate_constants::execute_
     const bool out_of_order = net.get_stream().get_queue_type() == QueueTypes::out_of_order;
     for (size_t i = 0; i < insts.size(); ++i) {
         auto& inst = insts[i];
-        nodes[i]->add_memory_dependency(*nodes[i]);
+        std::vector<size_t> memory_dependencies{nodes[i]->get_unique_id()};
         for (auto* node : with_internal_buffers) {
-            nodes[i]->add_memory_dependency(*node);
+            memory_dependencies.push_back(node->get_unique_id());
         }
+        nodes[i]->add_memory_dependency(std::move(memory_dependencies));
+        // _runtime_memory_dependencies retains a reference to the materialized vector. Finalize it before any
+        // allocations so the restriction set stays stable for the whole batch.
+        nodes[i]->get_memory_dependencies();
         NODE_DEBUG(*inst);
+        // A CPU implementation may read its inputs during preparation as well as execution. Computed constants are still
+        // in flight on an out-of-order queue at this point.
+        if (out_of_order && inst->get_impl() != nullptr && inst->get_impl()->is_cpu()) {
+            net.get_stream().finish();
+        }
+        inst->allocate_internal_buffers();
         inst->prepare_primitive();
-        // network::allocate_primitives allocates the internal buffers of static instances and network::set_arguments binds
-        // their kernel arguments once before the first execution
+        // network::set_arguments binds the arguments of static instances once before the first execution.
         if (!inst->is_dynamic() && !inst->can_be_optimized() && inst->get_impl() != nullptr) {
-            inst->allocate_internal_buffers();
             inst->set_arguments();
         }
         if (!inst->get_intermediates_memories().empty()) {
             with_internal_buffers.push_back(nodes[i]);
-        }
-        // A CPU implementation does not wait for inputs that are constants, but here they may still be computed on the
-        // out-of-order queue
-        if (out_of_order && inst->get_impl() != nullptr && inst->get_impl()->is_cpu()) {
-            net.get_stream().finish();
         }
         inst->execute();
     }
