@@ -44,10 +44,12 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/grouped_matmul.hpp"
@@ -691,10 +693,11 @@ bool is_hybrid_linear_attention_model(const ov::Model& model) {
 }
 
 // LPT's Split/VariadicSplitTransformation moves the dequantization from above the split to
-// below it, once per split output. That only pays off if the moved dequantization can be
-// absorbed by one of the consumers (a layer with quantized weights). If it cannot, the plugin
-// is left with one standalone per-channel eltwise per split output and, on top of that, the
-// single original dequantization can no longer be fused into the producer.
+// below it, once per split output. That only pays off if the moved dequantization is absorbed
+// further down: by a layer with quantized weights, or by a FakeQuantize which requantizes the
+// data (LPT folds the dequantization into it, or the plugin fuses both into one kernel). If it
+// is not, the plugin is left with one standalone per-channel eltwise per split output and, on
+// top of that, the single original dequantization can no longer be fused into the producer.
 // Typical case: the QKV VariadicSplit of a transformer block, whose outputs feed
 // bias Add -> Reshape -> SDPA and whose producer is the quantized QKV MatMul.
 bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>& split) {
@@ -712,17 +715,21 @@ bool has_dequantization_absorbing_consumer(const std::shared_ptr<const ov::Node>
                            ov::op::v1::Convolution,
                            ov::op::v1::GroupConvolution,
                            ov::op::v1::ConvolutionBackpropData,
-                           ov::op::v1::GroupConvolutionBackpropData>(node)) {
+                           ov::op::v1::GroupConvolutionBackpropData,
+                           ov::op::v0::FakeQuantize>(node)) {
             return true;
         }
 
-        // Data movement ops LPT propagates the dequantization further through, so a quantized
-        // layer behind them is still reachable.
+        // Ops LPT propagates the dequantization further through: data movement, and Add/Multiply,
+        // which fold it into their constant or merge it with the dequantization of their other
+        // input. An absorbing consumer behind them is still reachable.
         if (is_type_any_of<ov::op::v0::Concat,
                            ov::op::v1::Reshape,
                            ov::op::v1::Transpose,
                            ov::op::v0::Squeeze,
-                           ov::op::v0::Unsqueeze>(node)) {
+                           ov::op::v0::Unsqueeze,
+                           ov::op::v1::Add,
+                           ov::op::v1::Multiply>(node)) {
             for (const auto& user : node->get_users()) {
                 queue.push_back(user);
             }
