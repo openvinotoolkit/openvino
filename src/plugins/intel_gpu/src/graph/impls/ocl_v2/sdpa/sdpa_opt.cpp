@@ -68,7 +68,7 @@ bool SDPAOpt::per_channel_kv_on_dpas_lane(const kernel_impl_params& params) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     return sdpa_ocl_serves_op(params, false);
 #else
-    UNUSED(params);
+    (void)params;
     return false;
 #endif
 }
@@ -77,7 +77,7 @@ bool SDPAOpt::transposed_v_on_dpas_lane(const kernel_impl_params& params) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     return SDPABase::transposed_v_reader_ok(params) && sdpa_ocl_serves_op(params, false);
 #else
-    UNUSED(params);
+    (void)params;
     return false;
 #endif
 }
@@ -406,8 +406,8 @@ bool SDPAOpt::dpas_lane_op_supported(const RuntimeParams& params, bool allow_sca
     return cldnn::paged_attention::sdpa_ocl_selected(params.get_device_info()) && dpas_sdpa_enabled(params) &&
            dpas_sdpa_op_supported(canonical.get(), allow_scalar_mask);
 #else
-    UNUSED(params);
-    UNUSED(allow_scalar_mask);
+    (void)params;
+    (void)allow_scalar_mask;
     return false;
 #endif
 }
@@ -416,8 +416,8 @@ bool SDPAOpt::sdpa_ocl_serves_op(const RuntimeParams& params, bool allow_scalar_
 #ifdef ENABLE_ONEDNN_FOR_GPU
     return dpas_lane_op_supported(params, allow_scalar_mask) && SDPAOclGenerator::supported(params);
 #else
-    UNUSED(params);
-    UNUSED(allow_scalar_mask);
+    (void)params;
+    (void)allow_scalar_mask;
     return false;
 #endif
 }
@@ -485,8 +485,8 @@ bool SDPAOpt::dpas_sdpa_op_supported(const RuntimeParams& params, bool allow_sca
     return is_output_rank_4d ||
            (cldnn::paged_attention::sdpa_ocl_plain_3d_ok(params.get_device_info()) && cldnn::paged_attention::sdpa_ocl_plain_3d_head_ok(K_head_size));
 #else
-    UNUSED(params);
-    UNUSED(allow_scalar_mask);
+    (void)params;
+    (void)allow_scalar_mask;
     return false;
 #endif
 }
