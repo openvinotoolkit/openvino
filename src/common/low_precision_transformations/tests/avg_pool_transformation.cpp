@@ -6,6 +6,15 @@
 
 #include "low_precision/avg_pool.hpp"
 #include "low_precision/max_pool.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/pass/manager.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include <memory>
 #include <string>
 #include "transformations/init_node_info.hpp"
@@ -101,6 +110,32 @@ TEST_P(AvgPoolTransformation, CompareFunctions) {
     ASSERT_TRUE(res.first) << res.second;
 
     ASSERT_TRUE(LayerTransformation::allNamesAreUnique(actualFunction)) << "Not all names are unique";
+}
+
+TEST(AvgPoolPaddingTransformation, PreservesDequantizationBeforeIncludedPadding) {
+    using ov::op::v0::Constant;
+    auto input = std::make_shared<ov::op::v0::Parameter>(element::u8, Shape{1, 8, 5, 5});
+    auto convert = std::make_shared<ov::op::v0::Convert>(input, element::f32);
+    auto shift = std::make_shared<ov::op::v1::Subtract>(convert, Constant::create(element::f32, Shape{}, {128.0f}));
+    auto scale = std::make_shared<ov::op::v1::Multiply>(shift, Constant::create(element::f32, Shape{}, {0.05f}));
+    auto pool = std::make_shared<ov::op::TypeRelaxed<ov::op::v1::AvgPool>>(
+        ov::element::TypeVector{element::f32},
+        ov::element::TypeVector{element::f32},
+        scale,
+        Strides{1, 1},
+        Shape{1, 1},
+        Shape{1, 1},
+        Shape{3, 3},
+        false);
+    auto model = std::make_shared<ov::Model>(OutputVector{pool}, ParameterVector{input});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::low_precision::AvgPoolTransformation>();
+    manager.run_passes(model);
+
+    const auto result = model->get_results().at(0);
+    EXPECT_EQ(result->input_value(0).get_node_shared_ptr(), pool);
+    EXPECT_EQ(pool->input_value(0).get_node_shared_ptr(), scale);
 }
 
 namespace testValues1 {
