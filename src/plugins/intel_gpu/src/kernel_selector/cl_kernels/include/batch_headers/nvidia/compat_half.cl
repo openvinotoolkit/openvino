@@ -5,8 +5,7 @@
 //
 // half support for the native NVIDIA OpenCL compiler, which enables cl_khr_fp16 but leaves most of the half built-ins
 // out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets, vloadN / vstoreN, prefetch, the
-// relational built-ins and the half atomics of cl_ext_float_atomics. The convert_* section also emulates Intel's
-// out-of-range float to integer conversion, which is not specific to half.
+// relational built-ins and the half atomics of cl_ext_float_atomics.
 //
 // Depends on:
 //     nvidia/compat_common.cl   cl_khr_fp16
@@ -228,8 +227,10 @@ OV_NV_H_SELECT(long)
 // Integer conversions
 // --------------------------------------------------------------------------------------------------------------------
 
-// No plain half overloads for char, uchar, short and ushort, scalar or vector: the out-of-range section below turns
-// those names into macros that take a half argument directly, so a function of the same name would never be called.
+static inline char   __attribute__((overloadable)) convert_char    (half x){return (char  )(float)(x);}
+static inline uchar  __attribute__((overloadable)) convert_uchar   (half x){return (uchar )(float)(x);}
+static inline short  __attribute__((overloadable)) convert_short   (half x){return (short )(float)(x);}
+static inline ushort __attribute__((overloadable)) convert_ushort  (half x){return (ushort)(float)(x);}
 static inline int    __attribute__((overloadable)) convert_int     (half x){return (int   )(float)(x);}
 static inline uint   __attribute__((overloadable)) convert_uint    (half x){return (uint  )(float)(x);}
 static inline long   __attribute__((overloadable)) convert_long    (half x){return (long  )(float)(x);}
@@ -259,11 +260,11 @@ OV_NV_CONV_INT_SFX(fn, type, _rte) OV_NV_CONV_INT_SFX(fn, type, _rtp) OV_NV_CONV
 #define OV_NV_CONV_INT_ALL(fn, type) \
 OV_NV_CONV_INT(fn, type) OV_NV_CONV_INT_ROUNDING(fn, type)
 // cl_kernel.h declares convert_<type>[_rte|_rtp|_sat_rte] for every source type except half, so each rounding family
-// is filled in for all eight integer destinations, and the plain family for the 32- and 64-bit ones (see above).
-OV_NV_CONV_INT_ROUNDING(convert_char,   char)
-OV_NV_CONV_INT_ROUNDING(convert_uchar,  uchar)
-OV_NV_CONV_INT_ROUNDING(convert_short,  short)
-OV_NV_CONV_INT_ROUNDING(convert_ushort, ushort)
+// and the plain family are filled in for all eight integer destinations.
+OV_NV_CONV_INT_ALL(convert_char,   char)
+OV_NV_CONV_INT_ALL(convert_uchar,  uchar)
+OV_NV_CONV_INT_ALL(convert_short,  short)
+OV_NV_CONV_INT_ALL(convert_ushort, ushort)
 OV_NV_CONV_INT_ALL(convert_int,    int)
 OV_NV_CONV_INT_ALL(convert_uint,   uint)
 OV_NV_CONV_INT_ALL(convert_long,   long)
@@ -274,64 +275,6 @@ OV_NV_CONV_INT_ALL(convert_ulong,  ulong)
 #undef OV_NV_CONV_INT_SFX
 #undef OV_NV_CONV_INT_ROUNDING
 #undef OV_NV_CONV_INT_ALL
-
-// --------------------------------------------------------------------------------------------------------------------
-// Out-of-range float to integer conversions
-// --------------------------------------------------------------------------------------------------------------------
-// convert_<type>() without _sat is undefined for values that do not fit. NVIDIA clamps (convert_char(4404.0f) is 127),
-// while Intel converts to the 32-bit integer of the destination's signedness and then truncates, and kernels are
-// written against that: char / short go through int and keep the low bits (convert_char(4404.0f) is 52), uchar /
-// ushort go through uint, where a negative float clamps to 0 (convert_uchar(-127.0f) is 0). In-range values and
-// integer sources are unaffected.
-// These have to be macros: cl_kernel.h declares the scalar forms non-static and defines the vector forms as macros.
-#undef convert_char
-#define convert_char(x) ((char)(int)(x))
-#undef convert_uchar
-#define convert_uchar(x) ((uchar)(uint)(x))
-#undef convert_short
-#define convert_short(x) ((short)(int)(x))
-#undef convert_ushort
-#define convert_ushort(x) ((ushort)(uint)(x))
-#undef convert_char2
-#define convert_char2(x) __builtin_convertvector(__builtin_convertvector((x), int2), char2)
-#undef convert_uchar2
-#define convert_uchar2(x) __builtin_convertvector(__builtin_convertvector((x), uint2), uchar2)
-#undef convert_short2
-#define convert_short2(x) __builtin_convertvector(__builtin_convertvector((x), int2), short2)
-#undef convert_ushort2
-#define convert_ushort2(x) __builtin_convertvector(__builtin_convertvector((x), uint2), ushort2)
-#undef convert_char3
-#define convert_char3(x) __builtin_convertvector(__builtin_convertvector((x), int3), char3)
-#undef convert_uchar3
-#define convert_uchar3(x) __builtin_convertvector(__builtin_convertvector((x), uint3), uchar3)
-#undef convert_short3
-#define convert_short3(x) __builtin_convertvector(__builtin_convertvector((x), int3), short3)
-#undef convert_ushort3
-#define convert_ushort3(x) __builtin_convertvector(__builtin_convertvector((x), uint3), ushort3)
-#undef convert_char4
-#define convert_char4(x) __builtin_convertvector(__builtin_convertvector((x), int4), char4)
-#undef convert_uchar4
-#define convert_uchar4(x) __builtin_convertvector(__builtin_convertvector((x), uint4), uchar4)
-#undef convert_short4
-#define convert_short4(x) __builtin_convertvector(__builtin_convertvector((x), int4), short4)
-#undef convert_ushort4
-#define convert_ushort4(x) __builtin_convertvector(__builtin_convertvector((x), uint4), ushort4)
-#undef convert_char8
-#define convert_char8(x) __builtin_convertvector(__builtin_convertvector((x), int8), char8)
-#undef convert_uchar8
-#define convert_uchar8(x) __builtin_convertvector(__builtin_convertvector((x), uint8), uchar8)
-#undef convert_short8
-#define convert_short8(x) __builtin_convertvector(__builtin_convertvector((x), int8), short8)
-#undef convert_ushort8
-#define convert_ushort8(x) __builtin_convertvector(__builtin_convertvector((x), uint8), ushort8)
-#undef convert_char16
-#define convert_char16(x) __builtin_convertvector(__builtin_convertvector((x), int16), char16)
-#undef convert_uchar16
-#define convert_uchar16(x) __builtin_convertvector(__builtin_convertvector((x), uint16), uchar16)
-#undef convert_short16
-#define convert_short16(x) __builtin_convertvector(__builtin_convertvector((x), int16), short16)
-#undef convert_ushort16
-#define convert_ushort16(x) __builtin_convertvector(__builtin_convertvector((x), uint16), ushort16)
 
 // --------------------------------------------------------------------------------------------------------------------
 // Reinterpretation (as_*)
