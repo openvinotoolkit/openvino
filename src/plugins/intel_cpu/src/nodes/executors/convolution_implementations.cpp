@@ -36,6 +36,9 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/jit/oc1_dot_convolution.hpp"
 #    include "nodes/executors/jit/u8_oc16_dot_convolution.hpp"
+#    if defined(OV_CPU_WITH_ACL)
+#        include "nodes/executors/jit/sparse_i8mm_convolution.hpp"
+#    endif
 #endif
 
 namespace ov::intel_cpu {
@@ -106,6 +109,10 @@ struct CreateOptimalConfigAclLowp {
 #if defined(OPENVINO_ARCH_ARM64)
 static const TypeMapping sdotConvTypeMapping{
     {{_any, _any, _any, _any}, {bypass(), bypass(), bypass(), bypass()}},
+};
+static const TypeMapping sparseI8mmConvTypeMapping{
+    {{_u8, _i8, _i32 | _dynamic, _u8}, {bypass(), bypass(), bypass(), bypass()}},
+    {{_u8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
 };
 static const LayoutConfig sdotConvNcspLayout{LayoutType::ncsp, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc};
 static const LayoutConfig sdotConvLayout{LayoutType::nspc, LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc};
@@ -299,6 +306,35 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
                     return std::make_shared<aarch64::Oc1DotConvolution>(attrs, memory, context);
                 }
                 return std::make_shared<aarch64::U8Oc16DotConvolution>(attrs, memory, context);
+            }
+            )
+        OV_CPU_INSTANCE_ACL(
+            "convolution_sparse_i8mm", ExecutorType::Jit, OperationType::Convolution,
+            [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+#if defined(OPENVINO_ARCH_ARM64)
+                VERIFY(MatchesMemoryFormatFilter(config.descs, sdotConvLayout,
+                                                 memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
+                VERIFY(aarch64::SparseI8mmConvolution::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                return true;
+#else
+                return false;
+#endif
+            },
+            [](const ConvConfig& config) -> std::optional<ConvConfig> {
+#if defined(OPENVINO_ARCH_ARM64)
+                return createOptimalConfigCommon(config, sparseI8mmConvTypeMapping, sdotConvLayout,
+                                                 dnnlConvolutionMappingNotation, /*requireDense=*/true);
+#else
+                return {};
+#endif
+            },
+            AcceptsAnyShape<ConvAttrs>,
+            [](const ConvAttrs& attrs, const MemoryArgs& memory, const ExecutorContext::CPtr& context) -> ExecutorPtr {
+#if defined(OPENVINO_ARCH_ARM64)
+                return std::make_shared<aarch64::SparseI8mmConvolution>(attrs, memory, context);
+#else
+                return nullptr;
+#endif
             }
             )
         OV_CPU_INSTANCE_ACL(

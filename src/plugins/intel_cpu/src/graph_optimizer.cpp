@@ -30,6 +30,9 @@
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/jit/oc1_dot_convolution.hpp"
+#    if defined(OV_CPU_WITH_ACL)
+#        include "nodes/executors/jit/sparse_i8mm_convolution.hpp"
+#    endif
 #endif
 
 #include "cpu_types.h"
@@ -1010,13 +1013,22 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
             const auto& inDims = conv->getInputShapeAtPort(0).getStaticDims();
             const auto& weiDims = conv->getInputShapeAtPort(1).getStaticDims();
             const auto& outDims = conv->getOutputShapeAtPort(0).getStaticDims();
-            supportsSdot = aarch64::Oc1DotConvolution::supportsGeometry(inDims,
-                                                                        weiDims,
-                                                                        outDims,
-                                                                        conv->getStride(),
-                                                                        conv->getDilation(),
-                                                                        conv->getPaddingL(),
-                                                                        conv->getPaddingR());
+            const bool isOc1 = aarch64::Oc1DotConvolution::supportsGeometry(inDims,
+                                                                            weiDims,
+                                                                            outDims,
+                                                                            conv->getStride(),
+                                                                            conv->getDilation(),
+                                                                            conv->getPaddingL(),
+                                                                            conv->getPaddingR());
+            bool isSparseF32 = false;
+#        if defined(OV_CPU_WITH_ACL)
+            isSparseF32 = conv->getStride() == std::vector<size_t>{1, 1} &&
+                          conv->getDilation() == std::vector<size_t>{0, 0} &&
+                          conv->getPaddingL() == std::vector<ptrdiff_t>{1, 1} &&
+                          conv->getPaddingR() == std::vector<ptrdiff_t>{1, 1} &&
+                          aarch64::SparseI8mmConvolution::supportsF32Geometry(inDims, weiDims, outDims);
+#        endif
+            supportsSdot = isOc1 || isSparseF32;
         }
 #    endif
         if (!supportsSdot && !supportsAcl(conv, dataParent)) {
