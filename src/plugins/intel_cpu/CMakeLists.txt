@@ -200,6 +200,15 @@ if(ENABLE_KLEIDIAI_FOR_CPU)
     target_link_libraries(${TARGET_NAME} PRIVATE kleidiai)
 endif()
 
+if(AARCH64 AND NOT MSVC)
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag("-march=armv8.2-a+i8mm" OV_CPU_COMPILER_SUPPORTS_ARMV82_I8MM)
+    if(OV_CPU_COMPILER_SUPPORTS_ARMV82_I8MM)
+        set_source_files_properties(${CPU_SRC_DIR}/nodes/executors/jit/sparse_i8mm_kernel.cpp
+                                    PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+i8mm")
+    endif()
+endif()
+
 if(RISCV64)
     # Set `XBYAK_RISCV_V=1` to compile Xbyak-code for RVV-related instructions
     target_compile_definitions(xbyak_riscv INTERFACE XBYAK_RISCV_V=1)

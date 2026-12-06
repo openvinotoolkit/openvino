@@ -45,6 +45,7 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
         const auto mul_out = block->get_anchor("multiply", pattern_map);
         const auto add_out = block->get_anchor("add", pattern_map);
         const auto activation_out = block->get_anchor("activation", pattern_map);
+        const auto prelu_out = block->get_anchor("prelu", pattern_map);
         const auto fq_out = block->get_anchor("fake_quantize", pattern_map);
         if (!gemm_out || !mul_out || !add_out || !fq_out) {
             return false;
@@ -58,7 +59,7 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
             return false;
         }
 
-        if (activation_out) {
+        if (activation_out || prelu_out) {
             return false;
         }
 
