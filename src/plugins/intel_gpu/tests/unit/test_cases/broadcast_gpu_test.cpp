@@ -2982,13 +2982,19 @@ TEST(broadcast_gpu_opt, bfyx_fp16_x_broadcast_x192_block_write_with_tail) {
 }
 
 // Rank-3 last-axis expand [M,N,1] -> [M,N,K] maps to bfyx as a Y-broadcast with X == 1 on both
-// sides. The opt kernel swaps Y/X and handles it as an X-broadcast when the row takes the block-write path.
+// sides. The opt kernel swaps Y/X and handles it as an X-broadcast only when rows >= compute units,
+// K >= 256 and the row byte-width is 4-byte aligned (block-write path).
 TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k256_block_write) {
     start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 256}, "broadcast_gpu_opt");
 }
 
-TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k129_block_write_with_tail) {
-    start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 129}, "broadcast_gpu_opt");
+TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k257_block_write_with_tail) {
+    start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 257}, "broadcast_gpu_opt");
+}
+
+// Block-write eligible but K < 256: the scalar tail dominates, so ref must be kept.
+TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k192_uses_ref) {
+    start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 192}, "broadcast_gpu_ref");
 }
 
 // After the Y/X swap the output X is below the opt kernel's minimum, so ref must be kept.
@@ -3002,8 +3008,8 @@ TEST(broadcast_gpu_opt, bfyx_fp16_last_axis_y_broadcast_k64_uses_ref) {
 }
 
 // An odd f16 row is not 4-byte aligned, so it would miss the block-write path; ref must be kept.
-TEST(broadcast_gpu_opt, bfyx_fp16_last_axis_y_broadcast_k129_unaligned_uses_ref) {
-    start_x_broadcast_test<ov::float16>(data_types::f16, {32, 64, 1}, {32, 64, 129}, "broadcast_gpu_ref");
+TEST(broadcast_gpu_opt, bfyx_fp16_last_axis_y_broadcast_k257_unaligned_uses_ref) {
+    start_x_broadcast_test<ov::float16>(data_types::f16, {32, 64, 1}, {32, 64, 257}, "broadcast_gpu_ref");
 }
 
 // Too few rows to fill the device with one work-group per row, so ref must be kept.

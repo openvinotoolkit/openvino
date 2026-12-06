@@ -15,6 +15,7 @@ static constexpr size_t kOptVecSize = 8;
 static constexpr size_t kMinXForOpt = 32;
 static constexpr size_t kBatchRepeatInputBytesThreshold = 16 * 1024;
 static constexpr size_t kWIsPerRow = 32;
+static constexpr size_t kMinRowLenForYXSwap = 256;
 
 ParamsKey BroadcastKernelOpt::GetSupportedKey() const {
     ParamsKey k;
@@ -91,10 +92,8 @@ OptChoices PickStaticChoices(const broadcast_params& p) {
 // Y-broadcast, which the ref kernel writes element by element. With no padding this is memory-equivalent
 // to the X-broadcast splat once Y and X are swapped, so it can take the vectorized splat path.
 // The splat path runs one work-group per row, while the ref kernel spreads the long Y axis over many
-// work-items, so the swap is only taken when there are enough rows to occupy every compute unit.
-// Rows that miss the block-write path (short or not 4-byte aligned) are also faster on the ref kernel.
-broadcast_params SwapYXForSplat(const broadcast_params& p);
-
+// work-items, so the swap is only taken when there are enough rows to occupy every compute unit, and
+// when each row is long and 4-byte aligned enough to stay on the block-write path; otherwise ref is faster.
 bool IsSwappableYSplat(const broadcast_params& p) {
     if (p.has_dynamic_tensors() || p.is_explicit_mode) {
         return false;
@@ -107,11 +106,13 @@ bool IsSwappableYSplat(const broadcast_params& p) {
     if (!is_unpadded_bfyx(input) || !is_unpadded_bfyx(output)) {
         return false;
     }
-    const size_t num_rows = output.Batch().v * output.Feature().v;
-    if (input.X().v != 1 || output.X().v != 1 || input.Y().v != 1 || output.Y().v <= 1 || num_rows < p.engineInfo.computeUnitsCount) {
+    if (input.X().v != 1 || output.X().v != 1 || input.Y().v != 1) {
         return false;
     }
-    return PickStaticChoices(SwapYXForSplat(p)).x_broadcast_block_write;
+    const size_t num_rows = output.Batch().v * output.Feature().v;
+    const size_t row_len = output.Y().v;
+    const bool row_4byte_aligned = (row_len * BytesPerElement(output.GetDType())) % 4 == 0;
+    return num_rows >= p.engineInfo.computeUnitsCount && row_len >= kMinRowLenForYXSwap && row_4byte_aligned;
 }
 
 // The swapped params have output Y == 1, so they never match IsSwappableYSplat again.
