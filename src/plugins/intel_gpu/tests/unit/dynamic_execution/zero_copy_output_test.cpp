@@ -14,6 +14,8 @@
 #include "intel_gpu/plugin/output_memory_block.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/reference/matmul.hpp"
 #include "openvino/runtime/core.hpp"
@@ -720,4 +722,75 @@ TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only) {
 
 TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only_caller_usm_host) {
     run_infer_request(true);
+}
+
+// ===================================================================
+// A port that is bound to a plugin-owned output memory block but whose network output is not written into the block in the current round
+// (selective_ssm re-points output 1 to its recurrent-state input when the sequence is empty).
+//
+//   5 inputs + state ---> SelectiveSSM ---> output 0 (Result)
+//                                      \--> output 1 (Result)
+//
+// The block of output 1 only ever grew to the small state of the first round. When the state is large and the sequence is empty, the output
+// tensor must not be backed by that block: it would claim more bytes than the block owns, the copy would overflow the block and reading the
+// tensor would run past the mapping.
+// ===================================================================
+class ZeroCopyAliasedPortTest : public ZeroCopyOutputTestBase {
+protected:
+    struct ssm_case {
+        size_t batch, seq_len, num_heads, num_groups, head_dim, state_size;
+    };
+
+    static std::vector<float> values(size_t count, float scale, float shift = 0.f) {
+        std::vector<float> v(count);
+        for (size_t i = 0; i < count; i++)
+            v[i] = (static_cast<int32_t>(i % 11) - 5) * scale + shift;
+        return v;
+    }
+
+    static ov::Tensor tensor(const ov::Shape& shape, const std::vector<float>& v) {
+        ov::Tensor t(ov::element::f32, shape);
+        std::copy(v.begin(), v.end(), t.data<float>());
+        return t;
+    }
+
+    void run(const std::vector<ssm_case>& cases) {
+        const auto P = [](const ov::PartialShape& shape) {
+            return std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        };
+        auto A = P({-1}), dt = P({-1, -1, -1}), B = P({-1, -1, -1, -1}), x = P({-1, -1, -1, -1}), C = P({-1, -1, -1, -1}), st = P({-1, -1, -1, -1});
+        auto ssm = std::make_shared<ov::op::internal::SelectiveSSM>(A, dt, B, x, C, st);
+        auto model = std::make_shared<ov::Model>(
+            ov::ResultVector{std::make_shared<ov::op::v0::Result>(ssm->output(0)), std::make_shared<ov::op::v0::Result>(ssm->output(1))},
+            ov::ParameterVector{A, dt, B, x, C, st});
+
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        for (const auto& c : cases) {
+            SCOPED_TRACE("seq_len=" + std::to_string(c.seq_len) + " state_size=" + std::to_string(c.state_size));
+            const auto state = values(c.batch * c.num_heads * c.head_dim * c.state_size, 0.008f);
+            request.set_input_tensor(0, tensor({c.num_heads}, values(c.num_heads, -0.03f, -0.25f)));
+            request.set_input_tensor(1, tensor({c.batch, c.seq_len, c.num_heads}, values(c.batch * c.seq_len * c.num_heads, 0.007f, 0.08f)));
+            request.set_input_tensor(2, tensor({c.batch, c.seq_len, c.num_groups, c.state_size}, values(c.batch * c.seq_len * c.num_groups * c.state_size, 0.01f)));
+            request.set_input_tensor(3, tensor({c.batch, c.seq_len, c.num_heads, c.head_dim}, values(c.batch * c.seq_len * c.num_heads * c.head_dim, 0.015f)));
+            request.set_input_tensor(4, tensor({c.batch, c.seq_len, c.num_groups, c.state_size}, values(c.batch * c.seq_len * c.num_groups * c.state_size, 0.012f)));
+            request.set_input_tensor(5, tensor({c.batch, c.num_heads, c.head_dim, c.state_size}, state));
+            OV_ASSERT_NO_THROW(request.infer());
+
+            auto out1 = request.get_output_tensor(1);
+            ASSERT_EQ(out1.get_shape(), (ov::Shape{c.batch, c.num_heads, c.head_dim, c.state_size}));
+            ASSERT_EQ(out1.get_byte_size(), state.size() * sizeof(float));
+            if (c.seq_len == 0) {
+                // an empty sequence leaves the state unchanged; touching every element also walks to the end of the tensor's backing memory
+                const auto* data = out1.data<const float>();
+                for (size_t i = 0; i < state.size(); i++)
+                    ASSERT_EQ(data[i], state[i]) << "index=" << i;
+            }
+        }
+    }
+};
+
+TEST_F(ZeroCopyAliasedPortTest, selective_ssm_empty_sequence_large_state_after_small_state) {
+    // 480 B state first (the block stays far below a page), then a 128 KiB state with an empty sequence, then small again
+    run({{2, 3, 4, 2, 3, 5}, {1, 0, 1, 1, 1, 32 * 1024 + 1}, {2, 3, 4, 2, 3, 5}});
 }

@@ -658,9 +658,15 @@ void SyncInferRequest::wait() {
                 // Zero-copy path: if we have an OutputMemoryBlock for this output,
                 // the block already owns the memory that the GPU wrote into.
                 // Update the USMHostTensor's backing memory to point to the block's buffer.
+                //
+                // The block may only back the tensor when the network output really lives in it. A port can be bound to the block and still not
+                // write to it in this round: e.g. selective_ssm with an empty sequence re-points output 1 to its recurrent-state input, so the
+                // block keeps its previous (possibly much smaller) capacity. Backing the tensor with it would make the tensor claim more bytes
+                // than the block owns (out-of-bounds read, and the copy below would overflow it), so such a round takes the generic path.
                 auto block_it = m_output_memory_blocks.find(port_idx);
-                if (block_it != m_output_memory_blocks.end() && block_it->second->memory() && usm_host_tensor &&
-                    output_tensor_wrapper.owner == TensorOwner::PLUGIN) {
+                if (block_it != m_output_memory_blocks.end() && block_it->second->memory() && usm_host_tensor && output_memory &&
+                    output_tensor_wrapper.owner == TensorOwner::PLUGIN &&
+                    m_graph->get_engine().is_the_same_buffer(*output_memory, *block_it->second->memory())) {
                     auto block_mem = block_it->second->memory();
                     auto* impl = usm_host_tensor->get_impl().get();
                     // Update the backing memory to match the block's current buffer and actual data size
