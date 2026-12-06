@@ -346,7 +346,14 @@ protected:
         // Add(m, Add(m, residual)) -> FakeQuantize with m = Multiply(const): the search reaches the outer Add first
         // through its input from m, whose other input, the inner Add, carries no dequantization.
         ReconvergingAddFakeQuantize,
+        // Concat(quantized input) -> FakeQuantize, where the Concat also feeds a Result: MoveFakeQuantize doesn't move
+        // the FakeQuantize above the Concat, but ConcatTransformation moves the dequantization below it.
+        SharedConcatFakeQuantize,
         // For the following consumers, the dequantization stays above the split.
+        // As SharedConcatFakeQuantize with an unquantized input: ConcatTransformation doesn't transform the Concat.
+        SharedConcatUnquantizedFakeQuantize,
+        // As SharedConcatFakeQuantize with a Multiply(const) input: a dequantization, but not of low precision data.
+        SharedConcatScaledFakeQuantize,
         // Multiply(unquantized activation) -> FakeQuantize: LPT can't carry the dequantization through the Multiply,
         // as through the gate Multiply behind a fused gate_up MatMul.
         UnquantizedMultiplyFakeQuantize,
@@ -400,6 +407,8 @@ protected:
             ++current_shape[concat_axis];
         }
 
+        // The second consumer of the shared Concat, if any.
+        std::shared_ptr<ov::op::v0::Result> concat_result;
         if (consumer == Consumer::MatMul) {
             auto weights = ov::op::v0::Constant::create(type, ov::Shape{current_shape[1], 16}, {0.5f});
             auto weights_fq = ov::test::utils::make_fake_quantize(weights, type, 256ul, {}, {-1.0f}, {127.0f / 128}, {-1.0f}, {127.0f / 128});
@@ -472,6 +481,20 @@ protected:
                 auto reshape = std::make_shared<ov::op::v1::Reshape>(add, target_shape, true);
                 reshape->set_friendly_name("branch0_reshape");
                 branch0 = reshape->output(0);
+            } else if (consumer == Consumer::SharedConcatFakeQuantize || consumer == Consumer::SharedConcatUnquantizedFakeQuantize ||
+                       consumer == Consumer::SharedConcatScaledFakeQuantize) {
+                auto other = consumer == Consumer::SharedConcatFakeQuantize ? make_quantized_input(current_shape, "concat_data", parameters)
+                                                                            : make_input(current_shape, "concat_data", parameters);
+                if (consumer == Consumer::SharedConcatScaledFakeQuantize) {
+                    // 2, as 1 could be eliminated: the products stay on the 1/128 grid, or the FakeQuantize clamps them.
+                    auto scale = ov::op::v0::Constant::create(type, ov::Shape{}, {2.0f});
+                    other = std::make_shared<ov::op::v1::Multiply>(other, scale);
+                    other->set_friendly_name("concat_data_multiply");
+                }
+                auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{branch0, other}, 1);
+                concat->set_friendly_name("shared_concat");
+                concat_result = std::make_shared<ov::op::v0::Result>(concat);
+                branch0 = concat->output(0);
             }
             // The grid of the quantized inputs: data on the 1/128 grid stays on it or is clamped, so the
             // requantization never rounds and the comparison with the reference is exact.
@@ -491,7 +514,11 @@ protected:
         branch1->set_friendly_name("branch1_add");
         auto result0 = std::make_shared<ov::op::v0::Result>(branch0);
         auto result1 = std::make_shared<ov::op::v0::Result>(branch1);
-        function = std::make_shared<ov::Model>(ov::ResultVector{result0, result1}, parameters, "PreventF32DequantizeSplit");
+        ov::ResultVector results{result0, result1};
+        if (concat_result) {
+            results.push_back(concat_result);
+        }
+        function = std::make_shared<ov::Model>(results, parameters, "PreventF32DequantizeSplit");
     }
 
     void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
@@ -606,6 +633,27 @@ protected:
                 EXPECT_EQ(readers, (std::vector<std::string>{inner_add->get_friendly_name(), requantizations.front()->get_friendly_name()}));
             }
         }
+
+        if (consumer == Consumer::SharedConcatFakeQuantize) {
+            // ConcatTransformation moves the dequantization of the split output below the Concat: the Concat reads the
+            // split output in u8, and the node that runs branch0_fq reads the Concat in u8. An eltwise behind the Concat
+            // dequantizes its own Result.
+            const auto concat = find_runtime_node(runtime_model, "Concat");
+            ASSERT_NE(concat, nullptr);
+            const auto concat_inputs = concat->input_values();
+            const auto split_output = std::find_if(concat_inputs.begin(), concat_inputs.end(), reads_split);
+            ASSERT_NE(split_output, concat_inputs.end());
+            EXPECT_EQ(split_output->get_element_type(), ov::element::u8);
+            std::vector<ov::element::Type> requantization_inputs;
+            for (const auto& node : find_runtime_nodes(runtime_model, "", "branch0_fq")) {
+                for (const auto& input : node->input_values()) {
+                    if (input.get_node() == concat.get()) {
+                        requantization_inputs.push_back(input.get_element_type());
+                    }
+                }
+            }
+            EXPECT_EQ(requantization_inputs, std::vector<ov::element::Type>{ov::element::u8});
+        }
     }
 
 private:
@@ -677,6 +725,39 @@ protected:
 };
 
 TEST_F(PreventF32DequantizeVariadicSplitWithReconvergingAddFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithReconvergingAddFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithSharedConcatFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::SharedConcatFakeQuantize, 0, ov::element::u8);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithSharedConcatFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithSharedConcatFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithSharedConcatUnquantizedFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::SharedConcatUnquantizedFakeQuantize, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithSharedConcatUnquantizedFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithSharedConcatUnquantizedFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithSharedConcatScaledFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::SharedConcatScaledFakeQuantize, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithSharedConcatScaledFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithSharedConcatScaledFakeQuantize) {
     run();
 }
 
