@@ -2265,7 +2265,7 @@ KERNEL(sdpa_opt)(
 
 #ifdef HAS_ALIBI
                         const int alibi_val = (1 - SOURCE_SEQ_LEN) + seq_len + i;
-                        qk_acc[i] += alibi_slopes[num_heads_dim] * alibi_val;
+                        qk_acc[i] += TO_QK_ACC_TYPE(alibi_slopes[num_heads_dim]) * (QK_ACC_TYPE)alibi_val;
 #endif
 
                         // Also turns the NaN mask of keys past the sequence end into the minimum.
