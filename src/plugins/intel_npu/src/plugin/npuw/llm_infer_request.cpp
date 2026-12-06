@@ -10,6 +10,8 @@
 #include <limits>
 #include <regex>
 
+#include "host_flash_attention.hpp"
+#include "host_mask_tensor.hpp"
 #include "infer_request_utils.hpp"
 #include "kv_cache_sliding_window_manager.hpp"
 #include "llm_block_kvcache_strategy.hpp"
@@ -606,6 +608,33 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
             auto res = m_prefill_out_ports.emplace(name, output_port);
             OPENVINO_ASSERT(res.second, "Duplicate prefill output tensor name across ports: ", name);
         }
+    }
+
+    bool host_row_initialized = false;
+    for (const auto& input_port : m_prefill_request->get_compiled_model()->inputs()) {
+        const auto dtype = input_port.get_element_type();
+        const auto name = std::string(NPUW_HFA_HOST_MASK_INPUT) + "_" + dtype.get_type_name();
+        if (!input_port.get_names().count(name)) {
+            continue;
+        }
+        const auto& shape = input_port.get_shape();
+        OPENVINO_ASSERT(shape.size() == 4 && shape == ov::Shape({1, 1, 1, shape.back()}),
+                        "NPUW_ATTN_HFA_HOST_MASK: invalid host mask input shape");
+        const auto row = m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::attention_mask));
+        if (!host_row_initialized) {
+            ov::npuw::util::fill_tensor_bytes(row, 0u);
+            host_row_initialized = true;
+        }
+        auto tensor = std::make_shared<runtime::host_flash_attention::HostMaskTensor>(
+            dtype,
+            shape.back(),
+            [row]() {
+                return row;
+            },
+            [this]() {
+                return m_prefill_base_request->get_history_size();
+            });
+        m_prefill_request->set_tensor(input_port, {tensor, {}});
     }
 
     // NOTE: Granite-4.0-h-micro uses no Positional Encoding, it doesn't need it because

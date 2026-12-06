@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <regex>
 
-#include "../../host_flash_attention.hpp"
 #include "../../logging.hpp"
 #include "../../npuw_transformations/detect_causal_mask.hpp"
 #include "../online/group.hpp"     // online::Group
@@ -90,31 +89,6 @@ namespace attn {
 
 namespace opp = ov::pass::pattern;
 
-namespace {
-// NPUW_ATTN_HFA_HOST_MASK: the mask of a host-mask consumer is a private Convert(Reshape(attention_mask)) chain
-// (see unshare_hfa_host_mask). Keep it in the attention block, so that all such blocks stay identical.
-void isolate_host_mask_chain(const std::shared_ptr<ov::Node>& consumer,
-                             size_t mask_port,
-                             const ov::npuw::online::detail::OVNodeToGroupMapPtr& node_to_gptr,
-                             const std::string& isol_tag) {
-    const auto it = consumer->get_rt_info().find(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY);
-    if (it == consumer->get_rt_info().end() || !it->second.as<bool>() || consumer->get_input_size() <= mask_port) {
-        return;
-    }
-    auto convert = ov::as_type_ptr<ov::op::v0::Convert>(consumer->get_input_node_shared_ptr(mask_port));
-    auto reshape = convert ? ov::as_type_ptr<ov::op::v1::Reshape>(convert->get_input_node_shared_ptr(0)) : nullptr;
-    if (!reshape || !ov::is_type<ov::op::v0::Parameter>(reshape->get_input_node_shared_ptr(0)) ||
-        convert->output(0).get_target_inputs().size() != 1 || reshape->output(0).get_target_inputs().size() != 1) {
-        return;
-    }
-    for (const auto& node : {std::shared_ptr<ov::Node>(convert), std::shared_ptr<ov::Node>(reshape)}) {
-        if (auto group = node_to_gptr->find(node); group != node_to_gptr->end()) {
-            group->second->isolate(isol_tag);
-        }
-    }
-}
-}  // namespace
-
 SDPA::SDPA(const std::shared_ptr<ov::npuw::online::Snapshot>& snapshot, const std::string& isol_tag) {
     auto past_k_in = opp::wrap_type<ov::op::v0::Parameter>();
     // Optional beam-search gather: Parameter → Gather(beam_idx) → ... (stateless LLM models)
@@ -171,7 +145,6 @@ SDPA::SDPA(const std::shared_ptr<ov::npuw::online::Snapshot>& snapshot, const st
                 }
             }
         }
-        isolate_host_mask_chain(node_to_output.at(sdpa).get_node_shared_ptr(), 3, node_to_gptr, isol_tag);
         return false;  // root hasn't changed
     };
     register_matcher(std::make_shared<opp::Matcher>(reshape, "TagSDPA"), std::move(callback));
@@ -310,7 +283,6 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
         isolate_matched(matmul2);
         isolate_matched(transpose);
         isolate_matched(reshape3);
-        isolate_host_mask_chain(node_to_output.at(add).get_node_shared_ptr(), 1, node_to_gptr, isol_tag);
 
         return false;  // root hasn't changed
     };

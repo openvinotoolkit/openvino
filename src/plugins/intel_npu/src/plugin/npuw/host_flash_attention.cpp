@@ -9,8 +9,6 @@
 
 #include "host_flash_attention.hpp"
 
-#include <set>
-
 #include "host_mask_templates.hpp"
 #include "intel_npu/ops/flash_attention_tile.hpp"
 #include "logging.hpp"
@@ -45,44 +43,6 @@ bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
-bool unshare_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
-    bool changed = false;
-    std::set<ov::Node*> claimed;
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto it = node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
-        if (it == node->get_rt_info().end() || !it->second.as<bool>()) {
-            continue;
-        }
-        for (auto& input : node->inputs()) {
-            auto convert = ov::as_type_ptr<ov::op::v0::Convert>(input.get_source_output().get_node_shared_ptr());
-            auto reshape =
-                convert ? ov::as_type_ptr<ov::op::v1::Reshape>(convert->get_input_node_shared_ptr(0)) : nullptr;
-            auto row =
-                reshape ? ov::as_type_ptr<ov::op::v0::Parameter>(reshape->get_input_node_shared_ptr(0)) : nullptr;
-            auto pattern =
-                reshape ? ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1)) : nullptr;
-            if (!row || !pattern ||
-                !(row->output(0).get_names().count("attention_mask") || row->get_friendly_name() == "attention_mask")) {
-                continue;
-            }
-            const bool shared =
-                convert->output(0).get_target_inputs().size() > 1 || reshape->output(0).get_target_inputs().size() > 1;
-            if (!shared || claimed.insert(convert.get()).second) {
-                continue;
-            }
-            auto own = std::make_shared<ov::op::v1::Reshape>(row,
-                                                             std::make_shared<ov::op::v0::Constant>(*pattern),
-                                                             reshape->get_special_zero());
-            input.replace_source_output(std::make_shared<ov::op::v0::Convert>(own, convert->get_destination_type()));
-            changed = true;
-        }
-    }
-    if (changed) {
-        model->validate_nodes_and_infer_types();
-    }
-    return changed;
-}
-
 bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors) {
     if (!enabled || !optimize_v_tensors) {
         return false;
@@ -96,8 +56,7 @@ bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled
     }
     const auto shape = row && row->get_partial_shape().is_static() ? row->get_shape() : ov::Shape{};
     const bool valid_row = shape.size() == 2 && shape[0] == 1;
-    std::shared_ptr<ov::Node> reshaped;
-    std::map<ov::element::Type, std::shared_ptr<ov::Node>> converted;
+    std::map<ov::element::Type, std::shared_ptr<ov::op::v0::Parameter>> masks;
     size_t seen = 0, replaced = 0, no_annotation = 0, narrow_window = 0, extra_semantics = 0, non_float = 0,
            invalid_row = 0, causal_attribute = 0, window_margin = 0, ineligible = 0;
     for (const auto& node : model->get_ordered_ops()) {
@@ -141,16 +100,23 @@ bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled
             ++extra_semantics;
             continue;
         }
-        if (!reshaped) {
-            auto pattern = ov::op::v0::Constant::create<int64_t>(ov::element::i64,
-                                                                 ov::Shape{4},
-                                                                 {1, 1, 1, static_cast<int64_t>(shape[1])});
-            reshaped = std::make_shared<ov::op::v1::Reshape>(row, pattern, false);
-        }
         const auto dtype = sdpa->get_input_element_type(3);
-        auto& mask = converted[dtype];
+        auto& mask = masks[dtype];
         if (!mask) {
-            mask = std::make_shared<ov::op::v0::Convert>(reshaped, dtype);
+            const auto name = std::string(NPUW_HFA_HOST_MASK_INPUT) + "_" + dtype.get_type_name();
+            for (const auto& param : model->get_parameters()) {
+                if (param->output(0).get_names().count(name) && param->get_element_type() == dtype &&
+                    param->get_partial_shape().is_static() && param->get_shape() == ov::Shape{1, 1, 1, shape[1]}) {
+                    mask = param;
+                    break;
+                }
+            }
+            if (!mask) {
+                mask = std::make_shared<ov::op::v0::Parameter>(dtype, ov::Shape{1, 1, 1, shape[1]});
+                mask->set_friendly_name(name);
+                mask->output(0).get_tensor().set_names({name});
+                model->add_parameters({mask});
+            }
         }
         sdpa->input(3).replace_source_output(mask);
         sdpa->set_causal(false);
@@ -1011,17 +977,6 @@ static std::shared_ptr<ov::Node> skip_convert_nodes(const std::shared_ptr<ov::No
     return current;
 }
 
-static std::shared_ptr<ov::op::v0::Parameter> find_host_mask_parameter(const std::shared_ptr<ov::Node>& add) {
-    auto node = add->get_input_node_shared_ptr(1);
-    while (!ov::is_type<ov::op::v0::Parameter>(node)) {
-        if (!ov::is_type<ov::op::v0::Convert>(node) && !ov::is_type<ov::op::v1::Reshape>(node)) {
-            return nullptr;
-        }
-        node = node->get_input_node_shared_ptr(0);
-    }
-    return ov::as_type_ptr<ov::op::v0::Parameter>(node);
-}
-
 // ============================================================================
 // Pattern: dequantization of an int8-compressed past KV block
 // ============================================================================
@@ -1194,12 +1149,6 @@ static bool build_sdpa_param_mapping(HostFlashAttention& hfa,
     if (auto add_param = extract_param(pattern_nodes.add_node->get_input_node_shared_ptr(1))) {
         hfa._attention_mask_param_idx = model->get_parameter_index(add_param);
     }
-    if (hfa._host_mask) {
-        auto param = find_host_mask_parameter(pattern_nodes.add_node);
-        OPENVINO_ASSERT(param, "NPUW_ATTN_HFA_HOST_MASK: cannot find attention_mask parameter");
-        hfa._attention_mask_param_idx = model->get_parameter_index(param);
-    }
-
     LOG_INFO("Built SDPA input mapping: query="
              << hfa._query_param_idx << ", present_key=" << hfa._present_key_param_idx
              << ", present_value=" << hfa._present_value_param_idx << ", mask=" << hfa._attention_mask_param_idx);
@@ -1478,14 +1427,12 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
 
     const auto flag = pattern_nodes.add_node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
     const bool host_mask = flag != pattern_nodes.add_node->get_rt_info().end() && flag->second.as<bool>();
-    auto mask_param = host_mask ? find_host_mask_parameter(pattern_nodes.add_node)
-                                : ov::npuw::util::find_mask_parameter(pattern_nodes.add_node);
+    auto mask_param = ov::npuw::util::find_mask_parameter(pattern_nodes.add_node);
     if (!mask_param) {
         LOG_WARN("Could not find mask parameter in model");
         return std::nullopt;
     }
-    auto mask_dtype =
-        host_mask ? pattern_nodes.add_node->get_input_element_type(1) : mask_param->get_output_element_type(0);
+    auto mask_dtype = mask_param->get_output_element_type(0);
     if (host_mask) {
         const auto& rt = pattern_nodes.add_node->get_rt_info();
         const auto kind = rt.find(NPUW_SDPA_MASK_RT_KEY);
@@ -1990,157 +1937,11 @@ namespace host_flash_attention {
 
 namespace {
 
-template <typename T>
-bool host_column_visible_typed(const ov::ITensor& row, size_t column) {
-    const auto value = row.data<const T>()[column];
-    OPENVINO_ASSERT(value == T(0) || value == T(1),
-                    "NPUW_ATTN_HFA_HOST_MASK requires a binary attention_mask row; disable the option with "
-                    "NPUW_ATTN_HFA_HOST_MASK=NO");
-    return value == T(1);
-}
-
-bool host_column_visible(const ov::ITensor& row, size_t column) {
-    const auto dtype = row.get_element_type();
-    if (dtype == ov::element::i64)
-        return host_column_visible_typed<int64_t>(row, column);
-    if (dtype == ov::element::i32)
-        return host_column_visible_typed<int32_t>(row, column);
-    if (dtype == ov::element::f16)
-        return host_column_visible_typed<ov::float16>(row, column);
-    if (dtype == ov::element::bf16)
-        return host_column_visible_typed<ov::bfloat16>(row, column);
-    if (dtype == ov::element::f32)
-        return host_column_visible_typed<float>(row, column);
-    if (dtype == ov::element::f64)
-        return host_column_visible_typed<double>(row, column);
-    OPENVINO_THROW("NPUW_ATTN_HFA_HOST_MASK: unsupported row dtype ",
-                   dtype,
-                   "; disable the option with NPUW_ATTN_HFA_HOST_MASK=NO");
-}
-
-void validate_host_row_shape(const ov::ITensor& row) {
-    const auto& shape = row.get_shape();
-    OPENVINO_ASSERT(row.is_continuous() && (shape.size() == 2 || shape.size() == 4) && shape.back() == row.get_size(),
-                    "NPUW_ATTN_HFA_HOST_MASK requires a single contiguous attention_mask row; disable the option with "
-                    "NPUW_ATTN_HFA_HOST_MASK=NO");
-}
-
-std::pair<size_t, size_t> host_visible_columns(const HostMaskTileKey& key, size_t row) {
-    const auto position = key.query_size - key.rows + row;
-    if (key.final && !key.past_has_visible_column && key.begin > position) {
-        return {0, key.columns};
-    }
-    return {key.begin, key.final ? std::max(key.begin, std::min(key.end, position + 1)) : key.end};
-}
-
-constexpr float host_mask_hidden_value = -65504.0f;
-
-template <typename T>
-void fill_host_mask_tile_typed(const HostMaskTileKey& key, T* data, const HostMaskTileKey* previous) {
-    for (size_t r = 0; r < key.rows; ++r) {
-        const auto visible = host_visible_columns(key, r);
-        auto* row = data + r * key.columns;
-        if (!previous) {
-            std::fill(row, row + visible.first, T(host_mask_hidden_value));
-            std::fill(row + visible.first, row + visible.second, T(0));
-            std::fill(row + visible.second, row + key.columns, T(host_mask_hidden_value));
-            continue;
-        }
-        const auto old_visible = host_visible_columns(*previous, r);
-        auto fill_difference = [&](const auto& range, const auto& other, T value) {
-            std::fill(row + range.first, row + std::clamp(other.first, range.first, range.second), value);
-            std::fill(row + std::clamp(other.second, range.first, range.second), row + range.second, value);
-        };
-        fill_difference(old_visible, visible, T(host_mask_hidden_value));
-        fill_difference(visible, old_visible, T(0));
-    }
-}
-
-void update_host_mask_tile(const HostMaskTileKey& key,
-                           const ov::SoPtr<ov::ITensor>& tile,
-                           const HostMaskTileKey* previous) {
-    OPENVINO_ASSERT(key.rows > 0 && key.rows <= key.query_size && key.begin <= key.end && key.end <= key.columns &&
-                        (!key.final || key.columns == key.query_size) && tile && tile->is_continuous() &&
-                        tile->get_element_type() == key.dtype &&
-                        tile->get_shape() == ov::Shape({1, 1, key.rows, key.columns}),
-                    "NPUW_ATTN_HFA_HOST_MASK: invalid mask tile");
-    if (key.dtype == ov::element::f16) {
-        fill_host_mask_tile_typed(key, tile->data<ov::float16>(), previous);
-    } else if (key.dtype == ov::element::f32) {
-        fill_host_mask_tile_typed(key, tile->data<float>(), previous);
-    } else if (key.dtype == ov::element::bf16) {
-        fill_host_mask_tile_typed(key, tile->data<ov::bfloat16>(), previous);
-    } else if (key.dtype == ov::element::f64) {
-        fill_host_mask_tile_typed(key, tile->data<double>(), previous);
-    } else {
-        OPENVINO_THROW("NPUW_ATTN_HFA_HOST_MASK: unsupported tile dtype ", key.dtype);
-    }
-}
-
 int64_t round_up_history_length(int64_t history_length, std::size_t original_query_length) {
     return ((history_length + original_query_length - 1) / original_query_length) * original_query_length;
 }
 
 }  // namespace
-
-bool HostMaskTileKey::operator==(const HostMaskTileKey& other) const {
-    return dtype == other.dtype && query_size == other.query_size && rows == other.rows && columns == other.columns &&
-           final == other.final && begin == other.begin && end == other.end &&
-           past_has_visible_column == other.past_has_visible_column;
-}
-
-HostMaskTileKey make_host_mask_tile_key(size_t history,
-                                        size_t offset,
-                                        size_t tile_length,
-                                        size_t query_size,
-                                        size_t rows,
-                                        const ov::element::Type& dtype) {
-    OPENVINO_ASSERT(tile_length > 0 && rows > 0 && rows <= query_size,
-                    "NPUW_ATTN_HFA_HOST_MASK: invalid tile coordinates");
-    const size_t visible = offset < history ? std::min(tile_length, history - offset) : 0;
-    return {dtype, query_size, rows, tile_length, false, 0, visible, history > 0};
-}
-
-HostMaskTileKey make_host_mask_tile_key(const ov::ITensor& row,
-                                        size_t query_size,
-                                        size_t rows,
-                                        const ov::element::Type& dtype,
-                                        bool past_has_visible_column) {
-    validate_host_row_shape(row);
-    OPENVINO_ASSERT(query_size <= row.get_size() && rows > 0 && rows <= query_size,
-                    "NPUW_ATTN_HFA_HOST_MASK: invalid final tile coordinates; disable the option with "
-                    "NPUW_ATTN_HFA_HOST_MASK=NO");
-    size_t padding = 0;
-    bool seen_visible = false;
-    for (size_t c = row.get_size() - query_size; c < row.get_size(); ++c) {
-        const bool visible = host_column_visible(row, c);
-        OPENVINO_ASSERT(!seen_visible || visible,
-                        "NPUW_ATTN_HFA_HOST_MASK requires left padding in the current chunk; disable the option with "
-                        "NPUW_ATTN_HFA_HOST_MASK=NO");
-        seen_visible |= visible;
-        padding += !visible;
-    }
-    return {dtype, query_size, rows, query_size, true, padding, query_size, past_has_visible_column};
-}
-
-void fill_host_mask_tile(const HostMaskTileKey& key, const ov::SoPtr<ov::ITensor>& tile) {
-    update_host_mask_tile(key, tile, nullptr);
-}
-
-ov::SoPtr<ov::ITensor> HFARuntimeContext::get_host_mask_tile(const HostMaskTileKey& key) {
-    auto& previous = key.final ? m_final_host_mask_key : m_masked_host_mask_key;
-    auto tile = key.final ? get_final_mask_tile_buffer() : get_masked_mask_tile_buffer();
-    if (!previous || !(*previous == key)) {
-        if (previous) {
-            OPENVINO_ASSERT(previous->dtype == key.dtype && previous->query_size == key.query_size &&
-                                previous->rows == key.rows && previous->columns == key.columns,
-                            "NPUW_ATTN_HFA_HOST_MASK: mask buffer shape changed");
-        }
-        update_host_mask_tile(key, tile, previous ? &*previous : nullptr);
-        previous = key;
-    }
-    return tile;
-}
 
 // PositionIDs constructor
 PositionIDs::PositionIDs(std::size_t param_idx, std::size_t original_query_length, const ov::ISyncInferRequest& rq)
@@ -2243,8 +2044,6 @@ Selector::Ptr HistorySize::find(std::size_t original_query_length, const ov::ISy
 // ============================================================================
 
 void HFARuntimeContext::reset() {
-    m_final_host_mask_key.reset();
-    m_masked_host_mask_key.reset();
     m_mask_tile_cache.clear();
     m_mask_tile_buffers.clear();
     m_final_mask_tile_buffer = {};
