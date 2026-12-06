@@ -13,7 +13,5 @@ using namespace intel_npu;
 using CompilerScheduleInstanceEvaluatorTest = ::testing::Test;
 
 TEST(CompilerScheduleInstanceEvaluatorTest, NullArgs) {
-    OV_EXPECT_THROW(CompilerScheduleInstanceEvaluator::get_instance(ov::SoPtr<IEngineBackend>(), nullptr),
-                    ov::Exception,
-                    testing::_);
+    OV_EXPECT_THROW(CompilerScheduleInstanceEvaluator(ov::SoPtr<IEngineBackend>(), nullptr), ov::Exception, testing::_);
 }

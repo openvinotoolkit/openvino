@@ -537,7 +537,7 @@ private:
     std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>> create_instance_evaluators(
         const std::shared_ptr<CompilerOptionSupportHelper>& option_helper) const {
         const auto compiler_schedules_instance_evaluator =
-            CompilerScheduleInstanceEvaluator::get_instance(m_backend, option_helper);
+            std::make_shared<CompilerScheduleInstanceEvaluator>(m_backend, option_helper);
         return {
             {SectionTypeCode::ELF_MAIN_SCHEDULE, compiler_schedules_instance_evaluator},
             {SectionTypeCode::DYNAMIC_SCHEDULE, compiler_schedules_instance_evaluator},
