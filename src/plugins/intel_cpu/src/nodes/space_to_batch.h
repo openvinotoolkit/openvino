@@ -23,6 +23,7 @@ public:
     void initSupportedPrimitiveDescriptors() override;
     void execute(const dnnl::stream& strm) override;
     bool created() const override;
+    void createPrimitive() override;
 
     bool needPrepareParams() const override {
         return false;
@@ -33,7 +34,7 @@ public:
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
 
 private:
-    bool hasRuntimeAttrInputs = false;
+    bool hasOutputShapeDataDependency = false;
     std::vector<size_t> blockShapeIn;
     std::vector<size_t> padsBeginIn;
 

@@ -3,6 +3,7 @@
 //
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/test_enums.hpp"
 #include "openvino/op/batch_to_space.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -19,11 +20,12 @@ namespace {
 std::vector<int64_t> blockShape, cropsBegin, cropsEnd;
 }  // namespace
 
-using BatchToSpaceLayerTestCPUParams = std::tuple<std::vector<InputShape>,  // Input shapes
-                                                  std::vector<int64_t>,     // block shape
-                                                  std::vector<int64_t>,     // crops begin
-                                                  std::vector<int64_t>,     // crops end
-                                                  ov::element::Type,        // Network precision
+using BatchToSpaceLayerTestCPUParams = std::tuple<std::vector<InputShape>,          // Input shapes
+                                                  std::vector<int64_t>,             // block shape
+                                                  std::vector<int64_t>,             // crops begin
+                                                  std::vector<int64_t>,             // crops end
+                                                  ov::element::Type,                // Network precision
+                                                  ov::test::utils::InputLayerType,  // Secondary input type
                                                   CPUSpecificParams>;
 
 class BatchToSpaceCPULayerTest : public testing::WithParamInterface<BatchToSpaceLayerTestCPUParams>,
@@ -31,7 +33,8 @@ class BatchToSpaceCPULayerTest : public testing::WithParamInterface<BatchToSpace
                                  public CPUTestsBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<BatchToSpaceLayerTestCPUParams>& obj) {
-        const auto& [inputShapes, _blockShape, _cropsBegin, _cropsEnd, model_type, cpuParams] = obj.param;
+        const auto& [inputShapes, _blockShape, _cropsBegin, _cropsEnd, model_type, secondaryInputType, cpuParams] =
+            obj.param;
         blockShape = _blockShape;
         cropsBegin = _cropsBegin;
         cropsEnd = _cropsEnd;
@@ -54,6 +57,7 @@ public:
         result << "cropsBegin=" << ov::test::utils::vec2str(cropsBegin) << "_";
         result << "cropsEnd=" << ov::test::utils::vec2str(cropsEnd) << "_";
         result << "netPRC=" << model_type << "_";
+        result << "secondaryInputType=" << secondaryInputType << "_";
         result << CPUTestsBase::getTestCaseName(cpuParams);
         return result.str();
     }
@@ -101,12 +105,17 @@ public:
 protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_CPU;
-        const auto& [inputShapes, _blockShape, _cropsBegin, _cropsEnd, model_type, cpuParams] = this->GetParam();
+        const auto& [inputShapes, _blockShape, _cropsBegin, _cropsEnd, model_type, secondaryInputType, cpuParams] =
+            this->GetParam();
         blockShape = _blockShape;
         cropsBegin = _cropsBegin;
         cropsEnd = _cropsEnd;
         std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
-        init_input_shapes(inputShapes);
+        if (secondaryInputType == ov::test::utils::InputLayerType::CONSTANT) {
+            init_input_shapes({inputShapes.front()});
+        } else {
+            init_input_shapes(inputShapes);
+        }
 
         if (model_type == ov::element::Type_t::u8) {
             selectedType = std::string("ref_any_") + "I8";
@@ -122,15 +131,28 @@ protected:
             selectedType = std::string("ref_any_") + type_name;
         }
 
-        std::shared_ptr<ov::op::v0::Parameter> in0, in1, in2, in3;
-        in0 = std::make_shared<ov::op::v0::Parameter>(model_type, inputDynamicShapes.front());
-        in1 = std::make_shared<ov::op::v0::Parameter>(ov::element::Type_t::i64, inputDynamicShapes[1]);
-        in2 = std::make_shared<ov::op::v0::Parameter>(ov::element::Type_t::i64, inputDynamicShapes[2]);
-        in3 = std::make_shared<ov::op::v0::Parameter>(ov::element::Type_t::i64, inputDynamicShapes[3]);
+        auto in0 = std::make_shared<ov::op::v0::Parameter>(model_type, inputDynamicShapes.front());
+        ov::ParameterVector params{in0};
+        std::shared_ptr<ov::Node> in1, in2, in3;
+        if (secondaryInputType == ov::test::utils::InputLayerType::CONSTANT) {
+            in1 = ov::op::v0::Constant::create(ov::element::i64, {blockShape.size()}, blockShape);
+            in2 = ov::op::v0::Constant::create(ov::element::i64, {cropsBegin.size()}, cropsBegin);
+            in3 = ov::op::v0::Constant::create(ov::element::i64, {cropsEnd.size()}, cropsEnd);
+        } else {
+            auto p1 = std::make_shared<ov::op::v0::Parameter>(ov::element::Type_t::i64, inputDynamicShapes[1]);
+            auto p2 = std::make_shared<ov::op::v0::Parameter>(ov::element::Type_t::i64, inputDynamicShapes[2]);
+            auto p3 = std::make_shared<ov::op::v0::Parameter>(ov::element::Type_t::i64, inputDynamicShapes[3]);
+            params.push_back(p1);
+            params.push_back(p2);
+            params.push_back(p3);
+            in1 = p1;
+            in2 = p2;
+            in3 = p3;
+        }
         auto btsNode = std::make_shared<ov::op::v1::BatchToSpace>(in0, in1, in2, in3);
         btsNode->get_rt_info() = getCPUInfo();
         ov::ResultVector results{std::make_shared<ov::op::v0::Result>(btsNode)};
-        function = std::make_shared<ov::Model>(results, ov::ParameterVector{in0, in1, in2, in3}, "BatchToSpace");
+        function = std::make_shared<ov::Model>(results, params, "BatchToSpace");
     }
 };
 
@@ -205,6 +227,7 @@ const auto staticBatchToSpaceParamsSet4D1 =
                        ::testing::ValuesIn(cropsBegin4D1),
                        ::testing::ValuesIn(cropsEnd4D1),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_4D));
 
 const auto dynamicBatchToSpaceParamsSet4D1 = ::testing::Combine(::testing::ValuesIn(dynamicInputShapes4D1),
@@ -212,6 +235,9 @@ const auto dynamicBatchToSpaceParamsSet4D1 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin4D1),
                                                                 ::testing::ValuesIn(cropsEnd4D1),
                                                                 ::testing::ValuesIn(model_types),
+                                                                ::testing::Values(
+                                                                    ov::test::utils::InputLayerType::CONSTANT,
+                                                                    ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_4D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet4D1 =
@@ -220,6 +246,7 @@ const auto dynamicBatchToSpaceParamsWithBlockedSet4D1 =
                        ::testing::ValuesIn(cropsBegin4D1),
                        ::testing::ValuesIn(cropsEnd4D1),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_4D));
 
 const auto staticBatchToSpaceParamsSet4D2 =
@@ -228,6 +255,7 @@ const auto staticBatchToSpaceParamsSet4D2 =
                        ::testing::ValuesIn(cropsBegin4D2),
                        ::testing::ValuesIn(cropsEnd4D2),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_4D));
 
 const auto dynamicBatchToSpaceParamsSet4D2 = ::testing::Combine(::testing::ValuesIn(dynamicInputShapes4D2),
@@ -235,6 +263,9 @@ const auto dynamicBatchToSpaceParamsSet4D2 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin4D2),
                                                                 ::testing::ValuesIn(cropsEnd4D2),
                                                                 ::testing::ValuesIn(model_types),
+                                                                ::testing::Values(
+                                                                    ov::test::utils::InputLayerType::CONSTANT,
+                                                                    ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_4D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet4D2 =
@@ -243,6 +274,7 @@ const auto dynamicBatchToSpaceParamsWithBlockedSet4D2 =
                        ::testing::ValuesIn(cropsBegin4D2),
                        ::testing::ValuesIn(cropsEnd4D2),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_4D));
 
 INSTANTIATE_TEST_SUITE_P(smoke_StaticBatchToSpaceCPULayerTestCase1_4D,
@@ -338,6 +370,7 @@ const auto staticBatchToSpaceParamsSet5D1 =
                        ::testing::ValuesIn(cropsBegin5D1),
                        ::testing::ValuesIn(cropsEnd5D1),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_5D));
 
 const auto dynamicBatchToSpaceParamsSet5D1 = ::testing::Combine(::testing::ValuesIn(dynamicInputShapes5D1),
@@ -345,6 +378,9 @@ const auto dynamicBatchToSpaceParamsSet5D1 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin5D1),
                                                                 ::testing::ValuesIn(cropsEnd5D1),
                                                                 ::testing::ValuesIn(model_types),
+                                                                ::testing::Values(
+                                                                    ov::test::utils::InputLayerType::CONSTANT,
+                                                                    ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_5D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet5D1 =
@@ -353,6 +389,7 @@ const auto dynamicBatchToSpaceParamsWithBlockedSet5D1 =
                        ::testing::ValuesIn(cropsBegin5D1),
                        ::testing::ValuesIn(cropsEnd5D1),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_5D));
 
 const auto staticBatchToSpaceParamsSet5D2 =
@@ -361,6 +398,7 @@ const auto staticBatchToSpaceParamsSet5D2 =
                        ::testing::ValuesIn(cropsBegin5D2),
                        ::testing::ValuesIn(cropsEnd5D2),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_5D));
 
 const auto dynamicBatchToSpaceParamsSet5D2 = ::testing::Combine(::testing::ValuesIn(dynamicInputShapes5D2),
@@ -368,6 +406,9 @@ const auto dynamicBatchToSpaceParamsSet5D2 = ::testing::Combine(::testing::Value
                                                                 ::testing::ValuesIn(cropsBegin5D2),
                                                                 ::testing::ValuesIn(cropsEnd5D2),
                                                                 ::testing::ValuesIn(model_types),
+                                                                ::testing::Values(
+                                                                    ov::test::utils::InputLayerType::CONSTANT,
+                                                                    ov::test::utils::InputLayerType::PARAMETER),
                                                                 ::testing::ValuesIn(cpuParams_5D));
 
 const auto dynamicBatchToSpaceParamsWithBlockedSet5D2 =
@@ -376,6 +417,7 @@ const auto dynamicBatchToSpaceParamsWithBlockedSet5D2 =
                        ::testing::ValuesIn(cropsBegin5D2),
                        ::testing::ValuesIn(cropsEnd5D2),
                        ::testing::ValuesIn(model_types),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
                        ::testing::ValuesIn(cpuParamsWithBlock_5D));
 
 INSTANTIATE_TEST_SUITE_P(smoke_StaticBatchToSpaceCPULayerTestCase1_5D,
@@ -419,12 +461,14 @@ const std::vector<int64_t> blockShapeZeroDimOutput = {1, 1, 2, 1, 1};
 const std::vector<int64_t> cropsBeginZeroDimOutput = {0, 0, 0, 0, 0};
 const std::vector<int64_t> cropsEndZeroDimOutput = {0, 0, 2, 0, 0};
 
-const auto dynamicBatchToSpaceParamsSetZeroDimOutput = ::testing::Combine(::testing::Values(dynamicInputShapesZeroDimOutput),
-                                                                          ::testing::Values(blockShapeZeroDimOutput),
-                                                                          ::testing::Values(cropsBeginZeroDimOutput),
-                                                                          ::testing::Values(cropsEndZeroDimOutput),
-                                                                          ::testing::Values(ov::element::Type_t::f32),
-                                                                          ::testing::ValuesIn(cpuParams_5D));
+const auto dynamicBatchToSpaceParamsSetZeroDimOutput =
+    ::testing::Combine(::testing::Values(dynamicInputShapesZeroDimOutput),
+                       ::testing::Values(blockShapeZeroDimOutput),
+                       ::testing::Values(cropsBeginZeroDimOutput),
+                       ::testing::Values(cropsEndZeroDimOutput),
+                       ::testing::Values(ov::element::Type_t::f32),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
+                       ::testing::ValuesIn(cpuParams_5D));
 
 INSTANTIATE_TEST_SUITE_P(smoke_DynamicBatchToSpaceCPULayerTestCaseZeroDimOutput,
                          BatchToSpaceCPULayerTest,
@@ -442,48 +486,19 @@ const std::vector<int64_t> blockShapeOutputDimOne = {1, 1, 2, 1, 1};
 const std::vector<int64_t> cropsBeginOutputDimOne = {0, 0, 0, 0, 0};
 const std::vector<int64_t> cropsEndOutputDimOne = {0, 0, 1, 0, 0};
 
-const auto dynamicBatchToSpaceParamsSetOutputDimOne = ::testing::Combine(::testing::Values(dynamicInputShapesOutputDimOne),
-                                                                         ::testing::Values(blockShapeOutputDimOne),
-                                                                         ::testing::Values(cropsBeginOutputDimOne),
-                                                                         ::testing::Values(cropsEndOutputDimOne),
-                                                                         ::testing::Values(ov::element::Type_t::f32),
-                                                                         ::testing::ValuesIn(cpuParams_5D));
+const auto dynamicBatchToSpaceParamsSetOutputDimOne =
+    ::testing::Combine(::testing::Values(dynamicInputShapesOutputDimOne),
+                       ::testing::Values(blockShapeOutputDimOne),
+                       ::testing::Values(cropsBeginOutputDimOne),
+                       ::testing::Values(cropsEndOutputDimOne),
+                       ::testing::Values(ov::element::Type_t::f32),
+                       ::testing::Values(ov::test::utils::InputLayerType::PARAMETER),
+                       ::testing::ValuesIn(cpuParams_5D));
 
 INSTANTIATE_TEST_SUITE_P(smoke_DynamicBatchToSpaceCPULayerTestCaseOutputDimOne,
                          BatchToSpaceCPULayerTest,
                          dynamicBatchToSpaceParamsSetOutputDimOne,
                          BatchToSpaceCPULayerTest::getTestCaseName);
-
-TEST(smoke_BatchToSpaceCPULayerTest, DynamicDataConstantAttrRepeatedInfer) {
-    auto core = ov::Core();
-    auto data_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 1, -1, -1});
-    auto block_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {1, 1, 2, 2});
-    auto crops_begin = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0});
-    auto crops_end = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0});
-
-    auto bts = std::make_shared<ov::op::v1::BatchToSpace>(data_param, block_shape, crops_begin, crops_end);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{bts->output(0)}, ov::ParameterVector{data_param});
-
-    auto compiled_model = core.compile_model(model, "CPU");
-    auto infer_request = compiled_model.create_infer_request();
-
-    for (float base : {1.0f, 5.0f}) {
-        ov::Tensor data_tensor(ov::element::f32, ov::Shape{4, 1, 1, 1});
-        auto* data_ptr = data_tensor.data<float>();
-        for (size_t i = 0; i < 4; ++i) {
-            data_ptr[i] = base + static_cast<float>(i);
-        }
-        infer_request.set_tensor(data_param, data_tensor);
-        infer_request.infer();
-
-        auto out_tensor = infer_request.get_output_tensor(0);
-        ASSERT_EQ(out_tensor.get_shape(), (ov::Shape{1, 1, 2, 2}));
-        const auto* out_ptr = out_tensor.data<const float>();
-        for (size_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(out_ptr[i], base + static_cast<float>(i));
-        }
-    }
-}
 
 TEST(smoke_BatchToSpaceCPULayerTest, DynamicRuntimeAttrInputsRefresh) {
     auto core = ov::Core();
@@ -540,6 +555,20 @@ TEST(smoke_BatchToSpaceCPULayerTest, DynamicRuntimeAttrInputsRefresh) {
     const auto* out2_ptr = out2.data<const float>();
     for (size_t i = 0; i < 3; ++i) {
         EXPECT_EQ(out2_ptr[i], static_cast<float>(i + 1));
+    }
+
+    // Third inference: switch back to the first configuration to make sure the cached shape is refreshed
+    infer_request.set_tensor(data_param, data_tensor);
+    set_i64_tensor(block_shape_param, {1, 1, 2, 2});
+    set_i64_tensor(crops_begin_param, {0, 0, 0, 0});
+    set_i64_tensor(crops_end_param, {0, 0, 0, 0});
+    infer_request.infer();
+
+    auto out3 = infer_request.get_output_tensor(0);
+    ASSERT_EQ(out3.get_shape(), (ov::Shape{1, 1, 2, 2}));
+    const auto* out3_ptr = out3.data<const float>();
+    for (size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(out3_ptr[i], static_cast<float>(i + 1));
     }
 }
 

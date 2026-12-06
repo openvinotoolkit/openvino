@@ -33,6 +33,7 @@ public:
 
     void execute(const dnnl::stream& strm) override;
     [[nodiscard]] bool created() const override;
+    void createPrimitive() override;
 
     [[nodiscard]] bool needPrepareParams() const override {
         return false;
@@ -46,7 +47,7 @@ private:
     template <typename T>
     void batchToSpaceKernel();
 
-    bool hasRuntimeAttrInputs = false;
+    bool hasOutputShapeDataDependency = false;
     std::vector<size_t> blockShapeIn;
     std::vector<size_t> cropsBeginIn;
 };
