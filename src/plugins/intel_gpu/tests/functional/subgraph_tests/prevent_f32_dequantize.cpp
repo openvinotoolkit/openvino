@@ -144,6 +144,18 @@ std::shared_ptr<ov::Node> make_quantized_input(const ov::Shape& shape, const std
     return fq;
 }
 
+// The FakeQuantize of make_quantized_input, but its output_high is the Parameter "output_high", which holds the same
+// 255/128: LPT transforms a FakeQuantize only with constant ranges.
+std::shared_ptr<ov::Node> make_variable_range_fake_quantize(const ov::Output<ov::Node>& data, const std::string& name, ov::ParameterVector& parameters) {
+    const auto type = ov::element::f16;
+    auto low = ov::op::v0::Constant::create(type, ov::Shape{}, {0.0f});
+    auto high = ov::op::v0::Constant::create(type, ov::Shape{}, {255.0f / 128});
+    auto output_high = make_input({1, 1}, "output_high", parameters);
+    auto fq = std::make_shared<ov::op::v0::FakeQuantize>(data, low, high, low, output_high, 256);
+    fq->set_friendly_name(name);
+    return fq;
+}
+
 class PreventF32DequantizeTestBase : public ov::test::SubgraphBaseStaticTest {
 protected:
     void SetUp() override {
@@ -331,6 +343,9 @@ protected:
         FakeQuantize,          // Requantizing FakeQuantize, as in the GLU of gMixer.
         AddFakeQuantize,       // Add(residual) -> FakeQuantize, as in DPN.
         MultiplyFakeQuantize,  // Multiply(gate) -> FakeQuantize, as in the gating unit of gMLP.
+        // Add(m, Add(m, residual)) -> FakeQuantize with m = Multiply(const): the search reaches the outer Add first
+        // through its input from m, whose other input, the inner Add, carries no dequantization.
+        ReconvergingAddFakeQuantize,
         // For the following consumers, the dequantization stays above the split.
         // Multiply(unquantized activation) -> FakeQuantize: LPT can't carry the dequantization through the Multiply,
         // as through the gate Multiply behind a fused gate_up MatMul.
@@ -343,6 +358,11 @@ protected:
         AddReshapeFakeQuantize,
         // The split output is the output_high of a FakeQuantize: only the data input of a FakeQuantize absorbs it.
         FakeQuantizeRange,
+        // A FakeQuantize with a non-constant range: LPT can't fold the dequantization into it.
+        VariableRangeFakeQuantize,
+        // Add(residual) -> FakeQuantize, where the residual FakeQuantize has a non-constant range: LPT doesn't
+        // decompose it, so the residual is an unquantized activation.
+        VariableRangeAddFakeQuantize,
     };
 
     // With join_split_outputs, Concat(out1, out0) feeds the Concat chain instead of out0, so both split outputs reach it.
@@ -409,8 +429,8 @@ protected:
             range_fq->set_friendly_name("branch0_range_fq");
             branch0 = range_fq->output(0);
         } else {
-            // For FakeQuantize, AddFakeQuantize and MultiplyFakeQuantize, LPT carries the dequantization through
-            // the Add or Multiply into the FakeQuantize.
+            // For FakeQuantize, AddFakeQuantize, MultiplyFakeQuantize and ReconvergingAddFakeQuantize, LPT carries the
+            // dequantization through the Add or Multiply into the FakeQuantize.
             if (consumer == Consumer::AddFakeQuantize) {
                 auto residual = make_quantized_input(current_shape, "residual", parameters);
                 auto add = std::make_shared<ov::op::v1::Add>(branch0, residual);
@@ -421,6 +441,23 @@ protected:
                 auto multiply = std::make_shared<ov::op::v1::Multiply>(branch0, gate);
                 multiply->set_friendly_name("branch0_multiply");
                 branch0 = multiply->output(0);
+            } else if (consumer == Consumer::ReconvergingAddFakeQuantize) {
+                // 0.5, as 1 could be eliminated. m + (m + residual) = x + residual is on the 1/128 grid.
+                auto half = ov::op::v0::Constant::create(type, ov::Shape{}, {0.5f});
+                auto multiply = std::make_shared<ov::op::v1::Multiply>(branch0, half);
+                multiply->set_friendly_name("branch0_multiply");
+                auto residual = make_quantized_input(current_shape, "residual", parameters);
+                auto inner_add = std::make_shared<ov::op::v1::Add>(multiply, residual);
+                inner_add->set_friendly_name("branch0_inner_add");
+                auto add = std::make_shared<ov::op::v1::Add>(multiply, inner_add);
+                add->set_friendly_name("branch0_add");
+                branch0 = add->output(0);
+            } else if (consumer == Consumer::VariableRangeAddFakeQuantize) {
+                auto residual = make_input(current_shape, "residual", parameters);
+                auto residual_fq = make_variable_range_fake_quantize(residual, "residual_fq", parameters);
+                auto add = std::make_shared<ov::op::v1::Add>(branch0, residual_fq);
+                add->set_friendly_name("branch0_add");
+                branch0 = add->output(0);
             } else if (consumer == Consumer::UnquantizedMultiplyFakeQuantize) {
                 auto multiplier = make_input(current_shape, "multiplier", parameters);
                 auto multiply = std::make_shared<ov::op::v1::Multiply>(branch0, multiplier);
@@ -438,8 +475,13 @@ protected:
             }
             // The grid of the quantized inputs: data on the 1/128 grid stays on it or is clamped, so the
             // requantization never rounds and the comparison with the reference is exact.
-            auto fq = ov::test::utils::make_fake_quantize(branch0, type, 256ul, {}, {0.0f}, {255.0f / 128}, {0.0f}, {255.0f / 128});
-            fq->set_friendly_name("branch0_fq");
+            std::shared_ptr<ov::Node> fq;
+            if (consumer == Consumer::VariableRangeFakeQuantize) {
+                fq = make_variable_range_fake_quantize(branch0, "branch0_fq", parameters);
+            } else {
+                fq = ov::test::utils::make_fake_quantize(branch0, type, 256ul, {}, {0.0f}, {255.0f / 128}, {0.0f}, {255.0f / 128});
+                fq->set_friendly_name("branch0_fq");
+            }
             branch0 = fq->output(0);
         }
 
@@ -473,6 +515,9 @@ protected:
                         data[row * shape[1] + column] = ov::float16(row == 2 * column ? 1.0f : 0.0f);
                     }
                 }
+            } else if (name == "output_high") {
+                // The output_high of the FakeQuantize of make_quantized_input.
+                std::fill(data, data + tensor.get_size(), ov::float16(255.0f / 128));
             }
         }
     }
@@ -527,7 +572,8 @@ protected:
             EXPECT_EQ(matmul->get_input_element_type(0), split_type);
         }
 
-        if (consumer == Consumer::FakeQuantize || consumer == Consumer::AddFakeQuantize || consumer == Consumer::MultiplyFakeQuantize) {
+        if (consumer == Consumer::FakeQuantize || consumer == Consumer::AddFakeQuantize || consumer == Consumer::MultiplyFakeQuantize ||
+            consumer == Consumer::ReconvergingAddFakeQuantize) {
             // The moved dequantization doesn't run as a node of its own: the node that runs branch0_fq, with the Add
             // or Multiply in front of it fused into it, reads the split output in u8.
             std::vector<std::shared_ptr<ov::Node>> requantizations;
@@ -541,6 +587,24 @@ protected:
             const auto split_output = std::find_if(inputs.begin(), inputs.end(), reads_split);
             ASSERT_NE(split_output, inputs.end());
             EXPECT_EQ(split_output->get_element_type(), ov::element::u8);
+
+            if (consumer == Consumer::ReconvergingAddFakeQuantize) {
+                // LPT gives the inner Add its own copy of the dequantization of the shared Multiply, which doesn't
+                // run as a node of its own either: only the two Adds read the split output.
+                const auto inner_add = find_runtime_node(runtime_model, "Eltwise", "branch0_inner_add");
+                ASSERT_NE(inner_add, nullptr);
+                const auto reads_split_output = [&split_output](const ov::Output<ov::Node>& input) {
+                    return input.get_node() == split_output->get_node();
+                };
+                std::vector<std::string> readers;
+                for (const auto& node : runtime_model->get_ordered_ops()) {
+                    const auto node_inputs = node->input_values();
+                    if (std::any_of(node_inputs.begin(), node_inputs.end(), reads_split_output)) {
+                        readers.push_back(node->get_friendly_name());
+                    }
+                }
+                EXPECT_EQ(readers, (std::vector<std::string>{inner_add->get_friendly_name(), requantizations.front()->get_friendly_name()}));
+            }
         }
     }
 
@@ -605,6 +669,17 @@ TEST_F(PreventF32DequantizeVariadicSplitWithMultiplyFakeQuantizeConsumer, smoke_
     run();
 }
 
+class PreventF32DequantizeVariadicSplitWithReconvergingAddFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::ReconvergingAddFakeQuantize, 0, ov::element::u8);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithReconvergingAddFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithReconvergingAddFakeQuantize) {
+    run();
+}
+
 class PreventF32DequantizeVariadicSplitWithUnquantizedMultiplyFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
 protected:
     void SetUp() override {
@@ -646,6 +721,28 @@ protected:
 };
 
 TEST_F(PreventF32DequantizeVariadicSplitWithFakeQuantizeRangeConsumer, smoke_GPU_VariadicSplitWithFakeQuantizeRange) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithVariableRangeFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::VariableRangeFakeQuantize, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithVariableRangeFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithVariableRangeFakeQuantize) {
+    run();
+}
+
+class PreventF32DequantizeVariadicSplitWithVariableRangeAddFakeQuantizeConsumer : public PreventF32DequantizeVariadicSplitBase {
+protected:
+    void SetUp() override {
+        set_up_model(Consumer::VariableRangeAddFakeQuantize, 0, ov::element::f16);
+    }
+};
+
+TEST_F(PreventF32DequantizeVariadicSplitWithVariableRangeAddFakeQuantizeConsumer, smoke_GPU_VariadicSplitWithVariableRangeAddFakeQuantize) {
     run();
 }
 
