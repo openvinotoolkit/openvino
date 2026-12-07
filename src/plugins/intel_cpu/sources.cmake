@@ -974,7 +974,6 @@ set(CPU_PLUGIN_ARM_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_conv_bias.hpp
-    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_fc_bias.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_gemm_bias.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_group_conv.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_group_conv.hpp
@@ -988,8 +987,6 @@ set(CPU_PLUGIN_ARM_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.hpp
-    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fc_mul_add_fq_block.cpp
-    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fc_mul_add_fq_block.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/grid_sample_decomposition.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/grid_sample_decomposition.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/mish_decomposition.cpp
