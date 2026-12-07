@@ -2437,13 +2437,11 @@ void Reduce::execute([[maybe_unused]] const dnnl::stream& strm) {
         aclExecPtr->exec(srcMemory, dstMemory, reinterpret_cast<const void*>(postOpsDataPtrs.data()));
 #endif
     } else {
-        if (layout == ReduceLayoutType::reduce_ncsp) {
-            const auto* in_ptr = reinterpret_cast<const float*>(src_data);
-            auto* out_ptr = reinterpret_cast<float*>(dst_data);
-            reduce_ref(in_ptr, out_ptr);
-        } else {
-            CPU_NODE_THROW("supports only plain layout without JIT support.");
-        }
+        // REF descriptors use f32 on both sides. reduce_ref maps logical indices through the
+        // actual descriptors, including channel padding and plain outputs with removed axes.
+        const auto* in_ptr = reinterpret_cast<const float*>(src_data);
+        auto* out_ptr = reinterpret_cast<float*>(dst_data);
+        reduce_ref(in_ptr, out_ptr);
     }
 }
 
