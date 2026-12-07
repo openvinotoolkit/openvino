@@ -28,7 +28,6 @@ enum class cpu_isa;
 namespace ov::intel_cpu {
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 namespace ThreadPreferenceConstants {
-inline constexpr float ISA_THRESHOLD_SSE41 = 0.5F;
 inline constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
 inline constexpr float ISA_THRESHOLD_VNNI = 2.0F;
 inline constexpr float ISA_THRESHOLD_AMX = 4.0F;
