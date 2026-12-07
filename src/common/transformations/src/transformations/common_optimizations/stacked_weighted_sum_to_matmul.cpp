@@ -74,16 +74,14 @@ Predicate scales_each_part() {
     return Predicate(
         [](const ov::Output<ov::Node>& out) {
             const auto* const mul = out.get_node();
-            const auto& stack_shape = out.get_partial_shape();
-            if (stack_shape.rank().is_dynamic()) {
-                return false;
-            }
             for (size_t i = 0; i < 2; ++i) {
                 if (!ov::is_type<v0::Concat>(mul->get_input_node_ptr(i))) {
                     continue;
                 }
+                const auto& stack_shape = mul->get_input_partial_shape(i);
                 const auto& weights_shape = mul->get_input_partial_shape(1 - i);
-                if (weights_shape.is_dynamic() || weights_shape.size() > stack_shape.size()) {
+                if (stack_shape.rank().is_dynamic() || weights_shape.is_dynamic() ||
+                    weights_shape.size() > stack_shape.size()) {
                     return false;
                 }
                 const auto offset = stack_shape.size() - weights_shape.size();

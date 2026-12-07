@@ -15,6 +15,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/exp.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
@@ -25,6 +26,9 @@
 #include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/pass/manager.hpp"
+#include "transformations/common_optimizations/common_optimizations.hpp"
+#include "transformations/convert_precision.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace ov;
@@ -122,6 +126,8 @@ class StackedWeightedSumToMatMulTest : public TransformationTestsF {
 public:
     StackedWeightedSumToMatMulTest() {
         comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
     }
 
 protected:
@@ -250,4 +256,48 @@ TEST_F(StackedWeightedSumToMatMulTest, ProductUsedElsewhereNotTransformed) {
     auto parts = make_parts(2, element::f32, {2, 3});
     auto mul = std::make_shared<op::v1::Multiply>(make_stack(parts), make_part_weights(element::f32, 3, {1.f, 2.f}));
     model = std::make_shared<Model>(OutputVector{make_reduce_sum(mul), std::make_shared<op::v0::Relu>(mul)}, parts);
+}
+
+// Weights of a higher rank than the stack broadcast it to a new shape
+TEST_F(StackedWeightedSumToMatMulTest, WeightsAddingDimensionNotTransformed) {
+    auto parts = make_parts(2, element::f32, {2, 3});
+    model = std::make_shared<Model>(
+        OutputVector{make_weighted_sum(make_stack(parts), make_part_weights(element::f32, 4, {1.f, 2.f}))},
+        parts);
+}
+
+// Plugins run CommonOptimizations after ConvertPrecision, so an Exp feeding the weighted sum stays in f32
+TEST(TransformationTests, StackedWeightedSumToMatMulKeepsExpInF32AfterConvertPrecision) {
+    auto parts = make_parts(2, element::f32, {2, 3});
+    OutputVector unsqueezed;
+    for (const auto& part : parts) {
+        unsqueezed.push_back(std::make_shared<op::v0::Unsqueeze>(std::make_shared<op::v0::Exp>(part),
+                                                                 op::v0::Constant::create(element::i64, {1}, {0})));
+    }
+    auto stack = std::make_shared<op::v0::Concat>(unsqueezed, 0);
+    auto model = std::make_shared<Model>(
+        OutputVector{make_weighted_sum(stack, make_part_weights(element::f32, 3, {1e-3f, 2e-3f}))},
+        parts);
+
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true,
+                                                  false);
+    manager.register_pass<pass::CommonOptimizations>();
+    manager.run_passes(model);
+
+    size_t exps = 0, matmuls = 0;
+    for (const auto& op : model->get_ops()) {
+        ASSERT_FALSE(ov::is_type<op::v1::ReduceSum>(op));
+        if (ov::is_type<op::v0::Exp>(op)) {
+            ++exps;
+            EXPECT_EQ(op->get_output_element_type(0), element::f32);
+        } else if (ov::is_type<op::v0::MatMul>(op)) {
+            ++matmuls;
+            EXPECT_EQ(op->get_output_element_type(0), element::f32);
+        }
+    }
+    EXPECT_EQ(exps, 2);
+    EXPECT_EQ(matmuls, 1);
 }
