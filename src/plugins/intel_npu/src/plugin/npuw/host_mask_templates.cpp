@@ -11,6 +11,8 @@
 #include <optional>
 #include <vector>
 
+#include "logging.hpp"
+#include "npuw_transformations/detect_causal_mask.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
 #include "openvino/op/bitwise_or.hpp"
@@ -29,6 +31,7 @@
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
@@ -634,3 +637,143 @@ bool match_host_mask_template(const ov::Output<ov::Node>& mask,
 }
 
 }  // namespace ov::npuw::detail
+
+namespace ov::npuw {
+
+bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ops()) {
+        const auto it = node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
+        if (it != node->get_rt_info().end() && it->second.as<bool>()) {
+            if (ov::is_type<ov::op::v13::ScaledDotProductAttention>(node)) {
+                return true;
+            }
+            // Decomposition copies rt_info to shape and scale operations too.
+            if (ov::is_type<ov::op::v1::Add>(node)) {
+                const auto rank = node->get_input_partial_shape(1).rank();
+                if (rank.is_static() && rank.get_length() >= 2 && node->get_input_element_type(1).is_real()) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors) {
+    if (!enabled || !optimize_v_tensors) {
+        return false;
+    }
+    std::shared_ptr<ov::op::v0::Parameter> row;
+    for (const auto& param : model->get_parameters()) {
+        if (param->output(0).get_names().count("attention_mask") || param->get_friendly_name() == "attention_mask") {
+            row = param;
+            break;
+        }
+    }
+    const auto shape = row && row->get_partial_shape().is_static() ? row->get_shape() : ov::Shape{};
+    const bool valid_row = shape.size() == 2 && shape[0] == 1;
+    std::map<std::pair<ov::element::Type, ov::Shape>, std::shared_ptr<ov::op::v0::Parameter>> masks;
+    size_t seen = 0, replaced = 0, no_annotation = 0, narrow_window = 0, extra_semantics = 0, non_float = 0,
+           invalid_row = 0, causal_attribute = 0, window_margin = 0, ineligible = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node);
+        if (!sdpa) {
+            continue;
+        }
+        ++seen;
+        // Sinks decompose through a Slice after Softmax, outside the HFA pattern.
+        if (sdpa->get_input_size() > 5) {
+            ++ineligible;
+            continue;
+        }
+        if (sdpa->get_causal()) {
+            ++causal_attribute;
+            continue;
+        }
+        if (!valid_row) {
+            ++invalid_row;
+            continue;
+        }
+        if (sdpa->get_input_size() < 4 || !sdpa->get_input_element_type(3).is_real()) {
+            ++non_float;
+            continue;
+        }
+        const auto& mask_shape = sdpa->get_input_partial_shape(3);
+        if (!mask_shape.is_static() || mask_shape.size() != 4 || mask_shape[0] != 1 || mask_shape[1] != 1 ||
+            mask_shape[2].get_length() < 1 || mask_shape[3] != shape[1]) {
+            ++ineligible;
+            continue;
+        }
+        const auto it = sdpa->get_rt_info().find(NPUW_SDPA_MASK_RT_KEY);
+        if (it == sdpa->get_rt_info().end()) {
+            ++no_annotation;
+            continue;
+        }
+        const auto kind = it->second.as<int64_t>();
+        if (kind >= 0 && static_cast<uint64_t>(kind) < shape[1]) {
+            ++narrow_window;
+            continue;
+        }
+        if (kind >= 0 && static_cast<uint64_t>(kind) == shape[1]) {
+            ++window_margin;
+            continue;
+        }
+        if (!detail::match_host_mask_template(sdpa->input_value(3), row, kind, sdpa->get_input_partial_shape(0))) {
+            ++extra_semantics;
+            continue;
+        }
+        const auto dtype = sdpa->get_input_element_type(3);
+        const auto full_shape = mask_shape.to_shape();
+        auto& mask = masks[{dtype, full_shape}];
+        if (!mask) {
+            const auto name = hfa_host_mask_input_name(dtype, full_shape[2]);
+            bool collision = false;
+            for (const auto& param : model->get_parameters()) {
+                if (!param->output(0).get_names().count(name)) {
+                    continue;
+                }
+                const auto consumers = param->output(0).get_target_inputs();
+                if (param->get_element_type() != dtype || !param->get_partial_shape().is_static() ||
+                    param->get_shape() != full_shape ||
+                    !std::all_of(consumers.begin(), consumers.end(), [](const ov::Input<ov::Node>& input) {
+                        const auto* consumer = input.get_node();
+                        const auto mark = consumer->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
+                        return input.get_index() == 3 &&
+                               ov::is_type<ov::op::v13::ScaledDotProductAttention>(consumer) &&
+                               mark != consumer->get_rt_info().end() && mark->second.as<bool>();
+                    })) {
+                    collision = true;
+                    break;
+                }
+                mask = param;
+            }
+            if (collision) {
+                mask.reset();
+                ++ineligible;
+                continue;
+            }
+            if (!mask) {
+                mask = std::make_shared<ov::op::v0::Parameter>(dtype, full_shape);
+                mask->set_friendly_name(name);
+                mask->output(0).get_tensor().set_names({name});
+                model->add_parameters({mask});
+            }
+        }
+        sdpa->input(3).replace_source_output(mask);
+        sdpa->set_causal(false);
+        sdpa->get_rt_info()[NPUW_HFA_HOST_MASK_RT_KEY] = true;
+        ++replaced;
+    }
+    if (replaced != 0) {
+        model->validate_nodes_and_infer_types();
+    }
+    LOG_INFO("NPUW_ATTN_HFA_HOST_MASK: model="
+             << model->get_friendly_name() << ", SDPAs seen=" << seen << ", replaced=" << replaced
+             << ", skipped (no annotation=" << no_annotation << ", window < C=" << narrow_window
+             << ", extra mask semantics=" << extra_semantics << ", non-float/absent mask=" << non_float
+             << ", invalid attention_mask row=" << invalid_row << ", causal attribute=" << causal_attribute
+             << ", window margin=" << window_margin << ", ineligible SDPA=" << ineligible << ")");
+    return replaced != 0;
+}
+
+}  // namespace ov::npuw

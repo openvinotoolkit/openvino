@@ -20,19 +20,6 @@
 namespace ov {
 namespace npuw {
 
-constexpr const char* NPUW_HFA_HOST_MASK_RT_KEY = "npuw_hfa_host_mask";
-constexpr const char* NPUW_HFA_HOST_MASK_INPUT = "npuw_hfa_host_mask";
-
-// Accept F1 indexed causal, F2 indexed causal with window bounds, F3 padded indexed causal,
-// F4a/F4b triangle plus padding (F4b has a redundant lower bound), and F5 additive triangle plus padding.
-// Shapes must be static. The attention_mask row must be binary.
-// Past [0,h) must be contiguous and fully visible. Zeros in the stored row are not honoured.
-// F2 with W > C is accepted as causal, as in the existing NPUW path. Unknown forms reject.
-// The replacement Parameter must be bound to HostMaskTensor and consumed by HFA.
-// Host fill writes -65504 for hidden columns.
-bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors = true);
-bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model);
-
 // HFA Tile Model input tensor identifiers
 // Represents the input layout for Host Flash Attention tile models
 // Input names: [past_acc, past_max, past_d, k_tile, v_tile, q, mask_tile]
@@ -132,7 +119,6 @@ struct HostFlashAttention {
     // Tiled model for flash attention execution (regular tiles)
     std::shared_ptr<ov::Model> _tile_model;
     std::shared_ptr<ov::Model> _masked_tile_model;
-    bool _host_mask = false;
 
     // Final tiled model for flash attention execution (with division and transpose)
     std::shared_ptr<ov::Model> _final_tile_model;
@@ -301,7 +287,6 @@ struct HostFlashAttention {
     // Compiled tile model for NPU execution (regular tiles)
     ov::SoPtr<ov::ICompiledModel> _compiled_tile_model;
     ov::SoPtr<ov::ICompiledModel> _compiled_masked_tile_model;
-    bool _host_mask = false;
 
     // Compiled FINAL tile model for NPU execution (with division and transpose)
     ov::SoPtr<ov::ICompiledModel> _compiled_final_tile_model;
@@ -400,6 +385,7 @@ struct HFARuntimeContext {
     /// FINAL tile call per run() so a single buffer suffices).
     ov::SoPtr<ov::ITensor> m_final_mask_tile_buffer;
     ov::SoPtr<ov::ITensor> m_masked_mask_tile_buffer;
+
     // ============================================================================
     // State Double-Buffering Optimization
     // ============================================================================
@@ -423,9 +409,6 @@ struct HFARuntimeContext {
         m_mask_tile_buffers.clear();
         m_final_mask_tile_buffer = {};
         m_masked_mask_tile_buffer = {};
-        if (hfa_desc._host_mask) {
-            return;
-        }
 
         // _tile_input_indices.mask is built from final_tile_model only (see
         // build_tile_param_mapping), but create_hfa_tile_model always places the first 6 params

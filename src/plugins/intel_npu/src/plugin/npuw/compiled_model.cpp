@@ -15,6 +15,7 @@
 #include "attn/attn_subgraph.hpp"
 #include "flux2_compiled_model.hpp"
 #include "gqa_compiled_model.hpp"
+#include "host_mask_templates.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"

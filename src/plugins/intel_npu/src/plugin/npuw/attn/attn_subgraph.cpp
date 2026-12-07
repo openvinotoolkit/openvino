@@ -14,7 +14,6 @@
 #include "../attention.hpp"
 #include "../compiled_model.hpp"
 #include "../host_flash_attention.hpp"
-#include "../host_mask_tensor.hpp"
 #include "../infer_request_utils.hpp"
 #include "../just_sync_infer_request.hpp"
 #include "../logging.hpp"
@@ -22,6 +21,7 @@
 #include "../partitioning/patterns/sdpa.hpp"
 #include "../pyramid_attention.hpp"
 #include "../serialization.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 
 namespace ov {
 namespace npuw {
@@ -485,6 +485,16 @@ void extract_and_copy_tile(const ov::SoPtr<ov::ITensor>& source_tensor,
         OPENVINO_THROW("HFA tile extraction error: destination tensor for '",
                        tensor_name,
                        "' is not continuous - cannot perform direct copy");
+    }
+
+    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(source_tensor._ptr)) {
+        OPENVINO_ASSERT(source_tensor->get_element_type() == dest_tensor->get_element_type());
+        ov::npuw::util::make_tensor_slice(source_tensor,
+                                          sequence_dim,
+                                          sequence_offset,
+                                          sequence_offset + sequence_length)
+            ->copy_to(dest_tensor._ptr);
+        return;
     }
 
     auto source_view = ov::npuw::util::view(source_tensor, sequence_dim, sequence_offset, sequence_length);
@@ -1038,12 +1048,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         auto query_tensor = hfa_input(sdpa_in.query, "query");
                         auto present_key_tensor = hfa_input(sdpa_in.present_key, "present key");
                         auto attention_mask_tensor = hfa_input(sdpa_in.attention_mask, "attention mask");
-                        auto* host_mask = hfa_desc->_host_mask
-                                              ? dynamic_cast<runtime::host_flash_attention::HostMaskTensor*>(
-                                                    attention_mask_tensor._ptr.get())
-                                              : nullptr;
-                        OPENVINO_ASSERT(!hfa_desc->_host_mask || host_mask,
-                                        "NPUW_ATTN_HFA_HOST_MASK: the host mask input is not bound");
                         auto present_value_tensor = hfa_input(sdpa_in.present_value, "present value");
                         const uint32_t K_SEQ_DIM = static_cast<uint32_t>(sdpa_info._k_seq_dim);
                         OPENVINO_ASSERT(K_SEQ_DIM < present_key_tensor->get_shape().size(),
@@ -1133,7 +1137,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         const uint32_t V_SEQ_DIM = static_cast<uint32_t>(sdpa_info._v_seq_dim);
                         constexpr uint32_t MASK_KV_SEQ_DIM = 3;
                         size_t next_available_mask_buffer_idx = 0;
-                        const int64_t history = state.hfa_selector->history_length();
                         // For the fused hfa, the regular tile model has no mask input (6 inputs)
                         // (the dequantization inputs of an int8 KV cache come after the mask and are not counted)
                         const bool uses_mask =
@@ -1301,23 +1304,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                 "V zero-point");
                             }
 
-                            if (process_with_mask && host_mask) {
-                                const auto& port = model->inputs()[tile_in.mask];
-                                request->set_tensor(port,
-                                                    host_mask->tile(
-                                                        mask_offset,
-                                                        tile_length,
-                                                        port.get_shape()[2],
-                                                        sdpa_info._query_size,
-                                                        past_total_length,
-                                                        is_final_tile,
-                                                        [&ctx](const ov::element::Type& dtype,
-                                                               const ov::Shape& shape,
-                                                               const std::string& device) {
-                                                            return get_request(ctx).allocate_mem(dtype, shape, device);
-                                                        },
-                                                        get_request(ctx).subgraph_device(ctx.real_subgraph_idx)));
-                            } else if (process_with_mask && attention_mask_tensor) {
+                            if (process_with_mask && attention_mask_tensor) {
                                 if (can_reuse_tensor_zero_copy(attention_mask_tensor,
                                                                mask_tile_buffer,
                                                                MASK_KV_SEQ_DIM,
@@ -1396,6 +1383,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                             " positions are required");
                         }
 
+                        const int64_t history = state.hfa_selector->history_length();
                         const bool classify_history = total_kv_length == global_context_length;
 
                         // Iterate through KV blocks; each block contributes block_size/past_tile_size
@@ -1420,17 +1408,10 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                              block_tensor(past_value_zp_blocks)};
 
                             for (int64_t t = 0; t < tiles_in_block && remaining_full_tiles > 0; ++t) {
-                                using PastTileClass = runtime::host_flash_attention::HostMaskTensor::PastTileClass;
-                                const auto tile_class = host_mask ? host_mask->past_tile_class(mask_tile_offset,
-                                                                                               past_tile_size,
-                                                                                               past_total_length)
-                                                                  : PastTileClass::Visible;
-                                if (host_mask ? tile_class != PastTileClass::Masked
-                                              : !classify_history || mask_tile_offset < history) {
-                                    const bool masked = host_mask ? tile_class == PastTileClass::Mixed
-                                                                  : classify_history &&
-                                                                        mask_tile_offset + past_tile_size > history &&
-                                                                        hfa_desc->_compiled_masked_tile_model;
+                                if (!classify_history || mask_tile_offset < history) {
+                                    const bool masked = classify_history &&
+                                                        mask_tile_offset + past_tile_size > history &&
+                                                        hfa_desc->_compiled_masked_tile_model;
                                     auto& tile_request =
                                         masked ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
                                                : regular_tile_request;
@@ -1663,8 +1644,6 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
         if (stream.input()) {
             NPUW_ASSERT(submodel_ctx != nullptr);
             mutable_hfa->_compiled_final_tile_model = submodel_ctx->compiled_model;
-            OPENVINO_ASSERT(!mutable_hfa->_host_mask || mutable_hfa->_compiled_masked_tile_model,
-                            "NPUW_ATTN_HFA_HOST_MASK: missing compiled masked tile model in blob");
             LOG_DEBUG("Set compiled final tile model reference for host flash attention");
         }
     }

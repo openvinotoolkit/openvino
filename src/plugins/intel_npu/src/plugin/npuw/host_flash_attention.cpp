@@ -9,7 +9,6 @@
 
 #include "host_flash_attention.hpp"
 
-#include "host_mask_templates.hpp"
 #include "intel_npu/ops/flash_attention_tile.hpp"
 #include "logging.hpp"
 #include "npuw_transformations/detect_causal_mask.hpp"
@@ -23,118 +22,6 @@
 
 namespace ov {
 namespace npuw {
-
-bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& node : model->get_ops()) {
-        const auto it = node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
-        if (it != node->get_rt_info().end() && it->second.as<bool>()) {
-            if (ov::is_type<ov::op::v13::ScaledDotProductAttention>(node)) {
-                return true;
-            }
-            // Decomposition copies rt_info to shape and scale operations too.
-            if (ov::is_type<ov::op::v1::Add>(node)) {
-                const auto rank = node->get_input_partial_shape(1).rank();
-                if (rank.is_static() && rank.get_length() >= 2 && node->get_input_element_type(1).is_real()) {
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
-bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors) {
-    if (!enabled || !optimize_v_tensors) {
-        return false;
-    }
-    std::shared_ptr<ov::op::v0::Parameter> row;
-    for (const auto& param : model->get_parameters()) {
-        if (param->output(0).get_names().count("attention_mask") || param->get_friendly_name() == "attention_mask") {
-            row = param;
-            break;
-        }
-    }
-    const auto shape = row && row->get_partial_shape().is_static() ? row->get_shape() : ov::Shape{};
-    const bool valid_row = shape.size() == 2 && shape[0] == 1;
-    std::map<ov::element::Type, std::shared_ptr<ov::op::v0::Parameter>> masks;
-    size_t seen = 0, replaced = 0, no_annotation = 0, narrow_window = 0, extra_semantics = 0, non_float = 0,
-           invalid_row = 0, causal_attribute = 0, window_margin = 0, ineligible = 0;
-    for (const auto& node : model->get_ordered_ops()) {
-        auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node);
-        if (!sdpa) {
-            continue;
-        }
-        ++seen;
-        // Sinks decompose through a Slice after Softmax, outside the HFA pattern.
-        if (sdpa->get_input_size() > 5) {
-            ++ineligible;
-            continue;
-        }
-        if (sdpa->get_causal()) {
-            ++causal_attribute;
-            continue;
-        }
-        if (!valid_row) {
-            ++invalid_row;
-            continue;
-        }
-        if (sdpa->get_input_size() < 4 || !sdpa->get_input_element_type(3).is_real()) {
-            ++non_float;
-            continue;
-        }
-        const auto it = sdpa->get_rt_info().find(NPUW_SDPA_MASK_RT_KEY);
-        if (it == sdpa->get_rt_info().end()) {
-            ++no_annotation;
-            continue;
-        }
-        const auto kind = it->second.as<int64_t>();
-        if (kind >= 0 && static_cast<uint64_t>(kind) < shape[1]) {
-            ++narrow_window;
-            continue;
-        }
-        if (kind >= 0 && static_cast<uint64_t>(kind) == shape[1]) {
-            ++window_margin;
-            continue;
-        }
-        if (!detail::match_host_mask_template(sdpa->input_value(3), row, kind, sdpa->get_input_partial_shape(0))) {
-            ++extra_semantics;
-            continue;
-        }
-        const auto dtype = sdpa->get_input_element_type(3);
-        auto& mask = masks[dtype];
-        if (!mask) {
-            const auto name = std::string(NPUW_HFA_HOST_MASK_INPUT) + "_" + dtype.get_type_name();
-            for (const auto& param : model->get_parameters()) {
-                if (param->output(0).get_names().count(name) && param->get_element_type() == dtype &&
-                    param->get_partial_shape().is_static() && param->get_shape() == ov::Shape{1, 1, 1, shape[1]}) {
-                    mask = param;
-                    break;
-                }
-            }
-            if (!mask) {
-                mask = std::make_shared<ov::op::v0::Parameter>(dtype, ov::Shape{1, 1, 1, shape[1]});
-                mask->set_friendly_name(name);
-                mask->output(0).get_tensor().set_names({name});
-                model->add_parameters({mask});
-            }
-        }
-        sdpa->input(3).replace_source_output(mask);
-        sdpa->set_causal(false);
-        sdpa->get_rt_info()[NPUW_HFA_HOST_MASK_RT_KEY] = true;
-        ++replaced;
-    }
-    if (replaced != 0) {
-        model->validate_nodes_and_infer_types();
-    }
-    LOG_INFO("NPUW_ATTN_HFA_HOST_MASK: model="
-             << model->get_friendly_name() << ", SDPAs seen=" << seen << ", replaced=" << replaced
-             << ", skipped (no annotation=" << no_annotation << ", window < C=" << narrow_window
-             << ", extra mask semantics=" << extra_semantics << ", non-float/absent mask=" << non_float
-             << ", invalid attention_mask row=" << invalid_row << ", causal attribute=" << causal_attribute
-             << ", window margin=" << window_margin << ", ineligible SDPA=" << ineligible << ")");
-    return replaced != 0;
-}
-
 namespace function {
 
 namespace opp = ov::pass::pattern;
@@ -441,11 +328,8 @@ static FlashAttentionResults execute_host_flash_attention(const HFATileF32Nodes&
     // ========================================================================
 
     // qkm = qk + mask
-    std::shared_ptr<ov::Node> qkm = qk;
-    if (f32_nodes.mask_tile_f32) {
-        qkm = std::make_shared<ov::op::v1::Add>(qk, f32_nodes.mask_tile_f32);
-        qkm->set_friendly_name("qkm");
-    }
+    auto qkm = std::make_shared<ov::op::v1::Add>(qk, f32_nodes.mask_tile_f32);
+    qkm->set_friendly_name("qkm");
 
     // maxx = max(past_max, reduce_max(qkm, axis=-1, keepdims=True))
     auto axes_const = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1});
@@ -761,8 +645,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                                         bool enable_mask_skipping = false,
                                                         bool v_transposed = true,
                                                         const ov::element::Type& output_dtype = ov::element::f16,
-                                                        const KVDequantSpec& dequant = {},
-                                                        bool host_no_mask = false) {
+                                                        const KVDequantSpec& dequant = {}) {
     // Only past (stored) KV is compressed; the final tile receives the freshly computed present KV.
     NPUW_ASSERT(!(is_final_tile && (dequant.key || dequant.value)) && "The final HFA tile has no dequantization");
     LOG_DEBUG("Creating HFA " << (is_final_tile ? "FINAL " : "") << "tile model with tile_size=" << tile_size
@@ -797,7 +680,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     // For the fused operation only the final tile uses a mask, regular tiles skip mask for performance if
     // enable_mask_skipping is true (depending on the model mask type).
     // For the non-fused operation all tiles require mask
-    const bool use_mask = !host_no_mask && (is_final_tile || !fused_flash_attention || !enable_mask_skipping);
+    const bool use_mask = is_final_tile || !fused_flash_attention || !enable_mask_skipping;
     auto f32_nodes = convert_inputs_to_f32(inputs, mask_dtype, compute_dtype, use_mask);
 
     // Dequantization of an int8-compressed past KV tile: a separate subgraph in front of the attention
@@ -1149,6 +1032,7 @@ static bool build_sdpa_param_mapping(HostFlashAttention& hfa,
     if (auto add_param = extract_param(pattern_nodes.add_node->get_input_node_shared_ptr(1))) {
         hfa._attention_mask_param_idx = model->get_parameter_index(add_param);
     }
+
     LOG_INFO("Built SDPA input mapping: query="
              << hfa._query_param_idx << ", present_key=" << hfa._present_key_param_idx
              << ", present_value=" << hfa._present_value_param_idx << ", mask=" << hfa._attention_mask_param_idx);
@@ -1345,9 +1229,9 @@ static int64_t analyze_past_tiling(const std::shared_ptr<ov::Node>& concat_node,
     return query_len;
 }
 
-static std::optional<HostFlashAttention> create_host_flash_attention(const std::shared_ptr<ov::Model>& model,
-                                                                     bool fused_flash_attention,
-                                                                     bool enable_mask_skipping) {
+std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr<ov::Model>& model,
+                                                           bool fused_flash_attention,
+                                                           bool enable_mask_skipping) {
     LOG_INFO("Attempting to create HostFlashAttention"
              << (fused_flash_attention ? " with fused flash attention node" : ""));
     LOG_BLOCK();
@@ -1425,22 +1309,12 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
     std::size_t actual_query_size = q_shape_static[2];  // Actual Q seq_len (may be sliced to 1)
     std::size_t query_size = ov::npuw::resolve_original_query_length(actual_query_size, pattern_nodes.matmul2_node);
 
-    const auto flag = pattern_nodes.add_node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
-    const bool host_mask = flag != pattern_nodes.add_node->get_rt_info().end() && flag->second.as<bool>();
     auto mask_param = ov::npuw::util::find_mask_parameter(pattern_nodes.add_node);
     if (!mask_param) {
         LOG_WARN("Could not find mask parameter in model");
         return std::nullopt;
     }
     auto mask_dtype = mask_param->get_output_element_type(0);
-    if (host_mask) {
-        const auto& rt = pattern_nodes.add_node->get_rt_info();
-        const auto kind = rt.find(NPUW_SDPA_MASK_RT_KEY);
-        OPENVINO_ASSERT(
-            kind != rt.end() && (kind->second.as<int64_t>() < 0 ||
-                                 static_cast<uint64_t>(kind->second.as<int64_t>()) >= mask_param->get_shape().back()),
-            "NPUW_ATTN_HFA_HOST_MASK supports only Causal masks");
-    }
 
     auto output_dtype = ov::element::f16;  // Default fallback
     if (model->outputs().size() > 0) {
@@ -1614,15 +1488,14 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
                                             local_enable_mask_skipping,
                                             v_transposed,
                                             ov::element::f16,
-                                            dequant_spec,
-                                            host_mask);
+                                            dequant_spec);
     if (!tile_model) {
         LOG_WARN("Failed to create HFA tile model");
         return std::nullopt;
     }
 
     std::shared_ptr<ov::Model> masked_tile_model;
-    if (host_mask || (fused_flash_attention && local_enable_mask_skipping)) {
+    if (fused_flash_attention && local_enable_mask_skipping) {
         // Same as the regular tile model, with the mask input. The dequantization inputs of an int8
         // past KV come after the mask, i.e. one index further than in the regular tile model.
         masked_tile_model = create_hfa_tile_model(q_shape_static,
@@ -1663,7 +1536,6 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
     HostFlashAttention hfa;
     hfa._tile_model = tile_model;
     hfa._masked_tile_model = masked_tile_model;
-    hfa._host_mask = host_mask;
     hfa._final_tile_model = final_tile_model;
     hfa._query_size = query_size;  // Query length for PREFILL/GENERATE logic and context_length
     hfa._context_size = context_size;
@@ -1701,23 +1573,6 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
     return hfa;
 }
 
-std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr<ov::Model>& model,
-                                                           bool fused_flash_attention,
-                                                           bool enable_mask_skipping) {
-    const bool host_mask = has_hfa_host_mask(model);
-    try {
-        auto result = create_host_flash_attention(model, fused_flash_attention, enable_mask_skipping);
-        OPENVINO_ASSERT(!host_mask || (result && result->_host_mask),
-                        "NPUW_ATTN_HFA_HOST_MASK: HFA conversion failed; graph-mask fallback is unsafe");
-        return result;
-    } catch (const std::exception& error) {
-        if (host_mask) {
-            OPENVINO_THROW("NPUW_ATTN_HFA_HOST_MASK: HFA conversion failed: ", error.what());
-        }
-        throw;
-    }
-}
-
 }  // namespace function
 
 namespace compiled {
@@ -1734,7 +1589,6 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
     // Store the tile models for later compilation
     _tile_model_to_compile = func_hfa._tile_model;
     _masked_tile_model_to_compile = func_hfa._masked_tile_model;
-    _host_mask = func_hfa._host_mask;
     _final_tile_model_to_compile = func_hfa._final_tile_model;
 
     // Copy query size, context size, and K/V sequence dimensions from function HFA
@@ -1828,9 +1682,6 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
 }
 
 bool HostFlashAttention::is_valid() const {
-    if (_host_mask && !_compiled_masked_tile_model) {
-        return false;
-    }
     if (_compiled_tile_model == nullptr || _compiled_final_tile_model == nullptr || _past_tile_size <= 0 ||
         _final_tile_size <= 0 || _sdpa_attention_info._query_size == 0 ||
         static_cast<std::size_t>(_final_tile_size) != _sdpa_attention_info._query_size) {
