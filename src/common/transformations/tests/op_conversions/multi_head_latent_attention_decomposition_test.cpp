@@ -282,21 +282,27 @@ TEST_F(MlaDecompositionF16, MaskedKeyIsExcludedWithLargeLogits) {
     };
 }
 
-// A scale that rounds to the narrow type's maximum must still build the constant (no range-check failure).
-TEST(MlaDecompositionScale, BoundaryScalesDecompose) {
-    for (const auto& [type, scale] : {std::pair{element::f16, 65505.f},
-                                      std::pair{element::f16, 65536.f},
-                                      std::pair{element::bf16, 3.4e38f},
-                                      std::pair{element::bf16, 1e-39f}}) {
-        auto model = getModel(MlaCase{"scale", 1, 2, 0, {1}, 2, 1, 2, 1, 0, true, scale}, type);
-        pass::Manager manager;
-        manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
-        ASSERT_NO_THROW(manager.run_passes(model));
-        for (const auto& op : model->get_ops()) {
-            EXPECT_FALSE(ov::is_type<op::internal::MultiHeadLatentAttention>(op));
-        }
-    }
+// A scale that rounds to the narrow type's maximum, or leaves its range, must still lower to a valid graph.
+struct ScaleCase {
+    element::Type type;
+    float scale;
+};
+
+class MlaDecompositionBoundaryScale : public MlaDecompositionTestsF, public ::testing::WithParamInterface<ScaleCase> {};
+
+TEST_P(MlaDecompositionBoundaryScale, Lowers) {
+    const auto& p = GetParam();
+    const MlaCase c{"scale", 1, 2, 0, {1}, 2, 1, 2, 1, 0, true, p.scale};
+    model = getModel(c, p.type);
+    model_ref = getModelRef(c, p.type, true);
 }
+
+INSTANTIATE_TEST_SUITE_P(MultiHeadLatentAttention,
+                         MlaDecompositionBoundaryScale,
+                         ::testing::Values(ScaleCase{element::f16, 65505.f},
+                                           ScaleCase{element::f16, 65536.f},
+                                           ScaleCase{element::bf16, 3.4e38f},
+                                           ScaleCase{element::bf16, 1e-39f}));
 
 // The f32 scale attribute must survive an f16 model: 65536 is not an f16 value, yet the scaled logits are finite.
 TEST_F(MlaDecompositionF16, ScaleOutsideF16RangeIsPreserved) {
