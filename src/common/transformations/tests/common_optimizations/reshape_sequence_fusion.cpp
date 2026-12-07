@@ -390,6 +390,36 @@ TEST_F(TransformationTestsF, ReshapeSequenceFusionOptInPreservesMultipleConsumer
     manager.register_pass<ov::pass::ReshapeSequenceFusion>(false, true);
 }
 
+TEST_F(TransformationTestsF, ReshapeSequenceFusionOptInRespectsCallback) {
+    auto data = std::make_shared<opset6::Parameter>(element::f32, Shape{1, 2, 3});
+    auto a = reshape(data, {-1, 2}, false);
+    auto b = reshape(a, {-1, 3}, false);
+    model = std::make_shared<Model>(OutputVector{b}, ParameterVector{data});
+    manager.register_pass<ov::pass::ReshapeSequenceFusion>(false, true);
+    manager.get_pass_config()->set_callback<ov::pass::ReshapeSequenceFusion>([](const std::shared_ptr<const Node>&) {
+        return true;
+    });
+}
+
+TEST_F(TransformationTestsF, ReshapeSequenceFusionDefaultIgnoresCallback) {
+    {
+        auto data = std::make_shared<opset6::Parameter>(element::f32, Shape{1, 2, 3});
+        auto a = reshape(data, {3, 2}, false);
+        auto b = reshape(a, {6}, false);
+        model = std::make_shared<Model>(OutputVector{b}, ParameterVector{data});
+        manager.register_pass<ov::pass::ReshapeSequenceFusion>(false);
+        manager.get_pass_config()->set_callback<ov::pass::ReshapeSequenceFusion>(
+            [](const std::shared_ptr<const Node>&) {
+                return true;
+            });
+    }
+    {
+        auto data = std::make_shared<opset6::Parameter>(element::f32, Shape{1, 2, 3});
+        auto b = reshape(data, {6}, false);
+        model_ref = std::make_shared<Model>(OutputVector{b}, ParameterVector{data});
+    }
+}
+
 TEST_F(TransformationTestsF, ReshapeSequenceFusionEliminate) {
     {
         auto data = std::make_shared<opset6::Parameter>(element::f32, Shape{1, 2, 3});

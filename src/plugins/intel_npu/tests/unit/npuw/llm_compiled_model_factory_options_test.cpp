@@ -27,6 +27,8 @@
 #include "npuw_transformations/insert_vocab_sub128.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
@@ -36,7 +38,9 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tile.hpp"
@@ -1244,6 +1248,37 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintCollapsesExpertsIntoMoeCo
     }
 }
 
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedReshapeCleanupOnlyTouchesMoeOutputs) {
+    auto model = build_qwen3_moe_llm_model();
+    ov::npuw::moe::apply_moe_fusion(model);
+    std::shared_ptr<ov::op::internal::MOECompressed> moe;
+    for (const auto& node : model->get_ops()) {
+        moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
+        if (moe != nullptr) {
+            break;
+        }
+    }
+    ASSERT_NE(moe, nullptr);
+
+    const auto flat_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    const auto moe_flat = std::make_shared<ov::op::v1::Reshape>(moe, flat_shape, false);
+    const auto moe_shape = std::make_shared<ov::op::v3::ShapeOf>(moe, ov::element::i64);
+    const auto moe_restore = std::make_shared<ov::op::v1::Reshape>(moe_flat, moe_shape, false);
+
+    const auto unrelated = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 3});
+    const auto unrelated_flat = std::make_shared<ov::op::v1::Reshape>(unrelated, flat_shape, false);
+    const auto unrelated_shape = std::make_shared<ov::op::v3::ShapeOf>(unrelated, ov::element::i64);
+    const auto unrelated_restore = std::make_shared<ov::op::v1::Reshape>(unrelated_flat, unrelated_shape, false);
+    model->add_parameters({unrelated});
+    model->add_results(
+        {std::make_shared<ov::op::v0::Result>(moe_restore), std::make_shared<ov::op::v0::Result>(unrelated_restore)});
+    model->validate_nodes_and_infer_types();
+
+    ov::npuw::moe::apply_moe_fusion(model);
+    EXPECT_EQ(moe_restore->get_input_node_shared_ptr(0), moe);
+    EXPECT_EQ(unrelated_restore->get_input_node_shared_ptr(0), unrelated_flat);
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintIsIndependentPerStage) {
     RecordingFactory recorder;
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
@@ -1347,6 +1382,112 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintFusesGptOssExpertsWithSwa
                                           recorder));
     for (const auto* call : {&require_call(recorder, "_prefill"), &require_call_containing(recorder, "_kv")}) {
         expect_gptoss_fused_attributes(call->model, 1);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintAcceptsExactGptOssLaneStops) {
+    auto model = build_moe_llm_model();
+    size_t updated_slices = 0;
+    for (const auto& node : model->get_ops()) {
+        const auto slice = ov::as_type_ptr<ov::op::v8::Slice>(node);
+        if (slice == nullptr) {
+            continue;
+        }
+        const auto& name = slice->get_friendly_name();
+        const bool swish_lane = name.find(".expert.slice_act") != std::string::npos;
+        const bool clamp_lane = name.find(".expert.slice_gate") != std::string::npos;
+        if (swish_lane || clamp_lane) {
+            const auto width = slice->get_input_partial_shape(0)[2].get_length();
+            const auto stop = width - 1 + (clamp_lane ? 1 : 0);
+            slice->input(2).replace_source_output(ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {stop}));
+            ++updated_slices;
+        }
+    }
+    ASSERT_GE(updated_slices, 2u);
+    model->validate_nodes_and_infer_types();
+
+    RecordingFactory recorder;
+    ASSERT_NO_THROW(create_compiled_model(model,
+                                          {{"NPUW_LLM_SHARED_HEAD", "NO"}, {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                                          recorder));
+    expect_gptoss_fused_attributes(require_call_containing(recorder, "_kv").model, 0);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintRejectsUnsafeGptOssActivations) {
+    enum class Variant { Contiguous, SameLane, AsymmetricClamp, DifferentOffset, CroppedTokens, StridedTokens };
+    for (const auto variant : {Variant::Contiguous,
+                               Variant::SameLane,
+                               Variant::AsymmetricClamp,
+                               Variant::DifferentOffset,
+                               Variant::CroppedTokens,
+                               Variant::StridedTokens}) {
+        SCOPED_TRACE(static_cast<int>(variant));
+        auto model = build_moe_llm_model();
+        size_t updated = 0;
+        for (const auto& node : model->get_ops()) {
+            const auto& name = node->get_friendly_name();
+            const auto slice = ov::as_type_ptr<ov::op::v8::Slice>(node);
+            const bool swish_lane = name.find(".expert.slice_act") != std::string::npos;
+            const bool clamp_lane = name.find(".expert.slice_gate") != std::string::npos;
+            if (slice != nullptr && (swish_lane || clamp_lane)) {
+                if (variant == Variant::Contiguous) {
+                    const auto width = slice->get_input_partial_shape(0)[2].get_length();
+                    const auto start = clamp_lane ? width / 2 : 0;
+                    const auto stop = clamp_lane ? width : width / 2;
+                    slice->input(1).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {start}));
+                    slice->input(2).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {stop}));
+                    slice->input(3).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+                    ++updated;
+                } else if (variant == Variant::SameLane && clamp_lane) {
+                    slice->input(1).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
+                    ++updated;
+                } else if (variant == Variant::CroppedTokens || variant == Variant::StridedTokens) {
+                    const int64_t stop = variant == Variant::CroppedTokens ? 1 : std::numeric_limits<int64_t>::max();
+                    const int64_t step = variant == Variant::StridedTokens ? 2 : 1;
+                    const int64_t lane = clamp_lane ? 1 : 0;
+                    slice->input(1).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, lane}));
+                    slice->input(2).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64,
+                                                     ov::Shape{2},
+                                                     {stop, std::numeric_limits<int64_t>::max()}));
+                    slice->input(3).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{step, 2}));
+                    slice->input(4).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}));
+                    ++updated;
+                }
+            }
+            if (variant == Variant::AsymmetricClamp && name.find(".expert.clamp") != std::string::npos) {
+                const auto clamp = ov::as_type_ptr<ov::op::v0::Clamp>(node);
+                ASSERT_NE(clamp, nullptr);
+                auto replacement = std::make_shared<ov::op::v0::Clamp>(clamp->input_value(0), -6.0, 7.0);
+                replacement->set_friendly_name(name);
+                ov::replace_node(clamp, replacement);
+                ++updated;
+            }
+            if (variant == Variant::DifferentOffset && name.find(".expert.gate_add") != std::string::npos) {
+                const auto add = ov::as_type_ptr<ov::op::v1::Add>(node);
+                ASSERT_NE(add, nullptr);
+                add->input(1).replace_source_output(
+                    ov::op::v0::Constant::create(add->get_element_type(), ov::Shape{1}, {2.0f}));
+                ++updated;
+            }
+        }
+        ASSERT_GT(updated, 0u);
+        model->validate_nodes_and_infer_types();
+        RecordingFactory recorder;
+        OV_EXPECT_THROW_HAS_SUBSTRING(
+            create_compiled_model(model,
+                                  {{"NPUW_LLM_SHARED_HEAD", "NO"}, {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                                  recorder),
+            ov::Exception,
+            "MoE hint FUSED");
+        EXPECT_TRUE(recorder.calls().empty());
     }
 }
 

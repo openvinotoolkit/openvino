@@ -5,7 +5,10 @@
 #include "llm_moe.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,10 +21,18 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/core/validation_util.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/moe.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/validate.hpp"
 #include "openvino/util/common_util.hpp"
@@ -76,6 +87,141 @@ void restore_weightless_attrs(const std::shared_ptr<ov::Model>& model,
             rt_info[ov::WeightlessCacheAttribute::get_type_info_static()] = it->second.attr;
         }
     }
+}
+
+template <typename T>
+std::shared_ptr<T> find_input(const std::shared_ptr<const ov::Node>& node) {
+    if (node == nullptr) {
+        return nullptr;
+    }
+    for (const auto& input : node->input_values()) {
+        if (auto match = ov::as_type_ptr<T>(input.get_node_shared_ptr())) {
+            return match;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<double> uniform_finite_constant(const std::shared_ptr<ov::op::v0::Constant>& constant) {
+    if (constant == nullptr) {
+        return std::nullopt;
+    }
+    const auto values = constant->cast_vector<double>();
+    if (values.empty() || !std::isfinite(values.front()) ||
+        !std::all_of(values.begin(), values.end(), [&](double value) {
+            return value == values.front();
+        })) {
+        return std::nullopt;
+    }
+    return values.front();
+}
+
+std::optional<size_t> interleaved_lane(const std::shared_ptr<ov::op::v8::Slice>& slice) {
+    if (slice == nullptr) {
+        return std::nullopt;
+    }
+    const auto starts_node = ov::as_type_ptr<ov::op::v0::Constant>(slice->get_input_node_shared_ptr(1));
+    const auto stops_node = ov::as_type_ptr<ov::op::v0::Constant>(slice->get_input_node_shared_ptr(2));
+    const auto steps_node = ov::as_type_ptr<ov::op::v0::Constant>(slice->get_input_node_shared_ptr(3));
+    const auto axes_node = ov::as_type_ptr<ov::op::v0::Constant>(slice->get_input_node_shared_ptr(4));
+    if (starts_node == nullptr || stops_node == nullptr || steps_node == nullptr || axes_node == nullptr) {
+        return std::nullopt;
+    }
+
+    const auto starts = starts_node->cast_vector<int64_t>();
+    const auto stops = stops_node->cast_vector<int64_t>();
+    const auto steps = steps_node->cast_vector<int64_t>();
+    const auto axes = axes_node->cast_vector<int64_t>();
+    if (starts.size() != stops.size() || starts.size() != steps.size() || starts.size() != axes.size()) {
+        return std::nullopt;
+    }
+
+    const auto& input_shape = slice->get_input_partial_shape(0);
+    const auto rank = input_shape.rank();
+    if (rank.is_dynamic() || rank.get_length() != 3 || input_shape[2].is_dynamic() ||
+        input_shape[2].get_length() <= 0 || input_shape[2].get_length() % 2 != 0) {
+        return std::nullopt;
+    }
+
+    std::vector<bool> seen_axes(3, false);
+    std::optional<size_t> lane;
+    for (size_t i = 0; i < axes.size(); ++i) {
+        if (axes[i] < -rank.get_length() || axes[i] >= rank.get_length()) {
+            return std::nullopt;
+        }
+        const auto axis = ov::util::normalize_axis(axes[i], rank.get_length());
+        if (seen_axes[axis]) {
+            return std::nullopt;
+        }
+        seen_axes[axis] = true;
+        if (axis != 2) {
+            const auto max_length = input_shape[axis].get_max_length();
+            if (starts[i] != 0 || steps[i] != 1 || stops[i] < 0 ||
+                (max_length < 0 ? stops[i] != std::numeric_limits<int64_t>::max() : stops[i] < max_length)) {
+                return std::nullopt;
+            }
+            continue;
+        }
+        if (lane.has_value() || steps[i] != 2 || starts[i] < 0 || starts[i] > 1) {
+            return std::nullopt;
+        }
+        // A half-open stop need only include the last element of this lane.
+        if (stops[i] < input_shape[2].get_length() - 1 + starts[i]) {
+            return std::nullopt;
+        }
+        lane = static_cast<size_t>(starts[i]);
+    }
+    return lane;
+}
+
+bool has_supported_2gemm_activation(const std::shared_ptr<const ov::Node>& root) {
+    const auto reduce = find_input<ov::op::v1::ReduceSum>(root);
+    const auto weighted = find_input<ov::op::v1::Multiply>(reduce);
+    std::shared_ptr<ov::Node> down = find_input<ov::op::internal::GatherMatmulCompressed>(weighted);
+    if (down == nullptr) {
+        down = find_input<ov::op::internal::GatherMatmul>(weighted);
+    }
+    const auto activation = find_input<ov::op::v1::Multiply>(down);
+    const auto add = find_input<ov::op::v1::Add>(activation);
+    const auto swish = find_input<ov::op::v4::Swish>(activation);
+    const auto clamp = find_input<ov::op::v0::Clamp>(add);
+    const auto minimum = find_input<ov::op::v1::Minimum>(swish);
+    const auto clamped_slice = find_input<ov::op::v8::Slice>(clamp);
+    const auto swish_slice = find_input<ov::op::v8::Slice>(minimum);
+    if (clamp == nullptr || swish == nullptr || swish->get_input_size() != 2 || clamped_slice == nullptr ||
+        swish_slice == nullptr || clamped_slice->input_value(0) != swish_slice->input_value(0)) {
+        return false;
+    }
+
+    const auto clamp_min = clamp->get_min();
+    const auto clamp_max = clamp->get_max();
+    const auto minimum_value = uniform_finite_constant(find_input<ov::op::v0::Constant>(minimum));
+    const auto offset = uniform_finite_constant(find_input<ov::op::v0::Constant>(add));
+    const auto beta =
+        uniform_finite_constant(ov::as_type_ptr<ov::op::v0::Constant>(swish->get_input_node_shared_ptr(1)));
+    const float expert_alpha = static_cast<float>(clamp_max);
+    const float expert_beta = beta ? static_cast<float>(*beta) : 0.0f;
+    if (!std::isfinite(clamp_min) || !std::isfinite(clamp_max) || clamp_max < 0.0 || clamp_min != -clamp_max ||
+        !std::isfinite(expert_alpha) || static_cast<double>(expert_alpha) != clamp_max || !minimum_value ||
+        *minimum_value != clamp_max || !offset || *offset != 1.0 || !beta || !std::isfinite(expert_beta) ||
+        static_cast<double>(expert_beta) != *beta) {
+        return false;
+    }
+
+    const auto clamped_lane = interleaved_lane(clamped_slice);
+    const auto swish_lane = interleaved_lane(swish_slice);
+    return clamped_lane.has_value() && swish_lane.has_value() && *clamped_lane != *swish_lane;
+}
+
+bool is_moe_output_reshape(const std::shared_ptr<const ov::Node>& root) {
+    if (!ov::is_type<ov::op::v1::Reshape>(root)) {
+        return false;
+    }
+    auto source = root->get_input_node_shared_ptr(0);
+    while (ov::is_type<ov::op::v1::Reshape>(source) || ov::is_type<ov::op::v0::Convert>(source)) {
+        source = source->get_input_node_shared_ptr(0);
+    }
+    return ov::is_type<ov::op::internal::MOECompressed>(source);
 }
 
 void validate_moe_fused(const std::shared_ptr<ov::Model>& model) {
@@ -248,6 +394,18 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     // expert forms, precisions, dimensions, and group sizes during compilation.
     manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
                                                                                  supported_weights_types);
+    manager.get_pass_config()->set_callback<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>(
+        [](const std::shared_ptr<const ov::Node>& root) {
+            if (has_supported_2gemm_activation(root)) {
+                return false;
+            }
+            LOG_DEBUG("Skipping two-GEMM MoE fusion: unsupported activation semantics");
+            return true;
+        });
+    manager.get_pass_config()->set_callback<ov::pass::ReshapeSequenceFusion>(
+        [](const std::shared_ptr<const ov::Node>& root) {
+            return !is_moe_output_reshape(root);
+        });
     manager.register_pass<ov::pass::MoeOpFusion>();
     manager.register_pass<ov::pass::ReshapeSequenceFusion>(false, true);
     manager.register_pass<ov::pass::Validate>();

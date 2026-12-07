@@ -76,10 +76,14 @@ ReshapeSequenceFusion::ReshapeSequenceFusion(bool use_shape_for_elimination, boo
     auto reshape_b_pattern = pattern::any_input();
     auto reshape_b = pattern::wrap_type<v1::Reshape>({reshape_a, reshape_b_pattern});
 
-    matcher_pass_callback callback = [=](pattern::Matcher& m) {
+    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto input = pattern_map.at(reshape_input);
         auto reshape = m.get_match_root();
+
+        if (allow_special_zero_false && transformation_callback(reshape)) {
+            return false;
+        }
 
         auto pattern_a = pattern_map.at(reshape_a_pattern);
         auto pattern_b = pattern_map.at(reshape_b_pattern);

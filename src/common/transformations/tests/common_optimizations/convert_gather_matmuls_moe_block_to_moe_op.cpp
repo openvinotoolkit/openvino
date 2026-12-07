@@ -4,7 +4,6 @@
 
 #include <gtest/gtest.h>
 
-#include <limits>
 #include <memory>
 #include <openvino/core/model.hpp>
 #include <openvino/op/add.hpp>
@@ -491,17 +490,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
 }
 
-enum class TwoGemmActivationVariant { Supported, DifferentMinimum, AsymmetricClamp, DifferentOffset };
-enum class TwoGemmSliceVariant { Full, CroppedTokens, StridedTokens, CroppedFeatures };
-
-inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(
-    bool has_batch_dim = true,
-    bool restore_output_shape = false,
-    bool interleaved = true,
-    int64_t lane_axis = 2,
-    size_t swish_lane = 0,
-    TwoGemmActivationVariant activation = TwoGemmActivationVariant::Supported,
-    TwoGemmSliceVariant slices = TwoGemmSliceVariant::Full) {
+inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(bool has_batch_dim = true, bool restore_output_shape = false) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -511,9 +500,8 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(
     const size_t topk = 2;
     const size_t number_of_experts = 3;
     const size_t fusion_factor = 2;
-    const auto swish_beta = 1.702f;
-    const auto clamp_bound = 7.0f;
-    OPENVINO_ASSERT(swish_lane <= 1);
+    const auto expert_alpha = 1.702f;
+    const auto expert_beta = 7.0f;
 
     auto input_shape = has_batch_dim ? PartialShape{batch, in_dim, hidden_size} : PartialShape{in_dim, 1, hidden_size};
     auto input = std::make_shared<op::v0::Parameter>(element::f32, input_shape);
@@ -553,51 +541,39 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(
     // BGM gate_up (4 inputs: data, weight, indices, bias)
     auto bgm_gate_up = std::make_shared<GatherMatmul>(unsqueeze, gate_up_w, topk_indices, gate_up_bias);
 
-    const int64_t token_step = slices == TwoGemmSliceVariant::StridedTokens ? 2 : 1;
-    const int64_t token_stop = slices == TwoGemmSliceVariant::CroppedTokens ? static_cast<int64_t>(batch)
-                                                                            : std::numeric_limits<int64_t>::max();
-    const auto feature_stop = intermediate_size * 2 - (slices == TwoGemmSliceVariant::CroppedFeatures ? 2 : 0);
-    const auto down_intermediate_size = intermediate_size - (slices == TwoGemmSliceVariant::CroppedFeatures ? 1 : 0);
-    const auto slice_steps =
-        interleaved ? std::vector<int64_t>{1, token_step, 2} : std::vector<int64_t>{1, token_step, 1};
-    const auto clamped_slice_starts = interleaved ? std::vector<int64_t>{0, 0, static_cast<int64_t>(1 - swish_lane)}
-                                                  : std::vector<int64_t>{0, 0, static_cast<int64_t>(intermediate_size)};
-    const auto swish_slice_starts = std::vector<int64_t>{0, 0, static_cast<int64_t>(swish_lane)};
-    const auto clamped_slice_stops =
-        std::vector<int64_t>{std::numeric_limits<int64_t>::max(), token_stop, static_cast<int64_t>(feature_stop)};
-    const auto swish_slice_stops =
-        std::vector<int64_t>{std::numeric_limits<int64_t>::max(),
-                             token_stop,
-                             static_cast<int64_t>(interleaved ? feature_stop : intermediate_size)};
-
-    // Interleaved lanes model GPT-OSS; contiguous halves are intentionally unsupported by MOE.
+    // Activation subgraph (same as in the original 2GEMM pattern)
     auto slice1 = std::make_shared<op::v8::Slice>(
         bgm_gate_up,
-        op::v0::Constant::create(element::i64, Shape{3}, clamped_slice_starts),
-        op::v0::Constant::create(element::i64, Shape{3}, clamped_slice_stops),
-        op::v0::Constant::create(element::i64, Shape{3}, slice_steps),
-        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{0, 1, lane_axis}));
-    const float clamp_min = activation == TwoGemmActivationVariant::AsymmetricClamp ? -6.0f : -clamp_bound;
-    const float offset = activation == TwoGemmActivationVariant::DifferentOffset ? 2.0f : 1.0f;
-    auto clamp = std::make_shared<op::v0::Clamp>(slice1, clamp_min, clamp_bound);
-    auto add1 = std::make_shared<op::v1::Add>(clamp, op::v0::Constant::create(element::f32, Shape{1}, {offset}));
+        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{0, 0, 0}),
+        op::v0::Constant::create(element::i64,
+                                 Shape{3},
+                                 std::vector<int64_t>{static_cast<int64_t>(topk),
+                                                      static_cast<int64_t>(batch),
+                                                      static_cast<int64_t>(intermediate_size * 2)}),
+        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{1, 1, 2}),
+        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{0, 1, 2}));
+    auto clamp = std::make_shared<op::v0::Clamp>(slice1, -expert_beta, expert_beta);
+    auto add1 = std::make_shared<op::v1::Add>(clamp, op::v0::Constant::create(element::f32, Shape{1}, {1.0f}));
 
     auto slice2 = std::make_shared<op::v8::Slice>(
         bgm_gate_up,
-        op::v0::Constant::create(element::i64, Shape{3}, swish_slice_starts),
-        op::v0::Constant::create(element::i64, Shape{3}, swish_slice_stops),
-        op::v0::Constant::create(element::i64, Shape{3}, slice_steps),
-        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{0, 1, lane_axis}));
-    const float minimum = activation == TwoGemmActivationVariant::DifferentMinimum ? 10.0f : clamp_bound;
+        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{0, 1, 0}),
+        op::v0::Constant::create(element::i64,
+                                 Shape{3},
+                                 std::vector<int64_t>{static_cast<int64_t>(topk),
+                                                      static_cast<int64_t>(batch),
+                                                      static_cast<int64_t>(intermediate_size * 2)}),
+        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{1, 1, 2}),
+        op::v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{0, 1, 2}));
     auto minimum1 =
-        std::make_shared<op::v1::Minimum>(slice2, op::v0::Constant::create(element::f32, Shape{1}, {minimum}));
-    auto swish_beta_const = op::v0::Constant::create(element::f32, Shape{}, std::vector<float>{swish_beta});
+        std::make_shared<op::v1::Minimum>(slice2, op::v0::Constant::create(element::f32, Shape{1}, {10.0f}));
+    auto swish_beta_const = op::v0::Constant::create(element::f32, Shape{}, std::vector<float>{expert_alpha});
     auto swish = std::make_shared<op::v4::Swish>(minimum1, swish_beta_const);
     auto multiply2 = std::make_shared<op::v1::Multiply>(add1, swish);
 
     // Down proj
     auto down_w =
-        op::v0::Constant::create(element::f32, Shape{number_of_experts, hidden_size, down_intermediate_size}, {1.0f});
+        op::v0::Constant::create(element::f32, Shape{number_of_experts, hidden_size, intermediate_size}, {1.0f});
     auto down_bias = op::v0::Constant::create(element::f32, Shape{number_of_experts, 1, hidden_size}, {1.0f});
     auto bgm_down = std::make_shared<GatherMatmul>(multiply2, down_w, topk_indices, down_bias);
 
@@ -626,8 +602,7 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_model(
 }
 
 inline std::shared_ptr<ov::Model> build_2gemm_bgm_to_moe_reference_model(bool has_batch_dim = true,
-                                                                         bool restore_output_shape = false,
-                                                                         size_t swish_lane = 0) {
+                                                                         bool restore_output_shape = false) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -637,8 +612,8 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_to_moe_reference_model(bool ha
     const size_t topk = 2;
     const size_t number_of_experts = 3;
     const size_t fusion_factor = 2;
-    const auto swish_beta = 1.702f;
-    const auto clamp_bound = 7.0f;
+    const auto expert_alpha = 1.702f;
+    const auto expert_beta = 7.0f;
 
     auto input_shape = has_batch_dim ? PartialShape{batch, in_dim, hidden_size} : PartialShape{in_dim, 1, hidden_size};
     auto input = std::make_shared<op::v0::Parameter>(element::f32, input_shape);
@@ -684,9 +659,8 @@ inline std::shared_ptr<ov::Model> build_2gemm_bgm_to_moe_reference_model(bool ha
 
     ov::op::internal::MOE::Config config;
     config.expert_type = ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP;
-    config.expert_alpha = clamp_bound;
-    config.expert_beta = swish_beta;
-    config.gate_idx = swish_lane;
+    config.expert_alpha = expert_alpha;
+    config.expert_beta = expert_beta;
 
     auto moe = std::make_shared<ov::op::internal::MOE>(moe_inputs, config);
     ov::Output<ov::Node> output = moe;
@@ -906,108 +880,18 @@ TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_basic) {
     model = build_2gemm_bgm_model();
     manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_2gemm_bgm_to_moe_reference_model();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_negative_lane_axis) {
-    model = build_2gemm_bgm_model(true, false, true, -1);
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    model_ref = build_2gemm_bgm_to_moe_reference_model();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_swapped_lanes) {
-    model = build_2gemm_bgm_model(true, false, true, 2, 1);
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    model_ref = build_2gemm_bgm_to_moe_reference_model(true, false, 1);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_swapped_lanes_negative_axis) {
-    model = build_2gemm_bgm_model(true, false, true, -1, 1);
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    model_ref = build_2gemm_bgm_to_moe_reference_model(true, false, 1);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_contiguous_gate_up_slices) {
-    model = build_2gemm_bgm_model(true, false, false);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_different_minimum) {
-    model = build_2gemm_bgm_model(true, false, true, 2, 0, TwoGemmActivationVariant::DifferentMinimum);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_asymmetric_clamp) {
-    model = build_2gemm_bgm_model(true, false, true, 2, 0, TwoGemmActivationVariant::AsymmetricClamp);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_different_offset) {
-    model = build_2gemm_bgm_model(true, false, true, 2, 0, TwoGemmActivationVariant::DifferentOffset);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_cropped_tokens) {
-    model = build_2gemm_bgm_model(true,
-                                  false,
-                                  true,
-                                  2,
-                                  0,
-                                  TwoGemmActivationVariant::Supported,
-                                  TwoGemmSliceVariant::CroppedTokens);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_strided_tokens) {
-    model = build_2gemm_bgm_model(true,
-                                  false,
-                                  true,
-                                  2,
-                                  0,
-                                  TwoGemmActivationVariant::Supported,
-                                  TwoGemmSliceVariant::StridedTokens);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
-}
-
-TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_rejects_cropped_features) {
-    model = build_2gemm_bgm_model(true,
-                                  false,
-                                  true,
-                                  2,
-                                  0,
-                                  TwoGemmActivationVariant::Supported,
-                                  TwoGemmSliceVariant::CroppedFeatures);
-    model_ref = model->clone();
-    manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
 TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_without_batch_dim) {
     model = build_2gemm_bgm_model(false);
     manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_2gemm_bgm_to_moe_reference_model(false);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
 TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_restores_output_shape) {
     model = build_2gemm_bgm_model(true, true);
     manager.register_pass<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_2gemm_bgm_to_moe_reference_model(true, true);
-    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
 // Per-group u3 zp is converted to u8

@@ -105,6 +105,10 @@ configured device can compile the stage, compilation fails; OpenVINO
 backend exceptions include the FUSED stage and preserve the backend
 diagnostic. Normal configured device fallback still applies.
 
+After fusion, consecutive reshapes are collapsed only on paths directly
+following `MOECompressed` through reshapes or converts. Unrelated model
+regions are not changed by this cleanup.
+
 The following observations describe one locally tested compiler build, not a
 minimum compiler-version guarantee:
 

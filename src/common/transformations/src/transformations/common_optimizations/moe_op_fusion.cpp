@@ -4,17 +4,12 @@
 
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 
-#include <algorithm>
-#include <cmath>
 #include <limits>
-#include <optional>
-#include <vector>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
@@ -55,92 +50,6 @@ namespace v8 = ov::op::v8;
 static size_t weight_logical_K(const ov::Shape& shape) {
     OPENVINO_ASSERT(shape.size() == 3 || shape.size() == 4, "MOE weight must be rank 3 or 4, got rank ", shape.size());
     return shape.size() == 4 ? shape[2] * shape[3] : shape[2];
-}
-
-static std::optional<double> get_uniform_finite_constant(const ov::Output<ov::Node>& output) {
-    const auto constant = ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr());
-    if (!constant) {
-        return std::nullopt;
-    }
-    const auto values = constant->cast_vector<double>();
-    if (values.empty() || !std::isfinite(values.front()) ||
-        !std::all_of(values.begin(), values.end(), [&](double value) {
-            return value == values.front();
-        })) {
-        return std::nullopt;
-    }
-    return values.front();
-}
-
-static std::optional<size_t> get_interleaved_lane(const std::shared_ptr<ov::Node>& node) {
-    auto slice = ov::as_type_ptr<v8::Slice>(node);
-    if (slice == nullptr) {
-        return std::nullopt;
-    }
-
-    auto starts_node = ov::as_type_ptr<v0::Constant>(slice->input_value(1).get_node_shared_ptr());
-    auto stops_node = ov::as_type_ptr<v0::Constant>(slice->input_value(2).get_node_shared_ptr());
-    auto steps_node = ov::as_type_ptr<v0::Constant>(slice->input_value(3).get_node_shared_ptr());
-    auto axes_node = ov::as_type_ptr<v0::Constant>(slice->input_value(4).get_node_shared_ptr());
-    if (starts_node == nullptr || stops_node == nullptr || steps_node == nullptr || axes_node == nullptr) {
-        return std::nullopt;
-    }
-
-    const auto starts = starts_node->cast_vector<int64_t>();
-    const auto stops = stops_node->cast_vector<int64_t>();
-    const auto steps = steps_node->cast_vector<int64_t>();
-    const auto axes = axes_node->cast_vector<int64_t>();
-    if (starts.size() != stops.size() || starts.size() != steps.size() || starts.size() != axes.size()) {
-        return std::nullopt;
-    }
-
-    const auto& input_shape = slice->get_input_partial_shape(0);
-    const auto rank = input_shape.rank();
-    if (rank.is_dynamic() || rank.get_length() != 3 || input_shape[2].is_dynamic() ||
-        input_shape[2].get_length() % 2 != 0) {
-        return std::nullopt;
-    }
-
-    std::vector<bool> seen_axes(3, false);
-    std::optional<size_t> lane;
-    for (size_t i = 0; i < axes.size(); ++i) {
-        if (axes[i] < -rank.get_length() || axes[i] >= rank.get_length()) {
-            return std::nullopt;
-        }
-        const auto axis = ov::util::normalize_axis(axes[i], rank.get_length());
-        if (seen_axes[axis]) {
-            return std::nullopt;
-        }
-        seen_axes[axis] = true;
-        const auto max_length = input_shape[axis].get_max_length();
-        if (stops[i] < 0 ||
-            (max_length < 0 ? stops[i] != std::numeric_limits<int64_t>::max() : stops[i] < max_length)) {
-            return std::nullopt;
-        }
-        if (axis != 2) {
-            if (starts[i] != 0 || steps[i] != 1) {
-                return std::nullopt;
-            }
-            continue;
-        }
-        if (lane.has_value() || steps[i] != 2 || starts[i] < 0 || starts[i] > 1) {
-            return std::nullopt;
-        }
-        lane = static_cast<size_t>(starts[i]);
-    }
-    return lane;
-}
-
-static bool get_interleaved_gate_idx(const std::shared_ptr<ov::Node>& clamped_slice,
-                                     const std::shared_ptr<ov::Node>& swish_slice,
-                                     size_t& gate_idx) {
-    const auto clamped_lane = get_interleaved_lane(clamped_slice);
-    const auto swish_lane = get_interleaved_lane(swish_slice);
-    if (!clamped_lane.has_value() || !swish_lane.has_value() || *clamped_lane == *swish_lane) {
-        return false;
-    }
-    gate_idx = *swish_lane;
-    return true;
 }
 
 Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
@@ -385,13 +294,11 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
     auto slice1_m = pattern::wrap_type<v8::Slice>(
         {bgm_gate_up_m, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
     auto clamp_m = pattern::wrap_type<v0::Clamp>({slice1_m});
-    auto add_const_m = pattern::wrap_const();
-    auto add1_m = pattern::wrap_type<v1::Add>({clamp_m, add_const_m});
+    auto add1_m = pattern::wrap_type<v1::Add>({clamp_m, pattern::wrap_const()});
 
     auto slice2_m = pattern::wrap_type<v8::Slice>(
         {bgm_gate_up_m, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
-    auto minimum_const_m = pattern::wrap_const();
-    auto minimum1_m = pattern::wrap_type<v1::Minimum>({slice2_m, minimum_const_m});
+    auto minimum1_m = pattern::wrap_type<v1::Minimum>({slice2_m, pattern::wrap_const()});
     auto swish_beta_m = pattern::wrap_const();
     auto swish_m = pattern::wrap_type<v4::Swish>({minimum1_m, swish_beta_m});
 
@@ -442,29 +349,34 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
         auto down_w = pm.at(down_w_m);
         auto down_bias = pm.at(down_bias_m);
 
+        // Extract expert_beta from Swish beta
+        auto swish_beta_const = ov::as_type_ptr<v0::Constant>(pm.at(swish_beta_m).get_node_shared_ptr());
+        float expert_beta = swish_beta_const->cast_vector<float>()[0];
+
+        // Extract expert_alpha from Clamp max
         auto clamp_node = pm.at(clamp_m).get_node_shared_ptr();
         auto clamp_op = ov::as_type_ptr<v0::Clamp>(clamp_node);
         OPENVINO_ASSERT(clamp_op, "Unexpected node type matched for clamp: ", *clamp_node);
-        const auto clamp_min = clamp_op->get_min();
-        const auto clamp_max = clamp_op->get_max();
-        const auto minimum = get_uniform_finite_constant(pm.at(minimum_const_m));
-        const auto offset = get_uniform_finite_constant(pm.at(add_const_m));
-        const auto beta = get_uniform_finite_constant(pm.at(swish_beta_m));
-        const float expert_alpha = static_cast<float>(clamp_max);
-        const float expert_beta = beta ? static_cast<float>(*beta) : 0.0f;
-        if (!std::isfinite(clamp_min) || !std::isfinite(clamp_max) || clamp_max < 0.0 || clamp_min != -clamp_max ||
-            !std::isfinite(expert_alpha) || static_cast<double>(expert_alpha) != clamp_max || !minimum ||
-            *minimum != clamp_max || !offset || *offset != 1.0 || !beta || !std::isfinite(expert_beta) ||
-            static_cast<double>(expert_beta) != *beta) {
+        float expert_alpha = static_cast<float>(clamp_op->get_max());
+
+        // gate_idx = start of the swish (slice2) lane on the step-2 axis.
+        auto slice2_node = pm.at(slice2_m).get_node_shared_ptr();
+        auto slice2_start_c = ov::as_type_ptr<v0::Constant>(slice2_node->input_value(1).get_node_shared_ptr());
+        auto slice2_step_c = ov::as_type_ptr<v0::Constant>(slice2_node->input_value(3).get_node_shared_ptr());
+        if (!slice2_start_c || !slice2_step_c) {
             return false;
         }
-
-        // MOE only represents interleaved gate/up lanes; contiguous halves cannot be encoded by gate_idx.
-        size_t gate_idx = 0;
-        if (!get_interleaved_gate_idx(pm.at(slice1_m).get_node_shared_ptr(),
-                                      pm.at(slice2_m).get_node_shared_ptr(),
-                                      gate_idx)) {
+        const auto starts = slice2_start_c->cast_vector<int64_t>();
+        const auto steps = slice2_step_c->cast_vector<int64_t>();
+        if (starts.size() != steps.size()) {
             return false;
+        }
+        size_t gate_idx = 0;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (steps[i] == 2) {
+                gate_idx = static_cast<size_t>(starts[i]);
+                break;
+            }
         }
 
         std::shared_ptr<ov::Node> moe_node;
