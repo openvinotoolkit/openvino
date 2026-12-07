@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <vector>
 
 #include "cpu_parallel.hpp"
@@ -38,6 +39,15 @@ constexpr auto oc16Channels = U8Oc16DotKernel::outputChannels;
 constexpr auto ic3Channels = U8Oc16DotKernel::inputChannels;
 constexpr auto mr4 = U8Oc16DotKernel::mr;
 
+bool hasNonNegativePads(const std::vector<ptrdiff_t>& padsBegin, const std::vector<ptrdiff_t>& padsEnd) {
+    const auto nonNegative = [](ptrdiff_t pad) {
+        return pad >= 0;
+    };
+    return padsBegin.size() == 2 && padsEnd.size() == 2 &&
+           std::all_of(padsBegin.begin(), padsBegin.end(), nonNegative) &&
+           std::all_of(padsEnd.begin(), padsEnd.end(), nonNegative);
+}
+
 bool isDense3x3UnitStrideDilation(const ConvAttrs& attrs) {
     return !attrs.isGrouped && attrs.constantWeights && attrs.stride == std::vector<size_t>{1, 1} &&
            attrs.dilation == std::vector<size_t>{0, 0};
@@ -61,6 +71,14 @@ bool hasStatic4DConvShapes(const MemoryDesc& src, const MemoryDesc& weights, con
            std::all_of(srcDims.begin(), srcDims.end(), positive) &&
            std::all_of(dstDims.begin(), dstDims.end(), positive) && srcDims[0] == dstDims[0] &&
            weiDims[0] == dstDims[1] && weiDims[1] == srcDims[1] && weiDims[2] == 3 && weiDims[3] == 3;
+}
+
+bool isSupportedArmInputZeroPoint(const ConvAttrs& attrs, bool allowPerTensor) {
+    if (attrs.inputZeroPointsType == ZeroPointsType::None) {
+        return attrs.inputZeroPoint == 0;
+    }
+    return allowPerTensor && attrs.inputZeroPointsType == ZeroPointsType::PerTensor && attrs.inputZeroPoint >= 0 &&
+           attrs.inputZeroPoint <= 255;
 }
 
 U8Oc16DotKernel::InputLayout resolveU8Oc16InputLayout(const MemoryArgs& memory) {
@@ -297,12 +315,183 @@ private:
     std::vector<uint8_t> m_zeroRow;
 };
 
+bool supportsOc1(const ConvConfig& config) {
+    const auto& attrs = config.attrs;
+    const auto& src = *config.descs.at(ARG_SRC);
+    const auto& weights = *config.descs.at(ARG_WEI);
+    const auto& dst = *config.descs.at(ARG_DST);
+    const bool signedInput = src.getPrecision() == ov::element::i8 && isSupportedArmInputZeroPoint(attrs, false);
+    const bool unsignedInput = src.getPrecision() == ov::element::u8 &&
+                               attrs.inputZeroPointsType == ZeroPointsType::PerTensor &&
+                               isSupportedArmInputZeroPoint(attrs, true);
+    return (signedInput || unsignedInput) && isDense3x3UnitStrideDilation(attrs) && attrs.postOps.empty() &&
+           attrs.dqScales.size() <= 1 && weights.getPrecision() == ov::element::i8 &&
+           dst.getPrecision() == ov::element::f32 &&
+           (!attrs.withBias || config.descs.at(ARG_BIAS)->getPrecision() == ov::element::f32) &&
+           hasStatic4DConvShapes(src, weights, dst) &&
+           Int8ConvolutionExecutor::supportsOc1Geometry(src.getShape().getStaticDims(),
+                                                        weights.getShape().getStaticDims(),
+                                                        dst.getShape().getStaticDims(),
+                                                        attrs.stride,
+                                                        attrs.dilation,
+                                                        attrs.paddingL,
+                                                        attrs.paddingR);
+}
+
+class Oc1DotRunner final : public Int8ConvolutionExecutor::KernelRunner {
+public:
+    Oc1DotRunner(const ConvAttrs& attrs, const MemoryArgs& memory, const ExecutorContext::CPtr& context)
+        : m_parallel(context->getCpuParallel()),
+          m_channels(memory.at(ARG_SRC)->getStaticDims()[1]),
+          m_unsignedInput(memory.at(ARG_SRC)->getPrecision() == ov::element::u8),
+          m_zeroPoint(attrs.inputZeroPoint),
+          m_padTop(static_cast<size_t>(attrs.paddingL[0])),
+          m_padLeft(static_cast<size_t>(attrs.paddingL[1])),
+          m_scale(attrs.dqScales.empty() ? 1.F : attrs.dqScales.front()),
+          m_withBias(attrs.withBias),
+          m_kernel(m_channels, m_unsignedInput, hasArmISASupport(ArmISA::I8MM)) {}
+
+    void execute(const MemoryArgs& memory) override {
+        const auto& srcMemory = memory.at(ARG_SRC);
+        const auto& dstMemory = memory.at(ARG_DST);
+        const auto* src = static_cast<const int8_t*>(srcMemory->getData());
+        const auto* weights = memory.at(ARG_WEI)->getDataAs<const int8_t>();
+        auto* dst = dstMemory->getDataAs<float>();
+        const float bias = m_withBias ? *memory.at(ARG_BIAS)->getDataAs<const float>() : 0.F;
+        const auto& srcDims = srcMemory->getStaticDims();
+        const auto& dstDims = dstMemory->getStaticDims();
+        const auto inputWidth = srcDims[3];
+        const auto inputHeight = srcDims[2];
+        const auto outputWidth = dstDims[3];
+        const auto outputHeight = dstDims[2];
+        const size_t ic = m_channels;
+
+        std::call_once(m_initWeights, [&] {
+            m_rowCorrection.fill(0);
+            if (!m_unsignedInput) {
+                return;
+            }
+            // USDOT (I8MM) multiplies raw u8 * i8 directly -> needs -zp * sum(w).
+            // SDOT (DotProd) rebases u8 by 128 via eor -> needs (128 - zp) * sum(w).
+            // Out-of-bounds ky rows are skipped (contributing 0 == (zp - zp) * w), so sum only valid ky rows.
+            const int32_t factor = m_kernel.usesI8mm() ? -m_zeroPoint : (128 - m_zeroPoint);
+            std::array<int32_t, 3> rowWeightSum{};
+            for (size_t ky = 0; ky < 3; ++ky) {
+                const int8_t* rowW = weights + ky * 3 * ic;
+                rowWeightSum[ky] = std::accumulate(rowW, rowW + 3 * ic, int32_t{0});
+            }
+            for (size_t mask = 0; mask < 8; ++mask) {
+                int32_t sum = 0;
+                for (size_t ky = 0; ky < 3; ++ky) {
+                    if ((mask & (size_t{1} << ky)) != 0) {
+                        sum += rowWeightSum[ky];
+                    }
+                }
+                m_rowCorrection[mask] = factor * sum;
+            }
+        });
+
+        constexpr size_t mr = Oc1DotKernel::mr;
+        // Interior Mr=4 starts at x = m_padLeft (ix = 0) and reads 6 input pixels per group (4 * count4 + 2 <=
+        // inputWidth).
+        const size_t interiorStart = std::min(outputWidth, m_padLeft);
+        const size_t maxByOutput = (outputWidth - interiorStart) / mr;
+        const size_t maxByInput = inputWidth >= 2 ? (inputWidth - 2) / mr : 0;
+        const size_t interiorCount4 = (interiorStart == m_padLeft) ? std::min(maxByOutput, maxByInput) : 0;
+        const size_t interiorEnd = interiorStart + interiorCount4 * mr;
+        const auto padByte = static_cast<int8_t>(m_unsignedInput ? m_zeroPoint : 0);
+
+        const size_t totalRows = srcDims[0] * outputHeight;
+        ov::parallel_nt_static(m_parallel->get_num_worker_threads(), [&](const int ithr, const int nthr) {
+            size_t rowBegin = 0;
+            size_t rowEnd = 0;
+            ov::splitter(totalRows, static_cast<size_t>(nthr), static_cast<size_t>(ithr), rowBegin, rowEnd);
+            for (size_t row = rowBegin; row < rowEnd; ++row) {
+                const size_t y = row % outputHeight;
+                const auto* image = src + (row / outputHeight) * inputHeight * inputWidth * ic;
+                float* dstRow = dst + row * outputWidth;
+
+                std::array<const int8_t*, 3> rows{};
+                size_t validMask = 0;
+                for (size_t ky = 0; ky < 3; ++ky) {
+                    const ptrdiff_t iy = static_cast<ptrdiff_t>(y + ky) - static_cast<ptrdiff_t>(m_padTop);
+                    if (iy >= 0 && static_cast<size_t>(iy) < inputHeight) {
+                        rows[ky] = image + static_cast<size_t>(iy) * inputWidth * ic;
+                        validMask |= (size_t{1} << ky);
+                    }
+                }
+                const int32_t corr = m_rowCorrection[validMask];
+
+                auto runBorder = [&](size_t xStart, size_t count) {
+                    // 3 rows x 6 pixels x up to 128 channels = max 2304 bytes on stack.
+                    alignas(16) std::array<int8_t, 3 * 6 * 128> mini{};
+                    alignas(16) std::array<float, mr> tmpOut{};
+                    std::array<const int8_t*, 3> miniPtrs{};
+                    for (size_t ky = 0; ky < 3; ++ky) {
+                        if (rows[ky] == nullptr) {
+                            continue;
+                        }
+                        int8_t* dstMini = mini.data() + ky * 6 * ic;
+                        miniPtrs[ky] = dstMini;
+                        for (size_t p = 0; p < 6; ++p) {
+                            const ptrdiff_t ix = static_cast<ptrdiff_t>(xStart + p) - static_cast<ptrdiff_t>(m_padLeft);
+                            if (ix >= 0 && static_cast<size_t>(ix) < inputWidth) {
+                                std::memcpy(dstMini + p * ic, rows[ky] + static_cast<size_t>(ix) * ic, ic);
+                            } else {
+                                std::memset(dstMini + p * ic, static_cast<unsigned char>(padByte), ic);
+                            }
+                        }
+                    }
+                    m_kernel(miniPtrs[0], miniPtrs[1], miniPtrs[2], weights, tmpOut.data(), 1, corr, m_scale, bias);
+                    std::memcpy(dstRow + xStart, tmpOut.data(), count * sizeof(float));
+                };
+
+                for (size_t x = 0; x < interiorStart; x += mr) {
+                    runBorder(x, std::min(mr, interiorStart - x));
+                }
+                if (interiorCount4 > 0) {
+                    m_kernel(rows[0],
+                             rows[1],
+                             rows[2],
+                             weights,
+                             dstRow + interiorStart,
+                             interiorCount4,
+                             corr,
+                             m_scale,
+                             bias);
+                }
+                for (size_t x = interiorEnd; x < outputWidth; x += mr) {
+                    runBorder(x, std::min(mr, outputWidth - x));
+                }
+            }
+        });
+    }
+
+private:
+    std::shared_ptr<CpuParallel> m_parallel;
+    size_t m_channels;
+    bool m_unsignedInput;
+    int32_t m_zeroPoint;
+    size_t m_padTop;
+    size_t m_padLeft;
+    float m_scale;
+    bool m_withBias;
+    Oc1DotKernel m_kernel;
+    std::once_flag m_initWeights;
+    std::array<int32_t, 8> m_rowCorrection{};
+};
+
 }  // namespace
 
 Int8ConvolutionExecutor::Int8ConvolutionExecutor(const ConvAttrs& attrs,
                                                  const MemoryArgs& memory,
                                                  const ExecutorContext::CPtr& context) {
     const auto& srcDims = memory.at(ARG_SRC)->getStaticDims();
+    const auto& dstDims = memory.at(ARG_DST)->getStaticDims();
+    if (dstDims[1] == 1) {
+        m_runner = std::make_unique<Oc1DotRunner>(attrs, memory, context);
+        return;
+    }
     if (srcDims[1] == ic3Channels) {
         m_runner = std::make_unique<U8Oc16DotRunner>(attrs, memory, context);
         return;
@@ -323,8 +512,35 @@ bool Int8ConvolutionExecutor::supportsU8Oc16Geometry(const VectorDims& input,
            input[3] == output[3] && output[3] >= 16 && output[2] * output[3] >= 1024;
 }
 
-bool Int8ConvolutionExecutor::supports(const ConvConfig& config) {
-    return supportsU8Oc16(config);
+bool Int8ConvolutionExecutor::supportsOc1Geometry(const VectorDims& src,
+                                                  const VectorDims& weights,
+                                                  const VectorDims& dst,
+                                                  const std::vector<size_t>& strides,
+                                                  const std::vector<size_t>& dilations,
+                                                  const std::vector<ptrdiff_t>& padsBegin,
+                                                  const std::vector<ptrdiff_t>& padsEnd) {
+    // The JIT loads channels in groups of four. Cap the unrolled code size (and execute() padding buffer)
+    // at 128 channels and require enough spatial work to amortize layout changes and row setup.
+    return hasArmISASupport(ArmISA::DOTPROD) && src.size() == 4 && weights.size() == 4 && dst.size() == 4 &&
+           std::all_of(src.begin(),
+                       src.end(),
+                       [](size_t dim) {
+                           return dim > 0;
+                       }) &&
+           src[0] == dst[0] && src[1] >= 4 && src[1] <= 128 && src[1] % 4 == 0 && weights[0] == 1 &&
+           weights[1] == src[1] && weights[2] == 3 && weights[3] == 3 && dst[1] == 1 && dst[3] >= 16 &&
+           dst[2] * dst[3] >= 1024 && strides == std::vector<size_t>{1, 1} && dilations == std::vector<size_t>{0, 0} &&
+           hasNonNegativePads(padsBegin, padsEnd);
+}
+
+bool Int8ConvolutionExecutor::supports(const ConvConfig& config, LayoutType srcLayout) {
+    if (srcLayout == LayoutType::ncsp) {
+        return supportsU8Oc16(config);
+    }
+    if (srcLayout == LayoutType::nspc) {
+        return supportsOc1(config) || supportsU8Oc16(config);
+    }
+    return false;
 }
 
 void Int8ConvolutionExecutor::execute(const MemoryArgs& memory) {

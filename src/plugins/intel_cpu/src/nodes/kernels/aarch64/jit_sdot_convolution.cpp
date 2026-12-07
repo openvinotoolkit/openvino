@@ -32,6 +32,13 @@ inline void emitSudotLane(CodeGenerator& cg, uint32_t vd, uint32_t vn, uint32_t 
     cg.dd(0x4f00f000U | (l << 21U) | (vm << 16U) | (h << 11U) | (vn << 5U) | vd);
 }
 
+// USDOT Vd.4S, Vn.16B, Vm.16B (0 <= vd, vn, vm <= 31)
+// Accumulates unsigned(Vn) * signed(Vm) into Vd.
+inline void emitUsdotVec(CodeGenerator& cg, uint32_t vd, uint32_t vn, uint32_t vm) {
+    OPENVINO_ASSERT(vd < 32 && vn < 32 && vm < 32, "Invalid USDOT register encoding");
+    cg.dd(0x4e809c00U | (vm << 16U) | (vn << 5U) | vd);
+}
+
 // Emit 16-byte literal vector constant into the code stream after ret().
 inline void emitBytes16(CodeGenerator& cg, const std::array<uint8_t, 16>& bytes) {
     for (size_t i = 0; i < 16; i += 4) {
@@ -361,6 +368,179 @@ void U8Oc16DotKernel::runNcsp(const uint8_t* const* rows9,
     OPENVINO_ASSERT(m_inputLayout == InputLayout::Ncsp, "U8Oc16DotKernel::runNcsp called on non-NCSP kernel");
     using Function = void (*)(const uint8_t* const*, const int8_t*, float*, size_t, const int32_t*, size_t);
     getCode<Function>()(rows9, packedWeights, dst, count4, correction, dstPixelStrideBytes);
+}
+
+Oc1DotKernel::Oc1DotKernel(size_t channels, bool unsignedInput, bool useI8mm) : m_useI8mm(useI8mm) {
+    // Args: x0=row0, x1=row1, x2=row2, x3=weights, x4=dst, x5=count4, w6=correction, s0=scale, s1=bias
+    Label done;
+    cbz(x5, done);
+    stp(d8, d9, pre_ptr(sp, -32));
+    str(d10, ptr(sp, 16));
+
+    // Broadcast epilogue scalars once before loop.
+    dup(v8.s4, w6);        // correction
+    dup(v9.s4, v1.s[0]);   // bias (from s1)
+    dup(v10.s4, v0.s[0]);  // scale (from s0)
+
+    const bool rebaseWithEor = unsignedInput && !useI8mm;
+    if (rebaseWithEor) {
+        movi(v7.b, 128);
+    }
+
+    auto loadVec = [&](uint32_t regIdx, const XReg& base, size_t byteOff, size_t bytes) {
+        if (byteOff % bytes == 0 && byteOff < bytes * 4096) {
+            const auto off = static_cast<int32_t>(byteOff);
+            if (bytes == 16) {
+                ldr(QReg(regIdx), ptr(base, off));
+            } else if (bytes == 8) {
+                ldr(DReg(regIdx), ptr(base, off));
+            } else {
+                ldr(SReg(regIdx), ptr(base, off));
+            }
+        } else if (byteOff <= 255) {
+            const auto off = static_cast<int32_t>(byteOff);
+            if (bytes == 16) {
+                ldur(QReg(regIdx), ptr(base, off));
+            } else if (bytes == 8) {
+                ldur(DReg(regIdx), ptr(base, off));
+            } else {
+                ldur(SReg(regIdx), ptr(base, off));
+            }
+        } else {
+            add(x7, base, static_cast<uint32_t>(byteOff));
+            if (bytes == 16) {
+                ldr(QReg(regIdx), ptr(x7));
+            } else if (bytes == 8) {
+                ldr(DReg(regIdx), ptr(x7));
+            } else {
+                ldr(SReg(regIdx), ptr(x7));
+            }
+        }
+    };
+
+    auto emitDot = [&](uint32_t accIdx, uint32_t actIdx, uint32_t weiIdx) {
+        if (unsignedInput && useI8mm) {
+            emitUsdotVec(*this, accIdx, actIdx, weiIdx);
+        } else {
+            sdot(VReg4S(accIdx), VReg16B(actIdx), VReg16B(weiIdx));
+        }
+    };
+
+    const auto loop = L();
+    movi(v16.b, 0);
+    movi(v17.b, 0);
+    movi(v18.b, 0);
+    movi(v19.b, 0);
+
+    const std::array<XReg, 3> rowRegs{x0, x1, x2};
+    for (size_t ky = 0; ky < 3; ++ky) {
+        Label skipRow;
+        const XReg& rowReg = rowRegs[ky];
+        cbz(rowReg, skipRow);
+
+        for (size_t c = 0; c < channels;) {
+            const size_t remaining = channels - c;
+            size_t bytes = 4;
+            if (remaining >= 16) {
+                bytes = 16;
+            } else if (remaining >= 8) {
+                bytes = 8;
+            }
+
+            // Load 3 horizontal tap weights once and share across all 4 output pixels.
+            loadVec(0, x3, (ky * 3 + 0) * channels + c, bytes);
+            loadVec(1, x3, (ky * 3 + 1) * channels + c, bytes);
+            loadVec(2, x3, (ky * 3 + 2) * channels + c, bytes);
+
+            // Load 6 consecutive input pixels and reuse shared taps across the 4 output pixels.
+            // Note: ldr s/d zero-extends upper lanes, so upper weight bytes are 0 and contribute 0 even after eor.
+            loadVec(3, rowReg, 0 * channels + c, bytes);
+            if (rebaseWithEor) {
+                eor(v3.b, v3.b, v7.b);
+            }
+            emitDot(16, 3, 0);
+
+            loadVec(4, rowReg, 1 * channels + c, bytes);
+            if (rebaseWithEor) {
+                eor(v4.b, v4.b, v7.b);
+            }
+            emitDot(16, 4, 1);
+            emitDot(17, 4, 0);
+
+            loadVec(5, rowReg, 2 * channels + c, bytes);
+            if (rebaseWithEor) {
+                eor(v5.b, v5.b, v7.b);
+            }
+            emitDot(16, 5, 2);
+            emitDot(17, 5, 1);
+            emitDot(18, 5, 0);
+
+            loadVec(3, rowReg, 3 * channels + c, bytes);
+            if (rebaseWithEor) {
+                eor(v3.b, v3.b, v7.b);
+            }
+            emitDot(17, 3, 2);
+            emitDot(18, 3, 1);
+            emitDot(19, 3, 0);
+
+            loadVec(4, rowReg, 4 * channels + c, bytes);
+            if (rebaseWithEor) {
+                eor(v4.b, v4.b, v7.b);
+            }
+            emitDot(18, 4, 2);
+            emitDot(19, 4, 1);
+
+            loadVec(5, rowReg, 5 * channels + c, bytes);
+            if (rebaseWithEor) {
+                eor(v5.b, v5.b, v7.b);
+            }
+            emitDot(19, 5, 2);
+
+            c += bytes;
+        }
+
+        add(rowReg, rowReg, static_cast<uint32_t>(mr * channels));
+        L(skipRow);
+    }
+
+    // Horizontal reduce 4 accumulators into v16.4s and run 4-wide FP32 epilogue.
+    addp(v16.s4, v16.s4, v17.s4);
+    addp(v18.s4, v18.s4, v19.s4);
+    addp(v16.s4, v16.s4, v18.s4);
+    add(v16.s4, v16.s4, v8.s4);
+    scvtf(v16.s4, v16.s4);
+    fadd(v16.s4, v16.s4, v9.s4);
+    fmul(v16.s4, v16.s4, v10.s4);
+    str(q16, post_ptr(x4, static_cast<int32_t>(mr * sizeof(float))));
+
+    subs(x5, x5, 1);
+    b(NE, loop);
+
+    ldr(d10, ptr(sp, 16));
+    ldp(d8, d9, post_ptr(sp, 32));
+    L(done);
+    ret();
+    ready();
+
+    const char* name = "Oc1DotKernel_I8_DotProd";
+    if (unsignedInput) {
+        name = useI8mm ? "Oc1DotKernel_U8_I8mm" : "Oc1DotKernel_U8_DotProd";
+    }
+    dnnl::impl::cpu::jit_utils::register_jit_code(getCode(), getSize(), name, __FILE__);
+}
+
+void Oc1DotKernel::operator()(const int8_t* row0,
+                              const int8_t* row1,
+                              const int8_t* row2,
+                              const int8_t* weights,
+                              float* dst,
+                              size_t count4,
+                              int32_t correction,
+                              float scale,
+                              float bias) const {
+    using Function =
+        void (*)(const int8_t*, const int8_t*, const int8_t*, const int8_t*, float*, size_t, int32_t, float, float);
+    getCode<Function>()(row0, row1, row2, weights, dst, count4, correction, scale, bias);
 }
 
 }  // namespace ov::intel_cpu::aarch64

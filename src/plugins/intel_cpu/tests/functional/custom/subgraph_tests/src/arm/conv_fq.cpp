@@ -21,12 +21,14 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "openvino/util/common_util.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+#include "snippets/pass/tokenization.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
 
@@ -508,6 +510,111 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,
                          ConvAndFQSdotU8Oc16Prelu,
                          testing::ValuesIn(sdotU8Oc16PreluCases),
                          ConvAndFQSdotU8Oc16Prelu::getTestCaseName);
+
+class ConvAndFQSdotOc1 : public testing::WithParamInterface<bool>, public SubgraphBaseTest, public CPUTestsBase {
+protected:
+    static constexpr uint8_t zeroPoint = 116;
+
+    void SetUp() override {
+        const bool asymmetric = GetParam();
+        targetDevice = utils::DEVICE_CPU;
+        selectedType = asymmetric ? "jit_I8" : "jit_i8";
+        configuration = {ov::hint::inference_precision(element::f32),
+                         ov::intel_cpu::snippets_mode(asymmetric ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
+                                                                 : ov::intel_cpu::SnippetsMode::DISABLE)};
+        constexpr size_t channels = 28;
+        const Shape inputShape{1, channels, 32, 65};
+        init_input_shapes(static_partial_shapes_to_test_representation({inputShape}));
+        const auto param = std::make_shared<op::v0::Parameter>(asymmetric ? element::u8 : element::i8, inputShape);
+        Output<Node> data = param;
+        Output<Node> referenceData = std::make_shared<op::v0::Convert>(param, element::f32);
+        const element::TypeVector f32Inputs{element::f32, element::f32};
+        const element::TypeVector f32Output{element::f32};
+        if (asymmetric) {
+            const auto zp = op::v0::Constant::create(element::u8, Shape{1, channels, 1, 1}, {zeroPoint});
+            const auto sub = std::make_shared<op::TypeRelaxed<op::v1::Subtract>>(
+                f32Inputs,
+                f32Output,
+                op::TemporaryReplaceOutputType(param, element::f32).get(),
+                op::TemporaryReplaceOutputType(zp, element::f32).get());
+            sub->set_friendly_name("ActivationZeroPointSubtract");
+            // Tokenize the epilogue, but leave the subtract visible to the zero-point fusion.
+            snippets::pass::SetSnippetsNodeType(sub, snippets::pass::SnippetsNodeType::SkippedByPlugin);
+            data = sub;
+            referenceData = std::make_shared<op::v1::Subtract>(referenceData, sdotScalar(zeroPoint));
+        }
+        constexpr size_t weightValueCount = 7;
+        constexpr int weightShift = 2;
+        std::vector<int8_t> weights(channels * 9);
+        for (size_t i = 0; i < weights.size(); ++i) {
+            weights[i] = static_cast<int8_t>(static_cast<int>(i % weightValueCount) - weightShift);
+        }
+        const Shape filterShape{1, channels, 3, 3};
+        const auto filter = op::v0::Constant::create(element::i8, filterShape, weights);
+        const Strides strides{1, 1};
+        const CoordinateDiff padsBegin{0, 1};
+        const CoordinateDiff padsEnd{2, 1};
+        const auto conv = std::make_shared<op::TypeRelaxed<op::v1::Convolution>>(
+            f32Inputs,
+            f32Output,
+            op::TemporaryReplaceOutputType(data, element::f32).get(),
+            op::TemporaryReplaceOutputType(filter, element::f32).get(),
+            strides,
+            padsBegin,
+            padsEnd,
+            strides);
+        const auto refFilter = op::v0::Constant::create(element::f32, filterShape, weights);
+        const auto refConv =
+            std::make_shared<op::v1::Convolution>(referenceData, refFilter, strides, padsBegin, padsEnd, strides);
+        const auto epilogue = [asymmetric](const Output<Node>& input) -> Output<Node> {
+            if (asymmetric) {
+                const auto scale = sdotScalar(0.125F);
+                return std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::PRelu>(input, scale), scale);
+            }
+            return std::make_shared<op::v1::Add>(input,
+                                                 op::v0::Constant::create(element::f32, Shape{1, 1, 1, 1}, {7.F}));
+        };
+        function = std::make_shared<Model>(OutputVector{epilogue(conv)}, ParameterVector{param});
+        functionRefs = std::make_shared<Model>(OutputVector{epilogue(refConv)}, ParameterVector{param})->clone();
+        abs_threshold = 1e-6;
+        rel_threshold = 1e-6;
+    }
+
+    void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
+        const bool asymmetric = GetParam();
+        const auto param = function->get_parameters().front();
+        Tensor tensor(param->get_element_type(), targetInputStaticShapes.front());
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            const auto value = static_cast<int>(i % 23) - 11;
+            if (asymmetric) {
+                tensor.data<uint8_t>()[i] = static_cast<uint8_t>(value + zeroPoint);
+            } else {
+                tensor.data<int8_t>()[i] = static_cast<int8_t>(value);
+            }
+        }
+        inputs = {{param, tensor}};
+    }
+};
+
+TEST_P(ConvAndFQSdotOc1, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+    run();
+    CheckPluginRelatedResults(compiledModel, "Convolution");
+    if (GetParam()) {
+        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 1U);
+        const auto names = convolutions.front()->get_rt_info().at(exec_model_info::ORIGINAL_NAMES).as<std::string>();
+        EXPECT_NE(names.find("ActivationZeroPointSubtract"), std::string::npos);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotSignedOc1, ConvAndFQSdotOc1, testing::Values(false));
+#    if !defined(ANDROID) && !defined(__ANDROID__)
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1, ConvAndFQSdotOc1, testing::Values(true));
+#    endif
 
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 
