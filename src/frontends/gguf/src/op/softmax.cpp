@@ -102,8 +102,12 @@ OutputVector translate_soft_max(const NodeContext& context) {
     float scale = context.get_attribute<float>("scale", 1.0f);
     float max_bias = context.get_attribute<float>("max_bias", 0.0f);
 
-    auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
-    ov::Output<ov::Node> scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
+    // No unit-scale Multiply: plugin fusions that run before constant folding match Softmax(MatMul).
+    ov::Output<ov::Node> scaled_input = input0;
+    if (scale != 1.0f) {
+        auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
+        scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
+    }
 
     // Disambiguate a 2nd input: it is either the additive mask or (gpt-oss) the attention sinks.
     const bool second_input_is_sinks =
