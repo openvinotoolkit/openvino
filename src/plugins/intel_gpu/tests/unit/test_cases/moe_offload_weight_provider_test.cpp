@@ -103,13 +103,6 @@ protected:
         return engine.create_stream(config);
     }
 
-    stream::ptr copy_lane(bool profiling = false) {
-        auto& engine = get_test_engine();
-        auto config = get_test_default_config(engine);
-        config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order), ov::enable_profiling(profiling));
-        return otd::create_copy_stream(engine, config);
-    }
-
     memory::ptr buffer(size_t count, data_types type = data_types::u8, size_t experts = 1) {
         return get_test_engine().allocate_memory(layout{type, format::bfyx,
             {static_cast<int>(experts), 1, 1, static_cast<int>(count)}});
@@ -207,7 +200,7 @@ TEST_F(moe_les_upload, async_metadata_upload_matches_known_bytes) {
     const std::vector<uint8_t> source{0x00, 0x10, 0x01, 0x11, 0x02, 0x12,
                                       0x03, 0x13, 0x04, 0x14, 0x05, 0x15,
                                       0x10, 0x32, 0x54};
-    auto transfer = copy_lane();
+    auto transfer = lane();
     otd::ParallelWeightReader reader(path);
     moe_weights weights;
     weights.gate_s = buffer(6, data_types::f16);
@@ -239,7 +232,7 @@ TEST_F(moe_les_upload, staging_reuse_preserves_large_tensor_source) {
     write(source);
     MOECompressed::Config config{};
     config.num_expert = 1;
-    auto transfer = copy_lane();
+    auto transfer = lane();
     otd::ParallelWeightReader reader(path);
     for (auto allocation : {allocation_type::cl_mem, allocation_type::usm_device}) {
         moe_weights weights;
@@ -281,7 +274,7 @@ TEST_F(moe_les_upload, DISABLED_minicpm5_transfer_benchmark) {
         file.close();
         ASSERT_TRUE(file.good());
     }
-    auto transfer = copy_lane(true);
+    auto transfer = lane(true);
     otd::ParallelWeightReader reader(path);
     otd::LookaheadStagingPool staging;
     std::vector<otd::SlicedTensor> plan;
@@ -356,6 +349,7 @@ TEST_F(moe_les_upload, learned_head_routes_each_row_of_variable_verifier_blocks)
     auto* head = predictor.find(2);
     ASSERT_NE(head, nullptr);
     auto& stream = owner.get_stream();
+    const auto copy_queue = otd::create_copy_queue(stream);
     std::vector<ov::float16> previous(16, 0);
     previous[15] = 2;
     head->previous->copy_from(stream, previous.data(), true);
@@ -369,13 +363,13 @@ TEST_F(moe_les_upload, learned_head_routes_each_row_of_variable_verifier_blocks)
             expected.push_back(static_cast<uint32_t>(row));
             expected.push_back(15);
             single->copy_from(stream, current.data() + row * 16, true);
-            auto result = head->execute(single, stream.enqueue_marker({}, true), model.top_k);
+            auto result = head->execute(single, stream.enqueue_marker({}, true), model.top_k, copy_queue);
             result.ready->wait();
             scalar.insert(scalar.end(), result.cpu_indices->begin(), result.cpu_indices->end());
         }
         auto block = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(rows), 1, 16}, data_types::f16, format::bfyx});
         block->copy_from(stream, current.data(), true);
-        auto result = head->execute(block, stream.enqueue_marker({}, true), rows * model.top_k);
+        auto result = head->execute(block, stream.enqueue_marker({}, true), rows * model.top_k, copy_queue);
         result.ready->wait();
         EXPECT_EQ(*result.cpu_indices, scalar);
         EXPECT_EQ(*result.cpu_indices, expected);
@@ -427,16 +421,17 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     expert_weights.gate_w = engine.reinterpret_buffer(*buffer(16, data_types::u8, 4),
         layout{data_types::u8, format::bfyx, {16, 1, 1, 16}});
     provider->bind(expert_weights);
-    ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(engine, get_test_default_config(engine));
-    prefetcher.bind(provider);
-    uint32_t actual_id = 0;
     auto& compute = actual.get_stream();
-    auto readback_stream = copy_lane();
+    ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(engine, compute);
+    prefetcher.bind(provider);
+    const auto& copy_queue = prefetcher.get_copy_queue();
+    uint32_t actual_id = 0;
+    auto readback_stream = lane();
     auto readback_memory = engine.allocate_memory(
         layout{data_types::i32, format::bfyx, {1, 1, 1, 1}}, allocation_type::usm_host, false);
     actual.execute();
     auto actual_ready = compute.enqueue_marker({}, true);
-    auto prediction = lookahead.enqueue(predicted_hidden, actual_ready);
+    auto prediction = lookahead.enqueue(predicted_hidden, actual_ready, copy_queue);
     ASSERT_TRUE(prediction.ready);
     compute.flush();
     dynamic_cast<cldnn::ocl::ocl_stream&>(*readback_stream).enqueue_external_barrier({actual_ready});
@@ -462,7 +457,7 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     hidden[5] = 0;
     hidden[7] = 4;
     set_values(predicted_hidden, hidden);
-    auto next_prediction = lookahead.enqueue(predicted_hidden, compute.enqueue_marker({}, true));
+    auto next_prediction = lookahead.enqueue(predicted_hidden, compute.enqueue_marker({}, true), copy_queue);
     compute.flush();
     next_prediction.ready->wait();
     EXPECT_EQ(*next_prediction.cpu_indices, std::vector<uint32_t>{7});
@@ -639,7 +634,7 @@ TEST_F(moe_les_upload, partitioned_demand_returns_ready_pairs_before_upload_fini
     if (consumer) {
         ASSERT_NO_THROW(consumer->wait());
     }
-    auto readback = copy_lane();
+    auto readback = lane();
     std::vector<uint8_t> actual(16);
     weights.gate_w->copy_to(*readback, actual.data(), demand->slots[0] * actual.size(), 0, actual.size(), true);
     EXPECT_EQ(actual, std::vector<uint8_t>(16, 11));
@@ -721,7 +716,7 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     auto current_copy = prefetcher.demand_async(*current_provider, {0});
     cl::UserEvent prediction_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     auto consumed = std::make_shared<std::atomic<bool>>(false);
-    prefetcher.submit_prefetch({1, 1, 1, predicted_ids, std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed});
+    prefetcher.submit_prefetch({1, 1, 1, predicted_ids, std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed, {}});
     dynamic_cast<cldnn::ocl::ocl_stream&>(*compute).enqueue_external_barrier({current_copy});
     auto pass_b_ready = compute->enqueue_marker({}, true);
     compute->flush();
@@ -739,7 +734,7 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     ASSERT_TRUE(demand);
     EXPECT_EQ(demand->ready_pairs, std::vector<size_t>{0});
     EXPECT_TRUE(demand->missing.empty());
-    auto readback = copy_lane();
+    auto readback = lane();
     std::vector<uint8_t> actual(16);
     weights.gate_w->copy_to(*readback, actual.data(), demand->slots.front() * actual.size(), 0, actual.size(), true);
     EXPECT_EQ(actual, std::vector<uint8_t>(16, 11));
@@ -783,8 +778,7 @@ TEST_F(moe_les_upload, stale_prediction_is_cancelled_without_waiting_for_gpu) {
     prefetcher.advance(1, 0);
     cl::UserEvent prediction_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     auto consumed = std::make_shared<std::atomic<bool>>(false);
-    prefetcher.submit_prefetch({1, 1, 1, buffer(1, data_types::i32),
-                               std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed});
+    prefetcher.submit_prefetch({1, 1, 1, buffer(1, data_types::i32), std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed, {}});
     prefetcher.advance(1, 1);
     auto drained = std::async(std::launch::async, [&] { prefetcher.drain(); });
     const auto status = drained.wait_for(std::chrono::seconds(2));
