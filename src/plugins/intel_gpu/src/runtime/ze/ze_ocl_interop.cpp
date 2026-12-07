@@ -208,7 +208,7 @@ ze_image_handle_t ze_ocl_interop::get_ze_image_legacy(std::vector<ze_image_handl
                                                    &parent_device,
                                                    nullptr);
         OPENVINO_ASSERT(query_error == CL_SUCCESS,
-                        "[GPU] Failed to get OCL parent device (Error code: ", query_error, ")");
+                        "[GPU] Failed to get OCL parent device (Error code: ", std::to_string(query_error), ")");
         return parent_device == nullptr ? context_device : parent_device;
     };
 
@@ -256,7 +256,7 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
             return get_ze_image_legacy(images, device, ocl_context);
         }
         OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && owner.hDevice != nullptr,
-                        "[GPU] Failed to query Level Zero image owner device (Error code: ", result, ")");
+                        "[GPU] Failed to query Level Zero image owner device (Error: 0x", std::hex, static_cast<uint32_t>(result), ")");
         if (owner.hDevice == device) {
             return image;
         }
@@ -268,7 +268,7 @@ std::vector<ze_image_handle_t> ze_ocl_interop::get_ze_images(cl_mem ocl_mem) {
     size_t size = 0;
     cl_int error = clGetImageInfo(ocl_mem, CL_L0_IMAGE_HANDLE, 0, nullptr, &size);
     OPENVINO_ASSERT(error == CL_SUCCESS && size > 0 && size % sizeof(ze_image_handle_t) == 0,
-                    "[GPU] Failed to query ZE image handles from OCL image (Error code: ", error, ", size: ", size, ")");
+                    "[GPU] Failed to query ZE image handles from OCL image (Error: 0x", std::hex, static_cast<uint32_t>(error), ", size: ", size, ")");
     std::vector<ze_image_handle_t> images(size / sizeof(ze_image_handle_t), nullptr);
     error = clGetImageInfo(ocl_mem, CL_L0_IMAGE_HANDLE, size, images.data(), nullptr);
     for (auto image : images) {
