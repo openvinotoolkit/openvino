@@ -110,7 +110,7 @@ void Extension::hint_evict(ov::op::v0::Constant& constant) noexcept {
 }
 
 ov::util::PrefetchToken Extension::hint_prefetch(const ov::op::v0::Constant& constant) noexcept {
-    return (constant.m_data && constant.m_data->get_descriptor()) ? constant.m_data->hint_prefetch_async()
+    return (constant.m_data && constant.m_data->get_descriptor()) ? constant.m_data->hint_prefetch()
                                                                   : ov::util::PrefetchToken{};
 }
 
@@ -134,7 +134,7 @@ std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
                 OPENVINO_ASSERT(
                     meta->m_offset <= wt_buffer->size() && meta->m_size <= wt_buffer->size() - meta->m_offset,
                     "WeightlessCacheAttribute offset/size is out of bounds for source buffer");
-                return std::make_shared<ov::SharedBuffer<WeightBuffer>>(wt_buffer->get_ptr<char>() + meta->m_offset,
+                return std::make_shared<ov::SharedBuffer<WeightBuffer>>(wt_buffer->data_as<char>() + meta->m_offset,
                                                                         meta->m_size,
                                                                         wt_buffer);
             }
@@ -154,7 +154,7 @@ std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
                                 meta_data->m_size <= source_buffer->size() - meta_data->m_offset,
                             "WeightlessCacheAttribute offset/size is out of bounds for source buffer");
             return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-                source_buffer->get_ptr<char>() + meta_data->m_offset,
+                source_buffer->data_as<char>() + meta_data->m_offset,
                 meta_data->m_size,
                 source_buffer);
         }
