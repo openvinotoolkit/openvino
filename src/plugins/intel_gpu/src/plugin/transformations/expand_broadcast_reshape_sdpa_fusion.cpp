@@ -15,6 +15,7 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
@@ -22,6 +23,7 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/rotary_positional_embeddings.hpp"
+#include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
@@ -36,16 +38,16 @@ bool only_inserts_unit_axis(const ov::Node& expansion) {
     if (in.rank().is_dynamic() || out.rank().is_dynamic() || out.size() != in.size() + 1) {
         return false;
     }
-    auto same_dim = [](const ov::Dimension& a, const ov::Dimension& b) {
-        return a.is_static() ? b.is_static() && a.get_length() == b.get_length() : b.is_dynamic();
-    };
+    if (ov::is_type<ov::op::v0::Unsqueeze>(&expansion)) {
+        return true;
+    }
     for (size_t axis = 0; axis < out.size(); ++axis) {
         if (out[axis].is_dynamic() || out[axis].get_length() != 1) {
             continue;
         }
         bool same = true;
         for (size_t i = 0; i < in.size() && same; ++i) {
-            same = same_dim(in[i], out[i < axis ? i : i + 1]);
+            same = ov::symbol::util::dims_are_equal(in[i], out[i < axis ? i : i + 1]);
         }
         if (same) {
             return true;
@@ -318,23 +320,36 @@ ExpandBroadcastReshapeSDPAFusion::ExpandBroadcastReshapeSDPAFusion() {
             // handle if the 5D expansion was a reshape
             if (auto reshape_node = ov::as_type_ptr<ov::op::v1::Reshape>(orig_5d_expansion)) {
                 auto pshape = reshape_node->get_output_partial_shape(0);
-                bool orig_special_zero = reshape_node->get_special_zero();
+                if (pshape.is_dynamic() && reshape_node->get_special_zero()) {
+                    // Copy dimensions in the original target may constrain runtime input shapes.
+                    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {broadcast_axis});
+                    auto squeezed = std::make_shared<ov::op::v0::Squeeze>(reshape_node->output(0), axis);
+                    squeezed->set_friendly_name(input.get_node()->get_friendly_name() + "_dynamic_4d_reshape");
+                    ov::copy_runtime_info({orig_5d_expansion, orig_broadcast}, {axis, squeezed});
+                    return squeezed->output(0);
+                }
+                if (pshape.is_dynamic() &&
+                    !ov::is_type<ov::op::v0::Constant>(reshape_node->get_input_node_shared_ptr(1))) {
+                    return std::nullopt;
+                }
                 std::vector<int64_t> shape_vec;
                 for (const auto& dim : pshape) {
                     if (dim.is_static()) {
                         shape_vec.push_back(dim.get_length());
                     } else {
-                        shape_vec.push_back(orig_special_zero ? 0 : -1);
+                        shape_vec.push_back(-1);
                     }
                 }
                 // Remove the broadcast axis
                 shape_vec.erase(shape_vec.begin() + broadcast_axis);
-                if (std::count(shape_vec.begin(), shape_vec.end(), -1) > 1) {
+                const auto inferred_dims = std::count(shape_vec.begin(), shape_vec.end(), -1);
+                if (inferred_dims > 1 ||
+                    (inferred_dims == 1 && std::find(shape_vec.begin(), shape_vec.end(), 0) != shape_vec.end())) {
                     return std::nullopt;
                 }
 
                 auto new_shape_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, shape_vec);
-                auto new_reshape = std::make_shared<ov::op::v1::Reshape>(input, new_shape_const, orig_special_zero);
+                auto new_reshape = std::make_shared<ov::op::v1::Reshape>(input, new_shape_const, false);
                 new_reshape->set_friendly_name(input.get_node()->get_friendly_name() + "_dynamic_4d_reshape");
                 ov::copy_runtime_info({orig_5d_expansion, orig_broadcast}, {new_shape_const, new_reshape});
                 return new_reshape->output(0);
