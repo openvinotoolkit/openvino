@@ -89,6 +89,9 @@ References are compact Git JSON and updates require selected case IDs and review
 real-model performance evidence. Every registered handler and projector, and every
 checkpoint in the model hub lists, must have a catalog case.
 Structural snapshots are not proof of numerical equivalence or runtime performance.
+CI runs the catalog as a non-blocking step, so every PR touching the GGUF frontend must
+[run it locally](../tests/graph_regressions/README.md#check-and-update) and confirm that only
+the intended cases change.
 
 Regenerate numerical fixtures using their own contracts and reference revisions:
 

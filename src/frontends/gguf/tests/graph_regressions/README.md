@@ -133,6 +133,13 @@ Never infer formats from filenames or replace a mixed-format primary profile wit
 
 ## Check and update
 
+**Required for every PR that changes the GGUF frontend** (or code it depends on, such as
+`adapt_to_genai` transformations): run the check locally before opening the PR and again
+after the last rebase or merge, because CI does not block on it yet. Every changed case must
+be explained by the PR; a change in an architecture, projector or graph the PR did not
+intend to touch is a defect to fix, not a reference to refresh. List the changed groups
+(or "0 changed") in the PR description and follow the review policy below for any update.
+
 Build `ov_gguf_frontend_tests` and `openvino_gguf_frontend` in a shared-library test
 build (`-DENABLE_TESTS=ON`). The CLI needs Python 3.9+ and the standard library only.
 Point `OV_GGUF_GRAPH_RUNNER` (or `--runner`) at the test binary; from the repository root,
@@ -173,11 +180,13 @@ individual nodes. A changed hash with equal counts reports a structure/attribute
 Inspect a full actual graph using the runner's `--gguf-snapshot ... --output ...` diagnostic.
 
 The tools and JSON data are installed beside the C++ test executable. Every GGUF Models
-CI run checks them, using Python and the same-run OpenVINO package and test artifacts: the
-precommit job whenever Smart CI marks the GGUF frontend as affected (including Core and
-transformations changes, which revalidate all components), its merge-queue and post-commit
-runs, and the nightly job. It uploads `changed_cases.json` alongside the model test reports,
-including on failure. The catalog check itself needs no source checkout, Python OpenVINO
+CI run checks them as an advisory step (`continue-on-error`): a mismatch shows as a failed
+step with an annotation and summary, but does not fail the job. The local check above is
+therefore mandatory for contributors. CI uses Python and the same-run OpenVINO package and
+test artifacts. The step runs in the precommit job whenever Smart CI marks the GGUF frontend
+as affected (including Core and transformations changes, which revalidate all components), its
+merge-queue and post-commit runs, and the nightly job. It uploads `changed_cases.json`
+alongside the model test reports, including on mismatch. The catalog check itself needs no source checkout, Python OpenVINO
 bindings, network access or model files. It does not run in per-OS C++ unit-test jobs. The same references are
 intended for x86 and ARM; ARM determinism has not yet been validated.
 
