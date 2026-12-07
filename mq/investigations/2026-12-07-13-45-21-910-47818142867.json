@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-13-45-21-910-47818142867",
+  "timestamp": "2026-12-07T13:45:21Z",
+  "run_id": "47818142867",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47818142867",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39859",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39859",
+  "author": "abhinavtop1G",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "test_benchmark_app_sub_ms_console_output_only[True-Python] failed at 'assert ' us' in output' because benchmark_app printed average latency 1.34 ms (>= 1.0 ms), so no microsecond unit was emitted"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregator step 'Check status of all jobs' exited 1 because the required Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "E       assert ' us' in \"[Step 1/11] Parsing and validating input arguments ... [ INFO ]    Median:        0.18 ms ... [ INFO ]    Average:       1.34 ms ... [ INFO ] Throughput:   658.34 FPS\\n\"",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[True-Python] - assert ' us' in \"[Step 1/11] Parsing and validating input arguments ...",
+    "============ 1 failed, 205 passed, 13 skipped in 153.39s (0:02:33) ============",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test tests/samples_tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only asserts that benchmark_app prints microsecond latency (' us'). The formatter (tools/benchmark_tool/openvino/tools/benchmark/main.py, use_console_microseconds/format_console_latency) only switches to microseconds when the average latency is below 1.0 ms. In this run the average was 1.34 ms (median 0.18 ms, min 0.05 ms, max 6.99 ms), so the precondition of the test was not met. The test runs on a 4-core Windows runner under pytest-xdist with 4 workers, so scheduling noise that inflates a single average is the most likely trigger, which makes this a timing flake rather than a regression. PR #39859 only touches ONNX frontend files (sources.cmake, op/swiglu.cpp, ONNX tests and docs) and has no path into benchmark_app latency. The same assertion failed on PR #39524 (run 42026335242, avg 1.77 ms), so the failure has recurred. The 'Build (C++20, non-blocking)' job seen in the earlier run is not part of this run.",
+  "reproduction_steps": "N/A (timing-dependent on shared CI runners). Locally: build OpenVINO with samples and the Python wheels, then run `python -m pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only` on a CPU-only host while the machine is otherwise idle and while it is loaded, and compare the reported 'Average' latency against the 1.0 ms threshold.",
+  "recommended_actions": [
+    "Re-run the failed jobs of run 47818142867 (remediation requested via remediate_transient_failure)",
+    "Remove the dependence on real timing: validate the microsecond/millisecond formatting with a deterministic unit test that calls format_console_latency(value_ms, avg_latency_ms) with fixed inputs, instead of asserting on live benchmark_app output",
+    "If the end-to-end check is kept, drop the hard ' us' requirement and accept either ' us' or ' ms' with a regex on the Latency block, or run the test serially (outside pytest-xdist) so it does not compete with 3 other workers"
+  ],
+  "prevention_strategies": "Do not assert on wall-clock latency thresholds in smoke tests that run in parallel on shared 4-core runners. Test formatting logic with fixed inputs; keep end-to-end smoke checks to structure and presence of fields.",
+  "historical_context": "Pattern 888e75100389da06 (first seen 2026-11-05, run 42026335242, PR #39524, avg 1.77 ms on the C++ variant) is the same mechanism. This investigation increments its count to 2. Its rerun_search_string stays null because the only stable log text is the test identifier, which is not a generic error string, and the assertion line is too generic to match safely."
+}

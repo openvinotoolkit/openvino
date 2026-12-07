@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 532,
+  "total": 533,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5752,6 +5752,17 @@
       "title": "Android build fails: CMake cannot download stb_image.h (SSL connect error)",
       "category": "Network",
       "signature_hash": "c5ba96e8a6cdade5",
+      "pr_number": "39859"
+    },
+    {
+      "investigation_id": "2026-12-07-13-45-21-910-47818142867",
+      "run_id": "47818142867",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47818142867",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-07T13:45:21Z",
+      "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+      "category": "Flaky Test",
+      "signature_hash": "888e75100389da06",
       "pr_number": "39859"
     }
   ]
