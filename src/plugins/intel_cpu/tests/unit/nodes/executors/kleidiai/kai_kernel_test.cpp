@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -107,20 +108,39 @@ const std::vector<ShapeInfo> kShapes = {
     {17, 72, 128, 64}, // GEMM
 };
 
-// set absThreshold based on Memory Formats
-static double absThreshold(const MemoryFormat& format) {
+// Odd K and N = 3 exercise the packing tails. 4-bit weights need an even K (FullyConnected keeps odd rows on the
+// decompression path), so these shapes run with f32, f16 and i8 weights only.
+const std::vector<ShapeInfo> kTailShapes = {
+    {1, 3, 77, 77},     // GEMV
+    {17, 3, 77, 77},    // GEMM
+    {1, 3, 513, 513},   // GEMV
+    {17, 3, 513, 513},  // GEMM
+};
+
+static std::vector<MemoryFormat> anyKFormats() {
+    std::vector<MemoryFormat> formats;
+    std::copy_if(kMemoryFormats.begin(), kMemoryFormats.end(), std::back_inserter(formats), [](const auto& format) {
+        return format.weiPrc.bitwidth() >= 8;
+    });
+    return formats;
+}
+
+// Abs thresholds for K <= 128, at least twice the largest error measured with the I8MM and the DotProd-only kernels.
+// The error grows with the number of accumulated products, so a larger K scales them up.
+static double absThreshold(const MemoryFormat& format, size_t K) {
     const bool f16 = format.srcPrc == ov::element::f16;
+    const double kScale = std::max(1.0, static_cast<double>(K) / 128.0);
     switch (format.weiPrc) {
     case ov::element::f32:
-        return 2e-5;
+        return 2e-6 * kScale;
     case ov::element::f16:
-        return 0.1;
+        return 0.1 * kScale;
     case ov::element::i8:
-        return f16 ? 0.5 : 0.05;
+        return (f16 ? 0.3 : 0.03) * kScale;
     case ov::element::i4:
-        return f16 ? 0.2 : 0.02;
+        return (f16 ? 0.2 : 0.01) * kScale;
     case ov::element::u4:
-        return f16 ? 0.2 : 0.05;
+        return (f16 ? 0.2 : 0.05) * kScale;
     default:
         OPENVINO_THROW("No threshold for ", format.getDescAsString());
     }
@@ -352,13 +372,36 @@ TEST_P(KaiKernelTest, MatchesReference) {
     }
 
     const ov::Tensor outTensor(format.srcPrc, ov::Shape{M, N}, dstMem->getData());
-    OV_ASSERT_NO_THROW(ov::test::utils::compare(refTensor, outTensor, absThreshold(format)));
+    OV_ASSERT_NO_THROW(ov::test::utils::compare(refTensor, outTensor, absThreshold(format, K)));
+
+    // The GEMV runs only for single rows. With f32 activations and i8 weights, LHS quantization is per row and the
+    // GEMV shares the RHS packing and the epilogue with the GEMM, so each row on its own matches the batch bit for bit.
+    if (M > 1 && format.srcPrc == ov::element::f32 && format.weiPrc == ov::element::i8) {
+        const auto* batch = dstMem->getDataAs<const float>();
+        for (size_t m = 0; m < M; ++m) {
+            ov::Tensor rowTensor(ov::element::f32, ov::Shape{1, K});
+            std::copy_n(src.begin() + m * K, K, rowTensor.data<float>());
+            memory[ARG_SRC] = makeMemory(rowTensor);
+            memory[ARG_DST] = makeBuffer(N * sizeof(float));
+            lhsPackedMem = makeBuffer(ukernel->get_LHSPackedSize(1));
+            ukernel->execute(cpuParallel, 1);
+            EXPECT_EQ(std::memcmp(memory[ARG_DST]->getData(), batch + m * N, N * sizeof(float)), 0)
+                << "GEMV result for row " << m << " differs from the batched GEMM";
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_KaiKernels,
                          KaiKernelTest,
                          ::testing::Combine(::testing::ValuesIn(kMemoryFormats),
                                             ::testing::ValuesIn(kShapes),
+                                            ::testing::Values(true, false)),
+                         KaiKernelTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_KaiKernels_Tails,
+                         KaiKernelTest,
+                         ::testing::Combine(::testing::ValuesIn(anyKFormats()),
+                                            ::testing::ValuesIn(kTailShapes),
                                             ::testing::Values(true, false)),
                          KaiKernelTest::getTestCaseName);
 

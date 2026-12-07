@@ -45,7 +45,8 @@ static bool useDynamicQuantizationImpl(const FCAttrs& attrs, const MemoryDescPtr
         return false;
     }
 
-    if (!hasArmISASupport(ArmISA::DOTPROD) && !hasArmISASupport(ArmISA::I8MM)) {
+    // Every quantized kernel pair runs a DotProd GEMV, so I8MM CPUs need DotProd as well.
+    if (!hasArmISASupport(ArmISA::DOTPROD)) {
         return false;
     }
 
@@ -54,7 +55,7 @@ static bool useDynamicQuantizationImpl(const FCAttrs& attrs, const MemoryDescPtr
 }
 
 bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
-    VERIFY(hasArmISASupport(ArmISA::DOTPROD), UNSUPPORTED_ISA);
+    VERIFY(hasArmISASupport(ArmISA::ASIMD), UNSUPPORTED_ISA);
 
     // ASYM INT4 groupwise kernel is N×K only (no K×N variant)
     const auto& weiPrec = config.descs.at(ARG_WEI)->getPrecision();

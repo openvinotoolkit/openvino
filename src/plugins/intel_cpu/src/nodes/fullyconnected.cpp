@@ -40,6 +40,7 @@
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "openvino/runtime/threading/cpu_message.hpp"
 #include "ov_ops/fully_connected.hpp"
@@ -254,8 +255,11 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
 
         const auto weightsType = op->input(WEIGHTS).get_element_type();
         // KleidiAI reads every row of 4-bit weights from a byte boundary, while OpenVINO stores them back to back, so
-        // odd rows (IC for [OC, IC] weights, OC for [IC, OC] ones) keep the weights on the decompression path.
-        if (weightsType.bitwidth() == 4 && (IC % 2 != 0 || OC % 2 != 0)) {
+        // odd rows keep the weights on the decompression path. Rows are IC long for [OC, IC] weights, and OC long for
+        // [IC, OC] weights, which arrive here behind a Transpose. Those are also read as [OC, IC] when the Transpose
+        // is not fused into the node, so they need both dimensions even.
+        const bool transposedWeights = ov::is_type<ov::op::v1::Transpose>(op->get_input_node_shared_ptr(WEIGHTS));
+        if (weightsType.bitwidth() == 4 && (IC % 2 != 0 || (transposedWeights && OC % 2 != 0))) {
             return false;
         }
         const bool hasWeightZeroPoints = op->get_input_size() > WEIGHT_ZERO_POINTS &&
