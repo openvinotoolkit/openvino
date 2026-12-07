@@ -452,7 +452,7 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
                     // Read original bf16 weight
                     auto bf16_tensor = ov::Tensor(ov::element::bf16, shape);
                     NPUW_ASSERT(bf16_tensor.get_byte_size() == byte_size);
-                    std::memcpy(bf16_tensor.data(), ctx.weights->get_ptr(offset), byte_size);
+                    std::memcpy(bf16_tensor.data(), ctx.weights->data() + offset, byte_size);
 
                     NPUW_ASSERT(bf16_tensor.get_size() == t.get_size());
 
@@ -462,7 +462,7 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
                     auto dst_data = t.data<dst_type>();
                     ov::reference::convert_from_bf16_to_f16_with_clamp(src_data, dst_data, t.get_size());
                 } else {
-                    std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
+                    std::memcpy(t.data(), ctx.weights->data() + offset, byte_size);
                 }
             } else {
                 auto it = ctx.consts_cache.find({offset, byte_size});
