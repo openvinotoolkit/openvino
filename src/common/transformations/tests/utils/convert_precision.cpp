@@ -16,6 +16,7 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
@@ -47,6 +48,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
+#include "openvino/op/read_value.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_prod.hpp"
@@ -68,6 +70,7 @@
 #include "openvino/op/unique.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
+#include "openvino/op/util/variable.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset15_decl.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
@@ -3344,5 +3347,115 @@ TEST_F(ConvertPrecisionNodeLocalKeptTest, NodeFeedsConvertedNode) {
         auto multiply = std::make_shared<v1::Multiply>(q, relu_compressed);
         multiply->set_friendly_name("multiply");
         model_ref = std::make_shared<Model>(OutputVector{multiply}, ParameterVector{x, q});
+    }
+}
+
+namespace {
+
+// The nodes of make_state that carry the node-local disable_conversion(node, f32, f16) mark, as
+// DisableFP16CompForRopeAngles sets it
+enum class KeptStateNodes {
+    None,
+    All,         // the initializer, the ReadValue, the update and the Assign
+    AssignOnly,  // the consumers of the ReadValue (the update, the Multiply) and the Assign; no initializer
+    ReadOnly,    // the initializer and the ReadValue, with no update nor Assign (a read-only state)
+};
+
+struct StateNodes {
+    std::shared_ptr<op::util::Variable> variable;
+    std::shared_ptr<Node> read_value;
+    std::shared_ptr<Node> assign;  // null for a read-only state
+};
+
+// ReadValue(Constant 2049) -> Multiply(0.75), Assign(ReadValue + 1), with the kept nodes marked
+StateNodes make_state(const std::string& id, KeptStateNodes kept, OutputVector& outputs, SinkVector& sinks) {
+    StateNodes state;
+    state.variable = std::make_shared<op::util::Variable>(op::util::VariableInfo{PartialShape{1}, element::f32, id});
+    NodeVector marked;
+    if (kept == KeptStateNodes::AssignOnly) {
+        state.read_value = std::make_shared<op::v6::ReadValue>(state.variable);
+    } else {
+        auto initializer = v0::Constant::create(element::f32, Shape{1}, {2049.0f});
+        state.read_value = std::make_shared<op::v6::ReadValue>(initializer, state.variable);
+        marked.insert(marked.end(), {initializer, state.read_value});
+    }
+    if (kept != KeptStateNodes::ReadOnly) {
+        auto one = v0::Constant::create(element::f32, Shape{}, {1.0f});
+        auto next = std::make_shared<v1::Add>(state.read_value, one);
+        state.assign = std::make_shared<op::v6::Assign>(next, state.variable);
+        sinks.push_back(std::dynamic_pointer_cast<op::Sink>(state.assign));
+        marked.insert(marked.end(), {one, next, state.assign});
+    }
+    auto scale = v0::Constant::create(element::f32, Shape{}, {0.75f});
+    auto output = std::make_shared<v1::Multiply>(state.read_value, scale);
+    outputs.push_back(output);
+    if (kept == KeptStateNodes::AssignOnly) {
+        // a ReadValue that is not kept gets no Convert to f16 in front of its consumers
+        marked.insert(marked.end(), {scale, output});
+    }
+    if (kept != KeptStateNodes::None) {
+        for (const auto& node : marked) {
+            disable_conversion(node, element::f32, element::f16);
+        }
+    }
+    return state;
+}
+
+// ConvertPrecision(f32 -> f16) with the inputs and outputs converted, so the variables too
+void convert_with_variables(const std::shared_ptr<Model>& model) {
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true,
+                                                  true);
+    manager.run_passes(model);
+}
+
+}  // namespace
+
+// With the inputs and outputs converted, ConvertPrecision converts the variables too. A variable whose ReadValue and
+// Assign are kept in f32 keeps its f32 type, as they do (an f16 variable read by an f32 ReadValue with an f32
+// initializer fails validation); another variable is converted as before.
+TEST(TransformationTests, ConvertPrecision_KeepsVariableOfKeptReadValueAndAssign) {
+    OutputVector outputs;
+    SinkVector sinks;
+    const auto kept = make_state("kept", KeptStateNodes::All, outputs, sinks);
+    const auto converted = make_state("converted", KeptStateNodes::None, outputs, sinks);
+    auto model = std::make_shared<Model>(outputs, sinks, ParameterVector{});
+
+    OV_ASSERT_NO_THROW(convert_with_variables(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(kept.variable->get_info().data_type, element::f32);
+    EXPECT_EQ(kept.read_value->get_output_element_type(0), element::f32);
+    EXPECT_EQ(kept.assign->get_input_element_type(0), element::f32);
+    const auto initializer = ov::as_type_ptr<v0::Constant>(kept.read_value->get_input_node_shared_ptr(0));
+    ASSERT_NE(initializer, nullptr);
+    EXPECT_EQ(initializer->get_element_type(), element::f32);
+    EXPECT_EQ(initializer->cast_vector<float>(), std::vector<float>{2049.0f});
+
+    EXPECT_EQ(converted.variable->get_info().data_type, element::f16);
+    EXPECT_EQ(converted.read_value->get_output_element_type(0), element::f16);
+}
+
+// One kept node of the variable is enough: the Assign, or the ReadValue of a read-only state. These are the forms that
+// convert: a ReadValue that is not kept must not have an initializer or consumers that are not kept (they would be
+// converted to f16, and it reads f32), and an Assign that is not kept would write f16 to the f32 variable.
+TEST(TransformationTests, ConvertPrecision_KeepsVariableOfKeptReadValueOrAssign) {
+    for (const auto kept_nodes : {KeptStateNodes::AssignOnly, KeptStateNodes::ReadOnly}) {
+        SCOPED_TRACE(kept_nodes == KeptStateNodes::AssignOnly ? "Assign only" : "ReadValue of a read-only state");
+        OutputVector outputs;
+        SinkVector sinks;
+        const auto kept = make_state("kept", kept_nodes, outputs, sinks);
+        auto model = std::make_shared<Model>(outputs, sinks, ParameterVector{});
+
+        OV_ASSERT_NO_THROW(convert_with_variables(model));
+        OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+        EXPECT_EQ(kept.variable->get_info().data_type, element::f32);
+        EXPECT_EQ(kept.read_value->get_output_element_type(0), element::f32);
+        if (kept.assign) {
+            EXPECT_EQ(kept.assign->get_input_element_type(0), element::f32);
+        }
     }
 }

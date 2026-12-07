@@ -570,8 +570,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     const auto precisions = get_convert_precisions();
     if (config.inferencePrecision == ov::element::f16) {
         // Runtime RoPE angle tables (positions -> ... -> Sin/Cos) are kept in f32: in f16 the angles are off by up to
-        // 1 rad from position 2048. Marks only, with the node-local (f32, f16) form that ConvertPrecision and
-        // AlignMixedFP32FP16Types honor. Right before ConvertPrecision, so no pass in between drops the marks.
+        // 1 rad from position 2048. Node-local (f32, f16) marks, which ConvertPrecision and AlignMixedFP32FP16Types
+        // honor; the other consumers of a kept node read an unmarked copy. Right before ConvertPrecision, so no pass in
+        // between drops the marks.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::DisableFP16CompForRopeAngles);
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -1256,11 +1257,12 @@ void Transformations::PostLpt() {
     // accuracy, and the runtime RoPE angle chains, LTX-Video included, are kept in f32 by DisableFP16CompForRopeAngles
     // before ConvertPrecision.
     if (config.inferencePrecision == ov::element::bf16) {
-        // Under bf16 the angles are off by up to 1 rad from position 256. Marks only, (f32, f16) form: a marked node
+        // Under bf16 the angles are off by up to 1 rad from position 256. With marks_only (no ConvertPrecision to f16
+        // follows, and bf16 has the f32 range, so the boundary cannot overflow), in the (f32, f16) form: a marked node
         // keeps its original precision (keepOriginalPrecision), which EnforceInferencePrecision honors for that node
         // alone. Runs after the passes that replace marked ops without copying the marks (EinsumDecomposition,
         // ConvertBroadcast3); the later passes of CpuSpecificOpSet that replace them copy the (f32, f16) mark.
-        CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableFP16CompForRopeAngles);
+        CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableFP16CompForRopeAngles, true);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableBF16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompCumSumSinGen);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompSinCosEmbedding);

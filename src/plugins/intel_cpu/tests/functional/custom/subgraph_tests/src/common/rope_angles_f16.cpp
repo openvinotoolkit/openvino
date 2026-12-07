@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <string>
 
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
@@ -20,12 +23,14 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/read_value.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sin.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -286,5 +291,220 @@ INSTANTIATE_TEST_SUITE_P(smoke_RopeAnglesF16_CPU,
                          RopeAnglesF16CPUTest::getTestCaseName);
 
 }  // namespace
+
+// Float positions held in a state, as in stateful decoders: ReadValue(initializer from a model input) -> angles ->
+// Sin/Cos -> rotation of q, and Assign(ReadValue + 1). The state is written by the initializer at the first inference
+// after a reset and by the Assign at the next ones: under f16 (bf16), each write would round the positions (from 8192,
+// the f16 step is 8 and the bf16 step 64), so the state, its initializer and its update must stay f32 with the angles.
+class RopeAnglesF16StatefulCPUTest : public testing::WithParamInterface<ov::element::Type>, public SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ov::element::Type>& obj) {
+        std::ostringstream result;
+        result << obj.param;
+        return result.str();
+    }
+
+protected:
+    static constexpr size_t HEADS = 2;
+    static constexpr size_t HALF_DIM = 32;
+    static constexpr size_t LENGTH = 16;
+    static constexpr int64_t FIRST_POSITION = 8192;
+    static constexpr size_t INFERENCES = 3;
+
+    void SetUp() override {
+        const auto precision = GetParam();
+        targetDevice = utils::DEVICE_CPU;
+        configuration.insert({ov::hint::inference_precision.name(), precision});
+        // as in RopeAnglesF16CPUTest
+        abs_threshold = precision == ov::element::bf16 ? 5e-2 : 2e-2;
+        init_input_shapes({InputShape{{1, LENGTH}, {{1, LENGTH}}},
+                           InputShape{{1, HEADS, LENGTH, 2 * HALF_DIM}, {{1, HEADS, LENGTH, 2 * HALF_DIM}}}});
+        auto start = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[1]);
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{inputDynamicShapes[0], ov::element::f32, "rope_positions"});
+        auto positions = std::make_shared<ov::op::v6::ReadValue>(start, variable);
+        auto next = std::make_shared<ov::op::v1::Add>(
+            positions,
+            utils::make_constant(ov::element::f32, ov::Shape{}, std::vector<float>{1.0f}));
+        auto assign = std::make_shared<ov::op::v6::Assign>(next, variable);
+
+        std::vector<float> inv_freq(HALF_DIM);
+        for (size_t i = 0; i < HALF_DIM; i++) {
+            inv_freq[i] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(2 * HALF_DIM));
+        }
+        auto angles = std::make_shared<ov::op::v1::Multiply>(
+            std::make_shared<ov::op::v0::Unsqueeze>(
+                positions,
+                utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})),
+            utils::make_constant(ov::element::f32, ov::Shape{1, 1, HALF_DIM}, inv_freq));
+        auto table = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{angles, angles}, -1);
+        auto head_axis = utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+        auto cos = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v0::Cos>(table), head_axis);
+        auto sin = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v0::Sin>(table), head_axis);
+        std::shared_ptr<ov::Node> rotated =
+            std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(q, cos),
+                                              std::make_shared<ov::op::v1::Multiply>(q, sin));
+        if (precision == ov::element::bf16) {
+            // as in RopeAnglesF16CPUTest: the rotation is not part of the graph tail kept in f32
+            std::vector<float> identity(4 * HALF_DIM * HALF_DIM, 0.0f);
+            for (size_t i = 0; i < 2 * HALF_DIM; i++) {
+                identity[i * 2 * HALF_DIM + i] = 1.0f;
+            }
+            rotated = std::make_shared<ov::op::v0::MatMul>(
+                rotated,
+                utils::make_constant(ov::element::f32, ov::Shape{2 * HALF_DIM, 2 * HALF_DIM}, identity));
+        }
+        function = std::make_shared<ov::Model>(ov::OutputVector{rotated},
+                                               ov::SinkVector{assign},
+                                               ov::ParameterVector{start, q},
+                                               "RopeAnglesF16Stateful");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& model_inputs = function->inputs();
+        ov::Tensor start(ov::element::f32, targetInputStaticShapes[0]);
+        for (size_t i = 0; i < start.get_size(); i++) {
+            // not exact in f16, whose step is 8 at these positions
+            start.data<float>()[i] = static_cast<float>(FIRST_POSITION + static_cast<int64_t>(i)) + 0.375f;
+        }
+        inputs.insert({model_inputs[0].get_node_shared_ptr(), start});
+        utils::InputGenerateData q_data(-1, 2, 1000);
+        inputs.insert({model_inputs[1].get_node_shared_ptr(),
+                       utils::create_and_fill_tensor(ov::element::f32, targetInputStaticShapes[1], q_data)});
+    }
+
+    // After a reset, INFERENCES inferences with the same inputs, compared with the reference plugin at each one: the
+    // first reads the initializer, the next ones the positions written by the Assign
+    void run() override {
+        compile_model();
+        inferRequest = compiledModel.create_infer_request();
+        functionRefs = function->clone();
+        auto reference_request = core->compile_model(functionRefs, utils::DEVICE_TEMPLATE).create_infer_request();
+        generate_inputs(targetStaticShapes.front());
+        for (auto& state : inferRequest.query_state()) {
+            state.reset();
+        }
+        for (auto& state : reference_request.query_state()) {
+            state.reset();
+        }
+        const auto& parameters = function->get_parameters();
+        const auto& reference_parameters = functionRefs->get_parameters();
+        for (size_t i = 0; i < parameters.size(); ++i) {
+            const auto& tensor = inputs.at(parameters[i]);
+            inferRequest.set_tensor(parameters[i]->output(0), tensor);
+            reference_request.set_tensor(reference_parameters[i]->output(0), tensor);
+        }
+        for (size_t inference = 0; inference < INFERENCES; ++inference) {
+            SCOPED_TRACE("inference " + std::to_string(inference));
+            inferRequest.infer();
+            reference_request.infer();
+            compare({reference_request.get_output_tensor(0)}, {inferRequest.get_output_tensor(0)});
+        }
+    }
+};
+
+TEST_P(RopeAnglesF16StatefulCPUTest, CompareWithRefs) {
+    if (!ov::intel_cpu::hasHardwareSupport(GetParam())) {
+        GTEST_SKIP() << GetParam() << " inference precision is not supported on this platform";
+    }
+    run();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_RopeAnglesF16Stateful_CPU,
+                         RopeAnglesF16StatefulCPUTest,
+                         ::testing::Values(ov::element::f16, ov::element::bf16),
+                         RopeAnglesF16StatefulCPUTest::getTestCaseName);
+
+// A scale of the angles shared with another branch: float positions * 100000 -> Sin/Cos -> rotation of q, and
+// x * 100000 with x = 0. Under f16 the other branch must get the scale as without the angles kept in f32, clamped to
+// the f16 maximum (0 * 65504 = 0), not converted at run time (100000 -> inf, 0 * inf = NaN). f16 only: bf16 has the
+// f32 range, so 100000 stays finite.
+class RopeAnglesF16SharedScaleCPUTest : public testing::WithParamInterface<ov::element::Type>, public SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ov::element::Type>& obj) {
+        std::ostringstream result;
+        result << obj.param;
+        return result.str();
+    }
+
+protected:
+    static constexpr size_t HEADS = 2;
+    static constexpr size_t HALF_DIM = 32;
+    static constexpr size_t LENGTH = 16;
+
+    void SetUp() override {
+        const auto precision = GetParam();
+        targetDevice = utils::DEVICE_CPU;
+        configuration.insert({ov::hint::inference_precision.name(), precision});
+        // as in RopeAnglesF16CPUTest
+        abs_threshold = 2e-2;
+        init_input_shapes({InputShape{{1, LENGTH}, {{1, LENGTH}}},
+                           InputShape{{1, HEADS, LENGTH, 2 * HALF_DIM}, {{1, HEADS, LENGTH, 2 * HALF_DIM}}},
+                           InputShape{{1, LENGTH, HALF_DIM}, {{1, LENGTH, HALF_DIM}}}});
+        auto positions = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[1]);
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[2]);
+        auto scale =
+            utils::make_constant(ov::element::f32, ov::Shape{1, 1, HALF_DIM}, std::vector<float>(HALF_DIM, 100000.0f));
+        auto angles = std::make_shared<ov::op::v1::Multiply>(
+            std::make_shared<ov::op::v0::Unsqueeze>(
+                positions,
+                utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})),
+            scale);
+        auto table = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{angles, angles}, -1);
+        auto head_axis = utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
+        auto cos = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v0::Cos>(table), head_axis);
+        auto sin = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v0::Sin>(table), head_axis);
+        auto rotated = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(q, cos),
+                                                         std::make_shared<ov::op::v1::Multiply>(q, sin));
+        auto other = std::make_shared<ov::op::v1::Multiply>(x, scale);
+        function = std::make_shared<ov::Model>(ov::OutputVector{rotated, other},
+                                               ov::ParameterVector{positions, q, x},
+                                               "RopeAnglesF16SharedScale");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& model_inputs = function->inputs();
+        ov::Tensor positions(ov::element::f32, targetInputStaticShapes[0]);
+        for (size_t i = 0; i < positions.get_size(); i++) {
+            // angles of about i rad: small positions, scaled by 100000
+            positions.data<float>()[i] = static_cast<float>(i) * 1e-5f + 3e-6f;
+        }
+        inputs.insert({model_inputs[0].get_node_shared_ptr(), positions});
+        utils::InputGenerateData q_data(-1, 2, 1000);
+        inputs.insert({model_inputs[1].get_node_shared_ptr(),
+                       utils::create_and_fill_tensor(ov::element::f32, targetInputStaticShapes[1], q_data)});
+        ov::Tensor x(ov::element::f32, targetInputStaticShapes[2]);
+        std::fill_n(x.data<float>(), x.get_size(), 0.0f);
+        inputs.insert({model_inputs[2].get_node_shared_ptr(), x});
+    }
+
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override {
+        SubgraphBaseTest::compare(expected, actual);
+        for (const auto& tensor : actual) {
+            // the outputs keep the f32 type of the model: the inference precision does not change it
+            ASSERT_EQ(tensor.get_element_type(), ov::element::f32);
+            const auto data = tensor.data<float>();
+            EXPECT_TRUE(std::none_of(data, data + tensor.get_size(), [](float value) {
+                return std::isnan(value);
+            }));
+        }
+    }
+};
+
+TEST_P(RopeAnglesF16SharedScaleCPUTest, CompareWithRefs) {
+    if (!ov::intel_cpu::hasHardwareSupport(GetParam())) {
+        GTEST_SKIP() << GetParam() << " inference precision is not supported on this platform";
+    }
+    run();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_RopeAnglesF16SharedScale_CPU,
+                         RopeAnglesF16SharedScaleCPUTest,
+                         ::testing::Values(ov::element::f16),
+                         RopeAnglesF16SharedScaleCPUTest::getTestCaseName);
 
 }  // namespace ov::test

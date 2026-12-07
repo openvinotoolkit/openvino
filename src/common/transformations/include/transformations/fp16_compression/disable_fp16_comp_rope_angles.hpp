@@ -22,7 +22,8 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  * Decoder and encoder exports compute the rotary cos/sin inputs at run time from integer positions. In f16 the angle
  * position * inv_freq is quantized (the f16 step is 2 at 2048 and 16 at 16384), so the high-frequency angles are off by
  * up to 1 rad from position 2048 and cos/sin are meaningless beyond a few thousand positions. Float positions (the
- * LTX-Video and Flux grids, diffusion timesteps, Fourier features) are quantized in the same way.
+ * LTX-Video and Flux grids, diffusion timesteps, Fourier features) are quantized in the same way, and so are angles
+ * given as a model input (rotary_pos_emb of the Qwen2-VL vision towers exported by optimum-intel).
  * MarkSugraphsToKeepInMixedPrecision, run inside ConvertPrecision, does not reach these angles: the positions are a
  * Parameter or an integer Range, and none of the nodes below is one of its seeds.
  *
@@ -42,8 +43,9 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  *                        │ (either order)                 │
  *                        └───────────────┬────────────────┘
  *                        ┌───────────────┴────────────────┐
- *                        │ shape operations, constant     │
- *                        │ scales/offsets, Concat         │
+ *                        │ data movement, constant        │
+ *                        │ scales/offsets, Concat,        │
+ *                        │ scatters                       │
  *                        └───────────────┬────────────────┘
  *                               ┌────────┴────────┐
  *                            ┌──┴──┐           ┌──┴──┐
@@ -51,32 +53,59 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  *                            └──┬──┘           └──┬──┘
  *                           consumers         consumers
  *
- * The shape operations are Reshape, Unsqueeze, Squeeze, Transpose, Broadcast and Converts that keep the type. The
- * constant scales and offsets are Add, Subtract, Multiply and Divide with a Constant (e.g. 2 * pi * (coords @ G) in
- * SAM, the LTX-Video offset). A Concat is followed through each of its inputs, which must all lead to angles. The angle
+ * The shape operations are Reshape, Unsqueeze, Squeeze, Transpose, Broadcast and Converts that keep the type. The data
+ * movements are the shape operations, Gathers (also GatherND and GatherElements), Slices, StridedSlices, Splits,
+ * VariadicSplits and Tiles, followed through their data (e.g. the Qwen2-VL vision table gathered by patch position).
+ * The constant scales and offsets are Add, Subtract, Multiply and Divide with a Constant (e.g. 2 * pi * (coords @ G) in
+ * SAM, the LTX-Video offset). A Concat or a scatter without reduction (ScatterUpdate, ScatterNDUpdate,
+ * ScatterElementsUpdate, SliceScatter) is followed through each floating-point input, which must all lead to angles
+ * (e.g. the interleaved M-RoPE of Qwen3-VL writes the height and width angles into the temporal ones). The angle
  * operation is the first two-input f32 MatMul, Multiply or Einsum met going up from the Sin/Cos that is not a constant
  * scale: a Multiply with a Constant is a constant scale when its other input leads to angles, and the angle operation
  * otherwise (positions * inv_freq). The positions are integer when an input of the angle operation is a Convert of
- * integers to f32 behind shape operations, the other input being the frequencies; otherwise they are float.
+ * integers to f32 behind shape operations, the other input being the frequencies; otherwise they are float. An f32
+ * Parameter also leads to angles, as float positions (angles given as a model input); it is not marked.
  *
- * Kept in f32: the nodes from the position Convert (or from the angle operation for float positions) to the Sin/Cos,
- * and the producers of the frequencies and of float positions when their floating-point inputs come from leaves
- * (Constants, Parameters, ReadValues) through Converts, Selects, data movement (Gathers, Slices, StridedSlices, Splits,
- * VariadicSplits, Tiles, Concats, shape operations), float Ranges and elementwise operations (e.g. the long or short
- * scaling factors selected at run time by Phi-3 LongRoPE). The floating-point Constant inputs of these nodes, with
- * their decompression Converts, are kept too.
+ * Kept in f32: the nodes from the position Convert (or from the angle operation, or after the Parameter of angles, for
+ * float positions) to the Sin/Cos, and the producers of the frequencies and of float positions when their
+ * floating-point inputs come from leaves (Constants, Parameters), float Ranges or ReadValues through Converts, Selects,
+ * data movement, Concats, scatters and elementwise operations (e.g. the long or short scaling factors selected at run
+ * time by Phi-3 LongRoPE). The floating-point Constant inputs of these nodes, with their decompression Converts, are
+ * kept too. A state read by a kept ReadValue is kept in f32 from end to end: its initializer (the first inference) and
+ * every Assign of its variable (the next ones) are kept with the producers of their input, as above (a state
+ * initialized with 2049 reads 2048 in f16, and a state written in f16 is rounded at each inference). The type of the
+ * state stays f32; a value written by a producer that is not followed is computed in f16 and converted to f32 at the
+ * border.
  *
  * The nodes are marked with disable_conversion(node, f32, f16). ConvertPrecision does not convert them, and
  * AlignMixedFP32FP16Types inserts the Converts at the border with the converted nodes.
- * MarkSugraphsToKeepInMixedPrecision reads only the disable_conversion(node, f16) form, so it neither propagates these
- * marks nor sees anything this pass changes: the nodes kept in f32 are its own set plus the marked nodes, and the
- * rotation of q/k keeps the precision it has without this pass. The pass changes rt_info only and reports no change.
+ * MarkSugraphsToKeepInMixedPrecision reads only the disable_conversion(node, f16) form, so it does not propagate these
+ * marks, and the copies are unmarked as the originals were (the precision sensitive and shape-only consumers still read
+ * the originals): the nodes kept in f32 are its own set plus the marked nodes, and the rotation of q/k keeps the
+ * precision it has without this pass.
+ *
+ * The other consumers of a kept node read an unmarked copy of it, so that ConvertPrecision converts what they read as
+ * without the pass. These are the consumers that AlignMixedFP32FP16Types would read through a Convert to f16: a
+ * floating-point input, not precision sensitive, of a node neither kept nor already kept in f32 (Results included). The
+ * copy is made once per node, reads the copies of its copied inputs and the original of its other inputs (a kept node
+ * that is not copied is read through the Convert to f16 of AlignMixedFP32FP16Types), and takes the rt_info of the
+ * original and the tensor names of each output its consumers now read from the copy; a copied Constant shares the data.
+ * ConvertPrecision then converts the copies as without the pass: a Constant is clamped to the f16 range, a Convert of
+ * integers to f16 saturates, and a Constant input stays a Constant. A run-time Convert to f16 instead gives inf above
+ * 65504 (0 * 1e5 is then NaN, not 0). Not copied: the kept Sin/Cos (the f32 -> f16 boundary of the angles, in [-1, 1]),
+ * the nodes already kept in f32 before the pass (their consumers read them as without the pass, which also makes a
+ * second run copy nothing), and ReadValue and Assign (an Assign has no consumers; the other consumers of a ReadValue
+ * read the f32 state through a Convert to f16, i.e. the f16 state they read without the pass, and a copy would be a
+ * second reader of a variable kept in f32). A consumer that reads only the shape (a ShapeOf, or data movements up to
+ * ShapeOfs only) reads the original instead, and is marked so that it reads it without a Convert: its values are not
+ * used, so no table is computed twice for a shape. The pass reports a change when it copies, in the model or in a body;
+ * the marks alone are rt_info and are not reported.
  *
  * Applied only when:
  *  - the Sin/Cos is f32, and its input leads to angle operations with an f32 output as above;
- *  - when an angle operation it reaches has float positions (no Convert of integers to f32 on its inputs), the table
- *    root (the node reached from the input of the Sin/Cos through shape operations) feeds both a Sin and a Cos: a Sin
- *    alone of float values is an activation (e.g. Snake: x + sin(a * x)^2 / a);
+ *  - when it reaches float positions (an angle operation with no Convert of integers to f32 on its inputs, or a
+ *    Parameter of angles), the table root (the node reached from the input of the Sin/Cos through data movement)
+ *    feeds both a Sin and a Cos: a Sin alone of float values is an activation (e.g. Snake: x + sin(a * x)^2 / a);
  *  - the transformation callback does not reject the Sin/Cos (a rejected Sin/Cos still counts for the pair above, and
  *    the table nodes it shares with a kept Sin/Cos are kept).
  * The bodies of If, Loop and TensorIterator that allow transformations are processed as separate models, up to the
@@ -84,9 +113,11 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  * Limitation: under f16, positions converted to float outside a body reach it already rounded to f16.
  *
  * Registration: under f16, right before ConvertPrecision with keep_precision_sensitive_in_fp32, so that no pass
- * replaces a marked node in between (the marks are not copied by copy_runtime_info). The CPU plugin also runs it under
- * bf16, for the marks only (a CPU node whose f32 -> f16 conversion is disabled keeps its original precision); the
- * passes that replace a marked node later there copy the (f32, f16) mark with copy_disabled_conversion
+ * replaces a marked node in between (the marks are not copied by copy_runtime_info). When ConvertPrecision converts the
+ * variables, it keeps the type of a variable whose ReadValue or Assign is kept. The CPU plugin also runs it under bf16
+ * with marks_only, for the marks only: no ConvertPrecision to f16 follows there, the bf16 boundary cannot overflow
+ * (bf16 has the exponent range of f32), and a CPU node whose f32 -> f16 conversion is disabled keeps its original
+ * precision; the passes that replace a marked node later there copy the (f32, f16) mark with copy_disabled_conversion
  * (TransposeToReshape, ConvertMatMulToFC, FullyConnectedBiasFusion, AlignMatMulInputRanks,
  * ConvertFullyConnectedToFullyConnectedCompressed) or the whole attribute (ConvertToPowerStatic).
  *
@@ -96,5 +127,12 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
 class ov::pass::DisableFP16CompForRopeAngles : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("DisableFP16CompForRopeAngles");
+    /// @param marks_only  Only mark the kept nodes, without the copies for their other consumers and the marks of the
+    ///                    consumers that read only the shape: for a pipeline that runs no ConvertPrecision(f32 -> f16)
+    ///                    and AlignMixedFP32FP16Types after the pass (the CPU bf16 path).
+    explicit DisableFP16CompForRopeAngles(bool marks_only = false) : m_marks_only(marks_only) {}
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+
+private:
+    bool m_marks_only;
 };

@@ -5,6 +5,7 @@
 #include "transformations/convert_precision.hpp"
 
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 #include "itt.hpp"
@@ -270,8 +271,29 @@ bool convert_function_precision(ov::pass::PassBase& pass,
     }
 
     if (convert_input_output_precision || store_original_precision_as_rt_attribute) {
+        // A variable keeps its type when its conversion is disabled on one of its ReadValue or Assign nodes: the node
+        // filter (filter_precisions_for_node) leaves such a node in that type, so the state must stay in it
+        std::unordered_set<const op::util::Variable*> kept_variables;
+        for (const auto& node : ops) {
+            std::shared_ptr<op::util::Variable> variable;
+            if (const auto read_value = ov::as_type_ptr<op::util::ReadValueBase>(node)) {
+                variable = read_value->get_variable();
+            } else if (const auto assign = ov::as_type_ptr<op::util::AssignBase>(node)) {
+                variable = assign->get_variable();
+            }
+            if (!variable) {
+                continue;
+            }
+            const auto& type = variable->get_info().data_type;
+            const auto precision = precisions.find(type);
+            if (precision != precisions.end() && is_conversion_disabled(node, type, precision->second)) {
+                kept_variables.insert(variable.get());
+            }
+        }
         for (const auto& variable : f->get_variables()) {
-            is_changed = fuse_type_to_variable(variable, precisions) || is_changed;
+            if (kept_variables.count(variable.get()) == 0) {
+                is_changed = fuse_type_to_variable(variable, precisions) || is_changed;
+            }
         }
     }
 

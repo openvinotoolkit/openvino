@@ -88,6 +88,7 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
             for (const auto& output : node->outputs()) {
                 for (const auto& out_inputs : output.get_target_inputs()) {
                     auto out_node = out_inputs.get_node()->shared_from_this();
+                    // DisableFP16CompForRopeAngles restates this condition (is_converted_to_f16): keep the two in sync
                     if (is_kept_in_f32(out_node) || is_precision_sensitive(out_inputs))
                         continue;
                     if (!out_inputs.get_element_type().is_real() || is_inserted_convert(out_node))
