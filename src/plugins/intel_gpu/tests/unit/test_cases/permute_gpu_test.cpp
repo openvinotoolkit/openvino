@@ -2941,28 +2941,10 @@ TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
 
 // permute_ref dispatches its work items along the input x. When the output x is another spatial input axis, a static
 // planar permute_ref computes OUT_VEC_SIZE (8, 4 or 2) consecutive values of that axis per work item and stores them at
-// once. Other cases (an axis size not divisible by 2, an output x taken from b, f or x) store one value per work item.
+// once, if the input reads of neighboring work items stay in runs of at least 8 values: read_run = input x * the sizes of
+// the spatial input axes in front of that axis (x for y, x * y for z, x * y * z for w). Other cases (a shorter read_run,
+// an axis size not divisible by 2, an output x taken from b, f or x) store one value per work item.
 namespace {
-// JIT of the impl that the kernel selector creates for the node with the given (static or dynamic) params
-std::string get_kernels_jit(const program_node& node, const kernel_impl_params& params) {
-    auto impl_manager = node.type()->choose_impl(node, ImplementationManager::get_shape_type(params));
-    OPENVINO_ASSERT(impl_manager != nullptr, "No implementation for ", node.id());
-    std::string jit;
-    for (const auto& source : impl_manager->create(node, params)->get_kernels_source()) {
-        if (source) {
-            jit += source->jit;
-        }
-    }
-    return jit;
-}
-
-// Integer value of "#define name ..." in the jit, -1 when it is not defined
-int64_t get_jit_int(const std::string& jit, const std::string& name) {
-    const std::string key = "#define " + name + " ";
-    const auto pos = jit.find(key);
-    return pos == std::string::npos ? -1 : std::stoll(jit.substr(pos + key.size()));
-}
-
 // Compares a plain permute output with the input transposed on the host
 template <typename T>
 void check_permute_output(const memory::ptr& output, const std::vector<T>& input_data, const ov::Shape& shape, const std::vector<uint16_t>& order) {
@@ -3042,19 +3024,27 @@ TEST_P(permute_ref_out_vec, static_planar) {
     }
 }
 
-// Orders are OV orders. The output x is the input axis order.back().
+// Orders are OV orders. The output x is the input axis order.back(), the input x is the last input axis.
 INSTANTIATE_TEST_SUITE_P(smoke_permute_ref_out_vec,
                          permute_ref_out_vec,
                          ::testing::ValuesIn(std::vector<permute_ref_out_vec_param>{
-                             // timm PosEmbedRel order: output x = input z
+                             // timm PosEmbedRel order: output x = input z, read_run = x * y
                              {{2, 4, 8, 6, 16}, {0, 3, 1, 4, 2}, data_types::f16, 8},
                              {{2, 4, 6, 6, 10}, {0, 3, 1, 4, 2}, data_types::f32, 2},
-                             // output x = input y
+                             {{1, 2, 16, 2, 4}, {0, 3, 1, 4, 2}, data_types::f16, 8},   // read_run 8, although x = 4
+                             {{1, 2, 16, 1, 4}, {0, 3, 1, 4, 2}, data_types::f16, -1},  // read_run 4
+                             // output x = input y, read_run = x
                              {{1, 2, 8, 8, 8}, {0, 1, 2, 4, 3}, data_types::f32, 8},
-                             {{2, 3, 12, 5}, {0, 3, 1, 2}, data_types::f32, 4},
+                             {{1, 2, 8, 8, 7}, {0, 1, 2, 4, 3}, data_types::f32, -1},
+                             {{2, 3, 12, 8}, {0, 3, 1, 2}, data_types::f32, 4},
+                             {{2, 3, 12, 5}, {0, 3, 1, 2}, data_types::f32, -1},
+                             {{1, 16, 16, 3}, {0, 3, 1, 2}, data_types::f32, -1},  // NHWC -> NCHW with C = 3
                              {{1, 3, 7, 5}, {0, 3, 1, 2}, data_types::f16, -1},
                              // 6D, output x = input z, which is between y and w in the work item decomposition
                              {{1, 2, 3, 4, 6, 5}, {0, 2, 5, 1, 4, 3}, data_types::f16, 4},
+                             // 6D, output x = input w, read_run = x * y * z
+                             {{1, 2, 16, 4, 1, 2}, {0, 1, 3, 4, 5, 2}, data_types::f16, 8},   // read_run 8, although x * y = 2
+                             {{1, 2, 16, 1, 2, 2}, {0, 1, 3, 4, 5, 2}, data_types::f16, -1},  // read_run 4
                              // output x = input f
                              {{2, 16, 4, 8}, {0, 2, 3, 1}, data_types::f32, -1},
                          }),
@@ -3062,7 +3052,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_permute_ref_out_vec,
 
 // A dynamic planar permute runs the shape-agnostic permute_ref for every shape. It is compiled before the shape is known,
 // so it stores one value per work item, and the dispatch that is updated for each shape must not be divided either.
-// A static impl for the same shapes would vectorize (out_vec_size).
+// A static impl for the same shapes would vectorize (out_vec_size). Each shape is new to the network, so the shape-agnostic
+// impl is the one that runs (a static impl, also one compiled in the background, can only serve a shape seen before).
 TEST(permute_ref_out_vec_dynamic, shape_agnostic_stays_scalar) {
     auto& engine = get_test_engine();
     tests::random_generator rg(GET_SUITE_NAME);
@@ -3083,7 +3074,7 @@ TEST(permute_ref_out_vec_dynamic, shape_agnostic_stays_scalar) {
 
         auto output = network.execute().at("permute").get_memory();
         auto inst = network.get_primitive("permute");
-        ASSERT_TRUE(inst->get_impl()->is_dynamic()) << "shape " << shape;
+        ASSERT_TRUE(inst->get_impl()->is_dynamic()) << "the shape-agnostic impl must run, shape " << shape;
         ASSERT_EQ(inst->get_impl()->get_kernel_name(), "permute_ref");
         const auto& node = inst->get_node();
         EXPECT_EQ(get_jit_int(get_kernels_jit(node, *node.get_kernel_impl_params()), "OUT_VEC_SIZE"), -1);

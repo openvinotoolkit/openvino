@@ -674,4 +674,11 @@ void print_profiling_all_exectimes(const std::map<cldnn::primitive_id, cldnn::ne
 /// flag, so full-pipeline tests that gate on `get_test_engine()` capabilities must compile against this name instead.
 std::string get_engine_gpu_device_name();
 
+/// Returns the JIT constants of the kernels of the implementation that the kernel selector creates for `node` with `params`
+/// (static or dynamic), e.g. to check which kernel variant it generates.
+std::string get_kernels_jit(const cldnn::program_node& node, const cldnn::kernel_impl_params& params);
+
+/// Returns the integer value of "#define <name> <value>" in a kernel JIT, or -1 if <name> is not defined.
+int64_t get_jit_int(const std::string& jit, const std::string& name);
+
 } // namespace tests

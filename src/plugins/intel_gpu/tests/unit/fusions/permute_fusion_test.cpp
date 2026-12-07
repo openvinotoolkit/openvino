@@ -889,24 +889,6 @@ struct permute_eltwise_reshape_params {
     int64_t out_vec_size;  // -1: one value per work item
 };
 
-// JIT of the impl that the kernel selector creates for the node
-std::string get_kernels_jit(const program_node& node) {
-    std::string jit;
-    for (const auto& source : node.type()->create_impl(node)->get_kernels_source()) {
-        if (source) {
-            jit += source->jit;
-        }
-    }
-    return jit;
-}
-
-// Integer value of "#define name ..." in the jit, -1 when it is not defined
-int64_t get_jit_int(const std::string& jit, const std::string& name) {
-    const std::string key = "#define " + name + " ";
-    const auto pos = jit.find(key);
-    return pos == std::string::npos ? -1 : std::stoll(jit.substr(pos + key.size()));
-}
-
 class permute_eltwise_reshape_out_vec : public ::testing::TestWithParam<permute_eltwise_reshape_params> {
 public:
     template <typename T>
@@ -948,7 +930,7 @@ public:
         ASSERT_TRUE(node.get_fused_primitives()[0].is_type<eltwise>());
         ASSERT_EQ(node.get_input_layout(0).format, format::bfzyx);
         ASSERT_EQ(node.get_output_layout().format, format::bfyx) << "reorder to 4D is not fused";
-        const auto jit = get_kernels_jit(node);
+        const auto jit = get_kernels_jit(node, *node.get_kernel_impl_params());
         EXPECT_EQ(get_jit_int(jit, "OUT_VEC_SIZE"), p.out_vec_size);
         if (p.out_vec_size > 0) {
             EXPECT_NE(jit.find("#define OUT_VEC_AXIS z\n"), std::string::npos);
