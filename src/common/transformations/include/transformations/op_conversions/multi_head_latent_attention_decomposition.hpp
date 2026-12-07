@@ -47,13 +47,34 @@ public:
 protected:
     ov::OutputVector decompose(const std::shared_ptr<ov::op::internal::MultiHeadLatentAttention>& node);
 
-    // Writes the S new rows of key [B, 1, S, D] into past [B, 1, L, D] at rows [past_rows[b], past_rows[b] + S),
-    // padding the cache to max(total, L) rows first. past_rows is [1] when single_batch, else [B].
-    virtual ov::Output<ov::Node> construct_kvcache(const ov::Output<ov::Node>& past,
-                                                   const ov::Output<ov::Node>& key,
-                                                   const ov::Output<ov::Node>& past_rows,
-                                                   const ov::Output<ov::Node>& total,
-                                                   bool single_batch);
+    struct KVCacheOutputs {
+        ov::Output<ov::Node> present_kv;  // [B, 1, max(total, L), D]: the cache after the write
+        ov::Output<ov::Node> sdpa_kv;     // [B, 1, T, D]: the rows SDPA attends over (key, and value via its window)
+    };
+
+    // Writes the S new rows of key [B, 1, S, D] into past [B, 1, L, D] (a null output when there is no past) and
+    // derives the rows to attend over. past_rows and total_rows are [1] when single_batch, else [B].
+    virtual KVCacheOutputs construct_kvcache(const ov::Output<ov::Node>& past,
+                                             const ov::Output<ov::Node>& key,
+                                             const ov::Output<ov::Node>& past_rows,
+                                             const ov::Output<ov::Node>& total,
+                                             const ov::Output<ov::Node>& total_rows,
+                                             bool single_batch);
+
+    // Writes key rows at [past_rows[b], past_rows[b] + S), padding the cache to max(total, L) rows first.
+    ov::Output<ov::Node> write_kvcache(const ov::Output<ov::Node>& past,
+                                       const ov::Output<ov::Node>& key,
+                                       const ov::Output<ov::Node>& past_rows,
+                                       const ov::Output<ov::Node>& total,
+                                       bool single_batch);
+
+    // Additive mask [B | 1, 1, S, T]: -inf where key j >= min(past_rows + i + 1, total_rows) for query row i.
+    virtual ov::Output<ov::Node> make_attention_mask(const ov::Output<ov::Node>& key_pos,
+                                                     const ov::Output<ov::Node>& seq_len,
+                                                     const ov::Output<ov::Node>& past_rows,
+                                                     const ov::Output<ov::Node>& total_rows,
+                                                     const ov::element::Type& type,
+                                                     bool single_batch);
 
     // Attention of query [B, N, S, D] over key [B, 1, T, D] / value [B, 1, T, Dv] with an additive mask.
     virtual ov::Output<ov::Node> make_sdpa(const ov::Output<ov::Node>& query,

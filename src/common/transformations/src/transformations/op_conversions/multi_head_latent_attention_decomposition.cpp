@@ -114,83 +114,37 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
             ov::op::util::make_try_fold<v0::Convert>(input(MLAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64)),
         one,
         false));
-    const auto total_rows = register_new_node(ov::op::util::make_try_fold<v1::Add>(
-        register_new_node(ov::op::util::make_try_fold<v0::Convert>(input(MLAInputs::SEQLENS_K), ov::element::i64)),
-        one));
+    const auto total_rows =
+        register_new_node<v1::Add>(register_new_node<v0::Convert>(input(MLAInputs::SEQLENS_K), ov::element::i64), one);
     const auto past_rows = register_new_node<v1::Select>(register_new_node<v1::Equal>(seq_len, total),
                                                          zero,
                                                          register_new_node<v1::Subtract>(total_rows, seq_len));
 
     // [B, S, D] -> [B, 1, S, D]: one latent row per token, shared by every head.
     const auto key_4d = register_new_node<v0::Unsqueeze>(key, one);
-    ov::Output<ov::Node> present = key_4d;
-    ov::Output<ov::Node> cache = key_4d;
     const auto past = input(MLAInputs::PAST_KV);
     const auto& past_ps = past.get_partial_shape();
     const bool empty_past =
         !node->has_past() || (past_ps.rank().is_static() && past_ps[2].is_static() && past_ps[2].get_length() == 0);
-    if (!empty_past) {
-        present = construct_kvcache(past, key_4d, past_rows, total, single_batch);
-        // Attend only to the filled rows: a preallocated buffer may be far larger than total, and a single entry's
-        // total_rows (< S for a right-padded first prompt) excludes the padded rows without a masking copy.
-        cache = register_new_node<v8::Slice>(present,
-                                             zero,
-                                             single_batch ? total_rows->output(0) : total->output(0),
-                                             one,
-                                             two);
-    } else if (single_batch) {
-        cache = register_new_node<v8::Slice>(key_4d, zero, total_rows, one, two);
-    }
+    const auto kv = construct_kvcache(empty_past ? ov::Output<ov::Node>() : past,
+                                      key_4d,
+                                      past_rows,
+                                      total,
+                                      total_rows,
+                                      single_batch);
+    const auto& cache = kv.sdpa_kv;
     const auto kv_len =
         register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
     const auto key_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                       kv_len,
                                                       register_new_node(mla::i64_scalar(1)),
                                                       ov::element::i64);
-    if (!single_batch) {
-        // Rows at or beyond a batch entry's total_rows are unwritten capacity: zero them so a NaN there cannot reach
-        // the attention through the masked (not skipped) scores. present_kv keeps its own copy untouched.
-        const auto valid_rows = register_new_node<v1::Less>(
-            register_new_node<v1::Reshape>(key_pos, mla::i64_const({1, 1, -1, 1}), false),
-            register_new_node<v1::Reshape>(total_rows, mla::i64_const({-1, 1, 1, 1}), false));
-        cache = register_new_node<v1::Select>(
-            valid_rows,
-            cache,
-            register_new_node(v0::Constant::create(cache.get_element_type(), ov::Shape{}, {0})));
-    }
     const auto value = register_new_node<v8::Slice>(cache,
                                                     register_new_node(mla::i64_const({v_offset})),
                                                     register_new_node(mla::i64_const({v_offset + v_head_size})),
                                                     one,
                                                     three);
-
-    // Causal mask [B | 1, 1, S, T], -inf so a masked key is excluded outright (a finite fill can lose to large f16
-    // logits). Valid seqlens_k >= 0 leave every row at least one key. Query row i sees key j iff j < min(past_rows + i
-    // + 1, total_rows).
-    const auto query_pos =
-        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
-                                                                      register_new_node<v0::Squeeze>(seq_len),
-                                                                      register_new_node(mla::i64_scalar(1)),
-                                                                      ov::element::i64),
-                                         one);  // [S, 1]
-    const auto per_batch = [&](const ov::Output<ov::Node>& lengths) -> ov::Output<ov::Node> {
-        return single_batch ? lengths
-                            : register_new_node<v1::Reshape>(lengths, mla::i64_const({-1, 1, 1, 1}), false)->output(0);
-    };
-    const auto limit = register_new_node<v1::Minimum>(
-        register_new_node<v1::Add>(register_new_node<v1::Add>(query_pos, per_batch(past_rows)), one),
-        per_batch(total_rows));
-    ov::Output<ov::Node> masked = register_new_node<v1::GreaterEqual>(key_pos, limit);
-    if (single_batch) {
-        masked = register_new_node<v0::Unsqueeze>(masked, mla::i64_const({0, 1}));
-    }
-    const auto mask = register_new_node<v1::Select>(
-        masked,
-        // Constant::create range-checks narrow types, so -inf is converted from f32 and folded here.
-        register_new_node(ov::op::util::make_try_fold<v0::Convert>(
-            v0::Constant::create(ov::element::f32, ov::Shape{}, {-std::numeric_limits<float>::infinity()}),
-            q_type)),
-        register_new_node(v0::Constant::create(q_type, ov::Shape{}, {0})));
+    const auto mask = make_attention_mask(key_pos, seq_len, past_rows, total_rows, q_type, single_batch);
 
     // [B, S, N * D] -> [B, N, S, D]
     const auto perm = register_new_node(mla::i64_const({0, 2, 1, 3}));
@@ -202,10 +156,10 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     const auto output = register_new_node<v1::Reshape>(register_new_node<v1::Transpose>(attn, perm),
                                                        mla::i64_const({0, 0, num_heads * v_head_size}),
                                                        true);
-    return {output, present};
+    return {output, kv.present_kv};
 }
 
-ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_kvcache(
+ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvcache(
     const ov::Output<ov::Node>& past,
     const ov::Output<ov::Node>& key,
     const ov::Output<ov::Node>& past_rows,
@@ -273,6 +227,80 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
                                       -1);
     const auto updates = register_new_node<v0::Squeeze>(key, register_new_node(mla::i64_const({1})));
     return register_new_node<v3::ScatterNDUpdate>(buffer, indices, updates);
+}
+
+ov::pass::MultiHeadLatentAttentionDecomposition::KVCacheOutputs
+ov::pass::MultiHeadLatentAttentionDecomposition::construct_kvcache(const ov::Output<ov::Node>& past,
+                                                                   const ov::Output<ov::Node>& key,
+                                                                   const ov::Output<ov::Node>& past_rows,
+                                                                   const ov::Output<ov::Node>& total,
+                                                                   const ov::Output<ov::Node>& total_rows,
+                                                                   bool single_batch) {
+    const auto zero = register_new_node(mla::i64_const({0}));
+    const auto one = register_new_node(mla::i64_const({1}));
+    const auto two = register_new_node(mla::i64_const({2}));
+
+    const auto present = past.get_node() ? write_kvcache(past, key, past_rows, total, single_batch) : key;
+    // Attend only to the filled rows: a preallocated buffer may be far larger than total, and a single entry's
+    // total_rows (< S for a right-padded first prompt) excludes the padded rows without a masking copy.
+    ov::Output<ov::Node> cache = present;
+    if (past.get_node() || single_batch) {
+        cache = register_new_node<v8::Slice>(present, zero, single_batch ? total_rows : total, one, two);
+    }
+    if (!single_batch) {
+        // Rows at or beyond a batch entry's total_rows are unwritten capacity: zero them so a NaN there cannot reach
+        // the attention through the masked (not skipped) scores. present_kv keeps its own copy untouched.
+        const auto rows = register_new_node<v0::Squeeze>(
+            register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
+        const auto row_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
+                                                          rows,
+                                                          register_new_node(mla::i64_scalar(1)),
+                                                          ov::element::i64);
+        const auto valid_rows = register_new_node<v1::Less>(
+            register_new_node<v1::Reshape>(row_pos, mla::i64_const({1, 1, -1, 1}), false),
+            register_new_node<v1::Reshape>(total_rows, mla::i64_const({-1, 1, 1, 1}), false));
+        cache = register_new_node<v1::Select>(
+            valid_rows,
+            cache,
+            register_new_node(v0::Constant::create(cache.get_element_type(), ov::Shape{}, {0})));
+    }
+    return {present, cache};
+}
+
+ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_attention_mask(
+    const ov::Output<ov::Node>& key_pos,
+    const ov::Output<ov::Node>& seq_len,
+    const ov::Output<ov::Node>& past_rows,
+    const ov::Output<ov::Node>& total_rows,
+    const ov::element::Type& type,
+    bool single_batch) {
+    const auto one = register_new_node(mla::i64_const({1}));
+    // -inf so a masked key is excluded outright (a finite fill can lose to large f16 logits). Valid seqlens_k >= 0
+    // leave every row at least one key.
+    const auto query_pos =
+        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
+                                                                      register_new_node<v0::Squeeze>(seq_len),
+                                                                      register_new_node(mla::i64_scalar(1)),
+                                                                      ov::element::i64),
+                                         one);  // [S, 1]
+    const auto per_batch = [&](const ov::Output<ov::Node>& lengths) -> ov::Output<ov::Node> {
+        return single_batch ? lengths
+                            : register_new_node<v1::Reshape>(lengths, mla::i64_const({-1, 1, 1, 1}), false)->output(0);
+    };
+    const auto limit = register_new_node<v1::Minimum>(
+        register_new_node<v1::Add>(register_new_node<v1::Add>(query_pos, per_batch(past_rows)), one),
+        per_batch(total_rows));
+    ov::Output<ov::Node> masked = register_new_node<v1::GreaterEqual>(key_pos, limit);
+    if (single_batch) {
+        masked = register_new_node<v0::Unsqueeze>(masked, mla::i64_const({0, 1}));
+    }
+    return register_new_node<v1::Select>(
+        masked,
+        // Constant::create range-checks narrow types, so -inf is converted from f32 and folded here.
+        register_new_node(ov::op::util::make_try_fold<v0::Convert>(
+            v0::Constant::create(ov::element::f32, ov::Shape{}, {-std::numeric_limits<float>::infinity()}),
+            type)),
+        register_new_node(v0::Constant::create(type, ov::Shape{}, {0})));
 }
 
 ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_sdpa(const ov::Output<ov::Node>& query,
