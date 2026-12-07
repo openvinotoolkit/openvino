@@ -276,23 +276,24 @@ std::string moe_ffn(GraphEmitter& e,
     }
     auto selected = e.add_op("GGML_OP_TOP_K", p + "moe_topk", {selection_probs}, 0, topk_attrs, topk_outputs);
     if (topk_weights) {
-        selected = e.add_op("GGML_OP_RESHAPE",
-                            p + "moe_selected",
-                            {selected},
-                            6,
-                            {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_expert_used}},
-                             {"special_zero", false}});
+        selected =
+            e.add_op("GGML_OP_RESHAPE",
+                     p + "moe_selected",
+                     {selected},
+                     6,
+                     {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_expert_used}}, {"special_zero", false}});
     }
 
     // weights = gather probs by selected; op_case 10 returns a per-expert column
     // [1,T,K,1] (robust to dynamic T). gpt-oss softmaxes over the K (expert) axis.
-    auto weights = topk_weights ? e.add_op("GGML_OP_RESHAPE",
-                                           p + "moe_w",
-                                           {p + "moe_topk_w"},
-                                           6,
-                                           {{"reshape_target", std::vector<int64_t>{1, -1, cfg.n_expert_used, 1}},
-                                            {"special_zero", false}})
-                                : e.add_op("GGML_OP_GET_ROWS", p + "moe_w", {probs, selected}, 10);
+    auto weights =
+        topk_weights
+            ? e.add_op("GGML_OP_RESHAPE",
+                       p + "moe_w",
+                       {p + "moe_topk_w"},
+                       6,
+                       {{"reshape_target", std::vector<int64_t>{1, -1, cfg.n_expert_used, 1}}, {"special_zero", false}})
+            : e.add_op("GGML_OP_GET_ROWS", p + "moe_w", {probs, selected}, 10);
     if (cfg.moe_softmax_weight) {
         weights = e.add_op("GGML_OP_SOFT_MAX", p + "moe_w_sm", {weights}, 0, {{"softmax_axis", int64_t(2)}});
     }

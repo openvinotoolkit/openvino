@@ -352,11 +352,12 @@ private:
         const auto key = reshape(g.node("GGML_OP_MUL_MAT", {weights->require(prefix + "ple_key.weight"), embeddings}),
                                  {0, -1, hc, n_embd});
         const auto value = g.node("GGML_OP_MUL_MAT", {weights->require(prefix + "ple_value.weight"), embeddings});
-        const auto similarity = scale(g.node("GGML_OP_SUM_ROWS",
-                                             {g.node("GGML_OP_MUL",
-                                                     {grouped_norm(key, prefix + "ple_norm_key.weight"),
-                                                      grouped_norm(split_streams(streams), prefix + "ple_norm_query.weight")})}),
-                                      1.0f / std::sqrt(static_cast<float>(n_embd)));
+        const auto similarity =
+            scale(g.node("GGML_OP_SUM_ROWS",
+                         {g.node("GGML_OP_MUL",
+                                 {grouped_norm(key, prefix + "ple_norm_key.weight"),
+                                  grouped_norm(split_streams(streams), prefix + "ple_norm_query.weight")})}),
+                  1.0f / std::sqrt(static_cast<float>(n_embd)));
         const auto magnitude =
             g.node("GGML_OP_SQRT",
                    {g.node("GGML_OP_CLAMP",

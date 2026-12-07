@@ -105,7 +105,8 @@ OutputVector translate_soft_max(const NodeContext& context) {
     // No unit-scale Multiply: plugin fusions that run before constant folding match Softmax(MatMul).
     ov::Output<ov::Node> scaled_input = input0;
     if (scale != 1.0f) {
-        auto scale_node = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
+        auto scale_node =
+            std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{}, std::vector<float>{scale});
         scaled_input = std::make_shared<ov::op::v1::Multiply>(input0, scale_node);
     }
 
