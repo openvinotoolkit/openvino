@@ -72,6 +72,7 @@ public:
     static ze_context_handle_t get_ze_context(cl_context context);
     static ze_command_list_handle_t get_ze_cmd_list(cl_command_queue queue);
     static void* get_ze_usm(cl_mem ocl_mem);
+    static ze_image_handle_t get_ze_image_legacy(std::vector<ze_image_handle_t> images, ze_device_handle_t device, cl_context ocl_context); // WA
     static ze_image_handle_t get_ze_image(cl_mem ocl_mem, ze_device_handle_t device);
     static std::vector<ze_image_handle_t> get_ze_images(cl_mem ocl_mem);
     static ze_device_handle_t get_ze_device(cl_device_id device);
