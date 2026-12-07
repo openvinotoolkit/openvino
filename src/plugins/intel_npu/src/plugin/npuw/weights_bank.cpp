@@ -5,19 +5,55 @@
 #include "weights_bank.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <limits>
+#include <map>
+#include <sstream>
 
+#include "intel_npu/config/npuw.hpp"
 #include "intel_npu/utils/stable_tensor_view.hpp"
 #include "logging.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "serialization.hpp"
 #include "util.hpp"
 
 using ov::npuw::weights::Bank;
 using ov::npuw::weights::LazyTensor;
 using ov::npuw::weights::tensor_factory;
+
+using RemoteCtxCacheKey = std::string;
+using RemoteCtxCacheMap = std::map<RemoteCtxCacheKey, ov::SoPtr<ov::IRemoteContext>>;
+
+namespace {
+ov::SoPtr<ov::IRemoteContext> get_cached_remote_context(RemoteCtxCacheMap& remote_ctxs,
+                                                        const std::shared_ptr<const ov::ICore>& core,
+                                                        const std::string& device,
+                                                        const ov::AnyMap& params) {
+    // stringify the parameters to create a unique key for the cache
+    std::ostringstream key_stream;
+    for (const auto& [name, param] : params) {
+        key_stream << name << ':';
+        param.print(key_stream);
+        key_stream << '\n';
+    }
+    key_stream << device;
+    auto key = key_stream.str();
+
+    // create a context if it doesn't exist in the cache yet
+    if (const auto it = remote_ctxs.find(key); it != remote_ctxs.end()) {
+        return it->second;
+    }
+
+    auto context = params.empty() ? core->get_default_context(device) : core->create_context(device, params);
+    remote_ctxs.emplace(std::move(key), context);
+    return context;
+}
+}  // namespace
 
 class BankManager {
 public:
@@ -64,30 +100,73 @@ Bank::Bank(const std::shared_ptr<const ov::ICore>& core,
     }
 }
 
-int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device) {
+static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
+                                ov::AnyMap new_params,
+                                const std::string& alloc_device,
+                                bool allocated) {
+    // TODO properties are NPU specific at the moment, consider generalizing if needed
+    if (!ov::npuw::util::starts_with(alloc_device, "NPU")) {
+        return;
+    }
+
+    if (!stored_params) {
+        // if stored_params doesn't exist yet, we simply store the incoming params
+        stored_params = std::move(new_params);
+        return;
+    }
+
+    // If the stored_params has already the property "ov::intel_npu::tensor_type" and
+    // next params does not have it, we remove it from the stored_params to indicate it's must be cacheable
+    // and we must not optimize it, as a tensor shared by several closures stays cacheable if any of them is read by the
+    // host.
+    const auto tensor_type = ov::intel_npu::tensor_type.name();
+    if (new_params.count(tensor_type) == 0) {
+        if (allocated && stored_params->count(tensor_type)) {
+            LOG_WARN("Removing intel_npu::tensor_type from stored_params for device: "
+                     << alloc_device << " will not affect the existing allocations that have already been made");
+        }
+        stored_params->erase(tensor_type);
+    } else {
+        // If the stored_params hasn't had the parameter from the very beginning,
+        // we must not set the tensor type in stored_params from new_params,
+        // as absence of the param means that some consumers expect the tensor to be cacheable.
+        new_params.erase(tensor_type);
+    }
+
+    for (const auto& param : new_params) {
+        stored_params->insert_or_assign(param.first, std::move(param.second));
+    }
+}
+
+int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params) {
     const std::string& device_for_alloc = allocation_device(device);
 
     std::unique_lock guard(m_mutex);
 
     auto& device_bank = m_device_banks[device_for_alloc];
-    return register_tensor(device_bank, tensor, supports_reshape_views(device));
+    return register_tensor(device_bank, tensor, supports_reshape_views(device), device_for_alloc, params);
 }
 
-int64_t Bank::register_tensor(DeviceBank& device_bank, const LazyTensor& tensor, bool use_reshape_views) {
+int64_t Bank::register_tensor(DeviceBank& device_bank,
+                              const LazyTensor& tensor,
+                              bool use_reshape_views,
+                              const std::string& device,
+                              const ov::AnyMap& params) {
     std::optional<int64_t> owner_uid;
     if (use_reshape_views) {
         const auto source = tensor.reshape_source();
         if (source) {
-            owner_uid = register_tensor(device_bank, source, true);
+            owner_uid = register_tensor(device_bank, source, true, device, params);
         }
     }
 
     const auto range = device_bank.registered_tensors.equal_range(tensor);
     for (auto iter = range.first; iter != range.second; ++iter) {
-        const auto& stored = device_bank.storage.at(iter->second);
+        auto& stored = device_bank.storage.at(iter->second);
         if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
             continue;
         }
+        merge_tensor_params(stored.params, params, device, stored.is_evaluated());
         // A duplicate may share its source with another tensor in this pass.
         device_bank.duplicates.push_back(tensor);
         return iter->second;
@@ -95,7 +174,9 @@ int64_t Bank::register_tensor(DeviceBank& device_bank, const LazyTensor& tensor,
     NPUW_ASSERT(uid_count < std::numeric_limits<int64_t>::max() && "Weights bank uid space exhausted");
     const auto uid = uid_count++;
     device_bank.registered_tensors.emplace(tensor, uid);
-    device_bank.storage[uid] = {tensor, ov::Tensor(), owner_uid};
+    auto& stored = device_bank.storage[uid];
+    stored = {tensor, ov::Tensor(), owner_uid, std::nullopt};
+    merge_tensor_params(stored.params, params, device, false);
     return uid;
 }
 
@@ -134,6 +215,7 @@ struct TensorToAllocate {
     LazyTensor::Meta meta;
     ov::Tensor allocated_tensor;
     int64_t uid;
+    ov::AnyMap params;
 };
 
 namespace {
@@ -240,6 +322,33 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
     }
 }
 
+static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
+    if (st.params.count(ov::intel_npu::tensor_type.name())) {
+        stat.values["non_coherent_mem_weights"]++;
+        stat.values["non_coherent_mem_bytes"] += st.allocated_tensor.get_byte_size();
+    }
+    stat.values["total_weights"]++;
+    stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
+}
+
+static bool wc_weights_requested() {
+    static const bool enabled = [] {
+        // OPENVINO_NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
+        // Default value or absent is write-combined enabled (1).
+        const char* v = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
+        if (v == nullptr) {
+            // turn on by default
+            return true;
+        }
+        std::string wc_value(v);
+        std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char c) {
+            return std::tolower(c);
+        });
+        return wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
+    }();
+    return enabled;
+}
+
 void Bank::evaluate_and_allocate() {
     std::unique_lock guard(m_mutex);
     std::vector<LazyTensor> to_detach;
@@ -342,18 +451,31 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         owners = split_owners_and_views(candidates, views);
     }
 
+    for (auto iter = views.rbegin(); iter != views.rend(); ++iter) {
+        auto& owner = device_bank.storage.at(iter->second);
+        const auto& view = device_bank.storage.at(iter->first);
+        merge_tensor_params(owner.params, view.params.value_or(ov::AnyMap{}), device, owner.is_evaluated());
+    }
+
     std::vector<TensorToAllocate> uids_to_allocated;
     uids_to_allocated.reserve(candidates.size() - views.size());
     for (const auto& [uid, lt] : candidates) {
         if (views.count(uid) == 0) {
-            uids_to_allocated.push_back({lt.eval_meta(), ov::Tensor(), uid});
+            uids_to_allocated.push_back(
+                {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
         }
     }
 
     // Allocate memory sequentially - in order of UID
-    auto remote_ctx = m_core->get_default_context(device)._ptr;
+    const bool use_wc = wc_weights_requested();
+    RemoteCtxCacheMap remote_ctxs;
     for (auto&& allocated : uids_to_allocated) {
-        allocated.allocated_tensor = tensor_factory(remote_ctx, allocated.meta.type, allocated.meta.shape, nullptr);
+        if (!use_wc) {
+            allocated.params.erase(ov::intel_npu::tensor_type.name());
+        }
+        auto ctx = get_cached_remote_context(remote_ctxs, m_core, device, allocated.params);
+        OPENVINO_ASSERT(ctx, "Failed to obtain weights allocation context for device ", device);
+        allocated.allocated_tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
     }
 
     // Evaluate and copy into the device memory
@@ -369,8 +491,13 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         register_tensor_as_shared_weight_source(allocated.uid, device, allocated.allocated_tensor);
     }
     for (auto& allocated : uids_to_allocated) {
-        device_bank.storage.at(allocated.uid).tensor = std::move(allocated.allocated_tensor);
+        appendStat(m_statistics[device], allocated);
+        auto& stored = device_bank.storage.at(allocated.uid);
+        stored.tensor = std::move(allocated.allocated_tensor);
+        stored.params = std::move(allocated.params);
     }
+    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
+                                        << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
 
     // Published only once the owners are allocated, so a failed pass leaves no entry behind
     for (const auto& [key, new_owners] : owners) {
@@ -651,6 +778,20 @@ void Bank::deserialize_weight_context(ov::npuw::orc::Stream& stream, std::size_t
 
 bool Bank::StoredTensor::is_evaluated() const {
     return static_cast<bool>(tensor);
+}
+
+std::string Bank::Statistics::to_string() const {
+    std::ostringstream oss;
+    for (const auto& [key, value] : values) {
+        oss << key << ": ";
+
+        if (key.find("bytes") != std::string::npos) {
+            oss << (value >> 20) << " MiB" << "\n";
+        } else {
+            oss << value << "\n";
+        }
+    }
+    return oss.str();
 }
 
 void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {

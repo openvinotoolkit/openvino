@@ -6,12 +6,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include "intel_npu/utils/stable_tensor_view.hpp"
@@ -19,6 +22,7 @@
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
@@ -45,6 +49,22 @@ std::shared_ptr<ov::op::v0::Constant> make_u8_const(const ov::Shape& shape) {
 std::shared_ptr<ov::op::v0::Constant> reshape_const(const std::shared_ptr<ov::op::v0::Constant>& source,
                                                     const ov::Shape& shape) {
     return std::make_shared<ov::op::v0::Constant>(*source, shape);
+}
+
+bool wc_weights_enabled() {
+    const auto* env = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
+    if (!env) {
+        return true;
+    }
+    std::string value(env);
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return std::tolower(c);
+    });
+    return value.empty() || value == "1" || value == "true" || value == "yes";
+}
+
+ov::AnyMap npu_input_params() {
+    return {ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT)};
 }
 
 class CountingRemoteContext final : public ov::IRemoteContext {
@@ -219,6 +239,8 @@ protected:
         m_context = std::make_shared<CountingRemoteContext>();
         m_core = std::make_shared<testing::NiceMock<ov::MockICore>>();
         ON_CALL(*m_core, get_default_context(testing::_))
+            .WillByDefault(testing::Return(ov::SoPtr<ov::IRemoteContext>(m_context, nullptr)));
+        ON_CALL(*m_core, create_context(testing::_, testing::_))
             .WillByDefault(testing::Return(ov::SoPtr<ov::IRemoteContext>(m_context, nullptr)));
         // Empty allocation device: every tensor is allocated on the device it was registered for
         m_bank = std::make_shared<Bank>(m_core, "", "weights_bank_alias_test");
@@ -447,6 +469,151 @@ TEST_F(WeightsBankAliasTest, ReshapedViewsShareOneAllocation) {
         std::dynamic_pointer_cast<intel_npu::StableTensorView>(ov::get_tensor_impl(view_tensor)._ptr);
     ASSERT_TRUE(view_impl);
     EXPECT_EQ(view_impl->owner()->data(), base_tensor.data());
+}
+
+TEST_F(WeightsBankAliasTest, NpuOnlyReshapedViewsUseOneNonCoherentAllocation) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    EXPECT_CALL(*m_core, create_context("NPU", testing::Truly([](const ov::AnyMap& params) {
+                                            const auto it = params.find(ov::intel_npu::tensor_type.name());
+                                            return it != params.end() && it->second.as<ov::intel_npu::TensorType>() ==
+                                                                             ov::intel_npu::TensorType::INPUT;
+                                        })))
+        .Times(1);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(0);
+    const auto base = make_u8_const({4, 8});
+    const auto first = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
+    const auto second = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU", npu_input_params());
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, DisablingNonCoherentMemoryKeepsReshapeSharing) {
+    if (wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS enables non-coherent allocations";
+    }
+    const auto base = make_u8_const({4, 8});
+    const auto first = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
+    const auto second = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU", npu_input_params());
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+    EXPECT_CALL(*m_core, create_context(testing::_, testing::_)).Times(0);
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, HostReadReshapedViewMakesPendingOwnerCoherent) {
+    for (const bool host_first : {false, true}) {
+        SCOPED_TRACE(host_first ? "host first" : "NPU first");
+        auto bank = std::make_shared<Bank>(m_core, "", "mixed-view-policy");
+        const auto base = make_u8_const({4, 8});
+        const LazyTensor first(base);
+        const LazyTensor second(reshape_const(base, {2, 16}));
+        const auto first_uid = bank->registerLT(first, "NPU", host_first ? ov::AnyMap{} : npu_input_params());
+        const auto second_uid = bank->registerLT(second, "NPU", host_first ? npu_input_params() : ov::AnyMap{});
+        EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+        EXPECT_CALL(*m_core, create_context(testing::_, testing::_)).Times(0);
+        bank->evaluate_and_allocate();
+        EXPECT_EQ(bank->get(first_uid, "NPU").data(), bank->get(second_uid, "NPU").data());
+        testing::Mock::VerifyAndClearExpectations(m_core.get());
+    }
+}
+
+TEST_F(WeightsBankAliasTest, HostReadCanonicalViewMakesSharedSourceCoherent) {
+    const auto base = make_u8_const({4, 8});
+    const auto first = LazyTensor(base).canonicalize_constant_shape();
+    const auto second = LazyTensor(reshape_const(base, {2, 16})).canonicalize_constant_shape();
+    const auto first_uid = m_bank->registerLT(first, "NPU", npu_input_params());
+    const auto second_uid = m_bank->registerLT(second, "NPU", {});
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+    EXPECT_CALL(*m_core, create_context(testing::_, testing::_)).Times(0);
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(m_bank->get(first_uid, "NPU").data(), m_bank->get(second_uid, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, DuplicateConsumersMergeMemoryRequirementsBeforeAllocation) {
+    for (const bool host_first : {false, true}) {
+        SCOPED_TRACE(host_first ? "host first" : "NPU first");
+        auto bank = std::make_shared<Bank>(m_core, "", "mixed-duplicate-policy");
+        const LazyTensor tensor(make_u8_const({4, 8}));
+        const auto first = bank->registerLT(tensor, "NPU", host_first ? ov::AnyMap{} : npu_input_params());
+        const auto second = bank->registerLT(tensor, "NPU", host_first ? npu_input_params() : ov::AnyMap{});
+        ASSERT_EQ(first, second);
+        EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+        EXPECT_CALL(*m_core, create_context(testing::_, testing::_)).Times(0);
+        bank->evaluate_and_allocate();
+        EXPECT_EQ(static_cast<const uint8_t*>(bank->get(first, "NPU").data())[0], 1);
+        testing::Mock::VerifyAndClearExpectations(m_core.get());
+    }
+}
+
+TEST_F(WeightsBankAliasTest, ExistingNonCoherentOwnerCanBeReusedAcrossPasses) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    const auto base = make_u8_const({4, 8});
+    const auto first = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
+    EXPECT_CALL(*m_core, create_context("NPU", testing::_)).Times(1);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(0);
+    m_bank->evaluate_and_allocate();
+    const auto second = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU", {});
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, CanonicalNonCoherentViewsShareAcrossPasses) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    const auto base = make_u8_const({4, 8});
+    const auto first = m_bank->registerLT(LazyTensor(base).canonicalize_constant_shape(), "NPU", npu_input_params());
+    EXPECT_CALL(*m_core, create_context("NPU", testing::_)).Times(1);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(0);
+    m_bank->evaluate_and_allocate();
+    const auto second = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})).canonicalize_constant_shape(),
+                                           "NPU",
+                                           npu_input_params());
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, MissingNonCoherentContextFailsAndCanBeRetried) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    auto shared_context = std::make_shared<ov::weight_sharing::Context>();
+    Bank bank(m_core, "", "context-retry", shared_context);
+    const auto base = make_u8_const({4, 8});
+    const auto first = bank.registerLT(LazyTensor(base), "NPU", npu_input_params());
+    const auto second = bank.registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU", npu_input_params());
+    EXPECT_CALL(*m_core, create_context("NPU", testing::_))
+        .WillOnce(testing::Return(ov::SoPtr<ov::IRemoteContext>{}))
+        .WillOnce(testing::Return(ov::SoPtr<ov::IRemoteContext>(m_context, nullptr)));
+    EXPECT_THROW(bank.evaluate_and_allocate(), ov::Exception);
+    EXPECT_TRUE(shared_context->m_runtime_sources.empty());
+    EXPECT_NO_THROW(bank.evaluate_and_allocate());
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(bank.get(first, "NPU").data(), bank.get(second, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, LegacyBankKeepsDistinctAllocationPolicies) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    Bank bank(m_core, "", "legacy-memory-policy", nullptr, 0);
+    const auto base = make_u8_const({4, 8});
+    const auto first = bank.registerLT(LazyTensor(base), "NPU", npu_input_params());
+    const auto second = bank.registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU", {});
+    EXPECT_CALL(*m_core, create_context("NPU", testing::_)).Times(1);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+    bank.evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_NE(bank.get(first, "NPU").data(), bank.get(second, "NPU").data());
 }
 
 TEST_F(WeightsBankAliasTest, ExplicitReshapesShareOneAllocation) {

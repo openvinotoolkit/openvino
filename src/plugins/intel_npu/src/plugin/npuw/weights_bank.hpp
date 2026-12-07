@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "lazy_tensor.hpp"
@@ -50,8 +51,8 @@ public:
          int32_t requested_version = -1,
          bool ensure_compatibility = false);
 
-    // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id
-    int64_t registerLT(const LazyTensor& tensor, const std::string& device);
+    // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id.
+    int64_t registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params = {});
 
     // Get registered, allocated and evaluated tensor on a specified device
     ov::Tensor get(int64_t uid, const std::string& device);
@@ -67,6 +68,11 @@ public:
     static ov::npuw::orc::Version serialization_version(int32_t requested_version, bool ensure_compatibility);
     LazyTensor prepare_tensor(const LazyTensor& tensor, const std::string& device) const;
 
+    struct Statistics {
+        std::string to_string() const;
+        std::unordered_map<std::string, std::size_t> values;
+    };
+
 private:
     friend class ov::npuw::LLMCompiledModel;
     friend class ov::npuw::CompiledModel;
@@ -76,6 +82,7 @@ private:
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<int64_t> owner_uid;
+        std::optional<ov::AnyMap> params;
         bool is_evaluated() const;
     };
     // Constant data pointer -> allocation uids, one per element type and size
@@ -100,7 +107,11 @@ private:
     static BufferOwners split_owners_and_views(const Candidates& candidates, Views& views);
     void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
 
-    int64_t register_tensor(DeviceBank& device_bank, const LazyTensor& tensor, bool use_reshape_views);
+    int64_t register_tensor(DeviceBank& device_bank,
+                            const LazyTensor& tensor,
+                            bool use_reshape_views,
+                            const std::string& device,
+                            const ov::AnyMap& params);
     const std::string& allocation_device(const std::string& device) const;
     void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank, const Pending& to_process, const std::string& device);
@@ -119,6 +130,7 @@ private:
     const ov::npuw::orc::Version m_version;
     int64_t uid_count = 0;
     std::string m_bank_name;
+    std::unordered_map<std::string, Statistics> m_statistics;
 };
 
 std::shared_ptr<Bank> bank(const std::string& bank_name,
