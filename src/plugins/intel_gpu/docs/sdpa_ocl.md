@@ -177,6 +177,9 @@ orders the scores like the scaled ones only for a scale above 0.
   `is_fused_sdpa_ocl_3d_faster()`). Paged attention does not check its scale.
 - A negative runtime scale runs as `(-q).k * |scale|`: the Q staging flips the sign bit of every 16-bit Q element
   (`q_sign_flip`), and the kernel uses `|scale|` and `|iscale|`. Builds with a constant scale do not contain it.
+- A runtime scale of 0 (also -0) runs as `0.k * 1`: the Q staging clears Q (`q_keep`) and `scale` = `iscale` = 1, so the
+  scores are the mask (and the sink) alone, as in the reference. A Q holding NaN or Inf then gives a finite output, where
+  the reference gives NaN.
 
 ### Tiling
 
@@ -749,9 +752,6 @@ A negative control that passes its suite means the suite does not observe the fe
   - On this branch (B70, 2026-11-28), an i8 cache at head 576 faults with a transposed V and was once wrong with a plain
     V. An i8 cache at head 64 with a transposed V under `MICRO=0` is wrong and then faults.
   - A static head up to 512 on the lane passes.
-- **Runtime scale of 0.** `iscale` is infinite, so the mask terms and the `-INFINITY` keys become NaN or the bound
-  times 0, and the weights stop following the mask. A constant 0 stays off the kernel ("Scale sign"). Found by code
-  reading only.
 - **BY_CHANNEL comp size under f32 / ACCURACY inference.** `transformations_pipeline.cpp` sizes the per-channel comp by
   the inference precision. `graph/paged_attention.cpp` and `ops/paged_attention.cpp` assume f16 comp, so the block-size
   check should fire. Master has the same code. Found by code reading only.

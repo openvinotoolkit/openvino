@@ -3874,8 +3874,8 @@ TEST(sdpa_gpu_transposed_v_u4, dynamic_prompt_then_decode_32q_8kv_d128_asym) {
     run_sdpa_transposed_v_i8({1, 32, 8, 128, {{513, 513}, {1, 514}, {1, 515}, {1, 516}, {512, 1024}, {1, 1025}, {3, 1032}, {1, 1033}}, true, true, 0, 4});
 }
 
-// Plain SDPA on the sdpa_ocl lane against ov::reference, for op semantics the DPAS kernel must keep: a runtime scale below 0
-// (the kernel's maxima and -INFINITY masks need scale > 0, "Scale sign" in docs/sdpa_ocl.md), the mask under is_causal (the
+// Plain SDPA on the sdpa_ocl lane against ov::reference, for op semantics the DPAS kernel must keep: a runtime scale at or below
+// 0 (the kernel's maxima and -INFINITY masks need scale > 0, "Scale sign" in docs/sdpa_ocl.md), the mask under is_causal (the
 // spec ignores it, whatever its type), and the per-head sink with a transposed V. Q / K / V [1, 4, L or S, 64] in [-1, 1]
 // (logits spread ~1.3 at |scale| 0.5, so uniform weights or a dropped sink move the output well past the tolerance); the
 // tensor mask is in [-4, 0] with -inf on about one key in five, never a whole row.
@@ -4075,6 +4075,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_ocl_semantics,
                              sdpa_sem_params{"mask_neg_scale_q1", data_types::f16, 1, 96, 0, sdpa_sem_mask::tensor, -0.5f, false, false, false},
                              sdpa_sem_params{"bf16_mask_neg_scale", data_types::bf16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, false, false, false},
                              sdpa_sem_params{"mask_sink_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, true, false, false},
+                             // A runtime scale of 0 (also -0): the weights follow the mask and the sink alone, causal and remainder keys stay out.
+                             sdpa_sem_params{"mask_zero_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.0f, false, false, false},
+                             sdpa_sem_params{"mask_minus_zero_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.0f, false, false, false},
+                             sdpa_sem_params{"mask_zero_scale_dyn", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.0f, false, false, true},
+                             sdpa_sem_params{"scalar_mask_zero_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::scalar_zero, 0.0f, false, false, false},
+                             sdpa_sem_params{"causal_zero_scale", data_types::f16, 32, 96, 1, sdpa_sem_mask::scalar_zero, 0.0f, false, false, false},
+                             sdpa_sem_params{"causal_lr_zero_scale_dyn", data_types::f16, 32, 96, 2, sdpa_sem_mask::scalar_zero, 0.0f, false, false, true},
+                             sdpa_sem_params{"mask_zero_scale_q1", data_types::f16, 1, 96, 0, sdpa_sem_mask::tensor, 0.0f, false, false, false},
+                             sdpa_sem_params{"bf16_mask_zero_scale", data_types::bf16, 32, 96, 0, sdpa_sem_mask::tensor, 0.0f, false, false, false},
+                             sdpa_sem_params{"mask_sink_zero_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.0f, true, false, false},
                              // The per-head sink with a transposed V (validate_impl()'s transposed-V shortcut), either scale sign.
                              sdpa_sem_params{"tv_mask_sink_pos_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, true, true, false},
                              sdpa_sem_params{"tv_mask_sink_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, true, true, false},
