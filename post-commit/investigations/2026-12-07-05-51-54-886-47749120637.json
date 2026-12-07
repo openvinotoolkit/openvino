@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-05-51-54-886-47749120637",
+  "timestamp": "2026-12-07T05:51:54Z",
+  "run_id": "47749120637",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47749120637",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "2cf165666a017690512f663d917a40455e1019ea",
+  "pr_number": "37854",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37854",
+  "author": null,
+  "category": "Flaky Test",
+  "title": "smoke_tf2_keras_lstm test_keras_lstm_flags_float32 fails on small numeric mismatch vs TensorFlow reference",
+  "signature": "AssertionError: Comparing with Framework failed in test_keras_lstm_flags_float32: small numeric mismatch between OpenVINO CPU inference output and TensorFlow Keras LSTM reference output (max diff ~0.07, exceeds FP32 eps 1e-4)|Flaky Test",
+  "signature_hash": "da5b0923c1cd0777",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow 2 Layer Tests - TF FE' fails: 1 failed, 2113 passed; test_keras_lstm_flags_float32[flags=True] on CPU FP32 exceeds the 1e-4 framework tolerance"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregation job exits 1 because TensorFlow Layer Tests failed"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 90%] FAILED .../tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'input_type': tf.float32, 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]",
+    "E AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-0. , -1.9987029 , -0. ], [-0.5760836 , -0. , -2.4167037 ], [-0.32181653, 3.6648648 , -0. ], [-0.8926504 , -0. , 3.1832216 ]], dtype=float32)}; framework_res={'output_0': ... array([[-0. , -1.9981859 , -0. ], [-0.5765893 , -0. , -2.4144454 ], [-0.47191364, 3.679195 , -0. ], [-0.8940351 , -0. , 3.1817646 ]], dtype=float32)}.",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 2675 warnings in 536.74s (0:08:56) ="
+  ],
+  "root_cause": "The only failing case is test_keras_lstm_flags_float32 with flags=True (go_backwards=True) on CPU in FP32. The OpenVINO CPU output differs from the TensorFlow/Keras reference by up to about 0.15 on the printed elements, far above the FP32 tolerance of 1e-4 used by the layer test. The inputs are deterministic (np.random.default_rng(43) in _prepare_input), but the local checkout contains no seed for TensorFlow/Keras weight initialization in the layer test helpers, so each run builds a differently initialized LSTM and the numerical gap changes from run to run. The commit under test (2cf1656, PR 37854) only changes 5 files under src/plugins/intel_gpu, which the CPU test does not exercise. The same test failed on earlier commits (pattern da5b0923c1cd0777), so this is a pre-existing intermittent numerical-tolerance problem in the test rather than a regression from this change. Confidence is medium because the local checkout (a9b0f2d7) is not the failing commit and the GitHub API read of the failing commit was blocked by an integrity filter.",
+  "reproduction_steps": "Build OpenVINO with layer tests and the TensorFlow frontend, then run: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32 --ie_device=CPU. Repeat the command about 10 times to observe the intermittent mismatch on the flags=True parametrization.",
+  "recommended_actions": [
+    "Re-run the failed TensorFlow Layer Tests job; the failure is intermittent and the commit does not touch the CPU plugin.",
+    "Seed TensorFlow and Keras RNG (for example tf.random.set_seed and a fixed initializer seed) in create_keras_lstm_net so the reference and OpenVINO models are deterministic, then repeat the test to confirm it stops flapping.",
+    "If seeding does not stabilize the test, review the tolerance for go_backwards=True LSTM cases with the TF FE owners instead of loosening it globally.",
+    "Track pattern da5b0923c1cd0777 in the CI Doctor database and escalate to the TF FE owners if the count keeps rising."
+  ],
+  "prevention_strategies": "Seed all framework RNG used to build layer-test models, and run a repeat check for new RNN layer tests before enabling them in precommit or nightly. Keep the framework tolerance per test documented so intermittent numerical failures are clearly attributable.",
+  "historical_context": "Pattern da5b0923c1cd0777 (signature 'Comparing with Framework failed in test_keras_lstm_flags_float32') was first seen 2026-10-16 and recorded twice before this run, on commits cec54fe and a1cc667 (runs 38942875639 and 44320905952). This run is its third occurrence and the same test and parametrization."
+}
