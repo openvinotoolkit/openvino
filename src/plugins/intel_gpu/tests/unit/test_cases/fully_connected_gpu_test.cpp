@@ -6849,8 +6849,9 @@ static void test_f32_compressed_fc_impl_selection(data_types wei_dt,
         auto* impl = net->get_primitive("fc")->get_impl();
         ASSERT_NE(impl, nullptr) << "rows " << rows;
         ASSERT_EQ(impl->is_onednn(), expect_onednn) << "rows " << rows;
-        if (!expect_onednn)
+        if (!expect_onednn) {
             ASSERT_NE(impl->get_kernel_name(), "fully_connected_gpu_bfyx_ref") << "rows " << rows;
+        }
 
         cldnn::mem_lock<float> output(outputs.at("fc").get_memory(), get_test_stream());
         for (int64_t r = 0; r < rows; ++r) {
