@@ -62,12 +62,6 @@ RUN chmod +x /install_openvino_dependencies.sh && \
 RUN wget https://raw.githubusercontent.com/google/gtest-parallel/master/gtest_parallel.py -O /usr/local/bin/gtest_parallel.py && \
     chmod +x /usr/local/bin/gtest_parallel.py
 
-ENV PIP_VERSION="24.0"
-RUN curl https://bootstrap.pypa.io/get-pip.py -o get-pip.py && \
-    python3 get-pip.py --no-cache-dir pip==${PIP_VERSION} && \
-    python3.14 get-pip.py --no-cache-dir pip==${PIP_VERSION} && \
-    rm -f get-pip.py
-
 # Install igpu drivers
 RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/igc-1.0.15985.7/intel-igc-core_1.0.15985.7_amd64.deb && \
     wget https://github.com/intel/intel-graphics-compiler/releases/download/igc-1.0.15985.7/intel-igc-opencl_1.0.15985.7_amd64.deb && \
@@ -78,6 +72,9 @@ RUN wget https://github.com/intel/intel-graphics-compiler/releases/download/igc-
     rm -f *.deb
 
 RUN python3.14 -m venv venv
-ENV PATH="/venv/bin:$SCCACHE_HOME:$PATH"
+ENV PATH="/venv/bin:$PATH"
+
+ENV PIP_VERSION="24.0"
+RUN python3 -m pip install --no-cache-dir --upgrade pip==${PIP_VERSION}
 
 ENV PIP_INSTALL_PATH=/venv/lib/python3.14/site-packages
