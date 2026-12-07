@@ -470,7 +470,10 @@ TEST_P(HSMReadWriteTest, MixedCases) {
     const auto casted_section_4 = std::dynamic_pointer_cast<MockSection>(section);
     ASSERT_TRUE(casted_section_4);
 
-    const CRE cre_reference({IO_LAYOUTS_PTR,
+    const CRE cre_reference({BATCH_SIZE_PTR,
+                             CRE::AND_PTR,
+                             CRE::OPEN_PTR,
+                             IO_LAYOUTS_PTR,
                              ID_3_PTR,
                              CRE::AND_PTR,
                              IO_LAYOUTS_PTR,
@@ -479,9 +482,6 @@ TEST_P(HSMReadWriteTest, MixedCases) {
                              BATCH_SIZE_PTR,
                              CRE::OR_PTR,
                              COMPILER_VERSION_PTR,
-                             CRE::AND_PTR,
-                             CRE::OPEN_PTR,
-                             BATCH_SIZE_PTR,
                              CRE::CLOSE_PTR});
     const std::map<SectionID, std::string> sections_requirements_reference(
         {{3, STRING_THAT_EVALUATES_TO_SUPPORTED.data()}, {4, STRING_THAT_EVALUATES_TO_UNKNOWN.data()}});
