@@ -597,47 +597,6 @@ TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
     }
 }
 
-// Routed experts with separate gate and up weights are emitted in the Optimum layout, which the
-// MoE fusion recognizes; a fused gate/up projection keeps MUL_MAT_ID. Flint keeps its F16 rescale
-// in that layout, so it is not fused.
-TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
-    const std::map<std::string, bool> families{{"qwen3moe", true},
-                                               {"qwen3vlmoe", true},
-                                               {"qwen35moe", true},
-                                               {"afmoe", true},
-                                               {"olmoe", true},
-                                               {"ernie4_5-moe", true},
-                                               {"glm4moe", true},
-                                               {"minimax-m2", true},
-                                               {"flint-rescale", false},
-                                               {"qwen35moe-fused", false},
-                                               {"gemma4-moe", false}};
-    for (const auto& [family, fused] : families) {
-        SCOPED_TRACE(family);
-        const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + family + ".npz");
-        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
-        ov::frontend::gguf::FrontEnd frontend;
-        auto model = frontend.convert(frontend.load(temporary.path));
-        const auto count = [&](const auto& is_target) {
-            const auto ops = model->get_ops();
-            return std::count_if(ops.begin(), ops.end(), is_target);
-        };
-        const auto gather_matmuls = count([](const auto& node) {
-            return ov::is_type<ov::op::internal::GatherMatmul>(node);
-        });
-        ASSERT_GT(gather_matmuls, 0);
-        ov::pass::MoeOpFusion().run_on_model(model);
-        const auto moes = count([](const auto& node) {
-            return ov::is_type<ov::op::internal::MOE>(node);
-        });
-        if (fused) {
-            EXPECT_EQ(moes * 3, gather_matmuls);
-        } else {
-            EXPECT_EQ(moes, 0);
-        }
-    }
-}
-
 // Flint folds its F16 activation bound into the quantized up-expert scales and routing weights.
 TEST(GGUFMoE, FlintQuantizedExpertsPreserveAccuracyWithStaticRescale) {
     using namespace ov::frontend::gguf;

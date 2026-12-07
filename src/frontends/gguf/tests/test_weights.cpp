@@ -23,6 +23,7 @@
 #include "helper_ops/gguf_constant.hpp"
 #include "node_context.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
@@ -277,6 +278,26 @@ ov::frontend::gguf::GgufWeight make_q8_0_source(float scale, int8_t code) {
     return source;
 }
 
+ov::frontend::gguf::GgufWeight make_q6_k_expert_source() {
+    using namespace ov::frontend::gguf;
+    ov::Tensor data(ov::element::u8, {210});
+    auto* bytes = data.data<uint8_t>();
+    // Q6_K encodes centered codes +1 with sub-scales 1 and global scale 2^-9.
+    std::fill_n(bytes, 128, uint8_t{0x11});
+    std::fill_n(bytes + 128, 64, uint8_t{0xaa});
+    std::fill_n(bytes + 192, 16, uint8_t{1});
+    const auto global_scale = ov::float16(0x1p-9f).to_bits();
+    std::memcpy(bytes + 208, &global_scale, sizeof(global_scale));
+
+    GgufWeight source;
+    source.data = std::move(data);
+    source.shape = {1, 1, 256};
+    source.qtype = GGUF_TYPE_Q6_K;
+    source.source_name = "blk.0.ffn_up_exps.weight";
+    source.native = true;
+    return source;
+}
+
 std::shared_ptr<ov::Model> make_scaled_weight_model(const ov::frontend::gguf::GgufWeight& source, float factor) {
     using namespace ov::frontend::gguf;
     const auto scaled =
@@ -289,9 +310,15 @@ std::shared_ptr<ov::Model> make_scaled_weight_model(const ov::frontend::gguf::Gg
 std::shared_ptr<ov::Model> make_folded_weight_reference(const ov::frontend::gguf::GgufWeight& source, float factor) {
     using namespace ov::frontend::gguf;
     auto tensors = unpack_gguf_weight(source);
-    auto* scales = tensors.scales.data<ov::float16>();
-    for (size_t i = 0; i < tensors.scales.get_size(); ++i)
-        scales[i] = static_cast<float>(scales[i]) * factor;
+    const auto scale = std::make_shared<ov::op::v0::Constant>(tensors.scales);
+    const auto scale_f32 = std::make_shared<ov::op::v0::Convert>(scale, ov::element::f32);
+    const auto scaled_f32 =
+        std::make_shared<ov::op::v1::Multiply>(scale_f32, ov::op::v0::Constant::create(ov::element::f32, {}, {factor}));
+    const auto scaled_f16 =
+        ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(scaled_f32, ov::element::f16));
+    OPENVINO_ASSERT(scaled_f16, "Expected folded scale constant");
+    tensors.scales = ov::Tensor(ov::element::f16, scaled_f16->get_shape());
+    std::memcpy(tensors.scales.data(), scaled_f16->get_data_ptr(), tensors.scales.get_byte_size());
     auto materialized = make_weight_node(tensors, source.qtype, source.source_name);
     materialized->set_friendly_name("scaled_weight");
     return std::make_shared<ov::Model>(ov::OutputVector{materialized}, ov::ParameterVector{});
@@ -305,9 +332,9 @@ std::shared_ptr<ov::Model> make_unfolded_weight_reference(const ov::frontend::gg
     return std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{});
 }
 
-void expect_scaled_weight_value(const std::shared_ptr<ov::Model>& reference, float expected) {
+void expect_scaled_weight_value(const std::shared_ptr<ov::Model>& reference, size_t size, float expected) {
     const auto output = run_on_cpu(reference, {});
-    ASSERT_EQ(output.get_size(), 32);
+    ASSERT_EQ(output.get_size(), size);
     for (size_t i = 0; i < output.get_size(); ++i)
         EXPECT_FLOAT_EQ(output.data<const float>()[i], expected) << i;
 }
@@ -318,21 +345,28 @@ TEST_F(GGUFMaterializeScaledWeight, ExactDownscaleFoldsIntoF16Scales) {
     const auto source = make_q8_0_source(1.0f, 127);
     model = make_scaled_weight_model(source, 1.0f / 32.0f);
     model_ref = make_folded_weight_reference(source, 1.0f / 32.0f);
-    expect_scaled_weight_value(model_ref, 127.0f / 32.0f);
+    expect_scaled_weight_value(model_ref, 32, 127.0f / 32.0f);
 }
 
 TEST_F(GGUFMaterializeScaledWeight, DownscaleThatUnderflowsF16StaysInGraph) {
     const auto source = make_q8_0_source(0x1p-20f, 64);
     model = make_scaled_weight_model(source, 1.0f / 32.0f);
     model_ref = make_unfolded_weight_reference(source, 1.0f / 32.0f);
-    expect_scaled_weight_value(model_ref, 0x1p-19f);
+    expect_scaled_weight_value(model_ref, 32, 0x1p-19f);
 }
 
 TEST_F(GGUFMaterializeScaledWeight, UpscaleThatOverflowsF16DecompressionStaysInGraph) {
     const auto source = make_q8_0_source(1.0f, 127);
     model = make_scaled_weight_model(source, 1024.0f);
     model_ref = make_unfolded_weight_reference(source, 1024.0f);
-    expect_scaled_weight_value(model_ref, 130048.0f);
+    expect_scaled_weight_value(model_ref, 32, 130048.0f);
+}
+
+TEST_F(GGUFMaterializeScaledWeight, Q6KExpertRescaleStaysOutsideFinalRequantization) {
+    const auto source = make_q6_k_expert_source();
+    model = make_scaled_weight_model(source, 1.0f / 32.0f);
+    model_ref = make_unfolded_weight_reference(source, 1.0f / 32.0f);
+    expect_scaled_weight_value(model_ref, 256, 6.1031431e-5f);
 }
 
 TEST(GGUFWeight, DenseQ6KKeepsGroup16Scales) {
