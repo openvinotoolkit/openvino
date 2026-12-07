@@ -68,6 +68,7 @@
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "scaled_dot_product_attention_shape_inference.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -475,8 +476,9 @@ static bool should_decompose_sdpa_for_memory_size(size_t max_size,
 }
 
 // A static rank-3 SDPA that stays fused on sdpa_ocl instead of the decomposed Gemm + Softmax + Gemm: the DPAS kernel on, an
-// sdpa_ocl_plain_3d_ok() device, f16, non-causal, no mask or one f16 mask of rank >= 2, at most a positive constant scalar scale,
-// one equal static head size that sdpa_ocl_plain_3d_head_ok() accepts. Anything else keeps should_decompose_sdpa_for_memory_size()
+// sdpa_ocl_plain_3d_ok() device, f16, non-causal, no mask or one f16 mask of rank >= 2 that leaves the output shape as Q / K / V
+// give it, at most a positive constant scalar scale, one equal static head size that sdpa_ocl_plain_3d_head_ok() accepts.
+// Anything else keeps should_decompose_sdpa_for_memory_size()
 // (docs/sdpa_ocl.md, "Rank-3 plain SDPA").
 static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
                                         bool dpas_kernel_enabled,
@@ -509,6 +511,11 @@ static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
     const auto& k = sdpa->get_input_partial_shape(1);
     const auto& v = sdpa->get_input_partial_shape(2);
     if (q.size() != 3 || k.size() != 3 || v.size() != 3 || q[2].is_dynamic() || k[2].is_dynamic() || v[2].is_dynamic()) {
+        return false;
+    }
+    // The GPU shape inference (ov::intel_gpu::op::shape_infer()) leaves the mask out and the kernel takes its queries from Q, so a
+    // mask that broadcasts the output past Q / K / V (more queries or a larger batch) keeps the decomposition.
+    if (inputs >= 4 && ov::op::v13::shape_infer(sdpa.get(), std::vector<ov::PartialShape>{q, k, v})[0] != sdpa->get_output_partial_shape(0)) {
         return false;
     }
     // Only the verified heads: an unaligned head or one outside the DPAS tilings may be refused by sdpa_ocl, and the op

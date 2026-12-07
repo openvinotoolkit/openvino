@@ -299,7 +299,9 @@ A plain SDPA with Q/K/V `[B, L, E]` (heads folded into B; a mask `[B, Lq, Lk]`, 
   and a multiple of 16.
 - Static op: `transformations_pipeline.cpp` skips the Gemm + Softmax + Gemm decomposition rule
   (`should_decompose_sdpa_for_memory_size()`) when `is_fused_sdpa_ocl_3d_faster()`. That requires the DPAS kernel on,
-  f16, non-causal, no mask or one f16 mask of rank >= 2, at most a constant scalar scale, and equal static heads.
+  f16, non-causal, no mask or one f16 mask of rank >= 2, at most a constant scalar scale, and equal static heads. The mask
+  must leave the output shape as Q / K / V give it: the GPU shape inference leaves the mask out, so a mask with more
+  queries than Q or a larger batch keeps the decomposition.
 - Dynamic op: `dpas_sdpa_op_supported()` accepts a rank-3 descriptor there. Only `ocl_multi_tokens` is staged: for one
   query, `sdpa_opt` is faster.
 - How: `SDPACanonicalParams` gives the generator the canonical 4D params (`SDPABase::static_canonicalize_shapes()`) at
@@ -495,6 +497,8 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   -1 = decided at run time from `MSK_D2` / `MSK_D3`. The full-2D path clamps the query row (key column) to 0 when
   `MSK_D2 == 1` (`MSK_D3 == 1`), because a dynamic per-key mask can be compiled as kind 2.
 - `HAS_SCALAR_ATTN_MASK` / `STATIC_SCALAR_ATTN_MASK_VALUE` broadcast a single-element mask to every logit.
+- A padded runtime mask is read from its layout offset (`INPUT3_OFFSET`), as Q / K / V; the `MSK_S*` pitches include
+  the padding. The xe_hpg PREFILL kernel refuses a padded mask.
 - Under `is_causal` the plain-SDPA mask is ignored, as in the spec, the CPU reference, `sdpa_opt.cl` and `sdpa_ref.cl`:
   `add_mask_jit()` emits no mask term and `get_arguments_desc()` binds no mask, whatever its type (a boolean mask
   arrives as u8).
@@ -775,6 +779,13 @@ A negative control that passes its suite means the suite does not observe the fe
 - **`sdpa_opt` PA runtime scale.** `sdpa_opt.cl` types a paged-attention runtime scale as `INPUT3_TYPE`, a 32-bit index
   input there, so `pa_sdpa_opt` PREFILL / MIXED read the 16-bit scale as an int32. Real models have a constant scale.
   `paged_attention_runtime_scale_test` is skipped below Xe2.
+
+- **A mask that broadcasts the output.** `ov::intel_gpu::op::shape_infer()` passes only Q / K / V to the core shape
+  inference, and the kernels take their queries from Q. A fused SDPA whose mask has more queries than Q, a larger batch or
+  a higher rank gets the shape of Q / K / V instead. A static rank-3 op keeps the decomposition on XMX devices. A dynamic
+  op, a rank-4 op, and a static rank-3 op without XMX stay fused, on master too (code reading). A rank-4 mask on a rank-3
+  op stays fused as well (only a rank-3 output is decomposed) and fails to compile in `TransposeSDPAMatcher` ("Accessing
+  out-of-range dimension"; measured on the branch, master has the same rules and pass).
 
 ### Latent
 

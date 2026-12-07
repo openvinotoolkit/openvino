@@ -19,6 +19,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
 
 // Rank-3 ScaledDotProductAttention (Q/K/V [B, L, E]) with an attention mask or without one, executed end to end and compared
 // with an fp32 reference over the same f16 inputs. Dynamic: batch and sequence lengths are dynamic in one compiled model, the
@@ -240,5 +241,145 @@ std::vector<SDPA3DMaskParams> make_params() {
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_SDPA3DBatchMask, SDPA3DBatchMaskTest, ::testing::ValuesIn(make_params()), SDPA3DBatchMaskTest::get_test_case_name);
+
+// A static rank-3 SDPA whose mask broadcasts the output past Q / K / V (more queries than Q or a larger batch). The
+// GPU shape inference leaves the mask out and the fused kernel takes its queries from Q, so such an op keeps the decomposition
+// (is_fused_sdpa_ocl_3d_faster()). Compared with an fp32 reference over the same f16 values, and with the shape of the core
+// shape inference (the TEMPLATE plugin's reference crashed on these shapes). A mask aligned with Q is the
+// control (it stays fused where sdpa_ocl serves rank 3). Skipped without XMX: a static rank-3 op stays fused there, on master
+// too (docs/sdpa_ocl.md, "Known issues").
+struct SDPA3DExpandingMaskParams {
+    std::string name;
+    ov::Shape q;  // [B, Lq, E]; K and V are [B, S, E]
+    size_t seq_kv;
+    ov::Shape mask;
+};
+
+std::shared_ptr<ov::Model> make_expanding_mask_model(const SDPA3DExpandingMaskParams& p) {
+    const auto et = ov::element::f16;
+    const ov::Shape kv{p.q[0], p.seq_kv, p.q[2]};
+    auto query = std::make_shared<ov::op::v0::Parameter>(et, p.q);
+    auto key = std::make_shared<ov::op::v0::Parameter>(et, kv);
+    auto value = std::make_shared<ov::op::v0::Parameter>(et, kv);
+    auto mask = std::make_shared<ov::op::v0::Parameter>(et, p.mask);
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, false);
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)}, ov::ParameterVector{query, key, value, mask});
+}
+
+// fp32 attention with numpy broadcasting: Q / K / V [B, Lq or S, E] (one batch) and the mask's batch dims and rows broadcast into
+// `out_shape`, which may have more batch dims than Q.
+std::vector<float> broadcast_reference(const std::vector<ov::Tensor>& in, const ov::Shape& out_shape) {
+    const auto& qs = in[0].get_shape();
+    const auto& ms = in[3].get_shape();
+    const size_t D = qs[2];
+    const size_t S = in[1].get_shape()[1];
+    const size_t nl = out_shape.size() - 2;
+    const size_t nm = ms.size() - 2;
+    const size_t L = out_shape[nl];
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const auto* q = in[0].data<const ov::float16>();
+    const auto* k = in[1].data<const ov::float16>();
+    const auto* v = in[2].data<const ov::float16>();
+    const auto* m = in[3].data<const ov::float16>();
+    size_t batches = 1;
+    for (size_t a = 0; a < nl; ++a) {
+        batches *= out_shape[a];
+    }
+    std::vector<float> out(batches * L * D, 0.0f);
+    std::vector<float> p(S);
+    std::vector<size_t> idx(nl);
+    for (size_t n = 0; n < batches; ++n) {
+        for (size_t t = n, a = nl; a-- > 0;) {
+            idx[a] = t % out_shape[a];
+            t /= out_shape[a];
+        }
+        const size_t b = qs[0] == 1 ? 0 : idx[nl - 1];
+        size_t m_batch = 0;
+        for (size_t a = 0; a < nm; ++a) {
+            m_batch = m_batch * ms[a] + (ms[a] == 1 ? 0 : idx[nl - nm + a]);
+        }
+        const auto* mb = m + m_batch * ms[nm] * ms[nm + 1];
+        for (size_t i = 0; i < L; ++i) {
+            const size_t qi = qs[1] == 1 ? 0 : i;
+            const size_t mi = ms[nm] == 1 ? 0 : i;
+            float max_logit = -std::numeric_limits<float>::infinity();
+            for (size_t j = 0; j < S; ++j) {
+                float dot = 0.0f;
+                for (size_t d = 0; d < D; ++d) {
+                    dot += static_cast<float>(q[(b * qs[1] + qi) * D + d]) * static_cast<float>(k[(b * S + j) * D + d]);
+                }
+                p[j] = dot * scale + static_cast<float>(mb[mi * ms[nm + 1] + (ms[nm + 1] == 1 ? 0 : j)]);
+                max_logit = std::max(max_logit, p[j]);
+            }
+            float sum = 0.0f;
+            for (size_t j = 0; j < S; ++j) {
+                p[j] = std::exp(p[j] - max_logit);
+                sum += p[j];
+            }
+            float* o = out.data() + (n * L + i) * D;
+            for (size_t j = 0; j < S; ++j) {
+                for (size_t d = 0; d < D; ++d) {
+                    o[d] += p[j] / sum * static_cast<float>(v[(b * S + j) * D + d]);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+class SDPA3DExpandingMaskTest : public ::testing::TestWithParam<SDPA3DExpandingMaskParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<SDPA3DExpandingMaskParams>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(SDPA3DExpandingMaskTest, MatchesReference) {
+    const auto& p = GetParam();
+    auto core = ov::test::utils::PluginCache::get().core();
+    const auto caps = core->get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    if (std::find(caps.cbegin(), caps.cend(), ov::intel_gpu::capability::HW_MATMUL) == caps.cend()) {
+        GTEST_SKIP() << "without XMX a static rank-3 SDPA stays fused, on master too";
+    }
+    const auto model = make_expanding_mask_model(p);
+    auto compiled = core->compile_model(model, ov::test::utils::DEVICE_GPU, ov::hint::inference_precision(ov::element::f16));
+    auto request = compiled.create_infer_request();
+
+    std::mt19937 gen(static_cast<uint32_t>(p.mask.size() * 100 + p.q[1]));
+    std::vector<ov::Tensor> inputs;
+    for (size_t i = 0; i < model->get_parameters().size(); ++i) {
+        const bool is_mask = i == 3;
+        inputs.push_back(random_tensor(model->get_parameters()[i]->get_shape(), gen, is_mask ? -3.0f : -1.0f, is_mask ? 0.0f : 1.0f));
+        request.set_input_tensor(i, inputs.back());
+    }
+    request.infer();
+
+    const auto actual = request.get_output_tensor(0);
+    ASSERT_EQ(actual.get_shape(), model->get_output_shape(0));
+    ASSERT_EQ(actual.get_element_type(), ov::element::f16);
+    const auto e = broadcast_reference(inputs, model->get_output_shape(0));
+    ASSERT_EQ(e.size(), actual.get_size());
+    const auto* a = actual.data<const ov::float16>();
+    size_t mismatches = 0;
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < e.size(); ++i) {
+        const float diff = std::fabs(e[i] - static_cast<float>(a[i]));
+        if (!(diff <= 0.01f)) {  // NaN counts as a mismatch
+            ++mismatches;
+        }
+        if (diff > max_diff || std::isnan(diff)) {
+            max_diff = diff;
+        }
+    }
+    EXPECT_EQ(mismatches, 0u) << mismatches << " of " << e.size() << " elements off by more than 0.01, max diff " << max_diff;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_SDPA3DExpandingMask,
+                         SDPA3DExpandingMaskTest,
+                         ::testing::Values(SDPA3DExpandingMaskParams{"queries_from_mask", {2, 1, 64}, 128, {2, 32, 128}},
+                                           SDPA3DExpandingMaskParams{"queries_from_rank2_mask", {2, 1, 64}, 128, {32, 128}},
+                                           SDPA3DExpandingMaskParams{"batch_from_mask", {1, 32, 64}, 128, {2, 32, 128}},
+                                           SDPA3DExpandingMaskParams{"aligned_mask", {2, 32, 64}, 128, {2, 32, 128}}),
+                         SDPA3DExpandingMaskTest::get_test_case_name);
 
 }  // namespace

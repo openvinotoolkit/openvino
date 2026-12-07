@@ -3878,8 +3878,8 @@ TEST(sdpa_gpu_transposed_v_u4, dynamic_prompt_then_decode_32q_8kv_d128_asym) {
 // 0 (the kernel's maxima and -INFINITY masks need scale > 0, "Scale sign" in docs/sdpa_ocl.md), the mask under is_causal (the
 // spec ignores it, whatever its type), and the per-head sink with a transposed V. Q / K / V [1, 4, L or S, 64] in [-1, 1]
 // (logits spread ~1.3 at |scale| 0.5, so uniform weights or a dropped sink move the output well past the tolerance); the
-// tensor mask is in [-4, 0] with -inf on about one key in five, never a whole row.
-enum class sdpa_sem_mask { scalar_zero, tensor, tensor_u8, scalar_neg_inf, const_neg_inf };
+// tensor mask is in [-4, 0] with -inf on about one key in five, never a whole row. A padded mask is read from its layout offset.
+enum class sdpa_sem_mask { scalar_zero, tensor, tensor_u8, scalar_neg_inf, const_neg_inf, one_elem };
 
 struct sdpa_sem_params {
     const char* name;
@@ -3888,11 +3888,13 @@ struct sdpa_sem_params {
     int seq_kv;
     int causal;          // 0 off, 1 upper-left, 2 lower-right
     sdpa_sem_mask mask;  // input 3: a rank-0 runtime 0 (the placeholder before a scale), an f16 / bf16 or u8 (boolean)
-                         // [1, 1, L, S] tensor, a rank-0 runtime -inf, or a rank-0 input with attn_mask_val -inf (a constant)
+                         // [1, 1, L, S] tensor, a rank-0 runtime -inf, a rank-0 input with attn_mask_val -inf (a constant),
+                         // or a runtime 0 of shape [1, 1, 1, 1] (read as a single-element mask)
     float scale;         // input 4, a runtime [1] scale
     bool sink;           // input 5, one value per head
     bool transposed_v;   // V stored [1, 4, 64, S], value order {0, 1, 3, 2}
     bool dynamic;
+    int mask_pad = 0;  // static mask padding, -inf (keys the reference keeps): 1 two rows before, 2 every axis before and after
 };
 
 class sdpa_ocl_semantics_test : public ::testing::TestWithParam<sdpa_sem_params> {
@@ -3909,6 +3911,7 @@ TEST_P(sdpa_ocl_semantics_test, matches_reference) {
         GTEST_SKIP() << "no sdpa_ocl lane on this device";
     ASSERT_TRUE(p.mask != sdpa_sem_mask::tensor_u8 || p.causal != 0) << "a boolean mask stays fused only with is_causal";
     ASSERT_TRUE((p.mask != sdpa_sem_mask::scalar_neg_inf && p.mask != sdpa_sem_mask::const_neg_inf) || p.causal != 0) << "a -inf scalar mask masks every key";
+    ASSERT_TRUE(p.mask_pad == 0 || ((p.mask == sdpa_sem_mask::tensor || p.mask == sdpa_sem_mask::one_elem) && p.causal == 0)) << "only a read mask is padded";
 
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);
@@ -3948,7 +3951,7 @@ TEST_P(sdpa_ocl_semantics_test, matches_reference) {
                 mask[at] = -4.0f * static_cast<float>((7 * i + 3 * j) % 17) / 16.0f;
         }
     const bool tensor_mask = p.mask == sdpa_sem_mask::tensor || p.mask == sdpa_sem_mask::tensor_u8;
-    const float scalar_mask = p.mask == sdpa_sem_mask::scalar_zero ? 0.0f : -std::numeric_limits<float>::infinity();
+    const float scalar_mask = p.mask == sdpa_sem_mask::scalar_zero || p.mask == sdpa_sem_mask::one_elem ? 0.0f : -std::numeric_limits<float>::infinity();
     std::vector<float> sink(H);
     for (int h = 0; h < H; ++h)
         sink[h] = round_dt(std::log(static_cast<float>(S)) + 0.5f * static_cast<float>(h) - 0.75f);
@@ -3978,12 +3981,30 @@ TEST_P(sdpa_ocl_semantics_test, matches_reference) {
     };
     const auto mask_dt = p.mask == sdpa_sem_mask::tensor_u8 ? data_types::u8 : p.dt;
     const auto mask_shape = [&](bool dyn) {
+        if (p.mask == sdpa_sem_mask::one_elem)
+            return ov::PartialShape{1, 1, 1, 1};
         return tensor_mask ? ov::PartialShape{1, 1, dyn && p.dynamic ? -1 : L, dyn && p.dynamic ? -1 : S} : ov::PartialShape{};
     };
+    const padding mask_padding = p.mask_pad == 1 ? padding({0, 0, 2, 0}, {0, 0, 0, 0}) : p.mask_pad == 2 ? padding({1, 1, 2, 3}, {0, 1, 1, 5}) : padding();
+    // The mask values at their physical places, -inf in the padding.
+    std::vector<float> mask_values = tensor_mask ? mask : std::vector<float>{scalar_mask};
+    if (p.mask_pad != 0) {
+        const auto dims = mask_shape(false).to_shape();
+        const auto& lo = mask_padding._lower_size;
+        const auto& up = mask_padding._upper_size;
+        std::array<size_t, 4> pd{};
+        for (size_t i = 0; i < 4; ++i)
+            pd[i] = dims[i] + lo[i] + up[i];
+        std::vector<float> physical(pd[0] * pd[1] * pd[2] * pd[3], -std::numeric_limits<float>::infinity());
+        for (size_t y = 0; y < dims[2]; ++y)
+            for (size_t x = 0; x < dims[3]; ++x)
+                physical[((lo[0] * pd[1] + lo[1]) * pd[2] + y + lo[2]) * pd[3] + x + lo[3]] = mask_values[y * dims[3] + x];
+        mask_values = std::move(physical);
+    }
     const layout q_l(shape(L, D, true, false), p.dt, format::bfyx);
     const layout k_l(shape(S, D, true, false), p.dt, format::bfyx);
     const layout v_l = p.transposed_v ? layout(shape(D, S, false, true), p.dt, format::bfyx) : layout(shape(S, D, true, false), p.dt, format::bfyx);
-    const layout mask_l(mask_shape(true), mask_dt, format::bfyx);
+    const layout mask_l(mask_shape(true), mask_dt, format::bfyx, mask_padding);
     const layout scale_l({1}, p.dt, format::bfyx);
     const layout sink_l({1, H, 1, 1}, p.dt, format::bfyx);
 
@@ -4013,7 +4034,7 @@ TEST_P(sdpa_ocl_semantics_test, matches_reference) {
     net->set_input_data(
         "v",
         p.transposed_v ? upload(layout(shape(D, S, false, false), p.dt, format::bfyx), vt) : upload(layout(shape(S, D, false, false), p.dt, format::bfyx), v));
-    net->set_input_data("mask", upload(layout(mask_shape(false), mask_dt, format::bfyx), tensor_mask ? mask : std::vector<float>{scalar_mask}));
+    net->set_input_data("mask", upload(layout(mask_shape(false), mask_dt, format::bfyx, mask_padding), mask_values));
     net->set_input_data("scale", upload(scale_l, {p.scale}));
     if (p.sink)
         net->set_input_data("sink", upload(sink_l, sink));
@@ -4061,7 +4082,7 @@ TEST_P(sdpa_ocl_semantics_test, matches_reference) {
     ASSERT_LE(diff.max_abs_err, bf16 ? 1.5e-2f : 4e-3f) << "at index " << diff.max_abs_idx;
 }
 
-// {name, dt, q, kv, causal, mask, runtime scale, sink, transposed V, dynamic}
+// {name, dt, q, kv, causal, mask, runtime scale, sink, transposed V, dynamic, mask padding}
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_ocl_semantics,
                          sdpa_ocl_semantics_test,
                          ::testing::Values(
@@ -4085,6 +4106,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_ocl_semantics,
                              sdpa_sem_params{"mask_zero_scale_q1", data_types::f16, 1, 96, 0, sdpa_sem_mask::tensor, 0.0f, false, false, false},
                              sdpa_sem_params{"bf16_mask_zero_scale", data_types::bf16, 32, 96, 0, sdpa_sem_mask::tensor, 0.0f, false, false, false},
                              sdpa_sem_params{"mask_sink_zero_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.0f, true, false, false},
+                             // A padded mask is read from its layout offset: rows before the mask's, every axis, a dynamic shape, bf16, and a
+                             // single-element mask (unpadded as the control).
+                             sdpa_sem_params{"mask_pad_rows", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, false, false, false, 1},
+                             sdpa_sem_params{"mask_pad_all", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, false, false, false, 2},
+                             sdpa_sem_params{"mask_pad_all_dyn", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, false, false, true, 2},
+                             sdpa_sem_params{"bf16_mask_pad_all", data_types::bf16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, false, false, false, 2},
+                             sdpa_sem_params{"one_elem_mask", data_types::f16, 32, 96, 0, sdpa_sem_mask::one_elem, 0.5f, false, false, false},
+                             sdpa_sem_params{"one_elem_mask_pad_all", data_types::f16, 32, 96, 0, sdpa_sem_mask::one_elem, 0.5f, false, false, false, 2},
                              // The per-head sink with a transposed V (validate_impl()'s transposed-V shortcut), either scale sign.
                              sdpa_sem_params{"tv_mask_sink_pos_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, true, true, false},
                              sdpa_sem_params{"tv_mask_sink_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, true, true, false},

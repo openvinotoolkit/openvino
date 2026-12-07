@@ -289,6 +289,10 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
     const bool k_dword_ok = ((ldk & 1u) == 0) && ((as_long(K) & 3) == 0);
     #endif
 #endif
+#if WITH_ATTN_MASK || defined(HAS_SCALAR_ATTN_MASK)
+    // A padded mask starts at its layout offset, as Q / K / V (the MSK_S* pitches already include the padding).
+    msk += INPUT3_OFFSET;
+#endif
 #if WITH_ATTN_MASK
     msk += MSK_OFF(b1 % MSK_D0, b0 % MSK_D1, 0, 0);
 #endif
