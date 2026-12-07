@@ -8,7 +8,6 @@
 #include <level_zero/ze_api.h>
 
 #include <memory>
-#include <iostream>
 
 namespace ov {
 
