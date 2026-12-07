@@ -197,9 +197,11 @@ chained multi-block drafts (`step35`) are not supported yet.
 
 `qwen4exp` builds its draft in its own builder through the `GgufGraphContext` MTP API
 (`share_weights_from`, `set_mtp_draft`, `mark_mtp_draft_only`), because its residual is four
-hyper-connection streams rather than one hidden vector. `last_hidden_state` and the draft input
-`hidden_states` are the hyper-connection residual before the output mixer, `[B,T,hc*n]`, not a
-normalized hidden state. The draft runs one block-sparse NextN block with its own caches and
+hyper-connection streams rather than one hidden vector. The target's `last_hidden_state`, the draft
+input `hidden_states` and the draft output `next_hidden_states` are the hyper-connection residual
+before the output mixer, `[B,T,hc*n]`, not a normalized hidden state. As in the Optimum export, the
+draft returns `next_hidden_states` instead of `last_hidden_state`; it feeds `hidden_states` of the
+next draft step. The draft runs one block-sparse NextN block with its own caches and
 mixes its streams through `nextn.hc_head_*` before the output projection. With
 `LoadOptions{true}`:
 
@@ -212,8 +214,10 @@ mixes its streams through `nextn.hc_head_*` before the output projection. With
 
 Heads with `nextn_shared_target_tensors` borrow the target's embeddings and are rejected.
 In `EMBEDS_TO_LOGITS_TEXT` mode the target keeps its n-gram lookup, so `input_ids` stays an
-input next to `inputs_embeds`. GenAI's MTP pipeline needs paged attention, which `qwen4exp`
-does not support yet, so the frontend currently supplies only the graphs.
+input next to `inputs_embeds`, unless `split_ngram_embeddings` moves the lookup to
+`text_embeddings_ngram`. The target and the draft convert to paged attention: the conv, Gated
+DeltaNet and QSA states become `PagedCausalConv1D`, `PagedGatedDeltaNet`, `PagedQSAIndexer` and
+`PagedSparseAttention` inputs, which GenAI's MTP pipeline requires.
 
 `GGUFMakeStateful` remains independently available through `DecoderTransformationExtension`
 for consumers that keep GGUF IO. The llama.cpp backend uses its own stateful lowering for its

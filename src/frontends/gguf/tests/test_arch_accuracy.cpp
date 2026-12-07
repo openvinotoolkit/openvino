@@ -102,7 +102,8 @@ void expect_qwen4exp_mtp_steps(const cnpy::npz_t& arrays,
     if (!hidden)
         EXPECT_EQ(model->outputs().size(), 1);
     else
-        EXPECT_EQ(model->output("last_hidden_state").get_partial_shape(), (ov::PartialShape{-1, -1, width}));
+        EXPECT_EQ(model->output(draft ? "next_hidden_states" : "last_hidden_state").get_partial_shape(),
+                  (ov::PartialShape{-1, -1, width}));
     EXPECT_EQ(model->input("position_ids").get_partial_shape(), (ov::PartialShape{-1, -1}));
     ov::Core core;
     const auto compile = [&](const std::shared_ptr<ov::Model>& graph) {
@@ -159,7 +160,7 @@ void expect_qwen4exp_mtp_steps(const cnpy::npz_t& arrays,
         request.infer();
         std::vector<std::pair<std::string, std::string>> outputs{{"logits", logits_key}};
         if (hidden)
-            outputs.emplace_back("last_hidden_state", hidden_key);
+            outputs.emplace_back(draft ? "next_hidden_states" : "last_hidden_state", hidden_key);
         for (const auto& [output, key] : outputs) {
             SCOPED_TRACE(output);
             const auto& expected = ov_gguf_test::npz_array(arrays, key + std::to_string(step));

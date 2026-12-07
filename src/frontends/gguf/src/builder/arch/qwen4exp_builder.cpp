@@ -5,8 +5,8 @@
 // with MoE, four hyper-connection residual streams in place of every norm, and hashed n-gram
 // embeddings (PLE) added to the streams before one layer. The "mtp" component exports the target's
 // hyper-connection residual as last_hidden_state and converts the single NextN block as a draft
-// that reads it. A file that stores only the NextN block (an Unsloth MTP head) converts to the
-// draft alone.
+// that reads it and returns its own residual as next_hidden_states, the input of its next step.
+// A file that stores only the NextN block (an Unsloth MTP head) converts to the draft alone.
 
 #include "qwen4exp_builder.hpp"
 
@@ -123,7 +123,7 @@ public:
         for (int layer = 0; layer < dims.layers; ++layer) {
             const auto prefix = "blk." + std::to_string(layer) + ".";
             if (layer == ngram.layer)
-                streams = join_streams(build_ple(prefix, split_streams(streams), ngram_embeddings, layer));
+                streams = build_ple(prefix, streams, ngram_embeddings, layer);
             auto attention = mix(streams, prefix + "hc_attn_");
             auto cur = g.decoder_attention(layer, attention.mixed);
             auto inject = attention.inject;
@@ -165,7 +165,7 @@ private:
         // A separate MTP head stores only this block, so the blk.0 expert probe cannot apply.
         parameters.layers.back().experts = tensors.has(prefix + "ffn_gate_exps.weight");
         parameters.model_contract.sequence_inputs = {"hidden_states"};
-        parameters.model_contract.sequence_outputs = {"last_hidden_state"};
+        parameters.model_contract.sequence_outputs = {"next_hidden_states"};
         g.acknowledge_component();
     }
 
@@ -187,7 +187,7 @@ private:
         streams = combine(streams, g.decoder_attention(layer, attention.mixed), attention.inject);
         auto ffn = mix(streams, prefix + "hc_ffn_");
         streams = combine(streams, g.decoder_ffn(layer, ffn.mixed), ffn.inject);
-        build_logits(select_rows(streams, out_ids, "last_hidden_state"), prefix + "nextn.hc_head_");
+        build_logits(select_rows(streams, out_ids, "next_hidden_states"), prefix + "nextn.hc_head_");
         return g.finish();
     }
 
@@ -283,7 +283,9 @@ private:
         OPENVINO_ASSERT(inject, "[GGUF] qwen4exp blocks require hyper-connection inject weights");
         const auto weight = reshape(scale(g.node("GGML_UNARY_OP_SIGMOID", {inject}), 2.0f), {0, -1, hc, 1});
         const auto written = g.node("GGML_OP_MUL", {reshape(output, {0, -1, 1, n_embd}), weight});
-        return join_streams(g.node("GGML_OP_ADD", {split_streams(streams), written}));
+        // Added in the flat domain: a split/flatten Reshape pair around the Add folds away once the paged
+        // layout makes the sequence axis static, and the next read would lose the split the plugins fuse.
+        return g.node("GGML_OP_ADD", {streams, join_streams(written)});
     }
 
     void read_ngram(const GgufMetadata& m, const std::string& a, int layers) {
@@ -343,7 +345,7 @@ private:
         return reshape(rows, {0, 1, -1, heads * ngram.head_dim});
     }
 
-    // Gated n-gram embedding added to the streams: a per-stream sigmoid gate from a signed square
+    // Gated n-gram embedding added to the flat streams: a per-stream sigmoid gate from a signed square
     // root of key/query similarity scales the value, which also feeds a causal depthwise
     // convolution dilated by the n-gram size.
     GgufValue build_ple(const std::string& prefix, const GgufValue& streams, const GgufValue& embeddings, int layer) {
@@ -353,7 +355,7 @@ private:
         const auto similarity = scale(g.node("GGML_OP_SUM_ROWS",
                                              {g.node("GGML_OP_MUL",
                                                      {grouped_norm(key, prefix + "ple_norm_key.weight"),
-                                                      grouped_norm(streams, prefix + "ple_norm_query.weight")})}),
+                                                      grouped_norm(split_streams(streams), prefix + "ple_norm_query.weight")})}),
                                       1.0f / std::sqrt(static_cast<float>(n_embd)));
         const auto magnitude =
             g.node("GGML_OP_SQRT",
@@ -391,7 +393,7 @@ private:
         const auto conv =
             g.node("GGML_OP_SSM_CONV", {window, dense_kernel}, 0, {{"batch_major", true}, {"fuse_silu", true}});
         const auto added = g.node("GGML_OP_ADD", {gated, reshape(conv, {0, -1, hc, n_embd})});
-        return g.node("GGML_OP_ADD", {streams, added});
+        return g.node("GGML_OP_ADD", {streams, join_streams(added)});
     }
 
     BuildContext context;
