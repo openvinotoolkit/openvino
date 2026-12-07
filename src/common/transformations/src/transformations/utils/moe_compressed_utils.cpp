@@ -107,7 +107,8 @@ std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(const
         return nullptr;
     }
     for (const auto* projection : projections) {
-        if (projection->weights.get_partial_shape().is_dynamic() || projection->scale.get_partial_shape().is_dynamic()) {
+        if (projection->weights.get_partial_shape().is_dynamic() ||
+            projection->scale.get_partial_shape().is_dynamic()) {
             return nullptr;
         }
         const auto rank = projection->weights.get_shape().size();
@@ -134,8 +135,8 @@ std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(const
         return nullptr;
     }
 
-    // The zero points are set per projection (an absent one is a dynamic type placeholder). Gate and up share a kernel, and the u3 kernels
-    // take one setting for all the projections.
+    // The zero points are set per projection (an absent one is a dynamic type placeholder). Gate and up share a kernel,
+    // and the u3 kernels take one setting for all the projections.
     const std::array<bool, 3> has_zero_points{has_zero_point(gate.zero_point),
                                               has_zero_point(up.zero_point),
                                               has_zero_point(down.zero_point)};
@@ -150,10 +151,12 @@ std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(const
     for (size_t i = 0; i < projections.size(); ++i) {
         const auto& projection = *projections[i];
         if (!has_zero_points[i]) {
-            zero_points.push_back(std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0})->output(0));
+            zero_points.push_back(
+                std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0})->output(0));
             continue;
         }
-        if (projection.zero_point.get_partial_shape().is_dynamic() || !is_zero_point_supported(projection.zero_point, projection.weights)) {
+        if (projection.zero_point.get_partial_shape().is_dynamic() ||
+            !is_zero_point_supported(projection.zero_point, projection.weights)) {
             return nullptr;
         }
         zero_points.push_back(prepare_zero_point(projection.zero_point, projection.weights));

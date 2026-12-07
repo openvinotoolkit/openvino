@@ -313,7 +313,7 @@ protected:
         }
         manager.register_pass<FuseGroupedMatMulMoE>(std::vector<ov::element::Type>{ov::element::f16, ov::element::f32}, p.subgroup_size, 32);
         // The absent zero point is a constant of the dynamic type, whose values cannot be read
-        if (p.zero_point) {
+        if (p.zero_point && p.defect != Defect::DownWithoutZeroPoint) {
             comparator.enable(FunctionsComparator::CONST_VALUES);
         }
         comparator.enable(FunctionsComparator::ATTRIBUTES);
@@ -342,7 +342,21 @@ INSTANTIATE_TEST_SUITE_P(
         // static number of tokens
         GroupedMoEParams{{5, 64}, {5, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, true},
         // a zero point of the gate_up GEMM only
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::DownWithoutZeroPoint, 16, true},
+        GroupedMoEParams{{-1, 64},
+                         {-1, 2},
+                         ov::element::f16,
+                         4,
+                         64,
+                         ov::element::u4,
+                         32,
+                         true,
+                         false,
+                         Activation::Swish,
+                         Defect::DownWithoutZeroPoint,
+                         16,
+                         true},
+        // groups of the subgroup size are split inside an iteration
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 32, true},
         // 64 elements of a group are 2 per lane of a 32 wide subgroup
         GroupedMoEParams{{-1, 128}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 64, true, false, Activation::Swish, Defect::None, 32, true}),
     FuseGroupedMatMulMoETest::get_test_case_name);
@@ -384,13 +398,25 @@ INSTANTIATE_TEST_SUITE_P(
                          16,
                          false},
         // 3-bit weights take a zero point for all the GEMMs or for none
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u3, 32, true, true, Activation::Swish, Defect::DownWithoutZeroPoint, 16, false},
+        GroupedMoEParams{{-1, 64},
+                         {-1, 2},
+                         ov::element::f16,
+                         4,
+                         64,
+                         ov::element::u3,
+                         32,
+                         true,
+                         true,
+                         Activation::Swish,
+                         Defect::DownWithoutZeroPoint,
+                         16,
+                         false},
         // the groups are not a multiple of the alignment
         GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 16, true, false, Activation::Swish, Defect::None, 16, false},
         // bf16 activations are not supported
         GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::bf16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, false},
-        // 32 elements of a group are 1 per lane of a 32 wide subgroup, the batched GEMV kernels need 2, 4 or 8
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 32, false},
+        // the hidden size is not a multiple of the 4 * 32 elements of an iteration that is split between groups of the subgroup size
+        GroupedMoEParams{{-1, 96}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 32, false},
         // the batched GEMV kernels need the hidden size to be a multiple of 32
         GroupedMoEParams{{-1, 48}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, false, false, Activation::Swish, Defect::None, 16, false}),
     FuseGroupedMatMulMoETest::get_test_case_name);
