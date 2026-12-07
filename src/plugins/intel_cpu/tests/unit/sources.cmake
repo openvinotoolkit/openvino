@@ -221,6 +221,7 @@ set(CPU_UNIT_TESTS_ARM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_reduce_multi_axis.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_reduce_no_keep_dims.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/deconv_1d_decomposition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/fallback_unsupported_lp_conv_to_float.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/grid_sample_decomposition.cpp
 )
 

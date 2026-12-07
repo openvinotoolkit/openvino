@@ -958,12 +958,12 @@ void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
     const auto& graphNodes = graph.GetNodes();
-    // zero point is applied inside ACL via QuantizationInfo so just read per-tensor value and use typed setter
-    // only ACL conv executor applies zero point and it supports only 4D non-grouped conv,
-    // fusing into other convs would silently drop the zero point
+    // ACL applies the zero point only in 4D non-grouped convolutions with 8-bit weights.
+    // Floating fallback weights bypass ACL quantization, so keep the explicit Subtract in that case.
     auto isSuitableConvNode = [](const NodePtr& node) {
         const auto conv = std::dynamic_pointer_cast<Convolution>(node);
-        return conv && conv->getGroupNum() == 1 && conv->getInputShapeAtPort(0).getRank() == 4;
+        return conv && conv->getGroupNum() == 1 && conv->getInputShapeAtPort(0).getRank() == 4 &&
+               any_of(conv->getOriginalInputPrecisionAtPort(1), ov::element::i8, ov::element::u8);
     };
 
     auto tryFuseZeroPoint = [](const NodePtr& conv, const NodePtr& dataParent) {

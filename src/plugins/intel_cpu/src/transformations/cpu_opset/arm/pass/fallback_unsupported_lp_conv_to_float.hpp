@@ -8,14 +8,14 @@
 
 /*
  * Description:
- *     FallbackUnsupportedLPConvToFP16 detects quantized Convolution patterns with
- *     Convolution -> Multiply -> Add -> FakeQuantize that cannot execute as int8.
+ *     FallbackUnsupportedLPConvToFloat detects quantized Convolution patterns with
+ *     Convolution -> Multiply -> Add -> (Swish) -> FakeQuantize that cannot execute as int8.
  *
  *     The pass fires when either:
- *       1. The Convolution activation comes from a Subtract (zero-point dequantization),
- *          indicating the int8 path is broken for this Conv (unconditional fallback).
- *       2. The FakeQuantize output precision differs from Conv activation precision
- *          (original type-mismatch case).
+ *       1. The Convolution activation comes from a Subtract with a zero point that ACL cannot fuse.
+ *          A 4D convolution with a uniform u8 zero point and u8 input and output remains in int8
+ *          when there is no Swish.
+ *       2. There is no Subtract, and the FakeQuantize output precision differs from the activation precision.
  *
  *     The pass moves DQ scaling from Convolution output path to Convolution weights:
  *     post-conv DQ Multiply is removed, and equivalent scaling is applied on weights
@@ -90,16 +90,16 @@
  * After:
  *
  * +--------------+      +----------------+                             +--------------+
- * | Input (u8/i8)| ---> | Convert (f16)  | --------------------------> |              |
+ * | Input (u8/i8)| ---> | Convert (T)    | --------------------------> |              |
  * +--------------+      +----------------+                             | Convolution  |
  *                                                                      |              |
- * +---------------+      +----------------+      +------------------+  | (f16 act,    |
- * | Weights (i8)  | ---> | Convert (f16)  | ---> |     Multiply     |->| scaled f16   |
+ * +---------------+      +----------------+      +------------------+  | (T act,      |
+ * | Weights (i8)  | ---> | Convert (T)    | ---> |     Multiply     |->| scaled T     |
  * +---------------+      +----------------+      +--------+---------+  | weights)     |
  *                                                         ^            +------+-------+
  *                                                         |                   |
  * +--------------+      +----------------+      +---------+--------+          v
- * | DQ Scales    | ---> | Convert (f16)  | ---> |    Reshape       |   +------+------+
+ * | DQ Scales    | ---> | Convert (T)    | ---> |    Reshape       |   +------+------+
  * +--------------+      +----------------+      +------------------+   |     Add     |
  *                                                                      +------+------+
  *                                                                             |
@@ -114,15 +114,18 @@
  *                                                                      +-------------+
  *
  * Note:
- *     Convert(f16) nodes are inserted only when the corresponding input is not f16.
+ *     T is the floating Add output type: f16 or f32. Convert(T) is inserted only
+ *     when needed; the type-relaxed Conv output is also set to T to avoid reference
+ *     execution for mixed f16 inputs and f32 output. Activation Subtract is preserved;
+ *     optional Swish remains between Add and FakeQuantize.
  */
 
 namespace ov::intel_cpu {
 
-class FallbackUnsupportedLPConvToFP16 : public ov::pass::MatcherPass {
+class FallbackUnsupportedLPConvToFloat : public ov::pass::MatcherPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("FallbackUnsupportedLPConvToFP16");
-    FallbackUnsupportedLPConvToFP16();
+    OPENVINO_MATCHER_PASS_RTTI("FallbackUnsupportedLPConvToFloat");
+    FallbackUnsupportedLPConvToFloat();
 };
 
 }  // namespace ov::intel_cpu
