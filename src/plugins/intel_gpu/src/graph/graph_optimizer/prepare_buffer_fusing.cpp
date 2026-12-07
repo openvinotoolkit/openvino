@@ -41,6 +41,7 @@
 #include <utility>
 #include <list>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 using namespace cldnn;
@@ -68,12 +69,13 @@ bool fc_users_keep_fused_peers_readable(const program_node& node, const layout& 
     return true;
 }
 
-// True if @p node is input 0 of an FC with input_size > 3, directly or through reshapes. The OCL impl reads it on the
-// 2D view [B * H * W, K], which can't describe an N-D padding. The impl isn't selected yet, so this holds for any impl.
+// True if @p node is input 0 of an FC with input_size > 3, directly or through reshape data edges. The OCL impl reads
+// it on the 2D view [B * H * W, K], which can't describe an N-D padding. The impl isn't selected yet, so this holds for any impl.
 bool feeds_fc_input_flattened_to_2d(const program_node& node) {
-    const auto& users = node.get_users();
+    const auto& node_users = node.get_users();
+    const std::unordered_set<const program_node*> users(node_users.begin(), node_users.end());
     return std::any_of(users.begin(), users.end(), [&node](const program_node* user) {
-        if (user->is_type<reshape>()) {
+        if (user->is_type<reshape>() && &user->get_dependency(0) == &node) {
             return feeds_fc_input_flattened_to_2d(*user);
         }
         return user->is_type<fully_connected>() && user->as<fully_connected>().get_primitive()->input_size > 3 && user->get_dependency_index(node) == 0;

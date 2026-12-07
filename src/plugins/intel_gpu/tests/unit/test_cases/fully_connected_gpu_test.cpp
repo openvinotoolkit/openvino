@@ -9011,6 +9011,61 @@ TEST(fc_4d_dynamic, f16_dynamic_k_only) {
     run_fc_4d_dynamic({data_types::f16, data_types::f16, false, 0, true});
 }
 
+// A dynamic bias isn't mapped by set_dynamic_shape_offsets(), so it must fall back to a static impl
+TEST(fc_4d_dynamic, f16_dynamic_bias) {
+    auto& engine = get_test_engine();
+    if (engine.get_device_info().supports_immad) {
+        GTEST_SKIP();
+    }
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t K = 64;
+    const int64_t N = 16;
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{N, K}, data_types::f16, format::bfyx});
+    set_values(weights_mem, rg.generate_random_1d<ov::float16>(N * K, -1, 1));
+    auto bias_mem = engine.allocate_memory({ov::PartialShape{1, N}, data_types::f16, format::bfyx});
+    set_values(bias_mem, rg.generate_random_1d<ov::float16>(N, -1, 1));
+
+    topology dyn_topo(input_layout("input", layout{ov::PartialShape{-1, 4, 4, K}, data_types::f16, format::bfyx}),
+                      input_layout("bias", layout{ov::PartialShape{1, -1}, data_types::f16, format::bfyx}),
+                      data("weights", weights_mem),
+                      fully_connected("fc_prim", input_info("input"), "weights", "bias", data_types::f16, 4, 2),
+                      reorder("out", input_info("fc_prim"), format::bfyx, data_types::f32));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network dyn_net(engine, dyn_topo, config);
+
+    for (const int64_t b : {2, 3}) {
+        const ov::Shape in_shape{static_cast<size_t>(b), 4, 4, K};
+        auto in_mem = engine.allocate_memory({ov::PartialShape(in_shape), data_types::f16, format::bfyx});
+        set_values(in_mem, rg.generate_random_1d<ov::float16>(ov::shape_size(in_shape), -1, 1));
+
+        dyn_net.set_input_data("input", in_mem);
+        dyn_net.set_input_data("bias", bias_mem);
+        auto out_mem = dyn_net.execute().at("out").get_memory();
+        ASSERT_FALSE(dyn_net.get_primitive("fc_prim")->get_impl()->is_dynamic());
+
+        topology ref_topo(input_layout("input", layout{ov::PartialShape(in_shape), data_types::f16, format::bfyx}),
+                          data("weights", weights_mem),
+                          data("bias", bias_mem),
+                          fully_connected("fc_prim", input_info("input"), "weights", "bias", data_types::f16, 4, 2),
+                          reorder("out", input_info("fc_prim"), format::bfyx, data_types::f32));
+        auto ref_config = get_test_default_config(engine);
+        ref_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc_prim", {format::bfyx, "fully_connected_gpu_bfyx_ref"}}}));
+        network ref_net(engine, ref_topo, ref_config);
+        ref_net.set_input_data("input", in_mem);
+        auto ref_mem = ref_net.execute().at("out").get_memory();
+
+        const auto count = ref_net.get_primitive("out")->get_output_layout().count();
+        ASSERT_EQ(dyn_net.get_primitive("out")->get_output_layout().count(), count);
+        mem_lock<float, mem_lock_type::read> out(out_mem, get_test_stream());
+        mem_lock<float, mem_lock_type::read> ref(ref_mem, get_test_stream());
+        for (size_t i = 0; i < count; ++i) {
+            ASSERT_NEAR(out[i], ref[i], 2e-2f * std::max(1.f, std::fabs(ref[i]))) << "i = " << i;
+        }
+    }
+}
+
 namespace {
 // OCL kernels compute an FC with input_size > 3 on the 2D view [B * H * W, K] of input 0, which can't describe an N-D
 // padding, so a crop or a concat must not run in place on that input. Each test compares the network with the one

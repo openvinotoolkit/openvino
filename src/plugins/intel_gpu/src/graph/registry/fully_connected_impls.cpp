@@ -3,6 +3,7 @@
 //
 
 #include "primitive_inst.h"
+#include "fully_connected_inst.h"
 #include "registry.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/runtime/device.hpp"
@@ -55,6 +56,10 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
                 if (node.can_use(impl_types::onednn))
                     return false;
                 if (!ocl_supports_weights_layout(node) || !no_hadamard_input(node))
+                    return false;
+                // set_dynamic_shape_offsets() skips params.bias, while update_shape_info_tensor() writes a dynamic bias before output0
+                const auto& fc = node.as<fully_connected>();
+                if (fc.bias_term() && fc.get_input_layout(2).is_dynamic())
                     return false;
                 // A static rank-4 output has no shape_info entry, but the 2D view of a shape-agnostic impl reads one
                 const auto& out_pshape = node.get_output_pshape();
