@@ -1760,6 +1760,11 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
                 // hsigmoid(x) = clamp(val+3, 0, 6) / 6 = clamp(val/6+0.5, 0, 1) = hard_sigmoid(val, 1/6, 1/2)
                 post_ops.append_eltwise(dnnl::algorithm::eltwise_hardsigmoid, 1.F / 6, 1.F / 2);
                 update_onednn_post_op_list(onednn_post_op_type::eltwise_hardsigmoid, empty_mem);
+            } else if (fused_desc->activation_function == cldnn::activation_func::softplus) {
+                // softplus(x) = ln(1 + exp(x)) is soft_relu(x, alpha) = ln(1 + exp(alpha * x)) / alpha with alpha = 1;
+                // cldnn softplus carries no parameters, so the generic branch would pass alpha = 0
+                post_ops.append_eltwise(dnnl::algorithm::eltwise_soft_relu, 1.0F, 0.0F);
+                update_onednn_post_op_list(onednn_post_op_type::eltwise_act, empty_mem);
             } else if (fused_desc->activation_function == cldnn::activation_func::negative) {
                 post_ops.append_eltwise(dnnl::algorithm::eltwise_linear, -1, 0);
                 update_onednn_post_op_list(onednn_post_op_type::eltwise_linear, empty_mem);
