@@ -1069,6 +1069,171 @@ INSTANTIATE_TEST_SUITE_P(
     gated_residual_write_test,
     ::testing::Values(gr_write_case{5, 64}, gr_write_case{9, 48}, gr_write_case{37, 256}, gr_write_case{33, 5120}, gr_write_case{37, 256, true}));
 
+// --- WRITE_READ: the WRITE of one sub-layer and the READ of the next one in one node ----------------------------------------
+
+struct gr_write_read_case {
+    size_t rows;
+    size_t D;
+    size_t L;
+    bool write_gate;
+    bool u4;  // compressed W_down / W_up / W_inject (u4, group 32, zp), otherwise f16
+};
+
+class gated_residual_write_read_test : public ::testing::TestWithParam<gr_write_read_case> {};
+
+TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
+    const auto tc = GetParam();
+    if (!(tc.u4 ? gr_compression_available() : gr_available())) {
+        GTEST_SKIP() << "GatedResidual (with compressed weights) is not available on this device";
+    }
+    if (!caps::is_geometry_supported(gated_residual::Mode::READ, kBranches, tc.D, tc.L, gr_systolic())) {
+        GTEST_SKIP() << "the geometry needs the systolic READ kernels";
+    }
+    gr_ref_params p;
+    p.rows = tc.rows;
+    p.D = tc.D;
+    p.L = tc.L;
+    const size_t C = p.C;
+    const size_t CD = C * p.D;
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+    std::mt19937 gen(777 + static_cast<uint32_t>(p.rows + tc.L));
+    auto& engine = get_test_engine();
+
+    const auto residual = random_vec(rg, p.rows * CD, 1.0F);
+    const auto y = random_vec(rg, p.rows * p.D, 1.0F);
+    const auto prev_gate = random_vec(rg, p.rows * C, 1.0F, 1.0F);
+    const auto gain = random_vec(rg, CD, 0.5F, 1.0F);
+
+    // READ weight inputs from index 2 on: W_down, W_up [, scales, zero points] [, W_inject [, scale, zero point]]
+    auto make_weight = [&](size_t N, size_t K, std::vector<memory::ptr>& q_inputs) {
+        if (!tc.u4) {
+            return make_f16(engine, {static_cast<int64_t>(N), static_cast<int64_t>(K)}, random_vec(rg, N * K, 0.1F));
+        }
+        const auto m = make_quant_matrix(gen, N, K, /*u4=*/true);
+        q_inputs.push_back(make_quant_scale(engine, m));
+        q_inputs.push_back(make_quant_zp(engine, m));
+        return make_quant_weights(engine, m);
+    };
+    std::vector<memory::ptr> sz_dn;
+    std::vector<memory::ptr> sz_up;
+    std::vector<memory::ptr> sz_inj;
+    std::vector<memory::ptr> weights = {make_weight(p.L, CD, sz_dn), make_weight(CD, p.L, sz_up)};
+    if (tc.u4) {
+        weights.insert(weights.end(), {sz_dn[0], sz_up[0], sz_dn[1], sz_up[1]});
+    }
+    if (tc.write_gate) {
+        weights.push_back(make_weight(C, CD, sz_inj));
+        weights.insert(weights.end(), sz_inj.begin(), sz_inj.end());
+    }
+
+    auto residual_mem = make_f16(engine, {static_cast<int64_t>(p.rows), static_cast<int64_t>(CD)}, residual);
+    auto y_mem = make_f16(engine, {static_cast<int64_t>(p.rows), static_cast<int64_t>(p.D)}, y);
+    auto gate_mem = make_f16(engine, {static_cast<int64_t>(p.rows), static_cast<int64_t>(C)}, prev_gate);
+
+    auto add_common = [&](topology& topology, std::vector<std::string>& weight_ids) {
+        topology.add(input_layout("residual", residual_mem->get_layout()));
+        topology.add(input_layout("y", y_mem->get_layout()));
+        topology.add(input_layout("prev_gate", gate_mem->get_layout()));
+        topology.add(data("gain", make_f16(engine, {static_cast<int64_t>(CD)}, gain)));
+        for (size_t i = 0; i < weights.size(); i++) {
+            weight_ids.push_back("w" + std::to_string(i));
+            topology.add(data(weight_ids.back(), weights[i]));
+        }
+    };
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto run = [&](topology& topology) {
+        network::ptr net = get_network(engine, topology, config, get_test_stream_ptr(), false);
+        net->set_input_data("residual", residual_mem);
+        net->set_input_data("y", y_mem);
+        net->set_input_data("prev_gate", gate_mem);
+        // outputs other than the network's own are read through the instances: wait for the network's event first
+        for (auto& output : net->execute()) {
+            output.second.get_memory();
+        }
+        return net;
+    };
+    auto read_back = [&](const memory::ptr& mem) {
+        cldnn::mem_lock<ov::float16> lock(mem, get_test_stream());
+        return std::vector<ov::float16>(lock.begin(), lock.end());
+    };
+
+    std::vector<std::string> weight_ids;
+    // reference: the WRITE node feeding a separate READ node
+    topology separate;
+    add_common(separate, weight_ids);
+    separate.add(
+        gated_residual("write", {input_info("residual"), input_info("y"), input_info("prev_gate")}, gated_residual::Mode::WRITE, C, p.D, 0, p.eps, false));
+    std::vector<input_info> read_inputs = {input_info("write"), input_info("gain")};
+    for (const auto& id : weight_ids) {
+        read_inputs.emplace_back(id);
+    }
+    separate.add(gated_residual("read", read_inputs, gated_residual::Mode::READ, C, p.D, p.L, p.eps, tc.write_gate));
+    auto separate_net = run(separate);
+
+    // the merged node: the READ inputs (residual is R), then Y and the previous write gate
+    topology fused;
+    weight_ids.clear();
+    add_common(fused, weight_ids);
+    std::vector<input_info> fused_inputs = {input_info("residual"), input_info("gain")};
+    for (const auto& id : weight_ids) {
+        fused_inputs.emplace_back(id);
+    }
+    fused_inputs.emplace_back("y");
+    fused_inputs.emplace_back("prev_gate");
+    fused.add(gated_residual("fused", fused_inputs, gated_residual::Mode::WRITE_READ, C, p.D, p.L, p.eps, tc.write_gate));
+    auto fused_net = run(fused);
+    const auto fused_inst = fused_net->get_primitive("fused");
+    const auto read_inst = separate_net->get_primitive("read");
+    ASSERT_EQ(fused_inst->outputs_memory_count(), tc.write_gate ? 3U : 2U);
+
+    // one node, the WRITE kernel first and then the stages of the READ
+    auto expected_stages = executed_stages(*separate_net, "read");
+    expected_stages.insert(expected_stages.begin(), "WRITE");
+    EXPECT_EQ(executed_stages(*fused_net, "fused"), expected_stages);
+
+    // the same kernels run on the same data: the results agree exactly
+    const auto expected_r = reference_write(p.rows, C, p.D, residual, y, prev_gate);
+    const auto r_new = read_back(fused_inst->output_memory_ptr(tc.write_gate ? 2 : 1));
+    ASSERT_EQ(r_new.size(), expected_r.size());
+    for (size_t i = 0; i < expected_r.size(); i++) {
+        ASSERT_NEAR(static_cast<float>(r_new[i]), expected_r[i], 1e-2F) << "R' mismatch at " << i;
+    }
+    const auto separate_r = read_back(separate_net->get_primitive("write")->output_memory_ptr(0));
+    const auto separate_mixed = read_back(read_inst->output_memory_ptr(0));
+    const auto fused_mixed = read_back(fused_inst->output_memory_ptr(0));
+    ASSERT_EQ(fused_mixed.size(), separate_mixed.size());
+    for (size_t i = 0; i < separate_r.size(); i++) {
+        ASSERT_EQ(static_cast<float>(r_new[i]), static_cast<float>(separate_r[i])) << "R' differs at " << i;
+    }
+    for (size_t i = 0; i < separate_mixed.size(); i++) {
+        ASSERT_EQ(static_cast<float>(fused_mixed[i]), static_cast<float>(separate_mixed[i])) << "mixed differs at " << i;
+    }
+    if (tc.write_gate) {
+        const auto separate_gate = read_back(read_inst->output_memory_ptr(1));
+        const auto fused_gate = read_back(fused_inst->output_memory_ptr(1));
+        ASSERT_EQ(fused_gate.size(), separate_gate.size());
+        for (size_t i = 0; i < separate_gate.size(); i++) {
+            ASSERT_EQ(static_cast<float>(fused_gate[i]), static_cast<float>(separate_gate[i])) << "write gate differs at " << i;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         gated_residual_write_read_test,
+                         ::testing::Values(gr_write_read_case{1, 64, 32, true, false},     // decode
+                                           gr_write_read_case{1, 64, 32, false, false},    // decode, the model-tail READ without a write gate
+                                           gr_write_read_case{5, 64, 32, true, false},     // decode tiling, several rows
+                                           gr_write_read_case{37, 64, 32, true, false},    // mid / wide tiling
+                                           gr_write_read_case{300, 64, 32, true, false},   // single kernel
+                                           gr_write_read_case{37, 64, 16, true, false},    // scalar gr_read
+                                           gr_write_read_case{1, 64, 32, true, true},      // compressed decode
+                                           gr_write_read_case{3, 64, 32, false, true},     // compressed gemv
+                                           gr_write_read_case{300, 64, 32, true, true}));  // compressed predequantized / single
+
 // A cached dynamic READ holds the stages of every row-count route; the imported network has to run each of them.
 // decode, mid and wide tilings, then the single kernel, and back (entry 4 is also the static row count)
 const std::vector<size_t> kRowRoutes = {5, 37, 1, 300, 1500, 2};

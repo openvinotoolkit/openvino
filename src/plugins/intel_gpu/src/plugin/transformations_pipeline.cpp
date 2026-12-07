@@ -1017,6 +1017,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
         manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass

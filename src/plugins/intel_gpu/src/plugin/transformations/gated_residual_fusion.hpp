@@ -61,4 +61,30 @@ public:
     }
 };
 
+/// @brief Merges the WRITE of one sub-layer with the READ that consumes its result into one WRITE_READ node.
+/// Saves one primitive (host-side scheduling) per sub-layer. Runs after ConvertGatedResidualScaleLayout, which converts READ nodes only.
+///
+///   before:                                 after:
+///   +---------------------+                 +-------------------------------+
+///   | WRITE(R, Y, S_prev) |                 | WRITE_READ(R, ..., Y, S_prev) |--> mixed [, S], R'
+///   +---------------------+                 +-------------------------------+
+///             | R'
+///             v
+///   +---------------------+
+///   | READ(R', ...)       |--> mixed [, S]
+///   +---------------------+
+///
+/// The node has the inputs of the READ (its residual input is R) followed by Y and S_prev, and the outputs of the READ followed by R'.
+/// Other consumers of the WRITE's result read R' from the merged node.
+///
+/// The pass fuses only when:
+///   * the READ's residual input is output 0 of a WRITE (the only output of a WRITE);
+///   * both have the same branch count C and hidden size D, so the merged node has one geometry;
+///   * the merged node's READ and R' output shapes are compatible with the replaced nodes' shapes.
+class GatedResidualWriteReadFusion : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("GatedResidualWriteReadFusion");
+    GatedResidualWriteReadFusion();
+};
+
 }  // namespace ov::intel_gpu

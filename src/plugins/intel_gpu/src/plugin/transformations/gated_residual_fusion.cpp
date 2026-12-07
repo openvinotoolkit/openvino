@@ -826,4 +826,71 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
     this->register_matcher(matcher, callback);
 }
 
+// ===========================================================================
+// GR WRITE + READ
+// ===========================================================================
+GatedResidualWriteReadFusion::GatedResidualWriteReadFusion() {
+    using namespace ov::pass;
+    using namespace ov::pass::pattern;
+
+    constexpr size_t RESIDUAL_IDX = op::GatedResidual::ReadInputIdx::RESIDUAL;
+
+    using Mode = op::GatedResidual::Mode;
+
+    // A READ has several input forms, so its WRITE producer cannot be a pattern input and is checked in the predicate.
+    auto read = wrap_type<op::GatedResidual>([](const ov::Output<ov::Node>& out) {
+        const auto read_node = ov::as_type_ptr<op::GatedResidual>(out.get_node_shared_ptr());
+        if (!read_node || read_node->get_mode() != Mode::READ) {
+            return false;
+        }
+        const auto residual = read_node->input_value(RESIDUAL_IDX);
+        const auto write_node = ov::as_type_ptr<op::GatedResidual>(residual.get_node_shared_ptr());
+        return write_node && write_node->get_mode() == Mode::WRITE && residual.get_index() == 0 && write_node->get_hc_count() == read_node->get_hc_count() &&
+               write_node->get_hidden_size() == read_node->get_hidden_size();
+    });
+
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        const auto read_node = ov::as_type_ptr<op::GatedResidual>(m.get_match_root());
+        OPENVINO_ASSERT(read_node);
+        if (transformation_callback(read_node)) {
+            return false;
+        }
+        const auto write_node = ov::as_type_ptr<op::GatedResidual>(read_node->input_value(RESIDUAL_IDX).get_node_shared_ptr());
+        OPENVINO_ASSERT(write_node);
+
+        ov::OutputVector inputs = read_node->input_values();
+        inputs[RESIDUAL_IDX] = write_node->input_value(op::GatedResidual::WriteInputIdx::RESIDUAL);
+        inputs.push_back(write_node->input_value(op::GatedResidual::WriteInputIdx::SUBLAYER_Y));
+        inputs.push_back(write_node->input_value(op::GatedResidual::WriteInputIdx::WRITE_GATE));
+
+        auto fused = std::make_shared<op::GatedResidual>(inputs,
+                                                         Mode::WRITE_READ,
+                                                         read_node->get_hc_count(),
+                                                         read_node->get_hidden_size(),
+                                                         read_node->get_lowrank(),
+                                                         read_node->get_epsilon(),
+                                                         read_node->get_produce_write_gate(),
+                                                         read_node->get_scale_gn());
+        const auto residual_idx = op::GatedResidual::residual_output_idx(read_node->get_produce_write_gate());
+        if (!fused->get_output_partial_shape(0).compatible(read_node->get_output_partial_shape(0)) ||
+            !fused->get_output_partial_shape(residual_idx).compatible(write_node->get_output_partial_shape(0))) {
+            return false;
+        }
+        fused->set_friendly_name(read_node->get_friendly_name());
+        ov::copy_runtime_info({read_node, write_node}, fused);
+
+        ov::OutputVector read_outputs;
+        for (size_t i = 0; i < read_node->get_output_size(); ++i) {
+            read_outputs.push_back(fused->output(i));
+        }
+        ov::replace_node(read_node, read_outputs);
+        // The other consumers of the WRITE's result (e.g. the next WRITE) read R' from the merged node.
+        write_node->output(0).replace(fused->output(residual_idx));
+        return true;
+    };
+
+    auto matcher = std::make_shared<ov::pass::pattern::Matcher>(read, "GatedResidualWriteReadFusion");
+    this->register_matcher(matcher, callback);
+}
+
 }  // namespace ov::intel_gpu
