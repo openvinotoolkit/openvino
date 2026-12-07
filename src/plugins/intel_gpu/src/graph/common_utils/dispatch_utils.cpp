@@ -4,6 +4,7 @@
 
 #include "dispatch_utils.hpp"
 
+#include <algorithm>
 #include <type_traits>
 
 #include "intel_gpu/runtime/utils.hpp"
@@ -11,6 +12,12 @@
 namespace ov::intel_gpu {
 
 using cldnn::format;
+
+size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim) {
+    const uint64_t limit = dim < info.max_work_item_sizes.size() && info.max_work_item_sizes[dim] != 0 ? info.max_work_item_sizes[dim]
+                                                                                                        : info.max_work_group_size;
+    return std::max<size_t>(1, static_cast<size_t>(limit));
+}
 
 std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
                                     const cldnn::device_info& info,
@@ -216,6 +223,10 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
         while (rest_lws < lws_values[lws_idx]) {
             lws_idx++;
         }
+        // The lookup tables end with 1, so a value within the per-dimension limit is always found.
+        while (lws_values[lws_idx] > get_max_work_item_size(info, priority_order[i])) {
+            lws_idx++;
+        }
         if (i == 0) {
             while (lws_values[lws_idx] > max_optimal_lws0_value) {
                 lws_idx++;
@@ -249,6 +260,9 @@ std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
             const size_t* lws_values = suboptimal_lws_values.data();
 
             while (rest_lws < lws_values[lws_idx]) {
+                lws_idx++;
+            }
+            while (lws_values[lws_idx] > get_max_work_item_size(info, priority_order[i])) {
                 lws_idx++;
             }
             while ((gws[priority_order[i]] % lws_values[lws_idx]) != 0U) {

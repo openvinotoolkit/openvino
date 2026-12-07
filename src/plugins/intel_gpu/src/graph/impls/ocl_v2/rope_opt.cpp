@@ -3,6 +3,8 @@
 //
 #include "rope_opt.hpp"
 
+#include <algorithm>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/rope.hpp"
@@ -229,14 +231,19 @@ protected:
                         return lws;
                     };
 
-                    size_t max_workgroup_size = static_cast<size_t>(params.get_device_info().max_work_group_size);
+                    const auto& info = params.get_device_info();
+                    size_t max_workgroup_size = static_cast<size_t>(info.max_work_group_size);
+                    // Each dimension also has to stay within its own limit (CUDA allows at most 64 along z).
+                    auto max_lws_for = [&](size_t dim) {
+                        return std::min(max_workgroup_size, ov::intel_gpu::get_max_work_item_size(info, dim));
+                    };
 
                     wgs.local = {1, 1, 1};
-                    wgs.local[0] = get_max_lws(wgs.global[0], max_workgroup_size);
+                    wgs.local[0] = get_max_lws(wgs.global[0], max_lws_for(0));
                     max_workgroup_size /= wgs.local[0];
-                    wgs.local[1] = get_max_lws(wgs.global[1], max_workgroup_size);
+                    wgs.local[1] = get_max_lws(wgs.global[1], max_lws_for(1));
                     max_workgroup_size /= wgs.local[1];
-                    wgs.local[2] = get_max_lws(wgs.global[2], max_workgroup_size);
+                    wgs.local[2] = get_max_lws(wgs.global[2], max_lws_for(2));
                 } else {
                     wgs.local = ov::intel_gpu::get_optimal_lws(wgs.global, params.get_device_info(), in_l.format, out_l.format, dims_by_gws);
                 }
