@@ -341,6 +341,10 @@ void find_params_by_channel(const T* src,
             min = std::min(min, tmp);
         }
         float temp_scale = (max - min) / integer_range;
+    #if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+        // Match the SIMD scale calculation in the x64 scalar fallback.
+        temp_scale = (max - min) * (1.0F / integer_range);
+    #endif
         if (temp_scale == 0) {
             temp_scale = 0.0001F;
         }
@@ -478,9 +482,16 @@ void quantize_by_channel(const T* src,
     for (; j < hidden_dims; j++) {
         for (size_t i = 0; i < seq_dim; i++) {
             float tmp = src[i * src_stride + j];
+#if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+            // Requantizing a partial page must use the same FMA and nearest-even rounding
+            // as the SIMD path. Clamp in floating point before narrowing to a nibble.
+            tmp = std::nearbyint(std::fma(tmp, 1.0F / scale[j], zp[j]));
+            uint8_t src_val = static_cast<uint8_t>(std::clamp(tmp, 0.0F, 15.0F));
+#else
             tmp = std::round(tmp / scale[j] + zp[j]);
             uint8_t src_val = std::min(static_cast<uint8_t>(15), static_cast<uint8_t>(tmp));
             src_val = std::max(static_cast<uint8_t>(0), static_cast<uint8_t>(tmp));
+#endif
             uint8_t dst_val = j % 2 == 0 ? 0 : dst[i * dst_stride + j / 2];
             dst_val = insert_half_byte(dst_val, src_val, static_cast<uint8_t>(j % 2));
             dst[i * dst_stride + j / 2] = dst_val;
@@ -543,8 +554,13 @@ void quant_u4(const T* src, void* dst, size_t n, float& scale, float& zp) {
 #endif
     for (; i < n; i++) {
         float tmp = src[i];
+#if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+        tmp = std::nearbyint(std::fma(tmp, 1.0F / scale, zp));
+        uint8_t src_val = static_cast<uint8_t>(std::clamp(tmp, 0.0F, 15.0F));
+#else
         uint8_t src_val = std::min(static_cast<uint8_t>(15), static_cast<uint8_t>(std::round(tmp / scale + zp)));
         src_val = std::max(static_cast<uint8_t>(0), static_cast<uint8_t>(std::round(tmp / scale + zp)));
+#endif
         uint8_t dst_val = i % 2 == 0 ? 0 : dst_ptr[i / 2];
         dst_val = insert_half_byte(dst_val, src_val, static_cast<uint8_t>(i % 2));
         dst_ptr[i / 2] = dst_val;
