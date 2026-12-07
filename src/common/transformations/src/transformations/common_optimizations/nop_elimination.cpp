@@ -50,6 +50,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/log.hpp"
 #include "openvino/util/util.hpp"
+#include "transformations/symbolic_transformations/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
@@ -1158,7 +1159,46 @@ EliminateSliceBeforeGatherElements::EliminateSliceBeforeGatherElements() {
         bool step_is_one = op_util::is_constant_and_all_values_equal_int(slice_node->input_value(3), 1);
         if (!start_from_zero || !step_is_one)
             return false;
-        const auto& gather_node = pattern_to_node.at(gather);
+        const auto gather_node = ov::as_type_ptr<ov::op::v6::GatherElements>(pattern_to_node.at(gather));
+        if (!gather_node)
+            return false;
+        const auto& data_shape = slice_node->get_input_partial_shape(0);
+        const auto& sliced_shape = slice_node->get_output_partial_shape(0);
+        const auto& indices_shape = gather_node->get_input_partial_shape(1);
+        if (data_shape.rank().is_dynamic() || indices_shape.rank() != data_shape.rank())
+            return false;
+        const auto rank = data_shape.rank().get_length();
+        if (!ov::util::is_axis_valid(gather_node->get_axis(), rank))
+            return false;
+        const auto gather_axis = static_cast<int64_t>(ov::util::normalize_axis(gather_node->get_axis(), rank));
+
+        std::vector<int64_t> slice_axes;
+        if (slice_node->get_input_size() > 4) {
+            const auto axes_const = ov::util::get_constant_from_source(slice_node->input_value(4));
+            if (!axes_const)
+                return false;
+            slice_axes = axes_const->cast_vector<int64_t>();
+        } else {
+            const auto& start_shape = slice_node->get_input_partial_shape(1);
+            if (start_shape.is_dynamic())
+                return false;
+            slice_axes.resize(shape_size(start_shape.to_shape()));
+            std::iota(slice_axes.begin(), slice_axes.end(), 0);
+        }
+        // A zero-start prefix Slice on the gather axis keeps non-negative indices pointing at the same elements.
+        // Slicing a non-gather dimension can be required to match the indices shape, so keep such Slice
+        // unless the data dimension is provably equal to the indices dimension or is left unchanged by Slice.
+        for (const auto axis : slice_axes) {
+            if (!ov::util::is_axis_valid(axis, rank))
+                return false;
+            const auto norm_axis = static_cast<int64_t>(ov::util::normalize_axis(axis, rank));
+            if (norm_axis == gather_axis)
+                continue;
+            const auto& data_dim = data_shape[norm_axis];
+            if (!ov::symbol::util::dims_are_equal(data_dim, indices_shape[norm_axis]) &&
+                !(data_dim.is_static() && data_dim == sliced_shape[norm_axis]))
+                return false;
+        }
         gather_node->input(0).replace_source_output(slice_node->input_value(0));
         return true;
     };
