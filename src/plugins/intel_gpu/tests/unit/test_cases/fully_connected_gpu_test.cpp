@@ -8417,6 +8417,8 @@ struct fc_4d_dynamic_params {
     data_types weights_type;  // i8 for an i8 input; u8 / u4 for an f16 input are decompressed with a scale
     bool with_bias;
     size_t dynamic_quantization_group_size;
+    // Input [1, 4, 4, ?]: the output is static
+    bool dynamic_k_only = false;
 };
 
 // Runs the dynamic FC on a sequence of input shapes and compares each result with a static network using the reference kernel
@@ -8481,11 +8483,13 @@ void run_fc_4d_dynamic(const fc_4d_dynamic_params& p) {
         return config;
     };
 
-    network net(engine, make_topology(layout{ov::PartialShape{-1, -1, -1, K}, p.input_type, format::bfyx}),
-                make_config(p.dynamic_quantization_group_size));
+    const ov::PartialShape dynamic_input_shape = p.dynamic_k_only ? ov::PartialShape{1, 4, 4, -1} : ov::PartialShape{-1, -1, -1, K};
+    network net(engine, make_topology(layout{dynamic_input_shape, p.input_type, format::bfyx}), make_config(p.dynamic_quantization_group_size));
 
     // [1, 17, 17, K] has more than 256 rows, so bf_tiled runs its SLM kernel, which also does the dynamic quantization
-    const std::vector<ov::PartialShape> shapes = {{1, 4, 4, K}, {2, 3, 5, K}, {1, 7, 7, K}, {1, 1, 1, K}, {3, 1, 1, K}, {1, 17, 17, K}};
+    const std::vector<ov::PartialShape> shapes =
+        p.dynamic_k_only ? std::vector<ov::PartialShape>{{1, 4, 4, K}}
+                         : std::vector<ov::PartialShape>{{1, 4, 4, K}, {2, 3, 5, K}, {1, 7, 7, K}, {1, 1, 1, K}, {3, 1, 1, K}, {1, 17, 17, K}};
     for (size_t shape_idx = 0; shape_idx < shapes.size(); ++shape_idx) {
         const auto& shape = shapes[shape_idx];
         SCOPED_TRACE("input shape " + shape.to_string());
@@ -8510,7 +8514,7 @@ void run_fc_4d_dynamic(const fc_4d_dynamic_params& p) {
         const auto impl = net.get_primitive("fc_prim")->get_impl();
         ASSERT_NE(impl, nullptr);
         if (shape_idx == 0) {
-            ASSERT_TRUE(impl->is_dynamic());
+            ASSERT_EQ(impl->is_dynamic(), !p.dynamic_k_only);
         }
         if (impl->is_dynamic()) {
             ASSERT_EQ(impl->get_kernel_name(), is_i8 ? "fully_connected_gpu_imad" : "fully_connected_gpu_bf_tiled");
@@ -8545,4 +8549,9 @@ TEST(fc_4d_dynamic, f16_u8_compressed_bias) {
 
 TEST(fc_4d_dynamic, f16_u4_compressed_dynamic_quantization) {
     run_fc_4d_dynamic({data_types::f16, data_types::u4, false, 32});
+}
+
+// A static output runs with a static impl
+TEST(fc_4d_dynamic, f16_dynamic_k_only) {
+    run_fc_4d_dynamic({data_types::f16, data_types::f16, false, 0, true});
 }

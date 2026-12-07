@@ -54,7 +54,9 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
                     return false;
                 if (!ocl_supports_weights_layout(node) || !no_hadamard_input(node))
                     return false;
-                return node.get_output_pshape().size() <= 4;
+                // A static rank-4 output has no shape_info entry, but the 2D view of a shape-agnostic impl reads one
+                const auto& out_pshape = node.get_output_pshape();
+                return out_pshape.size() <= 3 || (out_pshape.size() == 4 && out_pshape.is_dynamic());
         })
     };
 
