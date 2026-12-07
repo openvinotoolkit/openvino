@@ -1024,14 +1024,10 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         if (enableQDQStripping) {
             ov::pass::Manager qdq_stripping_manager("Plugin:GPU:QDQ_Stripping");
             using namespace ov::element;
-            // QDQ stripping pipeline
-            // 0. Deduplicate identical DQ subgraphs sharing a common Convert node
-            qdq_stripping_manager.register_pass<ov::pass::SharedOpOptimization>();
-            // 1. Fuse FQ->Convert->DQ to a single FQ
-            qdq_stripping_manager.register_pass<ov::pass::ConvertQuantizeDequantize>(TypeVector{i16, u16});
-            // 2. Strip FQ layers with unsupported levels
             const bool need_weights_adjustment = infer_precision == ov::element::f16;
-            qdq_stripping_manager.register_pass<FQStrippingTransformation>(std::set<size_t>{levels::int16}, need_weights_adjustment);
+            qdq_stripping_manager.register_pass<QDQStripping>(TypeVector{i16, u16},
+                                                              std::set<size_t>{levels::int16},
+                                                              need_weights_adjustment);
             qdq_stripping_manager.run_passes(func);
             is_model_quantized = LowPrecision::isFunctionQuantized(func);
         }
@@ -1929,7 +1925,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
             const bool use_segmented_gguf_weights = runtime == cldnn::runtime_types::ocl && gguf_weight_shuffle_enabled();
-            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, use_segmented_gguf_weights);
+#ifdef _WIN32
+            // CVS-200876
+            const bool evict_folded_weights = false;
+#else
+            const bool evict_folded_weights = config.get_offload_ratio() == 0;
+#endif
+            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(
+                fuse_mlp_swiglu, use_segmented_gguf_weights, evict_folded_weights);
 
             if (config.get_enable_lora_operation()) {
                 manager.register_pass<ov::intel_gpu::LoRASubgraphHorizontalFusion>();
