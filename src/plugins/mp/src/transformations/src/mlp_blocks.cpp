@@ -118,10 +118,26 @@ bool claimed(const std::shared_ptr<ov::Node>& node) {
     return get_role(*node) != nullptr;
 }
 
+/// Tries `root` at every node of the top-level graph, in graph order, and has `annotate` take each
+/// match; true when it annotated one.
+template <typename Annotate>
+bool annotate_matches(const std::shared_ptr<ov::Model>& model,
+                      const std::shared_ptr<ov::Node>& root,
+                      const std::string& name,
+                      Annotate&& annotate) {
+    Matcher matcher(root, name);
+    bool annotated = false;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (node->get_output_size() > 0 && matcher.match(node->output(0)))
+            annotated = annotate(matcher) || annotated;
+    }
+    return annotated;
+}
+
 }  // namespace
 
-TPGatedMLPBlock::TPGatedMLPBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
-    MATCHER_SCOPE(TPGatedMLPBlock);
+bool TPGatedMLPBlock::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPGatedMLPBlock);
     auto src = any_input();
     auto gate = wrap_type<ov::op::v0::MatMul>({src, any_input()});
     auto up = wrap_type<ov::op::v0::MatMul>({src, any_input()});
@@ -130,7 +146,7 @@ TPGatedMLPBlock::TPGatedMLPBlock(const TPAnalyzerConfig& config, TPAnalysisRepor
     auto mul = wrap_type<ov::op::v1::Multiply>({act, up_out}) | wrap_type<ov::op::v1::Multiply>({up_out, act});
     auto down = wrap_type<ov::op::v0::MatMul>({mul, any_input()});
 
-    register_matcher(std::make_shared<Matcher>(down, matcher_name), [=](Matcher& m) {
+    return annotate_matches(model, down, "TPGatedMLPBlock", [&](Matcher& m) {
         const auto& map = m.get_pattern_value_map();
         const auto d = map.at(down).get_node_shared_ptr();
         const auto g = map.at(gate).get_node_shared_ptr();
@@ -138,20 +154,20 @@ TPGatedMLPBlock::TPGatedMLPBlock(const TPAnalyzerConfig& config, TPAnalysisRepor
         if (!is_linear_layer(d.get()) || !is_linear_layer(g.get()) || !is_linear_layer(u.get()) ||
             g->input_value(0) != u->input_value(0) || claimed(d) || claimed(g) || claimed(u))
             return false;
-        annotate_mlp({g, u}, d, config, *report, "TPGatedMLPBlock");
-        return false;
+        annotate_mlp({g, u}, d, m_config, *m_report, "TPGatedMLPBlock");
+        return true;
     });
 }
 
-TPFusedGateUpMLPBlock::TPFusedGateUpMLPBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
-    MATCHER_SCOPE(TPFusedGateUpMLPBlock);
+bool TPFusedGateUpMLPBlock::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPFusedGateUpMLPBlock);
     auto gate = any_input();
     auto up = any_input();
     auto act = activation(gate);
     auto mul = wrap_type<ov::op::v1::Multiply>({act, up}) | wrap_type<ov::op::v1::Multiply>({up, act});
     auto down = wrap_type<ov::op::v0::MatMul>({mul, any_input()});
 
-    register_matcher(std::make_shared<Matcher>(down, matcher_name), [=](Matcher& m) {
+    return annotate_matches(model, down, "TPFusedGateUpMLPBlock", [&](Matcher& m) {
         const auto& map = m.get_pattern_value_map();
         const auto d = map.at(down).get_node_shared_ptr();
         const auto g = map.at(gate);
@@ -185,57 +201,73 @@ TPFusedGateUpMLPBlock::TPFusedGateUpMLPBlock(const TPAnalyzerConfig& config, TPA
                 unit = std::lcm(unit, step);
         }
         const std::string block = "TPFusedGateUpMLPBlock";
-        const Segment segment = intermediate_split(size, unit, d, config.world_size, block);
-        annotate_projection(gate_up, ShardStrategy::COLUMN_PARALLEL, {segment, segment}, Collective::NONE, config.world_size, block);
+        const Segment segment = intermediate_split(size, unit, d, m_config.world_size, block);
+        annotate_projection(gate_up,
+                            ShardStrategy::COLUMN_PARALLEL,
+                            {segment, segment},
+                            Collective::NONE,
+                            m_config.world_size,
+                            block);
         annotate_feature_parts(fused_output, {segment, segment}, block);
-        annotate_projection(d, ShardStrategy::ROW_PARALLEL, {segment}, Collective::ALL_REDUCE, config.world_size, block);
-        ++report->mlp_blocks;
-        if (report->intermediate_size == 0)
-            report->intermediate_size = size;
-        return false;
+        annotate_projection(d,
+                            ShardStrategy::ROW_PARALLEL,
+                            {segment},
+                            Collective::ALL_REDUCE,
+                            m_config.world_size,
+                            block);
+        ++m_report->mlp_blocks;
+        if (m_report->intermediate_size == 0)
+            m_report->intermediate_size = size;
+        return true;
     });
 }
 
-TPDenseMLPBlock::TPDenseMLPBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
-    MATCHER_SCOPE(TPDenseMLPBlock);
+bool TPDenseMLPBlock::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPDenseMLPBlock);
     auto up = wrap_type<ov::op::v0::MatMul>({any_input(), any_input()});
     auto down = wrap_type<ov::op::v0::MatMul>({activation(with_bias(up)), any_input()});
 
-    register_matcher(std::make_shared<Matcher>(down, matcher_name), [=](Matcher& m) {
+    return annotate_matches(model, down, "TPDenseMLPBlock", [&](Matcher& m) {
         const auto& map = m.get_pattern_value_map();
         const auto d = map.at(down).get_node_shared_ptr();
         const auto u = map.at(up).get_node_shared_ptr();
         if (!is_linear_layer(d.get()) || !is_linear_layer(u.get()) || claimed(d) || claimed(u))
             return false;
-        annotate_mlp({u}, d, config, *report, "TPDenseMLPBlock");
-        return false;
+        annotate_mlp({u}, d, m_config, *m_report, "TPDenseMLPBlock");
+        return true;
     });
 }
 
-TPVocabParallelBlock::TPVocabParallelBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
-    MATCHER_SCOPE(TPVocabParallelBlock);
+bool TPVocabParallelBlock::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPVocabParallelBlock);
     auto matmul = wrap_type<ov::op::v0::MatMul>({any_input(), any_input()});
     auto convert = wrap_type<ov::op::v0::Convert>({matmul});
     auto result = wrap_type<ov::op::v0::Result>({matmul | convert});
 
-    register_matcher(std::make_shared<Matcher>(result, matcher_name), [=](Matcher& m) {
+    return annotate_matches(model, result, "TPVocabParallelBlock", [&](Matcher& m) {
         const auto lm_head = m.get_pattern_value_map().at(matmul).get_node_shared_ptr();
         // Plain form only: a bias or a second reader leaves it whole.
         if (!is_linear_layer(lm_head.get()) || claimed(lm_head) || lm_head->output(0).get_target_inputs().size() != 1)
             return false;
         const int64_t vocab = weight_dim(lm_head, weight_axes(lm_head).out_features);
         // The gather assumes equal slices.
-        if (vocab <= 0 || vocab % config.world_size != 0)
+        if (vocab <= 0 || vocab % m_config.world_size != 0)
             return false;
         const std::vector<Segment> bands{{static_cast<size_t>(vocab), 1}};
         // A weight that cannot be cut at compile time leaves it whole as well.
-        if (!chain_cut_problem(lm_head->input(1), weight_axes(lm_head).out_features, bands, config.world_size).empty())
+        if (!chain_cut_problem(lm_head->input(1), weight_axes(lm_head).out_features, bands, m_config.world_size)
+                 .empty())
             return false;
         // Read before the split gives the LM head a copy of the chain to cut.
-        report->lm_head_copy_bytes = shared_weight_bytes(lm_head) / config.world_size;
-        annotate_projection(lm_head, ShardStrategy::COLUMN_PARALLEL, bands, Collective::GATHER, config.world_size, "TPVocabParallelBlock");
-        report->lm_head = true;
-        return false;
+        m_report->lm_head_copy_bytes = shared_weight_bytes(lm_head) / m_config.world_size;
+        annotate_projection(lm_head,
+                            ShardStrategy::COLUMN_PARALLEL,
+                            bands,
+                            Collective::GATHER,
+                            m_config.world_size,
+                            "TPVocabParallelBlock");
+        m_report->lm_head = true;
+        return true;
     });
 }
 

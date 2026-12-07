@@ -51,7 +51,8 @@ WeightAxes weight_axes(const std::shared_ptr<ov::Node>& matmul);
 /// Static size of a weight axis, 0 when dynamic.
 int64_t weight_dim(const std::shared_ptr<ov::Node>& matmul, int64_t axis);
 
-/// Head count and head size from the Reshape [.., heads, head_dim] after a projection output.
+/// Head count and head size from the Reshape [.., heads, head_dim] after a projection output; either
+/// may be -1 in its shape constant.
 bool read_head_layout(const ov::Output<ov::Node>& projection, int64_t& heads, int64_t& head_dim);
 
 /// Coarsest step a split along `axis` of the decompression chain at `output` has to respect

@@ -55,6 +55,8 @@ struct BlockConfig {
     Fused qkv = Fused::NONE;
     /// One gate_up_proj split into gate and up (SPLIT or VARIADIC_SPLIT).
     Fused gate_up = Fused::NONE;
+    /// Head Reshapes write -1 for the head count and let it be inferred from the features.
+    bool infer_heads = false;
 };
 
 /// A linear layer with a decompressed weight, matching how PyTorch exports one:
@@ -92,11 +94,14 @@ inline std::shared_ptr<ov::Node> make_projection(const ov::Output<ov::Node>& inp
     return projection;
 }
 
-inline std::shared_ptr<ov::Node> reshape_to_heads(const ov::Output<ov::Node>& input, size_t heads, size_t head_dim) {
+inline std::shared_ptr<ov::Node> reshape_to_heads(const ov::Output<ov::Node>& input,
+                                                  size_t heads,
+                                                  size_t head_dim,
+                                                  bool infer_heads) {
     auto shape = ov::op::v0::Constant::create(
         ov::element::i64,
         ov::Shape{4},
-        std::vector<int64_t>{0, 0, static_cast<int64_t>(heads), static_cast<int64_t>(head_dim)});
+        std::vector<int64_t>{0, 0, infer_heads ? -1 : static_cast<int64_t>(heads), static_cast<int64_t>(head_dim)});
     return std::make_shared<ov::op::v1::Reshape>(input, shape, /*special_zero=*/true);
 }
 
@@ -234,9 +239,11 @@ inline std::shared_ptr<ov::Model> make_transformer_block(const BlockConfig& conf
 
     const auto [q, k, v] = make_qkv(data, config);
 
-    auto q_heads = transpose_heads(reshape_to_heads(q, config.num_heads, config.head_dim));
-    std::shared_ptr<ov::Node> k_heads = transpose_heads(reshape_to_heads(k, config.num_kv_heads, config.head_dim));
-    std::shared_ptr<ov::Node> v_heads = transpose_heads(reshape_to_heads(v, config.num_kv_heads, config.head_dim));
+    auto q_heads = transpose_heads(reshape_to_heads(q, config.num_heads, config.head_dim, config.infer_heads));
+    std::shared_ptr<ov::Node> k_heads =
+        transpose_heads(reshape_to_heads(k, config.num_kv_heads, config.head_dim, config.infer_heads));
+    std::shared_ptr<ov::Node> v_heads =
+        transpose_heads(reshape_to_heads(v, config.num_kv_heads, config.head_dim, config.infer_heads));
 
     ov::SinkVector sinks;
     if (config.stateful) {
@@ -312,9 +319,9 @@ inline std::shared_ptr<ov::Model> make_paged_attention_block(const BlockConfig& 
 
     // Heads are formed and transposed exactly as in the SDPA block -- that is
     // where rotary embeddings would sit -- and only then flattened for the op.
-    auto q_heads = transpose_heads(reshape_to_heads(q, config.num_heads, config.head_dim));
-    auto k_heads = transpose_heads(reshape_to_heads(k, config.num_kv_heads, config.head_dim));
-    auto v_heads = transpose_heads(reshape_to_heads(v, config.num_kv_heads, config.head_dim));
+    auto q_heads = transpose_heads(reshape_to_heads(q, config.num_heads, config.head_dim, config.infer_heads));
+    auto k_heads = transpose_heads(reshape_to_heads(k, config.num_kv_heads, config.head_dim, config.infer_heads));
+    auto v_heads = transpose_heads(reshape_to_heads(v, config.num_kv_heads, config.head_dim, config.infer_heads));
 
     auto flatten = [](const ov::Output<ov::Node>& heads) {
         auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, -1});
