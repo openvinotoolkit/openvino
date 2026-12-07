@@ -2127,9 +2127,17 @@ void program::load(cldnn::BinaryInputBuffer& ib,
 
     memory_ptr host_buffer_base_ptr = nullptr;
     // Streamed weights then stay in the blob file and are read from it for every pass.
-    ib.set_reference_file(!_config.get_weights_streaming_ssd_dir().empty() && weight_streaming::requested(_config));
+    const bool reference_blob_file = !_config.get_weights_streaming_ssd_dir().empty() && weight_streaming::requested(_config);
+    ib.set_reference_file(reference_blob_file);
+    // The prefetcher assumes sequential reads, but the streamed weights are skipped and would be paged in for nothing.
+    if (reference_blob_file) {
+        if (auto* prefetch_buf = dynamic_cast<ov::intel_gpu::PrefetchStreamBuf*>(ib.get_streambuf())) {
+            prefetch_buf->stop_prefetch();
+        }
+    }
 
-    if (_config.get_enable_zero_copy_cache_load() && ib.get_engine().can_use_host_usm_zero_copy() && !_config.get_enable_weightless() &&
+    // A host buffer over the whole blob makes the driver page in all of it, including the streamed weights.
+    if (!reference_blob_file && _config.get_enable_zero_copy_cache_load() && ib.get_engine().can_use_host_usm_zero_copy() && !_config.get_enable_weightless() &&
         ib.is_tensor_aligned(ov::util::min_page_alignment)) {
         host_buffer_base_ptr =
             ib.get_engine().create_hostbuffer(ib.get_tensor(),
