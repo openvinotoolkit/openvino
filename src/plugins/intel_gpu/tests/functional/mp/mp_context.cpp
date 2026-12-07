@@ -172,4 +172,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_MP,
                                             ::testing::Values(2u)),
                          GPUMPContextTest::get_test_case_name);
 
+#ifndef OV_GPU_WITH_ZE_RT
+// Only the Level Zero runtime has collectives: another one names the backend and why it cannot run it.
+TEST(GPUMPSupportTest, ExplainsThatItsRuntimeHasNoCollectives) {
+    ov::Core core;
+    const std::string gpu = ov::test::utils::DEVICE_GPU;
+    const ov::AnyMap group{{ov::mp::internal::device_group.name(), std::vector<std::string>{gpu + ".0", gpu + ".1"}}};
+    EXPECT_TRUE(core.get_property(gpu, ov::mp::internal::communication_backends.name(), group).as<std::vector<std::string>>().empty());
+    EXPECT_THAT(core.get_property(gpu, ov::mp::internal::communication_support.name(), group).as<std::string>(),
+                HasSubstr("communication backend L0_P2P needs the Level Zero runtime"));
+}
+#endif
+
 }  // namespace

@@ -8,11 +8,13 @@
 #pragma once
 
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/mp/properties.hpp"
 
 namespace ov::mp::tp::tests {
@@ -46,10 +48,25 @@ inline const std::string& rank_device(size_t rank) {
 
 /// Why `count` ranks cannot run here; empty if they can.
 inline std::string missing_rank_devices(size_t count) {
-    if (rank_devices().size() >= count)
-        return {};
-    return "need " + std::to_string(count) + " " + rank_device_type() + " devices, found " +
-           std::to_string(rank_devices().size());
+    if (rank_devices().size() < count)
+        return "need " + std::to_string(count) + " " + rank_device_type() + " devices, found " +
+               std::to_string(rank_devices().size());
+    // The device plugin may have no collectives at all, e.g. GPU on the OpenCL runtime.
+    static std::map<size_t, std::string> unserved;
+    const auto [it, inserted] = unserved.try_emplace(count);
+    if (inserted) {
+        const std::vector<std::string> group(rank_devices().begin(), rank_devices().begin() + count);
+        try {
+            it->second = ov::Core{}
+                             .get_property(rank_device_type(),
+                                           ov::mp::internal::communication_support.name(),
+                                           {{ov::mp::internal::device_group.name(), group}})
+                             .as<std::string>();
+        } catch (const std::exception& e) {
+            it->second = e.what();
+        }
+    }
+    return it->second;
 }
 
 /// The MP device name for `world_size` ranks on the first rank devices.

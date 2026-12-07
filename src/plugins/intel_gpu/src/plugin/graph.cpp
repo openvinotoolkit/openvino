@@ -365,6 +365,11 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
         OPENVINO_ASSERT(shape.rank().is_static() && shape.size() >= 2 && input.get_element_type().is_static(),
                         "[GPU][MP] paged-attention cache input ", input.get_any_name(), " is not settled: ", shape, " ",
                         input.get_element_type());
+        // Static only when the paged-attention op carries its head counts and sizes as runtime info.
+        const bool static_block = std::all_of(shape.begin() + 1, shape.end(), [](const ov::Dimension& d) {
+            return d.is_static();
+        });
+        OPENVINO_ASSERT(static_block, "[GPU][MP] paged-attention cache input ", input.get_any_name(), " has a dynamic dimension within a block: ", shape);
         size_t block_elements = 1;
         for (size_t d = 1; d < shape.size(); ++d)
             block_elements *= static_cast<size_t>(shape[d].get_length());

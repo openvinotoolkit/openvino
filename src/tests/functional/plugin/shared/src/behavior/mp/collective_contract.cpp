@@ -120,6 +120,9 @@ void MPCollectiveContractTest::SetUp() {
         GTEST_SKIP() << "need " << m_world_size << " " << m_device_type << " devices, found " << ids.size();
     for (uint32_t rank = 0; rank < m_world_size; ++rank)
         m_devices.push_back(m_device_type + "." + ids[rank]);
+    // The contract is for a plugin with collectives; one without says why.
+    if (const auto reason = support(m_devices, ov::mp::auto_backend); !reason.empty())
+        GTEST_SKIP() << reason;
 }
 
 uint32_t MPCollectiveContractTest::ranks() const {

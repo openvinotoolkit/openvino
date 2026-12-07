@@ -2,19 +2,23 @@
 
 ## Build
 
-The plugin is **off** by default, and it needs the intel_gpu plugin built on
-the Level Zero runtime rather than the default OpenCL one:
+The plugin is built by default (`ENABLE_MP=ON`) and does not depend on a GPU
+runtime. Its collectives, though, exist only in intel_gpu built on the Level
+Zero runtime rather than the default OpenCL one:
 
 ```bash
 cd openvino/build
-cmake -DENABLE_MP=ON -DGPU_RT_TYPE=L0 ..
-make -j$(nproc) openvino_mp_plugin
+cmake -DGPU_RT_TYPE=L0 ..
+make -j$(nproc) openvino_mp_plugin openvino_intel_gpu_plugin
 ```
 
-`GPU_RT_TYPE` defaults to `OCL`, so leaving it out fails configuration outright.
-`L0` is an alias for `ZE`; both work and are normalized to `ZE`. `COMBINED`
-works too: the MP code is built into its Level Zero twin only, and the OpenCL
-twin refuses an MP context.
+`GPU_RT_TYPE` defaults to `OCL`: such a build has the `MP` device too, but the
+GPU plugin reports no communication backend, and compiling for `MP` fails with
+its reason (`communication backend L0_P2P needs the Level Zero runtime
+(GPU_RT_TYPE=ZE), this GPU plugin runs on OpenCL; communication backends
+available for GPU.0,GPU.1: none`). `L0` is an alias for `ZE`; both work and are
+normalized to `ZE`. `COMBINED` works too: the MP code is built into its Level
+Zero twin only, and the OpenCL twin refuses the same way.
 
 intel_gpu compiles its MP code only with `ENABLE_MP`: the collective primitives and
 the group infrastructure under `src/runtime/ze/mp/` (`ENABLE_MP` is defined for every
@@ -410,8 +414,10 @@ start at all:
   Level Zero and OpenCL directly; `TPCollectivesTest` is in it only in a
   build with `ENABLE_MP` on the Level Zero runtime.
 - `ov_mp_func_tests` goes through `ov::Core` and needs `openvino_mp_plugin`
-  and the rank devices' plugin present and registered.
-- `ov_gpu_func_tests` has the MP suites only in a build with `ENABLE_MP`.
+  and the rank devices' plugin present and registered. Its suites skip with the
+  device plugin's reason when it has no collectives (intel_gpu on OpenCL).
+- `ov_gpu_func_tests` has the MP suites only in a build with `ENABLE_MP`; on
+  the OpenCL runtime they skip, and one test checks the plugin's reason.
 
 ## Level Zero Pitfalls
 

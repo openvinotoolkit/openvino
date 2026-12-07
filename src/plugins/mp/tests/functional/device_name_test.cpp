@@ -118,6 +118,25 @@ TEST(MPDeviceNameTest, RejectsAParallelismItDoesNotRun) {
     }
 }
 
+// A device plugin without collectives, e.g. GPU on the OpenCL runtime: refused with its reason before
+// anything is compiled.
+TEST(MPDeviceNameTest, RejectsRankDevicesWithoutCollectives) {
+    if (rank_devices().size() < 2)
+        GTEST_SKIP() << "need 2 " << rank_device_type() << " devices, found " << rank_devices().size();
+    ov::Core core;
+    const std::vector<std::string> devices{rank_device(0), rank_device(1)};
+    const auto reason = core.get_property(rank_device_type(),
+                                          ov::mp::internal::communication_support.name(),
+                                          {{ov::mp::internal::device_group.name(), devices}})
+                            .as<std::string>();
+    if (reason.empty())
+        GTEST_SKIP() << "the " << rank_device_type() << " plugin has collectives for " << mp_device(2);
+    OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}), mp_device(2), tensor_parallel()),
+                    ov::Exception,
+                    HasSubstr("[MP] " + reason + "; communication backends available for " + devices[0] + "," +
+                              devices[1] + ": none"));
+}
+
 TEST(MPDeviceNameTest, RejectsAnUnknownParallelism) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
