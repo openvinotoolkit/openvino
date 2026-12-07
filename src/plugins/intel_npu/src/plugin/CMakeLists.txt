@@ -33,6 +33,7 @@ target_link_libraries(${TARGET_NAME}
         openvino_npu_common
         openvino_npu_compiler_adapter
         openvino_npu_level_zero_backend
+        openvino::intel_npu_vm_runtime
 )
 
 if(NOT BUILD_SHARED_LIBS)
@@ -63,6 +64,3 @@ cross_compiled_file(${TARGET_NAME}
 
 ov_add_api_validator_post_build_step(TARGET ${NPU_PLUGIN_TARGET})
 
-if(BUILD_SHARED_LIBS)
-    add_dependencies(${TARGET_NAME} openvino_intel_npu_vm_runtime)
-endif()

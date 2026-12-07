@@ -74,11 +74,12 @@ public:
     virtual ~IGraph() = default;
 
     virtual const NetworkMetadata& get_metadata() const;
-    // Returns the underlying native handle. Concrete graphs return different handle types:
-    //   Graph        -> ze_graph_handle_t
-    //   DynamicGraph -> npu_vm_runtime_handle_t
-    // Callers must static_cast the result to the type matching the concrete graph implementation.
+    // Returns the underlying native graph handle where one exists (for example, ze_graph_handle_t).
     virtual void* get_handle() const;
+
+    // Returns a shared, type-erased implementation handle for graph backends that are not represented by a native
+    // driver graph handle. DynamicGraph uses this to share its VM Runtime object with the execution pipeline.
+    virtual std::shared_ptr<void> get_shared_handle() const;
 
     // Returns the concrete kind of this graph. Derived classes override to identify themselves.
     virtual GraphKind get_kind() const;

@@ -209,7 +209,7 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
     // MemRef packing is done inside the pipeline layer.
     predictedShapes.clear();
 
-    if (_graph->get_handle() != nullptr && _isTensorChanged) {
+    if (_graph->get_shared_handle() != nullptr && _isTensorChanged) {
         std::vector<std::shared_ptr<ov::ITensor>> inputTensors(_metadata.inputs.size());
         std::vector<std::shared_ptr<ov::ITensor>> outputTensors(_metadata.outputs.size());
 

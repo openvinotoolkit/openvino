@@ -54,6 +54,10 @@ void* IGraph::get_handle() const {
     OPENVINO_THROW("get_handle not implemented");
 }
 
+std::shared_ptr<void> IGraph::get_shared_handle() const {
+    return {};
+}
+
 GraphKind IGraph::get_kind() const {
     return GraphKind::Weightful;
 }
