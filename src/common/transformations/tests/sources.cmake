@@ -118,6 +118,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/reduce_merge.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/reduce_reshape_fusion_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/relu_fake_quantize_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/remove_concat_slice_after_loop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/remove_concat_zero_dim_input_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/remove_multi_subgraph_op_dangling_params_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/reshape_prelu_test.cpp

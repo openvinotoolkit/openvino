@@ -62,25 +62,11 @@ TEST_F(TransformationTestsF, SelectiveSSMFusion_FuseLoop) {
     manager.register_pass<ov::pass::SelectiveSSMFusion>();
 }
 
-TEST_F(TransformationTestsF, SelectiveSSMFusion_FuseLoopWithPostLoopReshape) {
-    model = build_looped_ssm(/*num_heads=*/4,
-                             /*num_groups=*/2,
-                             /*head_dim=*/8,
-                             /*state_size=*/16,
-                             /*with_post_loop=*/true);
-    model_ref = build_fused_ssm(/*num_heads=*/4, /*num_groups=*/2, /*head_dim=*/8, /*state_size=*/16);
-    manager.register_pass<ov::pass::SelectiveSSMFusion>();
-    // Removing the post-loop reshape reconnects the original Result to a different producer,
-    // so its friendly name differs from the reference.
-    disable_result_friendly_names_check();
-}
-
 TEST_F(TransformationTestsF, SelectiveSSMFusion_DoesNotFuseOnBrokenBody) {
     model = build_looped_ssm(/*num_heads=*/4,
                              /*num_groups=*/2,
                              /*head_dim=*/8,
                              /*state_size=*/16,
-                             /*with_post_loop=*/false,
                              /*break_body=*/true);
     manager.register_pass<ov::pass::SelectiveSSMFusion>();
 }

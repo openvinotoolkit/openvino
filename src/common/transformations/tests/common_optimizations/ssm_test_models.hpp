@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <climits>
 #include <memory>
 #include <vector>
 
@@ -12,7 +11,6 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
-#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
@@ -21,13 +19,11 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/read_value.hpp"
-#include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/shape_of.hpp"
-#include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tile.hpp"
@@ -75,14 +71,12 @@ inline RecurrentStateSource make_recurrent_state_source(const ov::PartialShape& 
 // The default builds a realistic Gather(ReadValue(state_var)) recurrent state (paged-convertible); with
 // plain_parameter_state the state is a bare Parameter so the fused SelectiveSSM is not paged-convertible.
 //
-// \param with_post_loop appends the flatten/Concat/Slice/Reshape round-trip seen in real models.
 // \param break_body replaces the state `Add` with `Subtract` so the body no longer matches the SSM recurrence.
 // \param plain_parameter_state feeds the recurrent state from a bare Parameter instead of Gather(ReadValue).
 inline std::shared_ptr<ov::Model> build_looped_ssm(int32_t num_heads,
                                                    int32_t num_groups,
                                                    int32_t head_dim,
                                                    int32_t state_size,
-                                                   bool with_post_loop = false,
                                                    bool break_body = false,
                                                    bool plain_parameter_state = false) {
     using namespace ov::op;
@@ -190,41 +184,16 @@ inline std::shared_ptr<ov::Model> build_looped_ssm(int32_t num_heads,
     auto output = loop->get_iter_value(core_out_new, -1);  // Loop output(0)
     auto state_out = loop->get_iter_value(state_new, -1);  // Loop output(1)
 
-    ov::Output<ov::Node> final_output = output;
-    ov::Output<ov::Node> final_state = state_out;
-
-    if (with_post_loop) {
-        auto reshape_m1 = v0::Constant::create(ov::element::i64, {1}, {-1});
-        auto flat_out = std::make_shared<v1::Reshape>(output, reshape_m1, false);
-        auto flat_state = std::make_shared<v1::Reshape>(state_out, reshape_m1, false);
-        auto packed = std::make_shared<v0::Concat>(ov::OutputVector{flat_out, flat_state}, 0);
-
-        auto out_shape = std::make_shared<v3::ShapeOf>(core_init);
-        auto state_ref_shape = std::make_shared<v3::ShapeOf>(h0);
-        auto reduce_axis0 = v0::Constant::create(ov::element::i64, {1}, {0});
-        auto out_numel = std::make_shared<v1::ReduceProd>(out_shape, reduce_axis0, true);
-
-        auto s_start = v0::Constant::create(ov::element::i64, {1}, {0});
-        auto s_step = v0::Constant::create(ov::element::i64, {1}, {1});
-        auto s_axis = v0::Constant::create(ov::element::i64, {1}, {0});
-        auto s_end_inf = v0::Constant::create(ov::element::i64, {1}, {LLONG_MAX});
-
-        auto out_slice = std::make_shared<v8::Slice>(packed, s_start, out_numel, s_step, s_axis);
-        auto state_slice = std::make_shared<v8::Slice>(packed, out_numel, s_end_inf, s_step, s_axis);
-        final_output = std::make_shared<v1::Reshape>(out_slice, out_shape, false);
-        final_state = std::make_shared<v1::Reshape>(state_slice, state_ref_shape, false);
-    }
-
     ov::ParameterVector params{dt, B, x, C};
     params.insert(params.end(), state_src.params.begin(), state_src.params.end());
 
     if (plain_parameter_state) {
-        return std::make_shared<ov::Model>(ov::OutputVector{final_output, final_state}, params);
+        return std::make_shared<ov::Model>(ov::OutputVector{output, state_out}, params);
     }
 
     // Realistic stateful form: the recurrent state is written back through Assign(state_var).
-    auto assign = std::make_shared<v6::Assign>(final_state, state_src.variable);
-    auto result = std::make_shared<v0::Result>(final_output);
+    auto assign = std::make_shared<v6::Assign>(state_out, state_src.variable);
+    auto result = std::make_shared<v0::Result>(output);
     return std::make_shared<ov::Model>(ov::ResultVector{result},
                                        ov::SinkVector{assign},
                                        params,

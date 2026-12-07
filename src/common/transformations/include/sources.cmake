@@ -136,6 +136,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/reduce_merge.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/reduce_reshape_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/relu_fake_quantize_fusion.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/remove_concat_slice_after_loop.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/remove_concat_zero_dim_input.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/remove_filtering_boxes_by_size.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/remove_multi_subgraph_op_dangling_params.hpp
