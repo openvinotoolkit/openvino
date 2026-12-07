@@ -357,4 +357,11 @@ std::filesystem::path to_fs_path(const StringPathVariant& param);
  */
 FileHandle open_ro_file(const std::filesystem::path& path);
 
+/**
+ * @brief Checks whether a file handle is open in this process
+ * @param handle file handle
+ * @return true if the handle is open
+ */
+bool is_file_handle_open(FileHandle handle);
+
 }  // namespace ov::test::utils

@@ -2245,6 +2245,9 @@ public:
         if (kv_cache_precision != ov::element::dynamic) {
             config.set_property(ov::hint::kv_cache_precision(kv_cache_precision));
         }
+        if (p.disable_sdpa_micro) {
+            config.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+        }
         cldnn::network::ptr network = tests::get_network(tests::get_test_engine(), topology, config, tests::get_test_stream_ptr(), false);
         network->set_input_data("query", query_mem);
         network->set_input_data("key", key_mem);
@@ -2374,14 +2377,21 @@ public:
             mismatch_count = stats.mismatch_count;
 
             // Print detailed statistics on failure
-            if (mismatch_count > int(data_output_mem->count() * 0.04)) {
+            if (stats.actual_nan_count > 0 || stats.actual_inf_count > 0 || stats.expected_nan_count > 0 || stats.expected_inf_count > 0 ||
+                mismatch_count > int(data_output_mem->count() * 0.04)) {
                 print_xattention_error_details(stats, mem_ptr.data(), std::get<0>(ref_data), num_heads, head_size, tolerance);
             }
+            ASSERT_EQ(stats.actual_nan_count + stats.actual_inf_count, 0)
+                << "Non-finite output detected (NaN=" << stats.actual_nan_count << ", Inf=" << stats.actual_inf_count << ")";
+            ASSERT_EQ(stats.expected_nan_count + stats.expected_inf_count, 0)
+                << "Non-finite reference detected (NaN=" << stats.expected_nan_count << ", Inf=" << stats.expected_inf_count << ")";
 #else
             // Simple counting when verbose debug is disabled
             for (size_t i = 0; i < data_output_mem->count(); i++) {
                 float actual = static_cast<float>(mem_ptr[i]);
                 float expected = static_cast<float>(std::get<0>(ref_data)[i]);
+                ASSERT_TRUE(std::isfinite(actual)) << "Non-finite output at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
+                ASSERT_TRUE(std::isfinite(expected)) << "Non-finite reference at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
                 float error = std::fabs(actual - expected);
                 if (error > tolerance) {
                     mismatch_count++;
@@ -2397,7 +2407,12 @@ public:
             cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> mem_ptr(scores_output_mem, tests::get_test_stream());
             int mismatch_count = 0;
             for (size_t i = 0; i < scores_output_mem->count(); i++) {
-                if (std::fabs(static_cast<float>(mem_ptr[i]) - static_cast<float>(std::get<1>(ref_data)[i])) > tolerance) {
+                float actual = static_cast<float>(mem_ptr[i]);
+                float expected = static_cast<float>(std::get<1>(ref_data)[i]);
+                ASSERT_TRUE(std::isfinite(actual)) << "Non-finite score output at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
+                ASSERT_TRUE(std::isfinite(expected)) << "Non-finite score reference at index=" << i << " (actual=" << actual << ", expected=" << expected
+                                                     << ")";
+                if (std::fabs(actual - expected) > tolerance) {
                     mismatch_count++;
                 }
             }
@@ -2816,14 +2831,16 @@ private:
                 stats.large_error_count++;
             }
 
-            if (error > tolerance) {
+            if (!std::isfinite(actual) || !std::isfinite(expected) || error > tolerance) {
                 if (!stats.found_first) {
                     stats.first_mismatch_idx = i;
                     stats.first_mismatch_actual = actual;
                     stats.first_mismatch_expected = expected;
                     stats.found_first = true;
                 }
-                stats.avg_mismatch_error += error;
+                if (std::isfinite(error)) {
+                    stats.avg_mismatch_error += error;
+                }
                 stats.mismatch_count++;
             }
         }
@@ -3064,6 +3081,8 @@ struct paged_attention_test_params {
     std::optional<std::vector<ov::float16>> sink_values = std::nullopt;
     // When true, forces could_use_flashattn_v2(true) to guarantee the FA_V2 kernel path.
     bool force_flashattn_v2 = false;
+    // When true, disables micro SDPA (GPU_ENABLE_SDPA_MICRO=false) so the OCL kernels run.
+    bool disable_sdpa_micro = false;
 
     // Replaces generated Key inputs with zeros and validates BY_CHANNEL cache scales.
     bool zero_key_data = false;
