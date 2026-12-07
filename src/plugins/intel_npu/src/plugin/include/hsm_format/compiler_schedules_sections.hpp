@@ -8,6 +8,7 @@
 
 #include "hsm_format/isection.hpp"
 #include "intel_npu/common/igraph.hpp"
+#include "intel_npu/utils/logger/logger.hpp"
 #include "openvino/runtime/properties.hpp"
 
 namespace intel_npu {

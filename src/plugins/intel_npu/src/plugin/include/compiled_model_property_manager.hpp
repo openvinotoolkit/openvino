@@ -27,7 +27,7 @@ public:
                                  const ov::AnyMap& properties,
                                  const std::shared_ptr<IDevice>& device,
                                  const std::shared_ptr<IGraph>& graph,
-                                 const HSMSectionsRegistry& HSMSectionsRegistry,
+                                 const HSMSectionsRegistry& hsmSectionsRegistry,
                                  Logger& logger);
 
     void setProperty(const ov::AnyMap& properties);
@@ -42,7 +42,7 @@ private:
 
     const std::shared_ptr<IDevice> _device;
     std::shared_ptr<IGraph> _graph;
-    std::reference_wrapper<const HSMSectionsRegistry> _HSMSectionsRegistry;
+    std::reference_wrapper<const HSMSectionsRegistry> _hsmSectionsRegistry;
     Logger& _logger;
 
     mutable std::mutex _mutex;
@@ -52,6 +52,6 @@ private:
  * @brief Sets the encryption callbacks used by the compiler schedule sections to the values found in the config. The
  * @ref EncryptedSchedulesFlagSection within the registry is also updated accordingly.
  */
-void sync_encryption_callbacks(HSMSectionsRegistry& HSMSectionsRegistry, const Config& config);
+void sync_encryption_callbacks(HSMSectionsRegistry& hsmSectionsRegistry, const Config& config);
 
 }  // namespace intel_npu

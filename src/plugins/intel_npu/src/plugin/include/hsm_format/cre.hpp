@@ -45,7 +45,7 @@ struct RuntimeRequirementsEvaluationResult {
 enum class CRESpecialTokenCode { AND, OR, NOT, OPEN, CLOSE };
 
 /**
- * @brief All tokens that are not operands (section types and IDs). This set is made of operators and parrenthesis.
+ * @brief All tokens that are not operands (section types and IDs). This set is made of operators and parenthesis.
  */
 class CRESpecialToken final : public CREToken {
 public:
@@ -168,7 +168,7 @@ public:
     static inline const CRESpecialToken CLOSE = *CLOSE_PTR;
 
 private:
-    enum class Delimiter { PARRENTHESIS, SIZE };
+    enum class Delimiter { PARENTHESIS, SIZE };
 
     /**
      * @brief Checks if the given expression forms a valid CRE.

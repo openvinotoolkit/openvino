@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hsm_format/isection.hpp"
+#include "intel_npu/utils/logger/logger.hpp"
 
 namespace intel_npu {
 

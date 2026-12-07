@@ -484,7 +484,7 @@ bool CRE::end_condition(const std::vector<std::shared_ptr<CREToken>>::const_iter
                         const std::vector<std::shared_ptr<CREToken>>::const_iterator& expression_end,
                         const Delimiter end_delimiter) const {
     switch (end_delimiter) {
-    case Delimiter::PARRENTHESIS: {
+    case Delimiter::PARENTHESIS: {
         CRE_ASSERT(expression_iterator != expression_end, CRE_UNEXPECTED_END_MESSAGE);
         return is_close_special_token(*expression_iterator);
     }
@@ -527,7 +527,7 @@ ov::CompatibilityCheck CRE::evaluate(
 
         CRE_ASSERT(!is_section_id(*expression_iterator), "Unexpected section ID token");
         CRE_ASSERT(!is_close_special_token(*expression_iterator),
-                   "Found a closed parrenthesis without any matching open token");
+                   "Found a closed parenthesis without any matching open token");
 
         at_least_one_iteration = true;
 
@@ -597,7 +597,7 @@ ov::CompatibilityCheck CRE::evaluate(
             negate = !negate;
             break;
         case CRESpecialTokenCode::OPEN:
-            CRE_ASSERT(!expect_binary_operator, "An open parrenthesis was found when a binary operator was expected");
+            CRE_ASSERT(!expect_binary_operator, "An open parenthesis was found when a binary operator was expected");
             // A subexpression is also an operand, and it should be followed by an operator before another operand
             expect_binary_operator = true;
 
@@ -610,12 +610,12 @@ ov::CompatibilityCheck CRE::evaluate(
                                             section_instance_evaluators,
                                             type_evaluation_results,
                                             instance_evaluation_results,
-                                            Delimiter::PARRENTHESIS,
+                                            Delimiter::PARENTHESIS,
                                             skip_all_evaluations || skip_next_evaluation,
                                             force_all_evaluations,
                                             current_depth + 1);
             CRE_ASSERT(is_close_special_token(*expression_iterator),
-                       "Expected a closed parrenthesis token during CRE evaluation. Received: ",
+                       "Expected a closed parenthesis token during CRE evaluation. Received: ",
                        *expression_iterator);
 
             subexpression_result = negate ? not_function(subexpression_result) : subexpression_result;

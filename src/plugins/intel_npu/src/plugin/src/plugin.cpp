@@ -498,7 +498,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         OPENVINO_THROW("NPU plugin: got an unexpected exception from compiler");
     }
 
-    HSMSectionsRegistry HSMSectionsRegistry;
+    HSMSectionsRegistry hsmSectionsRegistry;
     std::optional<int64_t> batch = std::nullopt;
     if (originalBatch.has_value() && successfullyDebatched) {
         batch = originalBatch.value().is_static() ? originalBatch.value().get_length() : utils::DYNAMIC_BATCH_SIZE;
@@ -507,7 +507,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             graph->set_batch_size(batch.value());
         }
 
-        HSMSectionsRegistry.register_section(std::make_shared<BatchSizeSection>(batch.value()));
+        hsmSectionsRegistry.register_section(std::make_shared<BatchSizeSection>(batch.value()));
     }
 
     if (localConfig.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
@@ -517,7 +517,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                         "will be disabled.");
     }
 
-    HSMSectionsRegistry.register_section(std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
+    hsmSectionsRegistry.register_section(std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
 
     std::shared_ptr<ov::ICompiledModel> compiledModel;
     try {
@@ -525,7 +525,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                                                         shared_from_this(),
                                                         device,
                                                         graph,
-                                                        std::move(HSMSectionsRegistry),
+                                                        std::move(hsmSectionsRegistry),
                                                         localConfig,
                                                         unknownProperties);
     } catch (const std::exception& ex) {

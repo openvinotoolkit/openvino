@@ -27,7 +27,7 @@ public:
      * @param plugin Pointer towards the NPU plugin instance
      * @param device Backend specific object through which inference requests can be created
      * @param graph Object holding the graph handle along with distinct fields for metadata
-     * @param HSMSectionsRegistry Contains the information required to export the compiled model and provides the API
+     * @param hsmSectionsRegistry Contains the information required to export the compiled model and provides the API
      * to do so
      * @param config Custom configuration object
      */
@@ -35,7 +35,7 @@ public:
                   const std::shared_ptr<const ov::IPlugin>& plugin,
                   const std::shared_ptr<IDevice>& device,
                   const std::shared_ptr<IGraph>& graph,
-                  HSMSectionsRegistry&& HSMSectionsRegistry,
+                  HSMSectionsRegistry hsmSectionsRegistry,
                   const Config& config,
                   const ov::AnyMap& properties);
 
@@ -75,7 +75,7 @@ private:
     /**
      * @brief Contains the information required to export the compiled model and provides the API to do so
      */
-    HSMSectionsRegistry _HSMSectionsRegistry;
+    HSMSectionsRegistry _hsmSectionsRegistry;
 
     std::unique_ptr<CompiledModelPropertyManager> _propertiesManager;
 

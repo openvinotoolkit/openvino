@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hsm_format/isection.hpp"
+#include "intel_npu/utils/logger/logger.hpp"
 #include "openvino/core/layout.hpp"
 
 namespace intel_npu {

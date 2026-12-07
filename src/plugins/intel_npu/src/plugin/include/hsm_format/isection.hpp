@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <iostream>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -12,14 +11,10 @@
 #include "hsm_format/cre_token.hpp"
 #include "hsm_format/section_id.hpp"
 #include "hsm_format/section_type.hpp"
-#include "intel_npu/utils/logger/logger.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "openvino/runtime/hsm_writer.hpp"
-#include "openvino/util/memory.hpp"
 
 namespace intel_npu {
-
-// Consider moving the secion files in dedicated directories
 
 /**
  * @brief Converts the given section type and ID pair to a string.
@@ -60,7 +55,7 @@ public:
 
     /**
      * @see @ref ov::runtime::hsm::ManifestEntry
-     * @note Sections that have payloads <= 24 bytes are best markes as inline
+     * @note Sections that have payloads <= 24 bytes are best marked as inline
      * @note Inline sections should override "ov::util::MemoryView encode()". Pointer ones should override
      * "void encode(const ov::runtime::hsm::SectionSink& sink)".
      */
@@ -83,7 +78,7 @@ public:
     /**
      * @brief Get the compatibility requirements subexpression corresponding to the current section.
      * @details The base implementation doesn't return any requirements. If there are any compatibility requirements,
-     * these would typically be <section type> (e.g. ELF_INIT_SCHEDULE) or <section type> + <section ID> (e.g.
+     * these would typically be <section type> (e.g. ELF_INIT_SCHEDULES) or <section type> + <section ID> (e.g.
      * ELF_INIT_SCHEDULE_1). This method can be overriden as required.
      *
      * More complex expressions, that take into account some other registered sections can also be returned. For

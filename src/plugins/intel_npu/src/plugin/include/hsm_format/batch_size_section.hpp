@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hsm_format/isection.hpp"
+#include "intel_npu/utils/logger/logger.hpp"
 
 namespace intel_npu {
 
@@ -19,7 +20,7 @@ public:
     BatchSizeSection(const int64_t batch_size);
 
     /**
-     * @brief Returns its own section type as CRE token. A plugin importer has to known how to hanlde plugin batching if
+     * @brief Returns its own section type as CRE token. A plugin importer has to known how to handle plugin batching if
      * this section exists within the blob.
      */
     std::vector<std::shared_ptr<CREToken>> get_cre_tokens(

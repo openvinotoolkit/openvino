@@ -37,8 +37,8 @@ ov::CompatibilityCheck CompilerScheduleInstanceEvaluator::evaluate(std::string_v
         runtime_requirements = runtime_requirements.substr(1, runtime_requirements.size() - 2);
     }
     if (runtime_requirements.empty()) {
-        // Older software versions do not have this compatibility string feature. In such cases, we may reveive an
-        // emptry string, which we cannot evaluate.
+        // Older software versions do not have this compatibility string feature. In such cases, we may receive an
+        // empty string, which we cannot evaluate.
         return ov::CompatibilityCheck::NOT_APPLICABLE;
     }
 

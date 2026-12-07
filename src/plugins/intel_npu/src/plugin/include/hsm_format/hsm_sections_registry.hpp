@@ -23,8 +23,8 @@ namespace intel_npu {
  * valuable during the "import_model" flow.
  *
  * The runtime requirements reflect the requirements of all sections registered so far in the current object. Due to its
- * volatiliy, a runtime requirements section is never registered in any registry instance. Instead, the requirements can
- * be generated prior to blob writing by using the corresponding method provided in this class.
+ * volatility, a runtime requirements section is never registered in any registry instance. Instead, the requirements
+ * can be generated prior to blob writing by using the corresponding method provided in this class.
  */
 class HSMSectionsRegistry final {
 public:
@@ -42,7 +42,7 @@ public:
      * @note If an ID is provided, then the next available unique ID is set to the max(current ID, provided ID + 1).
      * Using the maximum ID we're aware of should help avoid using the same ID twice for the same blob.
      * @return The instance ID of the section. This number corresponds to the order within the writing queue and it is
-     * used to distringuish between sections of the same type. This number is unique only among sections of the same
+     * used to distinguish between sections of the same type. This number is unique only among sections of the same
      * type.
      */
     SectionID register_section(const std::shared_ptr<ISection>& section,
@@ -94,7 +94,7 @@ public:
      * @brief Builds the runtime requirements (CRE + individual "compatibility substrings") based on the sections
      * registered so far.
      * @details The CRE is built by calling @ref ISection::get_cre_tokens on all registered sections and concatenating
-     * the result. The section requirement are procured via @ref ISection::get_individual_runtime_requirements .
+     * the result. The section requirements are procured via @ref ISection::get_individual_runtime_requirements .
      * @note The returned section is not registered within this class since the section is dynamically generated based
      * on the current contents of the registry. Future calls to this function may yield different runtime requirements.
      * Despite this, a section ID is set to this section. We are assuming the user of this function may want to write

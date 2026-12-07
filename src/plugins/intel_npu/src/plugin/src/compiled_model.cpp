@@ -27,10 +27,10 @@ namespace {
 
 using namespace intel_npu;
 
-bool blob_contains_only_main_schedule(const HSMSectionsRegistry& HSMSectionsRegistry) {
-    return (HSMSectionsRegistry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) == 1) &&
-           !HSMSectionsRegistry.count_sections_of_type(SectionTypeCode::ELF_INIT_SCHEDULES) &&
-           !HSMSectionsRegistry.count_sections_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+bool blob_contains_only_main_schedule(const HSMSectionsRegistry& hsmSectionsRegistry) {
+    return (hsmSectionsRegistry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) == 1) &&
+           !hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES) &&
+           !hsmSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
 }
 
 }  // namespace
@@ -41,19 +41,19 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
                              const std::shared_ptr<IDevice>& device,
                              const std::shared_ptr<IGraph>& graph,
-                             HSMSectionsRegistry&& HSMSectionsRegistry,
+                             HSMSectionsRegistry hsmSectionsRegistry,
                              const Config& config,
                              const ov::AnyMap& properties)
     : ICompiledModel(model, plugin, nullptr, nullptr),
       _logger("CompiledModel", config.get<LOG_LEVEL>()),
       _device(device),
       _graph(graph),
-      _HSMSectionsRegistry(std::move(HSMSectionsRegistry)),
+      _hsmSectionsRegistry(std::move(hsmSectionsRegistry)),
       _propertiesManager(std::make_unique<CompiledModelPropertyManager>(config,
                                                                         properties,
                                                                         _device,
                                                                         _graph,
-                                                                        _HSMSectionsRegistry,
+                                                                        _hsmSectionsRegistry,
                                                                         _logger)) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::CompiledModel");
 
@@ -61,7 +61,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
     _logger.info("The current compiled model is a %s one", to_string(_graph->get_kind()));
 
     // Register the compiler schedules and IO layouts sections if not already present
-    if (!_HSMSectionsRegistry.has_section_of_type(SectionTypeCode::IO_LAYOUTS)) {
+    if (!_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::IO_LAYOUTS)) {
         std::vector<ov::Layout> inputLayouts;
         std::vector<ov::Layout> outputLayouts;
 
@@ -74,21 +74,21 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                 std::dynamic_pointer_cast<const ov::op::v0::Result>(nodeOutput.get_node_shared_ptr())->get_layout());
         }
 
-        _HSMSectionsRegistry.register_section(
+        _hsmSectionsRegistry.register_section(
             std::make_shared<IOLayoutsSection>(std::move(inputLayouts), std::move(outputLayouts)));
     }
 
-    if (!_HSMSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) &&
-        !_HSMSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE)) {
+    if (!_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) &&
+        !_hsmSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE)) {
         switch (graph->get_kind()) {
         case GraphKind::Weightless:
-            _HSMSectionsRegistry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
+            _hsmSectionsRegistry.register_section(std::make_shared<ELFInitSchedulesSection>(graph));
             [[fallthrough]];
         case GraphKind::Weightful:
-            _HSMSectionsRegistry.register_section(std::make_shared<ELFMainScheduleSection>(graph));
+            _hsmSectionsRegistry.register_section(std::make_shared<ELFMainScheduleSection>(graph));
             break;
         case GraphKind::Dynamic:
-            _HSMSectionsRegistry.register_section(std::make_shared<DynamicScheduleSection>(graph));
+            _hsmSectionsRegistry.register_section(std::make_shared<DynamicScheduleSection>(graph));
             break;
         default:
             OPENVINO_THROW("Unknown GraphKind");
@@ -148,16 +148,16 @@ void CompiledModel::export_model(std::ostream& stream) const {
     const Config config = _propertiesManager->getConfig();
     if (!config.get<EXPORT_RAW_BLOB>()) {
         // Work on a copy to not force mutability and ensure thread safety
-        HSMSectionsRegistry HSMSectionsRegistry = _HSMSectionsRegistry;
+        HSMSectionsRegistry hsmSectionsRegistry = _hsmSectionsRegistry;
         // The values found in the config right before exporting the model are the correct values. Doing this
         // synchronization informs the sections whether or not encryption should happen, and what is the right callback
         // for it.
-        sync_encryption_callbacks(HSMSectionsRegistry, config);
-        hsm::write_to(stream, HSMSectionsRegistry);
+        sync_encryption_callbacks(hsmSectionsRegistry, config);
+        hsm::write_to(stream, hsmSectionsRegistry);
         return;
     }
 
-    if (!blob_contains_only_main_schedule(_HSMSectionsRegistry)) {
+    if (!blob_contains_only_main_schedule(_hsmSectionsRegistry)) {
         OPENVINO_THROW("Received a request to export the compiled model using the raw format, but multiple compiler "
                        "schedules have been found. The raw format supports only a single compiler schedule.");
     }
