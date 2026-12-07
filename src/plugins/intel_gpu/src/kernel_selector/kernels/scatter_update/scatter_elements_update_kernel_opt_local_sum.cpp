@@ -78,7 +78,7 @@ KernelsPriority ScatterElementsUpdateKernelOptLocalSum::GetKernelsPriority(const
 }
 
 CommonDispatchData ScatterElementsUpdateKernelOptLocalSum::SetDefault(const scatter_elements_update_params& params,
-                                                                      bool is_second) const {
+                                                                      bool is_second) {
     CommonDispatchData dispatchData;
     auto in_layout = params.inputs[0].GetLayout();
     auto out_layout = params.outputs[0].GetLayout();
@@ -190,7 +190,7 @@ size_t ScatterElementsUpdateKernelOptLocalSum::GetAccumulatorSize(const DataTens
 }
 
 void ScatterElementsUpdateKernelOptLocalSum::GetUpdateDispatchDataFunc(KernelData& kd) const {
-    kd.update_dispatch_data_func = [this](const Params& params, KernelData& kd) {
+    kd.update_dispatch_data_func = [](const Params& params, KernelData& kd) {
         const auto& prim_params = static_cast<const scatter_elements_update_params&>(params);
         OPENVINO_ASSERT(kd.kernels.size() == kShapeAgnosticKernelCount,
                         "[GPU] Invalid kernels size for scatter_elements_update_opt_local_sum");
@@ -246,7 +246,14 @@ KernelsData ScatterElementsUpdateKernelOptLocalSum::GetKernelsData(const Params&
     for (size_t i = 0; i < kernel_size; i++) {
         const bool is_update =
             shape_agnostic ? (i == kStageUpdateAnchored || i == kStageUpdateFromZero) : (i == 1);
-        const int32_t iter = is_update ? 1 : (i == 0 ? 0 : 2);
+        // Stages run init, update, finalize; a shape-agnostic build holds both update variants
+        // between init and finalize, so it repeats ITER 1 and shifts finalize to the last index.
+        int32_t iter = 2;
+        if (is_update) {
+            iter = 1;
+        } else if (i == 0) {
+            iter = 0;
+        }
         const bool anchor_zero = shape_agnostic ? (i == kStageUpdateFromZero) : AnchorAtZero(output);
 
         auto dispatchData = SetDefault(newParams, /*is_second=*/is_update);

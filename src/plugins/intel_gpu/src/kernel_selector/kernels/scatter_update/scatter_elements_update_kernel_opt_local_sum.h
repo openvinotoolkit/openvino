@@ -22,7 +22,7 @@ public:
     ~ScatterElementsUpdateKernelOptLocalSum() override = default;
 
     JitConstants GetJitConstants(const scatter_elements_update_params& params) const;
-    CommonDispatchData SetDefault(const scatter_elements_update_params& params, bool is_second) const;
+    static CommonDispatchData SetDefault(const scatter_elements_update_params& params, bool is_second);
     KernelsData GetKernelsData(const Params& params) const override;
     ParamsKey GetSupportedKey() const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;

@@ -3,8 +3,10 @@
 //
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <intel_gpu/graph/network.hpp>
 #include <intel_gpu/graph/topology.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
@@ -1008,6 +1010,13 @@ static void expect_opt_local_sum_selected(network& net, const primitive_id& id) 
         << "expected the opt_local_sum kernel to be selected, got: " << impl_name;
 }
 
+// f32 is rejected by the staged kernel's Validate(), so it has to land on `_ref`.
+static void expect_ref_kernel_selected(network& net, const primitive_id& id) {
+    const auto impl_name = net.get_implementation_info(id);
+    ASSERT_EQ(impl_name.rfind("scatter_elements_update_ref", 0), 0u)
+        << "expected the _ref kernel to be selected for f32, got: " << impl_name;
+}
+
 template<typename T>
 struct ScatterElementsUpdateOptParams {
     std::string name;
@@ -1079,13 +1088,8 @@ public:
     }
 };
 
-using scatter_elements_update_gpu_opt_test_f32 = scatter_elements_update_gpu_opt_test<float>;
 using scatter_elements_update_gpu_opt_test_f16 = scatter_elements_update_gpu_opt_test<ov::float16>;
 using scatter_elements_update_gpu_opt_test_i32 = scatter_elements_update_gpu_opt_test<int32_t>;
-
-TEST_P(scatter_elements_update_gpu_opt_test_f32, basic) {
-    test();
-}
 
 TEST_P(scatter_elements_update_gpu_opt_test_f16, basic) {
     test();
@@ -1094,59 +1098,6 @@ TEST_P(scatter_elements_update_gpu_opt_test_f16, basic) {
 TEST_P(scatter_elements_update_gpu_opt_test_i32, basic) {
     test();
 }
-
-INSTANTIATE_TEST_SUITE_P(smoke_scatter_elements_update_gpu_opt_f32,
-                         scatter_elements_update_gpu_opt_test_f32,
-                         ::testing::Values(
-                             // Output past one window. Most updates are a no-op on index 0;
-                             // the seven live ones sit far enough apart to land in different
-                             // windows, so both the staged and the global-fallback path run.
-                             ScatterElementsUpdateOptParams<float>{
-                                 "windowed_and_global_fallback", 0, tensor{20000, 1, 1, 1}, tensor{20000, 1, 1, 1},
-                                 [](std::vector<int32_t>& indices, std::vector<float>& updates) {
-                                     std::vector<double> expected(20000, 0.0);
-                                     for (const int32_t pos : {0, 100, 4095, 4096, 8191, 15000, 19999}) {
-                                         indices[pos] = pos;
-                                         updates[pos] = 1.0f;
-                                         expected[pos] = 1.0;
-                                     }
-                                     return expected;
-                                 },
-                                 0.0},
-                             // f32 accumulates in floating point, so staging reorders the
-                             // additions and the result is not bit-reproducible -- as in
-                             // `_ref`. Agreement within the summation's precision is the bar,
-                             // and eight additions of magnitude < 1 stay well inside 1e-4.
-                             ScatterElementsUpdateOptParams<float>{
-                                 "f32_precision", 0, tensor{20000, 1, 1, 1}, tensor{160000, 1, 1, 1},
-                                 [](std::vector<int32_t>& indices, std::vector<float>& updates) {
-                                     std::mt19937 rng(4242);
-                                     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-                                     std::vector<double> expected(20000, 0.0);
-                                     for (size_t i = 0; i < indices.size(); ++i) {
-                                         indices[i] = static_cast<int32_t>(i % expected.size());
-                                         updates[i] = dist(rng);
-                                         expected[indices[i]] += static_cast<double>(updates[i]);
-                                     }
-                                     return expected;
-                                 },
-                                 1e-4},
-                             // An output that fits inside one window takes the anchor-at-zero
-                             // variant. 512 elements is also inside the range `_ref`'s own
-                             // local-memory path claims.
-                             ScatterElementsUpdateOptParams<float>{
-                                 "small_output_anchor_zero", 0, tensor{512, 1, 1, 1}, tensor{65536, 1, 1, 1},
-                                 [](std::vector<int32_t>& indices, std::vector<float>& updates) {
-                                     std::vector<double> expected(512, 0.0);
-                                     for (size_t i = 0; i < indices.size(); ++i) {
-                                         indices[i] = static_cast<int32_t>(i % expected.size());
-                                         updates[i] = 1.0f;
-                                         expected[indices[i]] += 1.0;
-                                     }
-                                     return expected;
-                                 },
-                                 0.0}),
-                         PrintToStringOptParamName());
 
 INSTANTIATE_TEST_SUITE_P(smoke_scatter_elements_update_gpu_opt_f16,
                          scatter_elements_update_gpu_opt_test_f16,
@@ -1186,7 +1137,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_scatter_elements_update_gpu_opt_f16,
                                  },
                                  // f16's fixed-point accumulation of unit contributions is
                                  // exact, so the tolerance is tight on purpose.
-                                 0.05}),
+0.05},
+                                 // An output that fits inside one window takes the anchor-at-zero variant: every
+                                 // destination is then in range of a window based at 0.
+                                 ScatterElementsUpdateOptParams<ov::float16>{
+                                     "small_output_anchor_zero", 0, tensor{512, 1, 1, 1}, tensor{65536, 1, 1, 1},
+                                     [](std::vector<int32_t>& indices, std::vector<ov::float16>& updates) {
+                                         std::vector<double> expected(512, 0.0);
+                                         for (size_t i = 0; i < indices.size(); ++i) {
+                                             indices[i] = static_cast<int32_t>(i % expected.size());
+                                             updates[i] = ov::float16(1.0f);
+                                             expected[indices[i]] += 1.0;
+                                         }
+                                         return expected;
+                                     },
+                                     0.0}),
                          PrintToStringOptParamName());
 
 INSTANTIATE_TEST_SUITE_P(smoke_scatter_elements_update_gpu_opt_i32,
@@ -1210,14 +1175,16 @@ INSTANTIATE_TEST_SUITE_P(smoke_scatter_elements_update_gpu_opt_i32,
                                  0.0}),
                          PrintToStringOptParamName());
 
-TEST(scatter_elements_update_gpu_fp32, smoke_sum_opt_local_kernel_dynamic) {
+TEST(scatter_elements_update_gpu_fp16, smoke_sum_opt_local_kernel_dynamic) {
     // Two shapes needing different anchor variants through one shape-agnostic compile.
+    // f16 rather than f32: f32 defers to `_ref` now, so only f16 exercises both staged
+    // variants here. Four unit updates per destination decode back to exactly 4.
     auto& engine = get_test_engine();
 
     topology topology;
-    topology.add(input_layout("input", {ov::PartialShape{ov::Dimension(-1)}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("input", {ov::PartialShape{ov::Dimension(-1)}, data_types::f16, format::bfyx}));
     topology.add(input_layout("indices", {ov::PartialShape{ov::Dimension(-1)}, data_types::i32, format::bfyx}));
-    topology.add(input_layout("updates", {ov::PartialShape{ov::Dimension(-1)}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("updates", {ov::PartialShape{ov::Dimension(-1)}, data_types::f16, format::bfyx}));
     topology.add(scatter_elements_update("scatter_elements_update",
                                          input_info("input"),
                                          input_info("indices"),
@@ -1231,17 +1198,17 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_opt_local_kernel_dynamic) {
     // 20000 is past one window; 512 fits inside one.
     for (const int32_t out_len : {20000, 512}) {
         const int32_t n_updates = out_len * 4;
-        auto input1 = engine.allocate_memory({data_types::f32, format::bfyx, tensor{out_len, 1, 1, 1}});
+        auto input1 = engine.allocate_memory({data_types::f16, format::bfyx, tensor{out_len, 1, 1, 1}});
         auto input2 = engine.allocate_memory({data_types::i32, format::bfyx, tensor{n_updates, 1, 1, 1}});
-        auto input3 = engine.allocate_memory({data_types::f32, format::bfyx, tensor{n_updates, 1, 1, 1}});
+        auto input3 = engine.allocate_memory({data_types::f16, format::bfyx, tensor{n_updates, 1, 1, 1}});
 
         std::vector<int32_t> indices(n_updates);
         for (int32_t i = 0; i < n_updates; ++i) {
             indices[i] = i % out_len;
         }
-        set_values(input1, std::vector<float>(out_len, 0.0f));
+        set_values(input1, std::vector<ov::float16>(out_len, ov::float16(0.0f)));
         set_values(input2, indices);
-        set_values(input3, std::vector<float>(n_updates, 1.0f));
+        set_values(input3, std::vector<ov::float16>(n_updates, ov::float16(1.0f)));
 
         network.set_input_data("input", input1);
         network.set_input_data("indices", input2);
@@ -1251,10 +1218,92 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_opt_local_kernel_dynamic) {
         expect_opt_local_sum_selected(network, "scatter_elements_update");
         // and that it really is the shape-agnostic build of it, not a static recompile
         ASSERT_TRUE(network.get_primitive("scatter_elements_update")->get_impl()->is_dynamic());
-        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("scatter_elements_update").get_memory(),
-                                                               get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(
+            outputs.at("scatter_elements_update").get_memory(), get_test_stream());
         for (int32_t i = 0; i < out_len; ++i) {
-            ASSERT_EQ(4.0f, output_ptr[i]) << "out_len " << out_len << " at index " << i;
+            ASSERT_EQ(ov::float16(4.0f), output_ptr[i]) << "out_len " << out_len << " at index " << i;
         }
     }
+}
+
+// f32 must not reach the staged kernel: its zero-based window would sum the updates before the
+// seed, which for float is observable rather than merely non-reproducible. Both cases below are
+// the ones that got wrong, pinned to the sequential reference result. They fail again if f32 is
+// ever re-admitted to the staged kernel.
+TEST(scatter_elements_update_gpu_fp32, sum_f32_defers_to_ref_and_stays_finite) {
+    auto& engine = get_test_engine();
+    const int32_t out_len = 20000;  // past one window, and past `_ref`'s local-memory budget
+    auto input1 = engine.allocate_memory({data_types::f32, format::bfyx, tensor{out_len, 1, 1, 1}});
+    auto input2 = engine.allocate_memory({data_types::i32, format::bfyx, tensor{2, 1, 1, 1}});
+    auto input3 = engine.allocate_memory({data_types::f32, format::bfyx, tensor{2, 1, 1, 1}});
+
+    std::vector<float> data_values(out_len, 0.0f);
+    data_values[0] = -std::numeric_limits<float>::max();
+    set_values(input1, data_values);
+    set_values(input2, std::vector<int32_t>{0, 0});
+    set_values(input3, std::vector<float>{std::numeric_limits<float>::max(), std::numeric_limits<float>::max()});
+
+    topology topology;
+    topology.add(input_layout("input", input1->get_layout()));
+    topology.add(input_layout("indices", input2->get_layout()));
+    topology.add(input_layout("updates", input3->get_layout()));
+    topology.add(scatter_elements_update("scatter_elements_update",
+                                         input_info("input"),
+                                         input_info("indices"),
+                                         input_info("updates"),
+                                         0,
+                                         ScatterElementsUpdateOp::Reduction::SUM,
+                                         true));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input1);
+    network.set_input_data("indices", input2);
+    network.set_input_data("updates", input3);
+    auto outputs = network.execute();
+
+    expect_ref_kernel_selected(network, "scatter_elements_update");
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("scatter_elements_update").get_memory(),
+                                                           get_test_stream());
+    // -FLT_MAX + FLT_MAX + FLT_MAX is +FLT_MAX sequentially; staging the updates first gives +inf.
+    ASSERT_TRUE(std::isfinite(output_ptr[0])) << "finite inputs produced a non-finite sum";
+    ASSERT_EQ(std::numeric_limits<float>::max(), output_ptr[0]);
+}
+
+TEST(scatter_elements_update_gpu_fp32, sum_f32_signed_zero_follows_reference) {
+    auto& engine = get_test_engine();
+    const int32_t out_len = 20000;
+    auto input1 = engine.allocate_memory({data_types::f32, format::bfyx, tensor{out_len, 1, 1, 1}});
+    auto input2 = engine.allocate_memory({data_types::i32, format::bfyx, tensor{1, 1, 1, 1}});
+    auto input3 = engine.allocate_memory({data_types::f32, format::bfyx, tensor{1, 1, 1, 1}});
+
+    std::vector<float> data_values(out_len, 1.0f);
+    data_values[0] = -0.0f;
+    set_values(input1, data_values);
+    set_values(input2, std::vector<int32_t>{0});
+    set_values(input3, std::vector<float>{0.0f});
+
+    topology topology;
+    topology.add(input_layout("input", input1->get_layout()));
+    topology.add(input_layout("indices", input2->get_layout()));
+    topology.add(input_layout("updates", input3->get_layout()));
+    topology.add(scatter_elements_update("scatter_elements_update",
+                                         input_info("input"),
+                                         input_info("indices"),
+                                         input_info("updates"),
+                                         0,
+                                         ScatterElementsUpdateOp::Reduction::SUM,
+                                         true));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input1);
+    network.set_input_data("indices", input2);
+    network.set_input_data("updates", input3);
+    auto outputs = network.execute();
+
+    expect_ref_kernel_selected(network, "scatter_elements_update");
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("scatter_elements_update").get_memory(),
+                                                           get_test_stream());
+    // -0.0 + +0.0 is +0.0; a skipped net-zero slot would keep the seeded -0.0 and give -inf here.
+    ASSERT_FALSE(std::signbit(output_ptr[0])) << "expected +0.0, got a negative zero";
+    ASSERT_EQ(std::numeric_limits<float>::infinity(), 1.0f / output_ptr[0]);
 }
