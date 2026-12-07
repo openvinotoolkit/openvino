@@ -543,12 +543,12 @@ void log_memory_to_file(memory::ptr mem, layout data_layout, stream& stream, std
         return;
     }
 
-    // Reinterpret buffer to represent actual data layout
-    auto actual_mem = mem->get_engine()->reinterpret_buffer(*mem, data_layout);
     try {
+        // Reinterpret buffer to represent actual data layout
+        auto actual_mem = mem->get_engine()->reinterpret_buffer(*mem, data_layout);
         write_memory_as_text(actual_mem, stream, file_stream, dump_raw);
-    } catch (const std::bad_alloc&) {
-        GPU_DEBUG_COUT << "Dump failed (out of host memory), the file is incomplete: " << filename << std::endl;
+    } catch (const std::exception& e) {
+        GPU_DEBUG_COUT << "Dump failed (" << e.what() << "), the file is incomplete: " << filename << std::endl;
     }
 }
 
