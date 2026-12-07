@@ -224,6 +224,82 @@ TEST(GGUFGemma3nMagnitudes, EmittedGraphAvoidsF16OverflowOnGPU) {
     check_gemma3n_magnitudes(true);
 }
 
+TEST(GGUFGemma3nMagnitudes, SmallF16ValuesRemainFiniteOnGPU) {
+    using namespace ov::frontend::gguf;
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device.rfind("GPU", 0) == 0;
+        }))
+        GTEST_SKIP() << "No GPU device is available";
+    const auto capabilities = core.get_property("GPU", ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) == capabilities.end())
+        GTEST_SKIP() << "GPU does not support FP16";
+
+    constexpr size_t width = 2048;
+    const float scale = 1.f / std::sqrt(static_cast<float>(width));
+    GgufWeightTable weights;
+    const auto make_model = [&](ov::element::Type type) {
+        GraphEmitter emitter(weights, "test");
+        const auto x = emitter.add_input("x", type, {1, 1, -1, width});
+        const auto target = emitter.add_input("target", type, {1, 1, -1, width});
+        const auto magnitude = emitter.add_op("GGML_OP_L2_NORM", "magnitude", {"x"}, 101, {{"scale", scale}});
+        const auto target_magnitude =
+            emitter.add_op("GGML_OP_L2_NORM", "target_magnitude", {"target"}, 101, {{"scale", scale}});
+        const auto rescaled =
+            emitter.add_op("GGML_OP_L2_NORM", "rescaled", {"x", target_magnitude}, 102, {{"scale", scale}});
+        return std::make_shared<ov::Model>(ov::OutputVector{emitter.value(magnitude), emitter.value(rescaled)},
+                                           ov::ParameterVector{x, target});
+    };
+    const auto model = make_model(ov::element::f32);
+    auto cpu = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    auto half_model = model->clone();
+    ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true).run_on_model(half_model);
+    std::vector<std::pair<ov::InferRequest, bool>> gpu_requests;
+    for (const auto& graph : {half_model, make_model(ov::element::f16)})
+        gpu_requests.emplace_back(
+            core.compile_model(graph, "GPU", ov::hint::inference_precision(ov::element::f16)).create_infer_request(),
+            true);
+    gpu_requests.emplace_back(
+        core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16)).create_infer_request(),
+        false);
+
+    for (const float value : {0.001f, 0.00001f}) {
+        SCOPED_TRACE(value);
+        const ov::Shape shape{1, 1, 2, width};
+        ov::Tensor x32(ov::element::f32, shape), target32(ov::element::f32, shape);
+        ov::Tensor x16(ov::element::f16, shape), target16(ov::element::f16, shape);
+        for (size_t i = 0; i < x16.get_size(); ++i) {
+            x16.data<ov::float16>()[i] = i % 2 ? -value : value;
+            target16.data<ov::float16>()[i] = 1.f;
+            x32.data<float>()[i] = static_cast<float>(x16.data<ov::float16>()[i]);
+            target32.data<float>()[i] = 1.f;
+        }
+        cpu.set_input_tensor(0, x32);
+        cpu.set_input_tensor(1, target32);
+        cpu.infer();
+        for (auto& [gpu, half] : gpu_requests) {
+            SCOPED_TRACE(half ? "f16 inputs" : "f32 inputs");
+            gpu.set_input_tensor(0, half ? x16 : x32);
+            gpu.set_input_tensor(1, half ? target16 : target32);
+            gpu.infer();
+            for (size_t output = 0; output < 2; ++output) {
+                const auto actual = gpu.get_output_tensor(output);
+                const auto expected = cpu.get_output_tensor(output);
+                ASSERT_EQ(actual.get_element_type(), half ? ov::element::f16 : ov::element::f32);
+                ASSERT_EQ(actual.get_size(), expected.get_size());
+                for (size_t i = 0; i < actual.get_size(); ++i) {
+                    const float result =
+                        half ? static_cast<float>(actual.data<const ov::float16>()[i]) : actual.data<const float>()[i];
+                    const float reference = expected.data<const float>()[i];
+                    EXPECT_TRUE(std::isfinite(result)) << output << " " << i;
+                    EXPECT_NEAR(result, reference, 1e-7f + std::abs(reference) * 0.01f) << output << " " << i;
+                }
+            }
+        }
+    }
+}
+
 TEST(GGUFGemma3nMagnitudes, MagnitudesUseConversionExtension) {
     using namespace ov::frontend::gguf;
     const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/gemma3n.npz");

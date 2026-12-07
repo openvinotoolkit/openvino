@@ -4748,7 +4748,7 @@ TEST(GGUFOps, ScaledL2CasesAcceptDynamicInputTypes) {
         if (op_case == 102)
             builder.input("target", ov::element::dynamic, {1, 1, 1, 1});
         auto model = builder.build();
-        for (const auto type : {ov::element::f32, ov::element::f16}) {
+        for (const auto type : {ov::element::f32, ov::element::f16, ov::element::f64}) {
             SCOPED_TRACE(type);
             auto typed_model = model->clone();
             for (const auto& parameter : typed_model->get_parameters())
@@ -4759,6 +4759,8 @@ TEST(GGUFOps, ScaledL2CasesAcceptDynamicInputTypes) {
                 for (size_t i = 0; i < values.size(); ++i) {
                     if (type == ov::element::f16)
                         result.data<ov::float16>()[i] = values[i];
+                    else if (type == ov::element::f64)
+                        result.data<double>()[i] = values[i];
                     else
                         result.data<float>()[i] = values[i];
                 }
@@ -4773,8 +4775,9 @@ TEST(GGUFOps, ScaledL2CasesAcceptDynamicInputTypes) {
             ASSERT_EQ(out.get_element_type(), type);
             ASSERT_EQ(out.get_size(), expected.size());
             for (size_t i = 0; i < expected.size(); ++i) {
-                const float value =
-                    type == ov::element::f16 ? static_cast<float>(out.data<ov::float16>()[i]) : out.data<float>()[i];
+                const double value = type == ov::element::f16   ? static_cast<float>(out.data<ov::float16>()[i])
+                                     : type == ov::element::f64 ? out.data<double>()[i]
+                                                                : out.data<float>()[i];
                 EXPECT_NEAR(value, expected[i], 0.02f) << i;
             }
         }
