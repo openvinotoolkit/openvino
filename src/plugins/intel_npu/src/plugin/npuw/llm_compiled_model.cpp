@@ -420,6 +420,20 @@ bool is_moe_model(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
+void add_keep_blocks_tag(ov::AnyMap& stage_config, const std::string& tag) {
+    const auto keep_key = "NPUW_ONLINE_KEEP_BLOCKS_TAGGED";
+    auto keep = stage_config.find(keep_key);
+    if (keep == stage_config.end() || keep->second.as<std::string>().empty()) {
+        stage_config[keep_key] = tag;
+        return;
+    }
+    const auto value = keep->second.as<std::string>();
+    const auto tags = ov::util::split(value);
+    if (std::find(tags.begin(), tags.end(), tag) == tags.end()) {
+        keep->second = value + "," + tag;
+    }
+}
+
 // Apply MoE-specific configuration based on hint
 void apply_moe_config(ov::AnyMap& stage_config,
                       ::intel_npu::npuw::llm::MoEHint moe_hint,
@@ -435,17 +449,7 @@ void apply_moe_config(ov::AnyMap& stage_config,
         };
         merge_config_with(stage_config, expert_opts);
         // Keep isolated experts even below the generic repeated-block threshold.
-        const auto keep_key = "NPUW_ONLINE_KEEP_BLOCKS_TAGGED";
-        auto keep = stage_config.find(keep_key);
-        if (keep == stage_config.end() || keep->second.as<std::string>().empty()) {
-            stage_config[keep_key] = "expert";
-        } else {
-            const auto& value = keep->second.as<std::string>();
-            const auto tags = ov::util::split(value);
-            if (std::find(tags.begin(), tags.end(), "expert") == tags.end()) {
-                keep->second = value + ",expert";
-            }
-        }
+        add_keep_blocks_tag(stage_config, "expert");
         auto isol_it = stage_config.find("NPUW_ONLINE_ISOLATE");
         if (isol_it != stage_config.end() && !isol_it->second.as<std::string>().empty()) {
             isol_it->second = isol_it->second.as<std::string>() + ",MOE";
@@ -1189,6 +1193,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                     "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
 
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
+    bool prefill_host_mask = false;
     if (prefill_attn_hfa && m_use_chunk_prefill && !m_is_embedding) {
         bool host_mask = ::intel_npu::NPUW_ATTN_HFA_HOST_MASK::defaultValue();
         auto read_host_mask = [&](const ov::AnyMap& config) {
@@ -1204,7 +1209,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         if (prefill_config_addition) {
             read_host_mask(prefill_config_addition->as<ov::AnyMap>());
         }
-        ov::npuw::replace_hfa_host_mask(prefill_model, host_mask, optimize_v_tensors);
+        prefill_host_mask = ov::npuw::replace_hfa_host_mask(prefill_model, host_mask, optimize_v_tensors);
     }
 
     if (optimize_v_tensors) {
@@ -1384,6 +1389,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 prefill_config["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = "attn";
             }
             LOG_INFO("Gemma-4 cross-group KV model: setting NPUW_ONLINE_KEEP_BLOCKS=3 for prefill");
+        }
+        // A host-mask attention block must become an HFA function, also when the model
+        // has fewer such blocks than NPUW_ONLINE_KEEP_BLOCKS (Gemma-3-270M: 3 global layers).
+        if (prefill_host_mask) {
+            add_keep_blocks_tag(prefill_config, "attn");
         }
     }
 
