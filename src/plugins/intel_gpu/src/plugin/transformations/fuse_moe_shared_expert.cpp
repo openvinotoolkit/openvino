@@ -5,10 +5,9 @@
 #include "fuse_moe_shared_expert.hpp"
 
 #include <array>
-#include <limits>
 #include <memory>
-#include <optional>
 #include <set>
+#include <unordered_set>
 #include <vector>
 
 #include "openvino/core/graph_util.hpp"
@@ -23,58 +22,19 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/sigmoid.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "transformations/op_conversions/convert_fc_to_compressed.hpp"
 #include "transformations/pattern_blocks/compressed_weights_block.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 
-namespace {
-
-// Constants of a group-compressed weight matched by CompressedWeightsBlock.
-struct CompressedChain {
-    std::shared_ptr<ov::op::v0::Constant> weights;
-    std::shared_ptr<ov::op::v0::Constant> scale;
-    std::shared_ptr<ov::op::v0::Constant> zp;  // null for symmetric weights
-};
-
-std::optional<CompressedChain> get_compressed_chain(const std::shared_ptr<ov::pass::pattern::op::CompressedWeightsBlock>& block,
-                                                    const ov::pass::pattern::PatternValueMap& pm) {
-    const auto weights = block->get_anchor("weights", pm);
-    const auto scale = block->get_anchor("mul_const", pm);
-    if (!weights || !scale || block->get_anchor("transpose", pm)) {
-        return std::nullopt;
-    }
-    const auto zp = block->get_anchor("sub_const", pm);
-    return CompressedChain{ov::as_type_ptr<ov::op::v0::Constant>(weights->get_node_shared_ptr()),
-                           ov::as_type_ptr<ov::op::v0::Constant>(scale->get_node_shared_ptr()),
-                           zp ? ov::as_type_ptr<ov::op::v0::Constant>(zp->get_node_shared_ptr()) : nullptr};
-}
-
-// Walks up through Convert / Reshape, which do not change the values of the tensor.
-ov::Output<ov::Node> strip_convert_reshape(ov::Output<ov::Node> output) {
-    while (ov::is_type_any_of<ov::op::v0::Convert, ov::op::v1::Reshape>(output.get_node())) {
-        output = output.get_node()->input_value(0);
-    }
-    return output;
-}
-
-// True if `output` is produced by `node` through Convert / Reshape only.
-bool is_fed_by(ov::Output<ov::Node> output, const std::shared_ptr<ov::Node>& node) {
-    while (output.get_node() != node.get() && ov::is_type_any_of<ov::op::v0::Convert, ov::op::v1::Reshape>(output.get_node())) {
-        output = output.get_node()->input_value(0);
-    }
-    return output.get_node() == node.get();
-}
-
-}  // namespace
-
-FuseMOEBaseSharedExpert::FuseMOEBaseSharedExpert() {
+FuseMOEUncompressedSharedExpert::FuseMOEUncompressedSharedExpert() {
     using namespace ov::pass::pattern;
 
     // Match the MOE node (GEMM3_SWIGLU type, 6 inputs: hidden, routing, topk, gate, up, down)
@@ -166,7 +126,7 @@ FuseMOEBaseSharedExpert::FuseMOEBaseSharedExpert() {
         return true;
     };
 
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(root, "FuseMOEBaseSharedExpert");
+    auto m = std::make_shared<ov::pass::pattern::Matcher>(root, "FuseMOEUncompressedSharedExpert");
     this->register_matcher(m, callback);
 }
 
@@ -174,109 +134,83 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     using namespace ov::pass::pattern;
     using ov::pass::pattern::op::CompressedWeightsBlock;
 
-    // MOECompressed (12 inputs: hidden, routing, topk, gate/scale/zp, up/scale/zp, down/scale/zp), possibly followed by
-    // the Convert / Reshape added by MoeOpFusion. They stay in the graph, so nothing else may consume them.
-    // The kernels apply the routed SwiGLU to the shared expert and need group-compressed weights.
-    auto is_fusable_moe = [](const ov::Output<ov::Node>& output) {
-        const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(output.get_node_shared_ptr());
-        if (!moe || output.get_target_inputs().size() != 1) {
-            return false;
-        }
-        const auto& config = moe->get_config();
-        return config.expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU &&
-               config.activation_type == ov::op::internal::MOE::Activation_type::SWIGLU && config.num_shared_expert == 0 &&
-               config.group_size != std::numeric_limits<size_t>::max();
-    };
-    auto moe_m = wrap_type<ov::op::internal::MOECompressed>({any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input(),
-                                                             any_input()},
-                                                            is_fusable_moe);
+    // The fused node feeds its input 0 to the shared expert, so both read the same tensor (H: the hidden size).
+    auto moe_input_m = any_input(shape_matches("..., H"));
+    auto moe_m =
+        wrap_type<ov::op::internal::MOECompressed>({moe_input_m,
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input(),
+                                                    any_input()},
+                                                   consumers_count(1),
+                                                   {{"expert_type", "gemm3_swiglu"}, {"activation_type", "swiglu"}, {"num_shared_expert", int64_t{0}}});
+    // MoeOpFusion may restore the precision and the layout of the routed output; both stay in the graph.
     auto moe_converted_m = optional<ov::op::v0::Convert>({moe_m}, consumers_count(1));
     auto moe_reshaped_m = optional<ov::op::v1::Reshape>({moe_converted_m, any_input()}, consumers_count(1));
 
-    // Shared expert: sigmoid(MatMul(x, gate_gate)) * MatMul(Swish(MatMul(x, gate)) * MatMul(x, up), down), where the weights
-    // are group-compressed decompression chains. The gate is required: the kernels always apply it.
-    const auto types = std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8};
-    const auto make_weights_block = [&] {
-        return std::make_shared<CompressedWeightsBlock>(types, std::set<size_t>{2});
+    const auto make_weights_block = [] {
+        return std::make_shared<CompressedWeightsBlock>(std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8},
+                                                        std::set<size_t>{2});
     };
     auto shared_gate_block = make_weights_block();
     auto shared_up_block = make_weights_block();
     auto shared_down_block = make_weights_block();
-    // The tiny gate_gate weight may be left uncompressed.
-    auto gate_gate_block = make_weights_block();
-    auto gate_gate_wei_m = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{gate_gate_block, any_input()});
 
-    auto shared_matmul_transposed_b = [](const ov::Output<ov::Node>& output) {
-        auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(output.get_node_shared_ptr());
-        return matmul && !matmul->get_transpose_a() && matmul->get_transpose_b();
-    };
-    auto shared_hidden_states_m = any_input();
-    auto shared_gate_m = wrap_type<ov::op::v0::MatMul>({shared_hidden_states_m, shared_gate_block}, shared_matmul_transposed_b);
+    auto shared_input_m = optional<ov::op::v1::Reshape>({moe_input_m, any_input()}, shape_matches("..., H"));
+    auto shared_gate_m = wrap_type<ov::op::v0::MatMul>({shared_input_m, shared_gate_block}, {{"transpose_a", false}, {"transpose_b", true}});
     auto shared_swish_m = wrap_type<ov::op::v4::Swish>({shared_gate_m});
-    auto shared_up_m = wrap_type<ov::op::v0::MatMul>({shared_hidden_states_m, shared_up_block}, shared_matmul_transposed_b);
-    // Multiply is commutative: handle both input orders
-    auto shared_mul_m_1 = wrap_type<ov::op::v1::Multiply>({shared_swish_m, shared_up_m});
-    auto shared_mul_m_2 = wrap_type<ov::op::v1::Multiply>({shared_up_m, shared_swish_m});
-    auto shared_mul_m = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{shared_mul_m_1, shared_mul_m_2});
-    auto shared_down_m = wrap_type<ov::op::v0::MatMul>({shared_mul_m, shared_down_block}, shared_matmul_transposed_b);
-
-    auto gate_gate_m = wrap_type<ov::op::v0::MatMul>({shared_hidden_states_m, gate_gate_wei_m});
-    auto gate_sigmoid_m = wrap_type<ov::op::v0::Sigmoid>({gate_gate_m});
-    auto shared_gated_m_1 = wrap_type<ov::op::v1::Multiply>({gate_sigmoid_m, shared_down_m});
-    auto shared_gated_m_2 = wrap_type<ov::op::v1::Multiply>({shared_down_m, gate_sigmoid_m});
-    auto shared_gated_m = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{shared_gated_m_1, shared_gated_m_2});
+    auto shared_up_m = wrap_type<ov::op::v0::MatMul>({shared_input_m, shared_up_block}, {{"transpose_a", false}, {"transpose_b", true}});
+    auto shared_mul_m = wrap_type<ov::op::v1::Multiply>({shared_swish_m, shared_up_m});
+    auto shared_down_m = wrap_type<ov::op::v0::MatMul>({shared_mul_m, shared_down_block}, {{"transpose_a", false}, {"transpose_b", true}});
+    // The kernels always scale the shared expert by this gate, so it is required.
+    auto gate_gate_wei_m = any_input(shape_matches("H, 1") || shape_matches("1, H"));
+    auto gate_sigmoid_m = wrap_type<ov::op::v0::Sigmoid>({wrap_type<ov::op::v0::MatMul>({shared_input_m, gate_gate_wei_m})});
+    auto shared_gated_m = wrap_type<ov::op::v1::Multiply>({gate_sigmoid_m, shared_down_m});
     auto shared_reshaped_m = optional<ov::op::v1::Reshape>({shared_gated_m, any_input()});
-
-    // Root: Add(MOE, SharedExpert) or Add(SharedExpert, MOE)
-    auto add_1 = wrap_type<ov::op::v1::Add>({moe_reshaped_m, shared_reshaped_m});
-    auto add_2 = wrap_type<ov::op::v1::Add>({shared_reshaped_m, moe_reshaped_m});
-    auto root = std::make_shared<ov::pass::pattern::op::Or>(OutputVector{add_1, add_2});
+    auto root = wrap_type<ov::op::v1::Add>({moe_reshaped_m, shared_reshaped_m});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
-
-        const auto root_node = pm.at(root).get_node_shared_ptr();
-        const auto moe_node = pm.at(moe_m).get_node_shared_ptr();
-        const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(moe_node);
-        if (!moe || transformation_callback(root_node)) {
+        const auto root_node = m.get_match_root();
+        const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(pm.at(moe_m).get_node_shared_ptr());
+        OPENVINO_ASSERT(moe, "FuseMOECompressedSharedExpert: matched node is expected to be MOECompressed");
+        if (transformation_callback(root_node)) {
             return false;
         }
 
-        // The fused node computes the shared expert from its own hidden states, so the shared expert must read the same
-        // tensor (up to Convert / Reshape) with the hidden size as the last dimension, i.e. its rows are the MOE rows.
-        const auto moe_hidden = strip_convert_reshape(moe->input_value(0));
-        const auto& shared_hidden_shape = pm.at(shared_hidden_states_m).get_partial_shape();
-        const auto& moe_shape = moe->get_output_partial_shape(0);
-        if (moe_hidden != strip_convert_reshape(pm.at(shared_hidden_states_m)) || moe_shape.rank().is_dynamic() || moe_shape.size() == 0 ||
-            !moe_shape[moe_shape.size() - 1].is_static() || shared_hidden_shape.rank().is_dynamic() || shared_hidden_shape.size() == 0 ||
-            shared_hidden_shape[shared_hidden_shape.size() - 1] != moe_shape[moe_shape.size() - 1]) {
-            return false;
+        // Skipped optional nodes are absent from pm.
+        auto moe_side = pm.at(moe_m);
+        for (const auto& post_op : {moe_converted_m, moe_reshaped_m}) {
+            if (pm.count(post_op)) {
+                moe_side = pm.at(post_op);
+            }
         }
+        const auto shared_side = pm.count(shared_reshaped_m) ? pm.at(shared_reshaped_m) : pm.at(shared_gated_m);
         // The Add must not broadcast.
-        // pm may keep entries of an Or branch that failed to match, so find the MOE side from the graph.
-        const size_t moe_idx = is_fed_by(root_node->input_value(0), moe_node) ? 0 : 1;
         const auto& add_shape = root_node->get_output_partial_shape(0);
-        if (!root_node->get_input_partial_shape(moe_idx).same_scheme(add_shape) || !root_node->get_input_partial_shape(1 - moe_idx).same_scheme(add_shape)) {
+        if (!moe_side.get_partial_shape().same_scheme(add_shape) || !shared_side.get_partial_shape().same_scheme(add_shape)) {
             return false;
         }
-        const size_t hidden_size = moe_shape[moe_shape.size() - 1].get_length();
 
-        // The shared expert takes 10 more inputs with the same compressed layout and group size as the routed experts.
+        // The shared expert takes 10 more inputs, in the same compressed layout, group size and per-GEMM zero point form
+        // as the routed experts: weights [1, N, groups, group_size], scale / zp [1, N, groups, 1], then the gate.
         auto config = moe->get_config();
-        OutputVector new_inputs;
-        for (size_t i = 0; i < moe->get_input_size(); ++i) {
-            new_inputs.push_back(moe->input_value(i));
-        }
+        OutputVector new_inputs = moe->input_values();
+        const auto view = [](const std::shared_ptr<ov::Node>& node, ov::Shape shape) {
+            const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            shape.insert(shape.begin(), 1);
+            auto result = std::make_shared<ov::op::v0::Constant>(*constant, shape);
+            ov::copy_weightless_cache_attr(constant, result);
+            ov::copy_runtime_info(constant, result);
+            return result;
+        };
         struct SharedWeight {
             const std::shared_ptr<CompressedWeightsBlock>& block;
             size_t routed_idx;  // gate / up / down weight input of the routed experts
@@ -286,65 +220,71 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         const std::array<SharedWeight, 3> shared_weights = {SharedWeight{shared_gate_block, 3, config.inter_size, config.hidden_size},
                                                             SharedWeight{shared_up_block, 6, config.inter_size, config.hidden_size},
                                                             SharedWeight{shared_down_block, 9, config.hidden_size, config.inter_size}};
-        const auto reshaped = [](const std::shared_ptr<ov::op::v0::Constant>& constant, const ov::Shape& shape) {
-            auto view = std::make_shared<ov::op::v0::Constant>(*constant, shape);
-            ov::copy_weightless_cache_attr(constant, view);
-            return view;
-        };
         for (const auto& shared : shared_weights) {
-            const auto chain = get_compressed_chain(shared.block, pm);
-            if (!chain || static_cast<bool>(chain->zp) != config.has_zp) {
+            // A Transpose would change the [N, groups, group_size] layout.
+            if (shared.block->get_anchor("transpose", pm)) {
                 return false;
             }
-            const auto& w_shape = chain->weights->get_shape();  // [N, groups, group_size]
-            const auto& s_shape = chain->scale->get_shape();    // [N, groups, 1]
+            ov::NodeVector result_nodes;
+            const auto [weights, scale, zp] =
+                ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, false, false, true, true, result_nodes);
+            const auto& w_shape = weights->get_output_shape(0);
+            const auto& s_shape = scale->get_output_shape(0);
+            const bool has_zp = zp->get_output_element_type(0) != ov::element::dynamic;
+            const bool routed_has_zp = moe->get_input_element_type(shared.routed_idx + 2) != ov::element::dynamic;
             if (w_shape.size() != 3 || s_shape != ov::Shape{w_shape[0], w_shape[1], 1} || w_shape[0] != shared.out_features ||
                 w_shape[1] * w_shape[2] != shared.in_features || w_shape[2] != config.group_size ||
-                chain->weights->get_element_type() != moe->get_input_element_type(shared.routed_idx) ||
-                chain->scale->get_element_type() != moe->get_input_element_type(shared.routed_idx + 1)) {
+                weights->get_output_element_type(0) != moe->get_input_element_type(shared.routed_idx) ||
+                scale->get_output_element_type(0) != moe->get_input_element_type(shared.routed_idx + 1) || has_zp != routed_has_zp ||
+                (has_zp && (zp->get_output_shape(0) != s_shape || zp->get_output_element_type(0) != moe->get_input_element_type(shared.routed_idx + 2)))) {
                 return false;
             }
-            std::shared_ptr<ov::Node> zp_input;
-            if (chain->zp) {
-                if (chain->zp->get_shape() != s_shape || chain->zp->get_element_type() != moe->get_input_element_type(shared.routed_idx + 2)) {
-                    return false;
-                }
-                zp_input = reshaped(chain->zp, ov::Shape{1, w_shape[0], w_shape[1], 1});
+            new_inputs.push_back(view(weights, w_shape));
+            new_inputs.push_back(view(scale, s_shape));
+            if (has_zp) {
+                new_inputs.push_back(view(zp, s_shape));
             } else {
-                // Symmetric: the same placeholder as the routed experts.
-                zp_input = moe->input_value(shared.routed_idx + 2).get_node_shared_ptr();
+                ov::copy_runtime_info(weights, zp);
+                new_inputs.push_back(zp);
             }
-            new_inputs.push_back(reshaped(chain->weights, ov::Shape{1, w_shape[0], w_shape[1], w_shape[2]}));
-            new_inputs.push_back(reshaped(chain->scale, ov::Shape{1, w_shape[0], w_shape[1], 1}));
-            new_inputs.push_back(zp_input);
         }
 
-        // The scalar gate weight is a tiny [hidden] vector: the kernels take it dense in f16. The decompression Converts
-        // are not foldable, so a compressed gate is dequantized with new ops.
-        const auto to_f32 = [](const std::shared_ptr<ov::op::v0::Constant>& constant) {
-            return std::make_shared<ov::op::v0::Convert>(constant, ov::element::f32)->output(0);
-        };
-        ov::Output<ov::Node> gate_weight = pm.at(gate_gate_wei_m);
-        if (const auto gate_chain = get_compressed_chain(gate_gate_block, pm)) {
-            gate_weight = to_f32(gate_chain->weights);
-            if (gate_chain->zp) {
-                gate_weight = std::make_shared<ov::op::v1::Subtract>(gate_weight, to_f32(gate_chain->zp))->output(0);
-            }
-            gate_weight = std::make_shared<ov::op::v1::Multiply>(gate_weight, to_f32(gate_chain->scale))->output(0);
+        // The kernels take the gate as a dense f16 [hidden] vector. Its decompression nodes are excluded from constant
+        // folding, so folding is enabled on this subgraph only while it is folded here.
+        const auto gate_weight = pm.at(gate_gate_wei_m);
+        std::vector<std::shared_ptr<ov::Node>> unmarked;
+        std::unordered_set<ov::Node*> visited;
+        ov::op::util::visit_path(
+            gate_weight.get_node(),
+            visited,
+            [&](ov::Node* node) {
+                if (ov::pass::constant_folding_is_disabled(node)) {
+                    unmarked.push_back(node->shared_from_this());
+                    ov::pass::enable_constant_folding(unmarked.back());
+                }
+            },
+            [](ov::Node* node) {
+                return node->get_output_partial_shape(0).is_dynamic();
+            });
+        const auto gate = ov::util::constantfold_subgraph(std::make_shared<ov::op::v0::Convert>(gate_weight, ov::element::f16));
+        for (const auto& node : unmarked) {
+            ov::pass::disable_constant_folding(node);
         }
-        const auto gate_f16 = ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(gate_weight, ov::element::f16));
-        if (!gate_f16 || ov::shape_size(gate_f16->get_shape()) != hidden_size) {
+        if (!gate) {
             return false;
         }
-        new_inputs.push_back(std::make_shared<ov::op::v0::Constant>(*gate_f16, ov::Shape{hidden_size}));
+        auto gate_f16 = std::make_shared<ov::op::v0::Constant>(*gate, ov::Shape{config.hidden_size});
+        ov::copy_runtime_info(gate_weight.get_node_shared_ptr(), gate_f16);
+        new_inputs.push_back(gate_f16);
 
         config.num_shared_expert = 1;
         auto new_moe = std::make_shared<ov::op::internal::MOECompressed>(new_inputs, config);
-        new_moe->set_friendly_name(moe_node->get_friendly_name());
-        ov::copy_runtime_info({moe_node, root_node}, new_moe);
-        ov::replace_node(moe_node, new_moe);
-        ov::replace_output_update_name(root_node->output(0), root_node->input_value(moe_idx));
-
+        if (!ov::replace_output_update_name(root_node->output(0), moe_side)) {
+            return false;
+        }
+        new_moe->set_friendly_name(moe->get_friendly_name());
+        ov::copy_runtime_info({moe, root_node}, new_moe);
+        ov::replace_node(moe, new_moe);
         return true;
     };
 
@@ -353,7 +293,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
 }
 
 FuseMOESharedExpert::FuseMOESharedExpert() {
-    add_matcher<FuseMOEBaseSharedExpert>();
+    add_matcher<FuseMOEUncompressedSharedExpert>();
     add_matcher<FuseMOECompressedSharedExpert>();
 }
 
