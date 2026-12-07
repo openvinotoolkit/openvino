@@ -121,8 +121,7 @@ protected:
             path << "shape " << outputShape << ", runtime precision " << runtimePrecision << ", output precision "
                  << outputPrecision << ", implementation " << implementation;
             observed_fc_paths.push_back(path.str());
-            if (outputShape.rank().is_static() &&
-                outputShape[outputShape.rank().get_length() - 1].is_static() &&
+            if (outputShape.rank().is_static() && outputShape[outputShape.rank().get_length() - 1].is_static() &&
                 outputShape[outputShape.rank().get_length() - 1].get_length() == outChannels &&
                 runtimePrecision == element::i8 && outputPrecision == element::f32) {
                 ++expected_fc_count;
@@ -166,14 +165,12 @@ TEST(CPUArmFCBiasFallback, FractionalAndIntegralNormalizedBiasMatchQDQReference)
     auto make_model = [](const std::vector<int32_t>& bias_values, const std::vector<float>& weight_scales) {
         auto input = std::make_shared<op::v0::Parameter>(element::i8, Shape{2, 4});
         auto input_f32 = std::make_shared<op::v0::Convert>(input, element::f32);
-        auto dequantized_input = std::make_shared<op::v1::Multiply>(
-            input_f32,
-            op::v0::Constant::create(element::f32, Shape{}, {0.5f}));
+        auto dequantized_input =
+            std::make_shared<op::v1::Multiply>(input_f32, op::v0::Constant::create(element::f32, Shape{}, {0.5f}));
 
         auto weights = op::v0::Constant::create(element::i8,
                                                 Shape{4, 4},
-                                                std::vector<int8_t>{1, 0, 0, 0, 0, 1, 0, 0,
-                                                                    0, 0, 1, 0, 0, 0, 0, 1});
+                                                std::vector<int8_t>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
         auto weights_f32 = std::make_shared<op::v0::Convert>(weights, element::f32);
         const auto weight_scale_shape = weight_scales.size() == 1 ? Shape{} : Shape{1, 4};
         auto dequantized_weights = std::make_shared<op::v1::Multiply>(
@@ -187,20 +184,13 @@ TEST(CPUArmFCBiasFallback, FractionalAndIntegralNormalizedBiasMatchQDQReference)
             bias_f32,
             op::v0::Constant::create(element::f32, Shape{4}, {0.125f, 0.125f, 0.125f, 0.125f}));
         auto gemm = std::make_shared<op::v1::Add>(matmul, dequantized_bias);
-        auto fq = ov::test::utils::make_fake_quantize(gemm,
-                                                      element::f32,
-                                                      256,
-                                                      {},
-                                                      {-16.0f},
-                                                      {15.875f},
-                                                      {-128.0f},
-                                                      {127.0f});
+        auto fq =
+            ov::test::utils::make_fake_quantize(gemm, element::f32, 256, {}, {-16.0f}, {15.875f}, {-128.0f}, {127.0f});
         auto output = std::make_shared<op::v0::Convert>(fq, element::i8);
         return std::make_shared<Model>(OutputVector{output}, ParameterVector{input});
     };
 
-    const std::vector<std::vector<int8_t>> input_values{{1, 1, 1, 1, 1, 1, 1, 1},
-                                                        {1, 2, 1, 2, 2, 1, 2, 1}};
+    const std::vector<std::vector<int8_t>> input_values{{1, 1, 1, 1, 1, 1, 1, 1}, {1, 2, 1, 2, 2, 1, 2, 1}};
     const std::vector<std::vector<int8_t>> expected_fractional_per_channel{{3, 6, 10, 16, 3, 6, 10, 16},
                                                                            {3, 8, 10, 24, 4, 6, 14, 16}};
     const std::vector<std::vector<int8_t>> expected_fractional_per_tensor{{4, 6, 8, 10, 4, 6, 8, 10},
@@ -211,8 +201,8 @@ TEST(CPUArmFCBiasFallback, FractionalAndIntegralNormalizedBiasMatchQDQReference)
     ov::Core core;
     using FunctionalCase = std::tuple<std::vector<int32_t>, std::vector<float>, std::vector<std::vector<int8_t>>>;
     const std::vector<FunctionalCase> cases{{{2, 4, 6, 8}, {0.25f, 0.5f, 1.0f, 2.0f}, expected_fractional_per_channel},
-                                             {{2, 4, 6, 8}, {0.5f}, expected_fractional_per_tensor},
-                                             {{2, 4, 8, 16}, {0.25f, 0.5f, 1.0f, 2.0f}, expected_integral}};
+                                            {{2, 4, 6, 8}, {0.5f}, expected_fractional_per_tensor},
+                                            {{2, 4, 8, 16}, {0.25f, 0.5f, 1.0f, 2.0f}, expected_integral}};
     for (const auto& [bias_values, weight_scales, expected] : cases) {
         const auto model = make_model(bias_values, weight_scales);
         auto reference = core.compile_model(model, ov::test::utils::DEVICE_CPU, {{"LP_TRANSFORMS_MODE", false}});
@@ -256,9 +246,8 @@ TEST(CPUArmFCBiasReassociation, FakeQuantizeBoundaryPreservesBiasAfterScale) {
     constexpr size_t reduction_size = 1021;
     auto input = std::make_shared<op::v0::Parameter>(element::i8, Shape{1, reduction_size});
     auto input_f32 = std::make_shared<op::v0::Convert>(input, element::f32);
-    auto dequantized_input = std::make_shared<op::v1::Multiply>(
-        input_f32,
-        op::v0::Constant::create(element::f32, Shape{}, {1.0f}));
+    auto dequantized_input =
+        std::make_shared<op::v1::Multiply>(input_f32, op::v0::Constant::create(element::f32, Shape{}, {1.0f}));
 
     std::vector<int8_t> weight_values(reduction_size * 64, 0);
     for (size_t i = 0; i < reduction_size; ++i) {
@@ -267,13 +256,11 @@ TEST(CPUArmFCBiasReassociation, FakeQuantizeBoundaryPreservesBiasAfterScale) {
     auto weights = op::v0::Constant::create(element::i8, Shape{reduction_size, 64}, weight_values);
     auto weights_f32 = std::make_shared<op::v0::Convert>(weights, element::f32);
     const float scale = 1.1f;
-    auto dequantized_weights = std::make_shared<op::v1::Multiply>(
-        weights_f32,
-        op::v0::Constant::create(element::f32, Shape{}, {1.0f}));
+    auto dequantized_weights =
+        std::make_shared<op::v1::Multiply>(weights_f32, op::v0::Constant::create(element::f32, Shape{}, {1.0f}));
     auto matmul = std::make_shared<op::v0::MatMul>(dequantized_input, dequantized_weights, false, false);
-    auto scaled_matmul = std::make_shared<op::v1::Multiply>(
-        matmul,
-        op::v0::Constant::create(element::f32, Shape{}, {scale}));
+    auto scaled_matmul =
+        std::make_shared<op::v1::Multiply>(matmul, op::v0::Constant::create(element::f32, Shape{}, {scale}));
     // For channel 0, x=-99999 and candidate=100000. In f32,
     // f32(f32(x * 1.1f) + 110000.0f) == 1.09375f, while
     // f32(f32(x + 100000) * 1.1f) == 1.1000000238418579f.
