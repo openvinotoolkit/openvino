@@ -28,14 +28,17 @@ CPU Plugin contains the following components:
 ## Experimental constant eviction
 
 For single-model, single-stream experiments, set `OV_CPU_ENABLE_CONSTANT_EVICTION=1` and compile with `ov::streams::num(1)`.
-The internal switch is off by default. The CPU plugin can advise eviction of complete pages from file-mapped
-constants of at least 1 MiB after a constant node that reads them has been executed at graph creation, after an actual oneDNN
-MatMul/FullyConnected/Convolution weight repack, or after a Snippets Subgraph repacks constant MatMul weights at
-compile time (x64). It skips shared or overlapping inputs and does not issue advice on a cache hit.
-When the graph is created, it also advises eviction of the complete pages of a weights mapping that no constant of the
-transformed model refers to anymore, such as weights that a fusion replaced with a new constant.
+The internal switch is off by default. The CPU plugin can advise the OS to evict complete pages of file-mapped weights
+in two ways:
 
-Eviction does not release the mapping. A later repack may fault the original pages back in.
+* Once the graph is created and its constant nodes have run, the pages of each weights mapping that the graph no
+  longer reads: weights that a fusion replaced with a new constant, constants read only by constant nodes, and
+  constants the graph copied. There is no size threshold, and a page shared by two such constants is evicted too.
+* Constants of at least 1 MiB after an actual oneDNN MatMul/FullyConnected/Convolution weight repack, or after a
+  Snippets Subgraph repacks constant MatMul weights at compile time (x64). It skips shared or overlapping inputs and
+  does not issue advice on a cache hit.
+
+Eviction does not release the mapping. A later read, such as a repack to another layout, faults the original pages back in.
 
 ## See also
 

@@ -76,7 +76,7 @@ RepackMatMulWeights::RepackedMatMulWeights RepackMatMulWeights::repack(
                                                                    eviction ? &repacked : nullptr);
     // The Subgraph reads only the repacked memory from now on.
     if (repacked) {
-        eviction->onSourceReadComplete(orig_src_mem_ptr, ConstantEvictionPlan::ReadKind::WeightRepack);
+        eviction->onSourceReadComplete(orig_src_mem_ptr);
     }
 
     return RepackedMatMulWeights{std::move(repacked_mem), get_dst_cpu_desc(src_mem_desc->getShape(), brgemm_config)};

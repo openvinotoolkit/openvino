@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -46,7 +47,6 @@ namespace ov::intel_cpu {
 namespace {
 
 using Evictions = std::vector<std::pair<size_t, size_t>>;
-using ReadKind = ConstantEvictionPlan::ReadKind;
 
 constexpr size_t mib = 1 << 20;
 const size_t page = static_cast<size_t>(ov::util::get_system_page_size());
@@ -146,11 +146,25 @@ void createGraph(const std::shared_ptr<ov::Model>& model) {
     graph.Activate();
 }
 
-TEST(ConstantEvictionTest, EvictsCompletePagesNoConstantRefersTo) {
-    const Weights weights(8 * page);
-    const auto model = modelReading({weights.constant(2 * page, {page + 1}), weights.constant(6 * page - 1, {1})});
+// The address ranges a graph reports as still read.
+ConstantEvictionPlan::AddressRanges rangesOf(const std::vector<std::shared_ptr<ov::op::v0::Constant>>& constants) {
+    ConstantEvictionPlan::AddressRanges ranges;
+    for (const auto& constant : constants) {
+        const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
+        ranges.emplace_back(begin, begin + constant->get_byte_size());
+    }
+    return ranges;
+}
 
-    const ConstantEvictionPlan plan(*model);
+TEST(ConstantEvictionTest, EvictsCompletePagesOutsideTheRangesStillReadOnce) {
+    const Weights weights(8 * page);
+    const auto first = weights.constant(2 * page, {page + 1});
+    const auto second = weights.constant(6 * page - 1, {1});
+    ConstantEvictionPlan plan(*modelReading({first, second}));
+    EXPECT_TRUE(weights.evictions().empty());
+
+    plan.evictUnread(rangesOf({first, second}));
+    plan.evictUnread({});
 
     EXPECT_EQ(weights.evictions(), (Evictions{{0, 2 * page}, {4 * page, page}, {6 * page, 2 * page}}));
 }
@@ -158,9 +172,10 @@ TEST(ConstantEvictionTest, EvictsCompletePagesNoConstantRefersTo) {
 TEST(ConstantEvictionTest, KeepsConstantsThatViewTheMappingWithoutADescriptor) {
     const Weights weights(4 * page);
     const auto undescribed = weights.constant(0, {2 * page}, ov::element::u8, false);
-    const auto model = modelReading({undescribed, weights.constant(3 * page, {16})});
+    const auto described = weights.constant(3 * page, {16});
+    ConstantEvictionPlan plan(*modelReading({undescribed, described}));
 
-    const ConstantEvictionPlan plan(*model);
+    plan.evictUnread(rangesOf({undescribed, described}));
 
     EXPECT_EQ(weights.evictions(), (Evictions{{2 * page, page}}));
 }
@@ -173,9 +188,10 @@ TEST(ConstantEvictionTest, KeepsConstantsOfSnippetsBodies) {
         ov::ParameterVector{bodyParameter});
     const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::Shape{2 * page});
     const auto subgraph = std::make_shared<ov::snippets::op::Subgraph>(ov::OutputVector{parameter}, body);
-    const auto model = modelReading({weights.constant(3 * page, {16})}, {parameter}, {subgraph});
+    const auto read = weights.constant(3 * page, {16});
+    ConstantEvictionPlan plan(*modelReading({read}, {parameter}, {subgraph}));
 
-    const ConstantEvictionPlan plan(*model);
+    plan.evictUnread(rangesOf({read}));
 
     EXPECT_EQ(weights.evictions(), (Evictions{{2 * page, page}}));
 }
@@ -199,9 +215,10 @@ TEST(ConstantEvictionTest, DoesNothingForModelsWithNestedGraphs) {
 
     ConstantEvictionPlan plan(*model);
     const auto memory = memoryOf(constant);
-    plan.bind(*constant, memory, ReadKind::WeightRepack);
+    plan.bind(*constant, memory);
     plan.finishBinding();
-    plan.onSourceReadComplete(memory, ReadKind::WeightRepack);
+    plan.onSourceReadComplete(memory);
+    plan.evictUnread({});
 
     EXPECT_TRUE(weights.evictions().empty());
 }
@@ -212,15 +229,14 @@ TEST(ConstantEvictionTest, EvictsACandidateOnceAfterItsOwnReadCompletes) {
     const auto model = modelReading({constant});
     ConstantEvictionPlan plan(*model);
     const auto memory = memoryOf(constant);
-    plan.bind(*constant, memory, ReadKind::WeightRepack);
+    plan.bind(*constant, memory);
     plan.finishBinding();
 
-    plan.onSourceReadComplete(memory, ReadKind::ConstantTransform);
-    plan.onSourceReadComplete(memoryOf(constant), ReadKind::WeightRepack);
+    plan.onSourceReadComplete(memoryOf(constant));
     EXPECT_TRUE(weights.evictions().empty());
 
-    plan.onSourceReadComplete(memory, ReadKind::WeightRepack);
-    plan.onSourceReadComplete(memory, ReadKind::WeightRepack);
+    plan.onSourceReadComplete(memory);
+    plan.onSourceReadComplete(memory);
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
 
@@ -236,11 +252,11 @@ TEST(ConstantEvictionTest, SkipsSmallSharedAndOverlappingConstants) {
     std::vector<MemoryPtr> memories;
     for (const auto& constant : {small, shared, outer, inner}) {
         memories.push_back(memoryOf(constant));
-        plan.bind(*constant, memories.back(), ReadKind::WeightRepack);
+        plan.bind(*constant, memories.back());
     }
     plan.finishBinding();
     for (const auto& memory : memories) {
-        plan.onSourceReadComplete(memory, ReadKind::WeightRepack);
+        plan.onSourceReadComplete(memory);
     }
 
     EXPECT_TRUE(weights.evictions().empty());
@@ -254,9 +270,9 @@ TEST(ConstantEvictionTest, SkipsAConstantTheGraphCopied) {
     const auto copy = std::make_shared<Memory>(dnnl::engine(dnnl::engine::kind::cpu, 0),
                                                CpuBlockedMemoryDesc(ov::element::u8, Shape{mib}));
 
-    plan.bind(*constant, copy, ReadKind::WeightRepack);
+    plan.bind(*constant, copy);
     plan.finishBinding();
-    plan.onSourceReadComplete(copy, ReadKind::WeightRepack);
+    plan.onSourceReadComplete(copy);
 
     EXPECT_TRUE(weights.evictions().empty());
 }
@@ -275,9 +291,9 @@ TEST(ConstantEvictionTest, SkipsAConstantASnippetsBodyConstantOverlaps) {
     ConstantEvictionPlan plan(*model);
 
     const auto memory = memoryOf(outer);
-    plan.bind(*outer, memory, ReadKind::ConstantTransform);
+    plan.bind(*outer, memory);
     plan.finishBinding();
-    plan.onSourceReadComplete(memory, ReadKind::ConstantTransform);
+    plan.onSourceReadComplete(memory);
 
     EXPECT_TRUE(weights.evictions().empty());
 }
@@ -301,7 +317,7 @@ TEST(ConstantEvictionTest, WeightsRepackIsReportedOnlyWhenItReallyHappens) {
     // Packed before the constant is bound, so the next request for this layout is a cache hit.
     utils::prepareWeightsMemory(source, transposed, memory, context);
     const auto& plan = graphContext->getConstantEvictionPlan();
-    plan->bind(*constant, memory, ReadKind::WeightRepack);
+    plan->bind(*constant, memory);
     plan->finishBinding();
     utils::prepareWeightsMemory(source, transposed, memory, context);
     EXPECT_TRUE(weights.evictions().empty());
@@ -330,13 +346,35 @@ TEST(ConstantEvictionTest, GraphEvictsAConstantAfterItsConvertIsExecuted) {
     EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
 
-TEST(ConstantEvictionTest, GraphKeepsAConstantWithTwoReaders) {
+TEST(ConstantEvictionTest, GraphEvictsAConstantOnceAllItsConstantReadersHaveRun) {
     const Weights weights(mib);
     const auto model = modelConverting(weights.constant(0, {mib / sizeof(float)}, ov::element::f32), 2);
 
     createGraph(model);
 
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
+}
+
+TEST(ConstantEvictionTest, GraphKeepsAConstantARuntimeNodeStillReads) {
+    const Weights weights(mib);
+    const auto constant = weights.constant(0, {mib / sizeof(float)}, ov::element::f32);
+    const auto converted = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, constant->get_shape());
+    const auto add =
+        std::make_shared<ov::op::v1::Add>(converted, std::make_shared<ov::op::v0::Convert>(constant, ov::element::i32));
+
+    createGraph(modelReading({constant}, {converted}, {add}));
+
     EXPECT_TRUE(weights.evictions().empty());
+}
+
+// Read at run time unless the Input node copies it, which it does for f32 data with subnormals.
+TEST(ConstantEvictionTest, GraphEvictsAConstantTheInputNodeCopied) {
+    const Weights weights(mib);
+    std::fill_n(reinterpret_cast<uint32_t*>(weights.mapping->data()), mib / sizeof(uint32_t), 1U);
+
+    createGraph(modelReading({weights.constant(0, {mib / sizeof(float)}, ov::element::f32)}));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
 }
 
 // The Add keeps the node between it and the constant from being the model output.
@@ -364,7 +402,34 @@ TEST(ConstantEvictionTest, GraphEvictsEveryInputAConstantNodeHasRead) {
 
     createGraph(modelAddingTo(add));
 
-    EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}, {mib, mib}}));
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, 2 * mib}}));
+}
+
+// Neither constant spans a complete page, but the two together do.
+TEST(ConstantEvictionTest, GraphEvictsThePageTwoReadConstantsShare) {
+    const Weights weights(3 * page);
+    const auto head = weights.constant(0, {page / 2});
+    const auto tail = weights.constant(5 * page / 2, {page / 2});
+    const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, ov::Shape{page});
+    const auto sum = std::make_shared<ov::op::v1::Add>(
+        parameter,
+        std::make_shared<ov::op::v1::Add>(weights.constant(page / 2, {page}), weights.constant(3 * page / 2, {page})));
+
+    createGraph(modelReading({head, tail}, {parameter}, {sum}));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{page, page}}));
+}
+
+TEST(ConstantEvictionTest, GraphKeepsOnlyTheOverlapARuntimeNodeStillReads) {
+    const Weights weights(2 * mib);
+    const auto converted = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{mib});
+    const auto add = std::make_shared<ov::op::v1::Add>(
+        converted,
+        std::make_shared<ov::op::v0::Convert>(weights.constant(0, {mib}), ov::element::i32));
+
+    createGraph(modelReading({weights.constant(mib / 2, {mib})}, {converted}, {add}));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, mib / 2}, {3 * mib / 2, mib / 2}}));
 }
 
 TEST(ConstantEvictionTest, GraphKeepsAConstantReadThroughAView) {

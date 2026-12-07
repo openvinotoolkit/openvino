@@ -378,6 +378,49 @@ static std::tuple<std::vector<NodePtr>, std::vector<size_t>> ExtractExecutableNo
     return std::make_tuple(std::move(executableGraphNodes), std::move(executableSyncNodesInds));
 }
 
+// Address ranges of the constants the graph can still read once its constant nodes have run.
+static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::vector<NodePtr>& graphNodes) {
+    const auto overlaps = [](const IMemory& memory, uintptr_t begin, uintptr_t end) {
+        const auto data = reinterpret_cast<uintptr_t>(memory.getData());
+        return data < end && begin < data + memory.getSize();
+    };
+    ConstantEvictionPlan::AddressRanges live;
+    for (const auto& node : graphNodes) {
+        const auto* input = dynamic_cast<const node::Input*>(node.get());
+        const auto* constant = input ? input->getConstantOp() : nullptr;
+        if (!constant || !constant->get_byte_size()) {
+            continue;
+        }
+        const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
+        const auto end = begin + constant->get_byte_size();
+        const auto& edges = node->getChildEdges();
+        const bool read = std::any_of(edges.begin(), edges.end(), [&](const auto& weakEdge) {
+            const auto edge = weakEdge.lock();
+            if (!edge) {
+                return true;
+            }
+            // The Input node may have copied the constant; the copy does not read the original.
+            if (!overlaps(*edge->getMemoryPtr(), begin, end)) {
+                return false;
+            }
+            const auto consumer = edge->getChild();
+            // Constant nodes run once, at graph creation, and are skipped at inference.
+            if (!consumer->isConstant() || !consumer->isExecutable()) {
+                return true;
+            }
+            const auto& outputs = consumer->getChildEdges();
+            return std::any_of(outputs.begin(), outputs.end(), [&](const auto& weakOutput) {
+                const auto output = weakOutput.lock();
+                return !output || overlaps(*output->getMemoryPtr(), begin, end);
+            });
+        });
+        if (read) {
+            live.emplace_back(begin, end);
+        }
+    }
+    return live;
+}
+
 void Graph::Init(const std::shared_ptr<const ov::Model>& model,
                  const GraphContext::CPtr& context,
                  const std::vector<node::Input::InputConfig>& inputConfigs,
@@ -402,7 +445,8 @@ void Graph::Activate() {
     // OPENVINO_ASSERT(status == Status::Initialized, "Invalid graph status: ", static_cast<int>(status));
     Allocate();
 
-    if (const auto& eviction = m_context->getConstantEvictionPlan()) {
+    const auto& eviction = m_context->getConstantEvictionPlan();
+    if (eviction) {
         for (const auto& node : graphNodes) {
             const auto* input = dynamic_cast<const node::Input*>(node.get());
             if (!input || !input->getConstantOp() || node->getChildEdges().size() != 1) {
@@ -412,14 +456,12 @@ void Graph::Activate() {
             const auto consumer = edge->getChild();
             const auto type = consumer->getType();
             const auto port = edge->getOutputNum();
-            // A constant node runs once, when the graph is created, and does not read its inputs afterwards.
-            const bool constantTransform = consumer->isConstant();
             // A Snippets Subgraph may repack a constant input on any port at compile time.
             const bool weightInput =
-                !constantTransform &&
+                !consumer->isConstant() &&
                 (type == Type::Subgraph ||
                  (port == 1 && any_of(type, Type::MatMul, Type::FullyConnected, Type::Convolution)));
-            if (!weightInput && !constantTransform) {
+            if (!weightInput) {
                 continue;
             }
             // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
@@ -429,15 +471,15 @@ void Graph::Activate() {
                                      return conf.inPlace() == port;
                                  });
             if (!aliased) {
-                eviction->bind(*input->getConstantOp(),
-                               edge->getMemoryPtr(),
-                               weightInput ? ConstantEvictionPlan::ReadKind::WeightRepack
-                                           : ConstantEvictionPlan::ReadKind::ConstantTransform);
+                eviction->bind(*input->getConstantOp(), edge->getMemoryPtr());
             }
         }
         eviction->finishBinding();
     }
     CreatePrimitivesAndExecConstants();
+    if (eviction) {
+        eviction->evictUnread(constantRangesStillRead(graphNodes));
+    }
 
 #ifndef CPU_DEBUG_CAPS
     for (auto& graphNode : graphNodes) {
@@ -576,34 +618,6 @@ void Graph::CreatePrimitivesAndExecConstants() const {
     OV_ITT_SCOPE(FIRST_INFERENCE, itt::domains::ov_intel_cpu_LT, "Graph::CreatePrimitivesAndExecConstants");
     using shared_memory_ptr = WeightsSharing::SharedMemory::Ptr;
 
-    const auto executeConstant = [this](const NodePtr& node) {
-        ExecuteNodeWithCatch(node);
-        const auto& eviction = m_context->getConstantEvictionPlan();
-        if (!eviction || node->getChildEdges().empty()) {
-            return;
-        }
-        // An input that an output aliases is still read through that output.
-        const auto aliasedByOutput = [&node](const IMemory& source) {
-            const auto begin = reinterpret_cast<uintptr_t>(source.getData());
-            const auto& edges = node->getChildEdges();
-            return std::any_of(edges.begin(), edges.end(), [&](const auto& weakEdge) {
-                const auto edge = weakEdge.lock();
-                if (!edge) {
-                    return true;
-                }
-                const auto output = edge->getMemoryPtr();
-                const auto out = reinterpret_cast<uintptr_t>(output->getData());
-                return out >= begin ? out - begin < source.getSize() : begin - out < output->getSize();
-            });
-        };
-        for (size_t port = 0; port < node->getParentEdges().size(); ++port) {
-            const auto source = node->getParentEdgeAt(port)->getMemoryPtr();
-            if (eviction->isPending(source) && !aliasedByOutput(*source)) {
-                eviction->onSourceReadComplete(source, ConstantEvictionPlan::ReadKind::ConstantTransform);
-            }
-        }
-    };
-
     auto acquireSharedOutputs = [this](const NodePtr& node) {
         std::vector<shared_memory_ptr> outputs;
         bool hasLocalAllocatedEdges = false;
@@ -642,14 +656,14 @@ void Graph::CreatePrimitivesAndExecConstants() const {
             auto sharedOutputs = acquireSharedOutputs(node);
 
             if (std::get<0>(sharedOutputs) || std::get<1>(sharedOutputs)) {
-                executeConstant(node);
+                ExecuteNodeWithCatch(node);
 
                 for (auto& output : std::get<2>(sharedOutputs)) {
                     output->valid(true);
                 }
             }
         } else {
-            executeConstant(node);
+            ExecuteNodeWithCatch(node);
         }
     }
 }

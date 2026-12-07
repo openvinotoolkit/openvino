@@ -50,7 +50,7 @@ MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
                                        needShiftSignedToUnsigned,
                                        eviction ? &repacked : nullptr);
     if (repacked) {
-        eviction->onSourceReadComplete(weightsMem, ConstantEvictionPlan::ReadKind::WeightRepack);
+        eviction->onSourceReadComplete(weightsMem);
     }
     return result;
 }
