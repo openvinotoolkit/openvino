@@ -221,8 +221,8 @@ void ExecutionConfig::finalize(cldnn::engine& engine) {
 void ExecutionConfig::validate_experimental_swiglu_environment() {
     const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
     const auto env_name = std::string("OV_") + option.name();
-    if (!ov::util::getenv_string(env_name.c_str()).empty()) {
-        OPENVINO_THROW(option.name(), " cannot be set via environment; unset ", env_name, " and use the per-model property instead");
+    if (ov::util::getenv_bool(env_name.c_str())) {
+        OPENVINO_THROW(option.name(), " cannot be enabled via environment; unset ", env_name, " and use the per-model property instead");
     }
 }
 
@@ -424,7 +424,6 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
 }
 
 void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
-    validate_experimental_swiglu_environment();
 #ifdef ENABLE_DEBUG_CAPS
     validate_experimental_swiglu_debug_config(context->get_device_name());
 #endif

@@ -149,6 +149,43 @@ TEST(fully_connected_gpu, dynamic_byxf) {
         EXPECT_FLOAT_EQ(result[i], expected[i]) << i;
 }
 
+TEST(fully_connected_gpu, fp32_input_fp16_weights_fallback) {
+    auto& engine = get_test_engine();
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 7;
+    auto input = engine.allocate_memory({ov::PartialShape{1, 1, width}, data_types::f32, format::bfyx});
+    auto weights = engine.allocate_memory({ov::PartialShape{outputs, width}, data_types::f16, format::bfyx});
+    std::vector<float> input_values(width);
+    std::vector<ov::float16> weight_values(outputs * width);
+    for (size_t col = 0; col < width; ++col) {
+        input_values[col] = static_cast<float>(static_cast<int>(col % 9) - 4) * 0.1F;
+    }
+    for (size_t i = 0; i < weight_values.size(); ++i) {
+        weight_values[i] = ov::float16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02F);
+    }
+    set_values(input, input_values);
+    set_values(weights, weight_values);
+
+    topology topology(input_layout("input", input->get_layout()),
+                      data("weights", weights),
+                      fully_connected("fc", input_info("input"), "weights", "", data_types::f32, 3, 2));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(false));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    auto output = network.execute().at("fc").get_memory();
+
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), outputs);
+    for (size_t row = 0; row < outputs; ++row) {
+        double expected = 0.0;
+        for (size_t col = 0; col < width; ++col) {
+            expected += static_cast<float>(weight_values[row * width + col]) * input_values[col];
+        }
+        EXPECT_NEAR(result[row], expected, 1e-4);
+    }
+}
+
 namespace {
 cldnn::format::type layout_4d(cldnn::format f) {
     switch (f.value) {

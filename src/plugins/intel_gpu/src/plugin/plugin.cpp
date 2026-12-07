@@ -367,6 +367,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
+    ExecutionConfig::validate_experimental_swiglu_environment();
 
     auto transformed_model = clone_and_transform_model(model, config, context);
 
@@ -399,6 +400,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
+    ExecutionConfig::validate_experimental_swiglu_environment();
 
     auto transformed_model = clone_and_transform_model(model, config, context_impl);
 
@@ -713,11 +715,6 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         return decltype(ov::available_devices)::value_type {available_devices};
     }
     if (name == ov::internal::caching_properties) {
-        // Reject unsupported configuration sources before cache lookup can invalidate a valid entry.
-        ExecutionConfig::validate_experimental_swiglu_environment();
-#ifdef ENABLE_DEBUG_CAPS
-        ExecutionConfig{}.validate_experimental_swiglu_debug_config("GPU");
-#endif
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }
 

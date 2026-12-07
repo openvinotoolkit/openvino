@@ -563,6 +563,14 @@ TEST(execution_config, mixed_swiglu_environment_source_rejected) {
     }
 }
 
+TEST(execution_config, mixed_swiglu_false_environment_values_are_accepted) {
+    for (const char* value : {"0", "false", "off"}) {
+        SCOPED_TRACE(value);
+        ScopedEnvVar env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", value);
+        EXPECT_NO_THROW(ExecutionConfig::validate_experimental_swiglu_environment());
+    }
+}
+
 #ifdef ENABLE_DEBUG_CAPS
 // The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
 // finalize_impl(), so an option that comes from the environment has to be detected as well.

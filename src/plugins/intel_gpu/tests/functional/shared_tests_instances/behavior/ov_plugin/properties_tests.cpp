@@ -4,15 +4,56 @@
 
 #include "behavior/ov_plugin/properties_tests.hpp"
 
+#include <cstdlib>
+#include <sstream>
+#include <string>
+#include <utility>
 #include <openvino/runtime/auto/properties.hpp>
 #include <thread>
 
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 
 using namespace ov::test::behavior;
 
 namespace {
+
+class ScopedEnvironmentVariable {
+public:
+    ScopedEnvironmentVariable(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* previous = std::getenv(m_name.c_str())) {
+            m_had_previous = true;
+            m_previous = previous;
+        }
+#ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#endif
+    }
+
+    ~ScopedEnvironmentVariable() {
+#ifdef _WIN32
+        _putenv_s(m_name.c_str(), m_had_previous ? m_previous.c_str() : "");
+#else
+        if (m_had_previous) {
+            ::setenv(m_name.c_str(), m_previous.c_str(), 1);
+        } else {
+            ::unsetenv(m_name.c_str());
+        }
+#endif
+    }
+
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
+
+private:
+    std::string m_name;
+    std::string m_previous;
+    bool m_had_previous = false;
+};
 
 const std::vector<ov::AnyMap> gpu_properties = {
     {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)},
@@ -671,6 +712,30 @@ TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_GetMetricAndPrintNoThrow) 
         ASSERT_TRUE(std::find(caching_properties.begin(), caching_properties.end(), property_name) !=
                     caching_properties.end());
     }
+}
+
+TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_GetCachingPropertiesDoesNotReadSwiGLUEnvironment) {
+    ov::Core core = ov::test::utils::create_core();
+    for (const char* value : {"false", "true"}) {
+        SCOPED_TRACE(value);
+        ScopedEnvironmentVariable env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", value);
+        EXPECT_NO_THROW(core.get_property(target_device, ov::internal::caching_properties));
+    }
+}
+
+TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_SwiGLUEnvironmentIsRejectedForCompileAndImport) {
+    ov::Core core = ov::test::utils::create_core();
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{parameter}, ov::ParameterVector{parameter});
+    auto compiled = core.compile_model(model, target_device);
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    compiled.export_model(blob);
+
+    ScopedEnvironmentVariable env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", "true");
+    EXPECT_NO_THROW(core.get_property(target_device, ov::internal::caching_properties));
+    EXPECT_THROW(core.compile_model(model, target_device), ov::Exception);
+    blob.seekg(0);
+    EXPECT_THROW(core.import_model(blob, target_device), ov::Exception);
 }
 
 INSTANTIATE_TEST_SUITE_P(nightly_OVGetMetricPropsTest,
