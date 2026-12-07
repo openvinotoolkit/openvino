@@ -12,7 +12,7 @@ import tensorflow_hub as hub
 # noinspection PyUnresolvedReferences
 #import tensorflow_text  # do not delete, needed for text models. Commented due to ticket 179327
 from models_hub_common.test_convert_model import TestConvertModel
-from models_hub_common.utils import get_models_list, model_list_path, npu_compile_only
+from models_hub_common.utils import get_models_list, model_list_path, npu_compile_only, retry
 from openvino import Core, PartialShape
 
 from utils import unpack_tf_result, retrieve_inputs_info_for_signature
@@ -53,6 +53,7 @@ class TestTFReadModel(TestConvertModel):
             pass
         return None
 
+    @retry(3, exceptions=(OSError,), delay=5)
     def load_model(self, _, model_link: str):
         # inference model from a disk
         # so use model path for both TF and OV inferences

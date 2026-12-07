@@ -15,7 +15,7 @@ import tensorflow_hub as hub
 #import tensorflow_text  # do not delete, needed for text models. Commended due to ticket 179327
 from huggingface_hub import snapshot_download
 from models_hub_common.test_convert_model import TestConvertModel
-from models_hub_common.utils import get_models_list, model_list_path
+from models_hub_common.utils import get_models_list, model_list_path, retry
 from openvino import convert_model
 
 from utils import load_graph, get_input_signature, get_output_signature, unpack_tf_result, \
@@ -43,6 +43,7 @@ class TestTFHubConvertModel(TestConvertModel):
     def setup_class(self):
         self.model_dir = tempfile.TemporaryDirectory()
 
+    @retry(3, exceptions=(OSError,), delay=5)
     def load_model(self, model_name, model_link: str):
         if is_hf_link(model_link):
             model_cached = snapshot_download(model_name)  # required to avoid HF rate limits

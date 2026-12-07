@@ -10,7 +10,7 @@ try:
 except:
     pass
 from models_hub_common.multiprocessing_utils import multiprocessing_run
-from models_hub_common.utils import compare_two_tensors, npu_compile_only
+from models_hub_common.utils import accuracy_eps, compare_two_tensors, npu_compile_only
 from openvino import convert_model
 from openvino import Core
 
@@ -95,7 +95,7 @@ class TestConvertModel:
             "Different number of outputs between framework and OpenVINO:" \
             " {} vs. {}".format(len(fw_outputs), len(ov_outputs))
 
-        fw_eps = 5e-2
+        fw_eps = accuracy_eps(self.model_name)
         is_ok = True
         if isinstance(fw_outputs, np.ndarray):
             assert isinstance(ov_outputs, np.ndarray), "OV output structure does not match FW output."

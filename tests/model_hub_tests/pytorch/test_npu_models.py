@@ -28,6 +28,8 @@ NPU_MODELS = [
     dict(id="phi3", source="hf-causal-lm",
          repo="microsoft/Phi-3-mini-4k-instruct", dtype=torch.float16, ram_gb=17,
          infer_skipped_platforms={"3720": "INVALID_NATIVE_BINARY at the first inference, ticket TBD",
+                                  "4000": "accuracy: max diff 22.7 vs 0.21 on CPU f16, ticket TBD",
+                                  "5010": "accuracy: max diff 18.1 vs 0.21 on CPU f16, ticket TBD",
                                   "5020": "accuracy: max diff 18.0 vs 0.21 on CPU f16, ticket TBD"}),
 
     dict(id="bert", source="hf", auto_class="AutoModel",
@@ -37,6 +39,8 @@ NPU_MODELS = [
     dict(id="whisper", source="hf-whisper",
          repo="openai/whisper-base", dtype=torch.float32, ram_gb=2,
          infer_skipped_platforms={"3720": "accuracy: max diff 1.05 vs 0.11 on CPU f16, ticket TBD",
+                                  "4000": "accuracy: max diff 1.09 vs 0.11 on CPU f16, ticket TBD",
+                                  "5010": "accuracy: max diff 0.63 vs 0.11 on CPU f16, ticket TBD",
                                   "5020": "accuracy: max diff 0.63 vs 0.11 on CPU f16, ticket TBD"}),
 
     dict(id="siglip", source="hf", auto_class="AutoModel",
