@@ -38,6 +38,7 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
+#    include "openvino/op/relu.hpp"
 #    include "transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.hpp"
 #endif
 
@@ -163,6 +164,60 @@ bool is_arm64_oc1_conv(const std::shared_ptr<const ov::op::v1::Convolution>& con
                                                                  {0, 0},
                                                                  conv->get_pads_begin(),
                                                                  conv->get_pads_end());
+}
+
+bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
+    if (conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} || conv->get_dilations() != ov::Strides{1, 1} ||
+        conv->get_pads_begin() != ov::CoordinateDiff{1, 1} || conv->get_pads_end() != ov::CoordinateDiff{1, 1}) {
+        return false;
+    }
+    using ov::pass::low_precision::NetworkHelper;
+    const auto act_dq = NetworkHelper::getDequantization(conv);
+    const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
+    const bool is_u8_act = act_dq.data.get_node() != nullptr && act_dq.data.get_element_type() == ov::element::u8;
+    const bool is_i8_const_wei = wei_dq.data.get_node() != nullptr && !wei_dq.subtract &&
+                                 wei_dq.data.get_element_type() == ov::element::i8 &&
+                                 ov::is_type<ov::op::v0::Constant>(wei_dq.data.get_node_shared_ptr());
+    if (!is_u8_act || !is_i8_const_wei) {
+        return false;
+    }
+    if (act_dq.subtract) {
+        const auto zp_const = act_dq.subtractConstant;
+        if (!zp_const || !is_uniform_zero_point(zp_const)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
+    return has_arm64_sparse_i8mm_inputs(conv) &&
+           aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(conv->get_input_shape(0),
+                                                                           conv->get_input_shape(1),
+                                                                           conv->get_output_shape(0));
+}
+
+bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
+    if (!has_arm64_sparse_i8mm_inputs(conv) ||
+        !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(conv->get_input_shape(0),
+                                                                        conv->get_input_shape(1),
+                                                                        conv->get_output_shape(0))) {
+        return false;
+    }
+    auto consumer = get_consumer(conv->output(0));
+    if (consumer && ov::is_type<ov::op::v1::Add>(consumer)) {
+        consumer = get_consumer(consumer->output(0));
+    }
+    if (consumer && ov::is_type<ov::op::v0::Relu>(consumer)) {
+        consumer = get_consumer(consumer->output(0));
+    }
+    const auto fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(consumer);
+    if (!fq) {
+        return false;
+    }
+    const auto resolved_precision = ov::pass::low_precision::ResolvePrecisionAttribute::getDataPrecision(fq);
+    return resolved_precision.empty() ? fq->get_output_element_type(0) == ov::element::u8
+                                      : resolved_precision.precision == ov::element::Type_t::u8;
 }
 #endif
 
@@ -308,7 +363,7 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
     if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {
 #if defined(OPENVINO_ARCH_ARM64)
         return is_channel_bias_add(conv, add) && second_consumer->get_input_node_ptr(0) == add.get() &&
-               is_arm64_u8_oc16_conv(conv);
+               (is_arm64_u8_oc16_conv(conv) || is_arm64_sparse_i8mm_f32_conv(conv));
 #else
         return false;
 #endif
@@ -329,7 +384,8 @@ bool match_conv_stride_oc_ic_limit(const std::shared_ptr<const ov::Node>& node,
 #if defined(OPENVINO_ARCH_ARM64)
     // Temporary per-PR exemption for ARM64 Int8ConvolutionExecutor; match_conv_stride_oc_ic_limit is removed in #40778.
     if (const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node);
-        conv && (is_arm64_u8_oc16_conv(conv) || is_arm64_oc1_conv(conv))) {
+        conv && (is_arm64_u8_oc16_conv(conv) || is_arm64_oc1_conv(conv) || is_arm64_sparse_i8mm_u8_conv(conv) ||
+                 is_arm64_sparse_i8mm_f32_conv(conv))) {
         return false;
     }
 #endif

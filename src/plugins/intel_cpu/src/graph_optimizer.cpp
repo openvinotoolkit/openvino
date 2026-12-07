@@ -979,13 +979,18 @@ bool supportsArm64Int8ZeroPointFusion([[maybe_unused]] const std::shared_ptr<Con
     const auto& inDims = conv->getInputShapeAtPort(0).getStaticDims();
     const auto& weiDims = conv->getInputShapeAtPort(1).getStaticDims();
     const auto& outDims = conv->getOutputShapeAtPort(0).getStaticDims();
-    return aarch64::Int8ConvolutionExecutor::supportsOc1Geometry(inDims,
-                                                                 weiDims,
-                                                                 outDims,
-                                                                 conv->getStride(),
-                                                                 conv->getDilation(),
-                                                                 conv->getPaddingL(),
-                                                                 conv->getPaddingR());
+    const bool isOc1 = aarch64::Int8ConvolutionExecutor::supportsOc1Geometry(inDims,
+                                                                             weiDims,
+                                                                             outDims,
+                                                                             conv->getStride(),
+                                                                             conv->getDilation(),
+                                                                             conv->getPaddingL(),
+                                                                             conv->getPaddingR());
+    const bool isSparseF32 =
+        conv->getStride() == std::vector<size_t>{1, 1} && conv->getDilation() == std::vector<size_t>{0, 0} &&
+        conv->getPaddingL() == std::vector<ptrdiff_t>{1, 1} && conv->getPaddingR() == std::vector<ptrdiff_t>{1, 1} &&
+        aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(inDims, weiDims, outDims);
+    return isOc1 || isSparseF32;
 #    else
     return false;
 #    endif

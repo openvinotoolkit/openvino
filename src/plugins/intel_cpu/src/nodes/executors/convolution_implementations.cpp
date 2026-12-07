@@ -106,6 +106,7 @@ struct CreateOptimalConfigAclLowp {
 static const TypeMapping arm64Int8ConvTypeMapping{
     // {src, wei, bia, dst}                    pt<src, wei, bias, dst>
     {{_u8 | _i8, _i8, _f32 | _dynamic, _f32}, {bypass(), bypass(), bypass(), bypass()}},
+    {{_u8, _i8, _i32, _u8}, {bypass(), bypass(), bypass(), bypass()}},
 };
 
 struct CreateOptimalConfigArm64Int8 {

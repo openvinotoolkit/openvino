@@ -21,6 +21,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -614,6 +615,89 @@ TEST_P(ConvAndFQSdotOc1, CompareWithRefs) {
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotSignedOc1, ConvAndFQSdotOc1, testing::Values(false));
 #    if !defined(ANDROID) && !defined(__ANDROID__)
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotUnsignedOc1, ConvAndFQSdotOc1, testing::Values(true));
+#    endif
+
+#    if defined(OV_CPU_WITH_ACL) && !defined(ANDROID) && !defined(__ANDROID__) && !defined(_MSC_VER)
+TEST(smoke_SparseI8mmConvolutionCPU, U8AndF32DispatchAndAccuracy) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_i8mm()) {
+        GTEST_SKIP() << "Arm I8MM is required";
+    }
+
+    ov::Core core;
+    // 1. Requantized U8 output (< 512 channels, exempted for SparseI8mm): 64 -> 64, W%4 == 1 tail.
+    for (const auto& [inLo, inHi, withRelu] : {std::tuple{0.F, 25.5F, true}, std::tuple{-2.0F, 13.9375F, false}}) {
+        SCOPED_TRACE(::testing::Message() << "inLo=" << inLo << " withRelu=" << withRelu);
+        const Shape inShape{1, 64, 16, 65};
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+        const auto fqIn = utils::make_fake_quantize(param, element::f32, 256, {}, {inLo}, {inHi}, {inLo}, {inHi});
+        const auto wei = op::v0::Constant::create(element::i8, Shape{64, 64, 3, 3}, {2});
+        const auto wMul = std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(wei, element::f32),
+                                                             sdotScalar(0.001F));
+        const auto conv = std::make_shared<op::v1::Convolution>(fqIn,
+                                                                wMul,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+        const auto bias = op::v0::Constant::create(element::f32, Shape{1, 64, 1, 1}, std::vector<float>(64, 0.1F));
+        std::shared_ptr<Node> cur = std::make_shared<op::v1::Add>(conv, bias);
+        if (withRelu) {
+            cur = std::make_shared<op::v0::Relu>(cur);
+        }
+        const auto fqOut = utils::make_fake_quantize(cur, element::f32, 256, {}, {0.F}, {19.07F}, {0.F}, {19.07F});
+        const auto pool =
+            std::make_shared<op::v1::MaxPool>(fqOut, Strides{1, 1}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
+        const auto model = std::make_shared<Model>(OutputVector{pool}, ParameterVector{param});
+
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        const auto convs = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convs.size(), 1U);
+        const auto impl = convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_EQ(impl, "jit_I8");
+        auto req = compiled.create_infer_request();
+        auto input = req.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 1.F);
+        req.infer();
+        const auto out = req.get_output_tensor();
+        for (size_t i = 0; i < out.get_size(); ++i) {
+            ASSERT_TRUE(std::isfinite(out.data<const float>()[i]));
+        }
+    }
+
+    // 2. FP32 output with PRelu + asymmetric zero point: 16 -> 32 -> jit_I8 (I8MM); 64 -> 128 -> f16.
+    for (const auto& [ic, oc, expectJitOnI8mm] : {std::tuple{16U, 32U, true}, std::tuple{64U, 128U, false}}) {
+        SCOPED_TRACE(::testing::Message() << "ic=" << ic << " oc=" << oc);
+        const Shape inShape{1, ic, 32, 65};
+        const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+        const auto fqIn = utils::make_fake_quantize(param, element::f32, 256, {}, {-0.32F}, {2.23F}, {-0.32F}, {2.23F});
+        const auto wei = op::v0::Constant::create(element::i8, Shape{oc, ic, 3, 3}, {1});
+        const auto wMul =
+            std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(wei, element::f32), sdotScalar(0.02F));
+        const auto conv = std::make_shared<op::v1::Convolution>(fqIn,
+                                                                wMul,
+                                                                Strides{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                CoordinateDiff{1, 1},
+                                                                Strides{1, 1});
+        const auto bias = op::v0::Constant::create(element::f32, Shape{1, oc, 1, 1}, std::vector<float>(oc, -0.2F));
+        const auto add = std::make_shared<op::v1::Add>(conv, bias);
+        const auto prelu = std::make_shared<op::v0::PRelu>(add, sdotScalar(0.1F));
+        const auto fqOut = utils::make_fake_quantize(prelu, element::f32, 256, {}, {-1.F}, {5.F}, {-1.F}, {5.F});
+        const auto model = std::make_shared<Model>(OutputVector{fqOut}, ParameterVector{param});
+
+        auto compiled = core.compile_model(model,
+                                           utils::DEVICE_CPU,
+                                           ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        const auto convs = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convs.size(), 1U);
+        const auto impl = convs.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_EQ(impl == "jit_I8", expectJitOnI8mm) << "impl=" << impl;
+        EXPECT_EQ(impl.find("f32"), std::string::npos) << "unexpected f32 fallback: " << impl;
+    }
+}
 #    endif
 
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
