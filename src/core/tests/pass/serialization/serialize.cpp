@@ -6,8 +6,11 @@
 
 #include <gmock/gmock.h>
 
+#include <clocale>
 #include <fstream>
 #include <iterator>
+#include <sstream>
+#include <string>
 
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
@@ -16,6 +19,7 @@
 #include "openvino/core/version.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/mvn.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/tensor.hpp"
@@ -23,6 +27,50 @@
 #include "read_ir.hpp"
 
 namespace ov::test {
+namespace {
+
+class NumericLocaleGuard {
+public:
+    NumericLocaleGuard() : m_previous(std::setlocale(LC_NUMERIC, nullptr)) {}
+
+    ~NumericLocaleGuard() {
+        std::setlocale(LC_NUMERIC, m_previous.c_str());
+    }
+
+    NumericLocaleGuard(const NumericLocaleGuard&) = delete;
+    NumericLocaleGuard& operator=(const NumericLocaleGuard&) = delete;
+
+private:
+    std::string m_previous;
+};
+
+TEST(SerializeNumericLocaleTest, writes_decimal_point_for_double_attributes) {
+    const NumericLocaleGuard restore_locale;
+    bool has_decimal_comma = false;
+    for (const auto* name : {"de_DE.UTF-8", "German_Germany.1252"}) {
+        if (std::setlocale(LC_NUMERIC, name) && std::string(std::localeconv()->decimal_point) == ",") {
+            has_decimal_comma = true;
+            break;
+        }
+    }
+    if (!has_decimal_comma) {
+        GTEST_SKIP() << "No decimal-comma numeric locale is available";
+    }
+
+    const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 4});
+    const auto axes = op::v0::Constant::create(element::i64, Shape{1}, {1});
+    const auto mvn = std::make_shared<op::v6::MVN>(data, axes, true, 0.125, op::MVNEpsMode::INSIDE_SQRT);
+    const auto model = std::make_shared<Model>(OutputVector{mvn}, ParameterVector{data});
+    std::ostringstream xml;
+    std::ostringstream weights;
+    pass::Serialize(xml, weights).run_on_model(model);
+
+    const auto ir = xml.str();
+    EXPECT_NE(ir.find("eps=\"0.125\""), std::string::npos) << ir;
+    EXPECT_STREQ(std::localeconv()->decimal_point, ",");
+}
+
+}  // namespace
 
 using op::v0::Parameter, op::v0::Constant, op::v1::Add;
 

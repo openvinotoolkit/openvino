@@ -2,10 +2,8 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-import locale
 import os
 import sys
-import xml.etree.ElementTree as ET
 import numpy as np
 import pytest
 import math
@@ -607,30 +605,6 @@ def test_reshape_with_python_types_for_variable():
         "expected values as openvino.PartialShape, str, list or tuple."
         in str(e.value)
     )
-
-
-def test_serialize_float_attribute_independent_of_numeric_locale(tmp_path):
-    x = ops.parameter([2, 4], Type.f32)
-    mvn = ops.mvn(x, ops.constant([1], dtype=np.int64), True, 0.125, "inside_sqrt")
-    model = Model([mvn], [x])
-    original_locale = locale.setlocale(locale.LC_NUMERIC)
-    try:
-        for name in ("de_DE.UTF-8", "German_Germany.1252"):
-            try:
-                locale.setlocale(locale.LC_NUMERIC, name)
-            except locale.Error:
-                continue
-            if locale.localeconv()["decimal_point"] == ",":
-                break
-        else:
-            pytest.skip("No decimal-comma locale available")
-
-        path = tmp_path / "mvn.xml"
-        serialize(model, path, tmp_path / "mvn.bin")
-        eps = ET.parse(path).find('./layers/layer[@type="MVN"]/data').get("eps")
-        assert eps == "0.125"
-    finally:
-        locale.setlocale(locale.LC_NUMERIC, original_locale)
 
 
 # request - https://docs.pytest.org/en/7.1.x/reference/reference.html#request
