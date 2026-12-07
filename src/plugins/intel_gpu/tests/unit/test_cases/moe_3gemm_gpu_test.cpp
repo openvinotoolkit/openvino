@@ -1244,6 +1244,8 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
                                          prior_proxy_ids.size() * sizeof(uint32_t), true);
         network.get_primitive("proxy_router")->output_memory_ptr(1)->copy_to(
             network.get_stream(), prior_router_ids.data(), 0, 0, prior_router_ids.size() * sizeof(uint32_t), true);
+        lookahead->prefetcher().drain();
+        ASSERT_TRUE(state.consumed->load(std::memory_order_acquire));
         auto next_outputs = network.execute();
         auto next_state = lookahead->prediction("proxy_target");
         ASSERT_NE(next_state.hidden, nullptr);
