@@ -17,6 +17,7 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/transpose.hpp"
 
 namespace {
 
@@ -76,6 +77,15 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
                             "PA: the PA result is not reshaped to [tokens, 1, heads, head_size]");
             std::swap(shape[0], shape[1]);
             reader.get_node()->input(1).replace_source_output(reshape_const_for(shape));
+            // The Transpose that follows shares its order with the ones before
+            // the PA op, which are in another block of a variant. It takes its own.
+            for (const auto& transpose : reader.get_node()->output(0).get_target_inputs()) {
+                if (ov::is_type<ov::op::v1::Transpose>(transpose.get_node())) {
+                    const auto order = transpose.get_node()->input_value(1).get_node_shared_ptr();
+                    transpose.get_node()->input(1).replace_source_output(
+                        order->clone_with_new_inputs(order->input_values()));
+                }
+            }
         }
     }
     // The Gather of the sampled rows: [tokens, 1, hidden].
