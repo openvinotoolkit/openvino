@@ -30,10 +30,10 @@ class Plugin;
 // never gated, the same rule the utilization filter of the regular selection applies.
 //
 // A dedicated thread samples the telemetry (Plugin::get_device_utilizations / Plugin::get_low_power_mode) at a
-// fixed interval, and the platform change notifications of the telemetry client wake the waiters as well, so that
-// a window opening between two samples is picked up without waiting for the next poll. When the timeout expires
-// the wait fails with an ov::Exception; an inference which has already been dispatched is never cancelled, the
-// timeout only bounds the wait for the idle window.
+// fixed interval, but only while a wait is in progress. A platform change notification of the telemetry client
+// makes it sample at once, so that a window opening between two samples is picked up without waiting for the
+// next poll. When the timeout expires the wait fails with an ov::Exception; an inference which has already been
+// dispatched is never cancelled, the timeout only bounds the wait for the idle window.
 class BackgroundGate {
 public:
     struct Config {
@@ -62,7 +62,8 @@ public:
                        const DeviceName& pinned_device,
                        std::optional<std::chrono::steady_clock::time_point> deadline_override = {});
 
-    // Makes the waiters re-evaluate the condition, without changing the gate state
+    // Asks the poller for an immediate sample while a wait is in progress; the waiters re-evaluate the
+    // condition once it is published.
     void notify_platform_changed();
 
     // Ends every wait with an exception, without joining the polling thread (callers holding other locks must
@@ -73,6 +74,8 @@ private:
     struct Sample {
         std::unordered_map<std::string, float> utilizations;
         std::optional<bool> low_power_mode;
+        // when the telemetry query started: the values are at least as recent as this instant
+        std::chrono::steady_clock::time_point taken_at{};
     };
 
     void poll_loop();
@@ -95,6 +98,10 @@ private:
     Sample m_latest;
     bool m_has_sample = false;
     bool m_stopped = false;
+    // guarded by m_mutex: the wait_for_idle() calls in progress, the poller sleeps while there is none
+    unsigned m_waiters = 0;
+    // guarded by m_mutex: set by a platform change notification, consumed by the poller
+    bool m_sample_requested = false;
     // guarded by m_mutex: the devices the polling thread samples, grown by every wait_for_idle() and
     // read by the polling thread; cumulative because concurrent waiters may pin different devices
     std::vector<DeviceInformation> m_tracked;

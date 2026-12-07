@@ -37,7 +37,7 @@ std::list<DeviceInformation> to_device_list(const std::vector<DeviceInformation>
 
 BackgroundGate::BackgroundGate(Plugin& plugin, Config config) : m_plugin(plugin), m_config(std::move(config)) {
     m_poll_thread = std::thread(&BackgroundGate::poll_loop, this);
-    // Platform events (EPO gear changes, AI selector updates) open or close idle windows between two polls;
+    // Platform events (EPO gear changes) open or close idle windows between two polls;
     // without a telemetry backend nothing is notified and only the polling still moves the condition.
     m_observer_id = m_plugin.subscribe_telemetry_changes([this]() {
         notify_platform_changed();
@@ -125,11 +125,17 @@ std::string BackgroundGate::describe_locked(const Sample& sample) {
         }
         state += *sample.low_power_mode ? "low power mode" : "normal power mode";
     }
+    if (sample.taken_at != std::chrono::steady_clock::time_point{}) {
+        const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - sample.taken_at);
+        state += ", sampled " + std::to_string(age_ms.count()) + " ms ago";
+    }
     return state;
 }
 
 BackgroundGate::Sample BackgroundGate::take_sample(const std::vector<DeviceInformation>& devices) const {
     Sample sample;
+    sample.taken_at = std::chrono::steady_clock::now();
     if (!devices.empty()) {
         sample.utilizations = m_plugin.get_device_utilizations(to_device_list(devices));
     }
@@ -155,25 +161,26 @@ void BackgroundGate::publish_sample(Sample sample) {
 }
 
 void BackgroundGate::poll_loop() {
-    while (true) {
-        std::vector<DeviceInformation> tracked;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_stopped) {
-                return;
-            }
-            tracked = m_tracked;
-        }
-        if (!tracked.empty()) {
-            publish_sample(take_sample(tracked));
-        }
-        std::unique_lock<std::mutex> lock(m_mutex);
+    std::unique_lock<std::mutex> lock(m_mutex);
+    while (!m_stopped) {
+        // without a waiter there is nothing to publish, and a new waiter takes its own sample on entry
+        m_cv.wait(lock, [this] {
+            return m_stopped || m_waiters > 0;
+        });
+        m_cv.wait_for(lock, m_config.poll_interval, [this] {
+            return m_stopped || m_sample_requested || m_waiters == 0;
+        });
         if (m_stopped) {
             return;
         }
-        m_cv.wait_for(lock, m_config.poll_interval, [this] {
-            return m_stopped;
-        });
+        if (m_waiters == 0) {
+            continue;
+        }
+        m_sample_requested = false;
+        const auto tracked = m_tracked;
+        lock.unlock();
+        publish_sample(take_sample(tracked));
+        lock.lock();
     }
 }
 
@@ -207,6 +214,22 @@ void BackgroundGate::wait_for_idle(const std::vector<DeviceInformation>& candida
         // nothing to wait for: the inferences of this model are never gated
         return;
     }
+    // keeps the poller sampling for as long as this wait lasts, on every exit path
+    struct WaiterGuard {
+        BackgroundGate& gate;
+        std::unique_lock<std::mutex>& lock;
+        WaiterGuard(BackgroundGate& g, std::unique_lock<std::mutex>& l) : gate(g), lock(l) {
+            ++gate.m_waiters;
+            gate.m_cv.notify_all();
+        }
+        ~WaiterGuard() {
+            if (!lock.owns_lock()) {
+                lock.lock();
+            }
+            --gate.m_waiters;
+            gate.m_cv.notify_all();
+        }
+    } waiter(*this, lock);
     const std::vector<DeviceInformation> sample_devices = m_tracked;
     // every wait re-observes the platform on entry: a cold schedule must not pay a full poll interval when the
     // platform is already idle, and the retry of a background request whose selection just missed the window
@@ -269,6 +292,12 @@ void BackgroundGate::wait_for_idle(const std::vector<DeviceInformation>& candida
 }
 
 void BackgroundGate::notify_platform_changed() {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_waiters > 0) {
+            m_sample_requested = true;
+        }
+    }
     m_cv.notify_all();
 }
 

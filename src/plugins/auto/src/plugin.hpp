@@ -95,7 +95,7 @@ public:
     // Whether the telemetry backend (IPF) is operational; without it the resource aware selection cannot work.
     MOCKTESTMACRO bool is_telemetry_available() const;
 
-    // Subscribes to platform change notifications (EPO gear, AI selector data); see
+    // Subscribes to platform change notifications (EPO gear); see
     // device_monitor::TelemetryClient::add_change_observer. @return 0 when there is no telemetry backend.
     MOCKTESTMACRO device_monitor::TelemetryClient::ObserverId subscribe_telemetry_changes(
         std::function<void()> observer);

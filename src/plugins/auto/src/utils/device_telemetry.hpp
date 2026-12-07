@@ -29,7 +29,6 @@ namespace device_monitor {
 
 #ifdef OV_AUTO_ENABLE_IPF
 void gear_changed_callback(const char* path, const char* event, void* context);
-void ai_selector_event_callback(const char* path, const char* event, void* context);
 #endif
 
 class TelemetryClient {
@@ -52,8 +51,7 @@ public:
     using ChangeCallback = std::function<void()>;
     using ObserverId = uint64_t;
 
-    // Subscribes to platform change notifications: EPO gear changes and, when the platform offers it, data
-    // events of the AI selector node (the source of the utilization snapshot). Callbacks run on the IPF event
+    // Subscribes to platform change notifications (EPO gear changes). Callbacks run on the IPF event
     // thread and must return quickly. @return an id for remove_change_observer(), or 0 when there is no
     // telemetry backend to notify about (never unsubscribed in that case).
     ObserverId add_change_observer(ChangeCallback callback);
@@ -64,7 +62,6 @@ public:
 private:
 #ifdef OV_AUTO_ENABLE_IPF
     friend void gear_changed_callback(const char* path, const char* event, void* context);
-    friend void ai_selector_event_callback(const char* path, const char* event, void* context);
 #endif
     class Impl;
     std::unique_ptr<Impl> m_impl;

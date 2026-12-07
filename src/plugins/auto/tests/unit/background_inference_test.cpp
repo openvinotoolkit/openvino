@@ -347,6 +347,8 @@ TEST_F(AutoBackgroundGateTest, waits_for_the_window_and_times_out_with_state) {
         EXPECT_THAT(std::string(ex.what()), HasSubstr("Background inference timed out"));
         EXPECT_THAT(std::string(ex.what()), HasSubstr("GPU.0<80%"));
         EXPECT_THAT(std::string(ex.what()), HasSubstr("95.0"));
+        EXPECT_THAT(std::string(ex.what()), HasSubstr("sampled "));
+        EXPECT_THAT(std::string(ex.what()), HasSubstr(" ms ago"));
     }
     EXPECT_TRUE(timed_out);
     EXPECT_GE(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -406,6 +408,62 @@ TEST_F(AutoBackgroundGateTest, event_notification_opens_the_window_before_the_ne
     // the platform event arrives before the waiter even starts: the fresh wait evaluates the idle latest sample
     gate.notify_platform_changed();
     expect_window_opens(gate, candidates(), "", 200ms);
+}
+
+// a notification which arrives while a wait is blocked makes the poller sample at once, instead of at its next tick
+TEST_F(AutoBackgroundGateTest, event_notification_during_a_wait_requests_an_immediate_sample) {
+    busy_->store(true);
+    config_.timeout_ms = 0;
+    config_.poll_interval = 10s;  // a poll can only arrive far in the future
+    config_.thresholds = {{"GPU.0", 80}, {"CPU", 80}};
+    BackgroundGate gate(*plugin_, config_);
+    std::promise<std::exception_ptr> result;
+    auto future = result.get_future();
+    std::thread waiter([&gate, &result] {
+        try {
+            gate.wait_for_idle(candidates(), "");
+            result.set_value(nullptr);
+        } catch (...) {
+            result.set_value(std::current_exception());
+        }
+    });
+    std::this_thread::sleep_for(100ms);
+    ASSERT_EQ(std::future_status::timeout, future.wait_for(0ms));  // blocked on the busy platform
+    busy_->store(false);
+    gate.notify_platform_changed();
+    const auto status = future.wait_for(1s);
+    if (status != std::future_status::ready) {
+        gate.abort();
+    }
+    waiter.join();
+    ASSERT_EQ(std::future_status::ready, status);
+    EXPECT_FALSE(future.get());
+}
+
+// the poller only works for a waiter: once the wait is over the telemetry is not queried anymore
+TEST_F(AutoBackgroundGateTest, poller_stops_sampling_when_nobody_waits) {
+    auto queries = std::make_shared<std::atomic<int>>(0);
+    ON_CALL(*plugin_, get_device_utilizations)
+        .WillByDefault([queries](const std::list<DeviceInformation>& devices) {
+            ++*queries;
+            std::unordered_map<std::string, float> result;
+            for (const auto& device : devices) {
+                result[device.device_name] = 10.0f;
+            }
+            return result;
+        });
+    config_.timeout_ms = 0;
+    config_.poll_interval = 10ms;
+    config_.thresholds = {{"GPU.0", 80}, {"CPU", 80}};
+    BackgroundGate gate(*plugin_, config_);
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(0, queries->load());  // no wait yet
+    expect_window_opens(gate, candidates(), "", 500ms);
+    std::this_thread::sleep_for(50ms);  // lets the poller settle after the wait
+    const int after_wait = queries->load();
+    EXPECT_GE(after_wait, 1);
+    std::this_thread::sleep_for(200ms);  // twenty poll intervals
+    EXPECT_EQ(after_wait, queries->load());
 }
 
 TEST_F(AutoBackgroundGateTest, abort_fails_an_inflight_wait) {
