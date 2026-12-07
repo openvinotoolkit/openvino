@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -31,13 +30,18 @@
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
-#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/reference/irdft.hpp"
-#include "openvino/reference/rdft.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
+
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cstdint>
+
+#    include "openvino/core/shape.hpp"
+#    include "openvino/reference/irdft.hpp"
+#    include "openvino/reference/rdft.hpp"
+#endif
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"

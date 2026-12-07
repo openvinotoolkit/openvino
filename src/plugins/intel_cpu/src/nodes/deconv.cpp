@@ -57,7 +57,9 @@
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "shape_inference/shape_inference_status.hpp"
 #include "utils/general_utils.h"
-#include "utils/precision_support.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "utils/precision_support.h"
+#endif
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_deconv.hpp"
