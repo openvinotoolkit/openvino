@@ -156,6 +156,23 @@ TEST_F(MPOptionsOnDevicesTest, InputStagingDoesNotChangeTheResult) {
     expect_same_bits(staged, run(model, input));
 }
 
+// An output tensor the caller sets is the one the result is written to.
+TEST_F(MPOptionsOnDevicesTest, WritesTheResultIntoTheCallersOutputTensor) {
+    const BlockConfig config;
+    const auto model = make_transformer_block(config);
+    const auto input = make_block_input(config, 16);
+    const auto expected = run(model, input);
+
+    auto request = core.compile_model(model, mp_device(world_size), tensor_parallel()).create_infer_request();
+    ov::Tensor output(expected.get_element_type(), expected.get_shape());
+    std::memset(output.data(), 0, output.get_byte_size());
+    request.set_output_tensor(output);
+    request.set_input_tensor(input);
+    request.infer();
+    expect_same_bits(expected, output);
+    EXPECT_EQ(request.get_output_tensor().data(), output.data());
+}
+
 // After a reset every rank's slice of the state starts over: a prompt gives what it gave first.
 TEST_F(MPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
     BlockConfig config;

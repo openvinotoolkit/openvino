@@ -173,7 +173,7 @@ nothing measurable without a collector attached) cover the rest for VTune or any
 |---|---|
 | `ov::mp::plugin` | `MP::compile_model`, `MP::check_collective_support`, `MP::create_rank_contexts`, `MP::compile_rank` (one per rank, in rank order), `MP::import_model`, `MP::export_model` |
 | `ov::mp::tp::transforms` | `TPLayerAnalyzer` > `TPBlockPasses`, `TPShardingVerifier`; `TPWeightShardingPass`, `TPInsertCollectives` (per rank) |
-| `ov::mp::inference` | `MP::infer` > `MP::set_rank_inputs`, `MP::run_ranks` > `MP::rank_infer` (on each rank's worker thread), `MP::collect_outputs`; `MP::state_reset` / `state_set` / `state_get` |
+| `ov::mp::inference` | `MP::infer` > `MP::set_rank_inputs`, `MP::run_ranks` > `MP::rank_infer` (on each rank's worker thread); `MP::state_reset` / `state_set` / `state_get` |
 | `ov::mp::collective` (GPU) | per call on the rank's thread: `tp_allreduce_rendezvous`, `tp_allreduce_wait_previous_splice`, `tp_allreduce_record` (only when it re-records), `tp_allreduce_append` or `tp_allreduce_execute_sync`; `tp_gather_rendezvous`, `tp_gather_append`; `mp_communicator_connect`, `mp_staging_grow` |
 
 Without VTune, the ITT API's reference collector logs every task: build
@@ -322,10 +322,10 @@ support reasons come from the device plugin's own queries
 |                           | allocate/reallocate/deallocate, available memory following the allocation, a failed reallocation keeping the cache, cache ports          |
 |                           | refused, no inference without a cache; prefill and two-step accuracy against a single device (requests created before and after the    |
 |                           | allocation, a reallocation in between), copy_blocks and zero_blocks checked through decode numerics                                    |
-| `MPSerializationTest`     | export/import round-trip, cache entries per topology and per rank property, foreign and truncated blobs, an import asking for another parallelism, weightless caching |
+| `MPSerializationTest`     | export/import round-trip, cache entries per topology and per rank property, foreign and truncated blobs, an import asking for another parallelism, weightless caching, a name too long for the blob refused on export |
 | `MPDeviceNameTest`        | The device name and the config, refused before any device is touched: too few devices, mixed types, empty entries, several streams, linear attention, the parallelism missing, not supported or unknown |
 | `MPDevicePropertiesTest`  | Properties reaching the ranks, the device plugin's refusals with its reasons and the backends it has, weights that do not fit a nearly full device, the named backend, host tensors of the MP context, two MP models over the same devices |
-| `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the parallelism as a caching property and set on the plugin, the timeout validation, a fixed staging and input staging end to end, `reset_state`; with MP debug caps the unsharded LM head and the sharding-state dump |
+| `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the parallelism as a caching property and set on the plugin, the timeout validation, a fixed staging and input staging end to end, an output tensor the caller sets, `reset_state`; with MP debug caps the unsharded LM head and the sharding-state dump |
 
 ### The collective contract: `MPCollectiveContractTest` (shared)
 
@@ -350,7 +350,7 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 | Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the gather on the root or refused, graph order over many inferences |
 | Queries              | answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept; a refusal names the backend asked for |
 | Channels             | refuses a model whose streams do not fit the context's channels                                                        |
-| Timeout              | times out the setup and a call the peers never join, and keeps the group failed afterwards                             |
+| Timeout              | times out the setup and a call the peers never join, fails the peers of a rank that fails before a collective at once, and keeps the group failed afterwards |
 | Host tensors         | reads host tensors of any rank's context on every rank                                                                 |
 | Constants            | takes constants that are views of a host buffer as copies, never reading the buffer in place after compilation         |
 | Device tensors       | reads and writes the rank's own device tensors in place                                                                |

@@ -23,8 +23,8 @@ class CompiledModel;
 /// \brief Inference request for single-graph tensor parallel.
 ///
 /// Every rank has a compiled model of its own, with the collectives already in
-/// the graph. An inference sets the user's inputs on all of them, runs them in
-/// parallel and reads the outputs back from rank 0.
+/// the graph. An inference sets the user's inputs on all of them and runs them in
+/// parallel. The outputs are rank 0's: their tensors are got and set on rank 0's request.
 class InferRequest : public ov::ISyncInferRequest {
 public:
     explicit InferRequest(const std::shared_ptr<const CompiledModel>& compiled_model);
@@ -32,13 +32,14 @@ public:
 
     void infer() override;
 
-    /// The paged-attention cache ports are bound by the plugin (ov::plugin_managed_cache): refused here.
+    /// Outputs go to rank 0's request; the paged-attention cache ports are bound by the plugin
+    /// (ov::plugin_managed_cache) and refused here.
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override;
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
 
     /// The caller is not expected to supply the paged-attention cache: that
     /// memory belongs to the plugin, which binds it per rank. Every other
-    /// port still has to carry a tensor before an inference starts.
+    /// input still has to carry a tensor before an inference starts; rank 0 checks the outputs.
     void check_tensors() const override;
 
     std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override;
@@ -56,9 +57,6 @@ private:
 
     /// Run all ranks and wait for them.
     void run_ranks();
-
-    /// Publish rank 0's outputs as this request's own.
-    void collect_outputs();
 
     /// Returns the tensor to hand rank `rank` for user input `input_idx`, or a
     /// null pointer to hand the caller's tensor unchanged.

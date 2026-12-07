@@ -100,9 +100,9 @@ void CompiledModel::export_model(std::ostream& stream) const {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_plugin, "MP::export_model");
     stream.write(mp_blob::magic, sizeof(mp_blob::magic));
     mp_blob::write_trivial<uint32_t>(stream, mp_blob::version);
-    mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_rank_compiled.size()));
+    mp_blob::write_count(stream, m_rank_compiled.size(), mp_blob::max_world_size, "ranks");
     mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_config.get_parallelism()));
-    mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_sharded_state_ids.size()));
+    mp_blob::write_count(stream, m_sharded_state_ids.size(), mp_blob::max_sharded_states, "sharded states");
     mp_blob::write_trivial<uint32_t>(stream, m_state_replicas);
 
     for (const auto& name : m_device_names) {
@@ -110,11 +110,11 @@ void CompiledModel::export_model(std::ostream& stream) const {
     }
 
     for (const auto& id : m_sharded_state_ids) {
-        mp_blob::write_string(stream, id);
+        mp_blob::write_string(stream, id, mp_blob::max_variable_id_length);
     }
 
     for (const auto* ports : {&inputs(), &outputs()}) {
-        mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(ports->size()));
+        mp_blob::write_count(stream, ports->size(), mp_blob::max_ports, "ports of one direction");
         for (const auto& port : *ports) {
             mp_blob::write_port(stream, port);
         }

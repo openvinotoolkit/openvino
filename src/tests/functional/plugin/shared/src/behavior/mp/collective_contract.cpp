@@ -18,8 +18,9 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/runtime/properties.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "ov_ops/tp_all_reduce.hpp"
 #include "ov_ops/tp_gather.hpp"
 
@@ -572,6 +573,30 @@ TEST_P(MPCollectiveContractTest, ACallTimesOutWithoutThePeersAndTheGroupStaysFai
     for (size_t rank = 0; rank < m_world_size; ++rank)
         requests[rank].set_input_tensor(exact_input(rank));
     OV_EXPECT_THROW_HAS_SUBSTRING(run_ranks(requests), ov::Exception, "");
+}
+
+// A rank whose inference fails before a collective fails its peers' call at once, not after the timeout.
+// Folding [1, n] into [2, n / 2] runs for an even n and fails for an odd one, which only the last rank gets.
+TEST_P(MPCollectiveContractTest, ARankThatFailsBeforeACollectiveFailsItsPeersAtOnce) {
+    constexpr int64_t long_timeout = 60000;
+    auto contexts = create_contexts({}, long_timeout);
+    auto requests = compile(contexts, [&](uint32_t rank) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+        auto pairs = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {2, -1});
+        auto fold = std::make_shared<ov::op::v1::Reshape>(x, pairs, false);
+        auto reduce = std::make_shared<TPAllReduce>(fold, rank, ranks(), 0, 0, ReduceOp::SUM);
+        return std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{x});
+    });
+    auto run_with_last_rank_folding = [&](size_t last_elements) {
+        for (size_t rank = 0; rank < m_world_size; ++rank)
+            requests[rank].set_input_tensor(
+                exact_input(rank, {1, rank + 1 == m_world_size ? last_elements : elements}));
+        run_ranks(requests);
+    };
+    run_with_last_rank_folding(elements);
+    const auto started = std::chrono::steady_clock::now();
+    OV_EXPECT_THROW_HAS_SUBSTRING(run_with_last_rank_folding(elements - 1), ov::Exception, "");
+    EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{long_timeout / 4});
 }
 
 // ---- Memory ----

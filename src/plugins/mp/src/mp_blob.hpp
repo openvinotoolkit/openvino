@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <istream>
 #include <ostream>
@@ -84,9 +85,24 @@ T read_trivial(std::istream& s) {
     return v;
 }
 
-inline void write_string(std::ostream& s, const std::string& v) {
+inline void write_string(std::ostream& s, const std::string& v, uint32_t max_length = max_device_name_length) {
+    // read_string() refuses a longer one, so the blob would never load.
+    OPENVINO_ASSERT(v.size() <= max_length,
+                    "[MP] cannot export '",
+                    v.substr(0, 64),
+                    "...' (",
+                    v.size(),
+                    " bytes): an MP compiled blob holds strings of at most ",
+                    max_length,
+                    " bytes");
     write_trivial<uint32_t>(s, static_cast<uint32_t>(v.size()));
     s.write(v.data(), static_cast<std::streamsize>(v.size()));
+}
+
+/// A count the reader bounds by `max`, refused here for the same reason as a long string.
+inline void write_count(std::ostream& s, std::size_t count, uint32_t max, const char* what) {
+    OPENVINO_ASSERT(count <= max, "[MP] cannot export ", count, " ", what, ": an MP compiled blob holds at most ", max);
+    write_trivial<uint32_t>(s, static_cast<uint32_t>(count));
 }
 
 inline std::string read_string(std::istream& s, uint32_t max_length = max_device_name_length) {
@@ -109,13 +125,13 @@ struct Port {
 };
 
 inline void write_port(std::ostream& s, const ov::Output<const ov::Node>& port) {
-    write_string(s, port.get_node()->get_friendly_name());
+    write_string(s, port.get_node()->get_friendly_name(), max_variable_id_length);
     write_string(s, port.get_element_type().to_string());
-    write_string(s, port.get_partial_shape().to_string());
+    write_string(s, port.get_partial_shape().to_string(), max_variable_id_length);
     const auto& names = port.get_names();
-    write_trivial<uint32_t>(s, static_cast<uint32_t>(names.size()));
+    write_count(s, names.size(), max_port_names, "names of one port");
     for (const auto& name : names) {
-        write_string(s, name);
+        write_string(s, name, max_variable_id_length);
     }
 }
 

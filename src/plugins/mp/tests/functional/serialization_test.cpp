@@ -273,6 +273,23 @@ TEST_F(MPSerializationTest, ImportRejectsForeignBlob) {
     EXPECT_THROW(core.import_model(blob, mp_device(world_size), tp_config()), ov::Exception);
 }
 
+// A name longer than an import reads back is refused on export rather than written into a blob that would
+// never load: with a cache directory the model still compiles, it is just not cached.
+TEST_F(MPSerializationTest, ExportRefusesWhatTheImportWouldReject) {
+    auto model = make_transformer_block(BlockConfig{});
+    model->output(0).get_tensor().add_names({std::string(5000, 'x')});
+
+    std::stringstream blob;
+    OV_EXPECT_THROW(core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob),
+                    ov::Exception,
+                    ::testing::HasSubstr("(5000 bytes): an MP compiled blob holds strings of at most 4096 bytes"));
+
+    core.set_property(ov::cache_dir(cache_dir()));
+    core.compile_model(model, mp_device(world_size), tp_config());
+    EXPECT_FALSE(core.compile_model(model, mp_device(world_size), tp_config()).get_property(ov::loaded_from_cache));
+    core.set_property(ov::cache_dir(""));
+}
+
 // A blob that ends inside the MP header must be refused before any of it is
 // acted on -- the world size and the per-rank lengths read from it drive both
 // an allocation and a seek.
