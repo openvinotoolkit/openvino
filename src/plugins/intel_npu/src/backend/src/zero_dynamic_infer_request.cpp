@@ -161,27 +161,11 @@ ov::Shape getInitialDynamicTensorShape(const intel_npu::IODescriptor& descriptor
         return descriptor.shapeFromIRModel->get_shape();
     }
 
-    if (descriptor.shapeFromIRModel.has_value() && descriptor.shapeFromIRModel->is_dynamic()) {
-        const auto minShape = descriptor.shapeFromIRModel->get_min_shape();
-        ov::Shape result;
-        result.reserve(minShape.size());
-        for (const auto& dim : minShape) {
-            result.push_back(dim == 0 ? 1 : dim);
-        }
-        return result;
-    }
-
-    if (descriptor.shapeFromCompiler.rank().is_static()) {
-        const auto minShape = descriptor.shapeFromCompiler.get_min_shape();
-        ov::Shape result;
-        result.reserve(minShape.size());
-        for (const auto& dim : minShape) {
-            result.push_back(dim == 0 ? 1 : dim);
-        }
-        return result;
-    }
-
-    return descriptor.shapeFromCompiler.get_shape();
+    // No user tensor was provided for a dynamic tensor: allocate at the compiler-reported maximum shape rather
+    // than a minimum/clamped shape. The compiled graph's bytecode can assume a minimum spatial extent (e.g. a
+    // convolution kernel window or a loop trip count) that a clamped minimum shape does not guarantee, which can
+    // crash during shape prediction (buffer.subview) or actual inference (scf.for backtracking assertions).
+    return descriptor.shapeFromCompiler.get_max_shape();
 }
 
 }  // namespace
@@ -269,10 +253,10 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
                 // If userTensor is set, use userTensor to update memref handle in prediction
                 inputTensors[i] = userTensor._ptr;
             } else {
-                // No user tensor was provided for this input: leave the entry null so the pipeline falls back
-                // to the graph metadata max shape instead of the plugin's placeholder allocation shape, which
-                // can be too small (e.g. smaller than a convolution kernel) for the shape-prediction program.
-                inputTensors[i] = nullptr;
+                // If userTensor is not set, use levelZeroTensor. getInitialDynamicTensorShape() already allocates
+                // this tensor at the compiler max shape for dynamic descriptors, so it is a safe, consistent size
+                // to both predict against and later execute the real inference with.
+                inputTensors[i] = get_level_zero_input(i);
             }
         }
         // Update output Info
@@ -282,9 +266,8 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
                 // If userTensor is set, use userTensor to update memref handle in prediction
                 outputTensors[i] = userTensor._ptr;
             } else {
-                // No user tensor was provided for this output either: same reasoning as above, fall back to
-                // the graph metadata max shape rather than the plugin's placeholder allocation shape.
-                outputTensors[i] = nullptr;
+                // If userTensor is not set, use levelZeroTensor
+                outputTensors[i] = _levelZeroOutputTensors.at(i);
             }
         }
 
