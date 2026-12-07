@@ -34,6 +34,9 @@ if(OV_CPU_WITH_DNNL)
     list(APPEND CPU_UTILS_INCLUDE_PATHS
         $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/src
         $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/thirdparty/onednn/third_party)
+    if(AARCH64)
+        list(APPEND CPU_UTILS_INCLUDE_PATHS $<TARGET_PROPERTY:dnnl,INCLUDE_DIRECTORIES>)
+    endif()
 endif()
 if(RISCV64)
     list(APPEND CPU_UTILS_LINK_LIBRARIES xbyak_riscv)

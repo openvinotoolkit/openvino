@@ -59,7 +59,8 @@ A `gh-aw` workflow is a Markdown file with a YAML frontmatter block and a natura
 
 * **Frontmatter** configures the workflow the same way a normal GitHub Actions workflow is configured —
   `on:` triggers, `permissions:`, `concurrency:`, plus `gh-aw`-specific keys:
-  * `engine:` — the agent runtime (`copilot`) and `model:` (`claude-sonnet-5`).
+  * `engine:` and `model:` — the agent runtime (`copilot`) and model selection: a fixed `model:` or
+    `model: router` (with a top-level `model-routing:` block) for per-run selection.
   * `network:` — the network policy enforced by a firewall proxy around the agent.
   * `tools:` — which tool servers the agent may use (for example the GitHub MCP server toolsets, and
     the `repo-memory` store).
@@ -100,12 +101,54 @@ See [Maintaining the workflows](#maintaining-the-workflows) for details.
 | | **CI Doctor** | **CI Doctor — Merge Queue** | **CI Doctor — Post-Commit** |
 | --- | --- | --- | --- |
 | Source | [`ci-doctor.md`](../../../../.github/workflows/ci-doctor.md) | [`ci-doctor-mq.md`](../../../../.github/workflows/ci-doctor-mq.md) | [`ci-doctor-post-commit.md`](../../../../.github/workflows/ci-doctor-post-commit.md) |
-| Trigger | On demand: `/ci-doctor` comment on a PR | Automatic: a monitored workflow finishes a `merge_group` run with `failure` | Automatic: a monitored workflow finishes a `push` run with `failure` |
+| Trigger | On demand: `/ci-doctor` comment on a PR | Automatic: a monitored workflow finishes a `merge_group` run with `failure` and its `Overall_Status` job failed | Automatic: a monitored workflow finishes a `push` run with `failure` and its `Overall_Status` job failed |
 | Scope | **Every** failed pipeline on the PR head commit | A **single** failed merge-queue run | A **single** failed post-commit run |
 | Knowledge base | Reads the MQ pattern database (read-only) | **Writes** the MQ pattern database (investigations + patterns) | **Writes** its own post-commit pattern database (investigations + patterns) |
 | Output | One consolidated PR comment | Microsoft Teams notification (+ optional PR comment, re-run, re-queue) | Microsoft Teams notification only |
 | Remediation | Report only | Can re-run failed jobs, re-add the PR to the merge queue, escalate recurring failures | Report only (never re-runs or re-queues) |
-| Engine / model | `copilot` / `claude-sonnet-5` | `copilot` / `claude-sonnet-5` | `copilot` / `claude-sonnet-5` |
+| Engine / model | `copilot` / automatic cost routing | `copilot` / automatic cost routing | `copilot` / automatic cost routing |
+
+All four agentic workflows (the three investigators and Weekly Remediation) use experimental
+[model routing](https://github.github.com/gh-aw/reference/model-routing/) with the same settings to
+select the main agent's model and reasoning effort for each run:
+
+```yaml
+engine:
+  id: copilot
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
+```
+
+`model: router` lets each task choose the cost level; it replaces the deprecated
+`engine.model-routing` with `goal: cost` and `mode: auto`. The shortlist limits only the main agent;
+it is not a global `models.allowed` policy for sub-agents or built-in agents. The router only
+considers shortlisted models that have benchmark data in the pinned AWF release (GPT-6.2 Sol and
+the MAI models need AWF v0.29.21 or newer), and routing fails if none of the candidates is
+available. Keep the four shortlists identical when changing one of them.
+
+[`learning: observe`](https://github.github.com/gh-aw/reference/adaptive-routing/) records the selected
+model and effort, the outcome and the cost of each eligible run without changing the router's pick.
+Only first attempts whose workflow definition comes from the default branch are recorded. Opting in
+adds a `push_routing_history` job (`contents: write`, `actions: read`, using `GITHUB_TOKEN`) that
+appends to the `memory/adaptive-routing/<workflow>` branch; the agent never sees that branch. Use
+`gh aw routing status <workflow>` to inspect the evidence before considering `learning: true`, which
+lets the firewall test and switch models on its own.
+
+The router classifies the task from the rendered prompt only; it never reads files, so pre-downloaded
+logs cannot influence the choice. To give it real signal, the MQ and Post-Commit investigators render a
+bounded **failure snapshot** and a heuristic **needed effort** estimate into the shared prompt from
+the pre-activation gate's `failure_summary` and `needed_effort` outputs (see the gate description below). The `/ci-doctor` PR investigator has no such snapshot, so its
+routing decision is based on its static prompt.
 
 ## CI Doctor (pull request, on-demand)
 
@@ -162,12 +205,13 @@ was a **merge-queue** run that **failed**:
 
 ```yaml
 on:
+  needs: [check_overall_status]
   workflow_run:
     workflows: ["Linux (Ubuntu 22.04, Python 3.11)", "Windows (VS 2022, Python 3.11, Release)", ...]
     types: [completed]
     branches: ["gh-readonly-queue/**"]
 
-if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'merge_group') }}
+if: ${{ needs.check_overall_status.outputs.should_investigate == 'true' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'merge_group')) }}
 ```
 
 `gh aw compile` requires a positive `workflow_run.branches` scope (check `CTR-021`). Merge-queue runs
@@ -175,6 +219,56 @@ always execute on GitHub-created `gh-readonly-queue/<base>/pr-<N>-<sha>` branche
 including for PRs from forks, so `gh-readonly-queue/**` still covers every merge-queue failure.
 
 A `workflow_dispatch` entry (with `run_id` or `link` inputs) is also provided for manual testing.
+Both automatic and manual runs must pass the shared
+[`check-overall-status.md`](../../../../.github/workflows/shared/agentic-workflows/check-overall-status.md)
+gate before activation, log download, or agent execution. It paginates the target run's jobs and
+requires `Overall_Status` to have conclusion **`failure`**. The Actions API exposes the job's display
+name, `ci/gha_overall_status` or a platform-suffixed variant, rather than the YAML job ID.
+Failures in optional jobs alone do not start an investigation. A missing, successful, skipped,
+cancelled, or timed-out overall-status job also skips investigation; API errors fail the gate
+instead of allowing investigation. Automatic runs inspect the triggering `run_attempt`; manual
+links may select `/attempts/<N>`; if omitted, the gate resolves the latest attempt from run
+metadata. The gate passes its resolved repository, run ID and attempt to the downstream steps and
+prompt. The log downloader queries the attempt-specific jobs endpoint, so a concurrent rerun cannot
+replace the failure being investigated.
+
+When the gate passes, it also emits `failure_summary`, a plain-text snapshot of at most 4000
+characters. Its script is
+[`failure_snapshot.py`](../../../../.github/scripts/agentic-workflows/failure_snapshot.py). The snapshot contains:
+
+* the workflow name, event, attempt, branch and run duration;
+* job counts by conclusion;
+* up to 8 failed, timed-out or cancelled jobs, each with its duration, runner labels and failed steps;
+* for up to 3 failed jobs, the exit code and up to 5 error lines from before the first failing step
+  exit (each log download is limited to 45 seconds);
+* the head commit's changed-file count, grouped by component directory.
+
+Gate steps run before activation, which renders the prompt. The pre-agent log download runs later,
+in the agent job, so only gate outputs can reach the model router's classifier. Each value is reduced to one
+line, and backticks, `${{`/`{{` and `~~~` are neutralised, because logs and paths come from untrusted
+code. The prompt marks the snapshot as untrusted data and treats the full logs as authoritative. If
+the snapshot fails, the gate prints a workflow warning and still allows the investigation.
+
+The gate also emits `needed_effort`, a `low`/`medium`/`high` estimate with its score and reasons,
+for example `low (score 0: one failure with clear error lines)`. The prompt shows it above the
+snapshot block. Because it is built only from counts and fixed reason strings, never from log text,
+it is not marked as untrusted. The scoring is:
+
+| Signal | Points |
+| ------ | ------ |
+| No failed or timed-out job (only cancelled jobs or `Overall_Status` failed) | +2 |
+| 4 or more failed or timed-out jobs | +1 |
+| Any timed-out job (no error output to read) | +2 |
+| 3 or more distinct failed step names | +1 |
+| Scanned failed-job logs without a non-zero exit or error lines (including unavailable logs) | +1 each, at most +2 |
+| Otherwise, every scanned log shows an infrastructure error (connection reset, DNS, disk full, HTTP 5xx, rate limit) | −1 |
+| More than 100 changed files, or 5 or more changed component areas | +1 |
+
+A score of at most 1 is `low`, 2–3 is `medium` and 4 or more is `high`. Many jobs failing in the
+same step stay `low`, since that usually means a single cause. If the snapshot fails, the estimate is
+`medium (failure snapshot unavailable)`. The estimate only steers model routing; the prompt states
+that it never relaxes the investigation protocol or the source-inspection budget. Log text from the
+code under test can still move the infrastructure signal; that only changes cost, not permissions.
 
 **What it does / benefits**
 
@@ -195,7 +289,8 @@ A `workflow_dispatch` entry (with `run_id` or `link` inputs) is also provided fo
 
 **Algorithm** The body defines a seven-phase protocol:
 
-1. **Trigger detection & triage** — verify the run is a failed `merge_group` run; otherwise exit.
+1. **Trigger detection & triage** — the deterministic gate first requires a failed `Overall_Status`
+   job, then the agent verifies the run is a failed `merge_group` run; otherwise exit.
 2. **Deep log analysis** — hint-first log reading, same as CI Doctor.
 3. **Historical context** — search prior investigations for similar signatures.
 4. **Root-cause investigation** — classify into one of the seven categories, within the source-inspection
@@ -225,14 +320,17 @@ monitored workflows as the Merge Queue doctor, and only proceeds when the run wa
 
 ```yaml
 on:
+  needs: [check_overall_status]
   workflow_run:
     workflows: ["Linux (Ubuntu 22.04, Python 3.11)", "Windows (VS 2022, Python 3.11, Release)", ...]
     types: [completed]
 
-if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push') }}
+if: ${{ needs.check_overall_status.outputs.should_investigate == 'true' && (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'push')) }}
 ```
 
 A `workflow_dispatch` entry (with `run_id` or `link` inputs) is also provided for manual testing.
+The same shared `Overall_Status` gate described for the Merge Queue doctor applies, including
+manual dispatches. Optional-job failures alone never activate the investigator.
 
 **What it does / benefits**
 
@@ -334,7 +432,8 @@ inputs, permissions, or step wiring, edit the shared `.md` and recompile.
 
 | Shared file | Kind | Used by | Purpose |
 | --- | --- | --- | --- |
-| [`download-failure-logs.md`](../../../../.github/workflows/shared/agentic-workflows/download-failure-logs.md) | Pre-agent step | all | Pre-download failed logs and pre-locate error hints before the agent starts. |
+| [`check-overall-status.md`](../../../../.github/workflows/shared/agentic-workflows/check-overall-status.md) | Pre-activation prerequisite job | MQ, Post-Commit | Require a failed `Overall_Status` job before activating either investigator. Importers declare `on.needs: [check_overall_status]` and gate their `if:` on its `should_investigate` output. Its resolved repository/run/attempt, `failure_summary` and `needed_effort` outputs feed the downstream steps and shared investigation prompt. |
+| [`download-failure-logs.md`](../../../../.github/workflows/shared/agentic-workflows/download-failure-logs.md) | Pre-agent step | all | Pre-download failed logs and pre-locate error hints before the agent starts. For gated runs, request jobs from the exact attempt resolved by `check_overall_status`. |
 | [`collect-pr-info.md`](../../../../.github/workflows/shared/agentic-workflows/collect-pr-info.md) | Pre-agent step | CI Doctor, MQ | Resolve the pull request under investigation and pre-collect its metadata (`pr-info.json` / `pr-info.txt`). |
 | [`collect-ci-doctor-history.md`](../../../../.github/workflows/shared/agentic-workflows/collect-ci-doctor-history.md) | Pre-agent step | Weekly Remediation | Pre-download the recent CI Doctor investigations and patterns from both memory branches (read-only) into `/tmp/gh-aw/agent/ci-doctor-remediation/` with a ranked `summary.txt`. |
 | [`notify-teams.md`](../../../../.github/workflows/shared/agentic-workflows/notify-teams.md) | Safe-output job | MQ, Post-Commit | Send the investigation summary to Microsoft Teams; upload the statistics artifact. A `source` input selects the `[MQ]` / `[PC]` badge and the artifact name. |
@@ -368,6 +467,14 @@ dropped PR** to the queue (via `gh pr merge`, idempotent: it skips PRs that are 
 already carry the CI Doctor re-add marker comment). It uses the default `GITHUB_TOKEN` (with
 `actions: write`) for the re-run and status reads, and the `MERGE_QUEUE_TOKEN` secret for the re-queue
 (the default `GITHUB_TOKEN` cannot re-trigger `merge_group` check runs).
+
+Re-add also requires the live PR head to match the pre-analysis `pr-info.json` `head_sha`
+passed to the safe output. The latest queue add/remove timeline event must be a removal with
+reason `failed_checks`, a `beforeCommit` SHA matching the analysed run's synthetic merge-group
+`head_sha` (not the PR head SHA), and a timestamp no earlier than the
+analysed run's creation. New commits, manual removals, newer queue additions, and unavailable
+evidence skip re-add; API errors fail the job. `gh pr merge --match-head-commit` uses the
+investigated SHA rather than the current head, protecting against a push between the check and enqueue.
 
 **`propose-rerun-pattern.md`** defines the `propose-rerun-pattern` job
 ([`propose_rerun_pattern.py`](../../../../.github/scripts/agentic-workflows/propose_rerun_pattern.py)),
@@ -450,14 +557,26 @@ window. Instead, the imported [`download-failure-logs.md`](../../../../.github/w
 step runs **before** the agent and produces a compact, pre-digested view under
 `/tmp/gh-aw/agent/ci-doctor/`:
 
-* `logs/job-<id>.log` — the full log of each failed job.
-* `filtered/*-hints.txt` — pre-located error lines (matched with a generic error/FAIL/panic/fatal regex),
-  so the agent can jump straight to the interesting line numbers.
+* `logs/job-<id>.log` — the full log of each failed, timed-out or cancelled job (each download is
+  limited to 5 minutes).
+* `filtered/*-hints.txt` — up to 30 pre-located error lines per job, with their line numbers, so the
+  agent can jump straight to the interesting lines. Lines are matched after stripping ANSI colours
+  and timestamps. Bare file paths and common build-configuration noise are skipped (CMake
+  `... - Failed` probes, `*_ERROR = OFF` options, submodule names containing `exception`).
 * `summary.txt` — the entry point the agent reads first: the failed jobs/pipelines, file locations, and
   the first few hint matches.
 
+For MQ and Post-Commit run investigations, the listed jobs and logs are fetched for the exact
+repository/run/attempt resolved by the gate. Do not replace these with jobs from the latest attempt
+if a rerun starts while the doctor is waiting.
+
 The agent is instructed to read the summary and hint files first, then read ~50 lines of context around
 each hint, and only load a full log if the hints are insufficient.
+
+The log downloader and the gate's failure snapshot share
+[`ci_logs.py`](../../../../.github/scripts/agentic-workflows/ci_logs.py) for job selection, log
+download and error-line matching. As a result, the hint files and the prompt snapshot flag the same
+lines.
 
 ### Repo-memory and the pattern database
 
@@ -519,7 +638,7 @@ Pattern records in `mq/patterns/` still carry a `rerun_search_string`, but it is
 for **transient** categories (`Flaky Test`, `Infrastructure`, `Network`, `External Service`) the agent
 stores a short, stable substring taken verbatim from a log line in a **failed step within a failed
 job**, with both conclusions verified as `failure` and the line mapped to that step. Full failed-job
-logs also contain successful steps, and the downloaded job list includes cancelled jobs; neither is
+logs also contain successful steps, and the downloaded job list includes cancelled and timed-out jobs; neither is
 eligible evidence. If either failure conclusion or the line's step provenance cannot be verified, the
 candidate is `null`. Eligible candidates are verified against the exact `log_analyzer.py` matcher;
 for deterministic categories it also stores `null`. The rerunner does not read this
