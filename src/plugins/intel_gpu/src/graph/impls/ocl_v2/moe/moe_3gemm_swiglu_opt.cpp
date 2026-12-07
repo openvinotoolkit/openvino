@@ -8,6 +8,7 @@
 #include "moe_3gemm_int3_gemv.hpp"
 #include "moe_otd_runtime.hpp"
 #include "moe_3gemm_swiglu_opt.hpp"
+#include "moe_scatter_reduction_row_lut.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "lru_cache.hpp"
 #include "expert_weight_providers.hpp"
@@ -124,9 +125,7 @@ protected:
 
 class MoE3GemmSwigluPrefillMaskGen : public KernelGenerator {
 public:
-    // experts_info_start_idx holds cumulative end-offsets for all experts (OneDNN grouped memory descriptor),
-    // and an extra row_lut output (inverse of tokens_per_expert) is written. int3_tiles: also writes the row tiles
-    // of the u3 expert GEMMs (MoE3GemmInt3Gemm).
+    // int3_tiles: also writes the row tiles of the u3 expert GEMMs (MoE3GemmInt3Gemm).
     explicit MoE3GemmSwigluPrefillMaskGen(bool int3_tiles = false)
         : KernelGenerator("moe_mask_gen", int3_tiles ? "grouped_mask_gen_int3" : "grouped_mask_gen"),
           m_int3_tiles(int3_tiles) {}
@@ -142,13 +141,9 @@ protected:
         }
         jit.make("INPUT0_TYPE", "int");   // topk_id
         jit.make("OUTPUT_TYPE", "int");   // tokens_per_expert
-        jit.make("OUTPUT1_TYPE", "int");  // experts_info_start_idx
-        jit.make("OUTPUT2_TYPE", "int");  // experts_id
-        jit.make("OUTPUT3_TYPE", "int");  // tokens_lens_per_expert
-        jit.make("OUTPUT4_TYPE", "int");  // num_actual_used_experts
-        jit.make("ONEDNN_GROUPED_GEMM_USED", 1);
-        jit.make("ROW_LUT_ENABLE", 1);
-        jit.make("OUTPUT5_TYPE", "int");  // row_lut
+        jit.make("OUTPUT1_TYPE", "int");  // expert end offsets
+        jit.make("OUTPUT2_TYPE", "int");  // row_lut
+        jit.make("MOE_3GEMM", 1);
         if (m_int3_tiles) {
             jit.make("INT3_TILES_ENABLE", 1);
             jit.make("TILE_ROWS", MoE3GemmInt3Gemm::TILE_ROWS);
@@ -369,13 +364,14 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
 
         auto hidden_size = desc->_config.hidden_size;
-        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), 4, hidden_size);
+        const auto dispatch = MoeScatterReductionRowLut::get_dispatch(params.get_device_info().max_work_group_size, hidden_size);
 
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
         jit.make("ACTIVE_EXPERTS", desc->_config.top_k);
         jit.make("HIDDEN_SIZE", hidden_size);
-        jit.make("VEC_BLK_SIZE", 4);
-        jit.make("BATCHES_PER_THREAD", batches_per_thread);
+        jit.make("VEC_BLK_SIZE", dispatch.vec_size);
+        jit.make("BATCHES_PER_THREAD", dispatch.batches_per_thread);
+        jit.make("HIDDEN_SIZE_TAIL", dispatch.has_tail);
 
         jit.make("INPUT0_TYPE", "half");  // mlp_down output
         jit.make("INPUT1_TYPE", "half");  // experts router weights
@@ -427,70 +423,38 @@ size_t get_gemv_subgroup_size(const RuntimeParams& params) {
     return params.get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
 }
 
-// FAKE_GROUP_SIZE of moe_3gemm_swiglu_mlp.cl, the K-elements of one GEMV iteration. Groups smaller than 2 lanes' worth are
-// split inside an iteration of 4 elements per lane, which keeps the weight block reads a full cache line wide, or 2 for
-// sizes that are not multiples of that.
+static_assert(N_BLOCK * SUBGROUP_NUM == moe_3gemm_fused_compressed::gemv_n_align, "the GEMV dispatch alignment is shared with the MOECompressed fusion");
+
 size_t get_gemv_iteration_size(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const size_t sg = get_gemv_subgroup_size(params);
-    const size_t group_size = std::min(get_group_size(config, config.hidden_size), get_group_size(config, config.inter_size));
-    if (group_size >= 2 * sg) {
-        return std::min(group_size, size_t{128});
-    }
-    return config.hidden_size % (4 * sg) == 0 && config.inter_size % (4 * sg) == 0 ? 4 * sg : 2 * sg;
+    return moe_3gemm_fused_compressed::gemv_iteration_size(config.hidden_size,
+                                                           config.inter_size,
+                                                           get_group_size(config, config.hidden_size),
+                                                           get_group_size(config, config.inter_size),
+                                                           get_gemv_subgroup_size(params));
 }
 
-// Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). The constraints come from the kernels,
-// and they also keep the dispatch uniform (no non-uniform work-group).
+// Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl), see is_gemv_shape_supported
 void check_gemv_shape(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const size_t hidden_size = config.hidden_size;
-    const size_t inter_size = config.inter_size;
-    const size_t gate_up_group_size = get_group_size(config, hidden_size);
-    const size_t down_group_size = get_group_size(config, inter_size);
+    const size_t gate_up_group_size = get_group_size(config, config.hidden_size);
+    const size_t down_group_size = get_group_size(config, config.inter_size);
     const size_t sg = get_gemv_subgroup_size(params);
-    const size_t fake_gs = get_gemv_iteration_size(params);
-    // A split iteration takes one group per SUBGROUP_SIZE K-elements
-    const auto fits = [&](size_t group_size) {
-        return group_size < fake_gs ? group_size == sg : group_size % fake_gs == 0;
-    };
-
-    // The kernels have block-read branches for ELEMS_PER_LANE 2, 4 and 8 only.
-    OPENVINO_ASSERT(fake_gs % sg == 0 && one_of(fake_gs / sg, {size_t{2}, size_t{4}, size_t{8}}),
-                    "MoE GEMV kernel does not support gate_up_group_size=",
+    OPENVINO_ASSERT(moe_3gemm_fused_compressed::is_gemv_shape_supported(config.hidden_size, config.inter_size, gate_up_group_size, down_group_size, sg),
+                    "MoE GEMV kernel does not support hidden_size=",
+                    config.hidden_size,
+                    ", inter_size=",
+                    config.inter_size,
+                    ", gate_up_group_size=",
                     gate_up_group_size,
                     ", down_group_size=",
                     down_group_size,
                     " on this hardware (SUBGROUP_SIZE=",
                     sg,
                     "): the iteration size ",
-                    fake_gs,
-                    " must be 2, 4 or 8 times SUBGROUP_SIZE.");
-    // An iteration holds whole groups or lies within one, and K is a whole number of iterations.
-    OPENVINO_ASSERT(fits(gate_up_group_size) && fits(down_group_size) && hidden_size % fake_gs == 0 && inter_size % fake_gs == 0,
-                    "MoE GEMV kernel does not support hidden_size=",
-                    hidden_size,
-                    ", inter_size=",
-                    inter_size,
-                    ", gate_up_group_size=",
-                    gate_up_group_size,
-                    ", down_group_size=",
-                    down_group_size,
-                    ": the sizes must be multiples of the iteration size ",
-                    fake_gs,
-                    ", and smaller groups must be SUBGROUP_SIZE=",
-                    sg,
-                    ".");
-    // Implied by the checks above (fake_gs >= 2 * SUBGROUP_SIZE >= 32). The batched GEMV dispatch
-    // {.., SG, N / N_BLOCK} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of N_BLOCK * SUBGROUP_NUM.
-    constexpr size_t n_align = N_BLOCK * SUBGROUP_NUM;
-    OPENVINO_ASSERT(hidden_size % n_align == 0 && inter_size % n_align == 0,
-                    "MoE GEMV kernel requires hidden_size=",
-                    hidden_size,
-                    " and inter_size=",
-                    inter_size,
-                    " to be multiples of ",
-                    n_align,
+                    get_gemv_iteration_size(params),
+                    " must be 2, 4 or 8 times SUBGROUP_SIZE, K must be a multiple of it, smaller groups must be SUBGROUP_SIZE, and the sizes must be multiples of ",
+                    moe_3gemm_fused_compressed::gemv_n_align,
                     ".");
 }
 
@@ -1722,36 +1686,30 @@ public:
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
         // for grouped_gemm: scatter_reduce via moe_scatter_reduction_row_lut; gather uses the token idx buffer, OneDNN desc uses the grouped offsets
         if ((is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) && needs_gather_scratch(token_num)) {
-            // Only the grouped GPU mask gen writes the per-expert buffers (one entry per activated expert).
             layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
-            layout layout_per_expert(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            const bool grouped_decode = needs_grouped_gpu_mask_gen();
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 8: token len per activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 9: flat token idx per expert (for gather)
-            internal_buffers.emplace_back(layout_unused, false);     // 10: actual_used_expert_num (written by the mask gen, not read back)
+            internal_buffers.emplace_back(layout_token_idx, false);  // 7: flat token idx per expert (for gather)
             // int32_t end-offsets per expert for OneDNN grouped memory descriptor
             // offsets[e] = sum(n_0..n_e), the exclusive end index of expert e in the flat buffer
             layout layout_grouped_offsets(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 11: grouped end-offsets
-            internal_buffers.emplace_back(layout_token_idx, false);        // 12: row_lut
+            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 8: grouped end-offsets
+            internal_buffers.emplace_back(layout_token_idx, false);        // 9: row_lut
             if (dyn_quan) {
                 // Shared by the gate/up input and the down input, which is quantized after gate and up are done
                 const size_t gate_up_groups = dyn_quan_groups(MoE3GemmDynQuan::Projection::GATE_UP);
                 const size_t rows = token_num * max_topk;
                 const size_t row_groups = std::max(gate_up_groups, dyn_quan_groups(MoE3GemmDynQuan::Projection::DOWN));
-                internal_buffers.emplace_back(layout(ov::Shape{rows, row_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 13
-                // The scales of the hidden states quantized once per token, gathered into 13
-                internal_buffers.emplace_back(layout(ov::Shape{token_num, gate_up_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 14
+                internal_buffers.emplace_back(layout(ov::Shape{rows, row_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 10
+                // The scales of the hidden states quantized once per token, gathered into 10
+                internal_buffers.emplace_back(layout(ov::Shape{token_num, gate_up_groups}, ov::element::f16, cldnn::format::bfyx), false);  // 11
             } else {
-                internal_buffers.emplace_back(layout_unused, false);  // 13: no quantized GEMM input in this call
-                internal_buffers.emplace_back(layout_unused, false);  // 14: no quantized hidden states in this call
+                internal_buffers.emplace_back(layout_unused, false);  // 10: no quantized GEMM input in this call
+                internal_buffers.emplace_back(layout_unused, false);  // 11: no quantized hidden states in this call
             }
             if (uses_int3_gemm()) {
                 const size_t rows = token_num * max_topk;
                 const size_t max_tiles = MoE3GemmInt3Gemm::get_max_tiles(expert_num, rows);
-                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 15
+                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 12
             }
         }
 
@@ -1771,10 +1729,10 @@ public:
                 return BufferDescriptor(get_slot_layout(input_layout, _weight_provider->resident_capacity(), expert_num), false, false);
             };
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 16-18: scales
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0) + 3 * i));  // 13-15: scales
             }
             for (size_t i = 0; i < 3; i++) {
-                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 19-21: zero points
+                internal_buffers.push_back(slots(static_cast<size_t>(MOE3GemmInputIndex::ZP_0) + 3 * i));  // 16-18: zero points
             }
         }
         return internal_buffers;
@@ -2933,8 +2891,9 @@ public:
         // Step 6: scatter_reduce – weighted accumulate into output
         // ----------------------------------------------------------------
         {
-            auto [local_threads_count, batches_per_thread, _unused] =
-                calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
+            const auto local_threads_count =
+                MoeScatterReductionRowLut::get_dispatch(instance.get_impl_params()->get_device_info().max_work_group_size, static_cast<size_t>(_hidden_size))
+                    .local_threads;
 
             ret_event = execute_stage(
                 {ret_event},
@@ -3105,9 +3064,6 @@ public:
                         max_wgs);
         std::vector<memory::ptr> outputs{intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT],
-                                         intermediates_memories[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM],
                                          intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]};
         if (uses_int3_gemm()) {
             outputs.push_back(intermediates_memories[MOE_INTERNAL_BUFFER_INT3_TILES]);

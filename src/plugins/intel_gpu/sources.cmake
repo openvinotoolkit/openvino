@@ -79,6 +79,8 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/matrix_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/mlir_op.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_expert_sort.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_offload_constant.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/moe_router_fused.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/msda.cpp
@@ -189,6 +191,9 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_avg_down.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_grouped_depth_to_space.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_hadamard_fc.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_grouped_matmul_moe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_expert_sort.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_router.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_router_scale.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/fuse_moe_shared_expert.cpp
@@ -206,6 +211,7 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/l2_norm_to_rms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/lora_horizontal_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/lora_subgraph_horizontal_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/mark_grouped_matmul_rows_per_token.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/normalize_l2_decomposition.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/optimize_subsequent_reshapes.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/preserve_single_selective_ssm_output.cpp
@@ -238,6 +244,8 @@ set(GPU_PLUGIN_TRANSFORMATIONS_OP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/kv_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/lora_subgraph_fused.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/mlir_op.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/moe_expert_sort.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/moe_router_fused.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/placeholder.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/op/read_value.cpp

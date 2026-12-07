@@ -91,6 +91,9 @@
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/fuse_moe_expert_sort.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
+#include "plugin/transformations/mark_grouped_matmul_rows_per_token.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -110,6 +113,7 @@
 #include "plugin/transformations/fuse_avg_down.hpp"
 #include "plugin/transformations/fuse_atan2_decomposed.hpp"
 #include "plugin/transformations/fuse_grouped_depth_to_space.hpp"
+#include "plugin/transformations/fuse_grouped_matmul_moe.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
@@ -245,6 +249,7 @@
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 #include "transformations/smart_reshape/matmul_sr.hpp"
+#include "transformations/symbolic_transformations/symbolic_optimizations.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/moe.hpp"
@@ -1109,13 +1114,23 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                          supported_compressed_weights_types);
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
+            // The sort and combine fusions normalize the GroupedMatMul MoE block for FuseGroupedMatMulMoE. FuseMoEExpertSort compares
+            // the dynamic numbers of tokens of the token source and of the router ids by symbol
+            manager.register_pass<ov::pass::SymbolicPropagation>();
+            manager.register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
+            manager.register_pass<ov::intel_gpu::MarkGroupedMatMulRowsPerToken>();
+
             if (!config.get_moe_disable_fusion()) {
                 // MOE3GemmCompressed kernel dispatches expert GEMMs through
                 // oneDNN, which requires an in-order OCL queue.  If oneDNN is
                 // disabled (e.g. via OV_GPU_USE_ONEDNN=0 on an IMMAD GPU), the
                 // queue stays out-of-order and the oneDNN stream creation may assert.
                 manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
-                manager.register_pass<ov::pass::MoeOpFusion>();
+                constexpr size_t group_size_alignment = 32;  // groups the oneDNN prefill takes
+                manager.register_pass<ov::pass::MoeOpFusion>(group_size_alignment);
+                const size_t subgroup_size = device_info.arch >= cldnn::gpu_arch::xe2 ? 32 : 16;
+                manager.register_pass<ov::intel_gpu::FuseGroupedMatMulMoE>(supported_activation_types, subgroup_size, group_size_alignment);
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
