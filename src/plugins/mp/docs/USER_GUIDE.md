@@ -161,8 +161,10 @@ Python in `openvino.properties.mp`.
 A collective needs all ranks to participate. If one rank never arrives or its
 device work never completes, `MP_COMMUNICATION_TIMEOUT_MS` is what turns that into
 a thrown error instead of a frozen process: the group is marked failed, all
-waiting ranks are released and each of them throws. The compiled model is not
-reusable afterwards, see [Limitations](#limitations).
+waiting ranks are released and each of them throws. A rank whose inference
+throws -- out of device memory, say -- does not leave the others to the
+timeout: it fails the group at once, and their errors carry its reason. The
+compiled model is not reusable afterwards, see [Limitations](#limitations).
 
 Raise the value for very large payloads on slow interconnects; lower it if you
 want a stuck rank reported sooner.
@@ -292,9 +294,10 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
 - **No user-supplied remote context.** The plugin always creates the rank
   contexts of its device group itself, so importing into a caller-provided
   context is rejected.
-- **A failed collective is terminal.** After a timeout or an abort the device
-  queues may still hold unfinished work, so the compiled model refuses every
-  later inference with the original reason; it has to be rebuilt.
+- **A failed collective is terminal.** After a timeout, an abort or a rank
+  whose inference threw, the device queues may still hold unfinished work, so
+  the compiled model refuses every later inference with the original reason; it
+  has to be rebuilt.
 - **World sizes 2, 3 and 4** are covered by the functional suite. Nothing
   prevents larger ones, but they are untested.
 

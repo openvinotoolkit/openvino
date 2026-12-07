@@ -82,8 +82,8 @@ collective contract (`openvino/runtime/mp/collective_contract.hpp`).
 │       intel_gpu calls the network's MP channel, which hands  │
 │       the recorded collective to the model's own command     │
 │       queue.                                                 │
-│    4. All ranks return; rank 0's outputs are exposed to the  │
-│       user.                                                  │
+│    4. All ranks return. Output tensors are rank 0's: getting │
+│       or setting one goes to rank 0's request.               │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -500,6 +500,12 @@ drain. What they produced is garbage, so the inference that ran into it throws
 once its stream has drained (`Graph::throw_if_collectives_failed()` in
 `SyncInferRequest::wait()`), every later collective throws at once, and binding
 another model to the group fails.
+
+A rank whose inference throws outside a collective -- out of device memory
+before the next AllReduce, say -- aborts the group itself
+(`SyncInferRequest::infer()` through `Graph::abort_collectives()`): a peer
+waiting for it at the call rendezvous fails at once with its reason, instead of
+after the timeout, or never with a timeout of 0.
 
 ### Schedules
 

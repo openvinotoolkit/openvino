@@ -329,6 +329,12 @@ void Graph::throw_if_collectives_failed() const {
     }
 }
 
+void Graph::abort_collectives(const std::string& reason) const {
+    if (const auto& channel = m_network->get_mp_channel()) {
+        channel->group()->abort_all("[GPU][MP] rank " + std::to_string(channel->rank()) + " failed: " + reason);
+    }
+}
+
 std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const {
     using cldnn::paged_attention;
     std::map<cldnn::primitive_id, size_t> port_of;
