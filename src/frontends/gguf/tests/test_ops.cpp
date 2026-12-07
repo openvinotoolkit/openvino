@@ -4762,6 +4762,54 @@ TEST(GGUFOps, L2NormClipCase) {
     }
 }
 
+TEST(GGUFOps, ScaledL2CasesAcceptDynamicInputTypes) {
+    for (const int op_case : {101, 102}) {
+        SCOPED_TRACE(op_case);
+        auto builder = SingleOpBuilder()
+                           .op("GGML_OP_L2_NORM")
+                           .input("x", ov::element::dynamic, {1, 1, 2, 2})
+                           .output("out", ov::element::dynamic, {1, 1, 2, op_case == 101 ? 1 : 2})
+                           .op_case(op_case)
+                           .attr<float>("scale", 0.5f);
+        if (op_case == 102)
+            builder.input("target", ov::element::dynamic, {1, 1, 1, 1});
+        auto model = builder.build();
+        for (const auto type : {ov::element::f32, ov::element::f16, ov::element::f64}) {
+            SCOPED_TRACE(type);
+            auto typed_model = model->clone();
+            for (const auto& parameter : typed_model->get_parameters())
+                parameter->set_element_type(type);
+            typed_model->validate_nodes_and_infer_types();
+            const auto tensor = [&](const ov::Shape& shape, const std::vector<float>& values) {
+                ov::Tensor result(type, shape);
+                for (size_t i = 0; i < values.size(); ++i) {
+                    if (type == ov::element::f16)
+                        result.data<ov::float16>()[i] = values[i];
+                    else if (type == ov::element::f64)
+                        result.data<double>()[i] = values[i];
+                    else
+                        result.data<float>()[i] = values[i];
+                }
+                return result;
+            };
+            std::map<std::string, ov::Tensor> inputs{{"x", tensor({1, 1, 2, 2}, {3, 4, 0, 6})}};
+            if (op_case == 102)
+                inputs.emplace("target", tensor({1, 1, 1, 1}, {5}));
+            const auto out = run_on_cpu(typed_model, inputs);
+            const std::vector<float> expected =
+                op_case == 101 ? std::vector<float>{2.5f, 3.f} : std::vector<float>{6, 8, 0, 10};
+            ASSERT_EQ(out.get_element_type(), type);
+            ASSERT_EQ(out.get_size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const double value = type == ov::element::f16   ? static_cast<float>(out.data<ov::float16>()[i])
+                                     : type == ov::element::f64 ? out.data<double>()[i]
+                                                                : out.data<float>()[i];
+                EXPECT_NEAR(value, expected[i], 0.02f) << i;
+            }
+        }
+    }
+}
+
 TEST(GGUFOps, DivAllowF16LeavesPrecisionUnpinned) {
     auto model = SingleOpBuilder()
                      .op("GGML_OP_DIV")
