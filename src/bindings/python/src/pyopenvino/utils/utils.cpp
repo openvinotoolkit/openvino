@@ -25,6 +25,7 @@
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/mp/properties.hpp"
+#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/properties.hpp"
 
 using Version = ov::pass::Serialize::Version;
@@ -292,6 +293,8 @@ py::object from_ov_any(const ov::Any& any) {
         return py::cast(any.as<ov::intel_npu::CompilerType>());
     } else if (any.is<ov::mp::Parallelism>()) {
         return py::cast(any.as<ov::mp::Parallelism>());
+    } else if (any.is<ov::PluginManagedCache>()) {
+        return py::cast(any.as<ov::PluginManagedCache>());
         // Custom FrontEnd Types
     } else if (any.is<ov::frontend::type::List>()) {
         return py::cast(any.as<ov::frontend::type::List>());

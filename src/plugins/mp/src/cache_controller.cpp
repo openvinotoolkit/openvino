@@ -109,6 +109,9 @@ std::shared_ptr<CacheController> CacheController::create(const std::vector<ov::S
             rank.max_tensor_block_bytes = std::max(rank.max_tensor_block_bytes, bytes);
         }
         rank.context = rank_compiled[r]->get_context();
+        // The device plugin's library, which ov::CompiledModel::get_context() would attach.
+        if (!rank.context._so)
+            rank.context._so = rank_compiled[r]._so;
         controller->m_ranks.push_back(std::move(rank));
     }
 

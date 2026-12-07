@@ -6,6 +6,7 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
+#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/properties.hpp"
 
 #define OV_COMPILED_MODEL_CALL_STATEMENT(...)                 \
@@ -141,6 +142,11 @@ Any CompiledModel::get_property(const std::string& name) const {
         auto property = _impl->get_property(name);
         if (!property._so)
             property._so = _so;
+        if (property.is<PluginManagedCache>()) {
+            auto& cache = property.as<PluginManagedCache>();
+            if (!cache._so)
+                cache._so = _so;
+        }
         return property;
     });
 }

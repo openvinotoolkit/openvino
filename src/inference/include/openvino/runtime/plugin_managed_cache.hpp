@@ -61,8 +61,8 @@ class IPluginManagedCache;
  * @brief Caches whose storage the plugin manages, e.g. because they are split across devices.
  *
  * Returned by the compiled-model property ov::plugin_managed_cache, present only if the plugin manages the
- * caches; otherwise the application allocates and binds the cache inputs itself. The facade must not outlive
- * the compiled model it was obtained from.
+ * caches; otherwise the application allocates and binds the cache inputs itself. The facade keeps the plugin
+ * loaded and may outlive the compiled model; what it allocates then is bound to no infer request.
  *
  * Everything is model-level: layouts, sizes and block indices refer to the model as if it were not split. A
  * block index addresses the same tokens (KEY_VALUE) or the same sequence slot (LINEAR_ATTENTION_STATE) in every
@@ -76,6 +76,14 @@ public:
 
     /// @brief Wraps a plugin's implementation (dev API type).
     explicit PluginManagedCache(std::shared_ptr<IPluginManagedCache> impl);
+
+    PluginManagedCache(const PluginManagedCache&) = default;
+    PluginManagedCache& operator=(const PluginManagedCache&) = default;
+    PluginManagedCache(PluginManagedCache&&) = default;
+    PluginManagedCache& operator=(PluginManagedCache&&) = default;
+
+    /// @brief Releases the implementation before the library that holds its code.
+    ~PluginManagedCache();
 
     /// @brief Whether the facade holds an implementation.
     explicit operator bool() const noexcept;
@@ -107,7 +115,10 @@ public:
     void zero_blocks(size_t group, const std::set<size_t>& block_indices);
 
 private:
+    friend class CompiledModel;
+
     std::shared_ptr<IPluginManagedCache> _impl;
+    std::shared_ptr<void> _so;  ///< the library of the plugin that implements it
 };
 
 /**

@@ -65,6 +65,8 @@ protected:
     Requests compile_allreduce(Contexts& contexts, const ov::AnyMap& config = {});
     /// Runs every rank on its exact input and checks the exact sum on every rank.
     void expect_exact_sum(Requests& requests);
+    /// Whether query_model reports every collective of `model` supported, which compilation then has to agree with.
+    bool supports_collectives(const std::shared_ptr<ov::Model>& model);
     std::vector<ov::element::Type> supported_precisions();
     std::vector<std::string> backends(const std::vector<std::string>& devices);
     std::string support(const std::vector<std::string>& devices, const std::string& backend);

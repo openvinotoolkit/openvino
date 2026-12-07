@@ -11,6 +11,7 @@
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/mp/properties.hpp"
+#include "openvino/runtime/plugin_managed_cache.hpp"
 #include "pyopenvino/core/common.hpp"
 #include "pyopenvino/graph/any.hpp"
 #include "pyopenvino/utils/utils.hpp"
@@ -58,6 +59,90 @@ void regmodule_properties(py::module m) {
         },
         py::is_operator());
 
+    // ov::plugin_managed_cache
+    py::enum_<ov::CacheKind>(m_properties, "CacheKind", py::arithmetic())
+        .value("KEY_VALUE", ov::CacheKind::KEY_VALUE)
+        .value("LINEAR_ATTENTION_STATE", ov::CacheKind::LINEAR_ATTENTION_STATE);
+
+    py::class_<ov::CacheTensorInfo>(m_properties, "CacheTensorInfo")
+        .def_readonly("name", &ov::CacheTensorInfo::name)
+        .def_readonly("layer", &ov::CacheTensorInfo::layer)
+        .def_readonly("element_type", &ov::CacheTensorInfo::element_type)
+        .def_readonly("shape", &ov::CacheTensorInfo::shape);
+
+    py::class_<ov::CacheGroupInfo>(m_properties, "CacheGroupInfo")
+        .def_readonly("kind", &ov::CacheGroupInfo::kind)
+        .def_readonly("tensors", &ov::CacheGroupInfo::tensors)
+        .def_readonly("block_size", &ov::CacheGroupInfo::block_size)
+        .def_readonly("block_size_in_bytes", &ov::CacheGroupInfo::block_size_in_bytes);
+
+    py::class_<ov::PluginManagedCache>(m_properties,
+                                       "PluginManagedCache",
+                                       R"(
+            Caches whose storage the plugin manages, the value of the compiled-model property
+            plugin_managed_cache. Everything is model-level, as if the model were not split.
+        )")
+        .def("get_groups",
+             &ov::PluginManagedCache::get_groups,
+             R"(
+            :return: The cache groups the plugin manages.
+            :rtype: list[CacheGroupInfo]
+        )")
+        .def("get_available_memory",
+             &ov::PluginManagedCache::get_available_memory,
+             R"(
+            :return: Memory, in bytes, available to all groups together.
+            :rtype: int
+        )")
+        .def("allocate",
+             &ov::PluginManagedCache::allocate,
+             py::arg("group"),
+             py::arg("num_blocks"),
+             py::arg("zero_initialize"),
+             py::call_guard<py::gil_scoped_release>(),
+             R"(
+            Allocates blocks for a group that holds none.
+        )")
+        .def("reallocate",
+             &ov::PluginManagedCache::reallocate,
+             py::arg("group"),
+             py::arg("num_blocks"),
+             py::arg("zero_initialize_new_blocks"),
+             py::call_guard<py::gil_scoped_release>(),
+             R"(
+            Grows or shrinks a group's storage; the blocks both sizes have keep their contents.
+        )")
+        .def("deallocate",
+             &ov::PluginManagedCache::deallocate,
+             py::arg("group"),
+             py::call_guard<py::gil_scoped_release>(),
+             R"(
+            Frees a group's storage.
+        )")
+        .def("get_num_allocated_blocks",
+             &ov::PluginManagedCache::get_num_allocated_blocks,
+             py::arg("group"),
+             R"(
+            :return: The blocks the group holds now.
+            :rtype: int
+        )")
+        .def("copy_blocks",
+             &ov::PluginManagedCache::copy_blocks,
+             py::arg("group"),
+             py::arg("block_copy_map"),
+             py::call_guard<py::gil_scoped_release>(),
+             R"(
+            Copies blocks within a group, each source block to its destination blocks.
+        )")
+        .def("zero_blocks",
+             &ov::PluginManagedCache::zero_blocks,
+             py::arg("group"),
+             py::arg("block_indices"),
+             py::call_guard<py::gil_scoped_release>(),
+             R"(
+            Zeroes the listed blocks of a group.
+        )");
+
     // Submodule properties - properties
     wrap_property_RW(m_properties, ov::enable_profiling, "enable_profiling");
     wrap_property_RW(m_properties, ov::cache_dir, "cache_dir");
@@ -78,6 +163,7 @@ void regmodule_properties(py::module m) {
 
     wrap_property_RO(m_properties, ov::supported_properties, "supported_properties");
     wrap_property_RO(m_properties, ov::available_devices, "available_devices");
+    wrap_property_RO(m_properties, ov::plugin_managed_cache, "plugin_managed_cache");
     wrap_property_RO(m_properties, ov::model_name, "model_name");
     wrap_property_RO(m_properties, ov::optimal_number_of_infer_requests, "optimal_number_of_infer_requests");
     wrap_property_RO(m_properties, ov::range_for_streams, "range_for_streams");

@@ -253,6 +253,20 @@ TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
     EXPECT_THROW(cache.reallocate(kv_group, 0, false), ov::Exception);
 }
 
+TEST_F(TPPagedAttentionTest, TheCacheOutlivesItsCompiledModelAndCore) {
+    ov::PluginManagedCache cache;
+    {
+        ov::Core local;
+        auto compiled =
+            local.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
+        cache = cache_of(compiled);
+    }
+    cache.allocate(kv_group, 4, true);
+    EXPECT_EQ(cache.get_num_allocated_blocks(kv_group), 4u);
+    cache.deallocate(kv_group);
+    EXPECT_EQ(cache.get_num_allocated_blocks(kv_group), 0u);
+}
+
 TEST_F(TPPagedAttentionTest, AvailableMemoryFollowsTheAllocation) {
     auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
     // A request holds the cache too: freeing must reach it as well.
