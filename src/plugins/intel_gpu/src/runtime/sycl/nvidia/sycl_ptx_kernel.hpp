@@ -55,10 +55,9 @@ struct cuda_function {
 // their clones. Loading a module JIT-compiles the whole PTX, so it is done once per batch, not once per kernel.
 class ptx_program {
 public:
-    // One module per launch layout (a block layout combined with a grid layout, see sycl_ptx_kernel.cpp): the
-    // layout is baked into the PTX special registers, so each layout a kernel is launched through needs its own
-    // rewritten module.
-    static constexpr size_t layout_count = 6;
+    // One module per grid layout (see sycl_ptx_kernel.cpp): the layout is baked into the PTX special registers, so
+    // each layout a kernel is launched through needs its own rewritten module.
+    static constexpr size_t layout_count = 3;
 
     // The largest alignment an OpenCL type needs (double16, long16), used for a __local parameter whose alignment
     // the PTX does not record: binaries cached before patch_ptx_local kept it.
@@ -79,7 +78,7 @@ public:
     // Whether entry point `kernel_name` calls get_work_dim(), which reports 3 (see sycl_ptx_kernel.cpp).
     bool reads_work_dim(const std::string& kernel_name) const;
 
-    // Module for the given launch layout, loaded on first use (inside host_task). requested_by names the kernel that
+    // Module for the given grid layout, loaded on first use (inside host_task). requested_by names the kernel that
     // asked for it in error messages.
     std::shared_ptr<cuda_module> module(size_t layout_idx, const std::string& requested_by);
 
@@ -99,7 +98,7 @@ private:
     std::array<std::once_flag, layout_count> _module_once;
     std::array<std::shared_ptr<cuda_module>, layout_count> _modules;
 
-    // Register-capped modules, keyed by launch layout and block size.
+    // Register-capped modules, keyed by grid layout and block size.
     std::mutex _capped_mutex;
     std::map<std::pair<size_t, unsigned int>, std::shared_ptr<cuda_module>> _capped_modules;
 };
@@ -109,7 +108,7 @@ private:
 struct ptx_kernel_state {
     ptx_kernel_state(std::shared_ptr<ptx_program> program, std::string kernel_name);
 
-    // Function to launch a block of `block_threads` work-items through the given launch layout (inside host_task).
+    // Function to launch a block of `block_threads` work-items through the given grid layout (inside host_task).
     // The JIT sizes registers without knowing the block size, so a register-heavy kernel may not launch with a large
     // block; such a block gets the function from a module compiled with CU_JIT_THREADS_PER_BLOCK.
     std::shared_ptr<cuda_function> function_for_launch(size_t layout_idx, unsigned int block_threads);
@@ -125,7 +124,7 @@ private:
     std::array<std::once_flag, ptx_program::layout_count> _function_once;
     std::array<std::shared_ptr<cuda_function>, ptx_program::layout_count> _functions;
 
-    // Functions from register-capped modules, keyed by launch layout and block size.
+    // Functions from register-capped modules, keyed by grid layout and block size.
     std::mutex _capped_mutex;
     std::map<std::pair<size_t, unsigned int>, std::shared_ptr<cuda_function>> _capped_functions;
 };

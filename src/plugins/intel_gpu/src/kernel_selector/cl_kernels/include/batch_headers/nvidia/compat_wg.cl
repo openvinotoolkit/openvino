@@ -31,10 +31,10 @@ static inline uint ov_nv_laneid(void){
 
 // Linear id of the work-item inside its work-group, dim 0 fastest, and the number of work-items in it. The collectives
 // also take the linear id as the hardware thread order that groups the work-items into warps for %laneid and
-// shfl.sync: CUDA numbers the threads x fastest, and the only block axis exchange sycl_ptx_kernel.cpp makes, of
-// dimensions 1 and 2 when dimension 1 holds one work-item, keeps that order. They are formed from get_local_id and
-// get_local_size rather than get_local_linear_id(), which NVVM forms from %envreg9, the work dimension:
-// sycl_ptx_kernel.cpp runs a kernel that reads it with three-dimensional NDRanges only.
+// shfl.sync: CUDA numbers the threads x fastest, and sycl_ptx_kernel.cpp runs dimension d of a work-group on block
+// axis d. They are formed from get_local_id and get_local_size rather than get_local_linear_id(), which NVVM forms
+// from %envreg9, the work dimension: sycl_ptx_kernel.cpp runs a kernel that reads it with three-dimensional NDRanges
+// only.
 static inline uint ov_nv_get_linear_tid(void){
     return (uint)get_local_id(0) +
            (uint)get_local_size(0) * ((uint)get_local_id(1) + (uint)get_local_size(1) * (uint)get_local_id(2));

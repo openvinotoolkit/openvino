@@ -30,9 +30,9 @@
 // The work-item built-ins are used as the compiler provides them. NVVM expands each call into reads of %tid, %ntid,
 // %ctaid and the %envreg registers the NVIDIA OpenCL runtime fills in. cuLaunchKernel never sets the latter, so they
 // are replaced before the PTX runs: %envreg0-8 by sycl_kernel_builder.cpp, and %envreg9, the work dimension, by 3 in
-// sycl_ptx_kernel.cpp, which runs a kernel calling get_work_dim() with three-dimensional NDRanges only. When CUDA's
-// launch limits make sycl_ptx_kernel.cpp move a dimension to another axis, it renames %tid / %ntid / %ctaid / %nctaid
-// in the PTX, which the built-ins follow. OpenVINO always launches with a zero global offset. NVVM forms
+// sycl_ptx_kernel.cpp, which runs a kernel calling get_work_dim() with three-dimensional NDRanges only. When a
+// work-group count above CUDA's 65535 along y or z makes sycl_ptx_kernel.cpp move that dimension to x, it renames
+// %ctaid / %nctaid in the PTX, which the built-ins follow. OpenVINO always launches with a zero global offset. NVVM forms
 // get_global_size() and get_global_linear_id() in 32 bits, so they are wrong for a dimension of 2^31 work-items or
 // more.
 
