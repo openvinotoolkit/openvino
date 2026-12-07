@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "compare.hpp"
 #include "dimension_util.hpp"
 #include "openvino/op/reorg_yolo.hpp"
@@ -32,7 +34,7 @@ std::vector<TRShape> shape_infer(const ReorgYolo* op, const std::vector<T>& inpu
         NODE_SHAPE_INFER_CHECK(
             op,
             input_shapes,
-            input_shape[1].is_dynamic() || cmp::ge(input_shape[1].get_length(), stride_sq.get_length()),
+            input_shape[1].is_dynamic() || std::cmp_greater_equal(input_shape[1].get_length(), stride_sq.get_length()),
             "For [N, C, H, W] input shape, C >= (stride*stride) is required.");
 
         output_shape.reserve(input_shape.size());

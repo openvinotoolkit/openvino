@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include "dimension_util.hpp"
 #include "openvino/op/adaptive_avg_pool.hpp"
 #include "openvino/op/adaptive_max_pool.hpp"
@@ -147,7 +149,7 @@ void valid_dilated_kernel_with_dim(const TOp* op, const size_t kernel, const TDi
                           ".");
 
     NODE_VALIDATION_CHECK(op,
-                          cmp::le(kernel, dim.get_length()),
+                          std::cmp_less_equal(kernel, dim.get_length()),
                           "Kernel after dilation has size (dim: ",
                           kernel,
                           ") larger than the data shape after padding (dim: ",

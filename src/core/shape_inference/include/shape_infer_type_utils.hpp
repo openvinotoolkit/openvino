@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <limits>
+#include <type_traits>
+#include <utility>
+
 #include "compare.hpp"
 #include "openvino/core/except.hpp"
 
@@ -29,9 +33,10 @@ struct Cast {
     template <class U,
               typename std::enable_if<std::is_integral<T>::value && std::is_floating_point<U>::value>::type* = nullptr>
     constexpr T operator()(const U u) const {
-        return cmp::lt(u, std::numeric_limits<T>::max())
-                   ? cmp::lt(u, std::numeric_limits<T>::min()) ? std::numeric_limits<T>::min() : static_cast<T>(u)
-                   : std::numeric_limits<T>::max();
+        return u < static_cast<U>(std::numeric_limits<T>::max()) ? u < static_cast<U>(std::numeric_limits<T>::min())
+                                                                       ? std::numeric_limits<T>::min()
+                                                                       : static_cast<T>(u)
+                                                                 : std::numeric_limits<T>::max();
     }
 };
 
@@ -51,7 +56,13 @@ struct InTypeRange {
 
     template <class U>
     T operator()(const U u) const {
-        OPENVINO_ASSERT(cmp::le(m_min, u) && cmp::le(u, m_max), "Value ", u, " not in range [", m_min, ":", m_max, "]");
+        bool in_range;
+        if constexpr (std::is_integral_v<T> && std::is_integral_v<U>) {
+            in_range = std::cmp_less_equal(m_min, u) && std::cmp_less_equal(u, m_max);
+        } else {
+            in_range = m_min <= u && u <= m_max;
+        }
+        OPENVINO_ASSERT(in_range, "Value ", u, " not in range [", m_min, ":", m_max, "]");
         return static_cast<T>(u);
     }
 };
