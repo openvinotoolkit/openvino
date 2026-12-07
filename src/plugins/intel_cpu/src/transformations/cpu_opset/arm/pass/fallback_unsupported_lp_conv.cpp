@@ -54,7 +54,6 @@ std::pair<ov::Output<ov::Node>, std::shared_ptr<ov::Node>> ensure_precision(
 
 ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element::Type fallback_precision) {
     auto conv_mul_add_fq = std::make_shared<ov::intel_cpu::ConvMulAddFQBlock>(false);
-    const std::string convert_suffix = fallback_precision == ov::element::f16 ? "ToFP16" : "ToFP32";
 
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
@@ -102,6 +101,7 @@ ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element:
 
         constexpr size_t scales_port = 1;
         const auto rank_value = conv->get_input_shape(1).size();
+        const std::string convert_suffix = fallback_precision == ov::element::f16 ? "ToFP16" : "ToFP32";
         auto [activation, activation_convert] =
             ensure_precision(conv->input_value(0),
                              fallback_precision,
