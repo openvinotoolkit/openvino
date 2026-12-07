@@ -76,7 +76,6 @@ TEST_F(SquarePrecisionTests, DoNotMarkSquareOnQuantizedPath) {
     auto square = make_shared<Multiply>(fq, fq);
     checked_node = square;
     model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
-    model_ref = model->clone();
 }
 
 TEST_F(SquarePrecisionTests, DoNotMarkSquareAfterReshapeOnQuantizedPath) {
