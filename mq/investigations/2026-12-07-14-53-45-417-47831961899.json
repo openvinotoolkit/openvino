@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-14-53-45-417-47831961899",
+  "timestamp": "2026-12-07T14:53:45Z",
+  "run_id": "47831961899",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47831961899",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40701",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40701",
+  "author": "krizz711",
+  "category": "Network",
+  "title": "PyTorch RoPE model-hub tests fail - HF proxy connection refused (Errno 111)",
+  "signature": "failed to establish a new connection errno 111 connection refused|Network",
+  "signature_hash": "e5ebbfed98dceb61",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "RoPE Test step: 1 failed, 36 passed, 1 skipped; snapshot_download for fxmarty/tiny-random-GemmaForCausalLM got Connection refused from the CI internal HF proxy"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregator job exits 1 because the PyTorch Models tests job failed"
+    }
+  ],
+  "key_errors": [
+    "install/tests/model_hub_tests/transformation_tests/test_transformations.py:93: in run_test  model_cached = snapshot_download(model_id)",
+    "E   urllib3.exceptions.NewConnectionError: HTTPConnection(host='<hf-proxy>', port=80): Failed to establish a new connection: [Errno 111] Connection refused",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "FAILED install/tests/model_hub_tests/transformation_tests/test_transformations.py::test_transformations_precommit[CPU-fxmarty/tiny-random-GemmaForCausalLM-...] - huggingface_hub.errors.LocalEntryNotFoundError",
+    "======= 1 failed, 36 passed, 1 skipped, 233 warnings in 77.96s (0:01:17) ======="
+  ],
+  "root_cause": "The test helper run_test calls huggingface_hub snapshot_download(model_id) to pre-cache the model. The request goes through HF_ENDPOINT=<CI internal HF proxy>, and the TCP connection was refused ([Errno 111]). huggingface_hub then falls back to the local cache, finds no snapshot, and raises LocalEntryNotFoundError. The only failing case is fxmarty/tiny-random-GemmaForCausalLM; the other 36 cases in the same step passed, which points to a transient proxy or endpoint outage during the 14:47-14:49 UTC window rather than a model or code defect. The PR changes only src/plugins/intel_gpu files (resample kernel and its tests), which are not on this code path. The ci/gha_overall_status failure is only the aggregator reporting the PyTorch job failure. The hint at log line 16515 (Refusing to clear Hugging Face cache) is the text of a script echo, not an emitted error.",
+  "reproduction_steps": "N/A - depends on the CI-internal hf-proxy service (<hf-proxy>). Not reproducible outside CI. In CI, rerun the RoPE step of the PyTorch Models tests job: python3 -m pytest install/tests/model_hub_tests/transformation_tests/test_transformations.py -m \"precommit and not transformations_legacy\"",
+  "recommended_actions": [
+    "Rerun the failed jobs of run 47831961899 (automated via remediate_transient_failure when the PR is still queued).",
+    "Check the health and availability of the hf-proxy service in the hf-proxy namespace around 2026-12-07 14:47-14:49 UTC.",
+    "Consider adding retry with backoff (for connection errors) around snapshot_download in test_transformations.py run_test. Today the call fails on the first refused connection, and the other model-hub tests share the same pattern.",
+    "If the signature recurs, review the rerun pattern proposal for Failed to establish a new connection: [Errno 111] Connection refused before it is approved."
+  ],
+  "prevention_strategies": "Pre-cache HF models through the proxy with retry and backoff before the test step, and make connection-refused errors from the CI internal HF proxy distinct from missing-model errors in the test output so triage can tell them apart quickly.",
+  "historical_context": "No prior record has this signature (Connection refused to hf-proxy, Errno 111). Related records: 2026-12-02 HF 429 rate-limit failures in the same PyTorch model-hub tests (signature 391fe92c2ec33482, External Service); 2026-09-28 NPU model tests with HF LocalEntryNotFoundError caused by DNS failure (signature 688d70acdbdfc8ce, Network); pattern 4af26ac5e3256c5f (proxy-dmz.intel.com DNS failure during HF download, Network). This is a new pattern, count 1."
+}

@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "failed to establish a new connection errno 111 connection refused|Network",
+  "signature_hash": "e5ebbfed98dceb61",
+  "title": "PyTorch RoPE model-hub tests fail - HF proxy connection refused (Errno 111)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-07T14:53:45Z",
+  "last_seen": "2026-12-07T14:53:45Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47831961899"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40701"
+  ],
+  "recent_timestamps": [
+    "2026-12-07T14:53:45Z"
+  ],
+  "rerun_search_string": "Failed to establish a new connection: [Errno 111] Connection refused"
+}
