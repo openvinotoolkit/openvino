@@ -7,6 +7,7 @@
 #include "data_inst.h"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
@@ -244,7 +245,23 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
         return {};
     }
 
+    // Weights were already reordered for the impl the main program selected; keep the internal program on the same impl type.
+    // A non-empty force_implementations map would silently re-enable optimize_data, so pin it on the nodes instead.
+    for (const auto& node : nodes) {
+        if (node->is_type<convolution>() && node->get_selected_impl() != nullptr) {
+            auto* selected_impl = node->get_selected_impl();
+            impl_types pinned_type = impl_types::ocl;
+            if (selected_impl->m_manager != nullptr) {
+                pinned_type = selected_impl->m_manager->get_impl_type();
+            } else if (selected_impl->is_onednn()) {
+                pinned_type = impl_types::onednn;
+            }
+            node->set_forced_impl_type(pinned_type);
+        }
+    }
+
     ExecutionConfig cf_config = config.clone();
+    cf_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{}));
     cf_config.set_property(ov::intel_gpu::optimize_data(false));
     cf_config.set_property(ov::intel_gpu::custom_outputs(const_outputs));
     cf_config.finalize(engine);
