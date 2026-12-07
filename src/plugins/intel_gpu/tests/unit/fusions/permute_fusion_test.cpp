@@ -884,9 +884,9 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, permute_eltwise_reorder, ::testing::Values
 // stores them at once. The result is compared with a host reference.
 namespace {
 struct permute_eltwise_reshape_params {
-    ov::Shape in_shape;    // bfzyx
+    ov::Shape in_shape;  // bfzyx
     data_types data_type;
-    int64_t out_vec_size;  // -1: one value per work item
+    std::optional<int64_t> out_vec_size;  // std::nullopt: one value per work item
 };
 
 class permute_eltwise_reshape_out_vec : public ::testing::TestWithParam<permute_eltwise_reshape_params> {
@@ -932,7 +932,7 @@ public:
         ASSERT_EQ(node.get_output_layout().format, format::bfyx) << "reorder to 4D is not fused";
         const auto jit = get_kernels_jit(node, *node.get_kernel_impl_params());
         EXPECT_EQ(get_jit_int(jit, "OUT_VEC_SIZE"), p.out_vec_size);
-        if (p.out_vec_size > 0) {
+        if (p.out_vec_size.has_value()) {
             EXPECT_NE(jit.find("#define OUT_VEC_AXIS z\n"), std::string::npos);
         }
 
@@ -967,7 +967,7 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, permute_eltwise_reshape_out_vec, ::testing
     permute_eltwise_reshape_params{ { 4, 32, 32, 32, 32 }, data_types::f16, 8 },  // timm PosEmbedRel of sebotnet33ts_256
     permute_eltwise_reshape_params{ { 2, 4, 12, 6, 16 }, data_types::f32, 4 },
     permute_eltwise_reshape_params{ { 2, 3, 6, 5, 4 }, data_types::f16, 2 },
-    permute_eltwise_reshape_params{ { 1, 3, 5, 4, 6 }, data_types::f32, -1 },
+    permute_eltwise_reshape_params{ { 1, 3, 5, 4, 6 }, data_types::f32, std::nullopt },
 }), [](const ::testing::TestParamInfo<permute_eltwise_reshape_params>& info) {
     std::string name = "in";
     for (const auto dim : info.param.in_shape) {

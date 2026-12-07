@@ -43,6 +43,8 @@ bool IsPlanarLayout(DataLayout layout) {
 // row instead. Returns how many consecutive values of that axis a work item computes, so that it stores them and reads the
 // peer contiguously (1: one element per work item).
 size_t GetOutputVectorSize(const permute_params& params) {
+    // A shape-agnostic kernel is built before the sizes are known, so it stores one value per work item. Its dispatch
+    // update (SetDefault) gets the same is_shape_agnostic params, with static sizes, so gws[1] is not divided either.
     if (params.is_shape_agnostic || params.has_dynamic_tensors()) {
         return 1;
     }
