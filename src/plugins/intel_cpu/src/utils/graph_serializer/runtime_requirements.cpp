@@ -68,9 +68,8 @@ constexpr std::string_view cpu_architecture() {
 }
 
 std::string runtime_version() {
-    std::string version = ov::get_openvino_version().buildNumber;
-    std::replace(version.begin(), version.end(), ';', '_');
-    return version;
+    return std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR) + "." +
+           std::to_string(OPENVINO_VERSION_PATCH);
 }
 
 // Host capabilities a transformed graph may depend on.
@@ -264,6 +263,29 @@ std::string check_caps(const std::string& caps) {
 
 }  // namespace
 
+bool is_openvino_version_compatible(std::string_view version) {
+    const auto numbers = version.substr(0, version.find('-'));
+    const auto first_dot = numbers.find('.');
+    const auto second_dot = numbers.find('.', first_dot == std::string_view::npos ? first_dot : first_dot + 1);
+    if (second_dot == std::string_view::npos || numbers.find('.', second_dot + 1) != std::string_view::npos) {
+        return false;
+    }
+    const auto is_number = [](std::string_view str) {
+        return !str.empty() && std::all_of(str.begin(), str.end(), [](char c) {
+            return c >= '0' && c <= '9';
+        });
+    };
+    if (!is_number(numbers.substr(0, first_dot)) ||
+        !is_number(numbers.substr(first_dot + 1, second_dot - first_dot - 1)) ||
+        !is_number(numbers.substr(second_dot + 1))) {
+        return false;
+    }
+    // Internal operations stay compatible across minor and patch versions of the same major version. Developers must
+    // not break the compatibility of internal operations within a major version: any incompatible change, including
+    // adding new internal operations, may only be introduced together with a major version change.
+    return numbers.substr(0, first_dot) == std::to_string(OPENVINO_VERSION_MAJOR);
+}
+
 std::string build_runtime_requirements(const std::shared_ptr<const ov::Model>& model, const Config& config) {
     RequirementsCollector collector(config);
     collector.collect(model);
@@ -298,8 +320,9 @@ std::string check_runtime_requirements(const std::string& requirements) {
         }
     }
 
-    if (fields["ov"] != runtime_version()) {
-        return "blob was produced by OpenVINO " + fields["ov"] + ", the current version is " + runtime_version();
+    if (!is_openvino_version_compatible(fields["ov"])) {
+        return "blob was produced by OpenVINO " + fields["ov"] + ", which is not compatible with the current version " +
+               runtime_version();
     }
 
     if (fields["arch"] != cpu_architecture()) {

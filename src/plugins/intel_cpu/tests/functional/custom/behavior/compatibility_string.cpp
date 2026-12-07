@@ -7,13 +7,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "openvino/core/version.hpp"
@@ -298,6 +301,11 @@ std::string replace_blob_requirements(const std::string& blob, const std::string
     return std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{data});
 }
 
+std::string read_file(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
 ov::CompatibilityCheck check_requirements(ov::Core& core, const std::string& requirements) {
     return core.get_property(ov::test::utils::DEVICE_CPU,
                              ov::compatibility_check,
@@ -320,7 +328,9 @@ public:
 TEST_F(RuntimeRequirementsCPU, DescriptorFormat) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     EXPECT_EQ(requirements.rfind("meta=2.0;", 0), 0u) << requirements;
-    EXPECT_EQ(get_field(requirements, "ov"), std::string(ov::get_openvino_version().buildNumber)) << requirements;
+    const std::string version = std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR) +
+                                "." + std::to_string(OPENVINO_VERSION_PATCH);
+    EXPECT_EQ(get_field(requirements, "ov"), version) << requirements;
     EXPECT_FALSE(get_field(requirements, "arch").empty()) << requirements;
     EXPECT_NE(requirements.find(";caps="), std::string::npos) << requirements;
     EXPECT_EQ(requirements.find("ops="), std::string::npos) << requirements;
@@ -335,16 +345,42 @@ TEST_F(RuntimeRequirementsCPU, PlainModelHasNoCapabilityRequirements) {
     EXPECT_EQ(get_field(fp32_requirements, "caps"), "") << fp32_requirements;
 }
 
-std::vector<std::string> other_versions(const std::string& version) {
-    return {"2026.0.0", std::to_string(OPENVINO_VERSION_MAJOR + 1) + ".0.0", version + "-other_build"};
+std::string with_other_minor(const std::string& version) {
+    auto result = version;
+    auto& digit = result[result.find('.', result.find('.') + 1) - 1];
+    digit = digit == '0' ? '1' : static_cast<char>(digit - 1);
+    return result;
 }
 
-TEST_F(RuntimeRequirementsCPU, OtherProducerVersionUnsupported) {
+std::string with_major(const std::string& version, size_t major) {
+    return std::to_string(major) + version.substr(version.find('.'));
+}
+
+TEST_F(RuntimeRequirementsCPU, ProducerVersionOfSameMajorSupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    for (const auto& version : other_versions(get_field(requirements, "ov"))) {
-        EXPECT_EQ(check_requirements(core, replace_field(requirements, "ov", version)),
+    const auto version = get_field(requirements, "ov");
+    const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
+    for (const auto& other : {with_other_minor(version), major + ".0.0", major + ".99.99", version + "-1-0123abc"}) {
+        EXPECT_EQ(check_requirements(core, replace_field(requirements, "ov", other)), ov::CompatibilityCheck::SUPPORTED)
+            << other;
+    }
+}
+
+TEST_F(RuntimeRequirementsCPU, ProducerVersionOfOtherMajorOrMalformedUnsupported) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const auto version = get_field(requirements, "ov");
+    const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
+    for (const auto& other : {with_major(version, OPENVINO_VERSION_MAJOR - 1),
+                              with_major(version, OPENVINO_VERSION_MAJOR + 1),
+                              std::string{},
+                              major,
+                              major + ".1",
+                              major + ".1.0.1",
+                              major + ".x.0",
+                              "x" + version}) {
+        EXPECT_EQ(check_requirements(core, replace_field(requirements, "ov", other)),
                   ov::CompatibilityCheck::UNSUPPORTED)
-            << version;
+            << other;
     }
 }
 
@@ -374,19 +410,93 @@ TEST_F(RuntimeRequirementsCPU, ImportFollowsRequirements) {
     OV_ASSERT_NO_THROW(imported = core.import_model(same_blob, ov::test::utils::DEVICE_CPU));
     EXPECT_EQ(imported.get_property(ov::runtime_requirements), requirements);
 
-    for (const auto& version : other_versions(get_field(requirements, "ov"))) {
-        const auto other_blob = replace_blob_requirements(blob, replace_field(requirements, "ov", version));
-        std::stringstream stream(other_blob);
-        OV_EXPECT_THROW((void)core.import_model(stream, ov::test::utils::DEVICE_CPU),
-                        ov::Exception,
-                        testing::HasSubstr("produced by OpenVINO"));
+    const auto version = get_field(requirements, "ov");
+    const auto same_major = replace_field(requirements, "ov", with_other_minor(version));
+    const auto same_major_blob = replace_blob_requirements(blob, same_major);
+    std::stringstream same_major_stream(same_major_blob);
+    OV_ASSERT_NO_THROW(imported = core.import_model(same_major_stream, ov::test::utils::DEVICE_CPU));
+    EXPECT_EQ(imported.get_property(ov::runtime_requirements), same_major);
+    OV_ASSERT_NO_THROW(imported.create_infer_request().infer());
 
-        ov::Tensor tensor(ov::element::u8, ov::Shape{other_blob.size()});
-        std::memcpy(tensor.data(), other_blob.data(), other_blob.size());
-        OV_EXPECT_THROW((void)core.import_model(tensor, ov::test::utils::DEVICE_CPU),
-                        ov::Exception,
-                        testing::HasSubstr("produced by OpenVINO"));
-    }
+    ov::Tensor same_major_tensor(ov::element::u8, ov::Shape{same_major_blob.size()});
+    std::memcpy(same_major_tensor.data(), same_major_blob.data(), same_major_blob.size());
+    OV_ASSERT_NO_THROW((void)core.import_model(same_major_tensor, ov::test::utils::DEVICE_CPU));
+
+    const auto other_major_blob =
+        replace_blob_requirements(blob,
+                                  replace_field(requirements, "ov", with_major(version, OPENVINO_VERSION_MAJOR + 1)));
+    std::stringstream other_major_stream(other_major_blob);
+    OV_EXPECT_THROW((void)core.import_model(other_major_stream, ov::test::utils::DEVICE_CPU),
+                    ov::Exception,
+                    testing::HasSubstr("produced by OpenVINO"));
+
+    ov::Tensor other_major_tensor(ov::element::u8, ov::Shape{other_major_blob.size()});
+    std::memcpy(other_major_tensor.data(), other_major_blob.data(), other_major_blob.size());
+    OV_EXPECT_THROW((void)core.import_model(other_major_tensor, ov::test::utils::DEVICE_CPU),
+                    ov::Exception,
+                    testing::HasSubstr("produced by OpenVINO"));
+}
+
+TEST_F(RuntimeRequirementsCPU, CacheHeaderOfSameMajorVersionSupported) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const std::string build_number = ov::get_openvino_version().buildNumber;
+    const auto supported = [&](const std::string& other) {
+        return core
+            .get_property(ov::test::utils::DEVICE_CPU,
+                          ov::internal::compiled_model_runtime_properties_supported.name(),
+                          {{ov::internal::compiled_model_runtime_properties.name(), "{OV_VERSION:" + other + "}"}})
+            .as<bool>();
+    };
+    EXPECT_TRUE(supported(build_number));
+    EXPECT_TRUE(supported(with_other_minor(build_number)));
+    EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR - 1)));
+    EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR + 1)));
+    EXPECT_FALSE(supported("x" + build_number));
+}
+
+TEST_F(RuntimeRequirementsCPU, CacheOfSameMajorVersionIsReused) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const std::string cache_dir = ov::test::utils::generateTestFilePrefix() + "_cpu_version_cache";
+    const std::string build_number = ov::get_openvino_version().buildNumber;
+    const auto compile = [&] {
+        ov::Core cache_core;
+        cache_core.set_property(ov::cache_dir(cache_dir));
+        return cache_core.compile_model(model, ov::test::utils::DEVICE_CPU).get_property(ov::loaded_from_cache);
+    };
+    std::string cached_build_number = build_number;
+    const auto rewrite_cache = [&](const std::string& other_build_number) {
+        const auto blobs = ov::test::utils::listFilesWithExt(cache_dir, "blob");
+        ASSERT_EQ(blobs.size(), 1u);
+        std::string content = read_file(blobs[0]);
+        const auto replace = [&](const std::string& from, const std::string& to) {
+            const auto pos = content.find(from);
+            ASSERT_NE(pos, std::string::npos) << from;
+            content.replace(pos, from.size(), to);
+        };
+        const auto short_version = [](const std::string& build) {
+            return build.substr(0, build.find('-'));
+        };
+        replace("OV_VERSION:" + cached_build_number, "OV_VERSION:" + other_build_number);
+        replace("ov=" + short_version(cached_build_number) + ";", "ov=" + short_version(other_build_number) + ";");
+        cached_build_number = other_build_number;
+        std::filesystem::permissions(blobs[0], std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+        std::ofstream out(blobs[0], std::ios::binary);
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+
+    ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+    EXPECT_FALSE(compile());
+    EXPECT_TRUE(compile());
+
+    rewrite_cache(with_other_minor(build_number));
+    EXPECT_TRUE(compile());
+
+    rewrite_cache(with_major(build_number, OPENVINO_VERSION_MAJOR + 1));
+    EXPECT_FALSE(compile());
+    EXPECT_TRUE(compile());
+
+    ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+    ov::test::utils::removeDir(cache_dir);
 }
 
 TEST_F(CompatibilityStringCPU, RMSRequiresAvx2) {
@@ -418,12 +528,12 @@ TEST_F(CompatibilityStringCPU, CacheKeyIsSharedByCpusOfSameArchitecture) {
 #if defined(OPENVINO_ARCH_X86_64)
 // Golden blobs: compiled model blobs stored in the repository as data/blobs/*.blob, produced once by an earlier build.
 // They check that the current runtime still reads such blobs: blob layout, requirements descriptor and the serialized
-// graph with its internal operations. The producer version in the descriptor never equals the version of the build
-// under test, so the test replaces it with the current one, everything else is used as it was stored.
+// graph with its internal operations. The blobs are used as they were stored, they are compatible as long as the build
+// under test has the same major OpenVINO version as the build which produced them.
 //
-// To regenerate the blobs only for an intentional change of the blob format or of the internal operations, on a host
-// with f16 support: OV_CPU_GOLDEN_BLOBS_GENERATE=<dir> ov_cpu_func_tests --gtest_filter=GoldenBlobsCPU.*, then copy
-// <dir>/*.blob to data/blobs/.
+// To regenerate the blobs only for a major version change, on a host with f16 support:
+// OV_CPU_GOLDEN_BLOBS_GENERATE=<dir> ov_cpu_func_tests --gtest_filter=GoldenBlobsCPU.*, then copy <dir>/*.blob to
+// data/blobs/.
 std::vector<float> make_values(size_t size, float scale) {
     std::vector<float> values(size);
     for (size_t i = 0; i < size; ++i) {
@@ -504,11 +614,6 @@ std::vector<GoldenBlob> golden_blobs() {
     };
 }
 
-std::string read_file(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-}
-
 std::string blob_requirements(const std::string& blob) {
     constexpr size_t size_offset = sizeof(uint64_t) + sizeof(uint32_t);
     uint64_t size = 0;
@@ -557,10 +662,12 @@ TEST(GoldenBlobsCPU, StoredBlobsAreImportedOrRejectedByCapabilities) {
         EXPECT_EQ(stored.rfind("meta=2.0;", 0), 0u) << stored;
         EXPECT_EQ(get_field(stored, "arch"), "x86_64") << stored;
         EXPECT_EQ(get_field(stored, "caps"), golden.caps) << stored;
+        const auto stored_version = get_field(stored, "ov");
+        ASSERT_EQ(stored_version.substr(0, stored_version.find('.')), std::to_string(OPENVINO_VERSION_MAJOR))
+            << "the golden blobs must be regenerated after a major version change";
 
-        const auto current = replace_field(stored, "ov", ov::get_openvino_version().buildNumber);
-        std::stringstream stream(replace_blob_requirements(blob, current));
-        if (check_requirements(core, current) == ov::CompatibilityCheck::UNSUPPORTED) {
+        std::stringstream stream(blob);
+        if (check_requirements(core, stored) == ov::CompatibilityCheck::UNSUPPORTED) {
             // the host lacks a capability of the blob, it is rejected before the graph is read
             OV_EXPECT_THROW((void)core.import_model(stream, ov::test::utils::DEVICE_CPU, golden.config),
                             ov::Exception,
