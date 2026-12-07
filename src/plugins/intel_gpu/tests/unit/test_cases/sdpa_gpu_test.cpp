@@ -3873,6 +3873,263 @@ TEST(sdpa_gpu_transposed_v_u4, dynamic_prompt_then_decode_8q_2kv_d64) {
 TEST(sdpa_gpu_transposed_v_u4, dynamic_prompt_then_decode_32q_8kv_d128_asym) {
     run_sdpa_transposed_v_i8({1, 32, 8, 128, {{513, 513}, {1, 514}, {1, 515}, {1, 516}, {512, 1024}, {1, 1025}, {3, 1032}, {1, 1033}}, true, true, 0, 4});
 }
+
+// Plain SDPA on the sdpa_ocl lane against ov::reference, for op semantics the DPAS kernel must keep: a runtime scale below 0
+// (the kernel's maxima and -INFINITY masks need scale > 0, "Scale sign" in docs/sdpa_ocl.md), the mask under is_causal (the
+// spec ignores it, whatever its type), and the per-head sink with a transposed V. Q / K / V [1, 4, L or S, 64] in [-1, 1]
+// (logits spread ~1.3 at |scale| 0.5, so uniform weights or a dropped sink move the output well past the tolerance); the
+// tensor mask is in [-4, 0] with -inf on about one key in five, never a whole row.
+enum class sdpa_sem_mask { scalar_zero, tensor, tensor_u8, scalar_neg_inf, const_neg_inf };
+
+struct sdpa_sem_params {
+    const char* name;
+    data_types dt;
+    int seq_q;
+    int seq_kv;
+    int causal;          // 0 off, 1 upper-left, 2 lower-right
+    sdpa_sem_mask mask;  // input 3: a rank-0 runtime 0 (the placeholder before a scale), an f16 / bf16 or u8 (boolean)
+                         // [1, 1, L, S] tensor, a rank-0 runtime -inf, or a rank-0 input with attn_mask_val -inf (a constant)
+    float scale;         // input 4, a runtime [1] scale
+    bool sink;           // input 5, one value per head
+    bool transposed_v;   // V stored [1, 4, 64, S], value order {0, 1, 3, 2}
+    bool dynamic;
+};
+
+class sdpa_ocl_semantics_test : public ::testing::TestWithParam<sdpa_sem_params> {
+public:
+    static std::string PrintToStringParamName(const testing::TestParamInfo<sdpa_sem_params>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(sdpa_ocl_semantics_test, matches_reference) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    if (tests::expected_dpas_backend(engine) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no sdpa_ocl lane on this device";
+    ASSERT_TRUE(p.mask != sdpa_sem_mask::tensor_u8 || p.causal != 0) << "a boolean mask stays fused only with is_causal";
+    ASSERT_TRUE((p.mask != sdpa_sem_mask::scalar_neg_inf && p.mask != sdpa_sem_mask::const_neg_inf) || p.causal != 0) << "a -inf scalar mask masks every key";
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+    constexpr int H = 4;
+    constexpr int D = 64;
+    const int L = p.seq_q;
+    const int S = p.seq_kv;
+    const bool bf16 = p.dt == data_types::bf16;
+    const auto round_dt = [&](float x) {
+        return bf16 ? static_cast<float>(ov::bfloat16(x)) : static_cast<float>(ov::float16(x));
+    };
+    const auto random_dt = [&](size_t n) {
+        auto values = rg.generate_random_1d<float>(n, -1.0f, 1.0f, 64);
+        for (auto& x : values)
+            x = round_dt(x);
+        return values;
+    };
+    const auto q = random_dt(size_t(H) * L * D);
+    const auto k = random_dt(size_t(H) * S * D);
+    const auto v = random_dt(size_t(H) * S * D);
+    std::vector<float> vt(v.size());
+    for (int h = 0; h < H; ++h)
+        for (int s = 0; s < S; ++s)
+            for (int d = 0; d < D; ++d)
+                vt[(size_t(h) * D + d) * S + s] = v[(size_t(h) * S + s) * D + d];
+
+    // Deterministic mask values (exact in f16 and bf16), so every platform's RNG gives the same masked keys.
+    std::vector<float> mask(size_t(L) * S);
+    for (int i = 0; i < L; ++i)
+        for (int j = 0; j < S; ++j) {
+            const size_t at = size_t(i) * S + j;
+            if (p.mask == sdpa_sem_mask::tensor_u8)
+                mask[at] = (i + j) % 3 != 0 ? 1.0f : 0.0f;
+            else if (j != i % S && (3 * i + 7 * j) % 5 == 1)
+                mask[at] = -std::numeric_limits<float>::infinity();
+            else
+                mask[at] = -4.0f * static_cast<float>((7 * i + 3 * j) % 17) / 16.0f;
+        }
+    const bool tensor_mask = p.mask == sdpa_sem_mask::tensor || p.mask == sdpa_sem_mask::tensor_u8;
+    const float scalar_mask = p.mask == sdpa_sem_mask::scalar_zero ? 0.0f : -std::numeric_limits<float>::infinity();
+    std::vector<float> sink(H);
+    for (int h = 0; h < H; ++h)
+        sink[h] = round_dt(std::log(static_cast<float>(S)) + 0.5f * static_cast<float>(h) - 0.75f);
+
+    const auto upload = [&](const layout& l, const std::vector<float>& values) {
+        auto mem = engine.allocate_memory(l);
+        if (l.data_type == data_types::u8) {
+            std::vector<uint8_t> raw(values.size());
+            for (size_t i = 0; i < values.size(); ++i)
+                raw[i] = static_cast<uint8_t>(values[i]);
+            set_values(mem, raw);
+        } else if (l.data_type == data_types::bf16) {
+            std::vector<ov::bfloat16> raw(values.size());
+            for (size_t i = 0; i < values.size(); ++i)
+                raw[i] = ov::bfloat16(values[i]);
+            set_values(mem, raw);
+        } else {
+            std::vector<ov::float16> raw(values.size());
+            for (size_t i = 0; i < values.size(); ++i)
+                raw[i] = ov::float16(values[i]);
+            set_values(mem, raw);
+        }
+        return mem;
+    };
+    const auto shape = [&](int64_t a, int64_t b, bool dyn_a, bool dyn_b) {
+        return ov::PartialShape{1, H, p.dynamic && dyn_a ? -1 : a, p.dynamic && dyn_b ? -1 : b};
+    };
+    const auto mask_dt = p.mask == sdpa_sem_mask::tensor_u8 ? data_types::u8 : p.dt;
+    const auto mask_shape = [&](bool dyn) {
+        return tensor_mask ? ov::PartialShape{1, 1, dyn && p.dynamic ? -1 : L, dyn && p.dynamic ? -1 : S} : ov::PartialShape{};
+    };
+    const layout q_l(shape(L, D, true, false), p.dt, format::bfyx);
+    const layout k_l(shape(S, D, true, false), p.dt, format::bfyx);
+    const layout v_l = p.transposed_v ? layout(shape(D, S, false, true), p.dt, format::bfyx) : layout(shape(S, D, true, false), p.dt, format::bfyx);
+    const layout mask_l(mask_shape(true), mask_dt, format::bfyx);
+    const layout scale_l({1}, p.dt, format::bfyx);
+    const layout sink_l({1, H, 1, 1}, p.dt, format::bfyx);
+
+    topology topo;
+    topo.add(input_layout("q", q_l));
+    topo.add(input_layout("k", k_l));
+    topo.add(input_layout("v", v_l));
+    topo.add(input_layout("mask", mask_l));
+    topo.add(input_layout("scale", scale_l));
+    std::vector<input_info> inputs{input_info("q"), input_info("k"), input_info("v"), input_info("mask"), input_info("scale")};
+    if (p.sink) {
+        topo.add(input_layout("sink", sink_l));
+        inputs.emplace_back("sink");
+    }
+    const std::vector<int64_t> v_order = p.transposed_v ? std::vector<int64_t>{0, 1, 3, 2} : std::vector<int64_t>{0, 1, 2, 3};
+    auto prim = scaled_dot_product_attention("sdpa", inputs, p.causal != 0, -1, {0, 1, 2, 3}, {0, 1, 2, 3}, v_order, {0, 1, 2, 3}, {}, false, p.causal == 2);
+    if (p.mask == sdpa_sem_mask::const_neg_inf)
+        prim.attn_mask_val = -std::numeric_limits<float>::infinity();
+    topo.add(prim);
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f32));
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+    net->set_input_data("q", upload(layout(shape(L, D, false, false), p.dt, format::bfyx), q));
+    net->set_input_data("k", upload(layout(shape(S, D, false, false), p.dt, format::bfyx), k));
+    net->set_input_data(
+        "v",
+        p.transposed_v ? upload(layout(shape(D, S, false, false), p.dt, format::bfyx), vt) : upload(layout(shape(S, D, false, false), p.dt, format::bfyx), v));
+    net->set_input_data("mask", upload(layout(mask_shape(false), mask_dt, format::bfyx), tensor_mask ? mask : std::vector<float>{scalar_mask}));
+    net->set_input_data("scale", upload(scale_l, {p.scale}));
+    if (p.sink)
+        net->set_input_data("sink", upload(sink_l, sink));
+    auto output = net->execute().at("result").get_memory();
+
+    const auto inst = net->get_primitive("sdpa");
+    ASSERT_NE(inst->get_impl(), nullptr);
+    const auto entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    const auto& info = engine.get_device_info();
+    const bool on_opt = L == 1 && (p.transposed_v ? tests::transposed_v_decode_on_opt(info, D) : tests::plain_decode_on_opt(info, D, D, false));
+    ASSERT_NE(entries.find(on_opt ? "sdpa_opt" : "sdpa_ocl"), std::string::npos) << "dispatched: " << entries;
+
+    // ov::reference ignores the mask under (upper-left) is_causal. Lower-right causality, which it does not have, is given as
+    // a mask instead (the kernel ignores the op's mask under either alignment).
+    std::vector<float> ref_mask = tensor_mask ? mask : std::vector<float>{scalar_mask};
+    ov::Shape ref_mask_shape = tensor_mask ? ov::Shape{size_t(L), size_t(S)} : ov::Shape{1, 1};
+    if (p.causal == 2) {
+        ref_mask.assign(size_t(L) * S, 0.0f);
+        ref_mask_shape = {size_t(L), size_t(S)};
+        const int shift = std::max(0, S - L);
+        for (int i = 0; i < L; ++i)
+            for (int j = i + shift + 1; j < S; ++j)
+                ref_mask[size_t(i) * S + j] = -std::numeric_limits<float>::infinity();
+    }
+    const float scale = p.scale;
+    std::vector<float> ref(size_t(H) * L * D);
+    for (int h = 0; h < H; ++h) {
+        ov::reference::scaled_dot_product_attention<float, float>(q.data() + size_t(h) * L * D,
+                                                                  k.data() + size_t(h) * S * D,
+                                                                  v.data() + size_t(h) * S * D,
+                                                                  ref_mask.data(),
+                                                                  &scale,
+                                                                  p.sink ? &sink[h] : nullptr,
+                                                                  ref.data() + size_t(h) * L * D,
+                                                                  p.causal == 1,
+                                                                  ov::Shape{size_t(L), size_t(D)},
+                                                                  ov::Shape{size_t(S), size_t(D)},
+                                                                  ov::Shape{size_t(S), size_t(D)},
+                                                                  ref_mask_shape,
+                                                                  p.sink ? ov::Shape{1, 1} : ov::Shape{},
+                                                                  ov::Shape{size_t(L), size_t(D)});
+    }
+    const auto diff = sdpa_compare_with_reference(ref, sdpa_to_float<float>(output));
+    ASSERT_FALSE(diff.has_nan) << "NaN in the output or the reference";
+    ASSERT_LE(diff.max_abs_err, bf16 ? 1.5e-2f : 4e-3f) << "at index " << diff.max_abs_idx;
+}
+
+// {name, dt, q, kv, causal, mask, runtime scale, sink, transposed V, dynamic}
+INSTANTIATE_TEST_SUITE_P(smoke_sdpa_ocl_semantics,
+                         sdpa_ocl_semantics_test,
+                         ::testing::Values(
+                             // A runtime scale below 0: every mask kind and stage, the sink, bf16 (its scale is read as bf16 bits).
+                             sdpa_sem_params{"mask_pos_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, false, false, false},
+                             sdpa_sem_params{"mask_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, false, false, false},
+                             sdpa_sem_params{"mask_neg_scale_dyn", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, false, false, true},
+                             sdpa_sem_params{"scalar_mask_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::scalar_zero, -0.5f, false, false, false},
+                             sdpa_sem_params{"causal_neg_scale", data_types::f16, 32, 96, 1, sdpa_sem_mask::scalar_zero, -0.5f, false, false, false},
+                             sdpa_sem_params{"causal_lr_neg_scale_dyn", data_types::f16, 32, 96, 2, sdpa_sem_mask::scalar_zero, -0.5f, false, false, true},
+                             sdpa_sem_params{"mask_neg_scale_q1", data_types::f16, 1, 96, 0, sdpa_sem_mask::tensor, -0.5f, false, false, false},
+                             sdpa_sem_params{"bf16_mask_neg_scale", data_types::bf16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, false, false, false},
+                             sdpa_sem_params{"mask_sink_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, true, false, false},
+                             // The per-head sink with a transposed V (validate_impl()'s transposed-V shortcut), either scale sign.
+                             sdpa_sem_params{"tv_mask_sink_pos_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, 0.5f, true, true, false},
+                             sdpa_sem_params{"tv_mask_sink_neg_scale", data_types::f16, 32, 96, 0, sdpa_sem_mask::tensor, -0.5f, true, true, false},
+                             // The mask under is_causal is ignored: a tensor (also boolean, which arrives as u8), a runtime or constant -inf scalar,
+                             // both alignments, a single query, a transposed V, bf16, dynamic shapes.
+                             sdpa_sem_params{"causal_mask", data_types::f16, 32, 32, 1, sdpa_sem_mask::tensor, 0.5f, false, false, false},
+                             sdpa_sem_params{"causal_mask_dyn", data_types::f16, 32, 32, 1, sdpa_sem_mask::tensor, 0.5f, false, false, true},
+                             sdpa_sem_params{"causal_lr_mask", data_types::f16, 32, 96, 2, sdpa_sem_mask::tensor, 0.5f, false, false, false},
+                             sdpa_sem_params{"causal_lr_mask_q1", data_types::f16, 1, 96, 2, sdpa_sem_mask::tensor, 0.5f, false, false, false},
+                             sdpa_sem_params{"causal_scalar_neg_inf", data_types::f16, 32, 32, 1, sdpa_sem_mask::scalar_neg_inf, 0.5f, false, false, false},
+                             sdpa_sem_params{"causal_const_neg_inf", data_types::f16, 32, 32, 1, sdpa_sem_mask::const_neg_inf, 0.5f, false, false, false},
+                             sdpa_sem_params{"causal_mask_sink", data_types::f16, 32, 32, 1, sdpa_sem_mask::tensor, 0.5f, true, false, false},
+                             sdpa_sem_params{"tv_causal_lr_mask", data_types::f16, 32, 96, 2, sdpa_sem_mask::tensor, 0.5f, false, true, false},
+                             sdpa_sem_params{"bf16_causal_mask", data_types::bf16, 32, 32, 1, sdpa_sem_mask::tensor, 0.5f, false, false, false},
+                             sdpa_sem_params{"causal_u8_mask", data_types::f16, 32, 32, 1, sdpa_sem_mask::tensor_u8, 0.5f, false, false, false}),
+                         sdpa_ocl_semantics_test::PrintToStringParamName);
+
+// A sink of one value per query ([1, H, L, 1], which the spec allows) is refused with or without a transposed V: sdpa_ocl
+// reads one value per head, and validate_impl() checks the sink before its transposed-V shortcut.
+TEST(sdpa_ocl_semantics, per_query_sink_throws) {
+    auto& engine = get_test_engine();
+    if (tests::expected_dpas_backend(engine) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "the transposed-V shortcut is on the sdpa_ocl lane only";
+    constexpr int H = 4, L = 32, S = 96, D = 64;
+    for (const bool transposed : {false, true}) {
+        SCOPED_TRACE(transposed ? "transposed V" : "plain V");
+        topology topo;
+        topo.add(input_layout("q", layout({1, H, L, D}, data_types::f16, format::bfyx)));
+        topo.add(input_layout("k", layout({1, H, S, D}, data_types::f16, format::bfyx)));
+        topo.add(input_layout("v", transposed ? layout({1, H, D, S}, data_types::f16, format::bfyx) : layout({1, H, S, D}, data_types::f16, format::bfyx)));
+        topo.add(input_layout("mask", layout({1, 1, L, S}, data_types::f16, format::bfyx)));
+        topo.add(input_layout("scale", layout({1}, data_types::f16, format::bfyx)));
+        topo.add(input_layout("sink", layout({1, H, L, 1}, data_types::f16, format::bfyx)));
+        const std::vector<int64_t> v_order = transposed ? std::vector<int64_t>{0, 1, 3, 2} : std::vector<int64_t>{0, 1, 2, 3};
+        topo.add(scaled_dot_product_attention("sdpa",
+                                              {input_info("q"), input_info("k"), input_info("v"), input_info("mask"), input_info("scale"), input_info("sink")},
+                                              false,
+                                              -1,
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              v_order,
+                                              {0, 1, 2, 3},
+                                              {},
+                                              false));
+        topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f32));
+        ExecutionConfig cfg = get_test_default_config(engine);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        try {
+            auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
+            FAIL() << "a per-query sink was accepted";
+        } catch (const ov::Exception& e) {
+            EXPECT_NE(std::string(e.what()).find("per-head sink"), std::string::npos) << e.what();
+        }
+    }
+}
 // A [1, 1, 1, K] mask holds one row shared by all queries. Before the fix, PREFETCH_MASK strode by the row
 // pitch per query and prefetched up to seq_len * seq_len * 2 bytes (~128 MB here) past the 16 KB mask, which
 // fails with CL_OUT_OF_RESOURCES wherever the GPU faults on unmapped addresses.
@@ -4177,6 +4434,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_hpg_sharp, sdpa_hpg_sharp_test, ::testing::V
 //   masked: Q is small independent noise and the mask (or the mask plus the sink) decides: mask = -2.5 * |key - winner| puts a
 //           weight of 1 on the winner, 0.08 on its neighbours, so a mask element read from the wrong key moves the winner. Softmax
 //           is shift invariant, so a const scalar mask is only a does-it-run check (it uses sharp data).
+// Under causal the spec ignores the mask, so the masked causal cases check that the kernel does too (the winner moves otherwise).
 // max_abs_err is recorded as in the sharp test; SDPA_OCL_NEG_SG8=5 / 6 break the full / per-key mask read on purpose.
 struct sdpa_hpg_ext_params {
     int head_size;
@@ -4401,6 +4659,7 @@ TEST_P(sdpa_hpg_ext_test, plain_sdpa) {
     const auto out = read(output, bf16);
     ASSERT_EQ(out.size(), static_cast<size_t>(H) * nq * d);
     const double scale = p.sink ? static_cast<double>(scale_val[0]) : 1.0 / std::sqrt(static_cast<double>(d));
+    const int applied_mask = p.causal == 0 ? p.mask : 0;  // the spec ignores the mask under is_causal
     double max_abs_err = 0.0;
     double err_by_qblock[2] = {0.0, 0.0};  // max error of the even / odd 8-query blocks (the two DPAS query blocks of a subgroup)
     std::vector<double> logit(nk), acc(d);
@@ -4416,11 +4675,11 @@ TEST_P(sdpa_hpg_ext_test, plain_sdpa) {
                 for (int c = 0; c < d; ++c)
                     dot += static_cast<double>(q[(static_cast<size_t>(h) * nq + i) * d + c]) * static_cast<double>(k[(static_cast<size_t>(h) * nk + j) * d + c]);
                 double l = dot * scale;
-                if (p.mask == 1)
+                if (applied_mask == 1)
                     l += mask[static_cast<size_t>(h) * nk + j];
-                else if (p.mask == 2)
+                else if (applied_mask == 2)
                     l += mask[(static_cast<size_t>(h) * nq + i) * nk + j];
-                else if (p.mask == 3)
+                else if (applied_mask == 3)
                     l += const_mask_val;
                 logit[j] = l;
                 max_logit = std::max(max_logit, l);
@@ -6268,9 +6527,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_transposed_v_int4,
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // is_causal=true together with an explicit attention_mask input, for a SWA-style (causal +
-// window) mask: verifies the DPAS kernel's mask path still produces the same result as the
-// is_causal=false + explicit-mask reference (the DPAS kernel adds the mask under is_causal: it does not
-// gate WITH_ATTN_MASK on !IS_CAUSAL the way sdpa_opt.cl does).
+// window) mask: verifies the DPAS kernel still produces the same result as the
+// is_causal=false + explicit-mask reference. Under is_causal the kernel ignores the mask, as the spec and
+// sdpa_opt.cl do, so this checks its own lower-right causal + sliding window against the mask's.
 TEST(sdpa_sliding_window_test, causal_true_with_explicit_mask) {
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);

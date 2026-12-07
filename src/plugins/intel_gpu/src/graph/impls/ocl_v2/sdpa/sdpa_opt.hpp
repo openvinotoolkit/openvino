@@ -77,13 +77,6 @@ struct SDPAOpt : public ImplementationManager {
             return false;
         }
 
-        // A V order that moves the head dim (e.g. {0,1,3,2}): sdpa_ocl's transposed-V reader takes it where it serves the op;
-        // everywhere else the opt kernels read it as a strided V (V_HEAD_STRIDED) and the checks below apply.
-        const auto& v_order = desc->input_v_transpose_order;
-        if (!v_order.empty() && v_order.back() != static_cast<int64_t>(v_order.size() - 1) && transposed_v_on_dpas_lane(*p)) {
-            return true;
-        }
-
         auto k_head_size = k_layout.get_partial_shape()[desc->input_k_transpose_order.back()];
         auto v_head_size = v_layout.get_partial_shape()[desc->input_v_transpose_order.back()];
         if (k_head_size.is_dynamic() || v_head_size.is_dynamic()) {
@@ -96,6 +89,14 @@ struct SDPAOpt : public ImplementationManager {
             if (sink_layout.count() != static_cast<size_t>(q_heads_num)) {
                 OPENVINO_THROW("Currently only supporting per-head sink.Sink_layout : ", sink_layout.to_short_string(), " heads_num  :", q_heads_num);
             }
+        }
+
+        // A V order that moves the head dim (e.g. {0,1,3,2}): sdpa_ocl's transposed-V reader takes it where it serves the op;
+        // everywhere else the opt kernels read it as a strided V (V_HEAD_STRIDED) and the checks below apply. Past the checks
+        // above: sdpa_ocl serves static heads only and reads one sink per head (sink_ptr[head]).
+        const auto& v_order = desc->input_v_transpose_order;
+        if (!v_order.empty() && v_order.back() != static_cast<int64_t>(v_order.size() - 1) && transposed_v_on_dpas_lane(*p)) {
+            return true;
         }
 
         const bool use_asymmetric_quantization =

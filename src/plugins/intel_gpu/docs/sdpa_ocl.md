@@ -171,6 +171,13 @@ order, and each S*V key tile is accumulated from zero and added afterwards (`A_t
 without a sink, alibi, sliding window or token_type_ids, except the `d_max` 512 tile and xe_hpg. Plain SDPA never uses
 it.
 
+Scale sign: the running maxima and every mask (`-INFINITY` keys, `mask * iscale`) live in the raw score domain, which
+orders the scores like the scaled ones only for a scale above 0.
+- A plain-SDPA constant scale that is not above 0 stays off the kernel (`SDPAOpt::dpas_sdpa_op_supported()`,
+  `is_fused_sdpa_ocl_3d_faster()`). Paged attention does not check its scale.
+- A negative runtime scale runs as `(-q).k * |scale|`: the Q staging flips the sign bit of every 16-bit Q element
+  (`q_sign_flip`), and the kernel uses `|scale|` and `|iscale|`. Builds with a constant scale do not contain it.
+
 ### Tiling
 
 The host picks the tiling in `choose_config()`, through the per-head-size tables of `solve_tiling()`, the tuned tilings
@@ -485,6 +492,9 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
   -1 = decided at run time from `MSK_D2` / `MSK_D3`. The full-2D path clamps the query row (key column) to 0 when
   `MSK_D2 == 1` (`MSK_D3 == 1`), because a dynamic per-key mask can be compiled as kind 2.
 - `HAS_SCALAR_ATTN_MASK` / `STATIC_SCALAR_ATTN_MASK_VALUE` broadcast a single-element mask to every logit.
+- Under `is_causal` the plain-SDPA mask is ignored, as in the spec, the CPU reference, `sdpa_opt.cl` and `sdpa_ref.cl`:
+  `add_mask_jit()` emits no mask term and `get_arguments_desc()` binds no mask, whatever its type (a boolean mask
+  arrives as u8).
 - Every mask term enters the raw score as `SDPA_SAT_MASK(mask * iscale, mask_sat)`:
   - The bound is a power of two from the log2-domain scale (`SDPA_MASK_SAT_FOR`), capped at 2^126.
   - A fully masked row gets uniform weights (the mean of V) instead of 0, which matches the reference for a finite
@@ -700,7 +710,7 @@ values of the PA MIXED readers are checked with `SDPA_OCL_HPG_PA_MIXED=0`:
 |---|---|---|
 | 1 / 2 / 3 | the K pair order / the S*V A operand (read transposed) / the `S_slm` pair order | the sharp-softmax cases |
 | 4 | nothing: forces the unaligned-K fallback, the unaligned-Q staging of the xe_hpg PREFILL kernel and the checked per-key transposed-V path | must pass, except the IGC hazard cases ("xe_hpg follow-ups") |
-| 5 / 6 | the full / per-key mask read (wrong lane width / one lane off) | the mask cases |
+| 5 / 6 | the full / per-key mask read (wrong lane width / one lane off) | the mask cases without causal (under causal the mask is not read) |
 | 7 / 8 / 9 | the sink counted in every subgroup / qq_bias read transposed / the sliding window one 16-key block short | `smoke_paged_attention_feature_*`; 9 also the window cases of `smoke_paged_attention_prefill_h128` |
 | 10 | xe_hpg PREFILL kernel: plain-SDPA K / V of batch 0, KV head 0 | `smoke_sdpa_hpg_rows` (cases with two batches or KV heads) |
 | 11 / 12 / 13 | xe_hpg PREFILL kernel mask: the first query's row / batch 0, head 0 / the 8-key halves swapped | the mask cases of `smoke_sdpa_hpg_rows` |
@@ -739,12 +749,9 @@ A negative control that passes its suite means the suite does not observe the fe
   - On this branch (B70, 2026-11-28), an i8 cache at head 576 faults with a transposed V and was once wrong with a plain
     V. An i8 cache at head 64 with a transposed V under `MICRO=0` is wrong and then faults.
   - A static head up to 512 on the lane passes.
-- **`is_causal` with an attention mask.** The spec, the CPU reference, `sdpa_ref.cl` and `sdpa_opt.cl` ignore the mask
-  when causal is set. `sdpa_ocl.cl` adds it on top of the causal mask.
-  - A finite scalar changes nothing.
-  - A single-element runtime mask of -inf gives uniform weights over the causal keys (with the mask clamp), not the
-    right result. A scalar beyond 2^30 in the log2 domain behaves the same way.
-  - A full mask together with causal is not measured.
+- **Runtime scale of 0.** `iscale` is infinite, so the mask terms and the `-INFINITY` keys become NaN or the bound
+  times 0, and the weights stop following the mask. A constant 0 stays off the kernel ("Scale sign"). Found by code
+  reading only.
 - **BY_CHANNEL comp size under f32 / ACCURACY inference.** `transformations_pipeline.cpp` sizes the per-channel comp by
   the inference precision. `graph/paged_attention.cpp` and `ops/paged_attention.cpp` assume f16 comp, so the block-size
   check should fire. Master has the same code. Found by code reading only.

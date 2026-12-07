@@ -1845,8 +1845,11 @@ void add_mask_jit(JitConstants& jit, const jit_inputs& in) {
         }
         return;
     }
-    // A single-element runtime mask broadcasts like a const scalar one: bound as input 3, read as msk[0].
-    if (config.has_const_attn_mask_val) {
+    // Under is_causal the spec ignores the mask (so do sdpa_opt.cl and sdpa_ref): no mask term, and get_arguments_desc()
+    // binds no mask. A single-element runtime mask broadcasts like a const scalar one: bound as input 3, read as msk[0].
+    if (config.is_causal) {
+        jit.make("WITH_ATTN_MASK", 0);
+    } else if (config.has_const_attn_mask_val) {
         jit.make("WITH_ATTN_MASK", 0);
         jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
     } else if (has_scalar_runtime_attn_mask_input(in.params)) {
@@ -1855,7 +1858,7 @@ void add_mask_jit(JitConstants& jit, const jit_inputs& in) {
     } else {
         jit.make("WITH_ATTN_MASK", sdpa_has_runtime_attn_mask_input(in.params) ? 1 : 0);
     }
-    jit.make("MASK_KIND", plain_mask_kind(in.params, config, in.is_prefill));
+    jit.make("MASK_KIND", config.is_causal ? -1 : plain_mask_kind(in.params, config, in.is_prefill));
     // The plain SDPA window (GroupQueryAttentionDecomposition sets it from local_window_size and drops the explicit
     // mask for causal + sliding_window_cache). Without it every SLIDING_WINDOW_SIZE block of the kernel compiles out
     // and the window is silently ignored. The kernel applies it only with IS_CAUSAL: with an explicit mask
@@ -1933,7 +1936,7 @@ void add_strides_jit(JitConstants& jit, const jit_inputs& in) {
     jit.add(unit_parameters("VAL"));
     jit.add(unit_parameters("DST"));
 
-    if (in.config.input_num > 3 && sdpa_has_runtime_attn_mask_input(in.params)) {
+    if (in.config.input_num > 3 && !in.config.is_causal && sdpa_has_runtime_attn_mask_input(in.params)) {
         jit.add(convert_strides("MSK", "INPUT3", {0, 1, 2, 3}, true));
         jit.add(unit_parameters("MSK"));
     }
@@ -2276,8 +2279,9 @@ Arguments SDPAOclGenerator::get_arguments_desc(const kernel_impl_params& params_
         args.push_back({ArgumentDescriptor::Types::INPUT, ScaledDotProductAttentionInputIdx::VALUE});  // V
         args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});                                        // A
 
+        // No mask under is_causal, as in add_mask_jit().
         const uint32_t attn_mask_idx = ScaledDotProductAttentionInputIdx::ATTN_MASK;
-        if (sdpa_has_runtime_attn_mask_input(params) || has_scalar_runtime_attn_mask_input(params)) {
+        if (!config.is_causal && (sdpa_has_runtime_attn_mask_input(params) || has_scalar_runtime_attn_mask_input(params))) {
             args.push_back({ArgumentDescriptor::Types::INPUT, attn_mask_idx});  // mask
         }
         const uint32_t scale_idx = ScaledDotProductAttentionInputIdx::SCALE;

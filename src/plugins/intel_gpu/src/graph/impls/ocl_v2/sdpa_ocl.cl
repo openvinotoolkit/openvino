@@ -186,6 +186,11 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
             float scale = SCALE_TO_FLOAT(*scale_ptr);
             float iscale = native_recip(scale);
         #endif
+        // The kernel needs scale > 0 (raw-score maxima, -INFINITY masks), so a negative runtime scale runs as
+        // (-q).k * |scale|: the Q staging flips the sign bit of every 16-bit Q element ("Scale sign" in the docs).
+        const uint q_sign_flip = (scale < 0.0f) ? 0x80008000u : 0u;
+        scale = fabs(scale);
+        iscale = fabs(iscale);
     #else
         #ifdef STATIC_SCALE_VALUE
             #if INVERT_SCALE
@@ -433,6 +438,9 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
 #endif
 #if KV_COMP_PER_CHANNEL && !SG8
         FUNC_CALL(q_fold_k_scale)(OPTIONAL_SHAPE_INFO_TENSOR &q_pack, K_scales, k_ch_base, d, db, (int)lane);
+#endif
+#if WITH_SCALE
+        q_pack ^= q_sign_flip;  // a negative runtime scale (see the scale setup)
 #endif
 #if WIDE_Q_SLM
         {
