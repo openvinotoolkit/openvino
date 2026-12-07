@@ -103,6 +103,8 @@ ov::ICompiledModel::ICompiledModel(const std::shared_ptr<const ov::Model>& model
             fake_param->set_element_type(result->get_element_type());
             fake_param->validate_and_infer_types();
             auto new_result = result->copy_with_new_inputs({fake_param});
+            // The Result may have specific names distinct from its shared input tensor.
+            new_result->output(0).set_names(result->output(0).get_names());
             new_result->set_friendly_name(result->get_friendly_name());
             if (add_operation_names) {
                 OPENVINO_ASSERT(leaf_names.find(res_name) == leaf_names.end() ||

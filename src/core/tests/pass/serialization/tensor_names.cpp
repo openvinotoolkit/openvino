@@ -7,6 +7,7 @@
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_common.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/util/common_util.hpp"
@@ -92,6 +93,13 @@ TEST_F(TensorNameSerializationTest, model_with_specific_output_names) {
 
     const auto res = model_comparator.compare(read_model, ref_model);
     EXPECT_TRUE(res.valid) << res.message;
+
+    ov::save_model(ref_model, m_out_xml_path, false);
+    const auto saved_model = ov::test::readModel(m_out_xml_path, m_out_bin_path);
+    EXPECT_THAT(saved_model->output(0).get_names(), UnorderedElementsAre("output", "identity,output"));
+    EXPECT_THAT(saved_model->get_results()[0]->input_value(0).get_names(),
+                UnorderedElementsAre("output", "identity,output", "relu"));
+    EXPECT_THAT(ref_model->output(0).get_names(), UnorderedElementsAre("output", "identity,output"));
 }
 
 TEST_F(TensorNameSerializationTest, tensor_names_with_commas_at_various_positions) {

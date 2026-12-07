@@ -17,6 +17,7 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/iinfer_request.hpp"
 #include "openvino/runtime/ivariable_state.hpp"
 #include "openvino/runtime/variable_state.hpp"
@@ -103,6 +104,30 @@ TEST_F(CompiledModelTests, GetInputs) {
     std::vector<ov::Output<const ov::Node>> info;
     OV_ASSERT_NO_THROW(info = compiled_model.inputs());
     ASSERT_EQ(info, model->inputs());
+}
+
+TEST(CompiledModelOutputNames, PreserveNamesAfterClone) {
+    for (const bool explicit_names : {false, true}) {
+        SCOPED_TRACE(explicit_names);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+        auto relu = std::make_shared<ov::op::v0::Relu>(input);
+        relu->output(0).set_names({"parameters"});
+        auto result = std::make_shared<ov::op::v0::Result>(relu);
+        if (explicit_names) {
+            result->output(0).set_names({"latent"});
+        }
+        auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+        auto clone = model->clone();
+
+        auto plugin = std::make_shared<ov::MockIPlugin>();
+        auto compiled = std::make_shared<ov::MockICompiledModel>(clone, plugin);
+        EXPECT_EQ(compiled->ov::ICompiledModel::outputs().at(0).get_names(), model->output(0).get_names());
+        if (explicit_names) {
+            EXPECT_THAT(clone->get_results()[0]->input_value(0).get_names(),
+                        UnorderedElementsAre("parameters", "latent"));
+            EXPECT_THAT(compiled->ov::ICompiledModel::outputs().at(0).get_names(), UnorderedElementsAre("latent"));
+        }
+    }
 }
 
 class CompiledModelWithIInferReqTests : public CompiledModelTests {
