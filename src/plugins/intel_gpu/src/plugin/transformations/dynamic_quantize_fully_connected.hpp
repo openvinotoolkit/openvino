@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 
 namespace ov::intel_gpu {
@@ -18,6 +20,27 @@ public:
                                   bool use_gs128_for_linear_attention = false);
     static bool ShouldUseGs128(bool is_wei_i8u8, bool use_gs128_for_int8_per_token, uint64_t group_size, bool use_gs128_for_linear_attention) {
         return group_size == UINT64_MAX && (use_gs128_for_linear_attention || (is_wei_i8u8 && use_gs128_for_int8_per_token));
+    }
+    // Largest of 128/64/32 dividing K, so a K that is not 128-aligned can still use 8-bit activations;
+    // used only for a static activation shape with N >= 3*M, where quantizing the activation pays off.
+    static uint64_t DefaultGroupSize(size_t innermost_size, size_t output_features, const ov::PartialShape& activation_shape) {
+        if (activation_shape.is_dynamic() || innermost_size == 0) {
+            return 128;
+        }
+        const size_t activation_size = ov::shape_size(activation_shape.get_shape()) / innermost_size;
+        if (output_features < 3 * activation_size) {
+            return 128;
+        }
+        if (innermost_size < 128 || innermost_size % 128 == 0) {
+            return 128;
+        }
+        if (innermost_size % 64 == 0) {
+            return 64;
+        }
+        if (innermost_size % 32 == 0) {
+            return 32;
+        }
+        return 128;
     }
 };
 
