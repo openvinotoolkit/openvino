@@ -233,9 +233,10 @@ void ZeroDynamicInferRequest::infer_async() {
             return !output.shapeFromIRModel.has_value() || output.shapeFromIRModel->is_dynamic();
         });
     // Only outputs known to be static in IR metadata can skip the optional VM output_shape entrypoint.
-    if (requiresOutputShapePrediction) {
+    if (requiresOutputShapePrediction && (_predictedShapes.empty() || _isTensorChanged)) {
         // Predict dynamic output shapes and validate user output tensors; prepare_outputs() then resizes the Level
-        // Zero output buffers to the predicted shapes.
+        // Zero output buffers to the predicted shapes. _predictedShapes is empty before the first inference, even
+        // when no set_tensor() call marked the request as changed.
         predict_output_shapes(_predictedShapes);
         check_tensor_and_predicted_shapes(_predictedShapes);
     }
@@ -253,7 +254,7 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
     // MemRef packing is done inside the pipeline layer.
     predictedShapes.clear();
 
-    if (_graph->get_handle() != nullptr && _isTensorChanged) {
+    if (_graph->get_handle() != nullptr) {
         std::vector<std::shared_ptr<ov::ITensor>> inputTensors(_metadata.inputs.size());
         std::vector<std::shared_ptr<ov::ITensor>> outputTensors(_metadata.outputs.size());
 
@@ -268,8 +269,10 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
                 // If userTensor is set, use userTensor to update memref handle in prediction
                 inputTensors[i] = userTensor._ptr;
             } else {
-                // If userTensor is not set, use levelZeroTensor
-                inputTensors[i] = get_level_zero_input(i);
+                // No user tensor was provided for this input: leave the entry null so the pipeline falls back
+                // to the graph metadata max shape instead of the plugin's placeholder allocation shape, which
+                // can be too small (e.g. smaller than a convolution kernel) for the shape-prediction program.
+                inputTensors[i] = nullptr;
             }
         }
         // Update output Info
@@ -279,8 +282,9 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
                 // If userTensor is set, use userTensor to update memref handle in prediction
                 outputTensors[i] = userTensor._ptr;
             } else {
-                // If userTensor is not set, use levelZeroTensor
-                outputTensors[i] = _levelZeroOutputTensors.at(i);
+                // No user tensor was provided for this output either: same reasoning as above, fall back to
+                // the graph metadata max shape rather than the plugin's placeholder allocation shape.
+                outputTensors[i] = nullptr;
             }
         }
 
@@ -340,7 +344,7 @@ void ZeroDynamicInferRequest::check_tensor_and_predicted_shapes(const std::vecto
 void ZeroDynamicInferRequest::prepare_outputs() {
     OV_ITT_TASK_CHAIN(ZERO_INFER, itt::domains::LevelZeroBackend, "infer_async", "prepare_outputs");
     // Resize outputs to the predicted shapes only when a tensor change triggered a fresh prediction.
-    const bool reshapeToPredicted = !_predictedShapes.empty() && _isTensorChanged;
+    const bool reshapeToPredicted = !_predictedShapes.empty();
 
     for (size_t outputIndex = 0; outputIndex < _levelZeroOutputTensors.size(); ++outputIndex) {
         auto& levelZeroTensor = _levelZeroOutputTensors.at(outputIndex);
