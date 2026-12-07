@@ -73,6 +73,13 @@ def test_properties_rw_base():
             ),
         ),
         (
+            props.CacheKind,
+            (
+                (props.CacheKind.KEY_VALUE, "CacheKind.KEY_VALUE", 0),
+                (props.CacheKind.LINEAR_ATTENTION_STATE, "CacheKind.LINEAR_ATTENTION_STATE", 1),
+            ),
+        ),
+        (
             hints.Priority,
             (
                 (hints.Priority.LOW, "Priority.LOW", 0),
@@ -215,6 +222,7 @@ def test_conflicting_enum(proxy_enums, expected_values):
         (props.range_for_async_infer_requests, "RANGE_FOR_ASYNC_INFER_REQUESTS"),
         (props.execution_devices, "EXECUTION_DEVICES"),
         (props.loaded_from_cache, "LOADED_FROM_CACHE"),
+        (props.plugin_managed_cache, "PLUGIN_MANAGED_CACHE"),
         (props.runtime_requirements, "RUNTIME_REQUIREMENTS"),
         (props.compatibility_check, "COMPATIBILITY_CHECK"),
         (device.full_name, "FULL_DEVICE_NAME"),

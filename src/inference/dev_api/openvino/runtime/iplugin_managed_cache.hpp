@@ -16,7 +16,8 @@ namespace ov {
 /**
  * @brief Plugin side of ov::PluginManagedCache; called only by the facade.
  *
- * A plugin returns its implementation wrapped in the facade as the value of ov::plugin_managed_cache.
+ * A plugin returns its implementation wrapped in the facade as the value of ov::plugin_managed_cache, and
+ * ov::CompiledModel attaches the plugin library to it.
  * The semantics of every method are those of the facade method of the same name; errors are thrown.
  */
 class OPENVINO_RUNTIME_API IPluginManagedCache {

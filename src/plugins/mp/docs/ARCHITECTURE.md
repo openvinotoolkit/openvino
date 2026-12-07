@@ -295,7 +295,8 @@ RemoteContextImpl (MP context)
   │           ├── Staging[N]                 device-USM staging, owned per rank
   │           ├── queue per rank             the synchronous fallback
   │           └── watchdog thread            started on the first splice; polls the
-  │                                          splices the recordings register
+  │                                          splices the recordings register, and
+  │                                          after an abort keeps releasing the waits
   └── network (per compiled model)     holds a Channel: group state + rank
         └── tp_allreduce / tp_gather impl, per primitive instance
               └── recorder                 command lists[2], completion events[2],
@@ -497,9 +498,13 @@ Because nothing on the host waits for the device any more, a rank that dies
 would hang the group with no deadline to catch it. A watchdog thread, started
 on the first spliced collective, polls the completion events the recordings
 registered and aborts the group if nothing advances within
-`MP_COMMUNICATION_TIMEOUT_MS`. It then signals every event of the group from the
-host -- peer events, gather ready events and completion events -- so the waiting queues
-drain. What they produced is garbage, so the inference that ran into it throws
+`MP_COMMUNICATION_TIMEOUT_MS`. Every abort, whoever declares it, signals every
+event of the group from the host -- peer events, gather ready events and
+completion events -- so the waiting queues drain, and the watchdog repeats that
+every 10 ms until the group goes away: a peer may still hand over a collective
+it entered before the abort, and every recording resets the events it has waited
+on. With a timeout of 0 the watchdog only does the latter.
+What the queues produced is garbage, so the inference that ran into it throws
 once its stream has drained (`Graph::throw_if_collectives_failed()` in
 `SyncInferRequest::wait()`), every later collective throws at once, and binding
 another model to the group fails.
@@ -701,6 +706,11 @@ rank models report no cache groups), an
   creation (unregisters on destruction) and is bound when it registers and on
   every allocation change; `infer()` only checks that a cache is allocated.
   `set_tensor` / `get_tensor` on a cache input are refused.
+- **Lifetime.** The facade holds the MP library (`ov::CompiledModel` attaches
+  it, as it does to a context or a tensor it hands out), and the controller
+  holds every rank context with its device plugin's library and the core. The
+  facade may outlive the compiled model; what it allocates then binds to no
+  request.
 
 GenAI's continuous batching asks for the property before looking for cache
 inputs and takes its memory budget from `get_available_memory()`.

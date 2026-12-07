@@ -833,8 +833,14 @@ void GroupState::abort_all(const std::string& reason) {
 
     // Under the mailbox lock: a rank that has just evaluated its predicate and
     // is about to sleep would otherwise miss the wakeup.
-    std::lock_guard<std::mutex> lock(m_mailbox.mtx);
-    m_mailbox.cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(m_mailbox.mtx);
+        m_mailbox.cv.notify_all();
+    }
+    // A peer's queue may wait for what this rank will never hand over.
+    release_all_waits();
+    std::lock_guard<std::mutex> lock(m_watchdog_mutex);
+    m_watchdog_cv.notify_all();
 }
 
 void GroupState::throw_if_aborted() const {
@@ -867,10 +873,7 @@ void GroupState::note_collective_started(uint32_t rank) {
 }
 
 void GroupState::start_watchdog() {
-    // A zero timeout asked for no deadline, so there is nothing to enforce.
-    if (m_collective_timeout.count() <= 0) {
-        return;
-    }
+    // Also without a deadline: after an abort it keeps releasing what the devices wait for.
     m_watchdog = std::thread([this] {
         watchdog_loop();
     });
@@ -889,8 +892,11 @@ void GroupState::stop_watchdog() {
 }
 
 void GroupState::watchdog_loop() {
+    const bool deadline = m_collective_timeout.count() > 0;
     // Several polls within the deadline, or the reported timeout drifts well past it.
     const auto tick = std::max(std::chrono::milliseconds(50), m_collective_timeout / 4);
+    // Once aborted, the releases repeat this often.
+    constexpr auto release_tick = std::chrono::milliseconds(10);
 
     // Progress is asked of the devices, not of the bookkeeping: the host runs
     // ahead on purpose, and a large prefill hands over every collective of a
@@ -898,19 +904,33 @@ void GroupState::watchdog_loop() {
     // turning completion events green; a stuck one stops, and so do the hosts.
     uint64_t seen = 0;
     auto since = std::chrono::steady_clock::now();
+    bool releasing = false;
 
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(m_watchdog_mutex);
-            m_watchdog_cv.wait_for(lock, tick, [this] {
-                return m_watchdog_stop;
-            });
+            const auto woken = [&] {
+                return m_watchdog_stop || (!releasing && m_aborted.load(std::memory_order_acquire));
+            };
+            if (releasing) {
+                m_watchdog_cv.wait_for(lock, release_tick, woken);
+            } else if (deadline) {
+                m_watchdog_cv.wait_for(lock, tick, woken);
+            } else {
+                m_watchdog_cv.wait(lock, woken);
+            }
             if (m_watchdog_stop) {
                 return;
             }
         }
         if (m_aborted.load(std::memory_order_acquire)) {
-            return;
+            // Repeated: a peer may hand over late, and a recording resets the events it waited on.
+            release_all_waits();
+            releasing = true;
+            continue;
+        }
+        if (!deadline) {
+            continue;
         }
 
         uint64_t signature = 0;
@@ -950,8 +970,6 @@ void GroupState::watchdog_loop() {
             << " ms while " << pending
             << " are outstanding. A rank's queue is waiting on a peer that never signalled.";
         abort_all(oss.str());
-        release_all_waits();
-        return;
     }
 }
 

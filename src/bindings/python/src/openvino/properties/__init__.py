@@ -5,6 +5,7 @@
 # Enums
 from openvino._pyopenvino.properties import CompatibilityCheck
 from openvino._pyopenvino.properties import CacheMode
+from openvino._pyopenvino.properties import CacheKind
 from openvino._pyopenvino.properties import WorkloadType
 from openvino._pyopenvino.properties import QoS
 

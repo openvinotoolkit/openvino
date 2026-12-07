@@ -369,8 +369,8 @@ public:
     bool is_aborted() const {
         return m_aborted.load(std::memory_order_acquire);
     }
-    /// Marks the group as failed, wakes every waiting rank and makes all later
-    /// calls throw. The first reason wins.
+    /// Marks the group as failed, wakes every waiting rank, releases what the
+    /// devices wait for and makes all later calls throw. The first reason wins.
     void abort_all(const std::string& reason);
     /// Throws if a previous collective already failed.
     void throw_if_aborted() const;

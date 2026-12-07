@@ -25,6 +25,10 @@ PluginManagedCache::PluginManagedCache(std::shared_ptr<IPluginManagedCache> impl
     OPENVINO_ASSERT(_impl != nullptr, "PluginManagedCache was not initialized.");
 }
 
+PluginManagedCache::~PluginManagedCache() {
+    _impl = {};
+}
+
 PluginManagedCache::operator bool() const noexcept {
     return _impl != nullptr;
 }

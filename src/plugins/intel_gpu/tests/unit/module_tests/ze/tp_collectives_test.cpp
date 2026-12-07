@@ -1862,6 +1862,44 @@ TEST_F(TPCollectivesTest, WatchdogReleasesAPeerThatNeverSignals) {
     ov::zeEventPoolDestroy(pool);
 }
 
+// An abort releases a peer's queue waiting for a part that never comes, also with no deadline.
+TEST_F(TPCollectivesTest, AbortReleasesAPeerWaitingOnTheDevice) {
+    Watchdog watchdog(60);
+    constexpr size_t calls = 3;  // the third reuses the events the first one resets
+    auto shared = make_shared_ctx(2);
+    auto coord = std::make_shared<Collectives>(shared, 2, calls, std::chrono::milliseconds{0});
+    if (!coord->run_spliced())
+        GTEST_SKIP() << no_splicing;
+
+    constexpr size_t n = 4096;
+    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
+    std::vector<ze_command_list_handle_t> queues{buffers.rs[0].model_queue(), buffers.rs[1].model_queue()};
+
+    // Rank 1's part never runs until the test lets it.
+    ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
+    ze_event_pool_handle_t pool = nullptr;
+    ze_device_handle_t dev1 = shared->devices[1];
+    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev1, &pool));
+    ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
+    ze_event_handle_t blocker = nullptr;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventCreate(pool, &ed, &blocker));
+    EXPECT_ZE(ov::zeCommandListAppendWaitOnEvents(queues[1], 1, &blocker));
+
+    for (size_t collective = 0; collective < calls; ++collective)
+        run_collective(*coord, collective, buffers.ins, buffers.outs, n, ov::element::f16, queues);
+
+    coord->abort_all("test: rank 1 failed after the call rendezvous");
+    EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[0], 5'000'000'000ull));
+
+    // Let rank 1 run through as well before anything is torn down.
+    EXPECT_ZE(ov::zeEventHostSignal(blocker));
+    EXPECT_ZE(ov::zeCommandListHostSynchronize(queues[1], 5'000'000'000ull));
+
+    coord.reset();
+    ov::zeEventDestroy(blocker);
+    ov::zeEventPoolDestroy(pool);
+}
+
 // A finished collective stays handed over until its recording runs again, so a
 // group idling between inferences has splices out that are all done. That is
 // an idle group, not a stuck one.

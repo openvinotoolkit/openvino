@@ -19,6 +19,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "ov_ops/tp_all_reduce.hpp"
@@ -193,6 +194,15 @@ void MPCollectiveContractTest::expect_exact_sum(Requests& requests) {
         expect_values(requests[rank].get_output_tensor(), expected, 0.0f, rank);
 }
 
+bool MPCollectiveContractTest::supports_collectives(const std::shared_ptr<ov::Model>& model) {
+    const auto supported = m_core.query_model(model, m_devices.front());
+    for (const auto& op : model->get_ops()) {
+        if (ov::is_type<ov::op::util::MPCollectiveBase>(op) && supported.count(op->get_friendly_name()) == 0)
+            return false;
+    }
+    return true;
+}
+
 std::vector<ov::element::Type> MPCollectiveContractTest::supported_precisions() {
     const auto capabilities = m_core.get_property(m_devices.front(), ov::device::capabilities);
     std::vector<ov::element::Type> precisions;
@@ -363,15 +373,15 @@ TEST_P(MPCollectiveContractTest, AllReduceIsWithinTheToleranceAndBitwiseEqualOnA
 TEST_P(MPCollectiveContractTest, ReduceOpsAreExactOrRejected) {
     for (const auto reduce_op : {ReduceOp::MAX, ReduceOp::MIN}) {
         SCOPED_TRACE(reduce_op == ReduceOp::MAX ? "MAX" : "MIN");
+        const auto make_model = [&](uint32_t rank) {
+            return make_allreduce_model(rank, ranks(), 0, reduce_op);
+        };
         auto contexts = create_contexts();
-        Requests requests;
-        try {
-            requests = compile(contexts, [&](uint32_t rank) {
-                return make_allreduce_model(rank, ranks(), 0, reduce_op);
-            });
-        } catch (const ov::Exception&) {
+        if (!supports_collectives(make_model(0))) {
+            EXPECT_THROW(compile(contexts, make_model), ov::Exception);
             continue;
         }
+        auto requests = compile(contexts, make_model);
         for (size_t rank = 0; rank < m_world_size; ++rank)
             requests[rank].set_input_tensor(exact_input(rank));
         run_ranks(requests);
@@ -422,17 +432,17 @@ TEST_P(MPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
         SCOPED_TRACE(shape.to_string());
         const size_t slice = shape.back();
         const size_t rows = ov::shape_size(shape) / slice;
+        const auto make_model = [&](uint32_t rank) {
+            auto x = make_input(shape);
+            auto gather = std::make_shared<TPGather>(x, rank, ranks(), 0, 0, -1);
+            return std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{x});
+        };
         auto contexts = create_contexts();
-        Requests requests;
-        try {
-            requests = compile(contexts, [&](uint32_t rank) {
-                auto x = make_input(shape);
-                auto gather = std::make_shared<TPGather>(x, rank, ranks(), 0, 0, -1);
-                return std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{x});
-            });
-        } catch (const ov::Exception&) {
+        if (!supports_collectives(make_model(0))) {
+            EXPECT_THROW(compile(contexts, make_model), ov::Exception);
             GTEST_SKIP() << "the device does not implement TPGather";
         }
+        auto requests = compile(contexts, make_model);
         std::vector<ov::Tensor> inputs;
         for (size_t rank = 0; rank < m_world_size; ++rank) {
             inputs.push_back(exact_input(rank, shape));
