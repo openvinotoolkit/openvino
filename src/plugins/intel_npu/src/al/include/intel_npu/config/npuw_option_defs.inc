@@ -39,6 +39,7 @@ INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_PARALLEL_COMPILE, bool, false, ov::intel_npu::npu
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_ENSURE_COMPATIBILITY, bool, false, ov::intel_npu::npuw, ensure_compatibility, "NPUW_ENSURE_COMPATIBILITY", ROOT, EXPOSED, CACHED, ALL)
 // Bank format: -1 selects automatically, 0 is legacy, 1 preserves reshape views.
 // Version 0 alone does not guarantee phase-0 compatibility for the entire model.
+// Models sharing a named bank must resolve to the same version.
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_BANK_COMPATIBILITY_VERSION, int32_t, -1, ov::intel_npu::npuw, bank_compatibility_version, "NPUW_BANK_COMPATIBILITY_VERSION", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_WEIGHTS_BANK, std::string, "", ov::intel_npu::npuw, weights_bank, "NPUW_WEIGHTS_BANK", ROOT, EXPOSED, CACHED, ALL)
 INTEL_NPU_NPUW_SIMPLE_OPT(NPUW_WEIGHTS_BANK_ALLOC, std::string, "", ov::intel_npu::npuw, weights_bank_alloc, "NPUW_WEIGHTS_BANK_ALLOC", ROOT, EXPOSED, CACHED, ALL)

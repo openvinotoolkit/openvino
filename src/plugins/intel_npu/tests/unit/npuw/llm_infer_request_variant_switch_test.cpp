@@ -167,11 +167,6 @@ struct LLMVariantSwitchTestAccess {
         return compiled->m_prefill_compiled;
     }
 
-    static std::shared_ptr<ov::npuw::ICompiledModel_v0> lm_head_compiled(
-        const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled) {
-        return compiled->m_lm_head_compiled;
-    }
-
     static void set_shared_bank(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
                                 const std::shared_ptr<ov::npuw::weights::Bank>& bank) {
         compiled->m_prefill_compiled->set_weights_bank(bank);
@@ -297,13 +292,7 @@ public:
         return m_model;
     }
     void set_property(const ov::AnyMap&) override {}
-    ov::Any get_property(const std::string& name) const override {
-        if (name == "NPUW_BANK_COMPATIBILITY_VERSION") {
-            return m_bank_version;
-        }
-        if (name == "NPUW_ENSURE_COMPATIBILITY") {
-            return false;
-        }
+    ov::Any get_property(const std::string&) const override {
         return {};
     }
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
@@ -331,9 +320,6 @@ public:
     void set_weights_bank(std::shared_ptr<ov::npuw::weights::Bank> bank) override {
         m_bank = std::move(bank);
     }
-    void set_bank_version(int32_t version) {
-        m_bank_version = version;
-    }
     void finalize_weights_bank() override {}
     void reconstruct_closure() override {}
     void serialize(std::ostream&, const ov::npuw::s11n::CompiledContext&) const override {}
@@ -341,7 +327,6 @@ public:
 private:
     std::shared_ptr<ov::Model> m_model;
     std::shared_ptr<ov::npuw::weights::Bank> m_bank;
-    int32_t m_bank_version = -1;
 };
 
 FakeSubInferRequest::FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledModel> compiled_model)
@@ -472,29 +457,12 @@ protected:
     }
 };
 
-TEST_F(LLMInferRequestVariantSwitchTest, FullBankExportHonorsVersionAndRejectsSharedModelConflicts) {
+TEST_F(LLMInferRequestVariantSwitchTest, FullBankExportUsesSharedBanksVersion) {
     VariantSwitchFactory factory;
     auto compiled = create_compiled_model({{ov::cache_mode.name(), ov::CacheMode::OPTIMIZE_SPEED}}, factory);
-    auto bank = std::make_shared<ov::npuw::weights::Bank>(nullptr, "", "version-test-bank");
-    LLMVariantSwitchTestAccess::set_shared_bank(compiled, bank);
-    auto prefill =
-        std::static_pointer_cast<FakeSubCompiledModel>(LLMVariantSwitchTestAccess::prefill_compiled(compiled));
-    auto head = std::static_pointer_cast<FakeSubCompiledModel>(LLMVariantSwitchTestAccess::lm_head_compiled(compiled));
-    std::vector<std::shared_ptr<FakeSubCompiledModel>> variants;
-    for (std::size_t i = 0; i < LLMVariantSwitchTestAccess::generate_variant_count(compiled); ++i) {
-        variants.push_back(
-            std::static_pointer_cast<FakeSubCompiledModel>(LLMVariantSwitchTestAccess::generate_variant(compiled, i)));
-    }
-    ASSERT_FALSE(variants.empty());
-
     for (const int32_t version : {0, 1}) {
-        prefill->set_bank_version(version);
-        for (const auto& variant : variants) {
-            variant->set_bank_version(version);
-        }
-        if (head) {
-            head->set_bank_version(version);
-        }
+        auto bank = std::make_shared<ov::npuw::weights::Bank>(nullptr, "", "version-test-bank", nullptr, version);
+        LLMVariantSwitchTestAccess::set_shared_bank(compiled, bank);
         std::stringstream stream;
         ASSERT_NO_THROW(LLMVariantSwitchTestAccess::serialize(compiled, stream));
         const auto bytes = stream.str();
@@ -504,10 +472,6 @@ TEST_F(LLMInferRequestVariantSwitchTest, FullBankExportHonorsVersionAndRejectsSh
         std::memcpy(&marker, bytes.data() + bytes.size() - payload_size, sizeof(marker));
         EXPECT_EQ(marker, version == 0 ? 0u : std::numeric_limits<std::size_t>::max());
     }
-
-    variants.front()->set_bank_version(0);
-    std::stringstream conflicting;
-    EXPECT_THROW(LLMVariantSwitchTestAccess::serialize(compiled, conflicting), ov::Exception);
 }
 
 TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesStoredTokensToLargerVariant) {

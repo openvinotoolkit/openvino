@@ -1997,6 +1997,7 @@ TEST_F(HostFlashAttentionRuntimeTest, BankVersionZeroExportImport) {
     stream.clear();
     stream.seekg(0);
     auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
+    EXPECT_EQ(imported->get_weights_bank()->get_version(), 0u);
     m_hfa = nullptr;
     for (auto& desc : imported->m_compiled_submodels) {
         if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {

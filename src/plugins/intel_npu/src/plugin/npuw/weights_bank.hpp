@@ -46,7 +46,9 @@ public:
     Bank(const std::shared_ptr<const ov::ICore>& core,
          const std::string& alloc_device,
          const std::string& bank_name,
-         std::shared_ptr<ov::weight_sharing::Context> weight_sharing_context = nullptr);
+         std::shared_ptr<ov::weight_sharing::Context> weight_sharing_context = nullptr,
+         int32_t requested_version = -1,
+         bool ensure_compatibility = false);
 
     // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id
     int64_t registerLT(const LazyTensor& tensor, const std::string& device);
@@ -60,11 +62,10 @@ public:
     bool is_remote(int64_t uid) const;
 
     std::string get_name() const;
+    ov::npuw::orc::Version get_version() const;
     bool supports_reshape_views(const std::string& device) const;
     static ov::npuw::orc::Version serialization_version(int32_t requested_version, bool ensure_compatibility);
-    LazyTensor prepare_tensor(const LazyTensor& tensor,
-                              const std::string& device,
-                              ov::npuw::orc::Version compatibility_version) const;
+    LazyTensor prepare_tensor(const LazyTensor& tensor, const std::string& device) const;
 
 private:
     friend class ov::npuw::LLMCompiledModel;
@@ -104,8 +105,9 @@ private:
     void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank, const Pending& to_process, const std::string& device);
 
-    void serialize(ov::npuw::orc::Stream& stream, ov::npuw::orc::Version version = kOrcVersion);
+    void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::orc::Version> expected_version = {});
+    void deserialize_section(ov::npuw::orc::Stream& stream);
     void deserialize_weight_context(ov::npuw::orc::Stream& stream, std::size_t bank_size);
     void read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device);
     void read_and_add_view(int64_t uid, int64_t owner_uid, const ov::Shape& shape, const std::string& device);
@@ -114,6 +116,7 @@ private:
     std::mutex m_weight_sharing_mutex;
     std::shared_ptr<const ov::ICore> m_core = nullptr;
     std::string m_alloc_device;
+    const ov::npuw::orc::Version m_version;
     int64_t uid_count = 0;
     std::string m_bank_name;
 };
@@ -121,7 +124,9 @@ private:
 std::shared_ptr<Bank> bank(const std::string& bank_name,
                            const std::shared_ptr<const ov::ICore>& core,
                            const std::string& alloc_device,
-                           std::shared_ptr<ov::weight_sharing::Context> weight_shared_context = nullptr);
+                           std::shared_ptr<ov::weight_sharing::Context> weight_shared_context = nullptr,
+                           int32_t requested_version = -1,
+                           bool ensure_compatibility = false);
 
 }  // namespace weights
 }  // namespace npuw

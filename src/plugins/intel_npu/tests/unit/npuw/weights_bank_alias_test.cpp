@@ -248,10 +248,75 @@ TEST_F(WeightsBankAliasTest, BankCompatibilityVersionControlsReshapePreparation)
     EXPECT_THROW(Bank::serialization_version(1, true), ov::Exception);
     EXPECT_THROW(Bank::serialization_version(-2, false), ov::Exception);
     EXPECT_THROW(Bank::serialization_version(2, false), ov::Exception);
-    EXPECT_EQ(m_bank->prepare_tensor(tensor, "NPU", 0), tensor);
-    EXPECT_NE(m_bank->prepare_tensor(tensor, "NPU", 1), tensor);
-    EXPECT_EQ(m_bank->prepare_tensor(tensor, "CPU", 1), tensor);
-    EXPECT_THROW(m_bank->prepare_tensor(tensor, "NPU", 2), ov::Exception);
+    Bank legacy(m_core, "", "legacy-policy", nullptr, 0);
+    Bank phase0(m_core, "", "phase0-policy", nullptr, -1, true);
+    EXPECT_EQ(legacy.get_version(), 0u);
+    EXPECT_EQ(phase0.get_version(), 0u);
+    EXPECT_EQ(m_bank->get_version(), 1u);
+    EXPECT_FALSE(legacy.supports_reshape_views("NPU"));
+    EXPECT_EQ(legacy.prepare_tensor(tensor, "NPU"), tensor);
+    EXPECT_NE(m_bank->prepare_tensor(tensor, "NPU"), tensor);
+    EXPECT_EQ(m_bank->prepare_tensor(tensor, "CPU"), tensor);
+    EXPECT_THROW(Bank(m_core, "", "invalid-policy", nullptr, 2), ov::Exception);
+    EXPECT_THROW(Bank(m_core, "", "invalid-phase0", nullptr, 1, true), ov::Exception);
+}
+
+TEST_F(WeightsBankAliasTest, LegacyBankDoesNotShareReshapedAllocations) {
+    Bank bank(m_core, "", "legacy-no-views", nullptr, 0);
+    const auto base = make_u8_const(ov::Shape{4, 8});
+    const auto first = bank.registerLT(LazyTensor(base), "NPU");
+    const auto second = bank.registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+    bank.evaluate_and_allocate();
+    ASSERT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_NE(bank.get(first, "NPU").data(), bank.get(second, "NPU").data());
+
+    const auto third = bank.registerLT(LazyTensor(reshape_const(base, {32})), "NPU");
+    bank.evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 3u);
+    EXPECT_NE(bank.get(first, "NPU").data(), bank.get(third, "NPU").data());
+    EXPECT_EQ(bank.get(third, "NPU").get_shape(), (ov::Shape{32}));
+}
+
+TEST_F(WeightsBankAliasTest, LegacyBankEvaluatesExplicitReshapesIndependently) {
+    Bank bank(m_core, "", "legacy-explicit-reshapes", nullptr, 0);
+    const LazyTensor source(make_u8_const({32}));
+    const auto first = bank.registerLT(source.reshape({4, 8}), "NPU");
+    const auto second = bank.registerLT(source.reshape({2, 16}), "NPU");
+    bank.evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_NE(bank.get(first, "NPU").data(), bank.get(second, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, NamedBankRejectsDifferentCompatibilityVersions) {
+    const auto first = ov::npuw::weights::bank("version-policy-test", m_core, "", nullptr, 0);
+    const auto same = ov::npuw::weights::bank("version-policy-test", m_core, "", nullptr, -1, true);
+    EXPECT_EQ(first, same);
+    EXPECT_THROW(ov::npuw::weights::bank("version-policy-test", m_core, "", nullptr, 1), ov::Exception);
+    EXPECT_THROW(ov::npuw::weights::bank("version-policy-test", m_core, "", nullptr, 2), ov::Exception);
+}
+
+TEST_F(WeightsBankAliasTest, LegacyBankSerializesAndRestoresLegacyPayload) {
+    for (const bool with_context : {false, true}) {
+        SCOPED_TRACE(with_context ? "with context" : "without context");
+        auto context = with_context ? std::make_shared<ov::weight_sharing::Context>() : nullptr;
+        Bank bank(m_core, "", "legacy-write", context, 0);
+        const auto uid = bank.registerLT(LazyTensor(make_u8_const({4})), "NPU");
+        bank.evaluate_and_allocate();
+        std::stringstream serialized;
+        ov::npuw::s11n::write(serialized, bank);
+        std::size_t bank_count = 0;
+        ov::npuw::s11n::read(serialized, bank_count);
+        EXPECT_EQ(bank_count, 1u);
+        serialized.seekg(0);
+        auto restored_context = with_context ? std::make_shared<ov::weight_sharing::Context>() : nullptr;
+        Bank restored(m_core, "", "legacy-read", restored_context, 0);
+        ov::npuw::s11n::read(serialized, restored);
+        EXPECT_EQ(restored.get(uid, "NPU").get_shape(), (ov::Shape{4}));
+        EXPECT_EQ(static_cast<const uint8_t*>(restored.get(uid, "NPU").data())[0], 1);
+        if (restored_context) {
+            EXPECT_EQ(restored_context->m_runtime_sources.size(), 1u);
+        }
+    }
 }
 
 TEST_F(WeightsBankAliasTest, RejectMalformedEmbeddedConstantsBeforeRegistration) {

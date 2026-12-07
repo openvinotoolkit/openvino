@@ -1865,26 +1865,7 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
     stream & bank_name;
 
     if (!is_weightless) {
-        const auto bank_version = [](const std::shared_ptr<ov::npuw::ICompiledModel_v0>& model) {
-            const auto requested =
-                model->get_property(std::string(::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION::key())).as<int32_t>();
-            const auto phase0 =
-                model->get_property(std::string(::intel_npu::NPUW_ENSURE_COMPATIBILITY::key())).as<bool>();
-            return ov::npuw::weights::Bank::serialization_version(requested, phase0);
-        };
-        const auto version = bank_version(m_prefill_compiled);
-        auto validate_bank_version = [&](const std::shared_ptr<ov::npuw::ICompiledModel_v0>& model) {
-            if (model && model->get_weights_bank() == bank) {
-                OPENVINO_ASSERT(bank_version(model) == version,
-                                "Compiled models sharing an LLM weights bank must use the same "
-                                "NPUW_BANK_COMPATIBILITY_VERSION");
-            }
-        };
-        for (const auto& model : m_generate_compiled_variants) {
-            validate_bank_version(model);
-        }
-        validate_bank_version(m_lm_head_compiled);
-        bank->serialize(stream, version);
+        bank->serialize(stream);
     }
 
     LOG_INFO("Done.");
@@ -1915,12 +1896,19 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
         stream & bank_name;
 
         shared_weight_ctx_per_bank[bank_name] = std::make_shared<ov::weight_sharing::Context>();
+        const auto requested =
+            compiled->m_prefill_compiled->get_property(std::string(::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION::key()))
+                .as<int32_t>();
+        const auto phase0 =
+            compiled->m_prefill_compiled->get_property(std::string(::intel_npu::NPUW_ENSURE_COMPATIBILITY::key()))
+                .as<bool>();
+        auto bank = ov::npuw::weights::bank(bank_name,
+                                            compiled->get_plugin()->get_core(),
+                                            "",
+                                            shared_weight_ctx_per_bank[bank_name],
+                                            requested,
+                                            phase0);
         if (is_weightless) {
-            auto bank = ov::npuw::weights::bank(bank_name,
-                                                compiled->get_plugin()->get_core(),
-                                                "",
-                                                shared_weight_ctx_per_bank[bank_name]);
-
             for (const auto& compiled_variant : compiled->m_generate_compiled_variants) {
                 compiled_variant->set_weights_bank(bank);
                 compiled_variant->finalize_weights_bank();
@@ -1934,11 +1922,7 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                 compiled->m_lm_head_compiled->finalize_weights_bank();
             }
         } else {
-            auto bank = ov::npuw::weights::bank(bank_name,
-                                                compiled->get_plugin()->get_core(),
-                                                "",
-                                                shared_weight_ctx_per_bank[bank_name]);
-            stream&* bank;
+            bank->deserialize_section(stream);
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.
             if (compiled->m_kvcache_compiled) {

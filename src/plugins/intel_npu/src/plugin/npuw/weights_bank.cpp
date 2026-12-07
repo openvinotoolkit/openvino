@@ -36,7 +36,9 @@ public:
     std::shared_ptr<Bank> getBank(const std::string& bank_name,
                                   const std::shared_ptr<const ov::ICore>& core,
                                   const std::string& alloc_device,
-                                  std::shared_ptr<ov::weight_sharing::Context> weight_shared_context = nullptr);
+                                  std::shared_ptr<ov::weight_sharing::Context> weight_shared_context,
+                                  int32_t requested_version,
+                                  bool ensure_compatibility);
 
 private:
     // Data
@@ -47,10 +49,13 @@ private:
 Bank::Bank(const std::shared_ptr<const ov::ICore>& core,
            const std::string& alloc_device,
            const std::string& bank_name,
-           std::shared_ptr<ov::weight_sharing::Context> weight_sharing_ctx)
+           std::shared_ptr<ov::weight_sharing::Context> weight_sharing_ctx,
+           int32_t requested_version,
+           bool ensure_compatibility)
     : WeightSharingContextAccessor(weight_sharing_ctx),
       m_core(core),
       m_alloc_device(alloc_device),
+      m_version(serialization_version(requested_version, ensure_compatibility)),
       m_bank_name(bank_name) {
     if (m_bank_name.empty()) {
         auto unique_name = ov::npuw::util::generate_random_string();
@@ -65,7 +70,7 @@ int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device) {
     std::unique_lock guard(m_mutex);
 
     auto& device_bank = m_device_banks[device_for_alloc];
-    return register_tensor(device_bank, tensor, device_for_alloc != "CPU");
+    return register_tensor(device_bank, tensor, supports_reshape_views(device));
 }
 
 int64_t Bank::register_tensor(DeviceBank& device_bank, const LazyTensor& tensor, bool use_reshape_views) {
@@ -324,14 +329,18 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
     }
 
     // Tensors which only differ by shape from an already allocated one are views of it, not new allocations
-    auto views = find_earlier_owners(device_bank, candidates);
-    for (const auto& [uid, lt] : candidates) {
-        const auto& owner_uid = device_bank.storage.at(uid).owner_uid;
-        if (owner_uid) {
-            views.emplace(uid, *owner_uid);
+    Views views;
+    BufferOwners owners;
+    if (m_version >= 1u) {
+        views = find_earlier_owners(device_bank, candidates);
+        for (const auto& [uid, lt] : candidates) {
+            const auto& owner_uid = device_bank.storage.at(uid).owner_uid;
+            if (owner_uid) {
+                views.emplace(uid, *owner_uid);
+            }
         }
+        owners = split_owners_and_views(candidates, views);
     }
-    const auto owners = split_owners_and_views(candidates, views);
 
     std::vector<TensorToAllocate> uids_to_allocated;
     uids_to_allocated.reserve(candidates.size() - views.size());
@@ -398,10 +407,9 @@ bool Bank::is_remote(int64_t uid) const {
     return false;
 }
 
-void Bank::serialize(ov::npuw::orc::Stream& stream, ov::npuw::orc::Version version) {
+void Bank::serialize(ov::npuw::orc::Stream& stream) {
     NPUW_ASSERT(stream.output() && "Bank::serialize must use an output stream");
-    OPENVINO_ASSERT(version == 0u || version == 1u, "Unsupported weights bank serialization version ", version);
-    const bool preserve_views = version >= 1u;
+    const bool preserve_views = m_version >= 1u;
     LOG_INFO("Serializing weights bank...");
     LOG_BLOCK();
 
@@ -528,12 +536,16 @@ std::string Bank::get_name() const {
     return m_bank_name;
 }
 
+ov::npuw::orc::Version Bank::get_version() const {
+    return m_version;
+}
+
 const std::string& Bank::allocation_device(const std::string& device) const {
     return m_alloc_device.empty() ? device : m_alloc_device;
 }
 
 bool Bank::supports_reshape_views(const std::string& device) const {
-    return allocation_device(device) != "CPU";
+    return m_version >= 1u && allocation_device(device) != "CPU";
 }
 
 ov::npuw::orc::Version Bank::serialization_version(int32_t requested_version, bool ensure_compatibility) {
@@ -546,14 +558,12 @@ ov::npuw::orc::Version Bank::serialization_version(int32_t requested_version, bo
                                    : static_cast<ov::npuw::orc::Version>(requested_version);
 }
 
-LazyTensor Bank::prepare_tensor(const LazyTensor& tensor,
-                                const std::string& device,
-                                ov::npuw::orc::Version compatibility_version) const {
-    OPENVINO_ASSERT(compatibility_version == 0u || compatibility_version == 1u,
-                    "Unsupported weights bank compatibility version ",
-                    compatibility_version);
-    return compatibility_version >= 1u && supports_reshape_views(device) ? tensor.canonicalize_constant_shape()
-                                                                         : tensor;
+LazyTensor Bank::prepare_tensor(const LazyTensor& tensor, const std::string& device) const {
+    return supports_reshape_views(device) ? tensor.canonicalize_constant_shape() : tensor;
+}
+
+void Bank::deserialize_section(ov::npuw::orc::Stream& stream) {
+    deserialize(stream, m_version);
 }
 
 void Bank::deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::orc::Version> expected_version) {
@@ -654,27 +664,47 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
 std::shared_ptr<Bank> BankManager::getBank(const std::string& bank_name,
                                            const std::shared_ptr<const ov::ICore>& core,
                                            const std::string& alloc_device,
-                                           std::shared_ptr<ov::weight_sharing::Context> weight_shared_context) {
+                                           std::shared_ptr<ov::weight_sharing::Context> weight_shared_context,
+                                           int32_t requested_version,
+                                           bool ensure_compatibility) {
     std::unique_lock guard(m_mutex);
 
     auto iter = m_bank_map.find(bank_name);
-    if (iter == m_bank_map.end() || iter->second.expired()) {
-        auto bank = std::make_shared<Bank>(core, alloc_device, bank_name, weight_shared_context);
+    auto existing = iter == m_bank_map.end() ? std::shared_ptr<Bank>{} : iter->second.lock();
+    if (!existing) {
+        auto bank = std::make_shared<Bank>(core,
+                                           alloc_device,
+                                           bank_name,
+                                           weight_shared_context,
+                                           requested_version,
+                                           ensure_compatibility);
         m_bank_map[bank_name] = bank;
         return bank;
     }
-    return iter->second.lock();
+    OPENVINO_ASSERT(existing->get_version() == Bank::serialization_version(requested_version, ensure_compatibility),
+                    "Weights bank '",
+                    bank_name,
+                    "' is already in use with a different NPUW_BANK_COMPATIBILITY_VERSION");
+    return existing;
 }
 
 std::shared_ptr<Bank> ov::npuw::weights::bank(const std::string& bank_name,
                                               const std::shared_ptr<const ov::ICore>& core,
                                               const std::string& alloc_device,
-                                              std::shared_ptr<ov::weight_sharing::Context> weight_shared_context) {
+                                              std::shared_ptr<ov::weight_sharing::Context> weight_shared_context,
+                                              int32_t requested_version,
+                                              bool ensure_compatibility) {
     if (bank_name.empty()) {
         // Don't share this bank in manager
-        return std::make_shared<Bank>(core, alloc_device, bank_name, weight_shared_context);
+        return std::make_shared<Bank>(core,
+                                      alloc_device,
+                                      bank_name,
+                                      weight_shared_context,
+                                      requested_version,
+                                      ensure_compatibility);
     }
 
     auto& instance = BankManager::getInstance();
-    return instance.getBank(bank_name, core, alloc_device, weight_shared_context);
+    return instance
+        .getBank(bank_name, core, alloc_device, weight_shared_context, requested_version, ensure_compatibility);
 }

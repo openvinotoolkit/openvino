@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <ranges>
 #include <string>
@@ -185,6 +186,7 @@ void expect_validation_throw_contains(const std::shared_ptr<ov::npuw::CompiledMo
 TEST(CompiledModelOrcImportValidationTest, PhaseZeroExportOmitsNewBankVersionProperty) {
     auto compiled = make_compiled_model_with_input_link({0u, 0u});
     compiled->m_cfg.update({{"NPUW_ENSURE_COMPATIBILITY", "YES"}, {"NPUW_BANK_COMPATIBILITY_VERSION", "0"}});
+    compiled->set_weights_bank(std::make_shared<ov::npuw::weights::Bank>(nullptr, "", "phase0-test", nullptr, 0));
     std::stringstream blob;
     compiled->export_model(blob);
     EXPECT_NE(blob.str().find("NPUW_ENSURE_COMPATIBILITY"), std::string::npos);
@@ -195,9 +197,44 @@ TEST(CompiledModelOrcImportValidationTest, PhaseZeroExportOmitsNewBankVersionPro
 TEST(CompiledModelOrcImportValidationTest, NonPhaseZeroExportRetainsBankVersionProperty) {
     auto compiled = make_compiled_model_with_input_link({0u, 0u});
     compiled->m_cfg.update({{"NPUW_BANK_COMPATIBILITY_VERSION", "0"}});
+    compiled->set_weights_bank(std::make_shared<ov::npuw::weights::Bank>(nullptr, "", "legacy-test", nullptr, 0));
     std::stringstream blob;
     compiled->export_model(blob);
     EXPECT_NE(blob.str().find("NPUW_BANK_COMPATIBILITY_VERSION"), std::string::npos);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsAttachingBankWithConflictingVersion) {
+    auto compiled = make_compiled_model_with_input_link({0u, 0u});
+    auto legacy = std::make_shared<ov::npuw::weights::Bank>(nullptr, "", "legacy-test", nullptr, 0);
+    EXPECT_THROW(compiled->set_weights_bank(legacy), ov::Exception);
+    compiled->m_cfg.update({{"NPUW_BANK_COMPATIBILITY_VERSION", "0"}});
+    EXPECT_NO_THROW(compiled->set_weights_bank(legacy));
+    EXPECT_THROW(compiled->set_weights_bank(nullptr), ov::Exception);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsBankSectionAndPayloadVersionMismatch) {
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
+    std::stringstream original;
+    compiled->export_model(original);
+    auto root = ov::npuw::orc::read_file(original);
+    auto bank = std::find_if(root.children.begin(), root.children.end(), [](const auto& child) {
+        return child.type == ov::npuw::weights::Bank::kOrcType;
+    });
+    ASSERT_NE(bank, root.children.end());
+    ASSERT_EQ(bank->version, 1u);
+    bank->version = 0u;
+    compiled.reset();
+    std::stringstream forged;
+    ov::npuw::orc::write_file(forged, root, ov::npuw::orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
+    try {
+        ov::npuw::CompiledModel::import_model(forged, make_test_plugin(), {});
+        FAIL() << "Expected mismatched bank section and payload versions to be rejected";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("Weights bank section and payload versions do not match"),
+                  std::string::npos)
+            << ex.what();
+    }
 }
 
 TEST(CompiledModelOrcImportValidationTest, AcceptsNoLinkInputRouting) {
