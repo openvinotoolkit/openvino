@@ -158,7 +158,7 @@ bool ScatterElementsUpdateKernelOptLocalSum::Validate(const Params& p) const {
     // Not in GetSupportedKey(): GetParamsKey() folds every input dtype into one bitfield,
     // and the indices tensor is INT32, so narrowing the key there would match nothing.
     const auto is_verified_type = [](Datatype dt) {
-        return dt == Datatype::F16 || dt == Datatype::F32 || dt == Datatype::INT32;
+        return dt == Datatype::F16 || dt == Datatype::INT32;
     };
     if (!is_verified_type(params.inputs[0].GetDType()) || !is_verified_type(params.inputs[2].GetDType()) ||
         !is_verified_type(params.outputs[0].GetDType())) {
