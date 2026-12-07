@@ -120,6 +120,50 @@ TEST(MappedMemory, load_from_handle_closes_handle_on_failure) {
     std::filesystem::remove(file_path);
 }
 
+TEST(MappedMemory, file_path_and_offset_of_a_mapping_made_from_a_path) {
+    const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_file_path_offset";
+    const std::string test_data(1024, 'x');
+    {
+        std::ofstream os(file_path, std::ios::binary);
+        os.write(test_data.data(), test_data.size());
+    }
+
+    {
+        const auto whole = load_mmap_object(file_path);
+        ASSERT_NE(whole, nullptr);
+        EXPECT_EQ(whole->get_file_path(), file_path);
+        EXPECT_EQ(whole->get_file_offset(), 0u);
+    }
+    {
+        // The offset is the file position of the first byte of data(), not a page aligned one.
+        constexpr size_t offset = 100;
+        const auto part = load_mmap_object(file_path, offset, 200);
+        ASSERT_NE(part, nullptr);
+        EXPECT_EQ(part->get_file_path(), file_path);
+        EXPECT_EQ(part->get_file_offset(), offset);
+        EXPECT_EQ(part->size(), 200u);
+    }
+
+    std::filesystem::remove(file_path);
+}
+
+TEST(MappedMemory, file_path_is_empty_for_a_mapping_made_from_a_handle) {
+    const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_file_path_handle";
+    const std::string test_data(512, 'y');
+    {
+        std::ofstream os(file_path, std::ios::binary);
+        os.write(test_data.data(), test_data.size());
+    }
+
+    {
+        const auto mapped = load_mmap_object(utils::open_ro_file(file_path), 0, auto_size);
+        ASSERT_NE(mapped, nullptr);
+        EXPECT_TRUE(mapped->get_file_path().empty());
+    }
+
+    std::filesystem::remove(file_path);
+}
+
 struct RangedMappingTestRegions {
     size_t offset_1;
     size_t size_1;
