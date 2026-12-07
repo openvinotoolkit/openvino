@@ -117,6 +117,14 @@ Config CompiledModelPropertyManager::getConfig() const {
     return _config;
 }
 
+Config CompiledModelPropertyManager::getConfigForExport() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_config.get<EXPORT_RAW_BLOB>()) {
+        checkRawBlobExportSupported();
+    }
+    return _config;
+}
+
 void CompiledModelPropertyManager::checkRawBlobExportSupported() const {
     OPENVINO_ASSERT(_graph != nullptr, "Missing graph");
     OPENVINO_ASSERT(_graph->get_blob_type() == BlobType::ELF,

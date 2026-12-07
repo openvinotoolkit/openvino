@@ -35,15 +35,21 @@ public:
     Config getConfig() const;
 
     /**
-     * @brief Throws if the compiled model cannot be exported as a raw blob, i.e. without the plugin metadata.
-     * @details A raw blob contains only the ELF main schedule. Anything that would have to be stored as metadata in
-     * order to import the model correctly cannot be represented. Does not lock: it only reads members that are set
-     * at construction time, and the property setter calling it already holds the lock.
+     * @brief Returns the configuration to be used for exporting the compiled model.
+     * @details Throws if NPU_EXPORT_RAW_BLOB is enabled but the compiled model cannot be exported as a raw blob. The
+     * property may have been provided at compilation time, which does not go through its setter.
      */
-    void checkRawBlobExportSupported() const;
+    Config getConfigForExport() const;
 
 private:
     void registerProperties();
+
+    /**
+     * @brief Throws if the compiled model cannot be exported as a raw blob, i.e. without the plugin metadata.
+     * @details A raw blob contains only the ELF main schedule. Anything that would have to be stored as metadata in
+     * order to import the model correctly cannot be represented. Does not lock: the callers already hold the lock.
+     */
+    void checkRawBlobExportSupported() const;
 
     Config _config;
 

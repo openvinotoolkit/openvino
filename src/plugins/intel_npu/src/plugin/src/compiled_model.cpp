@@ -91,13 +91,9 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 void CompiledModel::export_model(std::ostream& stream) const {
     _logger.debug("CompiledModel::export_model");
 
-    const auto localConfig = _propertiesManager->getConfig();
+    const auto localConfig = _propertiesManager->getConfigForExport();
 
     const bool rawBlobExportRequested = localConfig.get<EXPORT_RAW_BLOB>();
-    if (rawBlobExportRequested) {
-        // The property may have been provided at compilation time, which does not go through its setter
-        _propertiesManager->checkRawBlobExportSupported();
-    }
 
     uint64_t blobSizesBeforeVersioning;
     std::optional<uint64_t> blobSizeAfterEncryption = std::nullopt;
