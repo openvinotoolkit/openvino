@@ -35,7 +35,6 @@ RUN apt-get update && \
         # Python
         python3.14-dev \
         python3.14-venv \
-        python3.14-distutils \
         libhdf5-dev \
         # JS API
         xvfb \
