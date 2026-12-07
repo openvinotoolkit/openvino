@@ -56,6 +56,16 @@ size_t GetOutputVectorSize(const permute_params& params) {
         return 1;
     }
     const size_t spatial_sizes[] = {input.Y().v, input.Z().v, input.W().v, input.U().v, input.V().v};
+    // Neighboring work items read along x, then along the spatial axes in front of `axis` (y, z, ...), which follow x in
+    // a planar input. Blocks of `axis` split these reads into runs of read_run values, which the scalar path reads in one
+    // piece. Runs shorter than 8 values (e.g. NHWC -> NCHW with C = 3) cost more in the reads than the vector stores save.
+    size_t read_run = input.X().v;
+    for (size_t i = 3; i < axis; ++i) {
+        read_run *= spatial_sizes[i - 3];
+    }
+    if (read_run < 8) {
+        return 1;
+    }
     for (size_t vec_size = 8; vec_size > 1; vec_size /= 2) {
         if (spatial_sizes[axis - 3] % vec_size == 0) {
             return vec_size;

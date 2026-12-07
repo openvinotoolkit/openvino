@@ -43,7 +43,7 @@ KERNEL (permute_ref)(
         const uint v = gid_2 % INPUT0_SIZE_V;
     #endif
 #else
-    //gws(x, y * z * w, b*f)
+    //gws(x, y * z * w, b*f), or gws(x, y * z * w / OUT_VEC_SIZE, b*f) with OUT_VEC_SIZE
     const uint gid_0 = get_global_id(1);
     #ifdef OUT_VEC_SIZE
         // The input axis OUT_VEC_AXIS, which becomes the output x, is dispatched in blocks of OUT_VEC_SIZE values
