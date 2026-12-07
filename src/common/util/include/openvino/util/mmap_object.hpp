@@ -109,7 +109,8 @@ std::shared_ptr<ov::MappedMemory> load_mmap_object(const std::filesystem::path& 
  * Uses mmap on Linux/Unix (with file descriptor) or MapViewOfFile on Windows (with HANDLE).
  * This allows external control of file access through a callback function.
  *
- * @param handle Platform-specific file handle (int fd on Linux, HANDLE on Windows).
+ * @param handle Platform-specific file handle (int fd on Linux, HANDLE on Windows). Ownership is transferred:
+ *               the handle is closed by this function or the returned object, also when mapping fails.
  * @param offset Offset in the file where the mapping starts.
  * @param size Size of the mapping. If size is std::numeric_limits<size_t>::max(), maps from offset to EOF.
  * @return MappedMemory shared ptr object which keep mmaped memory and control the lifetime.
