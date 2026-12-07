@@ -74,10 +74,6 @@ if (ENABLE_INTEL_GPU)
             message(FATAL_ERROR "GPU_VENDOR=NVIDIA does not support static builds (BUILD_SHARED_LIBS=OFF) yet")
         endif()
     endif()
-    if(ENABLE_MP AND NOT (GPU_RT_TYPE STREQUAL "ZE" OR GPU_RT_TYPE STREQUAL "COMBINED"))
-        message(FATAL_ERROR "ENABLE_MP requires GPU_RT_TYPE=ZE (aka L0) or COMBINED; got '${GPU_RT_TYPE}'. "
-                            "Rerun cmake with -DGPU_RT_TYPE=ZE (or L0, or COMBINED), or disable MP via -DENABLE_MP=OFF.")
-    endif()
 endif()
 
 if(APPLE)

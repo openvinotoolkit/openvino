@@ -57,7 +57,8 @@ static constexpr Property<int32_t, PropertyMutability::RO> execution_units_count
 static constexpr Property<uint32_t, PropertyMutability::RO> cacheline_size{"GPU_CACHELINE_SIZE"};
 
 /**
- * @brief Read-only property to get statistics of GPU memory allocated by engine for each allocation type
+ * @brief Read-only property to get statistics of GPU memory allocated in the current process on the device for each
+ * allocation type, summed over all its contexts (the default one, user-created and model-parallel ones)
  * It contains information about current memory usage
  * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
  */
