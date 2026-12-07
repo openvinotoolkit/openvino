@@ -7,6 +7,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 
 #include <string>
 #include <memory>
@@ -24,8 +25,10 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/runtime/core.hpp"
 
 #include <transformations/utils/utils.hpp>
+#include "ov_ops/fully_connected_compressed.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
@@ -39,7 +42,7 @@ namespace intel_gpu {
 
 class FullyConnectedHorizontalFusionGGUFFormats : public ::testing::TestWithParam<ov::element::Type> {};
 
-TEST_P(FullyConnectedHorizontalFusionGGUFFormats, PreservesRawRowsAndOutputOrder) {
+TEST_P(FullyConnectedHorizontalFusionGGUFFormats, FusesOnlySupportedFormatsAndPreservesRawRows) {
     const auto type = GetParam();
     const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 512});
     const std::vector<size_t> rows{64, 32, 16};
@@ -58,9 +61,39 @@ TEST_P(FullyConnectedHorizontalFusionGGUFFormats, PreservesRawRowsAndOutputOrder
         results.push_back(std::make_shared<ov::op::v0::Result>(fc));
     }
     const auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+    if (type == ov::element::gguf_q4_k) {
+        const auto segmented_model = model->clone();
+        const auto& segmented_results = segmented_model->get_results();
+        ov::OutputVector original_weights;
+        for (const auto& result : segmented_results) {
+            original_weights.push_back(result->get_input_node_shared_ptr(0)->input_value(1));
+        }
+        ov::pass::Manager segmented_manager;
+        segmented_manager.register_pass<FullyConnectedHorizontalFusion>(false, true);
+        segmented_manager.run_passes(segmented_model);
+        for (size_t index = 0; index < segmented_results.size(); ++index) {
+            const auto split = ov::as_type_ptr<ov::op::v1::VariadicSplit>(segmented_results[index]->get_input_node_shared_ptr(0));
+            ASSERT_TRUE(split);
+            const auto weight = ov::as_type_ptr<ov::intel_gpu::op::SegmentedGGUFWeight>(split->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1));
+            ASSERT_TRUE(weight);
+            EXPECT_EQ(weight->get_output_shape(0), (ov::Shape{112, 512}));
+            EXPECT_EQ(weight->input_value(segmented_results[index]->input_value(0).get_index()), original_weights[index]);
+        }
+    }
+    const auto original_projections = model->get_results();
+    ov::OutputVector original_outputs;
+    for (const auto& result : original_projections) {
+        original_outputs.push_back(result->input_value(0));
+    }
     ov::pass::Manager manager;
     manager.register_pass<FullyConnectedHorizontalFusion>();
     manager.run_passes(model);
+    if (type != ov::element::gguf_q4_1 && type != ov::element::gguf_q4_k) {
+        for (size_t index = 0; index < results.size(); ++index) {
+            EXPECT_EQ(results[index]->input_value(0), original_outputs[index]);
+        }
+        return;
+    }
     std::shared_ptr<ov::Node> fused_fc;
     for (size_t index = 0; index < results.size(); ++index) {
         const auto split = ov::as_type_ptr<ov::op::v1::VariadicSplit>(results[index]->get_input_node_shared_ptr(0));
@@ -109,7 +142,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(FullyConnectedHorizontalFusionGGUF, RejectsUnsupportedPatternsWithoutChangingGraph) {
     for (const bool fuse_mlp : {false, true}) {
-        for (const std::string scenario : {"two", "four", "mixed_type", "other_gguf", "different_k", "different_precision",
+        for (const std::string scenario : {"two", "four", "mixed_type", "mixed_k", "different_k", "different_precision",
                                            "parameter_weight", "transposed_weight", "scale", "zero_point", "shuffled",
                                            "different_output", "other_q4_0", "bias", "static_input"}) {
             SCOPED_TRACE(scenario);
@@ -128,9 +161,9 @@ TEST(FullyConnectedHorizontalFusionGGUF, RejectsUnsupportedPatternsWithoutChangi
             ov::ResultVector results;
             for (size_t index = 0; index < count; ++index) {
                 const bool special = index + 1 == count;
-                    const auto type = scenario == "other_q4_0" ? ov::element::gguf_q4_0
-                              : scenario == "other_gguf" || (special && scenario == "mixed_type")
-                                  ? ov::element::gguf_q4_k : ov::element::gguf_q4_1;
+                const auto type = scenario == "other_q4_0" ? ov::element::gguf_q4_0
+                                : scenario == "mixed_k" ? (special ? ov::element::gguf_q6_k : ov::element::gguf_q4_k)
+                                : special && scenario == "mixed_type" ? ov::element::gguf_q4_k : ov::element::gguf_q4_1;
                 const size_t columns = special && scenario == "different_k" ? 256 : 512;
                 std::shared_ptr<ov::Node> weight = std::make_shared<ov::op::v0::Constant>(type, ov::Shape{64, columns});
                 if (special && scenario == "parameter_weight") {
@@ -169,6 +202,77 @@ TEST(FullyConnectedHorizontalFusionGGUF, RejectsUnsupportedPatternsWithoutChangi
                 EXPECT_EQ(results[index]->get_input_node_shared_ptr(0), projections[index]);
             }
         }
+    }
+}
+
+TEST(FullyConnectedHorizontalFusionGGUF, Q4KFusionPreservesMultipleTokenRows) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; }) ||
+        core.get_property("GPU", "GPU_RUNTIME_TYPE").as<std::string>() != "OCL") {
+        GTEST_SKIP() << "Requires an OpenCL GPU";
+    }
+
+    const auto make_model = [](bool shared_input) {
+        ov::ParameterVector inputs;
+        ov::ResultVector results;
+        for (const size_t width : {64, 32, 16}) {
+            if (inputs.empty() || !shared_input) {
+                inputs.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 1, -1, 256}));
+            }
+            const auto type = ov::element::gguf_q4_k;
+            std::vector<uint8_t> bytes(width * type.block_byte_size());
+            for (size_t row = 0; row < width; ++row) {
+                auto* block = bytes.data() + row * type.block_byte_size();
+                block[1] = 0x3c;
+                std::fill(block + 4, block + 16, 1);
+                std::fill(block + 16, block + type.block_byte_size(), static_cast<uint8_t>(0x11 * (1 + (row + width) % 7)));
+            }
+            auto weight = std::make_shared<ov::op::v0::Constant>(type, ov::Shape{width, 256}, bytes.data());
+            auto empty = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
+            auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(inputs.back(), weight, empty, empty, empty);
+            const auto pattern = ov::op::v0::Constant::create<int64_t>(ov::element::i64, ov::Shape{3}, {1, -1, static_cast<int64_t>(width)});
+            auto reshape = std::make_shared<ov::op::v1::Reshape>(fc, pattern, false);
+            auto scalar = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1.0f});
+            results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v1::Add>(reshape, scalar)));
+        }
+        return std::make_shared<ov::Model>(results, inputs);
+    };
+    const auto fused_model = make_model(true);
+    const auto unfused_model = make_model(false);
+    const ov::AnyMap config{{"INFERENCE_PRECISION_HINT", ov::element::f16},
+                            {"DYNAMIC_QUANTIZATION_GROUP_SIZE", uint64_t{0}},
+                            {"PERF_COUNT", true}};
+    auto fused = core.compile_model(fused_model, "GPU", config);
+    auto unfused = core.compile_model(unfused_model, "GPU", config);
+    const auto count_fc = [](const ov::CompiledModel& compiled) {
+        const auto nodes = compiled.get_runtime_model()->get_ordered_ops();
+        return std::count_if(nodes.begin(), nodes.end(), [](const auto& node) {
+            const auto& info = node->get_rt_info();
+            const auto kernels = info.find("gguf_last_executed_kernels");
+            return kernels != info.end() && !kernels->second.template as<std::string>().empty();
+        });
+    };
+    ov::Tensor input(ov::element::f16, ov::Shape{1, 1, 3, 256});
+    for (size_t token = 0; token < 3; ++token) {
+        std::fill_n(input.data<ov::float16>() + token * 256, 256, ov::float16(0.125f * (token + 1)));
+    }
+    auto actual = fused.create_infer_request();
+    auto expected = unfused.create_infer_request();
+    actual.set_input_tensor(input);
+    for (size_t index = 0; index < 3; ++index) {
+        expected.set_input_tensor(index, input);
+    }
+    actual.infer();
+    expected.infer();
+    ASSERT_EQ(count_fc(fused), 1);
+    ASSERT_EQ(count_fc(unfused), 3);
+    for (size_t index = 0; index < 3; ++index) {
+        const auto output = actual.get_output_tensor(index);
+        const auto reference = expected.get_output_tensor(index);
+        ASSERT_EQ(output.get_shape(), reference.get_shape());
+        EXPECT_NE(reference.data<const ov::float16>()[0], reference.data<const ov::float16>()[reference.get_shape().back()]);
+        EXPECT_EQ(std::memcmp(output.data(), reference.data(), reference.get_byte_size()), 0);
     }
 }
 

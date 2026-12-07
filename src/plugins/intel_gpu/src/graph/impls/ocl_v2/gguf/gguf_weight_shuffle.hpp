@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -13,11 +14,16 @@
 
 namespace ov::intel_gpu::ocl {
 
+struct GgufWeightSegment {
+    const void* data;
+    size_t bytes;
+};
+
 inline cldnn::memory::ptr upload_shuffled_gguf_weights(cldnn::engine& engine,
                                                       const cldnn::layout& layout,
                                                       const ov::element::Type& type,
                                                       const ov::Shape& shape,
-                                                      const void* data,
+                                                      std::span<const GgufWeightSegment> segments,
                                                       cldnn::kernel::ptr& compiled_kernel) {
     const std::array<ov::element::Type, 4> formats = {ov::element::gguf_q4_k,
                                                     ov::element::gguf_q5_k,
@@ -40,7 +46,13 @@ inline cldnn::memory::ptr upload_shuffled_gguf_weights(cldnn::engine& engine,
     auto& stream = engine.get_service_stream();
     auto input = engine.allocate_memory(layout, false);
     auto output = engine.allocate_memory(layout, false);
-    input->copy_from(stream, data, true);
+    size_t offset = 0;
+    for (const auto& segment : segments) {
+        OPENVINO_ASSERT(segment.bytes <= layout.bytes_count() - offset, "GGUF shuffle input exceeds its layout");
+        input->copy_from(stream, segment.data, 0, offset, segment.bytes, true);
+        offset += segment.bytes;
+    }
+    OPENVINO_ASSERT(offset == layout.bytes_count(), "GGUF shuffle input does not fill its layout");
     const uint64_t blocks_per_row = shape[1] / 256;
     const uint64_t total_blocks = shape[0] * blocks_per_row;
     cldnn::kernel_arguments_desc descriptor;
@@ -64,6 +76,16 @@ inline cldnn::memory::ptr upload_shuffled_gguf_weights(cldnn::engine& engine,
     stream.set_arguments(*compiled_kernel, descriptor, arguments);
     stream.enqueue_kernel(*compiled_kernel, descriptor, arguments, {}, true)->wait();
     return output;
+}
+
+inline cldnn::memory::ptr upload_shuffled_gguf_weights(cldnn::engine& engine,
+                                                      const cldnn::layout& layout,
+                                                      const ov::element::Type& type,
+                                                      const ov::Shape& shape,
+                                                      const void* data,
+                                                      cldnn::kernel::ptr& compiled_kernel) {
+    const GgufWeightSegment segment{data, layout.bytes_count()};
+    return upload_shuffled_gguf_weights(engine, layout, type, shape, std::span{&segment, 1}, compiled_kernel);
 }
 
 }

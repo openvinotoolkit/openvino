@@ -24,6 +24,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
@@ -506,10 +507,26 @@ ConvertGGUFFullyConnectedCompressed::ConvertGGUFFullyConnectedCompressed() {
             auto prefix = std::make_shared<ov::op::v8::Slice>(shape, scalar(0), scalar(rank.get_length() - 1), scalar(1));
             restore_shape = std::make_shared<ov::op::v0::Concat>(
                 ov::OutputVector{prefix, scalar(static_cast<int64_t>(weight_shape[0]))}, 0);
-            auto flat_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2},
-                                                         std::vector<int64_t>{-1, static_cast<int64_t>(weight_shape[1])});
-            activation = std::make_shared<ov::op::v1::Reshape>(activation, flat_shape, false);
-            ov::copy_runtime_info(fc, {shape, prefix, restore_shape, activation.get_node_shared_ptr()});
+            const std::vector<int64_t> flat_dims{-1, static_cast<int64_t>(weight_shape[1])};
+            std::shared_ptr<ov::op::v1::Reshape> flat;
+            for (const auto& target : activation.get_target_inputs()) {
+                auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(target.get_node()->shared_from_this());
+                if (!reshape || target.get_index() != 0 || reshape->get_special_zero())
+                    continue;
+                auto dims = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1));
+                if (dims && dims->get_element_type() == ov::element::i64 && dims->get_shape() == ov::Shape{2} &&
+                    dims->cast_vector<int64_t>() == flat_dims) {
+                    flat = reshape;
+                    break;
+                }
+            }
+            if (!flat) {
+                auto flat_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, flat_dims);
+                flat = std::make_shared<ov::op::v1::Reshape>(activation, flat_shape, false);
+                ov::copy_runtime_info(fc, flat);
+            }
+            activation = flat;
+            ov::copy_runtime_info(fc, {shape, prefix, restore_shape});
         }
         ov::Output<ov::Node> bias = fc->input_value(2);
         bool has_bias = !is_empty_optional(bias) && !ov::is_type<ov::intel_gpu::op::Placeholder>(bias.get_node_shared_ptr());
@@ -580,7 +597,14 @@ ConvertGGUFFullyConnectedCompressed::ConvertGGUFFullyConnectedCompressed() {
                     }
                 }
             }
-            replacement = std::make_shared<ov::op::v1::Reshape>(gpu_fc, restore_shape, false);
+            if (!has_bias && singleton_prefix && output_shape.size() == 4 &&
+                weight.get_element_type() == ov::element::gguf_q4_k && targets.size() == 1 &&
+                ov::is_type<ov::op::v1::Reshape>(targets.begin()->get_node())) {
+                auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1});
+                replacement = std::make_shared<ov::op::v0::Unsqueeze>(gpu_fc, axes);
+            } else {
+                replacement = std::make_shared<ov::op::v1::Reshape>(gpu_fc, restore_shape, false);
+            }
         }
         if (has_bias) {
             const auto bias_rank = bias.get_partial_shape().rank();

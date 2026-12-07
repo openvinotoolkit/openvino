@@ -11,6 +11,7 @@
 #include <string>
 
 #include "intel_gpu/op/convolution.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/primitives/data.hpp"
@@ -45,6 +46,10 @@
 #include "openvino/util/memory.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "ov_ops/moe_compressed.hpp"
+
+namespace ov::op::internal {
+using SegmentedGGUFWeight = ov::intel_gpu::op::SegmentedGGUFWeight;
+}
 
 namespace ov::intel_gpu {
 
@@ -294,6 +299,11 @@ static bool is_btiwise(Node* node) {
 static void CreateConstantOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::Constant>& op) {
     ov::Shape constDims = op->get_shape();
     auto constUsers = op->get_output_target_inputs(0);
+    if (!constUsers.empty() && std::all_of(constUsers.begin(), constUsers.end(), [](const auto& input) {
+            return ov::is_type<ov::intel_gpu::op::SegmentedGGUFWeight>(input.get_node());
+        })) {
+        return;
+    }
     std::unordered_map<std::shared_ptr<ov::op::v0::Constant>, ConstProperties> consts = {{op, {false}}};
 
     auto is_binary_eltwise = [&](ov::Node* op) -> bool {
@@ -449,6 +459,21 @@ static void CreateConstantOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0
     }
 }
 
+static void CreateSegmentedGGUFWeightOp(ProgramBuilder& p, const std::shared_ptr<op::SegmentedGGUFWeight>& weight) {
+    std::array<ocl::GgufWeightSegment, 3> segments;
+    for (size_t index = 0; index < segments.size(); ++index) {
+        const auto source = ov::as_type_ptr<ov::op::v0::Constant>(weight->get_input_node_shared_ptr(index));
+        OPENVINO_ASSERT(source, "GGUF weight segment must be constant");
+        segments[index] = {source->get_data_ptr(), source->get_byte_size()};
+    }
+    const auto& shape = weight->get_output_shape(0);
+    const auto type = weight->get_output_element_type(0);
+    const auto layout = cldnn::layout(shape, cldnn::element_type_to_data_type(type), cldnn::format::get_default_format(shape.size()));
+    auto memory = ocl::upload_shuffled_gguf_weights(p.get_engine(), layout, type, shape, segments, p.ggufShuffleKernels[type]);
+    p.add_primitive(*weight, cldnn::data(layer_type_name_ID(weight), memory));
+}
+
 REGISTER_FACTORY_IMPL(v0, Constant);
+REGISTER_FACTORY_IMPL(internal, SegmentedGGUFWeight);
 
 }  // namespace ov::intel_gpu

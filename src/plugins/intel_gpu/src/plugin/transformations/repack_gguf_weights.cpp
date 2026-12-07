@@ -19,20 +19,20 @@
 
 namespace ov::intel_gpu {
 
-namespace {
-
-// SG (sub-group) width == output-row group size. Must match OPG / SG_SIZE in fc_gguf_gemv_opt.cl and the dispatch in FCGGUFOptImpl.
-constexpr size_t kSG = 16;
-constexpr const char* kShuffledWeights = "intel_gpu_gguf_weights_shuffled";
-
 // Weight-shuffle gate: opt-out via OV_GPU_GGUF_SHUFFLE=0. Default ON. Mirrored by FCGGUFOptImpl so the
 // transform and the impl agree which Q4_K/Q5_K/Q6_K nodes are shuffled.
-bool shuffle_enabled() {
+bool gguf_weight_shuffle_enabled() {
     if (const char* env = std::getenv("OV_GPU_GGUF_SHUFFLE")) {
         return std::atol(env) != 0;
     }
     return true;
 }
+
+namespace {
+
+// SG (sub-group) width == output-row group size. Must match OPG / SG_SIZE in fc_gguf_gemv_opt.cl and the dispatch in FCGGUFOptImpl.
+constexpr size_t kSG = 16;
+constexpr const char* kShuffledWeights = "intel_gpu_gguf_weights_shuffled";
 
 // Q4_K / Q5_K ggml get_scale_min_k4: decode the 12-byte packed scales into 8 (scale, min) 6-bit values.
 inline void q4k_scale_min(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -229,7 +229,7 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
             return false;
         }
 
-        if (!shuffle_enabled()) {
+        if (!gguf_weight_shuffle_enabled()) {
             return false;
         }
         // Weight is input(1). Q4_K, Q5_K, Q6_K (native 256-elem block) and the small-block formats

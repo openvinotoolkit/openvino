@@ -32,6 +32,8 @@ namespace ov::intel_gpu {
 /// Gated on: weight is a shuffle-eligible GGUF format (Q4_K/Q5_K/Q6_K or Q4_0/Q4_1/Q8_0) AND
 /// N % 16 == 0 (SG grouping) AND K % 256 == 0. The same formula on the same (dtype, N, K) keeps the
 /// transform and FCGGUFOptImpl in lockstep.
+bool gguf_weight_shuffle_enabled();
+
 class RepackGGUFWeightsShuffle : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("RepackGGUFWeightsShuffle");

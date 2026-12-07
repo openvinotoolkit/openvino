@@ -6,11 +6,13 @@
 
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <string_view>
 
 #include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
+#include "intel_gpu/op/segmented_gguf_weight.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -61,7 +63,7 @@ std::shared_ptr<ov::op::v0::Constant> build_fused_gguf_weight_constant(const ov:
 }
 }
 
-FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu) {
+FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swiglu, bool use_segmented_gguf_weights) {
     using namespace ov::pass::pattern;
 
     // Three FCs connected to the same input
@@ -100,7 +102,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         }
         const auto weight_type = fc->get_input_element_type(1);
         const bool gguf_qkv = weight_type.is_gguf_block();
-        if (gguf_qkv && weight_type != ov::element::gguf_q4_1) {
+        if (gguf_qkv && weight_type != ov::element::gguf_q4_1 && weight_type != ov::element::gguf_q4_k) {
             return false;
         }
         size_t user_fc_count = 0;
@@ -266,9 +268,15 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         };
 
         // Fold weights and scales before the graph is modified below, so that bailing out leaves the model intact
-        auto fused_weight = weight_dtype.is_gguf_block()
-                                ? build_fused_gguf_weight_constant(weight_nodes, orig_n_sizes, k_size, weight_dtype)
-                                : concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+        std::shared_ptr<ov::Node> fused_weight;
+        if (use_segmented_gguf_weights && weight_dtype == ov::element::gguf_q4_k &&
+            std::accumulate(orig_n_sizes.begin(), orig_n_sizes.end(), int64_t{0}) % 16 == 0) {
+            fused_weight = std::make_shared<op::SegmentedGGUFWeight>(weight_nodes);
+        } else if (weight_dtype.is_gguf_block()) {
+            fused_weight = build_fused_gguf_weight_constant(weight_nodes, orig_n_sizes, k_size, weight_dtype);
+        } else {
+            fused_weight = concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+        }
         if (!fused_weight) {
             return false;
         }
