@@ -118,7 +118,7 @@ protected:
               if (descriptor) {
                   uintptr_t offset{};
                   if (m_source_buffer) {
-                      const auto src_start = reinterpret_cast<uintptr_t>(m_source_buffer->get_ptr());
+                      const auto src_start = reinterpret_cast<uintptr_t>(m_source_buffer->data());
                       const auto src_end = src_start + static_cast<uintptr_t>(m_source_buffer->size());
                       const auto current = reinterpret_cast<uintptr_t>(data);
                       const auto data_in_src_range = (current >= src_start) &&

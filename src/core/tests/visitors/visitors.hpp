@@ -222,17 +222,17 @@ public:
     void on_adapter(const std::string& name, ValueAccessor<void>& adapter) override {
         if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
             auto& data = m_values.get<ov::Tensor>(name);
-            std::memcpy(a->get()->get_ptr(), data.data(), a->get()->size());
+            std::memcpy(a->get()->data(), data.data(), a->get()->size());
         } else if (auto a = ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>>(&adapter)) {
             // get a data that is ov::Tensor of u8 type representing packed string tensor
             auto& data = m_values.get<ov::Tensor>(name);
             auto src_string_aligned_buffer =
                 ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>::unpack_string_tensor(data.data<char>(),
                                                                                                      data.get_size());
-            std::string* src_strings = static_cast<std::string*>(src_string_aligned_buffer->get_ptr());
+            std::string* src_strings = src_string_aligned_buffer->data_as<std::string>();
             auto dst_string_aligned = a->get();
             auto num_elements = dst_string_aligned->get_num_elements();
-            auto dst_strings = static_cast<std::string*>(dst_string_aligned->get_ptr());
+            auto dst_strings = dst_string_aligned->data_as<std::string>();
             for (size_t ind = 0; ind < num_elements; ++ind) {
                 dst_strings[ind] = src_strings[ind];
             }
@@ -323,7 +323,7 @@ public:
     void on_adapter(const std::string& name, ValueAccessor<void>& adapter) override {
         if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
             ov::Tensor data(element::u8, Shape{a->get()->size()});
-            std::memcpy(data.data(), a->get()->get_ptr(), a->get()->size());
+            std::memcpy(data.data(), a->get()->data(), a->get()->size());
             m_values.insert(name, data);
         } else if (ov::is_type<::ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>>(&adapter) ||
                    ov::is_type<::ov::AttributeAdapter<std::shared_ptr<ov::SharedStringAlignedBuffer>>>(&adapter)) {
