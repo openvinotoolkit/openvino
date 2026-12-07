@@ -46,18 +46,18 @@ private:
     const size_t _align_size;
 };
 
-static inline bool memory_and_size_aligned_to_standard_page_size(const void* addr, size_t size) {
+inline bool memory_and_size_aligned_to_standard_page_size(const void* addr, size_t size) {
     auto addr_int = reinterpret_cast<uintptr_t>(addr);
 
     // addr is aligned to standard page size
     return (addr_int % STANDARD_PAGE_SIZE == 0) && (size % STANDARD_PAGE_SIZE == 0);
 }
 
-static inline size_t align_size_to_standard_page_size(size_t size) {
+inline size_t align_size_to_standard_page_size(size_t size) {
     return (size + utils::STANDARD_PAGE_SIZE - 1) & ~(utils::STANDARD_PAGE_SIZE - 1);
 }
 
-static inline ov::Tensor allocate_aligned_tensor(size_t blobSize) {
+inline ov::Tensor allocate_aligned_tensor(size_t blobSize) {
     ov::Allocator customAllocator{utils::AlignedAllocator{utils::STANDARD_PAGE_SIZE}};
     if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
         OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
@@ -66,7 +66,7 @@ static inline ov::Tensor allocate_aligned_tensor(size_t blobSize) {
     return ov::Tensor(ov::element::u8, ov::Shape{blobSize}, customAllocator);
 }
 
-static inline bool has_only_digits(const std::string_view sv) {
+inline bool has_only_digits(const std::string_view sv) {
     return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
         return std::isdigit(c);
     });

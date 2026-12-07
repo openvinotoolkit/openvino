@@ -17,9 +17,9 @@ namespace utils {
  * @brief Uses the provided decryption callback to decrypt the given payload. The result is zero padded until page
  * alignment.
  */
-static inline void decrypt_payload(ov::Tensor& payload,
-                                   const std::function<std::string(const std::string&)>& decryption_callback,
-                                   const Logger& logger) {
+inline void decrypt_payload(ov::Tensor& payload,
+                            const std::function<std::string(const std::string&)>& decryption_callback,
+                            const Logger& logger) {
     OPENVINO_ASSERT(decryption_callback, "Decryption requested without providing a decryption callback");
 
     std::string decryptedBlobStr;
