@@ -9,28 +9,24 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <unordered_set>
 #include <vector>
 
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/clamp.hpp"
-#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/mvn.hpp"
-#include "openvino/op/normalize_l2.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_l2.hpp"
-#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -39,12 +35,10 @@
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/strided_slice.hpp"
-#include "openvino/op/tile.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/util/binary_elementwise_arithmetic.hpp"
-#include "openvino/op/util/broadcast_base.hpp"
+#include "openvino/op/util/gather_base.hpp"
 #include "openvino/op/util/reduction_base.hpp"
-#include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -220,112 +214,53 @@ Predicate applies_per_channel() {
         "applies_per_channel");
 }
 
-// The ops that PropagateUpMarkToKeepInMixedPrecision passes an FP32 mark up through (propagate_through_ops in
-// mark_subgraphs_to_keep_in_mixed_precision.cpp), without Convert and Constant: the mark goes up through a Convert
-// only to a Constant.
-bool propagates_fp32_mark_up(const ov::Node* node) {
-    return ov::is_type_any_of<ov::op::v0::Squeeze,
-                              ov::op::v0::Unsqueeze,
-                              ov::op::v1::Reshape,
-                              ov::op::util::BroadcastBase,
-                              ov::op::util::BinaryElementwiseArithmetic,
-                              ov::op::util::UnaryElementwiseArithmetic,
-                              ov::op::v6::MVN,
-                              ov::op::v0::MVN,
-                              ov::op::v0::NormalizeL2,
-                              ov::op::v0::Sqrt,
-                              ov::op::v1::StridedSlice,
-                              ov::op::v1::ReduceSum,
-                              ov::op::v1::ReduceMean,
-                              ov::op::v8::Slice,
-                              ov::op::v1::VariadicSplit,
-                              ov::op::v1::Split,
-                              ov::op::v0::Concat,
-                              ov::op::v0::Tile>(node);
+// Whether node is already marked to stay in FP32 (e.g. by the model's rt_info), also only for its own source type
+// (disable_conversion(node, f32, f16)), which ConvertPrecision honors.
+bool is_kept_in_fp32(const ov::Node* node) {
+    return ov::is_conversion_disabled(node->shared_from_this(), node->get_output_element_type(0), ov::element::f16);
 }
 
-// A Constant, possibly behind Converts (a compressed constant). Anything else counts as non-constant, e.g. ReadValue
-// (its state changes at run time, even with a Constant initializer).
-bool is_constant(const ov::Output<ov::Node>& output) {
-    const ov::Node* node = output.get_node();
-    while (ov::is_type<ov::op::v0::Convert>(node)) {
+// Whether x is a projection output: a MatMul, possibly behind ops that only move or select elements, e.g. a q/k head
+// split, none of them marked to stay in FP32. The MatMul then computes x in f16 anyway, so its norm can run in f16 too.
+// A residual stream is not a projection output: it is the output of an Add or a model input.
+bool is_projection_output(const ov::Output<ov::Node>& x) {
+    const ov::Node* node = x.get_node();
+    while (ov::is_type_any_of<ov::op::v1::Reshape,
+                              ov::op::v0::Squeeze,
+                              ov::op::v0::Unsqueeze,
+                              ov::op::v1::Transpose,
+                              ov::op::util::GatherBase,
+                              ov::op::v1::Split,
+                              ov::op::v1::VariadicSplit,
+                              ov::op::v1::StridedSlice,
+                              ov::op::v8::Slice>(node)) {
+        if (is_kept_in_fp32(node)) {
+            return false;
+        }
         node = node->get_input_node_ptr(0);
     }
-    return ov::is_type<ov::op::v0::Constant>(node);
+    return ov::is_type<ov::op::v0::MatMul>(node) && !is_kept_in_fp32(node);
 }
 
-// Whether an FP32 mark on the norm would reach a residual connection: walks up from x through the ops that the mark
-// propagates up through (see propagates_fp32_mark_up) and looks for elementwise arithmetic of two non-constant inputs,
-// e.g. the residual Add. A constant operand (a bias or a scale) is not a residual connection. A real-typed model input
-// counts as one: it may carry a residual stream (e.g. a model split per layer), and the decomposed norm kept it in
-// FP32 as well.
-bool reaches_residual_connection(const ov::Output<ov::Node>& x) {
-    std::vector<const ov::Node*> to_visit{x.get_node()};
-    std::unordered_set<const ov::Node*> visited;
-    while (!to_visit.empty()) {
-        const ov::Node* node = to_visit.back();
-        to_visit.pop_back();
-        if (!visited.insert(node).second) {
-            continue;
-        }
-        if (ov::is_type<ov::op::v0::Parameter>(node)) {
-            if (node->get_output_element_type(0).is_real()) {
-                return true;
-            }
-            continue;
-        }
-        if (!propagates_fp32_mark_up(node)) {
-            continue;
-        }
-        size_t non_constant_inputs = 0;
-        for (const auto& input : node->input_values()) {
-            // The mark propagates up through real-typed inputs only.
-            if (!input.get_element_type().is_real() || is_constant(input)) {
-                continue;
-            }
-            ++non_constant_inputs;
-            to_visit.push_back(input.get_node());
-        }
-        if (non_constant_inputs > 1 && ov::is_type<ov::op::util::BinaryElementwiseArithmetic>(node)) {
-            return true;
-        }
+// The value of gamma if it is known at compile time (a Constant, possibly dequantized, e.g. from u16) and an f16 RMS
+// can take it, else nullptr (e.g. a gamma fed by a model input). For eps >= 0, |output_i| <= sqrt(N) * |gamma_i / sqrt(N)|
+// = |gamma_i|, up to the f16 rounding of the scaled gamma (2^-11 relative): half of the f16 maximum leaves ample room.
+std::shared_ptr<ov::op::v0::Constant> f16_safe_gamma(const ov::Output<ov::Node>& gamma) {
+    auto value = ov::util::get_constant_from_source(gamma);
+    if (!value) {
+        return nullptr;
     }
-    return false;
-}
-
-// Keeps in FP32 the Converts that dequantize a non-constant gamma, e.g. Convert(u16 model input -> f32): the FP32
-// mark on the scaled gamma propagates up to them but not through them (PropagateUpMarkToKeepInMixedPrecision goes
-// through a Convert only to a Constant), so ConvertPrecision would convert them to f16, and u16 65535 is inf in f16.
-void keep_gamma_dequantization_in_fp32(const ov::Output<ov::Node>& gamma) {
-    std::vector<ov::Node*> to_visit{gamma.get_node()};
-    std::unordered_set<ov::Node*> visited;
-    while (!to_visit.empty()) {
-        ov::Node* node = to_visit.back();
-        to_visit.pop_back();
-        if (!visited.insert(node).second) {
-            continue;
-        }
-        if (ov::is_type<ov::op::v0::Convert>(node)) {
-            // Same rule as PropagateUpMarkToKeepInMixedPrecision: it marks a Convert only if its input is a Constant.
-            if (!ov::is_type<ov::op::v0::Constant>(node->get_input_node_ptr(0))) {
-                ov::disable_conversion(node->shared_from_this(), ov::element::f16);
-            }
-            continue;
-        }
-        if (!propagates_fp32_mark_up(node)) {
-            continue;
-        }
-        for (const auto& input : node->input_values()) {
-            if (input.get_element_type().is_real()) {
-                to_visit.push_back(input.get_node());
-            }
-        }
-    }
+    const auto limit = static_cast<float>(std::numeric_limits<ov::float16>::max()) / 2;
+    const auto values = value->cast_vector<float>();
+    const bool fits = std::all_of(values.begin(), values.end(), [&](float v) {
+        return std::isfinite(v) && std::abs(v) <= limit;
+    });
+    return fits ? value : nullptr;
 }
 
 }  // namespace
 
-L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
+L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, bool before_convert_precision) {
     using namespace ov::pass::pattern;
 
     // The GPU RMS kernel has bfyx and bfzyx implementations only, so rank <= 5; N goes into the rewritten gamma and eps,
@@ -387,38 +322,39 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
         const auto n = static_cast<double>(m.get_symbols().at("N").i());
         const auto& gamma = pm.at(gamma_m);
 
-        // A removed node, i.e. the matched norm with the absorbed trailing Convert, if any, may already be marked to
-        // stay in FP32, e.g. by the model's rt_info, also only for its own source type (disable_conversion(node, f32,
-        // f16)), which ConvertPrecision honors. copy_runtime_info does not copy this mark, so the RMS gets it below.
-        bool removed_node_marked = false;
-        for (const auto& label : {x_convert_m, power_m, sum_m, add_eps_m, sqrt_m, div_m, mul_m, root_m}) {
-            const auto it = pm.find(label);
-            if (it != pm.end()) {
-                const auto node = it->second.get_node_shared_ptr();
-                removed_node_marked = removed_node_marked || ov::is_conversion_disabled(node, node->get_output_element_type(0), ov::element::f16);
+        ov::Output<ov::Node> gamma_value = gamma;
+        if (before_convert_precision) {
+            // Before ConvertPrecision only a norm that can run in f16 is fused: x is a projection output and gamma is
+            // known at compile time and keeps the output within the f16 range (which needs eps >= 0). Any other norm,
+            // e.g. of a residual stream, which may exceed the f16 range, is not rewritten and is left to the
+            // L2NormToRMS run after ConvertPrecision, as without the early run (MarkDivWithEps keeps a norm with a
+            // small eps, and through propagation the residual stream, in FP32). So is a norm with a node that is
+            // already marked to stay in FP32: copy_runtime_info does not copy that mark to the RMS.
+            if (eps < 0.F || !is_projection_output(pm.at(x_m))) {
+                return false;
             }
+            for (const auto& label : {x_convert_m, power_m, sum_m, add_eps_m, sqrt_m, div_m, mul_m, root_m}) {
+                const auto it = pm.find(label);
+                if (it != pm.end() && is_kept_in_fp32(it->second.get_node())) {
+                    return false;
+                }
+            }
+            // The RMS takes gamma / sqrt(N) folded from the checked value, so ConvertPrecision only rounds it to f16.
+            const auto value = f16_safe_gamma(gamma);
+            if (!value) {
+                return false;
+            }
+            gamma_value = value;
         }
 
         // x / sqrt(sum + eps) * gamma == x / sqrt(mean + eps / n) * (gamma / sqrt(n))
         auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(n)});
-        auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n);
+        auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma_value, inv_sqrt_n);
         auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(x_m), scaled_gamma, eps / static_cast<float>(n), root->get_output_element_type(0));
 
         rms->set_friendly_name(root->get_friendly_name());
         ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma, rms});
         ov::replace_node(root, rms);
-
-        // A non-constant gamma may be dequantized from u16 values above the f16 range (e.g. 65535): keep it in FP32.
-        // A Constant gamma is folded into scaled_gamma; ConvertPrecision converts it directly.
-        if (!ov::is_type<v0::Constant>(scaled_gamma)) {
-            ov::disable_conversion(scaled_gamma, ov::element::f16);
-            keep_gamma_dequantization_in_fp32(gamma);
-        }
-        // Keeps the residual stream in FP32, as MarkDivWithEps did for the decomposed norm: ConvertPrecision
-        // propagates this mark up to the residual Adds. Other norms may run in f16, unless a removed node was marked.
-        if (removed_node_marked || reaches_residual_connection(pm.at(x_m))) {
-            ov::disable_conversion(rms, ov::element::f16);
-        }
         return true;
     };
 

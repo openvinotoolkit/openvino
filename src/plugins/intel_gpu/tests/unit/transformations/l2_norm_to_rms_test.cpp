@@ -19,7 +19,6 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/type/float16.hpp"
-#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -27,6 +26,8 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
@@ -41,10 +42,12 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/op/util/variable.hpp"
-#include "openvino/pass/manager.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "ov_ops/rms.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/low_precision/mark_dequantization_subgraph.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -83,11 +86,8 @@ std::shared_ptr<ov::Node> l2_norm(const ov::Output<ov::Node>& x,
 
 std::shared_ptr<ov::Node> last_axis_rms(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& gamma, ov::element::Type out_type) {
     auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(static_cast<double>(hidden))});
-    // Folded when gamma is a Constant; otherwise marked to stay in FP32, as the pass does.
+    // Folded when gamma is a Constant.
     auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n);
-    if (!ov::is_type<v0::Constant>(scaled_gamma)) {
-        ov::disable_conversion(scaled_gamma, ov::element::f16);
-    }
     return std::make_shared<ov::op::internal::RMS>(x, scaled_gamma, last_axis_eps / static_cast<float>(hidden), out_type);
 }
 
@@ -790,35 +790,146 @@ struct NormInput {
     ov::ParameterVector params;
 };
 
-std::shared_ptr<ov::Node> add_bias(const ov::Output<ov::Node>& x) {
-    return std::make_shared<ov::op::v1::Add>(x, ov::op::v0::Constant::create(ov::element::f32, {hidden}, {0.5f}));
-}
-
 std::shared_ptr<ov::Node> constant_gamma() {
     return ov::op::v0::Constant::create(ov::element::f32, {hidden}, {1.5f});
 }
 
-// MatMul(x, W): not a residual stream (a model input itself counts as one)
+std::shared_ptr<ov::Model> make_model(const std::shared_ptr<ov::Node>& out, const ov::ParameterVector& params) {
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, params);
+}
+
+// MatMul(x, W) {1, 16, n}
 NormInput matmul_output() {
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
     return {std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, {0.01f})), {x}};
 }
 
-// (h + b) + (branch + bias) with h, b, branch MatMul outputs: a residual stream, the final Add has two non-constant
-// inputs. The walk stops at the MatMuls, so only the residual Add makes the norm residual-fed (not a model input).
-NormInput residual_stream() {
-    auto h = matmul_output();
-    auto b = matmul_output();
-    auto branch = matmul_output();
-    auto prev_residual = std::make_shared<ov::op::v1::Add>(h.x, b.x);
-    auto residual = std::make_shared<ov::op::v1::Add>(prev_residual, add_bias(branch.x));
-    return {residual, {h.params[0], b.params[0], branch.params[0]}};
+// Projection outputs: a MatMul, possibly behind ops that only move or select elements.
+enum class Projection {
+    MatMul,
+    HeadSplit,  // Reshape -> Transpose -> Gather, as a q/k head split
+    Split,      // VariadicSplit
+};
+
+// MatMul(x, W) {1, 16, n} after the f32 -> f16 ConvertPrecision of the model inputs too: x and W are f16.
+NormInput matmul_output_f16() {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 16, hidden});
+    return {std::make_shared<ov::op::v0::MatMul>(x, ov::op::v0::Constant::create(ov::element::f16, {hidden, hidden}, {0.01f})), {x}};
 }
 
-// MatMul + bias: an Add with a constant input is a bias, not a residual connection
-NormInput bias_only() {
+// The projection of a MatMul output in.
+NormInput project(Projection projection, NormInput in) {
+    switch (projection) {
+    case Projection::MatMul:
+        return in;
+    case Projection::HeadSplit: {
+        auto heads =
+            std::make_shared<ov::op::v1::Reshape>(in.x, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, 16, 1, hidden}), false);
+        auto transposed = std::make_shared<ov::op::v1::Transpose>(heads, ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, 2, 1, 3}));
+        auto head = std::make_shared<ov::op::v8::Gather>(transposed,
+                                                         ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
+                                                         ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
+        return {head, in.params};
+    }
+    case Projection::Split: {
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(in.x,
+                                                                 ov::op::v0::Constant::create(ov::element::i64, {}, {1}),
+                                                                 ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{8, 8}));
+        return {split->output(0), in.params};
+    }
+    }
+    OPENVINO_THROW("unknown Projection");
+}
+
+NormInput projection_output(Projection projection) {
+    return project(projection, matmul_output());
+}
+
+// Other inputs: the early pass leaves their norms to the L2NormToRMS run after ConvertPrecision.
+enum class NotProjection {
+    ResidualAdd,  // MatMul + MatMul
+    BiasAdd,      // MatMul + constant bias
+    ModelInput,
+    ReadValue,  // MatMul + ReadValue state
+    Exp,        // Exp(MatMul): may overflow f16, MarkExpInReduceOpPath keeps it in FP32
+};
+
+std::shared_ptr<ov::Model> norm_of(NotProjection input) {
+    switch (input) {
+    case NotProjection::ResidualAdd: {
+        auto a = matmul_output();
+        auto b = matmul_output();
+        auto residual = std::make_shared<ov::op::v1::Add>(a.x, b.x);
+        return make_model(l2_norm(residual, constant_gamma()), {a.params[0], b.params[0]});
+    }
+    case NotProjection::BiasAdd: {
+        auto in = matmul_output();
+        auto biased = std::make_shared<ov::op::v1::Add>(in.x, ov::op::v0::Constant::create(ov::element::f32, {hidden}, {0.5f}));
+        return make_model(l2_norm(biased, constant_gamma()), in.params);
+    }
+    case NotProjection::ModelInput: {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
+        return make_model(l2_norm(x, constant_gamma()), {x});
+    }
+    case NotProjection::ReadValue: {
+        const ov::Shape shape{1, 16, hidden};
+        auto in = matmul_output();
+        auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f32, "residual_state"});
+        auto state = std::make_shared<ov::op::v6::ReadValue>(ov::op::v0::Constant::create(ov::element::f32, shape, {0.f}), variable);
+        auto residual = std::make_shared<ov::op::v1::Add>(in.x, state);
+        auto assign = std::make_shared<ov::op::v6::Assign>(residual, variable);
+        return std::make_shared<ov::Model>(ov::OutputVector{l2_norm(residual, constant_gamma())}, ov::SinkVector{assign}, in.params);
+    }
+    case NotProjection::Exp: {
+        auto in = matmul_output();
+        return make_model(l2_norm(std::make_shared<ov::op::v0::Exp>(in.x), constant_gamma()), in.params);
+    }
+    }
+    OPENVINO_THROW("unknown NotProjection");
+}
+
+// A node of the decomposed norm that is already marked to stay in FP32 before the pass, e.g. by the model's rt_info.
+enum class MarkedNode {
+    MatMul,  // the projection: x is computed in FP32
+    View,    // a Reshape between the MatMul and the norm
+    Divide,
+    OutputConvert,         // the trailing Convert that the RMS would absorb
+    DivideFromF32,         // disable_conversion(node, f32, f16): only for its own source type
+    OutputConvertFromF32,  // disable_conversion(node, f32, f16): only for its own source type
+};
+
+bool on_output_convert(MarkedNode marked) {
+    return marked == MarkedNode::OutputConvert || marked == MarkedNode::OutputConvertFromF32;
+}
+
+void mark_fp32(const std::shared_ptr<ov::Node>& node, MarkedNode marked) {
+    if (marked == MarkedNode::DivideFromF32 || marked == MarkedNode::OutputConvertFromF32) {
+        ov::disable_conversion(node, ov::element::f32, ov::element::f16);
+    } else {
+        ov::disable_conversion(node, ov::element::f16);
+    }
+}
+
+// A norm of a MatMul output, with one node marked to stay in FP32.
+std::shared_ptr<ov::Model> norm_with_marked_node(MarkedNode marked) {
     auto in = matmul_output();
-    return {add_bias(in.x), in.params};
+    if (marked == MarkedNode::MatMul) {
+        mark_fp32(in.x.get_node_shared_ptr(), marked);
+        return make_model(l2_norm(in.x, constant_gamma()), in.params);
+    }
+    if (marked == MarkedNode::View) {
+        auto view = std::make_shared<ov::op::v1::Reshape>(in.x, ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{1, 16, hidden}), false);
+        mark_fp32(view, marked);
+        return make_model(l2_norm(view, constant_gamma()), in.params);
+    }
+    auto norm = l2_norm(in.x, constant_gamma());
+    if (on_output_convert(marked)) {
+        auto convert = std::make_shared<ov::op::v0::Convert>(norm, ov::element::f32);
+        mark_fp32(convert, marked);
+        return make_model(convert, in.params);
+    }
+    mark_fp32(norm->get_input_node_shared_ptr(0), marked);  // the Divide
+    return make_model(norm, in.params);
 }
 
 // gamma = (Convert(u16 weight) - zp) * scale with weight up to 65535 (above the f16 range)
@@ -831,109 +942,55 @@ std::shared_ptr<ov::Node> u16_dequantized_gamma() {
     return std::make_shared<ov::op::v1::Multiply>(shifted, ov::op::v0::Constant::create(ov::element::f32, {}, {0.000855f}));
 }
 
-std::shared_ptr<ov::Model> make_model(const std::shared_ptr<ov::Node>& out, const ov::ParameterVector& params) {
-    return std::make_shared<ov::Model>(ov::OutputVector{out}, params);
-}
+// L2NormToRMSBeforeConvertPrecision followed by KeepDequantizationPrecision and the f32 -> f16 ConvertPrecision of the
+// GPU pipeline, with precision-sensitive subgraphs kept in FP32. Unlike in the GPU pipeline, model inputs and outputs
+// are converted too: the Convert that ConvertPrecision otherwise inserts before a Result does not take over the
+// Result's tensor names, which the fixture checks. The references are the graphs after ConvertPrecision, so the
+// comparison also checks element types: an FP32 mark on the RMS would keep it in f32.
+class L2NormToRMSPipeline : public TransformationTestsF {
+public:
+    L2NormToRMSPipeline() {
+        comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
 
-// What lies between the residual Add and the norm. The FP32 mark propagates up through each of these ops.
-enum class ResidualLink {
-    Direct,
-    BiasAdd,    // Add of a constant bias
-    Reshape,    // rank-changing Reshape {1, 16, n} -> {16, n}
-    Abs,        // unary elementwise arithmetic
-    Broadcast,  // {1, 16, n} -> {2, 16, n}
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
+        manager.register_pass<ov::pass::KeepDequantizationPrecision>(ov::element::TypeVector{ov::element::i32, ov::element::u32, ov::element::u16}, true);
+        manager.register_pass<ov::pass::ConvertPrecision>(ov::element::f32, ov::element::f16, type_to_fuse_map{}, true, true);
+    }
 };
 
-ov::Output<ov::Node> link_to_norm(const ov::Output<ov::Node>& residual, ResidualLink link) {
-    switch (link) {
-    case ResidualLink::Direct:
-        return residual;
-    case ResidualLink::BiasAdd:
-        return add_bias(residual);
-    case ResidualLink::Reshape:
-        return std::make_shared<ov::op::v1::Reshape>(residual, ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{16, hidden}), false);
-    case ResidualLink::Abs:
-        return std::make_shared<ov::op::v0::Abs>(residual);
-    case ResidualLink::Broadcast:
-        return std::make_shared<ov::op::v3::Broadcast>(residual, ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{2, 16, hidden}));
+// f16 RMS of x with the given f32 gamma, scaled by 1 / sqrt(N) in f32 as the pass folds it, then stored in f16.
+std::shared_ptr<ov::Node> f16_rms(const ov::Output<ov::Node>& x, const std::vector<float>& gamma) {
+    const auto inv_sqrt_n = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hidden)));
+    std::vector<ov::float16> scaled;
+    scaled.reserve(gamma.size());
+    for (const float g : gamma) {
+        scaled.emplace_back(g * inv_sqrt_n);
     }
-    OPENVINO_THROW("unknown ResidualLink");
+    auto gamma_f16 = ov::op::v0::Constant::create(ov::element::f16, {hidden}, scaled);
+    return std::make_shared<ov::op::internal::RMS>(x, gamma_f16, last_axis_eps / static_cast<float>(hidden), ov::element::f16);
 }
 
-// L2NormToRMSBeforeConvertPrecision followed by the f32 -> f16 ConvertPrecision of the GPU pipeline
-// (precision-sensitive subgraphs kept in FP32, model inputs and outputs keep their types).
-void fuse_and_convert_to_f16(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::Manager manager;
-    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
-    manager.register_pass<ov::pass::ConvertPrecision>(ov::element::f32, ov::element::f16, type_to_fuse_map{}, true, false);
-    manager.run_passes(model);
-}
+class L2NormToRMSEarlyProjection : public TransformationTestsF, public WithParamInterface<Projection> {};
 
-std::shared_ptr<ov::op::internal::RMS> single_rms(const std::shared_ptr<ov::Model>& model) {
-    std::shared_ptr<ov::op::internal::RMS> found;
-    for (const auto& op : model->get_ordered_ops()) {
-        if (auto rms = ov::as_type_ptr<ov::op::internal::RMS>(op)) {
-            EXPECT_EQ(found, nullptr) << "expected a single RMS";
-            found = rms;
-        }
-    }
-    return found;
-}
+class L2NormToRMSEarlyNotProjection : public TransformationTestsF, public WithParamInterface<NotProjection> {};
 
-const std::vector<ResidualLink> residual_links{ResidualLink::Direct, ResidualLink::BiasAdd, ResidualLink::Reshape, ResidualLink::Abs, ResidualLink::Broadcast};
-
-class L2NormToRMSResidualFed : public TransformationTestsF, public WithParamInterface<ResidualLink> {};
-
-class L2NormToRMSResidualFedPipeline : public TestWithParam<ResidualLink> {};
+class L2NormToRMSEarlyMarkedNode : public TransformationTestsF, public WithParamInterface<MarkedNode> {};
 
 }  // namespace
 
-// A residual-fed norm is fused and its RMS is marked to stay in FP32, so ConvertPrecision keeps the residual stream
-// in FP32 (as MarkDivWithEps did for the decomposed norm).
-TEST_P(L2NormToRMSResidualFed, FusedAndMarkedFP32) {
+// Before ConvertPrecision, the norm of a projection output is fused, without an FP32 mark on the RMS.
+TEST_P(L2NormToRMSEarlyProjection, Fused) {
     {
-        auto in = residual_stream();
-        model = make_model(l2_norm(link_to_norm(in.x, GetParam()), constant_gamma()), in.params);
-    }
-    {
-        auto in = residual_stream();
-        auto fused = last_axis_rms(link_to_norm(in.x, GetParam()), constant_gamma(), ov::element::f32);
-        ov::disable_conversion(fused, ov::element::f16);
-        model_ref = make_model(fused, in.params);
-    }
-    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
-    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
-}
-
-// After ConvertPrecision the residual Adds and the RMS stay in FP32.
-TEST_P(L2NormToRMSResidualFedPipeline, ResidualStreamStaysFP32AfterConvertPrecision) {
-    auto in = residual_stream();
-    auto m = make_model(l2_norm(link_to_norm(in.x, GetParam()), constant_gamma()), in.params);
-    fuse_and_convert_to_f16(m);
-
-    const auto fused = single_rms(m);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_EQ(fused->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(fused->get_output_element_type(0), ov::element::f32);
-    for (const auto& op : m->get_ordered_ops()) {
-        if (ov::is_type<ov::op::v1::Add>(op)) {
-            EXPECT_EQ(op->get_output_element_type(0), ov::element::f32) << op->get_friendly_name();
-        }
-    }
-}
-
-INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSResidualFed, ValuesIn(residual_links));
-INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSResidualFedPipeline, ValuesIn(residual_links));
-
-// A norm fed by a bias Add is not residual-fed: fused without the FP32 mark.
-TEST_F(TransformationTestsF, L2NormToRMS_BiasFedNormFused) {
-    {
-        auto in = bias_only();
+        auto in = projection_output(GetParam());
         model = make_model(l2_norm(in.x, constant_gamma()), in.params);
     }
     {
-        auto in = bias_only();
+        auto in = projection_output(GetParam());
         model_ref = make_model(last_axis_rms(in.x, constant_gamma(), ov::element::f32), in.params);
     }
     manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
@@ -941,182 +998,137 @@ TEST_F(TransformationTestsF, L2NormToRMS_BiasFedNormFused) {
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
-namespace {
-// A node of the decomposed norm that is already marked to stay in FP32 before the pass, e.g. by the model's rt_info.
-enum class MarkedNode {
-    Divide,
-    OutputConvert,         // the trailing Convert that the RMS absorbs
-    DivideFromF32,         // disable_conversion(node, f32, f16): only for its own source type
-    OutputConvertFromF32,  // disable_conversion(node, f32, f16): only for its own source type
-};
+INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSEarlyProjection, Values(Projection::MatMul, Projection::HeadSplit, Projection::Split));
 
-bool on_output_convert(MarkedNode marked) {
-    return marked == MarkedNode::OutputConvert || marked == MarkedNode::OutputConvertFromF32;
+// Before ConvertPrecision, any other norm stays decomposed (the reference is the unchanged model): the L2NormToRMS run
+// after ConvertPrecision fuses it, and MarkDivWithEps keeps it and a residual stream in FP32 until then.
+TEST_P(L2NormToRMSEarlyNotProjection, LeftDecomposed) {
+    model = norm_of(GetParam());
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
 }
 
-// Other rt_info of the absorbed output Convert, which the RMS takes over.
-constexpr const char* output_convert_rt_key = "l2_norm_to_rms_test_output_convert";
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         L2NormToRMSEarlyNotProjection,
+                         Values(NotProjection::ResidualAdd, NotProjection::BiasAdd, NotProjection::ModelInput, NotProjection::ReadValue, NotProjection::Exp));
 
-// A norm fed by a MatMul (not a residual connection), with one node marked to stay in FP32.
-std::shared_ptr<ov::Model> norm_with_marked_node(MarkedNode marked) {
-    auto in = matmul_output();
-    auto norm = l2_norm(in.x, constant_gamma());
-    std::shared_ptr<ov::Node> out = norm;
-    std::shared_ptr<ov::Node> node = norm->get_input_node_shared_ptr(0);  // the Divide
-    if (on_output_convert(marked)) {
-        out = std::make_shared<ov::op::v0::Convert>(norm, ov::element::f32);
-        out->get_rt_info()[output_convert_rt_key] = std::string("kept");
-        node = out;
-    }
-    if (marked == MarkedNode::DivideFromF32 || marked == MarkedNode::OutputConvertFromF32) {
-        ov::disable_conversion(node, ov::element::f32, ov::element::f16);
-    } else {
-        ov::disable_conversion(node, ov::element::f16);
-    }
-    return make_model(out, in.params);
-}
-
-const std::vector<MarkedNode> marked_nodes{MarkedNode::Divide, MarkedNode::OutputConvert, MarkedNode::DivideFromF32, MarkedNode::OutputConvertFromF32};
-
-class L2NormToRMSMarkedNode : public TransformationTestsF, public WithParamInterface<MarkedNode> {};
-
-class L2NormToRMSMarkedNodePipeline : public TestWithParam<MarkedNode> {};
-}  // namespace
-
-// The fusion removes the marked node: the RMS gets its FP32 mark (and the rt_info of an absorbed output Convert).
-TEST_P(L2NormToRMSMarkedNode, MarkKeptOnRMS) {
+// Before ConvertPrecision, an FP32 mark on the norm is not lost. A norm with a marked node stays decomposed (the
+// reference is the unchanged model): the fusion would remove that node, and copy_runtime_info does not copy the mark to
+// the RMS. A marked trailing Convert is not absorbed: the norm is fused, and the Convert stays with its mark.
+TEST_P(L2NormToRMSEarlyMarkedNode, MarkKept) {
     model = norm_with_marked_node(GetParam());
+    if (on_output_convert(GetParam())) {
+        auto in = matmul_output();
+        auto convert = std::make_shared<ov::op::v0::Convert>(last_axis_rms(in.x, constant_gamma(), ov::element::f32), ov::element::f32);
+        mark_fp32(convert, GetParam());
+        model_ref = make_model(convert, in.params);
+    }
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         L2NormToRMSEarlyMarkedNode,
+                         Values(MarkedNode::MatMul,
+                                MarkedNode::View,
+                                MarkedNode::Divide,
+                                MarkedNode::OutputConvert,
+                                MarkedNode::DivideFromF32,
+                                MarkedNode::OutputConvertFromF32));
+
+// A q/k norm (head split of a MatMul output) runs in f16 after ConvertPrecision: x, gamma and the output are f16.
+TEST_F(L2NormToRMSPipeline, ProjectionNormRunsInF16) {
+    {
+        auto in = projection_output(Projection::HeadSplit);
+        model = make_model(l2_norm(in.x, constant_gamma()), in.params);
+    }
+    {
+        auto in = project(Projection::HeadSplit, matmul_output_f16());
+        model_ref = make_model(f16_rms(in.x, std::vector<float>(hidden, 1.5f)), in.params);
+    }
+}
+
+// A q/k norm with a gamma dequantized from a u16 Constant (known at compile time, fits in f16) runs in f16 after
+// ConvertPrecision, and its gamma is finite: the dequantization is folded in FP32 before the conversion to f16, so
+// 65535 does not become inf.
+TEST_F(L2NormToRMSPipeline, DequantizedConstantGammaNormRunsInF16) {
+    {
+        auto in = projection_output(Projection::HeadSplit);
+        model = make_model(l2_norm(in.x, u16_dequantized_gamma()), in.params);
+    }
+    {
+        std::vector<float> gamma(hidden, (40000.f - 127.f) * 0.000855f);
+        gamma[0] = (65535.f - 127.f) * 0.000855f;
+        auto in = project(Projection::HeadSplit, matmul_output_f16());
+        model_ref = make_model(f16_rms(in.x, gamma), in.params);
+    }
+}
+
+// Before ConvertPrecision, a gamma dequantized from a u16 Constant is known at compile time and fits in f16: the norm
+// of a projection output is fused, without precision marks, and the RMS takes gamma / sqrt(N) folded from the
+// dequantized value.
+TEST_F(TransformationTestsF, L2NormToRMS_DequantizedConstantGammaFused) {
     {
         auto in = matmul_output();
-        auto fused = last_axis_rms(in.x, constant_gamma(), ov::element::f32);
-        ov::disable_conversion(fused, ov::element::f16);
-        if (on_output_convert(GetParam())) {
-            fused->get_rt_info()[output_convert_rt_key] = std::string("kept");
-        }
-        model_ref = make_model(fused, in.params);
+        model = make_model(l2_norm(in.x, u16_dequantized_gamma()), in.params);
+    }
+    {
+        auto in = matmul_output();
+        // gamma / sqrt(N) folded from the dequantized value, in f32
+        std::vector<float> scaled(hidden, (40000.f - 127.f) * 0.000855f * 0.125f);
+        scaled[0] = (65535.f - 127.f) * 0.000855f * 0.125f;
+        auto rms = std::make_shared<ov::op::internal::RMS>(in.x,
+                                                           ov::op::v0::Constant::create(ov::element::f32, {hidden}, scaled),
+                                                           last_axis_eps / static_cast<float>(hidden),
+                                                           ov::element::f32);
+        model_ref = make_model(rms, in.params);
     }
     manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
-// After ConvertPrecision the RMS still computes and writes f32. In f16 a large input (e.g. 70000) would give inf and
-// then NaN.
-TEST_P(L2NormToRMSMarkedNodePipeline, RMSStaysFP32AfterConvertPrecision) {
-    auto m = norm_with_marked_node(GetParam());
-    fuse_and_convert_to_f16(m);
-
-    const auto fused = single_rms(m);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_EQ(fused->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(fused->get_output_element_type(0), ov::element::f32);
-}
-
-INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSMarkedNode, ValuesIn(marked_nodes));
-INSTANTIATE_TEST_SUITE_P(smoke, L2NormToRMSMarkedNodePipeline, ValuesIn(marked_nodes));
-
-// A residual Add of a MatMul output and a ReadValue with a Constant initializer: the state changes at run time, so the
-// Add is a residual connection and stays in FP32 (in f16 the sum can overflow).
-TEST(L2NormToRMSPipeline, ResidualWithReadValueStaysFP32) {
-    const ov::Shape shape{1, 16, hidden};
+// Before ConvertPrecision, a projection norm whose gamma exceeds half the f16 maximum stays decomposed (the reference is
+// the unchanged model): 40000 fits in f16, but the bound leaves room for the rounding of the scaled gamma.
+TEST_F(TransformationTestsF, L2NormToRMS_EarlyGammaOutOfF16RangeLeftDecomposed) {
     auto in = matmul_output();
-    auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f32, "residual_state"});
-    auto state = std::make_shared<ov::op::v6::ReadValue>(ov::op::v0::Constant::create(ov::element::f32, shape, {0.f}), variable);
-    auto residual = std::make_shared<ov::op::v1::Add>(in.x, state);
-    auto assign = std::make_shared<ov::op::v6::Assign>(residual, variable);
-    auto m = std::make_shared<ov::Model>(ov::OutputVector{l2_norm(residual, constant_gamma())}, ov::SinkVector{assign}, in.params);
-    fuse_and_convert_to_f16(m);
-
-    const auto fused = single_rms(m);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_TRUE(ov::is_conversion_disabled(fused, ov::element::f16));
-    EXPECT_EQ(fused->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(residual->get_output_element_type(0), ov::element::f32);
+    model = make_model(l2_norm(in.x, ov::op::v0::Constant::create(ov::element::f32, {hidden}, {40000.f})), in.params);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
 }
 
-namespace {
-// The norm is not residual-fed, so after ConvertPrecision it runs in f16. The graph comparison in the tests above
-// does not catch an extra FP32 mark: it checks only that the reference's rt_info keys are present.
-void expect_norm_runs_in_f16(const NormInput& in) {
-    auto m = make_model(l2_norm(in.x, constant_gamma()), in.params);
-    fuse_and_convert_to_f16(m);
-
-    const auto fused = single_rms(m);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_FALSE(ov::is_conversion_disabled(fused, ov::element::f16));
-    EXPECT_EQ(fused->get_input_element_type(0), ov::element::f16);
-    EXPECT_EQ(fused->get_output_element_type(0), ov::element::f16);
-}
-}  // namespace
-
-TEST(L2NormToRMSPipeline, BiasFedNormRunsInF16) {
-    expect_norm_runs_in_f16(bias_only());
-}
-
-// A q/k-norm-like L2 norm fed by a MatMul (not a residual connection) runs in f16 after ConvertPrecision.
-TEST(L2NormToRMSPipeline, NonResidualNormRunsInF16) {
-    expect_norm_runs_in_f16(matmul_output());
-}
-
-// A norm fed directly by a model input stays in FP32, as the decomposed norm did: the input may carry a residual
-// stream, e.g. in a model split per layer.
-TEST(L2NormToRMSPipeline, ModelInputFedNormStaysFP32) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
-    auto m = make_model(l2_norm(x, constant_gamma()), {x});
-    fuse_and_convert_to_f16(m);
-
-    const auto fused = single_rms(m);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_TRUE(ov::is_conversion_disabled(fused, ov::element::f16));
-    EXPECT_EQ(fused->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(fused->get_output_element_type(0), ov::element::f32);
-}
-
-// gamma = (Convert(u16 model input) - zp) * scale, as ONNX Runtime with the OpenVINO EP feeds a shared gamma
-// initializer: after ConvertPrecision the Convert of the u16 input still converts to f32 (to f16, 65535 is inf), and
-// the dequantization and the scaled gamma stay in FP32. x is a MatMul output (a PSX q/k norm), so the RMS itself runs
-// in f16 and nothing but the gamma marks keeps the gamma path in FP32.
-TEST(L2NormToRMSPipeline, U16GammaModelInputConvertStaysFP32) {
+// Before ConvertPrecision, a projection norm whose gamma is not known at compile time (a model input) stays decomposed
+// (the reference is the unchanged model): its range cannot be checked against f16.
+TEST_F(TransformationTestsF, L2NormToRMS_EarlyNonConstantGammaLeftDecomposed) {
     auto in = matmul_output();
-    auto weight = std::make_shared<ov::op::v0::Parameter>(ov::element::u16, ov::Shape{hidden});
-    auto weight_convert = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
-    auto zp = std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(ov::element::u16, {}, {127}), ov::element::f32);
-    auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_convert, zp);
-    auto gamma = std::make_shared<ov::op::v1::Multiply>(shifted, ov::op::v0::Constant::create(ov::element::f32, {}, {0.000855f}));
-    auto m = make_model(l2_norm(in.x, gamma), {in.params[0], weight});
-    fuse_and_convert_to_f16(m);
-
-    const auto fused = single_rms(m);
-    ASSERT_NE(fused, nullptr);
-    EXPECT_EQ(fused->get_input_element_type(0), ov::element::f16);
-    // The scaled gamma is computed in FP32 and converted to f16 for the f16 RMS (it fits in f16).
-    const auto* gamma_to_rms = fused->get_input_node_ptr(1);
-    ASSERT_TRUE(ov::is_type<ov::op::v0::Convert>(gamma_to_rms));
-    const auto* scaled_gamma = gamma_to_rms->get_input_node_ptr(0);
-    ASSERT_TRUE(ov::is_type<ov::op::v1::Multiply>(scaled_gamma));
-    EXPECT_EQ(scaled_gamma->get_input_node_ptr(0), gamma.get());
-    EXPECT_EQ(scaled_gamma->get_output_element_type(0), ov::element::f32);
-    ASSERT_EQ(weight->get_output_target_inputs(0).size(), 1);
-    const auto* convert = weight->get_output_target_inputs(0).begin()->get_node();
-    ASSERT_TRUE(ov::is_type<ov::op::v0::Convert>(convert));
-    EXPECT_EQ(convert->get_output_element_type(0), ov::element::f32);
-    for (const ov::Node* node : std::initializer_list<const ov::Node*>{shifted.get(), gamma.get()}) {
-        EXPECT_EQ(node->get_output_element_type(0), ov::element::f32) << node->get_friendly_name();
-    }
+    auto gamma = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+    in.params.push_back(gamma);
+    model = make_model(l2_norm(in.x, gamma), in.params);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
 }
 
-// A norm fused before ConvertPrecision with gamma dequantized from u16: the scaled gamma is marked to stay in FP32
-// (no Divide is left for MarkDivWithEps, and a u16 -> f16 conversion of 65535 gives inf).
-TEST_F(TransformationTestsF, L2NormToRMS_U16DequantizedGammaKeptFP32) {
+// Before ConvertPrecision, a projection norm is fused even if its output feeds a residual stream, and the norm of that
+// residual stream stays decomposed for the L2NormToRMS run after ConvertPrecision.
+TEST_F(TransformationTestsF, L2NormToRMS_EarlyFusedNormFeedsDeferredResidualNorm) {
     {
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
-        model = make_model(l2_norm(x, u16_dequantized_gamma()), {x});
+        auto projected = matmul_output();
+        auto other = matmul_output();
+        auto residual = std::make_shared<ov::op::v1::Add>(l2_norm(projected.x, constant_gamma()), other.x);
+        model = make_model(l2_norm(residual, constant_gamma()), {projected.params[0], other.params[0]});
     }
     {
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
-        model_ref = make_model(last_axis_rms(x, u16_dequantized_gamma(), ov::element::f32), {x});
+        auto projected = matmul_output();
+        auto other = matmul_output();
+        auto residual = std::make_shared<ov::op::v1::Add>(last_axis_rms(projected.x, constant_gamma(), ov::element::f32), other.x);
+        model_ref = make_model(l2_norm(residual, constant_gamma()), {projected.params[0], other.params[0]});
     }
     manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+// Before ConvertPrecision, a projection norm with a negative eps stays decomposed (the reference is the unchanged model):
+// the output bound of the f16 RMS needs eps >= 0.
+TEST_F(TransformationTestsF, L2NormToRMS_EarlyNegativeEpsLeftDecomposed) {
+    auto in = matmul_output();
+    model = make_model(l2_norm(in.x, constant_gamma(), -1, true, -1e-6f), in.params);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
 }

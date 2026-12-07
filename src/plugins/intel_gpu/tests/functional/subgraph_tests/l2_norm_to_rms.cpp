@@ -7,19 +7,14 @@
 
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
 #include "openvino/op/result.hpp"
-#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
-#include "openvino/op/broadcast.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_sum.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/runtime/properties.hpp"
 
 #include <memory>
@@ -243,50 +238,18 @@ void get_single_rms_layer(const ov::CompiledModel& compiled_model, std::shared_p
 }
 
 // Residual stream x0 + x1 + x2 + x3 feeding an L2 norm, f16 inference. With Overflow inputs the sum (~100000)
-// exceeds f16, so the residual stream must stay FP32 (L2NormToRMS marks the fused RMS to stay in FP32).
+// exceeds f16, so the residual stream must stay FP32: the norm is not a projection output, so it is fused only after
+// ConvertPrecision, which keeps it and the residual stream in FP32.
 enum class ResidualRange {
     InRange,   // inputs in [0, 1)
     Overflow,  // inputs in [20000, 30000)
 };
 
-// What lies between the residual Add and the norm.
-enum class ResidualLink {
-    Direct,
-    BiasAdd,    // Add of a constant bias
-    Reshape,    // rank-changing Reshape {1, 16, 64} -> {16, 64}
-    Abs,        // unary elementwise arithmetic
-    Broadcast,  // {1, 16, 64} -> {2, 16, 64}
-};
-
-const char* to_string(ResidualLink link) {
-    switch (link) {
-    case ResidualLink::Direct:
-        return "Direct";
-    case ResidualLink::BiasAdd:
-        return "BiasAdd";
-    case ResidualLink::Reshape:
-        return "Reshape";
-    case ResidualLink::Abs:
-        return "Abs";
-    case ResidualLink::Broadcast:
-        return "Broadcast";
-    }
-    return "Unknown";
-}
-
-const std::vector<ResidualLink> residual_links{ResidualLink::Direct, ResidualLink::BiasAdd, ResidualLink::Reshape, ResidualLink::Abs, ResidualLink::Broadcast};
-
-using ResidualOverflowParams = std::tuple<ResidualRange, ResidualLink>;
-
-class L2NormToRMSResidualOverflow : public testing::WithParamInterface<ResidualOverflowParams>,
+class L2NormToRMSResidualOverflow : public testing::WithParamInterface<ResidualRange>,
                                     virtual public ov::test::SubgraphBaseTest {
 public:
-    static std::string getTestCaseName(const testing::TestParamInfo<ResidualOverflowParams>& obj) {
-        const auto& [range, link] = obj.param;
-        std::ostringstream name;
-        name << (range == ResidualRange::Overflow ? "Overflow" : "InRange") << "_";
-        name << to_string(link);
-        return name.str();
+    static std::string getTestCaseName(const testing::TestParamInfo<ResidualRange>& obj) {
+        return obj.param == ResidualRange::Overflow ? "Overflow" : "InRange";
     }
 
 protected:
@@ -323,18 +286,6 @@ protected:
         for (size_t i = 1; i < num_inputs; ++i) {
             residual = std::make_shared<ov::op::v1::Add>(residual, branches[i]);
         }
-        const auto link = std::get<1>(GetParam());
-        if (link == ResidualLink::BiasAdd) {
-            residual = std::make_shared<ov::op::v1::Add>(residual, ov::op::v0::Constant::create(ov::element::f32, {shape.back()}, {0.25f}));
-        } else if (link == ResidualLink::Reshape) {
-            auto target_shape = ov::op::v0::Constant::create(ov::element::i64, {2}, {shape[1], shape[2]});
-            residual = std::make_shared<ov::op::v1::Reshape>(residual, target_shape, false);
-        } else if (link == ResidualLink::Abs) {
-            residual = std::make_shared<ov::op::v0::Abs>(residual);
-        } else if (link == ResidualLink::Broadcast) {
-            auto target_shape = ov::op::v0::Constant::create(ov::element::i64, {3}, {size_t{2}, shape[1], shape[2]});
-            residual = std::make_shared<ov::op::v3::Broadcast>(residual, target_shape);
-        }
 
         // ONNX LpNormalization(p=2) lowering with FLT_EPSILON, as the ONNX frontend produces it
         auto power = std::make_shared<ov::op::v1::Power>(residual, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
@@ -355,7 +306,7 @@ protected:
         const auto& func_inputs = function->inputs();
         for (size_t i = 0; i < func_inputs.size(); ++i) {
             const auto seed = static_cast<int32_t>(i + 1);
-            const auto gen = std::get<0>(GetParam()) == ResidualRange::Overflow ? ov::test::utils::InputGenerateData(20000, 10000, 1, seed)
+            const auto gen = GetParam() == ResidualRange::Overflow ? ov::test::utils::InputGenerateData(20000, 10000, 1, seed)
                                                                    : ov::test::utils::InputGenerateData(0, 1, 1000, seed);
             inputs.insert({func_inputs[i].get_node_shared_ptr(),
                            ov::test::utils::create_and_fill_tensor(func_inputs[i].get_element_type(), target_input_static_shapes[i], gen)});
@@ -377,78 +328,11 @@ TEST_P(L2NormToRMSResidualOverflow, Inference) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_L2NormToRMS_residual_overflow,
                          L2NormToRMSResidualOverflow,
-                         ::testing::Combine(::testing::Values(ResidualRange::InRange, ResidualRange::Overflow), ::testing::ValuesIn(residual_links)),
+                         ::testing::Values(ResidualRange::InRange, ResidualRange::Overflow),
                          L2NormToRMSResidualOverflow::getTestCaseName);
 
-// L2 norm with gamma = (Convert(u16 weight) - zp) * scale, weight up to 65535, f16 inference. The u16 weight is a model
-// input, as ONNX Runtime with the OpenVINO EP passes the gamma initializer, so KeepDequantizationPrecision (Constant
-// weights only) does not keep it in FP32. The norm is fused before ConvertPrecision; a u16 -> f16 Convert of 65535
-// gives inf, so the dequantization must stay FP32. x is a MatMul output, as for a PSX q/k norm: the RMS runs in f16,
-// so only the gamma marks keep the dequantization in FP32.
-class L2NormToRMSU16Gamma : public ov::test::SubgraphBaseStaticTest {
-protected:
-    void SetUp() override {
-        targetDevice = ov::test::utils::DEVICE_GPU;
-        configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        outType = ov::element::f32;  // inputs keep their types: the gamma weight stays u16
-        abs_threshold = 5e-3;
-        rel_threshold = 1e-2;
-
-        const ov::Shape shape{1, 16, 64};
-        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
-        // Identity weight: the f16 MatMul is exact up to the f16 rounding of the input. With a mixed-sign weight, the
-        // f16 MatMul error of near-zero outputs, scaled by the large gamma (up to ~56), exceeds the threshold on iGPU.
-        std::vector<float> identity(shape.back() * shape.back(), 0.f);
-        for (size_t i = 0; i < shape.back(); ++i) {
-            identity[i * shape.back() + i] = 1.f;
-        }
-        auto x = std::make_shared<ov::op::v0::MatMul>(input, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{shape.back(), shape.back()}, identity));
-
-        auto weight = std::make_shared<ov::op::v0::Parameter>(ov::element::u16, ov::Shape{shape.back()});
-        auto zero_point = ov::op::v0::Constant::create(ov::element::u16, ov::Shape{}, {127});
-        auto shifted = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32),
-                                                              std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32));
-        auto gamma = std::make_shared<ov::op::v1::Multiply>(shifted, ov::op::v0::Constant::create(ov::element::f32, {}, {0.000855f}));
-
-        // ONNX LpNormalization(p=2) lowering with FLT_EPSILON, as the ONNX frontend produces it
-        auto power = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
-        auto sum = std::make_shared<ov::op::v1::ReduceSum>(power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
-        auto add_eps = std::make_shared<ov::op::v1::Add>(sum, ov::op::v0::Constant::create(ov::element::f32, {}, {1.1920928955078125e-07f}));
-        auto div = std::make_shared<ov::op::v1::Divide>(x, std::make_shared<ov::op::v0::Sqrt>(add_eps));
-        auto mul = std::make_shared<ov::op::v1::Multiply>(div, gamma);
-        function = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{input, weight}, "L2NormToRMSU16Gamma");
-    }
-
-    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
-        inputs.clear();
-        const auto& func_inputs = function->inputs();
-        inputs.insert({func_inputs[0].get_node_shared_ptr(),
-                       ov::test::utils::create_and_fill_tensor(func_inputs[0].get_element_type(),
-                                                               target_input_static_shapes[0],
-                                                               ov::test::utils::InputGenerateData(0, 1, 1000, 1))});
-        // Per-tensor u16 quantization of the gamma uses the full range: its largest element is 65535.
-        ov::Tensor weight(ov::element::u16, target_input_static_shapes[1]);
-        auto* weight_values = weight.data<uint16_t>();
-        for (size_t i = 0; i < weight.get_size(); ++i) {
-            weight_values[i] = static_cast<uint16_t>(20000 + 700 * i);
-        }
-        weight_values[weight.get_size() - 1] = 65535;
-        inputs.insert({func_inputs[1].get_node_shared_ptr(), weight});
-    }
-
-    void validate() override {
-        ov::test::SubgraphBaseStaticTest::validate();
-        std::shared_ptr<ov::Node> rms;
-        ASSERT_NO_FATAL_FAILURE(get_single_rms_layer(compiledModel, rms));
-        EXPECT_EQ(rms->get_input_element_type(0), ov::element::f16);
-    }
-};
-
-TEST_F(L2NormToRMSU16Gamma, smoke_Inference) {
-    run();
-}
 // q/k-norm-like L2 norm fed by a MatMul (not a residual Add), f16 inference: the norm runs as RMS in f16. If it is
-// left in FP32 (e.g. fused only after ConvertPrecision kept the L2-norm chain in FP32), the PSX latency gain is lost.
+// left in FP32 (e.g. fused only after ConvertPrecision kept the L2-norm chain in FP32), the f16 latency gain is lost.
 class L2NormToRMSNonResidualF16 : public ov::test::SubgraphBaseStaticTest {
 protected:
     void SetUp() override {
