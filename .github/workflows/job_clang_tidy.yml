@@ -149,7 +149,8 @@ jobs:
         run: |
           git_src=(git -c "safe.directory=${OPENVINO_REPO}" -C "${OPENVINO_REPO}")
           # Keep the compiler time macros stable across preparation and analysis.
-          printf 'SOURCE_DATE_EPOCH=%s\n' "$("${git_src[@]}" show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
+          source_epoch=$("${git_src[@]}" show -s --format=%ct HEAD)
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$source_epoch" >> "$GITHUB_ENV"
           if [[ "$PREPARE_ONLY" == true ]]; then
             exit 0
           fi
