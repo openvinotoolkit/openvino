@@ -4,9 +4,11 @@
 
 #include "openvino/core/model.hpp"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <unordered_set>
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_common.hpp"
@@ -2230,6 +2232,129 @@ TEST(model, clone_model) {
                         .enable(FunctionsComparator::CONST_VALUES);
     const auto res = fc.compare(model, cloned_model);
     EXPECT_TRUE(res.valid) << res.message;
+}
+
+namespace {
+std::vector<std::unordered_set<std::string>> result_names(const std::shared_ptr<ov::Model>& model) {
+    std::vector<std::unordered_set<std::string>> names;
+    for (const auto& result : model->get_results())
+        names.push_back(result->output(0).get_names());
+    return names;
+}
+
+// Mimics ICompiledModel, which builds compiled outputs from copies of the model Results.
+std::vector<std::unordered_set<std::string>> copied_result_names(const std::shared_ptr<ov::Model>& model) {
+    std::vector<std::unordered_set<std::string>> names;
+    for (const auto& result : model->get_results()) {
+        auto input = std::make_shared<Parameter>(result->get_input_element_type(0), result->get_input_partial_shape(0));
+        names.push_back(result->copy_with_new_inputs({input})->output(0).get_names());
+    }
+    return names;
+}
+}  // namespace
+
+// GGUF frontend: extensions add Parameter -> Result pass-throughs and Results sharing a tensor, and the model is
+// cloned several times during conversion and again by the plugin.
+TEST(model, clone_repeatedly_preserves_names_of_parameter_feeding_named_results) {
+    using testing::UnorderedElementsAre;
+    auto input = std::make_shared<Parameter>(ov::element::f32, ov::PartialShape{1});
+    input->output(0).set_names({"input"});
+    auto source = std::make_shared<ov::op::v1::Add>(input, input);
+    source->output(0).set_names({"source"});
+    auto logits = std::make_shared<Result>(source);
+    logits->output(0).set_names({"logits"});
+    auto hidden = std::make_shared<Result>(source);
+    hidden->output(0).set_names({"hidden"});
+    auto extension_input = std::make_shared<Parameter>(ov::element::f32, ov::PartialShape{1});
+    extension_input->output(0).set_names({"extension_input"});
+    auto extension_output = std::make_shared<Result>(extension_input);
+    extension_output->output(0).set_names({"extension_output"});
+    auto extension_copy = std::make_shared<Result>(extension_input);
+    extension_copy->output(0).set_names({"extension_copy"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{logits, hidden, extension_output, extension_copy},
+                                             ov::ParameterVector{input, extension_input});
+
+    const std::vector<std::unordered_set<std::string>> expected{{"logits"},
+                                                                {"hidden"},
+                                                                {"extension_output"},
+                                                                {"extension_copy"}};
+    auto cloned = model;
+    for (int i = 0; i < 3; ++i) {
+        SCOPED_TRACE(i);
+        cloned = cloned->clone();
+        EXPECT_NO_THROW(cloned->input("input"));
+        EXPECT_NO_THROW(cloned->input("extension_input"));
+        EXPECT_EQ(cloned->input("extension_input").get_node(), cloned->get_parameters()[1].get());
+        for (const auto& name : {"logits", "hidden", "extension_output", "extension_copy"})
+            EXPECT_NO_THROW(cloned->output(name)) << name;
+        EXPECT_THAT(cloned->input(0).get_names(), UnorderedElementsAre("input"));
+        EXPECT_THAT(cloned->input(1).get_names(),
+                    UnorderedElementsAre("extension_input", "extension_output", "extension_copy"));
+        EXPECT_THAT(cloned->get_results()[0]->input_value(0).get_names(),
+                    UnorderedElementsAre("source", "logits", "hidden"));
+        EXPECT_EQ(result_names(cloned), expected);
+        EXPECT_EQ(copied_result_names(cloned), expected);
+    }
+    EXPECT_THAT(input->output(0).get_names(), UnorderedElementsAre("input"));
+    EXPECT_THAT(extension_input->output(0).get_names(),
+                UnorderedElementsAre("extension_input", "extension_output", "extension_copy"));
+    EXPECT_THAT(source->output(0).get_names(), UnorderedElementsAre("source", "logits", "hidden"));
+    EXPECT_EQ(result_names(model), expected);
+}
+
+// CVS-201315: an IR from optimum-intel has producer tensor aliases besides the Result name; compiled outputs must
+// expose only the Result name, while the clone keeps the aliases on the producer.
+TEST(model, clone_keeps_producer_aliases_out_of_result_names) {
+    using testing::UnorderedElementsAre;
+    auto input = std::make_shared<Parameter>(ov::element::f32, ov::PartialShape{1});
+    input->output(0).set_names({"sample"});
+    auto source = std::make_shared<Relu>(input);
+    source->output(0).set_names({"parameters", "latent"});
+    auto latent = std::make_shared<Result>(source);
+    latent->output(0).set_names({"latent"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{latent}, ov::ParameterVector{input});
+
+    auto cloned = model;
+    for (int i = 0; i < 2; ++i) {
+        SCOPED_TRACE(i);
+        cloned = cloned->clone();
+        EXPECT_THAT(cloned->output(0).get_names(), UnorderedElementsAre("latent"));
+        EXPECT_THAT(cloned->get_results()[0]->input_value(0).get_names(), UnorderedElementsAre("parameters", "latent"));
+        EXPECT_THAT(cloned->input(0).get_names(), UnorderedElementsAre("sample"));
+        EXPECT_EQ(copied_result_names(cloned), (std::vector<std::unordered_set<std::string>>{{"latent"}}));
+    }
+    EXPECT_THAT(latent->output(0).get_names(), UnorderedElementsAre("latent"));
+    EXPECT_THAT(source->output(0).get_names(), UnorderedElementsAre("parameters", "latent"));
+}
+
+// CVS-143105: several Results reading the same tensor must each keep their own names after clone and compilation.
+TEST(model, clone_preserves_names_of_results_sharing_tensor) {
+    using testing::UnorderedElementsAre;
+    auto input = std::make_shared<Parameter>(ov::element::f32, ov::PartialShape{1});
+    input->output(0).set_names({"input"});
+    auto source = std::make_shared<Relu>(input);
+    auto first = std::make_shared<Result>(source);
+    first->output(0).set_names({"output_1", "output_1_alias"});
+    auto second = std::make_shared<Result>(source);
+    second->output(0).set_names({"output_2"});
+    auto third = std::make_shared<Result>(source);
+    third->output(0).set_names({"output_3"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{first, second, third}, ov::ParameterVector{input});
+
+    const std::vector<std::unordered_set<std::string>> expected{{"output_1", "output_1_alias"},
+                                                                {"output_2"},
+                                                                {"output_3"}};
+    auto cloned = model;
+    for (int i = 0; i < 2; ++i) {
+        SCOPED_TRACE(i);
+        cloned = cloned->clone();
+        EXPECT_EQ(result_names(cloned), expected);
+        EXPECT_EQ(copied_result_names(cloned), expected);
+        EXPECT_THAT(cloned->get_results()[0]->input_value(0).get_names(),
+                    UnorderedElementsAre("output_1", "output_1_alias", "output_2", "output_3"));
+        EXPECT_THAT(cloned->input(0).get_names(), UnorderedElementsAre("input"));
+    }
+    EXPECT_EQ(result_names(model), expected);
 }
 
 TEST(model, set_meta_information) {
