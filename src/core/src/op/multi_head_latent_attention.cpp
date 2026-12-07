@@ -78,6 +78,16 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
     NODE_VALIDATION_CHECK(this,
                           element::Type::merge(kv_type, kv_type, get_input_element_type(port(Inputs::KEY))),
                           "`key` element type must match `query`");
+    // The merged type can still be dynamic here, so every later merge re-checks the whitelist.
+    const auto check_data_type = [&] {
+        NODE_VALIDATION_CHECK(
+            this,
+            kv_type.is_dynamic() || kv_type == element::f32 || kv_type == element::f16 || kv_type == element::bf16,
+            "Element type of `query`, `key` and `past_kv` must be f32, f16 or bf16; got ",
+            kv_type,
+            ".");
+    };
+    check_data_type();
 
     check_rank(Inputs::QUERY, {3}, "query");
     check_rank(Inputs::KEY, {3}, "key");
@@ -136,6 +146,7 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
         NODE_VALIDATION_CHECK(this,
                               element::Type::merge(kv_type, kv_type, get_input_element_type(port(Inputs::PAST_KV))),
                               "`past_kv` element type must match `query`");
+        check_data_type();
         const auto& past_ps = get_input_partial_shape(port(Inputs::PAST_KV));
         past_len = Dimension::dynamic();
         if (past_ps.rank().is_static()) {
@@ -180,7 +191,7 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
     }
 
     const auto out_hidden = Dimension(m_config.num_heads * m_config.v_head_size);
-    set_output_type(0, q_type, PartialShape{batch, seq_len, out_hidden});
+    set_output_type(0, kv_type, PartialShape{batch, seq_len, out_hidden});
     set_output_type(1, kv_type, PartialShape{batch, 1, present_len, head_size});
 }
 

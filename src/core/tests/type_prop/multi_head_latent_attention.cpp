@@ -152,6 +152,20 @@ TEST(type_prop, mla_invalid_query_type) {
         HasSubstr("must be f32, f16 or bf16"));
 }
 
+TEST(type_prop, mla_dynamic_query_type_rejects_integer_key_or_past) {
+    auto args = make_args({1, 2, N * D}, {1, 2, D}, no_past(), total_param());
+    args[0] = std::make_shared<Parameter>(element::dynamic, PartialShape{1, 2, N * D});
+    args[1] = std::make_shared<Parameter>(element::i32, PartialShape{1, 2, D});
+    OV_EXPECT_THROW(std::ignore = make_mla(args), NodeValidationFailure, HasSubstr("must be f32, f16 or bf16"));
+
+    args[1] = std::make_shared<Parameter>(element::dynamic, PartialShape{1, 2, D});
+    args[2] = std::make_shared<Parameter>(element::i32, PartialShape{1, 1, 4, D});
+    OV_EXPECT_THROW(std::ignore = make_mla(args), NodeValidationFailure, HasSubstr("must be f32, f16 or bf16"));
+
+    args[2] = std::make_shared<Parameter>(element::f16, PartialShape{1, 1, 4, D});
+    EXPECT_EQ(make_mla(args)->get_output_element_type(0), element::f16);
+}
+
 TEST(type_prop, mla_invalid_seqlens_type) {
     auto args = make_args({1, 2, N * D}, {1, 2, D}, no_past(), total_param());
     args[3] = std::make_shared<Parameter>(element::f32, PartialShape{1});
