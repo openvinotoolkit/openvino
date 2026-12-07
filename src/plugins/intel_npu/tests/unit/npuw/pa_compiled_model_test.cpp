@@ -288,6 +288,7 @@ TEST(PAVariantModel, RefusesTokensUnsqueezedFirst) {
     const auto pa_model = make_pipeline_pa_model();
     for (const auto& unsqueeze : pa_model->input("input_ids").get_target_inputs()) {
         unsqueeze.get_node()->input(1).replace_source_output(ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
+        unsqueeze.get_node()->validate_and_infer_types();
     }
     EXPECT_THROW(PACompiledModel::prepare_variant_model(pa_model), ov::Exception);
 }
