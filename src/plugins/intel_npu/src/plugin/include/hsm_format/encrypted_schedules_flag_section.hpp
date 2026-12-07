@@ -44,7 +44,7 @@ public:
     static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
 private:
-    bool m_flag;
+    uint8_t m_flag;
 
     Logger m_logger;
 };

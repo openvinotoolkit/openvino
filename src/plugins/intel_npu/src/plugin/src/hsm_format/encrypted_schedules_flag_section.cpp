@@ -4,6 +4,15 @@
 
 #include "hsm_format/encrypted_schedules_flag_section.hpp"
 
+#include <inttypes.h>
+
+namespace {
+
+constexpr uint8_t FLAG_TRUE_VALUE = 1;
+constexpr uint8_t FLAG_FALSE_VALUE = 0;
+
+}  // namespace
+
 namespace intel_npu {
 
 EncryptedSchedulesFlagSection::EncryptedSchedulesFlagSection(const bool applied_encryption)
@@ -41,7 +50,7 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG),
                     "Logic error: the decoder received a section of the wrong type");
 
-    bool flag;
+    uint8_t flag;
     if (section.tag().is_pointer()) {
         logger.warning("Malformed section tag: the received tag has pointer type instead of inline");
         return std::nullopt;
@@ -59,6 +68,11 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
         return std::nullopt;
     }
     logger.debug("Read the encryption flag %d", flag);
+
+    if (flag != FLAG_TRUE_VALUE && flag != FLAG_FALSE_VALUE) {
+        logger.warning("Invalid encryption flag value read while decoding the section. Value: %" PRIu8, flag);
+        return std::nullopt;
+    }
 
     return std::make_shared<EncryptedSchedulesFlagSection>(flag);
 };
