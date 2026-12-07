@@ -5,6 +5,7 @@
 #include "activation.hpp"
 #include "gtest/gtest.h"
 #include "internal_properties.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "common_test_utils/node_builders/activation.hpp"
 #include "shared_test_classes/single_op/activation.hpp"
@@ -201,6 +202,30 @@ void ActivationLayerCPUTest::SetUp() {
     if (netPrecision == ov::element::bf16 && outPrecision == ov::element::f32) {
         abs_threshold = 6e-2;
     }
+    if ((activationType == utils::ActivationTypes::Cos || activationType == utils::ActivationTypes::Sin) &&
+        (netPrecision == ov::element::f16 || netPrecision == ov::element::bf16) &&
+        inPrecision == netPrecision && outPrecision == ov::element::f32) {
+        // FP32 inference must still round the Math output before the final conversion to f32.
+        checkMathRounding = true;
+        configuration[ov::hint::inference_precision.name()] = ov::element::f32;
+        abs_threshold = 0;
+        rel_threshold = 0;
+    }
+}
+
+std::vector<ov::Tensor> ActivationLayerCPUTest::calculate_refs() {
+    auto outputs = SubgraphBaseTest::calculate_refs();
+    if (checkMathRounding) {
+        // The shared reference promotes f16/bf16 to f32; restore the model's output rounding explicitly.
+        for (auto& output : outputs) {
+            auto* data = output.data<float>();
+            for (size_t i = 0; i < output.get_size(); ++i) {
+                data[i] = netPrecision == ov::element::f16 ? static_cast<float>(ov::float16(data[i]))
+                                                          : static_cast<float>(ov::bfloat16(data[i]));
+            }
+        }
+    }
+    return outputs;
 }
 
 std::string ActivationLayerCPUTest::getPrimitiveType(const utils::ActivationTypes& activation_type,

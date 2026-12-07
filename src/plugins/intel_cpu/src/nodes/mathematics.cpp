@@ -14,6 +14,7 @@
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <shape_inference/shape_inference_pass_through.hpp>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "cpu_types.h"
@@ -50,6 +51,7 @@
 #include "openvino/op/sinh.hpp"
 #include "openvino/op/softplus.hpp"
 #include "openvino/op/tan.hpp"
+#include "transformations/rt_info/original_precision_attribute.hpp"
 #include "utils/general_utils.h"
 
 namespace ov::intel_cpu::node {
@@ -85,6 +87,10 @@ Math::Math(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& contex
     }
 
     getInitializers()[op->get_type_info()](op, *this);
+    outputPrec = ov::get_original_precision(op);
+    if (outputPrec == ov::element::dynamic) {
+        outputPrec = getOriginalOutputPrecisionAtPort(0);
+    }
 }
 
 void Math::initSupportedPrimitiveDescriptors() {
@@ -99,7 +105,6 @@ void Math::initSupportedPrimitiveDescriptors() {
     }
 
     // Keep f32 computation but round each Math result to the model's floating-point output type.
-    outputPrec = getOriginalOutputPrecisionAtPort(0);
     if (none_of(outputPrec,
                 ov::element::f16,
                 ov::element::bf16,
@@ -135,20 +140,9 @@ void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
     case ov::element::f8e5m2:
         executeImpl(src_data, getDstDataAtPortAs<ov::float8_e5m2>(0), dataSize);
         break;
-    case ov::element::f4e2m1: {
-        // Two f4 values share one byte; compute first, then pack complete bytes in parallel.
-        std::vector<float> values(dataSize);
-        executeImpl(src_data, values.data(), dataSize);
-        auto* dst_data = static_cast<uint8_t*>(getDstDataAtPort(0));
-        const auto& cpu_parallel = context->getCpuParallel();
-        cpu_parallel->parallel_for((dataSize + 1) / 2, [&](size_t i) {
-            const auto low = static_cast<ov::float4_e2m1>(values[2 * i]).to_bits();
-            const auto high =
-                2 * i + 1 < dataSize ? static_cast<ov::float4_e2m1>(values[2 * i + 1]).to_bits() : uint8_t{0};
-            dst_data[i] = static_cast<uint8_t>(low | static_cast<uint8_t>(high << 4));
-        });
+    case ov::element::f4e2m1:
+        executeImpl(src_data, getDstDataAtPortAs<ov::float4_e2m1>(0), dataSize);
         break;
-    }
     default:
         CPU_NODE_THROW("Unsupported Math output precision: ", outputPrec);
     }
@@ -157,92 +151,116 @@ void Math::execute([[maybe_unused]] const dnnl::stream& strm) {
 template <typename OutputType>
 void Math::executeImpl(const float* src_data, OutputType* dst_data, size_t dataSize) {
     const auto& cpu_parallel = context->getCpuParallel();
+    auto parallel_for = [&](const auto& body) {
+        if constexpr (std::is_same_v<OutputType, ov::float4_e2m1>) {
+            // Each worker computes and packs both nibbles of its byte without a temporary buffer or shared writes.
+            cpu_parallel->parallel_for((dataSize + 1) / 2, [&](size_t i) {
+                body(2 * i);
+                if (2 * i + 1 < dataSize) {
+                    body(2 * i + 1);
+                }
+            });
+        } else {
+            cpu_parallel->parallel_for(dataSize, body);
+        }
+    };
     auto store = [&](size_t i, float result) {
-        dst_data[i] = static_cast<OutputType>(result);
+        if constexpr (std::is_same_v<OutputType, ov::float4_e2m1>) {
+            auto* packed_data = reinterpret_cast<uint8_t*>(dst_data);
+            const auto bits = static_cast<ov::float4_e2m1>(result).to_bits();
+            if (i % 2 == 0) {
+                // Clear the high nibble as well, including the padding nibble of an odd-sized output.
+                packed_data[i / 2] = bits;
+            } else {
+                packed_data[i / 2] |= static_cast<uint8_t>(bits << 4);
+            }
+        } else {
+            dst_data[i] = static_cast<OutputType>(result);
+        }
     };
     switch (getAlgorithm()) {
     case Algorithm::MathAbs:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, (std::abs)(src_data[i]));
         });
         break;
     case Algorithm::MathAcos:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, acosf(src_data[i]));
         });
         break;
     case Algorithm::MathAcosh:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, acoshf(src_data[i]));
         });
         break;
     case Algorithm::MathAsin:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, asinf(src_data[i]));
         });
         break;
     case Algorithm::MathAsinh:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, asinhf(src_data[i]));
         });
         break;
     case Algorithm::MathAtan:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, atanf(src_data[i]));
         });
         break;
     case Algorithm::MathAtanh:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, atanhf(src_data[i]));
         });
         break;
     case Algorithm::MathCeiling:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, ceilf(src_data[i]));
         });
         break;
     case Algorithm::MathCos:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, cosf(src_data[i]));
         });
         break;
     case Algorithm::MathCosh:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, coshf(src_data[i]));
         });
         break;
     case Algorithm::MathFloor:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, floorf(src_data[i]));
         });
         break;
     case Algorithm::MathHardSigmoid:
         alpha = (alpha == 0.0F) ? 0.2F : alpha;
         beta = (beta == 0.0F) ? 0.5F : beta;
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, (std::max)(0.F, (std::min)(1.F, alpha * src_data[i] + beta)));
         });
         break;
     case Algorithm::MathNegative:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, -src_data[i]);
         });
         break;
     case Algorithm::MathReciprocal:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, 1.0F / src_data[i]);
         });
         break;
     case Algorithm::MathSelu:
         alpha = (alpha == 0.0F) ? 1.67326F : alpha;
         gamma = (gamma == 0.0F) ? 1.0507F : gamma;
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             float x = src_data[i];
             store(i, (x > 0.0F) ? (gamma * x) : (gamma * alpha * (std::exp(x) - 1.0F)));
         });
         break;
     case Algorithm::MathSign:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             if (src_data[i] > 0.0F) {
                 store(i, 1.0F);
             } else if (src_data[i] < 0.0F) {
@@ -255,28 +273,28 @@ void Math::executeImpl(const float* src_data, OutputType* dst_data, size_t dataS
         });
         break;
     case Algorithm::MathSin:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, sinf(src_data[i]));
         });
         break;
     case Algorithm::MathSinh:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, sinhf(src_data[i]));
         });
         break;
     case Algorithm::MathSoftPlus:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, logf(expf(src_data[i]) + 1));
         });
         break;
     case Algorithm::MathSoftsign:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             float x = src_data[i];
             store(i, x / (1.F + (std::abs)(x)));
         });
         break;
     case Algorithm::MathTan:
-        cpu_parallel->parallel_for(dataSize, [&](size_t i) {
+        parallel_for([&](size_t i) {
             store(i, tanf(src_data[i]));
         });
         break;
