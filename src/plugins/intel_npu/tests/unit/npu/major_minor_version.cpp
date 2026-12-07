@@ -41,6 +41,14 @@ TEST_F(MajorMinorVersionTest, ComparisonOperators) {
     ASSERT_FALSE(version2 == version1);
     ASSERT_FALSE(version2 == version3);
     ASSERT_FALSE(version2 == version4);
+    ASSERT_TRUE(version3 == version3);
+    ASSERT_FALSE(version3 == version1);
+    ASSERT_FALSE(version3 == version2);
+    ASSERT_FALSE(version3 == version4);
+    ASSERT_TRUE(version4 == version4);
+    ASSERT_FALSE(version4 == version1);
+    ASSERT_FALSE(version4 == version2);
+    ASSERT_FALSE(version4 == version3);
 
     ASSERT_FALSE(version1 != version1);
     ASSERT_TRUE(version1 != version2);
@@ -50,6 +58,14 @@ TEST_F(MajorMinorVersionTest, ComparisonOperators) {
     ASSERT_TRUE(version2 != version1);
     ASSERT_TRUE(version2 != version3);
     ASSERT_TRUE(version2 != version4);
+    ASSERT_FALSE(version3 != version3);
+    ASSERT_TRUE(version3 != version1);
+    ASSERT_TRUE(version3 != version2);
+    ASSERT_TRUE(version3 != version4);
+    ASSERT_FALSE(version4 != version4);
+    ASSERT_TRUE(version4 != version1);
+    ASSERT_TRUE(version4 != version2);
+    ASSERT_TRUE(version4 != version3);
 
     ASSERT_FALSE(version1 > version1);
     ASSERT_FALSE(version1 > version2);
@@ -69,24 +85,6 @@ TEST_F(MajorMinorVersionTest, ComparisonOperators) {
     ASSERT_TRUE(version1 <= version3);
     ASSERT_TRUE(version1 <= version4);
 
-    ASSERT_TRUE(version4 > version1);
-    ASSERT_TRUE(version4 > version2);
-    ASSERT_TRUE(version4 > version3);
-    ASSERT_FALSE(version4 > version4);
-    ASSERT_TRUE(version4 >= version1);
-    ASSERT_TRUE(version4 >= version2);
-    ASSERT_TRUE(version4 >= version3);
-    ASSERT_TRUE(version4 >= version4);
-
-    ASSERT_FALSE(version4 < version1);
-    ASSERT_FALSE(version4 < version2);
-    ASSERT_FALSE(version4 < version3);
-    ASSERT_FALSE(version4 < version4);
-    ASSERT_FALSE(version4 <= version1);
-    ASSERT_FALSE(version4 <= version2);
-    ASSERT_FALSE(version4 <= version3);
-    ASSERT_TRUE(version4 <= version4);
-
     ASSERT_TRUE(version2 > version1);
     ASSERT_FALSE(version2 > version2);
     ASSERT_TRUE(version2 > version3);
@@ -104,6 +102,42 @@ TEST_F(MajorMinorVersionTest, ComparisonOperators) {
     ASSERT_TRUE(version2 <= version2);
     ASSERT_FALSE(version2 <= version3);
     ASSERT_TRUE(version2 <= version4);
+
+    ASSERT_TRUE(version3 > version1);
+    ASSERT_FALSE(version3 > version2);
+    ASSERT_FALSE(version3 > version3);
+    ASSERT_FALSE(version3 > version4);
+    ASSERT_TRUE(version3 >= version1);
+    ASSERT_FALSE(version3 >= version2);
+    ASSERT_TRUE(version3 >= version3);
+    ASSERT_FALSE(version3 >= version4);
+
+    ASSERT_FALSE(version3 < version1);
+    ASSERT_TRUE(version3 < version2);
+    ASSERT_FALSE(version3 < version3);
+    ASSERT_TRUE(version3 < version4);
+    ASSERT_FALSE(version3 <= version1);
+    ASSERT_TRUE(version3 <= version2);
+    ASSERT_TRUE(version3 <= version3);
+    ASSERT_TRUE(version3 <= version4);
+
+    ASSERT_TRUE(version4 > version1);
+    ASSERT_TRUE(version4 > version2);
+    ASSERT_TRUE(version4 > version3);
+    ASSERT_FALSE(version4 > version4);
+    ASSERT_TRUE(version4 >= version1);
+    ASSERT_TRUE(version4 >= version2);
+    ASSERT_TRUE(version4 >= version3);
+    ASSERT_TRUE(version4 >= version4);
+
+    ASSERT_FALSE(version4 < version1);
+    ASSERT_FALSE(version4 < version2);
+    ASSERT_FALSE(version4 < version3);
+    ASSERT_FALSE(version4 < version4);
+    ASSERT_FALSE(version4 <= version1);
+    ASSERT_FALSE(version4 <= version2);
+    ASSERT_FALSE(version4 <= version3);
+    ASSERT_TRUE(version4 <= version4);
 }
 
 TEST_F(MajorMinorVersionTest, ToString) {

@@ -22,17 +22,9 @@ public:
 
     uint16_t get_minor() const;
 
-    bool operator==(const MajorMinorVersion& other) const;
-
-    bool operator!=(const MajorMinorVersion& other) const;
-
-    bool operator>(const MajorMinorVersion& other) const;
-
-    bool operator>=(const MajorMinorVersion& other) const;
-
-    bool operator<(const MajorMinorVersion& other) const;
-
-    bool operator<=(const MajorMinorVersion& other) const;
+    // clang-format off
+    auto operator<=>(const MajorMinorVersion& other) const = default;
+    // clang-format on
 
     std::string to_string() const;
 

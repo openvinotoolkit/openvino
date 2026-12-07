@@ -26,30 +26,6 @@ uint16_t MajorMinorVersion::get_minor() const {
     return m_minor;
 }
 
-bool MajorMinorVersion::operator==(const MajorMinorVersion& other) const {
-    return m_major == other.get_major() && m_minor == other.get_minor();
-}
-
-bool MajorMinorVersion::operator!=(const MajorMinorVersion& other) const {
-    return !(*this == other);
-}
-
-bool MajorMinorVersion::operator>(const MajorMinorVersion& other) const {
-    return m_major > other.get_major() || (m_major == other.get_major() && m_minor > other.get_minor());
-}
-
-bool MajorMinorVersion::operator>=(const MajorMinorVersion& other) const {
-    return m_major > other.get_major() || (m_major == other.get_major() && m_minor >= other.get_minor());
-}
-
-bool MajorMinorVersion::operator<(const MajorMinorVersion& other) const {
-    return !(*this >= other);
-}
-
-bool MajorMinorVersion::operator<=(const MajorMinorVersion& other) const {
-    return !(*this > other);
-}
-
 std::string MajorMinorVersion::to_string() const {
     return std::to_string(m_major) + VERSION_SEPARATOR + std::to_string(m_minor);
 }
