@@ -1825,6 +1825,61 @@ TEST_P(fc_int8_activation_4d, full_tensor_slope_padded_peer_stays_out_of_place) 
     }
 }
 
+// A slope that is also a concat input keeps the concat out of place
+TEST_P(fc_int8_activation_4d, full_tensor_slope_concat_input_stays_out_of_place) {
+    auto p = GetParam();
+    const auto& out = p.out_shape;
+    const layout slope_layout{out, p.default_type, p.default_format};
+    add_fc(p, false);
+    create_topologies(input_layout("slope_src", slope_layout),
+                      input_layout("other_src", slope_layout),
+                      activation("slope", input_info("slope_src"), activation_func::abs),
+                      activation("other", input_info("other_src"), activation_func::abs),
+                      concatenation("concat", {input_info("slope"), input_info("other")}, 1),
+                      reorder("concat_out", input_info("concat"), p.default_format, data_types::f32),
+                      activation("activation", input_info("fc_prim"), "slope", activation_func::relu_negative_slope));
+    add_output(p, "activation");
+    force_ocl_fc();
+    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+
+    network network_fused(engine, topology_fused, cfg_fused);
+    network network_not_fused(engine, topology_non_fused, cfg_not_fused);
+    auto input_prim = get_mem(get_input_layout(p));
+    auto slope_prim = get_mem(slope_layout, 0, 1);
+    auto other_prim = get_mem(slope_layout, 0, 1);
+    for (auto* net : {&network_fused, &network_not_fused}) {
+        net->set_input_data("input", input_prim);
+        net->set_input_data("slope_src", slope_prim);
+        net->set_input_data("other_src", other_prim);
+    }
+
+    auto outputs_ref = network_not_fused.execute();
+    auto outputs_fused = network_fused.execute();
+
+    program_node* fc_node = nullptr;
+    program_node* concat_node = nullptr;
+    for (auto& n : network_fused.get_program()->get_processing_order()) {
+        if (n->is_type<fully_connected>())
+            fc_node = n;
+        else if (n->is_type<concatenation>())
+            concat_node = n;
+    }
+    ASSERT_NE(fc_node, nullptr) << "no fully_connected node left in the fused graph";
+    ASSERT_NE(concat_node, nullptr) << "no concatenation node left in the fused graph";
+    ASSERT_FALSE(fc_node->get_fused_primitives().empty()) << "the FC lost its fused activation";
+    ASSERT_FALSE(concat_node->can_be_optimized()) << "the concat was made in place, so the FC would read a padded fused op peer";
+
+    const size_t out_count = ov::shape_size(out.to_shape());
+    auto val_ref = get_output_values_to_float(network_not_fused, outputs_ref.at("reorder_bfyx"), out_count);
+    auto val_opt = get_output_values_to_float(network_fused, outputs_fused.at("reorder_bfyx"), out_count);
+    ASSERT_EQ(val_ref.size(), out_count);
+    ASSERT_EQ(val_opt.size(), out_count);
+    for (size_t i = 0; i < out_count; i++) {
+        ASSERT_NEAR(val_ref[i], val_opt[i], std::max(tolerance, std::fabs(val_ref[i]) * 2e-3f)) << "i = " << i;
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_int8_activation_4d, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
     fully_connected_test_params{ CASE_FC_I8S8_4D_1, 2, 3 },
     fully_connected_test_params{ CASE_FC_I8S8_4D_2, 2, 3 },

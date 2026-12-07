@@ -40,9 +40,34 @@
 #include <algorithm>
 #include <utility>
 #include <list>
+#include <optional>
 #include <vector>
 
 using namespace cldnn;
+
+namespace {
+// False if @p node with @p candidate_layout can't be read as a fused op peer by an FC user on its 2D view
+bool fc_users_keep_fused_peers_readable(const program_node& node, const layout& candidate_layout) {
+    for (const auto* user : node.get_users()) {
+        if (!user->is_type<fully_connected>()) {
+            continue;
+        }
+        const auto& fc = user->as<fully_connected>();
+        const auto padded_peer = [&node, &candidate_layout, &fc](size_t dep_idx) -> std::optional<layout> {
+            if (&node != &fc.get_dependency(dep_idx)) {
+                return std::nullopt;
+            }
+            return candidate_layout;
+        };
+        if (!fully_connected_inst::fused_peers_stay_readable_in_2d(fc, padded_peer)) {
+            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id()
+                                   << " stays out of place: its padding can't be described in the 2D fused op view of FC " << fc.id() << std::endl;
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
 
 namespace cldnn {
 bool concat_noop_optimization::match(concatenation_node& node) {
@@ -172,6 +197,16 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
         // TODO: Investigate if this condition is needed
         if (pred.first->get_users().size() > 2) {
             return false;
+        }
+        // In-place concat pads the predecessor along the axis. Any non-zero pad is unreadable on the FC 2D view, so 1 stands for it.
+        {
+            auto padded_pred_layout = pred.first->get_output_layout(false, static_cast<size_t>(pred.second));
+            std::vector<ov::Dimension::value_type> upper_pad(padded_pred_layout.get_rank(), 0);
+            upper_pad[concat_axis_index] = 1;
+            padded_pred_layout.data_padding = padding(std::vector<ov::Dimension::value_type>(upper_pad.size(), 0), upper_pad);
+            if (!fc_users_keep_fused_peers_readable(*pred.first, padded_pred_layout)) {
+                return false;
+            }
         }
 
        // Check that input isn't optimized out concatenation along different axis.
@@ -483,27 +518,7 @@ bool crop_in_place_optimization::can_crop_be_optimized_simple_data_format(const 
 }
 
 bool crop_in_place_optimization::keeps_fc_fused_peers_readable(const crop_node& node, const layout& candidate_crop_layout) {
-    for (const auto* user : node.get_users()) {
-        if (!user->is_type<fully_connected>()) {
-            continue;
-        }
-        const auto& fc = user->as<fully_connected>();
-        const auto padded_peer = [&node, &candidate_crop_layout, &fc](size_t dep_idx) -> std::optional<layout> {
-            // get_dependency() hands out a non-const reference even from a const node, so compare against the const base
-            // pointer explicitly instead of relying on pointer identity of different cv-qualified types.
-            if (static_cast<const program_node*>(&node) != &fc.get_dependency(dep_idx)) {
-                return std::nullopt;
-            }
-            return candidate_crop_layout;
-        };
-        if (!fully_connected_inst::fused_peers_stay_readable_in_2d(fc, padded_peer)) {
-            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id()
-                                   << " stays out of place: its padding can't be described in the 2D fused op view of FC "
-                                   << fc.id() << std::endl;
-            return false;
-        }
-    }
-    return true;
+    return fc_users_keep_fused_peers_readable(node, candidate_crop_layout);
 }
 
 static bool can_read_value_be_optimize(const read_value_node& node) {
