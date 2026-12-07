@@ -3,8 +3,8 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
-// Common base of the NVIDIA compatibility prelude: extension pragmas, feature macros and the work-item id helpers the
-// later compat_*.cl files share; code used by a single feature belongs in that feature's file.
+// Common base of the NVIDIA compatibility prelude: extension pragmas and feature macros the later compat_*.cl files
+// share; code used by a single feature belongs in that feature's file.
 //
 // kernels_cache.cpp puts the prelude ahead of the batch headers, in the order of nvidia_prelude_names:
 //     nvidia/compat_common.cl   this file
@@ -32,29 +32,8 @@
 // are replaced before the PTX runs: %envreg0-8 by sycl_kernel_builder.cpp, and %envreg9, the work dimension, by 3 in
 // sycl_ptx_kernel.cpp, which runs a kernel calling get_work_dim() with three-dimensional NDRanges only. When CUDA's
 // launch limits make sycl_ptx_kernel.cpp move a dimension to another axis, it renames %tid / %ntid / %ctaid / %nctaid
-// in the PTX, which the built-ins and the helpers below follow alike. OpenVINO always launches with a zero global
-// offset. NVVM forms get_global_size() and get_global_linear_id() in 32 bits, so they are wrong for a dimension of 2^31
-// work-items or more.
-//
-// The asm is not volatile, here and for ov_nv_laneid in compat_wg.cl: these registers do not change while a work-item
-// runs, so repeated reads may be folded. Kernels whose SLM accesses are not synchronised can change behaviour with it.
-static inline uint ov_nv_hw_tid_x(void)  { uint v; __asm__("mov.u32 %0, %%tid.x;"  : "=r"(v)); return v; }
-static inline uint ov_nv_hw_tid_y(void)  { uint v; __asm__("mov.u32 %0, %%tid.y;"  : "=r"(v)); return v; }
-static inline uint ov_nv_hw_tid_z(void)  { uint v; __asm__("mov.u32 %0, %%tid.z;"  : "=r"(v)); return v; }
-static inline uint ov_nv_hw_ntid_x(void) { uint v; __asm__("mov.u32 %0, %%ntid.x;" : "=r"(v)); return v; }
-static inline uint ov_nv_hw_ntid_y(void) { uint v; __asm__("mov.u32 %0, %%ntid.y;" : "=r"(v)); return v; }
-static inline uint ov_nv_hw_ntid_z(void) { uint v; __asm__("mov.u32 %0, %%ntid.z;" : "=r"(v)); return v; }
-
-// Linear id of the work-item inside its work-group, dim 0 fastest, as get_local_linear_id() gives it. compat_wg.cl
-// also takes it as the hardware thread order, which groups the work-items into warps: the only block axis exchange
-// sycl_ptx_kernel.cpp makes, of dimensions 1 and 2 when dimension 1 holds one work-item, keeps that order.
-static inline uint ov_nv_get_linear_tid(void){
-    return ov_nv_hw_tid_x() + ov_nv_hw_ntid_x() * (ov_nv_hw_tid_y() + ov_nv_hw_ntid_y() * ov_nv_hw_tid_z());
-}
-
-// Number of work-items in the work-group.
-static inline uint ov_nv_get_total_threads(void){
-    return ov_nv_hw_ntid_x() * ov_nv_hw_ntid_y() * ov_nv_hw_ntid_z();
-}
+// in the PTX, which the built-ins follow. OpenVINO always launches with a zero global offset. NVVM forms
+// get_global_size() and get_global_linear_id() in 32 bits, so they are wrong for a dimension of 2^31 work-items or
+// more.
 
 #endif // __NV_CL_C_VERSION

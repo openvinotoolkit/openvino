@@ -18,16 +18,30 @@
 // call ends with a barrier, so consecutive calls can reuse the shared buffer.
 //
 // Depends on:
-//     nvidia/compat_common.cl   ov_nv_get_linear_tid / ov_nv_get_total_threads (work-item ids)
+//     nvidia/compat_common.cl   cl_khr_fp16 (the half overloads)
 
 #ifdef __NV_CL_C_VERSION
 
-// %laneid does not change while a work-item runs, so like the work-item ids in compat_common.cl this asm is not
-// volatile and repeated reads may be folded.
+// %laneid does not change while a work-item runs, so this asm is not volatile and repeated reads may be folded.
 static inline uint ov_nv_laneid(void){
     uint lane;
     __asm__("mov.u32 %0, %%laneid;" : "=r"(lane));
     return lane;
+}
+
+// Linear id of the work-item inside its work-group, dim 0 fastest, and the number of work-items in it. The collectives
+// also take the linear id as the hardware thread order that groups the work-items into warps for %laneid and
+// shfl.sync: CUDA numbers the threads x fastest, and the only block axis exchange sycl_ptx_kernel.cpp makes, of
+// dimensions 1 and 2 when dimension 1 holds one work-item, keeps that order. They are formed from get_local_id and
+// get_local_size rather than get_local_linear_id(), which NVVM forms from %envreg9, the work dimension:
+// sycl_ptx_kernel.cpp runs a kernel that reads it with three-dimensional NDRanges only.
+static inline uint ov_nv_get_linear_tid(void){
+    return (uint)get_local_id(0) +
+           (uint)get_local_size(0) * ((uint)get_local_id(1) + (uint)get_local_size(1) * (uint)get_local_id(2));
+}
+
+static inline uint ov_nv_get_total_threads(void){
+    return (uint)get_local_size(0) * (uint)get_local_size(1) * (uint)get_local_size(2);
 }
 
 // sycl_device.cpp keeps this buffer out of max_local_mem_size (nvidia_reserved_local_mem_size): update both together.
