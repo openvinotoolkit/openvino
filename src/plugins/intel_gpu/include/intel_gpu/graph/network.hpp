@@ -186,6 +186,10 @@ public:
     bool is_internal() const { return _internal; }
     bool is_primary_stream() const { return _is_primary_stream; }
     bool is_dynamic() const { return _is_dynamic; }
+    /// @brief True if primitives whose inputs did not change since their previous fully prepared execution may skip
+    /// prepare_primitive() and reuse their shapes, implementation, memory and kernel arguments (see
+    /// primitive_inst::can_skip_prepare()). Valid during execute_impl().
+    bool is_skip_prepare_enabled() const { return _skip_prepare_enabled; }
     size_t get_weights_cache_capacity() const { return _weights_cache_capacity; }
     bool contains_state(const std::string& variable_id);
     memory& get_output_remote_memory(const primitive_id& id) const;
@@ -254,6 +258,8 @@ private:
     bool _internal;
     bool _is_primary_stream;
     bool _is_dynamic = false;
+    bool _skip_prepare_enabled = false;
+    uint64_t _skip_prepare_stats_iter = 0;
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;

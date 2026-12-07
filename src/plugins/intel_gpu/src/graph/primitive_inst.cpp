@@ -2588,6 +2588,8 @@ static bool has_non_constant_weights(const program_node& node) {
 void primitive_inst::prepare_primitive() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::prepare"));
     const auto& primitive_id = id();
+    // Early returns below (skipped execution, unfused subgraph, invalid input) leave a state that must be prepared again
+    _skip_prepare_ready = false;
     if (!_has_valid_input) {
         // For unfused network with dynamic_quantization, we may have empty/unused input
         GPU_DEBUG_TRACE_DETAIL << primitive_id << " does not have valid input. do nothing" << std::endl;
@@ -2825,6 +2827,174 @@ void primitive_inst::prepare_primitive() {
     if (get_node().is_in_shape_of_subgraph() && can_be_optimized() && _impl_params->dep_events.size() > 1 && out_of_order_queue) {
         auto grouped_ev = get_network().get_stream().group_events(_impl_params->dep_events);
         _impl_params->dep_events = {grouped_ev};
+    }
+
+    update_skip_prepare_state();
+}
+
+bool primitive_inst::skip_prepare_allowed() {
+    if (_skip_prepare_allowed >= 0) {
+        return _skip_prepare_allowed == 1;
+    }
+    const auto allowed = [this]() {
+        if (_node == nullptr || is_input() || is_output() || has_inner_networks() || _use_shared_kernels) {
+            return false;
+        }
+        const auto& node = get_node();
+        // Mutable inputs: input_layout (memory changes are flagged by network::set_input_data()) and read_value (by
+        // set_output_memory() from its variable) are fine, mutable_data is not tracked
+        const std::function<bool(const program_node&)> reads_mutable_data = [&reads_mutable_data](const program_node& n) {
+            return std::any_of(n.get_dependencies().begin(), n.get_dependencies().end(), [&](const auto& dep) {
+                return dep.first->template is_type<mutable_data>() || (dep.first->can_be_optimized() && reads_mutable_data(*dep.first));
+            });
+        };
+        if (has_mutable_input() && reads_mutable_data(node)) {
+            return false;
+        }
+        // shape_of subgraphs have their own skip logic and run on host; the other types keep per-iteration state on
+        // host (variables, KV cache, paged attention, LoRA adapters) or set up memory of other primitives
+        if (node.is_in_shape_of_subgraph() || node.is_type<input_layout>() || node.is_type<data>() || node.is_type<mutable_data>() ||
+            node.is_type<read_value>() || node.is_type<assign>() || node.is_type<kv_cache>() || node.is_type<stateless_kv>() ||
+            node.is_type<paged_attention>() || node.is_type<shape_of>() || node.is_type<lora>() || node.is_type<condition>() ||
+            node.is_type<loop>()) {
+            return false;
+        }
+        // Runtime in-place concat: the concat and its inputs share one buffer laid out by do_runtime_in_place_concat()
+        const auto is_runtime_in_place_concat = [](const program_node& n) {
+            return n.is_type<concatenation>() && n.can_be_optimized() && n.is_runtime_skippable();
+        };
+        if (is_runtime_in_place_concat(node) ||
+            std::any_of(node.get_users().begin(), node.get_users().end(), [&](const program_node* u) {
+                return is_runtime_in_place_concat(*u);
+            })) {
+            return false;
+        }
+        if (has_non_constant_weights(node)) {
+            return false;
+        }
+        // Shape inference that reads input values: allowed only for values computed on host by a shape_of subgraph,
+        // whose changes are visible through its shape_of primitives (see update_shape()).
+        const auto memory_deps = node.get_const_memory_deps();
+        for (const auto i : node.get_shape_infer_dependencies()) {
+            if (memory_deps.count(i) > 0 || i >= _deps.size()) {
+                continue;
+            }
+            const auto& dep = _deps[i].first->get_node();
+            const bool dep_is_cpu = dep.get_selected_impl() ? dep.get_selected_impl()->is_cpu() : dep.get_preferred_impl_type() == impl_types::cpu;
+            if (!dep.is_in_shape_of_subgraph() || !dep_is_cpu) {
+                return false;
+            }
+            _skip_prepare_shape_deps.push_back(i);
+        }
+        return true;
+    }();
+    _skip_prepare_allowed = allowed ? 1 : 0;
+    return allowed;
+}
+
+void primitive_inst::update_skip_prepare_state() {
+    _skip_prepare_ready = false;
+    if (!get_network().is_skip_prepare_enabled() || _impl == nullptr || _impl->is_cpu() || _use_unfused_subgraph ||
+        get_flag(ExecutionFlags::SKIP) || _remote_permute_output_alias != nullptr || !skip_prepare_allowed()) {
+        return;
+    }
+    if (std::any_of(_outputs.begin(), _outputs.end(), [](const memory::ptr& m) {
+            return m == nullptr;
+        })) {
+        return;
+    }
+    // A dynamic impl may still be replaced by an asynchronously compiled static impl, which only update_impl() picks up
+    if (is_dynamic() && _impl->is_dynamic() && !can_be_optimized() && use_async_compilation()) {
+        return;
+    }
+    // prepare_primitive() resets such outputs on every execution
+    if (is_dynamic() && !can_be_optimized() && need_reset_output_memory()) {
+        return;
+    }
+    _skip_prepare_ready = true;
+}
+
+bool primitive_inst::changed_for_users(const primitive_inst* inst) {
+    const auto& flags = inst->_impl_params->flags;
+    if (flags[ExecutionFlags::SHAPE_CHANGED] || flags[ExecutionFlags::MEMORY_CHANGED]) {
+        return true;
+    }
+    // An optimized out primitive aliases its input, so a change of the input memory is a change of its output (same as
+    // has_dynamic_dependencies_insts in prepare_primitive())
+    if (inst->can_be_optimized()) {
+        for (const auto& dep : inst->_deps) {
+            if (changed_for_users(dep.first)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool primitive_inst::shape_of_subgraph_skip_allowed() const {
+    if (_skip_shape_of_subgraph_allowed < 0) {
+        const bool allowed = _node != nullptr && get_node().is_in_shape_of_subgraph() && !is_input() && !is_output() && !has_inner_networks() &&
+                             !get_node().get_primitive()->is_shape_of_subgraph_root && !get_node().is_type<input_layout>() &&
+                             !get_node().is_type<read_value>() && !get_node().is_type<assign>() && !get_node().is_type<kv_cache>() &&
+                             !_dependant_shape_of_insts.empty() && _dependant_shape_of_insts.front()->is_dynamic() &&
+                             (!get_node().is_type<shape_of>() || _deps.size() == 1);
+        _skip_shape_of_subgraph_allowed = allowed ? 1 : 0;
+    }
+    return _skip_shape_of_subgraph_allowed == 1;
+}
+
+bool primitive_inst::can_skip_prepare() const {
+    if (_impl_params->flags.any() || _update_shape_done_by_other) {
+        return false;
+    }
+    // A shape_of subgraph is executed only after a shape change of its shape_of roots (see prepare_primitive()); a
+    // shape_of root itself changes only with the layout of its input. The first execution of every primitive is a full
+    // one, as the network raises all flags of a new instance.
+    if (shape_of_subgraph_skip_allowed()) {
+        if (get_node().is_type<shape_of>()) {
+            return !changed_for_users(_deps.front().first);
+        }
+        return std::none_of(_dependant_shape_of_insts.begin(), _dependant_shape_of_insts.end(), [](const primitive_inst* shape_of) {
+            return shape_of->get_flag(ExecutionFlags::SHAPE_CHANGED);
+        });
+    }
+    if (!_skip_prepare_ready || _output_reallocation_requested) {
+        return false;
+    }
+    for (const auto& output : _outputs) {
+        if (output == nullptr) {
+            return false;
+        }
+    }
+    for (const auto& dep : _deps) {
+        if (changed_for_users(dep.first)) {
+            return false;
+        }
+    }
+    for (const auto i : _skip_prepare_shape_deps) {
+        for (const auto* shape_of : _deps[i].first->_dependant_shape_of_insts) {
+            if (shape_of->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void primitive_inst::prepare_primitive_skipped() {
+    if (shape_of_subgraph_skip_allowed()) {
+        // The same result as prepare_primitive() reaches for an unchanged shape_of subgraph
+        set_flag(ExecutionFlags::SKIP);
+        return;
+    }
+    // Same dependency events as prepare_primitive() adds (CPU impls are never skipped)
+    if (!_exec_deps.empty()) {
+        const bool out_of_order_queue = get_network().get_stream().get_queue_type() == QueueTypes::out_of_order;
+        if (out_of_order_queue || (can_be_optimized() && needs_completion_event())) {
+            for (auto& input : _exec_deps) {
+                add_dep_event(input->get_impl_params()->out_event);
+            }
+        }
     }
 }
 

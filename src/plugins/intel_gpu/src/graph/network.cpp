@@ -5,8 +5,10 @@
 #include "intel_gpu/graph/network.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <set>
@@ -443,6 +445,8 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
                              compare_expanded_layout(prev_mem->get_layout(), new_mem->get_layout());
     if (!same_buffer) {
         invalidate_recording();
+        // Users that skip prepare_primitive() rebind their arguments only after a memory change of their inputs
+        input->set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
 
     if (was_unallocated) {
@@ -1147,6 +1151,22 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         const size_t flush_frequency = needs_flushing ? 16 : 0;
         size_t executed_prims = 0;
 
+        // In a dynamic network most primitives keep the same shapes from one iteration to the next (e.g. everything but the
+        // attention / KV cache / mask cone of an LLM decode step). Those reuse the result of their previous prepare_primitive().
+        static const bool skip_prepare_disabled = [] {
+            const char* v = std::getenv("OV_GPU_DISABLE_SKIP_PREPARE");
+            return v != nullptr && std::string(v) != "0";
+        }();
+        static const int skip_prepare_stats = [] {
+            const char* v = std::getenv("OV_GPU_SKIP_PREPARE_STATS");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        // Internal networks (loop bodies, unfused subgraphs) rebind their inputs and outputs on every execution
+        _skip_prepare_enabled = _is_dynamic && !_internal && !skip_prepare_disabled && !is_recording;
+        const bool print_stats = skip_prepare_stats > 0 && _skip_prepare_enabled && (++_skip_prepare_stats_iter % 32 == 0);
+        size_t skipped_prepares = 0;
+        std::map<std::string, size_t> prepared_types;
+
         for (auto& inst : _exec_order) {
             NODE_DEBUG(*inst);
             OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::intel_gpu_op, openvino::itt::handle(inst->id()));
@@ -1160,12 +1180,27 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                 inst->add_dep_events(events);
             }
 
-            inst->prepare_primitive();
+            if (_skip_prepare_enabled && inst->can_skip_prepare()) {
+                inst->prepare_primitive_skipped();
+                skipped_prepares++;
+            } else {
+                if (print_stats && skip_prepare_stats > 1) {
+                    prepared_types[inst->get_node().get_primitive()->type_string()]++;
+                }
+                inst->prepare_primitive();
+            }
             inst->execute();
 
             executed_prims++;
             if (needs_flushing && executed_prims % flush_frequency == 0) {
                 get_stream().flush();
+            }
+        }
+        if (print_stats) {
+            std::cerr << "[GPU] skip prepare: iteration " << _skip_prepare_stats_iter << ", " << skipped_prepares << " of " << executed_prims
+                      << " primitives reused their previous preparation" << std::endl;
+            for (const auto& [type, count] : prepared_types) {
+                std::cerr << "[GPU]   prepared " << type << ": " << count << std::endl;
             }
         }
     } catch (...) {
