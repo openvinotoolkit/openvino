@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-22-03-06-445-47910498387",
+  "timestamp": "2026-12-07T22:03:06Z",
+  "run_id": "47910498387",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47910498387",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40440",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40440",
+  "author": "osabnis",
+  "category": "Flaky Test",
+  "title": "smoke/benchmark_app_sub_ms_console_output_only fails when average latency exceeds 1.0ms threshold",
+  "signature": "test_benchmark_app_sub_ms_console_output_only avg latency exceeds 1 0 ms sub millisecond threshold assertionerror|Flaky Test",
+  "signature_hash": "888e75100389da06",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "test_benchmark_app_sub_ms_console_output_only[False-Python] failed at assert ' us' in output because benchmark_app printed Average 1.78 ms (>= 1.0 ms), so no microsecond unit was emitted; 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregator step 'Check status of all jobs' exited 1 because the required Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "E       assert ' us' in \"[Step 1/11] Parsing and validating input arguments ... [ INFO ]    Median:        0.01 ms ... [ INFO ]    Average:       1.78 ms ... [ INFO ]    Max:           35.32 ms ... [ INFO ] Throughput:   551.88 FPS\\n\"",
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "[gw2] [ 73%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python]",
+    "============ 1 failed, 205 passed, 13 skipped in 164.71s (0:02:44) ============",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "test_benchmark_app_sub_ms_console_output_only (tests/samples_tests/smoke_tests/test_benchmark_app.py:508-527) asserts that benchmark_app console output contains ' us' (microsecond unit). The unit is chosen at runtime from the average latency: tools/benchmark_tool/openvino/tools/benchmark/main.py use_console_microseconds() returns avg_latency_ms < 1.0 (C++ twin: samples/cpp/common/utils/src/latency_metrics.cpp, use_microseconds = adaptive && avg < 1.0). In this run the CPU average was 1.78 ms (median 0.01 ms, min 0.01 ms, max 35.32 ms), so the output used ' ms' and the test precondition was not met. The sibling parametrizations [True-C++], [True-Python] and [False-C++] passed in the same run, which points to scheduling noise on the 4-core Windows runner under pytest-xdist (4 workers) with an outlier inflating the mean, not a deterministic regression. PR #40440 changes only src/plugins/intel_gpu files and has no path into the CPU benchmark_app latency code. Same mechanism as pattern 888e75100389da06 (earlier runs 42026335242 on PR #39524, avg 1.77 ms, and 47818142867 on PR #39859, avg 1.34 ms).",
+  "reproduction_steps": "N/A (timing-dependent on shared CI runners). Locally, on a CPU-only build with samples and Python wheels, run `python -m pytest tests/samples_tests/smoke_tests/test_benchmark_app.py -k sub_ms_console_output_only` on an idle host and under load, and compare the reported Average latency with the 1.0 ms threshold.",
+  "recommended_actions": [
+    "Re-run the failed jobs of run 47910498387 (remediation requested via remediate_transient_failure; PR #40440 shows as merged, so the job is expected to take no action)",
+    "Remove the dependence on live timing: unit-test the unit-selection logic (use_console_microseconds / use_microseconds) with fixed inputs instead of asserting on benchmark_app wall-clock output",
+    "If the end-to-end check is kept, accept either ' us' or ' ms' in the Latency block, or assert only that the Latency, Average and Throughput fields are present, and run this test outside pytest-xdist parallel workers",
+    "Consider quarantining test_benchmark_app_sub_ms_console_output_only on Windows runners until one of the above lands"
+  ],
+  "prevention_strategies": "Do not assert on wall-clock latency thresholds in smoke tests that run in parallel on shared 4-core runners. Test formatting logic with fixed inputs and keep end-to-end smoke checks to structure and presence of fields.",
+  "historical_context": "Pattern 888e75100389da06 was first seen 2026-11-05T14:03:59Z (run 42026335242, PR #39524, avg 1.77 ms), then run 47818142867 (PR #39859, avg 1.34 ms, 2026-12-07T13:45:21Z). This run (PR #40440, avg 1.78 ms) brings the count to 3. Only 2 occurrences fall in the trailing 12 hours, so no recurring escalation was sent. rerun_search_string stays null: the only stable text is the test identifier and the assertion line, which is test-specific and not a transient infrastructure error string."
+}
