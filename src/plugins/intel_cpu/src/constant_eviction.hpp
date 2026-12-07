@@ -25,52 +25,55 @@ namespace ov::intel_cpu {
 class ConstantEvictionPlan {
     struct Source {
         std::shared_ptr<ov::op::v0::Constant> view;
+        uintptr_t begin = 0;
         size_t size = 0;
-        std::vector<std::pair<size_t, size_t>> referenced;
     };
     using Sources = std::unordered_map<ov::wsh::DataID, Source>;
+    using AddressRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
 
-    static void addReferenced(Sources& sources, const std::shared_ptr<ov::op::v0::Constant>& constant) {
-        if (!constant || !constant->get_byte_size()) {
+    // Liveness goes by address: a constant can view a source without carrying its descriptor.
+    static void addLive(Sources& sources, AddressRanges& live, const std::shared_ptr<ov::op::v0::Constant>& constant) {
+        if (!constant || !constant->get_byte_size() || !constant->get_data_ptr()) {
             return;
         }
+        const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
+        live.emplace_back(begin, begin + constant->get_byte_size());
         const auto id = ov::wsh::Extension::get_constant_source_id(*constant);
-        if (id == ov::wsh::invalid_source_id) {
+        if (id == ov::wsh::invalid_source_id || sources.count(id)) {
             return;
         }
-        auto& source = sources[id];
-        if (!source.view) {
-            if (const auto buffer = ov::wsh::Extension::get_constant_source_buffer(*constant)) {
-                source.view = constant;
-                source.size = buffer->size();
-            }
+        if (const auto buffer = ov::wsh::Extension::get_constant_source_buffer(*constant)) {
+            const auto offset = static_cast<size_t>(ov::wsh::Extension::get_constant_id(*constant));
+            sources.emplace(id, Source{constant, begin - offset, buffer->size()});
         }
-        const auto offset = static_cast<size_t>(ov::wsh::Extension::get_constant_id(*constant));
-        source.referenced.emplace_back(offset, offset + constant->get_byte_size());
     }
 
-    // Ranges of a weights source no constant refers to were replaced by transformations and are not read again.
-    static void evictUnreferenced(Sources& sources) {
-        for (auto& [id, source] : sources) {
-            if (!source.view) {
-                continue;
-            }
-            std::sort(source.referenced.begin(), source.referenced.end());
-            size_t cursor = 0;
-            for (const auto& [begin, end] : source.referenced) {
-                if (begin > cursor) {
-                    ov::wsh::Extension::hint_evict_full_pages(*source.view, cursor, begin - cursor);
+    // Bytes of a weights source no constant views were replaced by transformations and are not read again.
+    static void evictUnreferenced(const Sources& sources, AddressRanges& live) {
+        std::sort(live.begin(), live.end());
+        for (const auto& [id, source] : sources) {
+            const auto sourceEnd = source.begin + source.size;
+            auto cursor = source.begin;
+            const auto evictUpTo = [&](uintptr_t end) {
+                if (end > cursor) {
+                    ov::wsh::Extension::hint_evict_full_pages(*source.view, cursor - source.begin, end - cursor);
                 }
-                cursor = std::max(cursor, end);
+            };
+            for (const auto& [begin, end] : live) {
+                if (begin >= sourceEnd) {
+                    break;
+                }
+                if (end > cursor) {
+                    evictUpTo(begin);
+                    cursor = std::min(end, sourceEnd);
+                }
             }
-            if (source.size > cursor) {
-                ov::wsh::Extension::hint_evict_full_pages(*source.view, cursor, source.size - cursor);
-            }
+            evictUpTo(sourceEnd);
         }
     }
 
 public:
-    enum class ReadKind { WeightRepack, ConstantTransform };
+    enum class ReadKind : uint8_t { WeightRepack, ConstantTransform };
 
     explicit ConstantEvictionPlan(const ov::Model& model) {
         struct Range {
@@ -80,6 +83,18 @@ public:
         };
         std::vector<Range> ranges;
         Sources sources;
+        AddressRanges live;
+        // A body constant has no Input node to bind, so it only blocks the constants it overlaps.
+        const auto addRange = [&](std::shared_ptr<ov::op::v0::Constant> constant, bool candidate) {
+            if (!constant || !constant->get_byte_size()) {
+                return;
+            }
+            addLive(sources, live, constant);
+            const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
+            if (begin) {
+                ranges.push_back({begin, begin + constant->get_byte_size(), candidate ? std::move(constant) : nullptr});
+            }
+        };
         for (const auto& op : model.get_ordered_ops()) {
             if (const auto subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
                 // Nested CPU graphs share this plan; Snippets subgraphs compile to kernels and create none.
@@ -88,22 +103,14 @@ public:
                 }
                 for (const auto& body : subgraph->get_functions()) {
                     for (const auto& bodyOp : body->get_ordered_ops()) {
-                        addReferenced(sources, ov::as_type_ptr<ov::op::v0::Constant>(bodyOp));
+                        addRange(ov::as_type_ptr<ov::op::v0::Constant>(bodyOp), false);
                     }
                 }
                 continue;
             }
-            auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
-            if (!constant || !constant->get_byte_size()) {
-                continue;
-            }
-            addReferenced(sources, constant);
-            const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
-            if (begin) {
-                ranges.push_back({begin, begin + constant->get_byte_size(), std::move(constant)});
-            }
+            addRange(ov::as_type_ptr<ov::op::v0::Constant>(op), true);
         }
-        evictUnreferenced(sources);
+        evictUnreferenced(sources, live);
         std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) {
             return a.begin < b.begin;
         });
@@ -113,7 +120,7 @@ public:
             const bool overlaps =
                 precedingEnd > range.begin || (i + 1 < ranges.size() && ranges[i + 1].begin < range.end);
             precedingEnd = std::max(precedingEnd, range.end);
-            if (!overlaps && range.end - range.begin >= minBytes &&
+            if (range.constant && !overlaps && range.end - range.begin >= minBytes &&
                 range.constant->output(0).get_target_inputs().size() == 1 &&
                 ov::wsh::Extension::get_constant_source_id(*range.constant) != ov::wsh::invalid_source_id) {
                 m_candidates.emplace(range.constant.get(), range.constant);
@@ -131,6 +138,10 @@ public:
 
     void finishBinding() {
         m_candidates.clear();
+    }
+
+    bool isPending(const MemoryCPtr& memory) const {
+        return m_pending.count(memory.get()) != 0;
     }
 
     void onSourceReadComplete(const MemoryCPtr& memory, ReadKind kind) {

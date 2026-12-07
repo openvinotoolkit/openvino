@@ -412,11 +412,13 @@ void Graph::Activate() {
             const auto consumer = edge->getChild();
             const auto type = consumer->getType();
             const auto port = edge->getOutputNum();
+            // A constant node runs once, when the graph is created, and does not read its inputs afterwards.
+            const bool constantTransform = consumer->isConstant();
             // A Snippets Subgraph may repack a constant input on any port at compile time.
-            const bool weightInput = type == Type::Subgraph ||
-                                     (port == 1 && any_of(type, Type::MatMul, Type::FullyConnected, Type::Convolution));
-            const bool constantTransform = consumer->isConstant() && (type == Type::Reorder || type == Type::Convert) &&
-                                           consumer->getParentEdges().size() == 1;
+            const bool weightInput =
+                !constantTransform &&
+                (type == Type::Subgraph ||
+                 (port == 1 && any_of(type, Type::MatMul, Type::FullyConnected, Type::Convolution)));
             if (!weightInput && !constantTransform) {
                 continue;
             }
@@ -577,26 +579,28 @@ void Graph::CreatePrimitivesAndExecConstants() const {
     const auto executeConstant = [this](const NodePtr& node) {
         ExecuteNodeWithCatch(node);
         const auto& eviction = m_context->getConstantEvictionPlan();
-        if (!eviction || node->getParentEdges().size() != 1 ||
-            (node->getType() != Type::Reorder && node->getType() != Type::Convert)) {
+        if (!eviction || node->getChildEdges().empty()) {
             return;
         }
-        const auto source = node->getParentEdgeAt(0)->getMemoryPtr();
-        const auto begin = reinterpret_cast<uintptr_t>(source->getData());
-        for (const auto& weakEdge : node->getChildEdges()) {
-            const auto edge = weakEdge.lock();
-            if (!edge) {
-                return;
+        // An input that an output aliases is still read through that output.
+        const auto aliasedByOutput = [&node](const IMemory& source) {
+            const auto begin = reinterpret_cast<uintptr_t>(source.getData());
+            const auto& edges = node->getChildEdges();
+            return std::any_of(edges.begin(), edges.end(), [&](const auto& weakEdge) {
+                const auto edge = weakEdge.lock();
+                if (!edge) {
+                    return true;
+                }
+                const auto output = edge->getMemoryPtr();
+                const auto out = reinterpret_cast<uintptr_t>(output->getData());
+                return out >= begin ? out - begin < source.getSize() : begin - out < output->getSize();
+            });
+        };
+        for (size_t port = 0; port < node->getParentEdges().size(); ++port) {
+            const auto source = node->getParentEdgeAt(port)->getMemoryPtr();
+            if (eviction->isPending(source) && !aliasedByOutput(*source)) {
+                eviction->onSourceReadComplete(source, ConstantEvictionPlan::ReadKind::ConstantTransform);
             }
-            const auto output = edge->getMemoryPtr();
-            const auto out = reinterpret_cast<uintptr_t>(output->getData());
-            const bool overlaps = out >= begin ? out - begin < source->getSize() : begin - out < output->getSize();
-            if (overlaps) {
-                return;
-            }
-        }
-        if (!node->getChildEdges().empty()) {
-            eviction->onSourceReadComplete(source, ConstantEvictionPlan::ReadKind::ConstantTransform);
         }
     };
 

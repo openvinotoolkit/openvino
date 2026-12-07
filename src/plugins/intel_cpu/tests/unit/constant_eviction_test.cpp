@@ -17,23 +17,30 @@
 
 #include "config.h"
 #include "cpu_memory.h"
+#include "edge.h"
 #include "graph.h"
+#include "graph/dummy_node.hpp"
 #include "graph_context.h"
 #include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "nodes/executors/dnnl/dnnl_utils.hpp"
 #include "nodes/executors/executor.hpp"
+#include "nodes/input.h"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/if.hpp"
+#include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/mmap_object.hpp"
 #include "snippets/op/subgraph.hpp"
+#include "weights_cache.hpp"
 
 namespace ov::intel_cpu {
 namespace {
@@ -86,13 +93,16 @@ struct Weights {
           root(std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapping->data(), size, mapping)) {}
 
     // A constant that views the mapping from `offset` on, the way the IR frontend creates them.
+    // Without the descriptor only its address tells that it views the mapping.
     std::shared_ptr<ov::op::v0::Constant> constant(size_t offset,
                                                    const ov::Shape& shape,
-                                                   const ov::element::Type& type = ov::element::u8) const {
-        const auto view =
-            std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(mapping->data() + offset,
-                                                                                   ov::shape_size(shape) * type.size(),
-                                                                                   root);
+                                                   const ov::element::Type& type = ov::element::u8,
+                                                   bool withDescriptor = true) const {
+        using View = ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>;
+        const auto data = mapping->data() + offset;
+        const auto size = ov::shape_size(shape) * type.size();
+        const auto view = withDescriptor ? std::make_shared<View>(data, size, root)
+                                         : std::make_shared<View>(data, size, root, nullptr);
         return std::make_shared<ov::op::v0::Constant>(type, shape, view);
     }
 
@@ -143,6 +153,16 @@ TEST(ConstantEvictionTest, EvictsCompletePagesNoConstantRefersTo) {
     const ConstantEvictionPlan plan(*model);
 
     EXPECT_EQ(weights.evictions(), (Evictions{{0, 2 * page}, {4 * page, page}, {6 * page, 2 * page}}));
+}
+
+TEST(ConstantEvictionTest, KeepsConstantsThatViewTheMappingWithoutADescriptor) {
+    const Weights weights(4 * page);
+    const auto undescribed = weights.constant(0, {2 * page}, ov::element::u8, false);
+    const auto model = modelReading({undescribed, weights.constant(3 * page, {16})});
+
+    const ConstantEvictionPlan plan(*model);
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{2 * page, page}}));
 }
 
 TEST(ConstantEvictionTest, KeepsConstantsOfSnippetsBodies) {
@@ -241,6 +261,27 @@ TEST(ConstantEvictionTest, SkipsAConstantTheGraphCopied) {
     EXPECT_TRUE(weights.evictions().empty());
 }
 
+TEST(ConstantEvictionTest, SkipsAConstantASnippetsBodyConstantOverlaps) {
+    const Weights weights(2 * mib);
+    const auto outer = weights.constant(0, {mib});
+    const ov::Shape bodyShape{mib + mib / 2};
+    const auto bodyParameter = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, bodyShape);
+    const auto body = std::make_shared<ov::Model>(
+        ov::OutputVector{std::make_shared<ov::op::v1::Add>(bodyParameter, weights.constant(mib / 2, bodyShape))},
+        ov::ParameterVector{bodyParameter});
+    const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, bodyShape);
+    const auto subgraph = std::make_shared<ov::snippets::op::Subgraph>(ov::OutputVector{parameter}, body);
+    const auto model = modelReading({outer}, {parameter}, {subgraph});
+    ConstantEvictionPlan plan(*model);
+
+    const auto memory = memoryOf(outer);
+    plan.bind(*outer, memory, ReadKind::ConstantTransform);
+    plan.finishBinding();
+    plan.onSourceReadComplete(memory, ReadKind::ConstantTransform);
+
+    EXPECT_TRUE(weights.evictions().empty());
+}
+
 TEST(ConstantEvictionTest, WeightsRepackIsReportedOnlyWhenItReallyHappens) {
     constexpr size_t dim = 512;
     const Weights weights(dim * dim * sizeof(float));
@@ -298,6 +339,73 @@ TEST(ConstantEvictionTest, GraphKeepsAConstantWithTwoReaders) {
     EXPECT_TRUE(weights.evictions().empty());
 }
 
+// The Add keeps the node between it and the constant from being the model output.
+std::shared_ptr<ov::Model> modelAddingTo(const ov::Output<ov::Node>& value) {
+    const auto parameter = std::make_shared<ov::op::v0::Parameter>(value.get_element_type(), value.get_shape());
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<ov::op::v1::Add>(parameter, value)},
+                                       ov::ParameterVector{parameter});
+}
+
+TEST(ConstantEvictionTest, GraphEvictsAConstantAfterAnyConstantNodeHasReadIt) {
+    const Weights weights(mib);
+    const auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
+    const auto transpose =
+        std::make_shared<ov::op::v1::Transpose>(weights.constant(0, {256, 1024}, ov::element::f32), order);
+
+    createGraph(modelAddingTo(transpose));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}}));
+}
+
+TEST(ConstantEvictionTest, GraphEvictsEveryInputAConstantNodeHasRead) {
+    const Weights weights(2 * mib);
+    const auto add = std::make_shared<ov::op::v1::Add>(weights.constant(0, {mib / sizeof(float)}, ov::element::f32),
+                                                       weights.constant(mib, {mib / sizeof(float)}, ov::element::f32));
+
+    createGraph(modelAddingTo(add));
+
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, mib}, {mib, mib}}));
+}
+
+TEST(ConstantEvictionTest, GraphKeepsAConstantReadThroughAView) {
+    const Weights weights(mib);
+    const auto shape = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {1024, 256});
+    const auto reshape =
+        std::make_shared<ov::op::v1::Reshape>(weights.constant(0, {256, 1024}, ov::element::f32), shape, false);
+
+    createGraph(modelAddingTo(reshape));
+
+    EXPECT_TRUE(weights.evictions().empty());
+}
+
+TEST(ConstantEvictionTest, GraphKeepsAConstantAnExecutedNodeReturnsInPlace) {
+    const Weights weights(mib);
+    const auto constant = weights.constant(0, {1, 4, 512, 512});
+    const auto result = std::make_shared<ov::op::v0::Result>(constant);
+    const auto context = contextWithPlan(std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{}));
+    const auto input = std::make_shared<node::Input>(constant, context);
+    const auto output = std::make_shared<node::Input>(result, context);
+    const auto inPlace = std::make_shared<cpu_unit_test::DummyNode>(constant->get_shape(),
+                                                                    ov::element::u8,
+                                                                    "in_place",
+                                                                    "DummyNode",
+                                                                    context,
+                                                                    LayoutType::ncsp,
+                                                                    Edge::LOOK::LOOK_UP,
+                                                                    true);
+    const std::vector<EdgePtr> edges{std::make_shared<Edge>(input, inPlace, 0, 0),
+                                     std::make_shared<Edge>(inPlace, output, 0, 0)};
+    for (const auto& edge : edges) {
+        Node::addEdge(edge);
+    }
+
+    Graph graph;
+    graph.CreateGraph({input, inPlace, output}, edges, context, "in_place_constant");
+
+    ASSERT_TRUE(inPlace->isConstant());
+    EXPECT_TRUE(weights.evictions().empty());
+}
+
 #if defined(OPENVINO_ARCH_X86_64)
 // x64 convolutions use blocked weights, so the plain weights of the model are always repacked.
 TEST(ConstantEvictionTest, GraphEvictsConvolutionWeightsAfterTheirRepack) {
@@ -316,6 +424,34 @@ TEST(ConstantEvictionTest, GraphEvictsConvolutionWeightsAfterTheirRepack) {
 
     createGraph(model);
 
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, size}}));
+}
+
+// The Subgraph repacks into a memory of its own; the eviction must still find the memory the Input node bound.
+TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnlyAfterARealRepack) {
+    constexpr size_t dim = 512;
+    constexpr size_t size = dim * dim * sizeof(float);
+    const Weights weights(size);
+    const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 32, dim});
+    // The wrapped MatMul is a temporary, so the Subgraph is the only reader of the weights.
+    const auto subgraph = ov::snippets::op::Subgraph::wrap_node_as_subgraph(
+        std::make_shared<ov::op::v0::MatMul>(parameter, weights.constant(0, {dim, dim}, ov::element::f32)));
+    const auto model = std::make_shared<ov::Model>(subgraph->outputs(), ov::ParameterVector{parameter});
+    const auto weightsCache = std::make_shared<WeightsSharing>();
+    const auto compile = [&]() {
+        auto graph = std::make_unique<Graph>();
+        const auto context = std::make_shared<GraphContext>(Config{}, weightsCache, false);
+        context->setConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
+        graph->Init(model, context);
+        graph->Activate();
+        return graph;
+    };
+
+    const auto repacking = compile();
+    ASSERT_EQ(weights.evictions(), (Evictions{{0, size}}));
+
+    // Keeps the first graph alive, so its packed weights stay in the cache.
+    const auto reusing = compile();
     EXPECT_EQ(weights.evictions(), (Evictions{{0, size}}));
 }
 #endif
