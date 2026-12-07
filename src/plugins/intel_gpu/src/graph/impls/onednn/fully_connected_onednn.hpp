@@ -36,8 +36,9 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
     // 8-bit weights. Only FCs that OCL handles qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not
-    // their scales), f16 or f32 scales and a scalar or 8-bit zero point (OCL reads both as plain numbers, without bf16 decoding
-    // or sub-byte unpacking), and an output type that OCL writes. input_layout(i) returns the layout of input i.
+    // their scales), an f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without
+    // bf16 decoding or sub-byte unpacking), scales and zero points that OCL and oneDNN read the same way, and an output type
+    // that OCL writes. input_layout(i) returns the layout of input i.
     template <typename InputLayout>
     static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& out_layout, const InputLayout& input_layout) {
         const auto& in_layout = input_layout(0);
@@ -45,14 +46,32 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             !one_of(out_layout.data_type, {data_types::f32, data_types::f16, data_types::i8, data_types::u8})) {
             return false;
         }
-        size_t idx = prim.bias.is_valid() ? 3 : 2;
-        if (prim.decompression_scale.is_valid() && !one_of(input_layout(idx++).data_type, {data_types::f16, data_types::f32})) {
+        // OCL reads a scale or zero point from its first two dims, so any other dims must be 1. oneDNN reads the last two dims
+        // when the dims before them are all 1, e.g. [1, N, 1] as N channels, where OCL reads N groups shared by all channels.
+        const auto read_from_first_two_dims = [](const layout& param) {
+            const auto& shape = param.get_partial_shape();
+            if (shape.size() <= 2 || (param.is_static() && param.count() == 1)) {
+                return true;
+            }
+            const auto unit = [](const ov::Dimension& dim) {
+                return dim == 1;
+            };
+            return std::all_of(shape.begin() + 2, shape.end(), unit) && !std::all_of(shape.begin(), shape.end() - 2, unit);
+        };
+        size_t idx = 2;
+        if (prim.bias.is_valid() && !one_of(input_layout(idx++).data_type, {data_types::f16, data_types::f32})) {
             return false;
+        }
+        if (prim.decompression_scale.is_valid()) {
+            const auto& scale_layout = input_layout(idx++);
+            if (!one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) || !read_from_first_two_dims(scale_layout)) {
+                return false;
+            }
         }
         if (prim.decompression_zero_point.is_valid()) {
             const auto& zp_layout = input_layout(idx);
             const bool scalar_zp = prim.decompression_zero_point_scalar.has_value() && zp_layout.is_static() && zp_layout.count() == 1;
-            if (!scalar_zp && !one_of(zp_layout.data_type, {data_types::u8, data_types::i8})) {
+            if (!scalar_zp && (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_from_first_two_dims(zp_layout))) {
                 return false;
             }
         }
