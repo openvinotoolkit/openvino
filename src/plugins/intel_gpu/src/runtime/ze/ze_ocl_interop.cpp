@@ -193,10 +193,10 @@ ze_image_handle_t ze_ocl_interop::get_ze_image_legacy(std::vector<ze_image_handl
     cl_int error;
     error = clGetContextInfo(ocl_context, CL_CONTEXT_DEVICES, 0, nullptr, &devices_size);
     OPENVINO_ASSERT(error == CL_SUCCESS && devices_size > 0 && devices_size % sizeof(cl_device_id) == 0,
-                    "[GPU] Failed to query OCL context devices (Error code: ", error, ", size: ", devices_size, ")");
+                    "[GPU] Failed to query OCL context devices (Error: 0x", std::hex, static_cast<uint32_t>(error), ", size: ", devices_size, ")");
     std::vector<cl_device_id> context_devices(devices_size / sizeof(cl_device_id));
     error = clGetContextInfo(ocl_context, CL_CONTEXT_DEVICES, devices_size, context_devices.data(), nullptr);
-    OPENVINO_ASSERT(error == CL_SUCCESS, "[GPU] Failed to get OCL context devices (Error code: ", error, ")");
+    OPENVINO_ASSERT(error == CL_SUCCESS, "[GPU] Failed to get OCL context devices (Error: 0x", std::hex, static_cast<uint32_t>(error), ")");
 
     cl_device_id selected_ocl_device = ze_ocl_interop::get_instance().find_ocl_device(device);
 
