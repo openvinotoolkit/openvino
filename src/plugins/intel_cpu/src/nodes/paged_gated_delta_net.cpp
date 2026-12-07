@@ -65,7 +65,7 @@ void PagedGatedDeltaNet::createPrimitive() {
     const auto numWorkerThreads = context->getCpuParallel()->get_num_worker_threads();
     auto newMemDesc = std::make_shared<CpuBlockedMemoryDesc>(
         ov::element::f32,
-        ov::intel_cpu::Shape{static_cast<size_t>(numWorkerThreads), 3 * headSize});
+        ov::intel_cpu::Shape{static_cast<size_t>(numWorkerThreads), (3 + PAGED_GDN_ROWS_PER_ITEM) * headSize});
     m_tmpInpBuffer = context->getScratchPad()->createScratchPadMem(newMemDesc);
 }
 
