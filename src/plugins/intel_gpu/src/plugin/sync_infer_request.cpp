@@ -233,8 +233,18 @@ void SyncInferRequest::infer() {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::intel_gpu_inference, m_itt_infer_request_str.c_str());
     setup_stream_graph();
     std::lock_guard<std::mutex> lk(m_graph->get_mutex());
+#ifdef ENABLE_MP
+    try {
+        enqueue();
+        wait();
+    } catch (const std::exception& e) {
+        m_graph->abort_collectives(e.what());
+        throw;
+    }
+#else
     enqueue();
     wait();
+#endif
 }
 
 std::vector<ov::ProfilingInfo> SyncInferRequest::get_profiling_info() const {

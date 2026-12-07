@@ -91,6 +91,10 @@ public:
     /// inference: the released device waits leave its outputs undefined.
     void throw_if_collectives_failed() const;
 
+    /// Aborts the model's collective group, if it has one, after this rank failed: a peer waiting for it at a
+    /// collective would otherwise wait for the timeout.
+    void abort_collectives(const std::string& reason) const;
+
     /// The model's paged-attention caches as one KEY_VALUE group (empty without paged attention);
     /// `inputs` are the compiled model's inputs, by port index.
     std::vector<ov::CacheGroupInfo> get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const;

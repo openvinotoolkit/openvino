@@ -225,7 +225,7 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiled_
         m_rank_requests.push_back(rank_model->create_infer_request());
     }
 
-    // Pre-allocate tensors for every port. Callers are allowed to read a
+    // Pre-allocate tensors for every input. Callers are allowed to read a
     // tensor back before they have ever set one and the base class hands out a null
     // SoPtr until something is stored. Dynamic dimensions start at 0, so the
     // tensor is empty until the caller reshapes or replaces it.
@@ -257,9 +257,6 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiled_
 
     for (const auto& input : compiled_model->inputs()) {
         allocate_port(input);
-    }
-    for (const auto& output : compiled_model->outputs()) {
-        allocate_port(output);
     }
 
     // Remember which user inputs the cache owns, so infer() leaves them alone.
@@ -300,6 +297,10 @@ bool InferRequest::is_cache_port(const ov::Output<const ov::Node>& port) const {
 }
 
 void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) {
+    if (auto found = find_port(port); found.is_output()) {
+        m_rank_requests[0]->set_tensor(m_rank_requests[0]->get_compiled_model()->outputs()[found.idx], tensor);
+        return;
+    }
     OPENVINO_ASSERT(!is_cache_port(port), "[MP] '", port.get_any_name(),
                     "' is a paged-attention cache input managed by the plugin: allocate it through "
                     "ov::plugin_managed_cache instead of setting a tensor");
@@ -307,6 +308,13 @@ void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::
 }
 
 ov::SoPtr<ov::ITensor> InferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
+    if (auto found = find_port(port); found.is_output()) {
+        auto tensor = m_rank_requests[0]->get_tensor(m_rank_requests[0]->get_compiled_model()->outputs()[found.idx]);
+        if (!tensor._so) {
+            tensor._so = m_rank_requests[0]._so;
+        }
+        return tensor;
+    }
     OPENVINO_ASSERT(!is_cache_port(port), "[MP] '", port.get_any_name(),
                     "' is a paged-attention cache input managed by the plugin; it is split across the ranks "
                     "and has no tensor of its own");
@@ -372,9 +380,6 @@ void InferRequest::check_tensors() const {
         }
         check_tensor(inputs[i], get_tensor(inputs[i]));
     }
-    for (const auto& output : m_compiled_model->outputs()) {
-        check_tensor(output, get_tensor(output));
-    }
 }
 
 void InferRequest::set_rank_inputs() {
@@ -409,16 +414,6 @@ void InferRequest::run_ranks() {
     });
 }
 
-void InferRequest::collect_outputs() {
-    OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::collect_outputs");
-    const auto& outputs = m_compiled_model->outputs();
-    const auto& rank_ports = m_rank_requests[0]->get_compiled_model()->outputs();
-
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        set_tensor(outputs[i], m_rank_requests[0]->get_tensor(rank_ports[i]));
-    }
-}
-
 void InferRequest::infer() {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::infer");
     // One MP request at a time on these devices, so two requests cannot mix
@@ -428,7 +423,6 @@ void InferRequest::infer() {
     set_rank_inputs();
     bind_cache();
     run_ranks();
-    collect_outputs();
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {

@@ -49,7 +49,8 @@ public:
 
     /// Calls `body(rank)` for every rank and returns once all of them have
     /// finished. If several ranks throw, the lowest rank's failure is rethrown
-    /// and the rest are dropped -- the group is torn down either way.
+    /// and the rest are dropped: a rank that fails aborts the group, so the
+    /// failures of its peers carry its reason.
     void run(const std::function<void(std::size_t)>& body) {
         m_body = &body;
 
