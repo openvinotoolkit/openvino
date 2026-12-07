@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <vector>
 
 #include "low_precision/network_helper.hpp"
@@ -29,16 +28,12 @@
 #include "openvino/op/swish.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
-#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "utils/general_utils.h"
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
-#    include "openvino/op/relu.hpp"
 #    include "transformations/cpu_opset/arm/pass/conv_mul_add_fq_block.hpp"
 #endif
 
@@ -105,121 +100,6 @@ bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& c
     }
     return true;
 }
-
-#if defined(OPENVINO_ARCH_ARM64)
-// Admits U8Oc16-backed Conv->Add->PRelu chains and temporarily exempts them from match_conv_stride_oc_ic_limit.
-// TODO: Remove the match_conv_stride_oc_ic_limit exemption when match_conv_stride_oc_ic_limit is removed in #40778.
-bool is_arm64_u8_oc16_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
-    if (conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} || conv->get_dilations() != ov::Strides{1, 1} ||
-        conv->get_pads_begin() != ov::CoordinateDiff{1, 1} || conv->get_pads_end() != ov::CoordinateDiff{1, 1}) {
-        return false;
-    }
-    using ov::pass::low_precision::NetworkHelper;
-    const auto act_dq = NetworkHelper::getDequantization(conv);
-    const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
-    const bool is_u8_act_no_zp =
-        act_dq.data.get_node() != nullptr && !act_dq.subtract && act_dq.data.get_element_type() == ov::element::u8;
-    const auto wei_data_node = wei_dq.data.get_node_shared_ptr();
-    bool is_i8_const_wei =
-        wei_data_node != nullptr && !wei_dq.subtract && wei_dq.data.get_element_type() == ov::element::i8 &&
-        (ov::is_type<ov::op::v0::Constant>(wei_data_node) ||
-         (ov::is_type<ov::op::v0::FakeQuantize>(wei_data_node) && NetworkHelper::isConstantPath(wei_data_node)));
-    if (!is_i8_const_wei && wei_dq.empty()) {
-        const auto wei_fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(conv->get_input_node_shared_ptr(1));
-        if (wei_fq && NetworkHelper::isQuantizeSupported(wei_fq) && NetworkHelper::isConstantPath(wei_fq)) {
-            const auto mutable_conv = std::const_pointer_cast<ov::op::v1::Convolution>(conv);
-            const auto wei_precision =
-                ov::pass::low_precision::WeightableLayerTransformation::getDataPrecisionOnWeights(mutable_conv,
-                                                                                                  {ov::element::i8});
-            is_i8_const_wei =
-                !wei_precision.empty() && wei_precision.precision == ov::element::i8 && !wei_precision.hasZeroPoint;
-        }
-    }
-    return is_u8_act_no_zp && is_i8_const_wei &&
-           aarch64::Int8ConvolutionExecutor::supportsU8Oc16Geometry(conv->get_input_shape(0),
-                                                                    conv->get_input_shape(1),
-                                                                    conv->get_output_shape(0));
-}
-
-bool is_arm64_oc1_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
-    if (conv->is_dynamic() || conv->get_dilations() != ov::Strides{1, 1}) {
-        return false;
-    }
-    using ov::pass::low_precision::NetworkHelper;
-    const auto act_dq = NetworkHelper::getDequantization(conv);
-    const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
-    const bool is_i8_act =
-        act_dq.data.get_node() != nullptr && !act_dq.subtract && act_dq.data.get_element_type() == ov::element::i8;
-    const bool is_u8_act_zp = act_dq.data.get_node() != nullptr && act_dq.data.get_element_type() == ov::element::u8 &&
-                              act_dq.subtract != nullptr && act_dq.subtractConstant != nullptr &&
-                              is_uniform_zero_point(act_dq.subtractConstant);
-    const bool is_i8_const_wei = wei_dq.data.get_node() != nullptr && !wei_dq.subtract &&
-                                 wei_dq.data.get_element_type() == ov::element::i8 &&
-                                 ov::is_type<ov::op::v0::Constant>(wei_dq.data.get_node_shared_ptr());
-    return (is_i8_act || is_u8_act_zp) && is_i8_const_wei &&
-           aarch64::Int8ConvolutionExecutor::supportsOc1Geometry(conv->get_input_shape(0),
-                                                                 conv->get_input_shape(1),
-                                                                 conv->get_output_shape(0),
-                                                                 conv->get_strides(),
-                                                                 {0, 0},
-                                                                 conv->get_pads_begin(),
-                                                                 conv->get_pads_end());
-}
-
-bool has_arm64_sparse_i8mm_inputs(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
-    if (conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} || conv->get_dilations() != ov::Strides{1, 1} ||
-        conv->get_pads_begin() != ov::CoordinateDiff{1, 1} || conv->get_pads_end() != ov::CoordinateDiff{1, 1}) {
-        return false;
-    }
-    using ov::pass::low_precision::NetworkHelper;
-    const auto act_dq = NetworkHelper::getDequantization(conv);
-    const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
-    const bool is_u8_act = act_dq.data.get_node() != nullptr && act_dq.data.get_element_type() == ov::element::u8;
-    const bool is_i8_const_wei = wei_dq.data.get_node() != nullptr && !wei_dq.subtract &&
-                                 wei_dq.data.get_element_type() == ov::element::i8 &&
-                                 ov::is_type<ov::op::v0::Constant>(wei_dq.data.get_node_shared_ptr());
-    if (!is_u8_act || !is_i8_const_wei) {
-        return false;
-    }
-    if (act_dq.subtract) {
-        const auto zp_const = act_dq.subtractConstant;
-        if (!zp_const || !is_uniform_zero_point(zp_const)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool is_arm64_sparse_i8mm_f32_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
-    return has_arm64_sparse_i8mm_inputs(conv) &&
-           aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(conv->get_input_shape(0),
-                                                                           conv->get_input_shape(1),
-                                                                           conv->get_output_shape(0));
-}
-
-bool is_arm64_sparse_i8mm_u8_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
-    if (!has_arm64_sparse_i8mm_inputs(conv) ||
-        !aarch64::Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(conv->get_input_shape(0),
-                                                                        conv->get_input_shape(1),
-                                                                        conv->get_output_shape(0))) {
-        return false;
-    }
-    auto consumer = get_consumer(conv->output(0));
-    if (consumer && ov::is_type<ov::op::v1::Add>(consumer)) {
-        consumer = get_consumer(consumer->output(0));
-    }
-    if (consumer && ov::is_type<ov::op::v0::Relu>(consumer)) {
-        consumer = get_consumer(consumer->output(0));
-    }
-    const auto fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(consumer);
-    if (!fq) {
-        return false;
-    }
-    const auto resolved_precision = ov::pass::low_precision::ResolvePrecisionAttribute::getDataPrecision(fq);
-    return resolved_precision.empty() ? fq->get_output_element_type(0) == ov::element::u8
-                                      : resolved_precision.precision == ov::element::Type_t::u8;
-}
-#endif
 
 }  // namespace
 
@@ -341,66 +221,144 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
         return false;
     }
 
-    if (ov::is_type<ov::op::v0::FakeQuantize>(first_consumer)) {
-        return true;
-    }
+    std::shared_ptr<const ov::op::v1::Add> add;
+    std::shared_ptr<const ov::op::v0::FakeQuantize> fq;
+    bool has_swish = false;
 
-    const auto add = ov::as_type_ptr<const ov::op::v1::Add>(first_consumer);
-    if (!add) {
-        return false;
-    }
+    if (const auto direct_fq = ov::as_type_ptr<const ov::op::v0::FakeQuantize>(first_consumer)) {
+        fq = direct_fq;
+    } else {
+        add = ov::as_type_ptr<const ov::op::v1::Add>(first_consumer);
+        if (!add) {
+            return false;
+        }
 
-    // Accept Conv->FQ, Conv->Add->FQ, Conv->Add->Swish->FQ and Conv->Add->PRelu (no FQ required).
-    const auto second_consumer = get_consumer(add->output(0));
-    if (!second_consumer) {
-        return false;
-    }
+        // Accept Conv->FQ, Conv->Add->FQ, Conv->Add->Swish->FQ and Conv->Add->PRelu (no FQ required).
+        const auto second_consumer = get_consumer(add->output(0));
+        if (!second_consumer) {
+            return false;
+        }
 
-    if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
-        return is_channel_bias_add(conv, add);
-    }
-
-    if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {
+        if (const auto bias_fq = ov::as_type_ptr<const ov::op::v0::FakeQuantize>(second_consumer)) {
+            if (!is_channel_bias_add(conv, add)) {
+                return false;
+            }
+            fq = bias_fq;
 #if defined(OPENVINO_ARCH_ARM64)
-        return is_channel_bias_add(conv, add) && second_consumer->get_input_node_ptr(0) == add.get() &&
-               (is_arm64_u8_oc16_conv(conv) || is_arm64_sparse_i8mm_f32_conv(conv));
-#else
-        return false;
+        } else if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {
+            if (!is_channel_bias_add(conv, add) || second_consumer->get_input_node_ptr(0) != add.get() ||
+                conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} ||
+                conv->get_dilations() != ov::Strides{1, 1} || conv->get_pads_begin() != ov::CoordinateDiff{1, 1} ||
+                conv->get_pads_end() != ov::CoordinateDiff{1, 1}) {
+                return false;
+            }
+            const auto& in_shape = conv->get_input_shape(0);
+            const auto& wei_shape = conv->get_input_shape(1);
+            const auto& out_shape = conv->get_output_shape(0);
+            // Only admit PRelu tails when a native ARM64 f32-output INT8 3x3 executor supports the shape and
+            // quantization contract; otherwise skip LPT upfront so upstream FakeQuantize nodes stay cleanly in FP16
+            // without extra dequantize/convert subgraphs.
+            using ov::pass::low_precision::NetworkHelper;
+            const auto act_dq = NetworkHelper::getDequantization(conv);
+            const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
+            const bool is_u8_act =
+                act_dq.data.get_node() != nullptr && act_dq.data.get_element_type() == ov::element::u8;
+            const auto wei_data_node = wei_dq.data.get_node_shared_ptr();
+            bool is_i8_const_wei = wei_data_node != nullptr && !wei_dq.subtract &&
+                                   wei_dq.data.get_element_type() == ov::element::i8 &&
+                                   (ov::is_type<ov::op::v0::Constant>(wei_data_node) ||
+                                    (ov::is_type<ov::op::v0::FakeQuantize>(wei_data_node) &&
+                                     NetworkHelper::isConstantPath(wei_data_node)));
+            if (!is_i8_const_wei && wei_dq.empty()) {
+                const auto wei_fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(conv->get_input_node_shared_ptr(1));
+                if (wei_fq && NetworkHelper::isQuantizeSupported(wei_fq) && NetworkHelper::isConstantPath(wei_fq)) {
+                    const auto mutable_conv = std::const_pointer_cast<ov::op::v1::Convolution>(conv);
+                    const auto wei_precision =
+                        ov::pass::low_precision::WeightableLayerTransformation::getDataPrecisionOnWeights(
+                            mutable_conv,
+                            {ov::element::i8});
+                    is_i8_const_wei = !wei_precision.empty() && wei_precision.precision == ov::element::i8 &&
+                                      !wei_precision.hasZeroPoint;
+                }
+            }
+            if (!is_u8_act || !is_i8_const_wei) {
+                return false;
+            }
+            if (!act_dq.subtract &&
+                aarch64::Int8ConvolutionExecutor::supportsU8Oc16Geometry(in_shape, wei_shape, out_shape)) {
+                return true;
+            }
+            if (act_dq.subtract) {
+                const auto zp_const = act_dq.subtractConstant;
+                if (!zp_const || !is_uniform_zero_point(zp_const)) {
+                    return false;
+                }
+            }
+            return aarch64::Int8ConvolutionExecutor::supportsSparseI8mmF32Geometry(in_shape, wei_shape, out_shape);
 #endif
+        } else if (ov::is_type<ov::op::v4::Swish>(second_consumer)) {
+            const auto third_consumer = get_consumer(second_consumer->output(0));
+            fq = ov::as_type_ptr<const ov::op::v0::FakeQuantize>(third_consumer);
+            if (!fq) {
+                return false;
+            }
+            has_swish = true;
+        } else {
+            return false;
+        }
     }
 
-    if (ov::is_type<ov::op::v4::Swish>(second_consumer)) {
-        const auto third_consumer = get_consumer(second_consumer->output(0));
-        return third_consumer && ov::is_type<ov::op::v0::FakeQuantize>(third_consumer);
-    }
-
-    return false;
-}
-
-bool match_conv_stride_oc_ic_limit(const std::shared_ptr<const ov::Node>& node,
-                                   const std::vector<int64_t>& strides,
-                                   const ov::Shape& kernel_shape,
-                                   size_t oc_ic_limit) {
 #if defined(OPENVINO_ARCH_ARM64)
-    // Temporary per-PR exemption for ARM64 Int8ConvolutionExecutor; match_conv_stride_oc_ic_limit is removed in #40778.
-    if (const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node);
-        conv && (is_arm64_u8_oc16_conv(conv) || is_arm64_oc1_conv(conv) || is_arm64_sparse_i8mm_u8_conv(conv) ||
-                 is_arm64_sparse_i8mm_f32_conv(conv))) {
-        return false;
+    using ov::pass::low_precision::NetworkHelper;
+    const auto act_dq = NetworkHelper::getDequantization(conv);
+    if (!act_dq.empty() && act_dq.data.get_node() != nullptr) {
+        const auto act_type = act_dq.data.get_element_type();
+        const bool has_subtract = act_dq.subtract != nullptr && !NetworkHelper::isZeroConst(act_dq.subtractConstant);
+        const bool has_uniform_u8_subtract = has_subtract && act_type == ov::element::u8 &&
+                                             act_dq.subtractConstant != nullptr &&
+                                             is_uniform_zero_point(act_dq.subtractConstant);
+
+        const bool is_f16_chain =
+            (add ? add->get_output_element_type(0) : fq->get_input_element_type(1)) == ov::element::f16;
+        if (is_f16_chain) {
+            // Skip biased convolutions whose activation zero-point Subtract cannot be fused on ARM64 before LPT
+            // splits the upstream FakeQuantize, so LPT cleanup folds dequantization back into pure FP16 FakeQuantize.
+            if (add && has_subtract) {
+                const auto rank = conv->get_input_partial_shape(0).rank();
+                const bool is_4d = rank.is_static() && rank.get_length() == 4;
+                if (!has_uniform_u8_subtract || has_swish || !is_4d) {
+                    return false;
+                }
+            }
+
+            // In FP16 inference mode, skip Winograd-favorable 3x3 s1 d1 p1 convolutions unless SparseI8mm U8 handles
+            // them on this host, avoiding post-LPT FallbackUnsupportedLPConvToFP16 overhead on upstream/downstream FQs.
+            if (!conv->is_dynamic() && conv->get_input_partial_shape(0).rank() == 4 &&
+                conv->get_strides() == ov::Strides{1, 1} && conv->get_dilations() == ov::Strides{1, 1} &&
+                conv->get_pads_begin() == ov::CoordinateDiff{1, 1} &&
+                conv->get_pads_end() == ov::CoordinateDiff{1, 1}) {
+                const auto& w_shape = conv->get_input_shape(1);
+                const bool is_fp16_winograd_favorable_3x3 = w_shape.size() == 4 && w_shape[2] == 3 && w_shape[3] == 3 &&
+                                                            w_shape[0] >= 64 && w_shape[1] >= 64 &&
+                                                            (w_shape[0] < 512 || w_shape[1] < 512);
+                if (is_fp16_winograd_favorable_3x3) {
+                    const bool valid_sparse_src =
+                        (!has_subtract && act_type == ov::element::u8) || has_uniform_u8_subtract;
+                    const bool supports_sparse_u8 =
+                        valid_sparse_src && !has_swish &&
+                        aarch64::Int8ConvolutionExecutor::supportsSparseI8mmU8Geometry(conv->get_input_shape(0),
+                                                                                       w_shape,
+                                                                                       conv->get_output_shape(0));
+                    if (!supports_sparse_u8) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 #endif
-    const auto weights_shape = "OC, IC, " + std::to_string(kernel_shape[0]) + ", " + std::to_string(kernel_shape[1]);
-    const auto weights_m = any_input(has_static_shape() && shape_matches(weights_shape));
-    const auto conv_m = wrap_type<ov::op::v1::Convolution>({any_input(), weights_m}, {{"strides", strides}});
-    Matcher matcher(conv_m);
-    if (!matcher.match(std::const_pointer_cast<ov::Node>(node))) {
-        return false;
-    }
 
-    const auto& symbols = matcher.get_symbols();
-    const auto oc = symbols.at("OC").i();
-    const auto ic = symbols.at("IC").i();
-    return (oc >= 0 && static_cast<size_t>(oc) < oc_ic_limit) || (ic >= 0 && static_cast<size_t>(ic) < oc_ic_limit);
+    return true;
 }
 
 }  // namespace ov::intel_cpu

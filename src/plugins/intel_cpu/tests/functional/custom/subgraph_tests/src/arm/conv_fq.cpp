@@ -700,6 +700,66 @@ TEST(smoke_SparseI8mmConvolutionCPU, U8AndF32DispatchAndAccuracy) {
 }
 #    endif
 
+TEST(smoke_FallbackUnsupportedLPConvCPU, FoldsActivationFQWithoutConvertOverhead) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod() || !ov::with_cpu_neon_fp16()) {
+        GTEST_SKIP() << "Arm DotProd and NEON FP16 are required";
+    }
+
+    ov::Core core;
+    // Uniform-zp u8 3x3 conv whose downstream FQ feeds Result (un-quantized by LPT cleanup -> FP16 fallback):
+    // FallbackUnsupportedLPConv must fold the single-consumer FQ -> Subtract -> Convert(f16) directly into
+    // FakeQuantize(->f16) without leaving an ActivationToFP16 node.
+    const Shape inShape{1, 20, 16, 16};
+    const auto param = std::make_shared<op::v0::Parameter>(element::f32, inShape);
+    const auto prelu = std::make_shared<op::v0::PRelu>(param, sdotScalar(0.1F));
+    const auto fqIn = utils::make_fake_quantize(prelu, element::f32, 256, {}, {-0.34F}, {0.49F}, {-0.34F}, {0.49F});
+    const auto wei = op::v0::Constant::create(element::i8, Shape{20, 20, 3, 3}, {1});
+    const auto wMul =
+        std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(wei, element::f32), sdotScalar(0.01F));
+    const auto conv = std::make_shared<op::v1::Convolution>(fqIn,
+                                                            wMul,
+                                                            Strides{1, 1},
+                                                            CoordinateDiff{1, 1},
+                                                            CoordinateDiff{1, 1},
+                                                            Strides{1, 1});
+    const auto bias = op::v0::Constant::create(element::f32, Shape{1, 20, 1, 1}, std::vector<float>(20, 0.05F));
+    const auto add = std::make_shared<op::v1::Add>(conv, bias);
+    const auto fqOut = utils::make_fake_quantize(add, element::f32, 256, {}, {-0.95F}, {0.48F}, {-0.95F}, {0.48F});
+    const auto model = std::make_shared<Model>(OutputVector{fqOut}, ParameterVector{param});
+
+    auto compiled = core.compile_model(model,
+                                       utils::DEVICE_CPU,
+                                       ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+                                       ov::hint::inference_precision(element::f16));
+    const auto runtimeModel = compiled.get_runtime_model();
+    for (const auto& op : runtimeModel->get_ordered_ops()) {
+        EXPECT_EQ(op->get_friendly_name().find("ActivationToFP16"), std::string::npos)
+            << "Unexpected ActivationToFP16 node: " << op->get_friendly_name();
+        const auto orig = op->get_rt_info().find(exec_model_info::ORIGINAL_NAMES);
+        if (orig != op->get_rt_info().end()) {
+            EXPECT_EQ(orig->second.as<std::string>().find("ActivationToFP16"), std::string::npos)
+                << "Unexpected ActivationToFP16 in originalLayersNames: " << orig->second.as<std::string>();
+        }
+    }
+    auto req = compiled.create_infer_request();
+    auto input = req.get_input_tensor();
+    std::fill_n(input.data<float>(), input.get_size(), 0.25F);
+    req.infer();
+    const auto out = req.get_output_tensor();
+
+    auto compiledRef = core.compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+    auto reqRef = compiledRef.create_infer_request();
+    auto inputRef = reqRef.get_input_tensor();
+    std::fill_n(inputRef.data<float>(), inputRef.get_size(), 0.25F);
+    reqRef.infer();
+    const auto outRef = reqRef.get_output_tensor();
+    ASSERT_EQ(out.get_size(), outRef.get_size());
+    for (size_t i = 0; i < out.get_size(); ++i) {
+        ASSERT_NEAR(out.data<const float>()[i], outRef.data<const float>()[i], 0.02F) << "i=" << i;
+    }
+}
+
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
