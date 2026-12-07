@@ -35,14 +35,13 @@ constexpr unsigned int CUDA_MAX_BLOCK_THREADS = 1024;
 constexpr unsigned int CUDA_MAX_GRID_X = 2147483647u;
 constexpr unsigned int CUDA_MAX_GRID_YZ = 65535;
 
-// How a launch places the NDRange on the CUDA axes, which cap block.z at 64 and grid.y/z at 65535. See
-// "Work-group layout on CUDA" in compat_common.cl for what the kernel sees in each block layout.
+// How a launch places the NDRange on the CUDA axes, which cap block.z at 64 and grid.y/z at 65535. The axes are moved
+// by renaming the special registers in the PTX (see apply_launch_layout), which the work-item built-ins read.
 enum class block_layout : uint8_t {
     plain,      // dimension d on axis d
     exchanged,  // local size (X, 1, Z) with Z > 64: the block (X, Z, 1)
-    folded,     // local size (X, Y, Z) with Z > 64 and Y > 1: the block (X, Z, Y), dimensions 1 and 2 folded
 };
-constexpr size_t block_layout_count = 3;
+constexpr size_t block_layout_count = 2;
 
 enum class grid_layout : uint8_t {
     plain,     // work-group dimension d on axis d
@@ -57,8 +56,6 @@ const char* layout_name(block_layout layout) {
         return "plain";
     case block_layout::exchanged:
         return "exchanged";
-    case block_layout::folded:
-        return "folded";
     }
     return "unknown";
 }
@@ -89,34 +86,35 @@ struct launch_layout {
 static_assert(block_layout_count * grid_layout_count == ptx_program::layout_count,
               "ptx_program::layout_count has to cover every launch layout");
 
-// The %envreg placeholders the NVIDIA compatibility prelude reads instead of the special registers that depend on the
-// block layout, and the register each block layout replaces them with. Keep them in sync with "Work-group layout on
-// CUDA" in compat_common.cl. %envreg9, which NVVM reads for get_work_dim() and patch_ptx_envreg leaves in place, rides
-// along as the last one: it does not depend on the layout and becomes 3 in every row, the rank kernel_selector
-// dispatches with (sycl_ptx_kernel::launch refuses the kernels that read it with any other rank).
-constexpr size_t layout_placeholder_count = 6;
-constexpr const char* layout_placeholders[layout_placeholder_count] = {
-    "%envreg27", "%envreg28", "%envreg29", "%envreg30", "%envreg31", "%envreg9"};
-constexpr const char* layout_placeholder_targets[block_layout_count][layout_placeholder_count] = {
-    // local id 1, local id 2, local size 1, local size 2 | fold divisor | work dim
-    {"%tid.y", "%tid.z", "%ntid.y", "%ntid.z", "%ntid.y", "3"},  // plain
-    {"%tid.z", "%tid.y", "%ntid.z", "%ntid.y", "%ntid.y", "3"},  // exchanged
-    {"%tid.y", "%tid.z", "%ntid.z", "%ntid.y", "%ntid.z", "3"},  // folded
-};
+// %envreg9, which NVVM reads for get_work_dim() and patch_ptx_envreg leaves in place, becomes 3, the rank
+// kernel_selector dispatches with (sycl_ptx_kernel::launch refuses the kernels that read it with any other rank).
+constexpr char work_dim_register[] = "%envreg9";
+constexpr char work_dim_value[] = "3";
 
-// The PTX to load for a launch layout: the placeholders replaced with the registers of its block layout, the y and z
-// extents of .reqntid/.maxntid exchanged when the block layout exchanges those axes, and %ctaid/%nctaid renamed to the
-// axes its grid layout puts the work-group dimensions on.
+// The PTX to load for a launch layout: %envreg9 replaced with the work dimension, %tid/%ntid and %ctaid/%nctaid
+// renamed to the axes its block and grid layouts put the dimensions on, and the y and z extents of .reqntid/.maxntid
+// exchanged when the block layout exchanges those axes. NVVM expands every work-item built-in into reads of these
+// registers at the call site, so the renaming reaches all of them, and the prelude's helpers read the same registers.
 std::string apply_launch_layout(const std::string& ptx, const launch_layout& layout) {
-    const auto& targets = layout_placeholder_targets[static_cast<size_t>(layout.block)];
-
     static constexpr char axis_suffix[3] = {'x', 'y', 'z'};
-    // grid_axis[d] is the CUDA grid axis that carries work-group dimension d.
+    // block_axis[d] and grid_axis[d] are the CUDA block and grid axes that carry dimension d.
+    size_t block_axis[3] = {0, 1, 2};
+    if (layout.block == block_layout::exchanged)
+        std::swap(block_axis[1], block_axis[2]);
     size_t grid_axis[3] = {0, 1, 2};
     if (layout.grid == grid_layout::swap_x_y)
         std::swap(grid_axis[0], grid_axis[1]);
     else if (layout.grid == grid_layout::swap_x_z)
         std::swap(grid_axis[0], grid_axis[2]);
+
+    // The leading '%' keeps the prefixes apart: '%tid.' never matches inside '%ntid.', nor '%ctaid.' inside '%nctaid.'.
+    struct renamed_register {
+        const char* prefix;
+        const size_t* axis;
+    };
+    const renamed_register renamed[] = {
+        {"%tid.", block_axis}, {"%ntid.", block_axis}, {"%ctaid.", grid_axis}, {"%nctaid.", grid_axis}};
+    const size_t work_dim_len = std::strlen(work_dim_register);
 
     std::string out;
     out.reserve(ptx.size());
@@ -126,28 +124,24 @@ std::string apply_launch_layout(const std::string& ptx, const launch_layout& lay
             continue;
         }
         bool replaced = false;
-        for (size_t p = 0; p < layout_placeholder_count && !replaced; ++p) {
-            // A placeholder is a whole register name: %envreg27 is not the start of %envreg270.
-            const size_t len = std::strlen(layout_placeholders[p]);
-            if (ptx.compare(i, len, layout_placeholders[p]) == 0 &&
-                (i + len == ptx.size() || !std::isdigit(static_cast<unsigned char>(ptx[i + len])))) {
-                out += targets[p];
-                i += len;
-                replaced = true;
-            }
+        // A whole register name: %envreg9 is not the start of %envreg90.
+        if (ptx.compare(i, work_dim_len, work_dim_register) == 0 &&
+            (i + work_dim_len == ptx.size() || !std::isdigit(static_cast<unsigned char>(ptx[i + work_dim_len])))) {
+            out += work_dim_value;
+            i += work_dim_len;
+            replaced = true;
         }
-        // The leading '%' keeps the prefixes apart: '%ctaid.' never matches inside '%nctaid.'.
-        for (const char* prefix : {"%ctaid.", "%nctaid."}) {
+        for (const auto& reg : renamed) {
             if (replaced)
                 break;
-            const size_t len = std::strlen(prefix);
-            if (i + len >= ptx.size() || ptx.compare(i, len, prefix) != 0)
+            const size_t len = std::strlen(reg.prefix);
+            if (i + len >= ptx.size() || ptx.compare(i, len, reg.prefix) != 0)
                 continue;
             const char* suffix = std::find(std::begin(axis_suffix), std::end(axis_suffix), ptx[i + len]);
             if (suffix == std::end(axis_suffix))
                 continue;
-            out += prefix;
-            out += axis_suffix[grid_axis[static_cast<size_t>(suffix - std::begin(axis_suffix))]];
+            out += reg.prefix;
+            out += axis_suffix[reg.axis[static_cast<size_t>(suffix - std::begin(axis_suffix))]];
             i += len + 1;
             replaced = true;
         }
@@ -347,7 +341,7 @@ ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
         }
     }
 
-    // The entry points that read %envreg9 (get_work_dim(), see layout_placeholders), which sycl_ptx_kernel::launch
+    // The entry points that read %envreg9 (get_work_dim(), see work_dim_register), which sycl_ptx_kernel::launch
     // runs with three-dimensional NDRanges only. The text from one .entry or .func to the next is one definition; a
     // .func that reads the register may be called from any entry point, so it counts against all of them.
     static const std::regex function_re(R"(\.(entry|func)\b)");
@@ -509,24 +503,8 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
         grid_extent[d] = global_extent[d] / block_extent[d];
     }
 
-    // CUDA caps the axes asymmetrically (block.z <= 64, grid.y and grid.z <= 65535), so the launch picks how the
-    // NDRange sits on them; see "Work-group layout on CUDA" in compat_common.cl for what each choice means to the
-    // kernel. Splitting a work-group across blocks instead would break barriers and __local sharing.
-    //  - Block: a local size (X, Y, Z) with Z > 64 runs as the block (X, Z, Y), dimensions 1 and 2 folded so that the
-    //    linear local id stays the OpenCL one. With Y == 1 this is a plain exchange of the two axes.
-    //  - Grid: a work-group count above 65535 along dimension 1 or 2 is moved to x. Work-groups are independent, so
-    //    their order does not matter and any exchange will do.
-    cuda_dispatch dispatch;
-    if (block_extent[2] > CUDA_MAX_BLOCK_Z)
-        dispatch.layout.block = block_extent[1] == 1 ? block_layout::exchanged : block_layout::folded;
-    if (grid_extent[1] > CUDA_MAX_GRID_YZ)
-        dispatch.layout.grid = grid_layout::swap_x_y;
-    else if (grid_extent[2] > CUDA_MAX_GRID_YZ)
-        dispatch.layout.grid = grid_layout::swap_x_z;
-
-    // Within 1024 work-items, every block layout keeps each axis within its limit: dimension 0 stays on x, and a fold
-    // puts Z <= 1024 on y and Y on z, where Y * Z <= 1024 and Z > 64 leave Y <= 15. The extents are checked one by
-    // one first, so that the product cannot overflow.
+    // A CUDA block holds at most 1024 work-items. The extents are checked one by one first, so that the product cannot
+    // overflow.
     if (block_extent[0] > CUDA_MAX_BLOCK_THREADS || block_extent[1] > CUDA_MAX_BLOCK_THREADS ||
         block_extent[2] > CUDA_MAX_BLOCK_THREADS ||
         block_extent[0] * block_extent[1] * block_extent[2] > CUDA_MAX_BLOCK_THREADS) {
@@ -534,6 +512,30 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
                        block_extent[0], ", ", block_extent[1], ", ", block_extent[2], ") has more than ",
                        CUDA_MAX_BLOCK_THREADS, " work-items, the most a CUDA block can hold");
     }
+
+    // CUDA caps the axes asymmetrically (block.z <= 64, grid.y and grid.z <= 65535), so the launch picks how the
+    // NDRange sits on them, and apply_launch_layout renames the special registers to match. Splitting a work-group
+    // across blocks instead would break barriers and __local sharing.
+    //  - Block: a local size (X, 1, Z) with Z > 64 runs as the block (X, Z, 1). With dimension 1 of size 1 the
+    //    hardware thread order, which compat_wg.cl groups into warps, stays the OpenCL linear local id; Z <= 1024 fits
+    //    on y. A local size (X, Y, Z) with Z > 64 and Y > 1 has no such exchange and is refused, as a local size that
+    //    does not divide the global size is.
+    //  - Grid: a work-group count above 65535 along dimension 1 or 2 is moved to x. Work-groups are independent, so
+    //    their order does not matter and any exchange will do.
+    cuda_dispatch dispatch;
+    if (block_extent[2] > CUDA_MAX_BLOCK_Z) {
+        if (block_extent[1] != 1) {
+            OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its work-group (", block_extent[0],
+                           ", ", block_extent[1], ", ", block_extent[2], ") has more than ", CUDA_MAX_BLOCK_Z,
+                           " work-items in dimension 2, the most a CUDA block holds along z, and dimension 2 can only be",
+                           " moved to y when dimension 1 has one work-item");
+        }
+        dispatch.layout.block = block_layout::exchanged;
+    }
+    if (grid_extent[1] > CUDA_MAX_GRID_YZ)
+        dispatch.layout.grid = grid_layout::swap_x_y;
+    else if (grid_extent[2] > CUDA_MAX_GRID_YZ)
+        dispatch.layout.grid = grid_layout::swap_x_z;
 
     size_t block_axes[3] = {block_extent[0], block_extent[1], block_extent[2]};
     if (dispatch.layout.block != block_layout::plain)
@@ -667,7 +669,7 @@ kernel_params build_kernel_params(const std::vector<sycl_base_kernel::arg_t>& ar
 }  // anonymous namespace
 
 void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& args_desc) {
-    // get_work_dim() reports 3 (see layout_placeholders), so a kernel that calls it runs with three-dimensional NDRanges
+    // get_work_dim() reports 3 (see work_dim_register), so a kernel that calls it runs with three-dimensional NDRanges
     // only, rather than see a rank that is not its own.
     const size_t work_dim = args_desc.workGroups.global.size();
     if (_state->reads_work_dim && work_dim != 3) {

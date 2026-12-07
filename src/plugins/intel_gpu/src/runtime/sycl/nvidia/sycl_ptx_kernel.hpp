@@ -58,7 +58,7 @@ public:
     // One module per launch layout (a block layout combined with a grid layout, see sycl_ptx_kernel.cpp): the
     // layout is baked into the PTX special registers, so each layout a kernel is launched through needs its own
     // rewritten module.
-    static constexpr size_t layout_count = 9;
+    static constexpr size_t layout_count = 6;
 
     // The largest alignment an OpenCL type needs (double16, long16), used for a __local parameter whose alignment
     // the PTX does not record: binaries cached before patch_ptx_local kept it.
