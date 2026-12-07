@@ -27,6 +27,16 @@ namespace {
 
 constexpr size_t kChannelBlock = 64;
 
+// A token flushes the state when it completes a cache interval or ends the sequence.
+inline bool is_flush_token(const int32_t prev_nums,
+                           const int32_t seq_interval,
+                           const int32_t t,
+                           const int32_t seq_tokens) {
+    const int32_t cached_tokens = prev_nums + (t + 1);
+    const bool interval_hit = (seq_interval > 0) && ((cached_tokens % seq_interval) == 0);
+    return interval_hit || (t == seq_tokens - 1);
+}
+
 // Flush state to conv_state_table when interval or last-token condition is met.
 // Called from the inner token loop of both ref and optimized kernels.
 template <typename StateType>
@@ -43,10 +53,8 @@ void maybe_flush_state(StateType* conv_state_table,
                        const size_t state_off,
                        const size_t h_count,
                        const size_t window) {
-    const int32_t cached_tokens = prev_nums + (t + 1);
-    const bool interval_hit = (seq_interval > 0) && ((cached_tokens % seq_interval) == 0);
-    const bool is_last_token = (t == seq_tokens - 1);
-    if (interval_hit || is_last_token) {
+    if (is_flush_token(prev_nums, seq_interval, t, seq_tokens)) {
+        const int32_t cached_tokens = prev_nums + (t + 1);
         const int32_t slot = (seq_interval > 0) ? (1 + (cached_tokens - 1) / seq_interval) : 1;
         if (slot < block_span) {
             const int32_t physical_block = block_indices[blk_begin + slot];
@@ -334,10 +342,79 @@ void paged_causal_conv1d_optimized(const DataT* input_embeds,
                  /*src_stride=*/h_count * window,
                  /*dst_stride=*/h_count * window);
 
+#    if defined(HAVE_AVX512F)
+        constexpr size_t direct_step = vec_len_f32_avx512;
+#    else
+        constexpr size_t direct_step = vec_len_f32_avx2;
+#    endif
+        // From the token that has window - 1 predecessors in this call, every tap is a row of input_embeds, so the
+        // taps are read from there instead of from a state that is shifted per channel. The state is rebuilt from
+        // those rows only when it is flushed. Weights and bias are converted once per task. Earlier tokens, and
+        // channel blocks with a scalar tail, keep the state-based path below.
+        const bool direct_taps = (h_count % direct_step == 0) && seq_tokens >= static_cast<int32_t>(window);
+        float wt_direct[4][kChannelBlock];
+        float bias_direct[kChannelBlock];
+        if (direct_taps) {
+            for (size_t i = 0; i < h_count; i++) {
+                const DataT* weight_h = conv_weight + (h_begin + i) * num_taps;
+                for (size_t k = 0; k < num_taps; k++) {
+                    wt_direct[k][i] = static_cast<float>(weight_h[k]);
+                }
+                bias_direct[i] = has_bias ? static_cast<float>(conv_bias[h_begin + i]) : 0.0F;
+            }
+        }
+
         for (int32_t t = 0; t < seq_tokens; t++) {
             const size_t token_idx = static_cast<size_t>(token_begin) + static_cast<size_t>(t);
             const auto* token_ptr = input_embeds + token_idx * hidden_size;
             auto* out_ptr = output_embeds + token_idx * hidden_size;
+
+            if (direct_taps && static_cast<size_t>(t) + 1 >= window) {
+                // Tap k reads the token (window - 1 - k * dilation) positions back.
+                const DataT* oldest_ptr = token_ptr - (window - 1) * hidden_size;
+                for (size_t i = 0; i < h_count; i += direct_step) {
+#    if defined(HAVE_AVX512F)
+                    auto acc = _mm512_loadu_ps(bias_direct + i);
+                    for (size_t k = 0; k < num_taps; k++) {
+                        acc = _mm512_fmadd_ps(mm512_uni_loadu_ps(oldest_ptr + k * dilation * hidden_size + h_begin + i),
+                                              _mm512_loadu_ps(wt_direct[k] + i),
+                                              acc);
+                    }
+                    mm512_uni_storeu_ps(out_ptr + h_begin + i, acc);
+#    else
+                    auto acc = _mm256_loadu_ps(bias_direct + i);
+                    for (size_t k = 0; k < num_taps; k++) {
+                        acc = _mm256_fmadd_ps(mm256_uni_loadu_ps(oldest_ptr + k * dilation * hidden_size + h_begin + i),
+                                              _mm256_loadu_ps(wt_direct[k] + i),
+                                              acc);
+                    }
+                    mm256_uni_storeu_ps(out_ptr + h_begin + i, acc);
+#    endif
+                }
+
+                if (is_flush_token(prev_nums, seq_interval, t, seq_tokens)) {
+                    for (size_t ch = h_begin; ch < h_end; ch++) {
+                        float* state_h = thread_local_state + ch * window;
+                        for (size_t w = 0; w < window; w++) {
+                            state_h[w] = static_cast<float>(oldest_ptr[w * hidden_size + ch]);
+                        }
+                    }
+                    maybe_flush_state(conv_state_table,
+                                      thread_local_state,
+                                      block_indices,
+                                      blk_begin,
+                                      block_span,
+                                      prev_nums,
+                                      seq_interval,
+                                      t,
+                                      seq_tokens,
+                                      state_stride,
+                                      state_off,
+                                      h_count,
+                                      window);
+                }
+                continue;
+            }
 
             // SIMD-accelerated paths for num_taps 3 and 4.
             // Each path: shift state, gather into aligned buffers, vectorized MAC, scalar tail.
