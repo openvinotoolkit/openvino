@@ -427,12 +427,4 @@ Example:
         </filters>
     </skip_config>
 
-    <!-- E#246319 -->
-    <skip_config>
-        <message>dummy-op-replacement=true tests fail on drivers from WW49 onwards</message>
-        <filters>
-            <filter>.*dummy-op-replacement=true.*</filter>
-        </filters>
-    </skip_config>
-
 </skip_configs>
