@@ -602,28 +602,37 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
 }
 #elif KERNEL_LAYOUT_OS_IYX_OSV32
     // global:[N/2, 1, GEMV_K_SPLIT], local:[16, 1, GEMV_K_SPLIT]
-    // Per-channel/per-tensor INT8/UINT8 K-split GEMV on os_iyx_osv32 layout [N/32, K, 32].
-    // Issues two 256B 16-bit block reads (BLOCK_READN(ushort, 8, ...)) per 16 K-steps so every lane wi_id
-    // holds channels (2*wi_id, 2*wi_id+1) for the SAME K row across all 16 lanes — folding uniform scalar
-    // sub_group_broadcast directly into compacted SIMD16 FP32 mad with zero lane-parity selects or shuffles,
-    // naturally transposing float2 accumulators via SLM, and hoisting ZP subtraction to the epilogue.
+    // Per-channel/per-tensor INT8/UINT8 K-split GEMV on os_iyx_osv32 layout [N/32, K, 32] for 1 <= GEMV_BATCH_M <= 6.
+    // Issues two 256B 16-bit block reads (BLOCK_READN(ushort, 8, ...)) per 16 K-steps so every lane wi_id holds
+    // channels (2*wi_id, 2*wi_id+1) for the SAME K row across all 16 lanes — folding uniform scalar broadcasts
+    // directly into compacted SIMD16 FP32 mad across all GEMV_BATCH_M tokens with half the accumulator registers
+    // (float2 acc[M], 0 B spill) and zero shuffles. Uses a <=3-token phased SLM reduction so SLM stays <= 4/8/16 KiB
+    // at K_SPLIT = 8/16/32, avoiding Gen12LP power-of-two SLM allocation cliffs and preserving 100% (K_SPLIT=8,16)
+    // and 86% (96/112, K_SPLIT=32) DSS hardware thread occupancy.
+#    define GEMV_SLM_BATCH (GEMV_BATCH_M <= 3 ? GEMV_BATCH_M : 3)
     const int n_base = (int)get_group_id(0) * 32;
     const int thr_id = (int)get_local_id(2);          // 0..GEMV_K_SPLIT-1
-    const int thr_num = (int)get_local_size(2);       // GEMV_K_SPLIT (8 or 16)
+    const int thr_num = (int)get_local_size(2);       // GEMV_K_SPLIT (8, 16, or 32)
     const int wi_id = (int)get_sub_group_local_id();  // 0..15
 
     const int k_blocks = WEIGHTS_K / 16;
     int kb0, kb1;
     FUNC_CALL(thread_task_splitter)(k_blocks, thr_num, thr_id, &kb0, &kb1);
 
-    __local float2 slm_sum[GEMV_K_SPLIT][16];
+    __local float2 slm_sum[GEMV_SLM_BATCH][GEMV_K_SPLIT][16];
 #    if DECOMPRESSION_ZP_TERM
-    __local float slm_asum[GEMV_K_SPLIT];
-    float a_lane_sum = 0.0f;
+    __local float slm_asum[GEMV_SLM_BATCH][GEMV_K_SPLIT];
+    float a_lane_sum[GEMV_BATCH_M];
 #    endif
 
     const __global uchar* w_base = (const __global uchar*)weights + (size_t)n_base * WEIGHTS_K;
-    float2 acc = (float2)(0.0f);
+    float2 acc[GEMV_BATCH_M];
+    unroll_for(int m = 0; m < GEMV_BATCH_M; ++m) {
+        acc[m] = (float2)(0.0f);
+#    if DECOMPRESSION_ZP_TERM
+        a_lane_sum[m] = 0.0f;
+#    endif
+    }
 
 #    if WEI_UINT8
 #        define GEMV_UNPACK_W2(u16_val) convert_float2(as_uchar2(u16_val))
@@ -631,18 +640,24 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
 #        define GEMV_UNPACK_W2(u16_val) convert_float2(as_char2(u16_val))
 #    endif
 
-#    define GEMV_STEP_ROW(w_u16, ks)                              \
-        do {                                                      \
-            const float a_k = sub_group_broadcast(in_f, (ks));    \
-            acc = fma((float2)(a_k), GEMV_UNPACK_W2(w_u16), acc); \
+#    define GEMV_STEP_ROW(w_u16, ks)                                  \
+        do {                                                          \
+            const float2 w2 = GEMV_UNPACK_W2(w_u16);                  \
+            unroll_for(int m = 0; m < GEMV_BATCH_M; ++m) {            \
+                const float a_k = sub_group_broadcast(in_f[m], (ks)); \
+                acc[m] = fma((float2)(a_k), w2, acc[m]);              \
+            }                                                         \
         } while (false)
 
     for (int kb = kb0; kb < kb1; ++kb) {
         const int k = kb * 16;
-        const float in_f = convert_float(as_half(GEMV_INPUT_BLOCK_READ(input, k)));
+        float in_f[GEMV_BATCH_M];
+        unroll_for(int m = 0; m < GEMV_BATCH_M; ++m) {
+            in_f[m] = convert_float(as_half(GEMV_INPUT_BLOCK_READ(input, (size_t)m * WEIGHTS_K + k)));
 #    if DECOMPRESSION_ZP_TERM
-        a_lane_sum += in_f;
+            a_lane_sum[m] += in_f[m];
 #    endif
+        }
         const __global uchar* wp = w_base + (size_t)k * 32;
         const ushort8 w_lo = BLOCK_READN(ushort, 8, wp, 0);
         const ushort8 w_hi = BLOCK_READN(ushort, 8, wp, 128);
@@ -668,66 +683,80 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
 #    undef GEMV_STEP_ROW
 #    undef GEMV_UNPACK_W2
 
-    slm_sum[thr_id][wi_id] = acc;
+    const int cur_n = n_base + wi_id;
+    unroll_for(int phase_base = 0; phase_base < GEMV_BATCH_M; phase_base += 3) {
+        const int phase_count = (GEMV_BATCH_M - phase_base < 3) ? (GEMV_BATCH_M - phase_base) : 3;
+        if (phase_base > 0) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        unroll_for(int mb = 0; mb < GEMV_SLM_BATCH; ++mb) {
+            if (mb < phase_count) {
+                const int m_src = phase_base + mb;
+                slm_sum[mb][thr_id][wi_id] = acc[m_src];
 #    if DECOMPRESSION_ZP_TERM
-    const float a_part = sub_group_reduce_add(a_lane_sum);
-    if (wi_id == 0) {
-        slm_asum[thr_id] = a_part;
-    }
+                const float a_part = sub_group_reduce_add(a_lane_sum[m_src]);
+                if (wi_id == 0) {
+                    slm_asum[mb][thr_id] = a_part;
+                }
 #    endif
-    barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
 
-    if (thr_id == 0) {
-        const int cur_n = n_base + wi_id;
-        float2 sum_value = (float2)(0.0f, 0.0f);
-        unroll_for(int s = 0; s < GEMV_K_SPLIT; ++s) {
-            const __local float* row = (const __local float*)slm_sum[s];
-            sum_value[0] += row[wi_id];
-            sum_value[1] += row[16 + wi_id];
-        }
+        if (thr_id < phase_count) {
+            const int m = phase_base + thr_id;
+            const size_t out_off = (size_t)m * WEIGHTS_N + (size_t)cur_n;
+            float2 sum_value = (float2)(0.0f, 0.0f);
+            unroll_for(int s = 0; s < GEMV_K_SPLIT; ++s) {
+                const __local float* row = (const __local float*)slm_sum[thr_id][s];
+                sum_value[0] += row[wi_id];
+                sum_value[1] += row[16 + wi_id];
+            }
 #    if DECOMPRESSION_ZP_TERM
-        float a_total = 0.0f;
-        unroll_for(int s = 0; s < GEMV_K_SPLIT; ++s) {
-            a_total += slm_asum[s];
-        }
+            float a_total = 0.0f;
+            unroll_for(int s = 0; s < GEMV_K_SPLIT; ++s) {
+                a_total += slm_asum[thr_id][s];
+            }
 #        if DECOMPRESSION_ZP_SCALAR
-        const float zp0 = (float)(DECOMPRESSION_ZP_VALUE);
-        const float zp1 = zp0;
+            const float zp0 = (float)(DECOMPRESSION_ZP_VALUE);
+            const float zp1 = zp0;
 #        elif DECOMPRESSION_ZP_LENGTH > 1
-        const float zp0 = convert_float(zps[cur_n]);
-        const float zp1 = convert_float(zps[cur_n + 16]);
+            const float zp0 = convert_float(zps[cur_n]);
+            const float zp1 = convert_float(zps[cur_n + 16]);
 #        else
-        const float zp0 = convert_float(zps[0]);
-        const float zp1 = zp0;
+            const float zp0 = convert_float(zps[0]);
+            const float zp1 = zp0;
 #        endif
-        sum_value[0] = fma(-zp0, a_total, sum_value[0]);
-        sum_value[1] = fma(-zp1, a_total, sum_value[1]);
+            sum_value[0] = fma(-zp0, a_total, sum_value[0]);
+            sum_value[1] = fma(-zp1, a_total, sum_value[1]);
 #    endif
 #    if DECOMPRESSION_SCALE_TERM
 #        if DECOMPRESSION_SCALE_LENGTH > 1
-        const float sc0 = convert_float(scales[cur_n]);
-        const float sc1 = convert_float(scales[cur_n + 16]);
+            const float sc0 = convert_float(scales[cur_n]);
+            const float sc1 = convert_float(scales[cur_n + 16]);
 #        else
-        const float sc0 = convert_float(scales[0]);
-        const float sc1 = sc0;
+            const float sc0 = convert_float(scales[0]);
+            const float sc1 = sc0;
 #        endif
-        sum_value[0] *= sc0;
-        sum_value[1] *= sc1;
+            sum_value[0] *= sc0;
+            sum_value[1] *= sc1;
 #    endif
 #    if BIAS_TERM
-        sum_value[0] += convert_float(bias[cur_n]);
-        sum_value[1] += convert_float(bias[cur_n + 16]);
+            sum_value[0] += convert_float(bias[cur_n]);
+            sum_value[1] += convert_float(bias[cur_n + 16]);
 #    endif
 #    if HAS_FUSED_OPS
-        for (int i = 0; i < 2; i++) {
-            FUSED_OPS_VEC
-            output[cur_n + 16 * i] = FUSED_OPS_RESULT_VEC;
-        }
+            for (int i = 0; i < 2; i++) {
+                FUSED_OPS_VEC
+                output[out_off + 16 * i] = FUSED_OPS_RESULT_VEC;
+            }
 #    else
-        output[cur_n] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[0], ACTIVATION_PARAMS_TYPED));
-        output[cur_n + 16] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[1], ACTIVATION_PARAMS_TYPED));
+            output[out_off] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[0], ACTIVATION_PARAMS_TYPED));
+            output[out_off + 16] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[1], ACTIVATION_PARAMS_TYPED));
 #    endif
+        }
     }
+#    undef GEMV_SLM_BATCH
 }
 #endif
 

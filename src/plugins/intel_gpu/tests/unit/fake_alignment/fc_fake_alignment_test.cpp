@@ -324,7 +324,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              {1, 512, 1024, 4, 16, 16, 8},
                              {1, 128, 1024, 1, 16, 16, 8},
                              {1, 512, 1000, 1, 16, 16, 8},
-                             {2, 512, 1024, 1, 16, 16, 8},
+                             {2, 512, 1024, 1, 16, 2, 8},
+                             {2, 512, 1024, 4, 16, 16, 8},
+                             {6, 512, 1024, 1, 16, 6, 8},
+                             {7, 512, 1024, 1, 16, 16, 8},
                          }));
 
 class fully_connected_skip_fake_align_test : public testing::TestWithParam<fc_fake_align_params> {};
