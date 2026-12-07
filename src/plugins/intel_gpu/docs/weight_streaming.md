@@ -44,6 +44,10 @@ written. A blob imported from a memory stream, an encrypted blob, or an unaligne
 The streaming options (`ssd_dir`, `host_budget`, `ssd_direct`) are not part of the blob; the import uses the options of the
 import call, and the plan is recomputed for the requested budget.
 
+Compiling from an `ov::Model` makes the core hash all weights to build the cache key, which reads the whole model file through
+the memory mapping and keeps those pages in the working set while the model object is alive. Compile from the model path
+(`compile_model(path, ...)`), or release the model after compiling, to keep memory low when a cached blob is used.
+
 ## Errors
 
 `compile_model` throws when the SSD directory does not exist, when it has less free space than the streamed weights need,
