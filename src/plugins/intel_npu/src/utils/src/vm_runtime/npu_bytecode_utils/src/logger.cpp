@@ -268,7 +268,7 @@ LogLevel intel_npu::vm::detail::getEffectiveLogLevel() {
 #else
     // std::call_once ensures thread-safe one-time initialization with minimal overhead on reads.
     std::call_once(logLevelFlag, []() {
-        LogLevel value = LogLevel::Error;
+        LogLevel value = LogLevel::Warn;
         if (auto logLevelStr = isEnvVarSet("NPU_VM_LOG_LEVEL"); logLevelStr.has_value()) {
             value = parseLogLevelString(logLevelStr.value());
         } else if (auto logLevelStr = isEnvVarSet("OV_NPU_LOG_LEVEL"); logLevelStr.has_value()) {
