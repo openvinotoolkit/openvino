@@ -906,8 +906,8 @@ void Convolution::initializeInputZeroPoints(const uint8_t* inputZpData, const si
 }
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
-void Convolution::initializeInputZeroPointsACL(int32_t zeroPoint) {
-    CPU_NODE_ASSERT(inputZeroPoints.empty() && legacyInputZeroPoints.empty(), "input zero points are already set");
+void Convolution::initializeArmInputZeroPoint(uint8_t zeroPoint) {
+    CPU_NODE_ASSERT(m_attrs.inputZeroPointsType == ZeroPointsType::None, "input zero points are already set");
     m_attrs.inputZeroPoint = zeroPoint;
     m_attrs.inputZeroPointsType = ZeroPointsType::PerTensor;
 }
