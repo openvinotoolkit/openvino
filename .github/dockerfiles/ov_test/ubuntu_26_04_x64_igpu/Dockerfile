@@ -28,7 +28,6 @@ RUN apt-get update && \
         pigz \
         clang \
         python3.14-dev \
-        python3.14-distutils \
         python3.14-venv \
         libhdf5-dev \
         xvfb \
@@ -40,15 +39,12 @@ RUN apt-get update && \
         libsm6 \
         libxext6 \
         libgl1 \
-        libgl1-mesa-glx \
         libglib2.0-0 \
         clinfo \
         libegl-mesa0 \
-        libegl1-mesa \
         libegl1-mesa-dev \
         libgl1-mesa-dev \
         libgl1-mesa-dri \
-        libglapi-mesa \
         libgles2-mesa-dev \
         libglx-mesa0 \
         libxatracker2 \
