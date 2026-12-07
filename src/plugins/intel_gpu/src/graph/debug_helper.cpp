@@ -4,6 +4,7 @@
 
 #include "debug_helper.hpp"
 
+#include <exception>
 #include <regex>
 
 #include "intel_gpu/runtime/execution_config.hpp"
@@ -293,17 +294,29 @@ void write_text_lines_parallel(std::ofstream& file_stream, int64_t n_lines, int6
     // align > block_size: one group of align lines per block, processed by one thread
     const int64_t lines_per_block = std::max(align_down(block_size), align);
     std::vector<std::string> chunk_text;
+    std::vector<std::exception_ptr> parallel_for_errors;
     for (int64_t block_begin = 0; block_begin < n_lines; block_begin += lines_per_block) {
         const int64_t block_lines = std::min(lines_per_block, n_lines - block_begin);
         const int64_t n_chunks = num_chunks_of(block_lines);
         chunk_text.resize(static_cast<size_t>(n_chunks));
+        parallel_for_errors.assign(static_cast<size_t>(n_chunks), nullptr);
         ov::parallel_for(static_cast<size_t>(n_chunks), [&](size_t c) {
-            auto& out = chunk_text[c];
-            out.clear();
-            const int64_t begin = block_begin + align_down(block_lines * static_cast<int64_t>(c) / n_chunks);
-            const int64_t end = block_begin + align_down(block_lines * static_cast<int64_t>(c + 1) / n_chunks);
-            format_lines(begin, end, out);
+            // An exception must not leave the parallel region (OMP terminates): rethrown below
+            try {
+                auto& out = chunk_text[c];
+                out.clear();
+                const int64_t begin = block_begin + align_down(block_lines * static_cast<int64_t>(c) / n_chunks);
+                const int64_t end = block_begin + align_down(block_lines * static_cast<int64_t>(c + 1) / n_chunks);
+                format_lines(begin, end, out);
+            } catch (...) {
+                parallel_for_errors[c] = std::current_exception();
+            }
         });
+        for (const auto& error : parallel_for_errors) {
+            if (error) {
+                std::rethrow_exception(error);
+            }
+        }
         for (int64_t c = 0; c < n_chunks; ++c) {
             file_stream.write(chunk_text[c].data(), static_cast<std::streamsize>(chunk_text[c].size()));
         }
