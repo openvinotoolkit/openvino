@@ -38,7 +38,7 @@ echo "::endgroup::"
 
 # The compiler cache server must keep its own Azure environment.
 if [[ "${1##*/}" == cmake ]]; then
-    sccache --start-server
+    sccache --zero-stats
 fi
 
 # Per-step runner paths and tokens vary even when the input snapshot is identical.
