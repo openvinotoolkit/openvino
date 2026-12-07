@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "signature": "file DOWNLOAD cannot compute hash on failed download status SSL connect error|Network",
+  "signature_hash": "c5ba96e8a6cdade5",
+  "title": "Android build fails: CMake cannot download stb_image.h (SSL connect error)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-07T12:31:55Z",
+  "last_seen": "2026-12-07T12:31:55Z",
+  "recent_run_urls": ["https://github.com/openvinotoolkit/openvino/actions/runs/47818142387"],
+  "affected_prs": ["https://github.com/openvinotoolkit/openvino/pull/39859"],
+  "recent_timestamps": ["2026-12-07T12:31:55Z"],
+  "rerun_search_string": "SSL connect error"
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-12-31-55-776-47818142387",
+  "timestamp": "2026-12-07T12:31:55Z",
+  "run_id": "47818142387",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47818142387",
+  "workflow_name": "Android",
+  "pr_number": "39859",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39859",
+  "author": "abhinavtop1G",
+  "category": "Network",
+  "title": "Android build fails: CMake cannot download stb_image.h (SSL connect error)",
+  "signature": "file DOWNLOAD cannot compute hash on failed download status SSL connect error|Network",
+  "signature_hash": "c5ba96e8a6cdade5",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build x64",
+      "conclusion": "failure",
+      "symptom": "CMake - configure OpenVINO failed: file(DOWNLOAD) of stb_image.h from raw.githubusercontent.com hit SSL connect error"
+    },
+    {
+      "name": "ci/gha_overall_status_android",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because Build x64 failed"
+    }
+  ],
+  "key_errors": [
+    "CMake Error at /__w/openvino/openvino/openvino.genai/samples/cpp/image_generation/CMakeLists.txt:11 (file):\n  file DOWNLOAD cannot compute hash on failed download\n\n    status: [35;\"SSL connect error\"]",
+    "-- Configuring incomplete, errors occurred!\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "During CMake configure of the Android build (Build x64 job, step CMake - configure OpenVINO, 12:20:16-12:25:47 UTC), file(DOWNLOAD) in openvino.genai/samples/cpp/image_generation/CMakeLists.txt:11 tried to fetch stb_image.h from raw.githubusercontent.com. The TLS connection failed with SSL connect error, so the download aborted and CMake stopped with Configuring incomplete. PR 39859 changes only ONNX frontend and documentation files and does not touch the failing sample, so the failure is an external network/TLS problem rather than a code defect.",
+  "reproduction_steps": "N/A - transient network/TLS failure when reaching raw.githubusercontent.com from CI runners; not reproducible outside CI on demand.",
+  "recommended_actions": [
+    "Re-run the failed jobs or re-add the PR to the merge queue (remediate_transient_failure requested for this run).",
+    "If it recurs, check raw.githubusercontent.com reachability and TLS from the aks-linux runners and escalate to infrastructure if persistent.",
+    "Consider vendoring stb_image.h or caching it in the genai clone step so configure does not depend on a live download."
+  ],
+  "prevention_strategies": "Avoid build-time network downloads in CMake configure for samples, or cache/vendor required single-header dependencies. Keep the signature on the rerunner allowlist (SSL connect error is already listed in errors_to_look_for.json).",
+  "historical_context": "No prior pattern record with this exact signature. Related Network patterns: 2a69e2049aca6b9b (file DOWNLOAD HTTP response code said error, Windows Debug, run 32134198125) and b8b6bc5f75a07aea (file DOWNLOAD could not resolve hostname, run 28425259819). Both were transient and resolved on rerun."
+}
