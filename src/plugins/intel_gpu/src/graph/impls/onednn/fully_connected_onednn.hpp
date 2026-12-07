@@ -35,18 +35,28 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
 
     // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
-    // 8-bit weights. Only weights OCL can handle qualify: in the transposed layout and without batch dims, which OCL flattens.
-    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& in_layout, const layout& wei_layout) {
-        if (!prim.compressed_weights || !prim.weights_transposed || in_layout.data_type != data_types::f32) {
+    // 8-bit weights. Only FCs that OCL handles qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not
+    // their scales), f16 or f32 scales and a scalar or 8-bit zero point (OCL reads both as plain numbers, without bf16 decoding
+    // or sub-byte unpacking), and an output type that OCL writes. input_layout(i) returns the layout of input i.
+    template <typename InputLayout>
+    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& out_layout, const InputLayout& input_layout) {
+        const auto& in_layout = input_layout(0);
+        if (!prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || in_layout.data_type != data_types::f32 ||
+            !one_of(out_layout.data_type, {data_types::f32, data_types::f16, data_types::i8, data_types::u8})) {
             return false;
         }
-        const auto& wei_shape = wei_layout.get_partial_shape();
-        for (size_t i = 0; i + 2 < prim.weights_rank && i < wei_shape.size(); i++) {
-            if (wei_shape[i] != 1) {
+        size_t idx = prim.bias.is_valid() ? 3 : 2;
+        if (prim.decompression_scale.is_valid() && !one_of(input_layout(idx++).data_type, {data_types::f16, data_types::f32})) {
+            return false;
+        }
+        if (prim.decompression_zero_point.is_valid()) {
+            const auto& zp_layout = input_layout(idx);
+            const bool scalar_zp = prim.decompression_zero_point_scalar.has_value() && zp_layout.is_static() && zp_layout.count() == 1;
+            if (!scalar_zp && !one_of(zp_layout.data_type, {data_types::u8, data_types::i8})) {
                 return false;
             }
         }
-        const auto wei_dt = wei_layout.data_type;
+        const auto wei_dt = input_layout(1).data_type;
         if (one_of(wei_dt, {data_types::u4, data_types::i4})) {
             return true;
         }
@@ -77,7 +87,9 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         if (forced != forcing.end() && forced->second.impl_type == impl_types::onednn) {
             return true;
         }
-        return !prefer_ocl_for_f32_compressed(*prim, params.get_input_layout(0), params.get_input_layout(1));
+        return !prefer_ocl_for_f32_compressed(*prim, params.get_output_layout(0), [&](size_t idx) -> const layout& {
+            return params.get_input_layout(idx);
+        });
     }
 
     bool validate_impl(const program_node& node) const override {
@@ -123,7 +135,9 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         bool u8s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) &&
                          one_of(wei_dt, {data_types::i8, data_types::u8}) &&
                          one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i32, data_types::i8, data_types::u8});
-        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, in_layout, fc_node.weights().get_output_layout(false))) {
+        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, out_layout, [&](size_t idx) -> const layout& {
+                return idx == 1 ? fc_node.weights().get_output_layout(false) : fc_node.get_input_layout(idx);
+            })) {
             LOG_AND_RETURN_FALSE(node);
         }
 

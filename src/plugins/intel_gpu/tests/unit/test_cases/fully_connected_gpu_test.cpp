@@ -7,6 +7,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/runtime/utils.hpp>
+#include <optional>
 
 #include "fully_connected_inst.h"
 #include "intel_gpu/plugin/remote_context.hpp"
@@ -6973,6 +6974,112 @@ TEST(fully_connected_onednn_gpu, f32_compressed_u8_batched_weights_onednn) {
         const float expected = i < rows * ofm ? 304.0f : 528.0f;
         ASSERT_NEAR(expected, output[i], 1e-2f) << "i = " << i;
     }
+}
+
+// The OCL FC flattens 3D weights but not their scales, reads scales and zero points as plain numbers (no bf16 decoding, no
+// sub-byte unpacking) and writes no bf16. Such an FC with f32 activations and one row stays on oneDNN on Intel GPUs.
+static void test_f32_compressed_fc_keeps_onednn(data_types wei_dt,
+                                                data_types scale_dt,
+                                                std::optional<data_types> zp_dt,
+                                                data_types out_dt,
+                                                bool weights_3d = false) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
+        GTEST_SKIP();
+
+    const bool is_int4 = wei_dt == data_types::u4 || wei_dt == data_types::i4;
+    const bool is_signed = wei_dt == data_types::i8 || wei_dt == data_types::i4;
+    const int64_t ifm = 128, ofm = 64;
+    const int64_t scale_group = is_int4 ? 32 : ifm;
+    const int64_t scale_groups = ifm / scale_group;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto weights = rg.generate_random_1d<int>(ofm * ifm, is_signed ? -8 : 0, is_signed ? 7 : 15, 1);
+    const auto scales = round_to_data_type(rg.generate_random_1d<float>(ofm * scale_groups, 0.01, 0.05, 1000), scale_dt);
+    // A different zero point per output channel: read as bytes, the packed u4 pair {0, 1} would give 16
+    std::vector<int> zps(ofm, 0);
+    if (zp_dt) {
+        for (int64_t o = 0; o < ofm; ++o)
+            zps[o] = static_cast<int>(o % 16);
+    }
+    const auto input = rg.generate_random_1d<float>(ifm, -1, 1);
+
+    auto pack_int4 = [](const std::vector<int>& values) {
+        std::vector<uint8_t> packed(values.size() / 2);
+        for (size_t i = 0; i < packed.size(); ++i)
+            packed[i] = static_cast<uint8_t>((values[2 * i] & 0xF) | ((values[2 * i + 1] & 0xF) << 4));
+        return packed;
+    };
+    auto shape = [&](int64_t rows, int64_t cols) {
+        return weights_3d ? ov::PartialShape{1, rows, cols} : ov::PartialShape{rows, cols};
+    };
+    auto weights_mem = engine.allocate_memory({shape(ofm, ifm), wei_dt, format::bfyx});
+    if (is_int4) {
+        set_values(weights_mem, pack_int4(weights));
+    } else if (is_signed) {
+        set_values(weights_mem, std::vector<int8_t>(weights.begin(), weights.end()));
+    } else {
+        set_values(weights_mem, std::vector<uint8_t>(weights.begin(), weights.end()));
+    }
+    auto scale_mem = engine.allocate_memory({shape(ofm, scale_groups), scale_dt, format::bfyx});
+    set_values_as(scale_mem, scales);
+    auto zp_mem = engine.allocate_memory({shape(ofm, 1), zp_dt.value_or(data_types::u8), format::bfyx});
+    if (zp_dt == data_types::u4 || zp_dt == data_types::i4) {
+        set_values(zp_mem, pack_int4(zps));
+    } else {
+        set_values(zp_mem, std::vector<uint8_t>(zps.begin(), zps.end()));
+    }
+    auto input_mem = engine.allocate_memory({shape(1, ifm), data_types::f32, format::bfyx});
+    set_values(input_mem, input);
+
+    const size_t rank = weights_3d ? 3 : 2;
+    topology topology(input_layout("input", input_mem->get_layout()),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem),
+                      data("zp", zp_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", zp_dt ? "zp" : "", out_dt, rank, rank));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    EXPECT_TRUE(network.get_primitive("fc")->get_impl()->is_onednn());
+    auto output_mem = outputs.at("fc").get_memory();
+    std::vector<float> output(ofm);
+    if (out_dt == data_types::bf16) {
+        cldnn::mem_lock<ov::bfloat16> lock(output_mem, get_test_stream());
+        for (int64_t o = 0; o < ofm; ++o)
+            output[o] = static_cast<float>(lock[o]);
+    } else {
+        cldnn::mem_lock<float> lock(output_mem, get_test_stream());
+        for (int64_t o = 0; o < ofm; ++o)
+            output[o] = lock[o];
+    }
+    for (int64_t o = 0; o < ofm; ++o) {
+        float ref = 0.f;
+        for (int64_t i = 0; i < ifm; ++i)
+            ref += input[i] * (weights[o * ifm + i] - zps[o]) * scales[o * scale_groups + i / scale_group];
+        const float tolerance = out_dt == data_types::bf16 ? 2e-2f + std::abs(ref) * 1e-2f : 2e-2f;
+        ASSERT_NEAR(ref, output[o], tolerance) << "ofm " << o;
+    }
+}
+
+TEST(fully_connected_onednn_gpu, f32_compressed_u4_packed_zp_onednn) {
+    test_f32_compressed_fc_keeps_onednn(data_types::u4, data_types::f16, data_types::u4, data_types::f32);
+}
+
+TEST(fully_connected_onednn_gpu, f32_compressed_i8_bf16_scale_onednn) {
+    test_f32_compressed_fc_keeps_onednn(data_types::i8, data_types::bf16, std::nullopt, data_types::f32);
+}
+
+TEST(fully_connected_onednn_gpu, f32_compressed_i8_bf16_output_onednn) {
+    test_f32_compressed_fc_keeps_onednn(data_types::i8, data_types::f16, std::nullopt, data_types::bf16);
+}
+
+TEST(fully_connected_onednn_gpu, f32_compressed_i8_singleton_batch_weights_onednn) {
+    test_f32_compressed_fc_keeps_onednn(data_types::i8, data_types::f16, std::nullopt, data_types::f32, true);
 }
 
 TEST(fully_connected_3d_onednn_gpu, compressed_int4_scale_static) {
