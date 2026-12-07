@@ -130,6 +130,35 @@ TEST(CompiledModelOutputNames, PreserveNamesAfterClone) {
     }
 }
 
+TEST(CompiledModelOutputNames, KeepNamesOfOutputsSharingTensor) {
+    for (const bool direct : {false, true}) {
+        SCOPED_TRACE(direct);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+        input->output(0).set_names({"input"});
+        ov::Output<ov::Node> source = input;
+        if (!direct) {
+            source = std::make_shared<ov::op::v0::Relu>(input);
+            source.set_names({"source"});
+        }
+        ov::ResultVector results;
+        for (const auto* name : {"first", "second", "third"}) {
+            results.push_back(std::make_shared<ov::op::v0::Result>(source));
+            results.back()->output(0).set_names({name});
+        }
+        auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+
+        auto plugin = std::make_shared<ov::MockIPlugin>();
+        auto compiled = std::make_shared<ov::MockICompiledModel>(model->clone(), plugin);
+        for (const auto& output : compiled->ov::ICompiledModel::outputs()) {
+            if (direct) {
+                EXPECT_THAT(output.get_names(), UnorderedElementsAre("input", "first", "second", "third"));
+            } else {
+                EXPECT_THAT(output.get_names(), UnorderedElementsAre("first", "second", "third"));
+            }
+        }
+    }
+}
+
 class CompiledModelWithIInferReqTests : public CompiledModelTests {
 protected:
     std::shared_ptr<ov::MockIAsyncInferRequest> mock_infer_request;

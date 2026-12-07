@@ -118,7 +118,10 @@ ov::ICompiledModel::ICompiledModel(const std::shared_ptr<const ov::Model>& model
             new_result->output(0).get_rt_info() = result->output(0).get_rt_info();
             auto old_tensor = result->output(0).get_tensor_ptr();
             if (tensor_map.count(old_tensor)) {
+                // Outputs sharing a tensor share one descriptor, so it must carry each output's names.
+                const auto names = new_result->output(0).get_names();
                 new_result->output(0).set_tensor_ptr(tensor_map[old_tensor]);
+                new_result->output(0).get_tensor().add_names(names);
             } else {
                 tensor_map[old_tensor] = new_result->output(0).get_tensor_ptr();
             }
