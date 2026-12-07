@@ -1,5 +1,6 @@
 ir_version: 8
 graph {
+  name: "dft_20_axis"
   node {
     input: "data"
     input: ""
