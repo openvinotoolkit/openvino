@@ -3544,13 +3544,17 @@ bool primitive_inst::is_valid_fusion() const {
     // changed after fusion (e.g. an in place crop pads it), or the FC may get an OCL impl although it preferred oneDNN when it was
     // fused (e.g. oneDNN rejects a post-op fused later). update_impl() selects a oneDNN impl whenever one is available, so only
     // FCs without it may run with an OCL impl.
-    if (get_node().is_type<fully_connected>() && get_node().as<fully_connected>().get_primitive()->input_size > 3 && !_impls_factory->has(impl_types::onednn)) {
-        const auto& node_out_pshape = get_node().get_output_layout().get_partial_shape();
-        for (const auto& fd : fuse_descriptors) {
-            for (size_t i = 0; fd.has_outer_dep() && i < fd.deps.size(); ++i) {
-                const auto& peer = get_node().get_input_layout(fd.outer_dep_start_idx + i);
-                if (!fully_connected_inst::can_view_fused_peer_in_2d(peer, node_out_pshape)) {
-                    LOG_AND_RETURN_FALSE(_node);
+    if (get_node().is_type<fully_connected>()) {
+        const auto& fc_prim = get_node().as<fully_connected>().get_primitive();
+        // A GNK FC runs only on the CM impl
+        if (fc_prim->input_size > 3 && fc_prim->weights_layout != ov::intel_gpu::op::FcWeightsLayout::GNK && !_impls_factory->has(impl_types::onednn)) {
+            const auto& node_out_pshape = get_node().get_output_layout().get_partial_shape();
+            for (const auto& fd : fuse_descriptors) {
+                for (size_t i = 0; fd.has_outer_dep() && i < fd.deps.size(); ++i) {
+                    const auto& peer = get_node().get_input_layout(fd.outer_dep_start_idx + i);
+                    if (!fully_connected_inst::can_view_fused_peer_in_2d(peer, node_out_pshape)) {
+                        LOG_AND_RETURN_FALSE(_node);
+                    }
                 }
             }
         }

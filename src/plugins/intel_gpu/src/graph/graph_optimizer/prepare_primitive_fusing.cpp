@@ -690,6 +690,10 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             if (node.get_primitive()->input_size <= 3) {
                 return true;
             }
+            // A GNK FC runs only on the CM impl, which checks its peers itself
+            if (node.get_primitive()->weights_layout == ov::intel_gpu::op::FcWeightsLayout::GNK) {
+                return true;
+            }
             if (lo.has_all_enabled_onednn_impls_optimization_attribute() && lo.get_preferred_impl_type(node, format::any /*dummy*/) == impl_types::onednn) {
                 return true;
             }
