@@ -851,6 +851,8 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
+        ov::PropertyName{ov::intel_gpu::record_replay.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::record_replay_dynamic.name(), PropertyMutability::RW},
     };
 
     return caching_properties;
