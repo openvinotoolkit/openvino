@@ -529,3 +529,77 @@ TEST_P(swiglu_2dtype_test, dynamic) {
             << " gpu=" << gpu_val << " ref=" << ref_val << " diff=" << diff;
     }
 }
+
+// GPT-OSS MoE SwiGLUWithClamp shape [M, 1, 5760] -> [M, 1, 2880] (glu_stride=2, gate_idx=0,
+// clamp=[-7, 7], swish_beta=1.702, up_add_val=1.0) across dynamic prefill -> decode -> prefill.
+TEST_P(swiglu_2dtype_test, gpt_oss_clamp_alternating_dynamic_2880) {
+    auto& engine = get_test_engine();
+    const auto dt = GetParam();
+    const int32_t W_out = 2880;
+    const int32_t W_in = 2 * W_out;
+    const int32_t glu_stride = 2;
+    const int32_t gate_idx = 0;
+    const float clamp_min = -7.0f;
+    const float clamp_max = 7.0f;
+    const float swish_beta = 1.702f;
+    const float up_add_val = 1.0f;
+
+    auto input_layout_dyn = layout{ov::PartialShape{ov::Dimension::dynamic(), 1, W_in}, dt, format::bfyx};
+    topology topo;
+    topo.add(input_layout("input", input_layout_dyn));
+    topo.add(swiglu("swiglu",
+                    input_info("input"),
+                    2,
+                    glu_stride,
+                    ov::op::internal::GLU::GluType::Swish,
+                    gate_idx,
+                    clamp_min,
+                    clamp_max,
+                    swish_beta,
+                    up_add_val,
+                    tensor()));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"swiglu", ov::intel_gpu::ImplementationDesc{format::bfyx, "swiglu_gpu_opt"}}}));
+
+    network net(engine, topo, config);
+
+    for (int32_t M : {64, 4, 129}) {
+        auto input_mem = engine.allocate_memory({ov::PartialShape{M, 1, W_in}, dt, format::bfyx});
+        auto output_ref = engine.allocate_memory({ov::PartialShape{M, 1, W_out}, data_types::f32, format::bfyx});
+
+        if (dt == data_types::bf16) {
+            tests::set_random_values<ov::bfloat16>(input_mem, true, 7, 10);
+        } else {
+            tests::set_random_values<ov::float16>(input_mem, true, 10, 10);
+        }
+
+        swiglu_ref_typed(dt, input_mem, output_ref, M, W_out, glu_stride, gate_idx,
+                         ov::op::internal::GLU::GluType::Swish, clamp_min, clamp_max, swish_beta, up_add_val);
+
+        net.set_input_data("input", input_mem);
+        auto outputs = net.execute();
+        auto output = outputs.at("swiglu").get_memory();
+
+        cldnn::mem_lock<ov::bfloat16> gpu_bf16(output, get_test_stream());
+        cldnn::mem_lock<ov::float16> gpu_f16(output, get_test_stream());
+        cldnn::mem_lock<float> ref_ptr(output_ref, get_test_stream());
+
+        const float abs_floor = (dt == data_types::bf16) ? 0.25f : 0.05f;
+        const float rel_tol = (dt == data_types::bf16) ? 0.01f : 0.03f;
+        for (size_t i = 0; i < output_ref->count(); ++i) {
+            const float gpu_val = (dt == data_types::bf16) ? static_cast<float>(gpu_bf16[i]) : static_cast<float>(gpu_f16[i]);
+            const float ref_val = ref_ptr[i];
+            const float diff = std::abs(gpu_val - ref_val);
+            ASSERT_LE(diff, std::max(abs_floor, std::abs(ref_val) * rel_tol)) << "M=" << M << " i=" << i;
+        }
+    }
+}
+
+// Non-vector-aligned split stride (glu_stride=12) + unaligned tail on SwiGLUKernelOpt.
+TEST_P(swiglu_2dtype_test, opt_split_unaligned_stride_and_tail) {
+    run_swiglu(GetParam(), "swiglu_gpu_opt", /*C=*/3, /*W_out=*/12, /*glu_stride=*/12, /*gate_idx=*/1,
+               ov::op::internal::GLU::GluType::Swish, -5.0f, 5.0f, 1.5f, 0.5f);
+}

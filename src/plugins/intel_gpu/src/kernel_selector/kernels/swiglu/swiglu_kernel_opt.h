@@ -12,7 +12,11 @@ public:
     SwiGLUKernelOpt() : SwiGLUKernelBase("swiglu_gpu_opt") {}
     ~SwiGLUKernelOpt() override = default;
 
+    JitConstants GetJitConstants(const swiglu_params& params, const CommonDispatchData& dispatchData) const override;
+    CommonDispatchData SetDefault(const swiglu_params& params) const override;
+
 protected:
+    static size_t GetVecSize(const swiglu_params& params);
     KernelsPriority GetKernelsPriority(const Params& params) const override;
     ParamsKey GetSupportedKey() const override;
 };

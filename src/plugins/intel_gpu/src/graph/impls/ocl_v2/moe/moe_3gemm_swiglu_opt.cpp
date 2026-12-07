@@ -188,28 +188,77 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
-auto calc_thread_count(RuntimeParams& params, const size_t vector_size, const size_t hidden_size) {
-    auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
-    const uint64_t threads_needed = (hidden_size + vector_size - 1) / vector_size;
-    size_t local_threads_needed = std::min(threads_needed, max_wgs);
-    size_t batches_per_thread = 1;
-    size_t unaligned_elements = 0;
+constexpr size_t kMaxRoutingTileWgs = 256;
+constexpr size_t kMinRoutingTokensPerWg = 4;
 
-    if (threads_needed <= max_wgs) {
-        batches_per_thread = 1;
-        unaligned_elements = hidden_size % vector_size;
+size_t calc_num_routing_wgs(size_t token_num) {
+    const size_t clamped_tokens = std::max<size_t>(token_num, 1);
+    return std::min<size_t>(kMaxRoutingTileWgs, (clamped_tokens + kMinRoutingTokensPerWg - 1) / kMinRoutingTokensPerWg);
+}
+
+size_t get_routing_hist_lws(const cldnn::device_info& info) {
+    return std::min<size_t>(256, info.max_work_group_size);
+}
+
+size_t get_routing_scan_lws(const cldnn::device_info& info, size_t num_experts) {
+    const size_t sg_size = (info.arch >= gpu_arch::xe2) ? 32 : 16;
+    const size_t aligned = ((std::max<size_t>(num_experts, 1) + sg_size - 1) / sg_size) * sg_size;
+    return std::min<size_t>(aligned, std::min<size_t>(256, info.max_work_group_size));
+}
+
+size_t get_routing_scatter_lws(const cldnn::device_info& info, size_t num_experts) {
+    static constexpr std::array<size_t, 5> candidates = {256, 128, 64, 32, 16};
+    for (const size_t cand : candidates) {
+        const size_t slm_bytes = (cand + (1 + cand / 16) * num_experts) * sizeof(int32_t);
+        if (cand <= info.max_work_group_size && slm_bytes <= info.max_local_mem_size) {
+            return cand;
+        }
+    }
+    return 0;
+}
+
+bool can_use_multi_wg_grouped_routing(const RuntimeParams& params) {
+    const auto& info = params.get_device_info();
+    if (!info.supports_work_group_collective_functions || info.max_work_group_size < 16) {
+        return false;
+    }
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const size_t num_experts = static_cast<size_t>(config.num_expert);
+    if (num_experts == 0 || num_experts > 1024 || config.top_k == 0) {
+        return false;
+    }
+    const size_t hist_slm = 4 * num_experts * sizeof(int32_t);
+    const size_t scan_slm = (num_experts + 1) * sizeof(int32_t);
+    if (std::max(hist_slm, scan_slm) > info.max_local_mem_size) {
+        return false;
+    }
+    return get_routing_scatter_lws(info, num_experts) > 0;
+}
+
+auto calc_thread_count(const RuntimeParams& params, const size_t vector_size, const size_t hidden_size) {
+    const auto& info = params.get_device_info();
+    const size_t max_wgs = info.max_work_group_size;
+    const size_t sg_size = (info.arch >= gpu_arch::xe2) ? 32 : 16;
+    const size_t vec_count = std::max<size_t>(1, hidden_size / std::max<size_t>(vector_size, 1));
+    const size_t max_allowed = std::min<size_t>(256, (max_wgs >= sg_size) ? (max_wgs / sg_size) * sg_size : max_wgs);
+
+    size_t local_threads = 1;
+    if (max_allowed == 0) {
+        local_threads = std::min<size_t>(max_wgs, vec_count);
+    } else if (vec_count <= 128) {
+        const size_t aligned = ((vec_count + sg_size - 1) / sg_size) * sg_size;
+        local_threads = std::min<size_t>(aligned, max_allowed);
+    } else if (max_allowed >= 256 && (vec_count % 256 == 0 || (vec_count > 512 && vec_count % 128 != 0))) {
+        local_threads = 256;
     } else {
-        batches_per_thread = (threads_needed + max_wgs - 1) / max_wgs;
-        auto new_block_size = batches_per_thread * vector_size;
-        unaligned_elements = hidden_size % new_block_size;
-
-        local_threads_needed = hidden_size / new_block_size;
-        auto partialblock = (hidden_size % new_block_size != 0) ? 1 : 0;
-        local_threads_needed += partialblock;
+        local_threads = std::min<size_t>(128, max_allowed);
     }
 
-    return std::tuple{local_threads_needed, batches_per_thread, unaligned_elements};
+    const size_t batches_per_thread = std::max<size_t>(1, (vec_count + local_threads - 1) / local_threads);
+    const size_t unaligned_elements = hidden_size % vector_size;
+    return std::tuple{local_threads, batches_per_thread, unaligned_elements};
 }
+
 class MoE3GemmSwigluPrefillGather : public KernelGenerator {
 public:
     MoE3GemmSwigluPrefillGather() : KernelGenerator("moe_gather_ref", "prefill_gather") {}
@@ -222,17 +271,13 @@ protected:
             jit.remove(name);
         }
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
-        // auto& engine = params.prog->get_engine();
-        // const auto& info = engine.get_device_info();
 
         auto hidden_size = desc->_config.hidden_size;
         auto block_size = get_vec_size(params);
-        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
+        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(params, block_size, hidden_size);
 
         jit.make("HIDDEN_SIZE", hidden_size);
         jit.make("VEC_BLK_SIZE", block_size);
-        jit.make("BATCHES_PER_THREAD", batches_per_thread);
-        jit.make("UNALIGNED_ELEMENTS", unaligned_elements);
 
         jit.make("INPUT0_TYPE", "half");
         jit.make("INPUT1_TYPE", "int");
@@ -306,17 +351,20 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
 
         auto hidden_size = desc->_config.hidden_size;
-        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), 4, hidden_size);
+        constexpr size_t vec_blk_size = 8;
+        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(params, vec_blk_size, hidden_size);
+        (void)local_threads_count;
+        (void)unaligned_elements;
 
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
         jit.make("ACTIVE_EXPERTS", desc->_config.top_k);
         jit.make("HIDDEN_SIZE", hidden_size);
-        jit.make("VEC_BLK_SIZE", 4);
+        jit.make("VEC_BLK_SIZE", vec_blk_size);
         jit.make("BATCHES_PER_THREAD", batches_per_thread);
 
         jit.make("INPUT0_TYPE", "half");  // mlp_down output
         jit.make("INPUT1_TYPE", "half");  // experts router weights
-        jit.make("INPUT2_TYPE", "int");   // gathered row index per (token, top_k)
+        jit.make("INPUT2_TYPE", "int");   // gathered row index per (token, topk)
         jit.make("OUTPUT_TYPE", "half");
 
         return jit;
@@ -328,6 +376,70 @@ protected:
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {}};
+    }
+};
+
+class MoE3GemmSwigluRoutingStageBase : public KernelGenerator {
+public:
+    explicit MoE3GemmSwigluRoutingStageBase(std::string_view suffix) : KernelGenerator("moe_scatter_reduction_row_lut", suffix) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = KernelGenerator::get_jit_constants(params);
+        jit.remove("OPTIONAL_SHAPE_INFO_ARG");
+        const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+        jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
+        jit.make("NUM_TOTAL_EXPERTS", config.num_expert);
+        jit.make("NUM_EXPERTS_PER_TOKEN", config.top_k);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
+        return {};
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& /*params*/, KernelData& /*kd*/, ImplRuntimeParams* /*rt_params*/) {}};
+    }
+};
+
+class MoE3GemmSwigluRoutingHist : public MoE3GemmSwigluRoutingStageBase {
+public:
+    MoE3GemmSwigluRoutingHist() : MoE3GemmSwigluRoutingStageBase("routing_hist") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = MoE3GemmSwigluRoutingStageBase::get_jit_constants(params);
+        jit.make("MOE_ROUTING_HIST_STAGE", 1);
+        return jit;
+    }
+};
+
+class MoE3GemmSwigluRoutingScan : public MoE3GemmSwigluRoutingStageBase {
+public:
+    MoE3GemmSwigluRoutingScan() : MoE3GemmSwigluRoutingStageBase("routing_scan") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = MoE3GemmSwigluRoutingStageBase::get_jit_constants(params);
+        jit.make("MOE_ROUTING_SCAN_STAGE", 1);
+        return jit;
+    }
+};
+
+class MoE3GemmSwigluRoutingScatter : public MoE3GemmSwigluRoutingStageBase {
+public:
+    MoE3GemmSwigluRoutingScatter() : MoE3GemmSwigluRoutingStageBase("routing_scatter") {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = MoE3GemmSwigluRoutingStageBase::get_jit_constants(params);
+        const auto num_experts = static_cast<size_t>(params.typed_desc<moe_3gemm_fused_compressed>()->_config.num_expert);
+        const size_t scatter_lws = std::max<size_t>(16, get_routing_scatter_lws(params.get_device_info(), num_experts));
+        jit.make("MOE_ROUTING_SCATTER_STAGE", 1);
+        jit.make("MOE_ROUTING_SCATTER_LWS", scatter_lws);
+        jit.make("MOE_ROUTING_SCATTER_BLOCKS", scatter_lws / 16);
+        return jit;
     }
 };
 
@@ -647,6 +759,10 @@ public:
     // u3 decode on the moe_3gemm_int3 batched GEMV
     Stage::Ptr int3_gemv_gate_up = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::GATE_UP);
     Stage::Ptr int3_gemv_down = make_stage<MoE3GemmInt3Gemv>(MoE3GemmInt3Gemv::Projection::DOWN);
+    // Multi-WG GPU routing stages for grouped_gemm prefill (zero DtoM/MtoD bulk copies)
+    Stage::Ptr grouped_routing_hist = make_stage<MoE3GemmSwigluRoutingHist>();
+    Stage::Ptr grouped_routing_scan = make_stage<MoE3GemmSwigluRoutingScan>();
+    Stage::Ptr grouped_routing_scatter = make_stage<MoE3GemmSwigluRoutingScatter>();
 
     struct dnnl_weights {
         dnnl::memory weight;
@@ -1061,6 +1177,7 @@ public:
     // Instance-specific flags (not static to avoid race conditions)
     // Set by config: build the routing masks on the GPU for prefill, overriding the per-impl heuristic
     bool force_gpu_mask_gen_prefill = false;
+    bool use_multi_wg_grouped_routing = false;
     // Weights without a batched GEMV OCL kernel run decode through OneDNN grouped GEMM instead
     MoeGemmImpl decode_impl = MoeGemmImpl::batched_gemv;  // token_num <= batched_gemv_threshold
     MoeGemmImpl prefill_impl = MoeGemmImpl::per_expert_onednn;
@@ -1080,18 +1197,19 @@ public:
             if (_weight_provider->is_offloaded()) {
                 return false;
             }
-            // GPU mask gen avoids the host sync on topk, but the host never sees the real max rows per expert, which the
-            // grouped GEMM needs as a dispatch hint, so token_num is used instead. That is exact for one token
-            // but oversizes the dispatch for more (25-token prefill: 452 vs 290 ms on Qwen3.6-35B-A3B int3).
-            return force_gpu_mask_gen_prefill || token_num == 1;
+            return force_gpu_mask_gen_prefill || token_num == 1 || use_multi_wg_grouped_routing;
         default:
             return false;
         }
     }
 
-    // Whether the grouped GEMM GPU mask gen stage and its per-expert buffers are needed
-    bool needs_grouped_gpu_mask_gen() const {
-        return decode_impl == MoeGemmImpl::grouped_gemm || (prefill_impl == MoeGemmImpl::grouped_gemm && force_gpu_mask_gen_prefill);
+    // Whether the single-WG grouped GEMM GPU mask gen stage and its per-expert buffers are needed
+    bool needs_grouped_gpu_mask_gen(const cldnn::device_info& info, size_t num_expert) const {
+        if (num_expert > info.max_work_group_size) {
+            return false;
+        }
+        return decode_impl == MoeGemmImpl::grouped_gemm ||
+               (prefill_impl == MoeGemmImpl::grouped_gemm && force_gpu_mask_gen_prefill && !use_multi_wg_grouped_routing);
     }
 
     // Resident single-token decode on the batched GEMV path uses none of the gather/scatter scratch buffers
@@ -1202,8 +1320,15 @@ public:
             add_stage(grouped_gemm_prefill_swiglu, params);
             add_stage(prefill_scatter_reduce_row_lut, params);
         }
-        if (needs_grouped_gpu_mask_gen()) {
+        use_multi_wg_grouped_routing = (prefill_impl == MoeGemmImpl::grouped_gemm || decode_impl == MoeGemmImpl::grouped_gemm) &&
+                                       !_weight_provider->is_offloaded() && can_use_multi_wg_grouped_routing(params);
+        if (needs_grouped_gpu_mask_gen(params.get_device_info(), static_cast<size_t>(cur_moe->_config.num_expert))) {
             add_stage(grouped_gemm_mask_gen, params);
+        }
+        if (use_multi_wg_grouped_routing) {
+            add_stage(grouped_routing_hist, params);
+            add_stage(grouped_routing_scan, params);
+            add_stage(grouped_routing_scatter, params);
         }
     }
 
@@ -1439,6 +1564,7 @@ public:
     void save(BinaryOutputBuffer& ob) const override {
         PrimitiveImplOCL::save(ob);
         ob << force_gpu_mask_gen_prefill;
+        ob << use_multi_wg_grouped_routing;
         ob << make_data(&prefill_impl, sizeof(prefill_impl));
         ob << make_data(&decode_impl, sizeof(decode_impl));
         for (size_t nb : int3_gemv_nbs) {
@@ -1452,6 +1578,7 @@ public:
         // Read execution-path flags before init() so any future init() logic
         // that depends on them sees the deserialized (not default) values.
         ib >> force_gpu_mask_gen_prefill;
+        ib >> use_multi_wg_grouped_routing;
         ib >> make_data(&prefill_impl, sizeof(prefill_impl));
         ib >> make_data(&decode_impl, sizeof(decode_impl));
         for (size_t& nb : int3_gemv_nbs) {
@@ -1480,6 +1607,7 @@ public:
         cur_moe->_down_group_size = _down_group_size;
         cur_moe->_weight_provider = _weight_provider;  // shared across clones within the same network
         cur_moe->force_gpu_mask_gen_prefill = force_gpu_mask_gen_prefill;
+        cur_moe->use_multi_wg_grouped_routing = use_multi_wg_grouped_routing;
         cur_moe->prefill_impl = prefill_impl;
         cur_moe->decode_impl = decode_impl;
         cur_moe->int3_gemv_nbs = int3_gemv_nbs;
@@ -1510,29 +1638,37 @@ public:
         //         scratch.up = up(scratch.x)
         //         scratch.gate = gate(scratch.x) * scratch.up
         //         scratch.y = down(scratch.gate) * routing_weights
-        internal_buffers.emplace_back(layout_down_out, false);  // 2: up/gate input, scratch.x has same layout with down output (GPU-only)
+        // Because OneDNN GPU requires an in-order queue and scratch.x is dead once gate finishes
+        // (before down writes scratch.y), scratch.x aliases buffer 1 (MOE_INTERNAL_BUFFER_DOWN_OUTPUT),
+        // saving max_batch * hidden_size * sizeof(dt) (~744 MB at 16k on Gemma-4-26B).
+        layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
+        internal_buffers.emplace_back(layout_unused, false);      // 2: unused slot (scratch.x aliases buffer 1)
         layout routing_layout(ov::Shape{max_batch}, data_type, cldnn::format::bfyx);
         internal_buffers.emplace_back(routing_layout, false);     // 3: routing_weights
         internal_buffers.emplace_back(layout_gateup_out, false);  // 4: gate output, scratch.gate has same layout with up (GPU-only)
 
-        // expert masks for gpu
+        // expert masks for gpu (only required by per_expert_onednn or OTD fallback)
+        const bool needs_per_expert_masks =
+            prefill_impl == MoeGemmImpl::per_expert_onednn || decode_impl == MoeGemmImpl::per_expert_onednn || _weight_provider->is_offloaded();
         layout index_layout(ov::Shape{expert_num, token_num}, ov::element::i32, cldnn::format::bfyx);
-        internal_buffers.emplace_back(index_layout, false);  // 5: expert_mask_batch
-        internal_buffers.emplace_back(index_layout, false);  // 6: expert_mask_topk
+        internal_buffers.emplace_back(needs_per_expert_masks ? index_layout : layout_unused, false);  // 5: expert_mask_batch
+        internal_buffers.emplace_back(needs_per_expert_masks ? index_layout : layout_unused, false);  // 6: expert_mask_topk
 
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] get_internal_buffer_descs(): prefill_impl=" << static_cast<int>(prefill_impl)
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
-        // for grouped_gemm: scatter_reduce via moe_scatter_reduction_row_lut; gather uses the token idx buffer, OneDNN desc uses the grouped offsets
+        // for grouped_gemm: gather & scatter_reduce both consume row_lut; OneDNN desc consumes grouped offsets
         if (prefill_impl == MoeGemmImpl::grouped_gemm && needs_gather_scratch(token_num)) {
-            // Only the grouped GPU mask gen writes the per-expert buffers (one entry per activated expert).
-            layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
+            // Only the single-WG grouped GPU mask gen writes the per-expert buffers (one entry per activated expert).
             layout layout_per_expert(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            const bool grouped_decode = needs_grouped_gpu_mask_gen();
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 8: token len per activated expert
+            const bool grouped_single_wg = has_stage(grouped_gemm_mask_gen);
+            internal_buffers.emplace_back(grouped_single_wg ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
+            internal_buffers.emplace_back(grouped_single_wg ? layout_per_expert : layout_unused, false);  // 8: token len per activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 9: flat token idx per expert (for gather)
-            internal_buffers.emplace_back(layout_unused, false);     // 10: actual_used_expert_num (written by the mask gen, not read back)
+            internal_buffers.emplace_back(layout_token_idx, false);  // 9: flat token idx per expert (for coalesced pull gather)
+            layout layout_routing_tiles(ov::Shape{use_multi_wg_grouped_routing ? (kMaxRoutingTileWgs * expert_num + 1) : size_t{1}},
+                                        ov::element::i32,
+                                        cldnn::format::bfyx);
+            internal_buffers.emplace_back(layout_routing_tiles, false);  // 10: routing tile counts/offsets + max_tokens slot
             // int32_t end-offsets per expert for OneDNN grouped memory descriptor
             // offsets[e] = sum(n_0..n_e), the exclusive end index of expert e in the flat buffer
             layout layout_grouped_offsets(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
@@ -1576,7 +1712,7 @@ public:
         // Routing weights scratch buffer (used in prefill paths and reused as shared_gate_vals in batched GEMV)
         scratch.routing_weights = intermediates_memories[MOE_INTERNAL_BUFFER_ROUTING_WEIGHTS];
         if (needs_gather_scratch(token_num)) {
-            scratch.x = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
+            scratch.x = intermediates_memories[MOE_INTERNAL_BUFFER_DOWN_OUTPUT];
             scratch.gate = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_OUTPUT];
         }
         // Per-expert masks feed only the per-expert onednn loop, which the other paths fall back to only with offloaded
@@ -2302,7 +2438,7 @@ public:
         // The OTD fallbacks of single-token steps get here without the gather scratch or the expert masks
         auto token_num = get_seq_len(hidden_states_layout);
         const auto& intermediates_memories = instance.get_intermediates_memories();
-        scratch.x = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
+        scratch.x = intermediates_memories[MOE_INTERNAL_BUFFER_DOWN_OUTPUT];
         scratch.gate = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_OUTPUT];
         if (scratch.expert_masks.empty()) {
             prepare_expert_masks(instance, scratch, token_num);
@@ -2508,50 +2644,55 @@ public:
                                << ", max_tokens_per_expert=" << max_tokens_per_expert << ", num_actually_used_experts=" << num_actually_used_experts
                                << std::endl;
 
-        // Upload metadata: token list for gather, end-offsets for OneDNN. row_lut was uploaded above.
+        // Upload metadata: token list for gather, end-offsets for OneDNN; row_lut was uploaded above.
         intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]
             ->copy_from(stream, tokens_per_expert_cpu.data(), 0, 0, tokens_per_expert_cpu.size() * sizeof(tokens_per_expert_cpu[0]), true);
         intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]
             ->copy_from(stream, grouped_offsets_cpu.data(), 0, 0, grouped_offsets_cpu.size() * sizeof(grouped_offsets_cpu[0]), true);
 
-        return exec_grouped_gemm_core(ret_event, stream, instance, scratch, max_tokens_per_expert);
+        return exec_grouped_gemm_core(ret_event, stream, instance, scratch, std::max<int>(1, max_tokens_per_expert));
     }
 
-    // Steps 2-6 of the grouped GEMM path. Expects the gather token list, the grouped end-offsets and row_lut
-    // in the internal buffers, written by the CPU (exec_grouped_gemm_cpu_mask_gen) or GPU (exec_grouped_gemm_gpu_mask_gen) mask gen.
-    cldnn::event::ptr exec_grouped_gemm_core(cldnn::event::ptr ret_event,
-                                             cldnn::stream& stream,
-                                             typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
-                                             scratch_buffers& scratch,
-                                             int max_tokens_per_expert) {
+    // Step 2 of the grouped GEMM path: coalesced pull gather writing expert-grouped rows sequentially.
+    cldnn::event::ptr exec_grouped_gemm_gather(cldnn::event::ptr dep_event,
+                                               typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                               scratch_buffers& scratch,
+                                               size_t token_num) {
+        const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
+        const auto& intermediates_memories = instance.get_intermediates_memories();
+        const auto hidden_size = static_cast<size_t>(_hidden_size);
+        const auto block_size = get_vec_size(*instance.get_impl_params());
+        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(*instance.get_impl_params(), block_size, hidden_size);
+        (void)batches_per_thread;
+        (void)unaligned_elements;
+        const size_t total_gathered_tokens = token_num * static_cast<size_t>(config.top_k);
+
+        return execute_stage({dep_event},
+                             instance,
+                             *grouped_gemm_prefill_gather,
+                             {instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
+                              intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]},
+                             {scratch.x},
+                             {total_gathered_tokens * local_threads_count, 1, 1},
+                             {local_threads_count, 1, 1});
+    }
+
+    // Steps 3-6 of the grouped GEMM path (OneDNN grouped GEMMs + scatter_reduce) after gather has been enqueued.
+    cldnn::event::ptr exec_grouped_gemm_after_gather(cldnn::event::ptr ret_event,
+                                                     cldnn::stream& stream,
+                                                     typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                                     scratch_buffers& scratch,
+                                                     int max_tokens_per_expert) {
         const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
         auto& dnn_stream = stream.get_onednn_stream();
 
         auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
+        (void)hidden_states_mem_ptr;
         auto token_num = get_seq_len(hidden_states_layout);
         auto final_hidden_states_mem_ptr = instance.output_memory_ptr(0);
         auto routing_mem_ptr = scratch.topk_weights;
         const auto& intermediates_memories = instance.get_intermediates_memories();
         int total_gathered_tokens = static_cast<int>(token_num) * static_cast<int>(config.top_k);
-
-        // ----------------------------------------------------------------
-        // Step 2: GPU gather – reorder input tokens sorted by expert
-        // ----------------------------------------------------------------
-        {
-            auto hidden_size = _hidden_size;
-            auto block_size = get_vec_size(*instance.get_impl_params());
-            auto [local_threads_count, batches_per_thread, unaligned_elements] =
-                calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), block_size, hidden_size);
-
-            ret_event = execute_stage({ret_event},
-                                      instance,
-                                      *grouped_gemm_prefill_gather,
-                                      {instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
-                                       intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]},
-                                      {scratch.x},
-                                      {static_cast<size_t>(total_gathered_tokens) * local_threads_count, 1, 1},
-                                      {local_threads_count, 1, 1});
-        }
 
         // In OTD mode, ensure gather OCL kernel completes before OneDNN reads scratch.x.
         // Non-OTD relies on the in-order queue's implicit ordering.
@@ -2631,8 +2772,11 @@ public:
         // Step 6: scatter_reduce – weighted accumulate into output
         // ----------------------------------------------------------------
         {
-            auto [local_threads_count, batches_per_thread, _unused] =
-                calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
+            constexpr size_t scatter_vec_size = 8;
+            auto [local_threads_count, batches_per_thread, unaligned_elements] =
+                calc_thread_count(*instance.get_impl_params(), scatter_vec_size, static_cast<size_t>(_hidden_size));
+            (void)batches_per_thread;
+            (void)unaligned_elements;
 
             ret_event =
                 execute_stage({ret_event},
@@ -2648,9 +2792,24 @@ public:
         return ret_event;
     }
 
-    // Grouped GEMM with GPU mask gen, used for single-token decode. The GPU mask gen writes the gather token list,
-    // the grouped end-offsets and row_lut straight into the internal buffers, so unlike the host mask gen of
-    // exec_grouped_gemm_cpu_mask_gen there is no host round-trip.
+    // Steps 2-6 of the grouped GEMM path. Expects grouped end-offsets and row_lut in the internal buffers.
+    cldnn::event::ptr exec_grouped_gemm_core(cldnn::event::ptr ret_event,
+                                             cldnn::stream& stream,
+                                             typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                             scratch_buffers& scratch,
+                                             int max_tokens_per_expert) {
+        auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
+        (void)hidden_states_mem_ptr;
+        auto token_num = get_seq_len(hidden_states_layout);
+        ret_event = exec_grouped_gemm_gather(ret_event, instance, scratch, token_num);
+        return exec_grouped_gemm_after_gather(ret_event, stream, instance, scratch, max_tokens_per_expert);
+    }
+
+    // Grouped GEMM with GPU routing:
+    // - Single-token decode runs the 1-dispatch single-WG mask gen with zero host wait (max_tokens_per_expert == 1).
+    // - Multi-token prefill runs the 3-stage multi-WG GPU routing pipeline (hist -> scan -> scatter), enqueues an
+    //   async 4-byte DtoH copy of max_tokens_per_expert right after scan followed by scatter + prefill_gather so the
+    //   GPU stays busy during host wake-up, and waits on the copy event for guaranteed L3-flushed host visibility.
     cldnn::event::ptr exec_grouped_gemm_gpu_mask_gen(const std::vector<cldnn::event::ptr>& events,
                                                      cldnn::stream& stream,
                                                      typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -2659,32 +2818,85 @@ public:
 
         const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
         auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
+        (void)hidden_states_mem_ptr;
         auto token_num = get_seq_len(hidden_states_layout);
         const auto& intermediates_memories = instance.get_intermediates_memories();
-
+        const auto& dev_info = instance.get_impl_params()->get_device_info();
         const auto num_total_experts = static_cast<size_t>(config.num_expert);
-        const auto max_wgs = instance.get_impl_params()->get_device_info().max_work_group_size;
-        OPENVINO_ASSERT(num_total_experts <= max_wgs,
-                        "GPU mask gen runs one work-item per expert: num_expert=",
-                        num_total_experts,
-                        " exceeds max work-group size ",
-                        max_wgs);
-        auto ret_event = execute_stage(events,
-                                       instance,
-                                       *grouped_gemm_mask_gen,
-                                       {scratch.topk_id},
-                                       {intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
-                                        intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
-                                        intermediates_memories[MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS],
-                                        intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT],
-                                        intermediates_memories[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM],
-                                        intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]},
-                                       {num_total_experts, 1, 1},
-                                       {num_total_experts, 1, 1},
-                                       false,
-                                       {static_cast<int>(token_num)});
-        // The top-k experts of a token are distinct, so an expert gets at most one row per token
-        return exec_grouped_gemm_core(ret_event, stream, instance, scratch, static_cast<int>(token_num));
+
+        if ((token_num == 1 || !use_multi_wg_grouped_routing) && has_stage(grouped_gemm_mask_gen)) {
+            OPENVINO_ASSERT(num_total_experts <= dev_info.max_work_group_size,
+                            "GPU mask gen runs one work-item per expert: num_expert=",
+                            num_total_experts,
+                            " exceeds max work-group size ",
+                            dev_info.max_work_group_size);
+            auto ret_event = execute_stage(events,
+                                           instance,
+                                           *grouped_gemm_mask_gen,
+                                           {scratch.topk_id},
+                                           {intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT],
+                                            intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS],
+                                            intermediates_memories[MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS],
+                                            intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT],
+                                            intermediates_memories[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM],
+                                            intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]},
+                                           {num_total_experts, 1, 1},
+                                           {num_total_experts, 1, 1},
+                                           false,
+                                           {static_cast<int>(token_num)});
+            // For single-token decode, each expert gets at most one row.
+            return exec_grouped_gemm_core(ret_event, stream, instance, scratch, static_cast<int>(token_num));
+        }
+
+        const size_t num_wgs = calc_num_routing_wgs(token_num);
+        const size_t hist_lws = get_routing_hist_lws(dev_info);
+        const size_t scan_lws = get_routing_scan_lws(dev_info, num_total_experts);
+        const size_t scatter_lws = std::max<size_t>(16, get_routing_scatter_lws(dev_info, num_total_experts));
+        const size_t max_slot_idx = kMaxRoutingTileWgs * num_total_experts;
+
+        auto tile_counts_mem = intermediates_memories[MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM];
+        auto grouped_offsets_mem = intermediates_memories[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS];
+        auto row_lut_mem = intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT];
+        auto tokens_per_expert_mem = intermediates_memories[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT];
+
+        auto hist_ev = execute_stage(events,
+                                     instance,
+                                     *grouped_routing_hist,
+                                     {scratch.topk_id},
+                                     {tile_counts_mem},
+                                     {num_wgs * hist_lws, 1, 1},
+                                     {hist_lws, 1, 1},
+                                     false,
+                                     {static_cast<int>(token_num)});
+
+        auto scan_ev = execute_stage({hist_ev},
+                                     instance,
+                                     *grouped_routing_scan,
+                                     {},
+                                     {tile_counts_mem, grouped_offsets_mem},
+                                     {scan_lws, 1, 1},
+                                     {scan_lws, 1, 1},
+                                     false,
+                                     {static_cast<int>(num_wgs), static_cast<int>(max_slot_idx)});
+
+        auto scatter_ev = execute_stage({scan_ev},
+                                        instance,
+                                        *grouped_routing_scatter,
+                                        {scratch.topk_id, tile_counts_mem},
+                                        {row_lut_mem, tokens_per_expert_mem},
+                                        {num_wgs * scatter_lws, 1, 1},
+                                        {scatter_lws, 1, 1},
+                                        false,
+                                        {static_cast<int>(token_num)});
+
+        // Synchronous 4-byte DtoH readback (cl_event == nullptr) ensures GPU L3 flush + coherent host write
+        // with zero extra USM buffer allocations.
+        int32_t raw_max_tokens = static_cast<int32_t>(token_num);
+        tile_counts_mem->copy_to(stream, &raw_max_tokens, max_slot_idx * sizeof(int32_t), 0, sizeof(int32_t), true);
+        const int max_tokens_per_expert = std::clamp<int>(raw_max_tokens, 1, static_cast<int>(token_num));
+
+        auto gather_ev = exec_grouped_gemm_gather(scatter_ev, instance, scratch, token_num);
+        return exec_grouped_gemm_after_gather(gather_ev, stream, instance, scratch, max_tokens_per_expert);
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) override {

@@ -216,3 +216,72 @@ TEST(moe_unit, moe_gather_batch_first_without_batch_dim_flag) {
 TEST(moe_unit, moe_gather_batch_first_with_batch_dim_flag) {
     test_moe_gather_rank3(true, false);
 }
+
+TEST(moe_unit, moe_gather_test_gpt_oss_hidden_2880_f16) {
+    test_moe_gather<ov::float16>(false, 2880);
+}
+
+TEST(moe_unit, moe_gather_test_gpt_oss_hidden_2880_cached) {
+    test_moe_gather<ov::float16>(true, 2880);
+}
+
+TEST(moe_unit, moe_gather_test_unaligned_hidden_2884) {
+    test_moe_gather<ov::float16>(false, 2884);
+}
+
+TEST(moe_unit, moe_gather_test_gemma4_hidden_2816_and_sentinel) {
+    auto& engine = get_test_engine();
+    const size_t num_tokens = 35;
+    const size_t hidden_size = 2816;
+    const int32_t top_k = 2;
+
+    ov::op::internal::MOECompressed::Config moe_config;
+    moe_config.top_k = top_k;
+    moe_config.hidden_size = hidden_size;
+    moe_config.num_expert = 16;
+    moe_config.has_batch_dim = false;
+
+    topology topo(
+        input_layout("input", layout{ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension(hidden_size)}, data_types::f16, format::bfyx}),
+        input_layout("tokens_per_expert", layout{ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx}),
+        moe_gather("moe_gather", input_info("input"), input_info("tokens_per_expert"), moe_config));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"moe_gather", {format::bfyx, "", impl_types::ocl}}}));
+
+    network net(engine, topo, config);
+
+    std::vector<ov::float16> input_data(num_tokens * hidden_size);
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = static_cast<ov::float16>(static_cast<float>((i % 97) - 48) * 0.125f);
+    }
+    auto input_mem = engine.allocate_memory(layout{ov::Shape{num_tokens, hidden_size}, data_types::f16, format::bfyx});
+    set_values(input_mem, input_data);
+
+    std::vector<int32_t> token_indices(num_tokens * top_k);
+    for (size_t r = 0; r + 2 < token_indices.size(); ++r) {
+        token_indices[r] = static_cast<int32_t>((r * 7) % num_tokens);
+    }
+    // Sentinel negative indices at the tail must zero-fill without OOB global reads.
+    token_indices[token_indices.size() - 2] = -1;
+    token_indices[token_indices.size() - 1] = -1;
+
+    auto indices_mem = engine.allocate_memory(layout{ov::Shape{token_indices.size()}, data_types::i32, format::bfyx});
+    set_values(indices_mem, token_indices);
+
+    net.set_input_data("input", input_mem);
+    net.set_input_data("tokens_per_expert", indices_mem);
+    auto outputs = net.execute();
+    auto output = outputs.at("moe_gather").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(output, get_test_stream());
+
+    for (size_t r = 0; r < token_indices.size(); ++r) {
+        const int32_t src_tok = token_indices[r];
+        for (size_t h = 0; h < hidden_size; ++h) {
+            const ov::float16 expected = (src_tok < 0) ? ov::float16(0.0f) : input_data[static_cast<size_t>(src_tok) * hidden_size + h];
+            ASSERT_EQ(out_ptr[r * hidden_size + h], expected) << "row=" << r << " col=" << h;
+        }
+    }
+}

@@ -11,7 +11,10 @@
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/moe_gemm.hpp>
+#include <intel_gpu/primitives/moe_3gemm_fused_compressed.hpp>
+#include <intel_gpu/primitives/moe_router_fused.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "ov_ops/moe_compressed.hpp"
 
 using namespace cldnn;
@@ -763,3 +766,188 @@ INSTANTIATE_TEST_SUITE_P(smoke_moe_gemm,
                                                                                    false,                    /*is_pa*/
                                                                                    false                     /*is_caching_test*/
                                                                                }}));
+
+// Validates moe_3gemm_fused_compressed grouped_gemm multi-WG GPU routing + push-gather + row_lut scatter_reduce
+// against the per_expert_onednn reference across decode <-> prefill dynamic transitions and model caching.
+static void run_moe_3gemm_grouped_gpu_routing_check(size_t num_experts,
+                                                    size_t top_k,
+                                                    size_t hidden_size,
+                                                    size_t inter_size,
+                                                    size_t group_size,
+                                                    bool is_caching_test) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "MoE 3GEMM requires a GPU with IMMAD support";
+    }
+
+    const int64_t E = static_cast<int64_t>(num_experts);
+    const int64_t H = static_cast<int64_t>(hidden_size);
+    const int64_t I = static_cast<int64_t>(inter_size);
+    const int64_t G_gu = static_cast<int64_t>(hidden_size / group_size);
+    const int64_t G_d = static_cast<int64_t>(inter_size / group_size);
+    const int64_t GS = static_cast<int64_t>(group_size);
+
+    auto make_u4_wei = [&](int64_t ofm, int64_t groups, uint8_t seed_bias) {
+        auto mem = engine.allocate_memory({data_types::u4, format::bfyx, {E, ofm, GS, groups}});
+        std::vector<uint8_t> packed(mem->get_layout().bytes_count());
+        for (size_t idx = 0; idx < packed.size(); ++idx) {
+            const uint8_t lo = static_cast<uint8_t>((idx + seed_bias) % 7 + 1);
+            const uint8_t hi = static_cast<uint8_t>((idx * 3 + seed_bias) % 7 + 1);
+            packed[idx] = static_cast<uint8_t>((hi << 4) | (lo & 0x0F));
+        }
+        set_values(mem, packed);
+        get_test_stream().finish();
+        return mem;
+    };
+
+    auto make_scale = [&](int64_t ofm, int64_t groups, float base_scale) {
+        const auto fmt = groups > 1 ? format::byfx : format::bfyx;
+        const auto shape = groups > 1 ? ov::PartialShape{E, ofm, groups, 1} : ov::PartialShape{E, ofm, 1};
+        auto mem = engine.allocate_memory(layout{shape, data_types::f16, fmt});
+        std::vector<ov::float16> vals(static_cast<size_t>(E * ofm * groups));
+        for (size_t idx = 0; idx < vals.size(); ++idx) {
+            vals[idx] = ov::float16(base_scale * (1.0f + static_cast<float>(idx % 5) * 0.1f));
+        }
+        set_values(mem, vals);
+        get_test_stream().finish();
+        return mem;
+    };
+
+    auto make_zp = [&](int64_t ofm, int64_t groups) {
+        const auto fmt = groups > 1 ? format::byfx : format::bfyx;
+        const auto shape = groups > 1 ? ov::PartialShape{E, ofm, groups, 1} : ov::PartialShape{E, ofm, 1};
+        auto mem = engine.allocate_memory(layout{shape, data_types::u4, fmt});
+        std::vector<uint8_t> vals(mem->get_layout().bytes_count(), 0x44);
+        set_values(mem, vals);
+        get_test_stream().finish();
+        return mem;
+    };
+
+    auto build_topo = [&]() {
+        auto w0 = make_u4_wei(I, G_gu, 1);
+        auto s0 = make_scale(I, G_gu, 0.005f);
+        auto z0 = make_zp(I, G_gu);
+        auto w1 = make_u4_wei(I, G_gu, 3);
+        auto s1 = make_scale(I, G_gu, 0.006f);
+        auto z1 = make_zp(I, G_gu);
+        auto w2 = make_u4_wei(H, G_d, 5);
+        auto s2 = make_scale(H, G_d, 0.004f);
+        auto z2 = make_zp(H, G_d);
+
+        topology topo;
+        topo.add(input_layout("hidden_states", layout{ov::PartialShape{1, ov::Dimension::dynamic(), H}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("routing_weights", layout{ov::PartialShape{1, ov::Dimension::dynamic(), E}, data_types::f16, format::bfyx}));
+        topo.add(data("w0", w0), data("s0", s0), data("z0", z0));
+        topo.add(data("w1", w1), data("s1", s1), data("z1", z1));
+        topo.add(data("w2", w2), data("s2", s2), data("z2", z2));
+
+        MoERouterFused::Config router_cfg;
+        router_cfg.num_expert = num_experts;
+        router_cfg.top_k = top_k;
+        router_cfg.routing_type = MoERouterFused::RoutingType::SOFTMAX;
+        topo.add(moe_router_fused("router", {input_info("routing_weights")}, router_cfg));
+
+        MOECompressed::Config moe_cfg;
+        moe_cfg.hidden_size = hidden_size;
+        moe_cfg.inter_size = inter_size;
+        moe_cfg.num_expert = num_experts;
+        moe_cfg.top_k = top_k;
+        moe_cfg.group_size = group_size;
+        moe_cfg.has_batch_dim = true;
+        moe_cfg.out_type = data_types::f16;
+        moe_cfg.has_zp = true;
+
+        topo.add(moe_3gemm_fused_compressed("moe",
+                                            {input_info("hidden_states"),
+                                             input_info("router", 0),
+                                             input_info("router", 1),
+                                             input_info("w0"),
+                                             input_info("s0"),
+                                             input_info("z0"),
+                                             input_info("w1"),
+                                             input_info("s1"),
+                                             input_info("z1"),
+                                             input_info("w2"),
+                                             input_info("s2"),
+                                             input_info("z2")},
+                                            moe_cfg));
+        return topo;
+    };
+
+    auto cfg_grouped = get_test_default_config(engine);
+    cfg_grouped.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_grouped.set_property(ov::intel_gpu::moe_use_grouped_gemm_prefill(true));
+
+    auto cfg_ref = get_test_default_config(engine);
+    cfg_ref.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_ref.set_property(ov::intel_gpu::moe_use_grouped_gemm_prefill(false));
+
+    auto topo_grouped = build_topo();
+    auto topo_ref = build_topo();
+    auto net_grouped = get_network(engine, topo_grouped, cfg_grouped, get_test_stream_ptr(), is_caching_test);
+    auto net_ref = get_network(engine, topo_ref, cfg_ref, get_test_stream_ptr(), false);
+
+    for (size_t tokens : std::vector<size_t>{1, 130, 1, 290}) {
+        std::vector<ov::float16> hs_vals(tokens * hidden_size);
+        for (size_t idx = 0; idx < hs_vals.size(); ++idx) {
+            hs_vals[idx] = ov::float16(static_cast<float>(static_cast<int>(idx % 31) - 15) * 0.04f);
+        }
+        std::vector<ov::float16> rw_vals(tokens * num_experts);
+        for (size_t t = 0; t < tokens; ++t) {
+            for (size_t e = 0; e < num_experts; ++e) {
+                // Distinct logits in [0.05, 0.95] so half-precision softmax_topk stays well-conditioned
+                // while top_k selection is deterministic without ties (gcd(13, 2^k) == 1).
+                const size_t perm = (t * 7 + e * 13) % num_experts;
+                const float score = 0.05f + 0.9f * static_cast<float>(perm) / static_cast<float>(num_experts);
+                rw_vals[t * num_experts + e] = ov::float16(score);
+            }
+        }
+
+        const layout hs_layout{ov::PartialShape{1, static_cast<int64_t>(tokens), H}, data_types::f16, format::bfyx};
+        const layout rw_layout{ov::PartialShape{1, static_cast<int64_t>(tokens), E}, data_types::f16, format::bfyx};
+        auto hs_mem = engine.allocate_memory(hs_layout);
+        auto rw_mem = engine.allocate_memory(rw_layout);
+        set_values(hs_mem, hs_vals);
+        set_values(rw_mem, rw_vals);
+        get_test_stream().finish();
+
+        net_grouped->set_input_data("hidden_states", hs_mem);
+        net_grouped->set_input_data("routing_weights", rw_mem);
+        auto res_grouped = net_grouped->execute().at("moe");
+        auto out_grouped = res_grouped.get_memory();
+
+        net_ref->set_input_data("hidden_states", hs_mem);
+        net_ref->set_input_data("routing_weights", rw_mem);
+        auto res_ref = net_ref->execute().at("moe");
+        auto out_ref = res_ref.get_memory();
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_grouped(out_grouped, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_ref(out_ref, get_test_stream());
+        const size_t elem_count = res_grouped.get_layout().count();
+        ASSERT_EQ(elem_count, tokens * hidden_size);
+        ASSERT_EQ(res_ref.get_layout().count(), elem_count);
+        bool any_nonzero = false;
+        for (size_t idx = 0; idx < elem_count; ++idx) {
+            const float gv = static_cast<float>(ptr_grouped[idx]);
+            const float rv = static_cast<float>(ptr_ref[idx]);
+            ASSERT_FALSE(std::isnan(gv)) << "tokens=" << tokens << " idx=" << idx;
+            ASSERT_FALSE(std::isnan(rv)) << "tokens=" << tokens << " idx=" << idx;
+            ASSERT_FALSE(std::isinf(gv)) << "tokens=" << tokens << " idx=" << idx;
+            ASSERT_FALSE(std::isinf(rv)) << "tokens=" << tokens << " idx=" << idx;
+            if (gv != 0.0f) {
+                any_nonzero = true;
+            }
+            const float tol = std::max(0.05f, std::abs(rv) * 0.02f);
+            ASSERT_NEAR(gv, rv, tol) << "tokens=" << tokens << " idx=" << idx;
+        }
+        ASSERT_TRUE(any_nonzero) << "tokens=" << tokens;
+    }
+}
+
+TEST(moe_gemm_3gemm_routing, grouped_gpu_routing_128e_top8_prefill_decode_prefill) {
+    run_moe_3gemm_grouped_gpu_routing_check(128, 8, 256, 128, 64, false);
+}
+
+TEST(moe_gemm_3gemm_routing, grouped_gpu_routing_gemma4_dims_2816_704_cached) {
+    run_moe_3gemm_grouped_gpu_routing_check(16, 8, 2816, 704, 64, true);
+}

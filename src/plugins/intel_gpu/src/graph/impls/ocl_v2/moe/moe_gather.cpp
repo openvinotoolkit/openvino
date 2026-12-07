@@ -3,6 +3,8 @@
 //
 #include "moe_gather.hpp"
 
+#include <algorithm>
+
 #include "../common_utils/dispatch_utils.hpp"
 #include "../common_utils/jitter.hpp"
 #include "../primitive_ocl_base.hpp"
@@ -42,27 +44,23 @@ protected:
         return vec_size;
     }
 
-    static auto calc_thread_count(RuntimeParams& params, const size_t vector_size, const size_t hidden_size) {
-        auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
-        const uint64_t threads_needed = (hidden_size + vector_size - 1) / vector_size;
-        size_t local_threads_needed = std::min(threads_needed, max_wgs);
-        size_t batches_per_thread = 1;
-        size_t unaligned_elements = 0;
-
-        if (threads_needed <= max_wgs) {
-            batches_per_thread = 1;
-            unaligned_elements = hidden_size % vector_size;
-        } else {
-            batches_per_thread = (threads_needed + max_wgs - 1) / max_wgs;
-            auto new_block_size = batches_per_thread * vector_size;
-            unaligned_elements = hidden_size % new_block_size;
-
-            local_threads_needed = hidden_size / new_block_size;
-            auto partialblock = (hidden_size % new_block_size != 0) ? 1 : 0;
-            local_threads_needed += partialblock;
+    static size_t calc_local_threads(const RuntimeParams& params, const size_t vector_size, const size_t hidden_size) {
+        const auto& info = params.get_device_info();
+        const size_t max_wgs = info.max_work_group_size;
+        const size_t sg_size = (info.arch >= gpu_arch::xe2) ? 32 : 16;
+        const size_t vec_count = std::max<size_t>(1, (hidden_size + vector_size - 1) / vector_size);
+        const size_t max_allowed = std::min<size_t>(256, (max_wgs >= sg_size) ? (max_wgs / sg_size) * sg_size : max_wgs);
+        if (max_allowed == 0) {
+            return std::min<size_t>(max_wgs, vec_count);
         }
-
-        return std::tuple{local_threads_needed, batches_per_thread, unaligned_elements};
+        if (vec_count <= 128) {
+            const size_t aligned = ((vec_count + sg_size - 1) / sg_size) * sg_size;
+            return std::min<size_t>(aligned, max_allowed);
+        }
+        if (max_allowed >= 256 && (vec_count % 256 == 0 || (vec_count > 512 && vec_count % 128 != 0))) {
+            return 256;
+        }
+        return std::min<size_t>(128, max_allowed);
     }
 
     static size_t get_hidden_size(const RuntimeParams& params) {
@@ -73,15 +71,11 @@ protected:
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
-        auto in_l = params.input_layouts[0];
         auto hidden_size = get_hidden_size(params);
         auto block_size = GetBlockSize(params);
-        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
 
         jit.make("HIDDEN_SIZE", hidden_size);
         jit.make("VEC_BLK_SIZE", block_size);
-        jit.make("BATCHES_PER_THREAD", batches_per_thread);
-        jit.make("UNALIGNED_ELEMENTS", unaligned_elements);
 
         return jit;
     }
@@ -103,13 +97,12 @@ protected:
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* /*rt_params*/) {
             auto& wgs = kd.params.workGroups;
             if (!params.is_dynamic()) {
                 auto hidden_size = get_hidden_size(params);
                 auto block_size = GetBlockSize(params);
-                auto [local_threads_count, batches_per_thread, unaligned_elements] =
-                    calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
+                auto local_threads_count = calc_local_threads(params, block_size, hidden_size);
                 auto token_per_expert = extract_channel(ChannelName::BATCH, params.input_layouts[1]);
 
                 wgs.global = {token_per_expert * local_threads_count, 1, 1};

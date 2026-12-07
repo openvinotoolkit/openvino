@@ -274,3 +274,152 @@ TEST(moe_unit, moe_scatter_reduction_tokens_first_with_batch_dim_flag) {
 TEST(moe_unit, moe_scatter_reduction_batch_first_without_batch_dim_flag) {
     test_moe_scatter_reduction<ov::float16>(false, 64, false, false);
 }
+
+static void run_moe_scatter_reduction_custom(size_t num_tokens,
+                                             size_t hidden_size,
+                                             size_t num_total_experts,
+                                             size_t top_k,
+                                             bool onednn_grouped_gemm_used,
+                                             bool reverse_tokens_per_expert,
+                                             bool is_caching_test) {
+    auto& engine = get_test_engine();
+    ov::op::internal::MOECompressed::Config moe_config;
+    moe_config.top_k = top_k;
+    moe_config.has_batch_dim = false;
+
+    topology topo(
+        input_layout("input", layout{ov::PartialShape{ov::Dimension::dynamic(), 1, ov::Dimension(hidden_size)}, data_types::f16, format::bfyx}),
+        input_layout("experts_per_token", layout{ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension(top_k)}, data_types::i32, format::bfyx}),
+        input_layout("expert_weights_per_token", layout{ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension(top_k)}, data_types::f16, format::bfyx}),
+        input_layout("tokens_per_expert", layout{ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx}),
+        input_layout("experts_info_offsets", layout{ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx}),
+        input_layout("tokens_len_per_expert", layout{ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx}),
+        input_layout("experts_ids", layout{ov::PartialShape{ov::Dimension::dynamic()}, data_types::i32, format::bfyx}),
+        moe_scatter_reduction("moe_scatter_reduction",
+                              input_info("input"),
+                              input_info("experts_per_token"),
+                              input_info("expert_weights_per_token"),
+                              input_info("tokens_per_expert"),
+                              input_info("experts_info_offsets"),
+                              input_info("tokens_len_per_expert"),
+                              input_info("experts_ids"),
+                              moe_config,
+                              onednn_grouped_gemm_used));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topo, config, is_caching_test);
+
+    const size_t total_rows = num_tokens * top_k;
+    std::vector<ov::float16> input_data(total_rows * hidden_size);
+    for (size_t r = 0; r < total_rows; ++r) {
+        for (size_t h = 0; h < hidden_size; ++h) {
+            input_data[r * hidden_size + h] = static_cast<ov::float16>(static_cast<float>((r % 29) - 14 + (h % 7)) * 0.0625f);
+        }
+    }
+
+    std::vector<int32_t> experts_per_token(num_tokens * top_k);
+    std::vector<ov::float16> expert_weights(num_tokens * top_k);
+    std::vector<std::vector<int32_t>> buckets(num_total_experts);
+
+    for (size_t t = 0; t < num_tokens; ++t) {
+        for (size_t k = 0; k < top_k; ++k) {
+            // Route k==0 heavily to expert 0 so expert 0 exceeds 256 tokens when num_tokens >= 280.
+            int32_t exp_id = (k == 0) ? 0 : static_cast<int32_t>(1 + ((t + k * 5) % (num_total_experts - 1)));
+            experts_per_token[t * top_k + k] = exp_id;
+            expert_weights[t * top_k + k] = static_cast<ov::float16>(0.25f * static_cast<float>(k + 1));
+            buckets[exp_id].push_back(static_cast<int32_t>(t));
+        }
+    }
+
+    if (reverse_tokens_per_expert) {
+        for (auto& b : buckets) {
+            std::reverse(b.begin(), b.end());
+        }
+    }
+
+    std::vector<int32_t> tokens_per_expert;
+    std::vector<int32_t> tokens_len_per_expert;
+    std::vector<int32_t> experts_ids;
+    std::vector<int32_t> compact_start_offsets;
+    std::vector<int32_t> grouped_end_offsets(num_total_experts, 0);
+
+    int32_t running = 0;
+    for (size_t e = 0; e < num_total_experts; ++e) {
+        const int32_t len = static_cast<int32_t>(buckets[e].size());
+        if (len > 0) {
+            experts_ids.push_back(static_cast<int32_t>(e));
+            tokens_len_per_expert.push_back(len);
+            compact_start_offsets.push_back(running);
+            for (int32_t tok : buckets[e]) {
+                tokens_per_expert.push_back(tok);
+            }
+        }
+        running += len;
+        grouped_end_offsets[e] = running;
+    }
+
+    const auto& offsets_vec = onednn_grouped_gemm_used ? grouped_end_offsets : compact_start_offsets;
+
+    auto in_mem = engine.allocate_memory(layout{ov::Shape{total_rows, 1, hidden_size}, data_types::f16, format::bfyx});
+    auto exp_mem = engine.allocate_memory(layout{ov::Shape{num_tokens, top_k}, data_types::i32, format::bfyx});
+    auto wei_mem = engine.allocate_memory(layout{ov::Shape{num_tokens, top_k}, data_types::f16, format::bfyx});
+    auto tpe_mem = engine.allocate_memory(layout{ov::Shape{tokens_per_expert.size()}, data_types::i32, format::bfyx});
+    auto off_mem = engine.allocate_memory(layout{ov::Shape{offsets_vec.size()}, data_types::i32, format::bfyx});
+    auto len_mem = engine.allocate_memory(layout{ov::Shape{tokens_len_per_expert.size()}, data_types::i32, format::bfyx});
+    auto eid_mem = engine.allocate_memory(layout{ov::Shape{experts_ids.size()}, data_types::i32, format::bfyx});
+
+    set_values(in_mem, input_data);
+    set_values(exp_mem, experts_per_token);
+    set_values(wei_mem, expert_weights);
+    set_values(tpe_mem, tokens_per_expert);
+    set_values(off_mem, offsets_vec);
+    set_values(len_mem, tokens_len_per_expert);
+    set_values(eid_mem, experts_ids);
+
+    net.set_input_data("input", in_mem);
+    net.set_input_data("experts_per_token", exp_mem);
+    net.set_input_data("expert_weights_per_token", wei_mem);
+    net.set_input_data("tokens_per_expert", tpe_mem);
+    net.set_input_data("experts_info_offsets", off_mem);
+    net.set_input_data("tokens_len_per_expert", len_mem);
+    net.set_input_data("experts_ids", eid_mem);
+
+    auto outputs = net.execute();
+    auto output = outputs.at("moe_scatter_reduction").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(output, get_test_stream());
+
+    for (size_t t = 0; t < num_tokens; ++t) {
+        std::vector<float> ref_row(hidden_size, 0.0f);
+        for (size_t k = 0; k < top_k; ++k) {
+            const int32_t exp_id = experts_per_token[t * top_k + k];
+            const float w = static_cast<float>(expert_weights[t * top_k + k]);
+            const size_t base = (exp_id == 0) ? 0 : static_cast<size_t>(grouped_end_offsets[exp_id - 1]);
+            for (size_t pos = 0; pos < buckets[exp_id].size(); ++pos) {
+                if (buckets[exp_id][pos] == static_cast<int32_t>(t)) {
+                    const size_t row = base + pos;
+                    for (size_t h = 0; h < hidden_size; ++h) {
+                        ref_row[h] += static_cast<float>(input_data[row * hidden_size + h]) * w;
+                    }
+                    break;
+                }
+            }
+        }
+        for (size_t h = 0; h < hidden_size; ++h) {
+            ASSERT_NEAR(static_cast<float>(out_ptr[t * hidden_size + h]), ref_row[h], 2e-2f) << "token=" << t << " col=" << h;
+        }
+    }
+}
+
+TEST(moe_unit, moe_scatter_reduction_large_tokens_binary_search_grouped_f16) {
+    run_moe_scatter_reduction_custom(320, 2880, 32, 4, true, false, false);
+}
+
+TEST(moe_unit, moe_scatter_reduction_large_tokens_compact_offsets_cached_f16) {
+    run_moe_scatter_reduction_custom(180, 2880, 32, 4, false, false, true);
+}
+
+TEST(moe_unit, moe_scatter_reduction_mod4_hidden_68_unsorted_fallback_f16) {
+    run_moe_scatter_reduction_custom(96, 68, 16, 2, true, true, false);
+}

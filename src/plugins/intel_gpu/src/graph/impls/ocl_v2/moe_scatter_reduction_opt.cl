@@ -21,62 +21,73 @@ KERNEL(moe_scatter_reduction_opt)(
     __global OUTPUT_TYPE* output
 )
 {
-    const uint token_group_id = (uint)get_group_id(0);
-    const uint threads_index = (uint)get_local_id(0);
+    const ulong token_group_id = (ulong)get_group_id(0);
+    const uint lid = (uint)get_local_id(0);
+    const uint lws = (uint)get_local_size(0);
 
-    OUTPUT_VEC_TYPE output_vec[BATCHES_PER_THREAD];
-    // start_offset_idx[i] = n : info for i-th expert in this thread is in the nth slot of the mask
     __local uint start_offset_index[ACTIVE_EXPERTS];
     __local uint expert_input_offsets[ACTIVE_EXPERTS];
+    __local INPUT2_TYPE local_expert_weights[ACTIVE_EXPERTS];
 
-    // Initialize start_offset_index to an invalid sentinel
-    if (threads_index < ACTIVE_EXPERTS) {
-        start_offset_index[threads_index] = (uint)UINT_MAX;
-        expert_input_offsets[threads_index] = (uint)UINT_MAX;
+    for (uint k = lid; k < (uint)ACTIVE_EXPERTS; k += lws) {
+        start_offset_index[k] = (uint)UINT_MAX;
+        expert_input_offsets[k] = (uint)UINT_MAX;
+        local_expert_weights[k] = expert_weights[token_group_id * (ulong)ACTIVE_EXPERTS + (ulong)k];
     }
-
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    if (threads_index < ACTIVE_EXPERTS) {
-        INPUT1_TYPE expert_id = experts_per_token[token_group_id * ACTIVE_EXPERTS  + threads_index];
-        for (int i = 0; i < INPUT6_BATCH_NUM; i++) {
-            if (experts_ids[i] == expert_id) {
-                start_offset_index[threads_index] = i;
-                break;
+    // Parallel lookup of each active expert's slot and sorted binary search over tokens_per_expert.
+    for (uint k = lid; k < (uint)ACTIVE_EXPERTS; k += lws) {
+        const INPUT1_TYPE expert_id = experts_per_token[token_group_id * (ulong)ACTIVE_EXPERTS + (ulong)k];
+        const int num_used = (int)INPUT6_BATCH_NUM;
+        int slot = -1;
+
+        if (num_used > 0) {
+            int lo = 0;
+            int hi = num_used;
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (experts_ids[mid] < (INPUT6_TYPE)expert_id) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-        }
-    }
-
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    // Search for input offsets
-    for (uint i = 0; i < ACTIVE_EXPERTS; i++) {
-        if (start_offset_index[i] == (uint)UINT_MAX)
-            continue;
-
-        INPUT5_TYPE token_len = tokens_len_per_expert[start_offset_index[i]];
-        #if ONEDNN_GROUPED_GEMM_USED
-            INPUT6_TYPE expert_id = experts_ids[start_offset_index[i]];
-            INPUT4_TYPE expert_offset = expert_id == 0 ? 0 : experts_start_offset[expert_id - 1];
-        #else
-            INPUT4_TYPE expert_offset = experts_start_offset[start_offset_index[i]];
-        #endif
-
-        // Hybrid search: use single thread for short sequences to benefit from early exit,
-        // and parallel search for long sequences to utilize memory bandwidth.
-        if (token_len < 256) {
-            if (threads_index == 0) {
-                for (uint tid = 0; tid < token_len; tid++) {
-                    if (tokens_per_expert[expert_offset + tid] == token_group_id) {
-                        expert_input_offsets[i] = expert_offset + tid;
+            if (lo < num_used && experts_ids[lo] == (INPUT6_TYPE)expert_id) {
+                slot = lo;
+            } else {
+                for (int s = 0; s < num_used; ++s) {
+                    if (experts_ids[s] == (INPUT6_TYPE)expert_id) {
+                        slot = s;
                         break;
                     }
                 }
             }
-        } else {
-            for (uint tid = threads_index; tid < token_len; tid += get_local_size(0)) {
-                if (tokens_per_expert[expert_offset + tid] == token_group_id) {
-                    expert_input_offsets[i] = expert_offset + tid;
+        }
+
+        if (slot >= 0) {
+            start_offset_index[k] = (uint)slot;
+            const int token_len = (int)tokens_len_per_expert[slot];
+#if ONEDNN_GROUPED_GEMM_USED
+            const int matched_expert = (int)experts_ids[slot];
+            const uint expert_offset = (matched_expert == 0) ? 0u : (uint)experts_start_offset[matched_expert - 1];
+#else
+            const uint expert_offset = (uint)experts_start_offset[slot];
+#endif
+            if (token_len > 0) {
+                uint t_lo = 0u;
+                uint t_hi = (uint)token_len;
+                const INPUT3_TYPE target = (INPUT3_TYPE)token_group_id;
+                while (t_lo < t_hi) {
+                    const uint t_mid = (t_lo + t_hi) >> 1;
+                    if (tokens_per_expert[expert_offset + t_mid] < target) {
+                        t_lo = t_mid + 1u;
+                    } else {
+                        t_hi = t_mid;
+                    }
+                }
+                if (t_lo < (uint)token_len && tokens_per_expert[expert_offset + t_lo] == target) {
+                    expert_input_offsets[k] = expert_offset + t_lo;
                 }
             }
         }
@@ -84,36 +95,75 @@ KERNEL(moe_scatter_reduction_opt)(
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    uint dest_index = token_group_id * HIDDEN_SIZE;
-    uint output_pos = dest_index + threads_index * VEC_BLK_SIZE * BATCHES_PER_THREAD;
-
-    for (uint i = 0; i < BATCHES_PER_THREAD; i++) {
-        output_vec[i] = TO_OUTPUT_TYPE(0);
-    }
-
-    for (uint i = 0; i < ACTIVE_EXPERTS; i++) {
-        // Skip experts that were not matched
-        if (start_offset_index[i] == (uint)UINT_MAX)
-            continue;
-
-        uint input_offset = expert_input_offsets[i];
-
-        // If no matching token was found, skip accumulation for this expert
-        if (input_offset == (uint)UINT_MAX)
-            continue;
-
-        INPUT2_TYPE expert_weight = expert_weights[token_group_id * ACTIVE_EXPERTS  + i];
-
-        for (uint j = 0; j < BATCHES_PER_THREAD; j++) {
-            const uint input_pos = input_offset * HIDDEN_SIZE + j * VEC_BLK_SIZE + threads_index * VEC_BLK_SIZE * BATCHES_PER_THREAD;
-            INPUT_VEC_TYPE input_data = VLOAD(0, &input[input_pos]);
-            input_data *= expert_weight;
-            output_vec[j] += input_data;
+    // Workgroup-uniform check: only enters parallel linear fallback if tokens_per_expert was unsorted.
+    bool needs_linear_scan = false;
+    #pragma unroll
+    for (uint i = 0u; i < (uint)ACTIVE_EXPERTS; ++i) {
+        if (start_offset_index[i] != (uint)UINT_MAX && expert_input_offsets[i] == (uint)UINT_MAX) {
+            needs_linear_scan = true;
         }
     }
 
-    for (uint v = 0; v < BATCHES_PER_THREAD; v++) {
-        const uint out_pos = output_pos + v * VEC_BLK_SIZE;
-        VSTORE(output_vec[v], 0, &output[out_pos]);
+    if (needs_linear_scan) {
+        const INPUT3_TYPE target = (INPUT3_TYPE)token_group_id;
+        for (uint i = 0u; i < (uint)ACTIVE_EXPERTS; ++i) {
+            const uint slot = start_offset_index[i];
+            if (slot == (uint)UINT_MAX || expert_input_offsets[i] != (uint)UINT_MAX) {
+                continue;
+            }
+            const uint token_len = (uint)tokens_len_per_expert[slot];
+#if ONEDNN_GROUPED_GEMM_USED
+            const int matched_expert = (int)experts_ids[slot];
+            const uint expert_offset = (matched_expert == 0) ? 0u : (uint)experts_start_offset[matched_expert - 1];
+#else
+            const uint expert_offset = (uint)experts_start_offset[slot];
+#endif
+            for (uint tid = lid; tid < token_len; tid += lws) {
+                if (tokens_per_expert[expert_offset + tid] == target) {
+                    expert_input_offsets[i] = expert_offset + tid;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    OUTPUT_VEC_TYPE output_vec[BATCHES_PER_THREAD];
+    #pragma unroll
+    for (uint j = 0u; j < (uint)BATCHES_PER_THREAD; ++j) {
+        output_vec[j] = TO_OUTPUT_TYPE(0);
+    }
+
+    for (uint i = 0u; i < (uint)ACTIVE_EXPERTS; ++i) {
+        const uint input_offset = expert_input_offsets[i];
+        if (input_offset == (uint)UINT_MAX) {
+            continue;
+        }
+
+        const INPUT2_TYPE expert_weight = local_expert_weights[i];
+        const ulong in_row_base = (ulong)input_offset * (ulong)HIDDEN_SIZE;
+
+        #pragma unroll
+        for (uint j = 0u; j < (uint)BATCHES_PER_THREAD; ++j) {
+            const uint col = (lid + j * lws) * (uint)VEC_BLK_SIZE;
+            if (col + (uint)VEC_BLK_SIZE <= (uint)HIDDEN_SIZE) {
+                INPUT_VEC_TYPE input_data = VLOAD(0, &input[in_row_base + (ulong)col]);
+                input_data *= expert_weight;
+                output_vec[j] += input_data;
+            }
+        }
+    }
+
+    const ulong out_row_base = token_group_id * (ulong)HIDDEN_SIZE;
+    #pragma unroll
+    for (uint j = 0u; j < (uint)BATCHES_PER_THREAD; ++j) {
+        const uint col = (lid + j * lws) * (uint)VEC_BLK_SIZE;
+        if (col + (uint)VEC_BLK_SIZE <= (uint)HIDDEN_SIZE) {
+            VSTORE(output_vec[j], 0, &output[out_row_base + (ulong)col]);
+        }
     }
 }
+
+#undef VLOAD
+#undef VSTORE
+#undef INPUT_VEC_TYPE
+#undef OUTPUT_VEC_TYPE
