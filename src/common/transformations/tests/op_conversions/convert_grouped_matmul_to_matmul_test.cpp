@@ -63,13 +63,15 @@ ov::Output<ov::Node> ref_2dx3d_decomposition(const ov::Output<ov::Node>& mat_a,
     }
 
     auto a_split = std::make_shared<v1::VariadicSplit>(mat_a, axis_scalar, split_lengths);
-    auto b_split = std::make_shared<v1::Split>(mat_b, axis_scalar, num_groups);
+    std::shared_ptr<ov::Node> b_split;
+    if (compressed_weights.empty()) {
+        b_split = std::make_shared<v1::Split>(mat_b, axis_scalar, num_groups);
+    }
 
     ov::OutputVector group_outputs;
     for (int64_t g = 0; g < num_groups; ++g) {
-        ov::Output<ov::Node> b_g = compressed_weights.empty()
-                                       ? std::make_shared<v0::Squeeze>(b_split->output(g), axis_1d)->output(0)
-                                       : compressed_weights[g];
+        ov::Output<ov::Node> b_g =
+            b_split ? std::make_shared<v0::Squeeze>(b_split->output(g), axis_1d)->output(0) : compressed_weights[g];
         auto mm = std::make_shared<v0::MatMul>(a_split->output(g), b_g, /*transpose_a=*/false, /*transpose_b=*/true);
         group_outputs.push_back(mm);
     }
@@ -203,7 +205,11 @@ TEST_P(ConvertGroupedMatMulToMatMulCompressed, PreservesExpertQuantization) {
     auto weights = dequantize({groups, width, 2, 128}, packed_values);
     auto grouped = std::make_shared<v17::GroupedMatMul>(activations, weights, offsets);
     model = std::make_shared<ov::Model>(ov::OutputVector{grouped}, ov::ParameterVector{activations});
-    manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>(only_compressed_split);
+    if (only_compressed_split) {
+        manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(true);
+    } else {
+        manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>();
+    }
 
     ov::OutputVector experts;
     for (size_t expert_index = 0; expert_index < groups; ++expert_index) {
@@ -237,6 +243,65 @@ TEST_F(TransformationTestsF, ConvertGroupedMatMulToMatMul_2Dx3D_MarkedDequantiza
         auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
         auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
         auto expected = ref_2dx3d_decomposition(activations, make_weights(false), offsets, groups);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{expected}, ov::ParameterVector{activations});
+    }
+}
+
+TEST_F(TransformationTestsF, ConvertGroupedMatMulToMatMul_2Dx3D_MarkedZeroPointNotSplit) {
+    constexpr size_t groups = 2, width = 8, channels = 256;
+    const std::vector<int32_t> ends{3, 8};
+    auto make_weights = [&](bool folding_disabled) {
+        auto packed = v0::Constant::create(ov::element::u4, ov::Shape{groups, width, channels}, {3});
+        auto converted = std::make_shared<v0::Convert>(packed, ov::element::f16);
+        auto zero = v0::Constant::create(ov::element::u4, ov::Shape{groups, width, 1}, {1});
+        auto zero_converted = std::make_shared<v0::Convert>(zero, ov::element::f16);
+        if (folding_disabled) {
+            ov::pass::disable_constant_folding(zero_converted);
+        }
+        auto shifted = std::make_shared<v1::Subtract>(converted, zero_converted);
+        auto scales = v0::Constant::create(ov::element::f16, ov::Shape{groups, width, 1}, {0.125f});
+        auto scaled = std::make_shared<v1::Multiply>(shifted, scales);
+        return std::make_shared<v0::Convert>(scaled, f32);
+    };
+    {
+        auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
+        auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
+        auto grouped = std::make_shared<v17::GroupedMatMul>(activations, make_weights(true), offsets);
+        model = std::make_shared<ov::Model>(ov::OutputVector{grouped}, ov::ParameterVector{activations});
+        manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>();
+    }
+    {
+        auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
+        auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
+        auto expected = ref_2dx3d_decomposition(activations, make_weights(false), offsets, groups);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{expected}, ov::ParameterVector{activations});
+    }
+}
+
+TEST_F(TransformationTestsF, ConvertGroupedMatMulToMatMul_2Dx3D_PdpdBroadcastNotSplit) {
+    constexpr size_t groups = 2, width = 8, channels = 256;
+    const std::vector<int32_t> ends{3, 8};
+    auto make_weights = [&]() {
+        auto packed = v0::Constant::create(ov::element::u4, ov::Shape{groups, width, channels}, {1});
+        auto converted = std::make_shared<v0::Convert>(packed, ov::element::f16);
+        // PDPD aligns [G, N] with the leading axes, so dropping the group axis would change the broadcast.
+        auto scales = v0::Constant::create(ov::element::f16, ov::Shape{groups, width}, {0.125f});
+        auto scaled = std::make_shared<v1::Multiply>(converted,
+                                                     scales,
+                                                     ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::PDPD, 0));
+        return std::make_shared<v0::Convert>(scaled, f32);
+    };
+    {
+        auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
+        auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
+        auto grouped = std::make_shared<v17::GroupedMatMul>(activations, make_weights(), offsets);
+        model = std::make_shared<ov::Model>(ov::OutputVector{grouped}, ov::ParameterVector{activations});
+        manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>();
+    }
+    {
+        auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
+        auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
+        auto expected = ref_2dx3d_decomposition(activations, make_weights(), offsets, groups);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{expected}, ov::ParameterVector{activations});
     }
 }
@@ -300,6 +365,6 @@ TEST_F(TransformationTestsF, ConvertGroupedMatMulToMatMul_OnlyCompressedSplit_Sk
     auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
     auto grouped = std::make_shared<v17::GroupedMatMul>(activations, weights, offsets);
     model = std::make_shared<ov::Model>(ov::OutputVector{grouped}, ov::ParameterVector{activations});
-    manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>(true);
+    manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(true);
     // No model_ref: uncompressed weights are not split, so the GroupedMatMul is left for the regular decomposition.
 }

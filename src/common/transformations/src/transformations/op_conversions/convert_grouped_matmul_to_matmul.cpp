@@ -46,10 +46,6 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
     bool has_decompression = false;
     while (ov::is_type<v0::Convert>(source) || ov::is_type<v1::Reshape>(source) || ov::is_type<v1::Multiply>(source) ||
            ov::is_type<v1::Subtract>(source)) {
-        // Already marked by MarkDequantization: the clones would lose this non-copyable mark and be constant-folded.
-        if (ov::pass::constant_folding_is_disabled(source)) {
-            return {};
-        }
         has_decompression |= ov::is_type<v1::Multiply>(source);
         source = source->input_value(0).get_node_shared_ptr();
     }
@@ -72,6 +68,10 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
             return false;
         }
         const auto node = value.get_node_shared_ptr();
+        // clone() copies the nodes of this rank, and the clones would lose this non-copyable mark (MarkDequantization).
+        if (shape.size() == rank && ov::pass::constant_folding_is_disabled(node)) {
+            return false;
+        }
         if (ov::is_type<v0::Constant>(node)) {
             if (shape.size() < rank) {
                 return true;
@@ -88,6 +88,11 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
                    can_split(node->input_value(0), input_shape.size());
         }
         if (ov::is_type<v1::Multiply>(node) || ov::is_type<v1::Subtract>(node)) {
+            // Dropping the leading dimension keeps the meaning of right-aligned broadcasting only.
+            const auto autob = node->get_autob().m_type;
+            if (autob != ov::op::AutoBroadcastType::NUMPY && autob != ov::op::AutoBroadcastType::NONE) {
+                return false;
+            }
             return can_split(node->input_value(0), rank) && can_split(node->input_value(1), rank);
         }
         return false;
@@ -217,15 +222,17 @@ ConvertGroupedMatMul2Dx3DToMatMul::ConvertGroupedMatMul2Dx3DToMatMul(bool only_c
         }
 
         auto a_split = rg.make<v1::VariadicSplit>(mat_a, axis_scalar, split_lengths);  // G x [Mg, K]
-        auto b_split = rg.make<v1::Split>(mat_b, axis_scalar, num_groups);             // G x [1, N, K]
+        std::shared_ptr<ov::Node> b_split;
+        if (compressed_weights.empty()) {
+            b_split = rg.make<v1::Split>(mat_b, axis_scalar, num_groups);  // G x [1, N, K]
+        }
 
         ov::OutputVector group_outputs;
         group_outputs.reserve(static_cast<size_t>(num_groups));
 
         for (int64_t g = 0; g < num_groups; ++g) {
-            ov::Output<ov::Node> b_g = compressed_weights.empty()
-                                           ? rg.make<v0::Squeeze>(b_split->output(g), axis_1d)->output(0)
-                                           : compressed_weights[g];
+            ov::Output<ov::Node> b_g =
+                b_split ? rg.make<v0::Squeeze>(b_split->output(g), axis_1d)->output(0) : compressed_weights[g];
             auto mm = rg.make<v0::MatMul>(a_split->output(g), b_g, false, true);  // [Mg, N]
             group_outputs.push_back(std::move(mm));
         }

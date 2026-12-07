@@ -41,6 +41,13 @@ protected:
         // the weights_precision / wzp_precision rt_info attributes.
         const auto& test_param = GetParam();
         const ov::element::Type expected_weights_prec = std::get<2>(test_param);
+        // Without immad, GroupedMatMul is decomposed and the FullyConnected zero point follows the inference precision,
+        // or the decompression precision when the inference precision is dynamic.
+        ov::element::Type expected_zp_prec = expected_weights_prec;
+        if (!immad_supported()) {
+            const auto inference_prec = compiledModel.get_property(ov::hint::inference_precision);
+            expected_zp_prec = inference_prec == ov::element::dynamic ? std::get<3>(test_param) : inference_prec;
+        }
         const auto subtract_type = std::get<6>(test_param);
         const bool has_zero_point = (subtract_type != DecompressionType::empty);
 
@@ -65,14 +72,11 @@ protected:
                 ASSERT_TRUE(zp_it != rt.end())
                     << "Node '" << n->get_friendly_name()
                     << "' is missing 'wzp_precision' rt_info";
-                // Decomposed compressed FCs may keep the zero point in the decompression precision, like a plain MatMul.
-                if (rt.at("layerType").as<std::string>() != "grouped_matmul")
-                    continue;
                 ov::element::Type actual_zp_prec(zp_it->second.as<std::string>());
-                ASSERT_EQ(actual_zp_prec, expected_weights_prec)
+                ASSERT_EQ(actual_zp_prec, expected_zp_prec)
                     << "Node '" << n->get_friendly_name()
                     << "' has wzp_precision=" << actual_zp_prec
-                    << " but expected " << expected_weights_prec;
+                    << " but expected " << expected_zp_prec;
             }
         }
     }

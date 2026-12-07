@@ -1083,7 +1083,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // 2Dx3D ones with splittable compressed weights are decomposed here, before MarkDequantization, so that each expert
         // keeps compressed weights; the rest are decomposed later by register_grouped_matmul_decomposition(), as before.
         if ((!device_info.supports_immad || !config.get_use_onednn()) && !config.get_enable_mlir()) {
-            manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>(true);
+            manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>(/*only_compressed_split=*/true);
         }
 
         manager.register_pass<ov::pass::MarkDequantization>(

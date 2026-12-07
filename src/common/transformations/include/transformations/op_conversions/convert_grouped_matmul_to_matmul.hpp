@@ -42,15 +42,12 @@ public:
 
 /// @brief Decomposes the public op v17::GroupedMatMul into a regular v0::MatMul operations graph,
 /// covering both the 3Dx3D and 2Dx3D (with offsets) cases.
-/// With only_compressed_split, only 2Dx3D GroupedMatMuls with splittable compressed weights are decomposed.
 class TRANSFORMATIONS_API ConvertGroupedMatMulToMatMul : public ov::pass::GraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("ConvertGroupedMatMulToMatMul");
-    explicit ConvertGroupedMatMulToMatMul(bool only_compressed_split = false) {
-        if (!only_compressed_split) {
-            add_matcher<ConvertGroupedMatMul3Dx3DToMatMul>();
-        }
-        add_matcher<ConvertGroupedMatMul2Dx3DToMatMul>(only_compressed_split);
+    ConvertGroupedMatMulToMatMul() {
+        add_matcher<ConvertGroupedMatMul3Dx3DToMatMul>();
+        add_matcher<ConvertGroupedMatMul2Dx3DToMatMul>();
     }
 };
 
