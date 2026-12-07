@@ -1,13 +1,11 @@
 name: Windows (VS 2026, Clang-CL, Python 3.14, Release)
 on:
   workflow_dispatch:
-  pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-    branches: [ master, main ]
+  schedule:
+    # at 00:00 on Wednesday and Saturday (with latest OneDNN)
+    - cron: '0 0 * * 3,6'
+    # at 00:00 on Tuesday and Thursday (without latest OneDNN)
+    - cron: '0 0 * * 2,4'
 
 env:
   PYTHON_VERSION: '3.14'
@@ -19,6 +17,7 @@ permissions: read-all
 
 jobs:
   build:
+    timeout-minutes: 180
     name: Build OpenVINO with clang-cl
     runs-on: windows-2025
     defaults:
@@ -44,11 +43,16 @@ jobs:
       - name: Configure CMake
         run: |
           cmake -S . -B ${{ env.OPENVINO_BUILD_DIR }} -G "Visual Studio 18 2026" `
+            -DENABLE_TESTS=ON `
+            -DENABLE_FUNCTIONAL_TESTS=ON `
             -DCMAKE_COMPILE_WARNING_AS_ERROR=ON `
             -T ClangCL
 
       - name: Build OpenVINO
         run: cmake --build ${{ env.OPENVINO_BUILD_DIR }} --config Release --parallel 4
+
+      - name: Build GPU unit and functional tests
+        run: cmake --build ${{ env.OPENVINO_BUILD_DIR }} --config Release --target ov_gpu_unit_tests ov_gpu_func_tests --parallel 4
 
       - name: Install OpenVINO
         run: cmake --install ${{ env.OPENVINO_BUILD_DIR }} --config Release --prefix ${{ env.OPENVINO_INSTALL_DIR }}

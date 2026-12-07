@@ -517,16 +517,23 @@ if(ENABLE_SNAPPY_COMPRESSION)
                 ov_add_compiler_flags(/WX-)
             endif()
 
-            if(WIN32 AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-                set(ov_snappy_saved_cxx_compiler_id "${CMAKE_CXX_COMPILER_ID}")
-                set(CMAKE_CXX_COMPILER_ID "MSVC")
-            endif()
-
-            add_subdirectory(thirdparty/snappy EXCLUDE_FROM_ALL)
-
-            if(DEFINED ov_snappy_saved_cxx_compiler_id)
-                set(CMAKE_CXX_COMPILER_ID "${ov_snappy_saved_cxx_compiler_id}")
-                unset(ov_snappy_saved_cxx_compiler_id)
+            if(OV_COMPILER_IS_CLANG_CL)
+                # Snappy adds these driver flags before its compiler checks. Translate
+                # them in a build-tree copy without modifying the bundled checkout.
+                set(snappy_source "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/snappy")
+                set(snappy_copy "${CMAKE_CURRENT_BINARY_DIR}/thirdparty/snappy-source")
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${snappy_source}/CMakeLists.txt")
+                file(COPY "${snappy_source}/" DESTINATION "${snappy_copy}"
+                     PATTERN ".git" EXCLUDE REGEX "/snappy/CMakeLists\\.txt$" EXCLUDE)
+                file(READ "${snappy_source}/CMakeLists.txt" snappy_cmake)
+                # Bare -Wall is equivalent to /Wall (-Weverything) in clang-cl.
+                foreach(flag IN ITEMS -Wall -fno-exceptions -fno-rtti)
+                    string(REPLACE " ${flag}\"" " /clang:${flag}\"" snappy_cmake "${snappy_cmake}")
+                endforeach()
+                file(CONFIGURE OUTPUT "${snappy_copy}/CMakeLists.txt" CONTENT "${snappy_cmake}" @ONLY)
+                add_subdirectory("${snappy_copy}" thirdparty/snappy EXCLUDE_FROM_ALL)
+            else()
+                add_subdirectory(thirdparty/snappy EXCLUDE_FROM_ALL)
             endif()
 
             # need to create alias openvino::snappy

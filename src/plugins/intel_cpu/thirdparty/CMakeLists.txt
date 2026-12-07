@@ -149,18 +149,6 @@ function(ov_add_onednn)
         set(DNNL_ARCH_OPT_FLAGS "" CACHE STRING "Disable oneDNN's automatic -mcpu=generic to avoid conflicts with OpenVINO ARM flags" FORCE)
     endif()
 
-    # oneDNN distinguishes clang-cl from other Clang drivers via the non-standard
-    # helper variable CMAKE_BASE_NAME. Set it before add_subdirectory(onednn) so
-    # Visual Studio project generation emits /Oy- directly instead of unsupported
-    # GNU-style frame-pointer flags. Keep the real CMake compiler identity intact.
-    if(WIN32
-       AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-       AND (CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC"
-            OR OV_COMPILER_IS_CLANG_CL)
-       AND NOT DEFINED CMAKE_BASE_NAME)
-        get_filename_component(CMAKE_BASE_NAME "${CMAKE_CXX_COMPILER}" NAME)
-    endif()
-
     add_subdirectory(onednn EXCLUDE_FROM_ALL)
 
     # 3rd-party code (Windows): don't fail the build on its warnings, but don't hide them either

@@ -45,8 +45,14 @@ if(_onnx_patches)
     if(GIT_FOUND)
         foreach(_onnx_patch IN LISTS _onnx_patches)
             # Skip patches that are already applied (e.g. on re-configure).
+            # Disable core.autocrlf and ignore whitespace changes so LF/CRLF
+            # differences on Windows do not break patch detection or application.
             execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_onnx_patch}"
+                COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
+                    --reverse --check
+                    --ignore-space-change
+                    --ignore-whitespace
+                    "${_onnx_patch}"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx"
                 RESULT_VARIABLE _onnx_patch_already_applied
                 OUTPUT_QUIET ERROR_QUIET)
@@ -55,7 +61,11 @@ if(_onnx_patches)
                 continue()
             endif()
             execute_process(
-                COMMAND "${GIT_EXECUTABLE}" apply --verbose "${_onnx_patch}"
+                COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
+                    --ignore-space-change
+                    --ignore-whitespace
+                    --verbose
+                    "${_onnx_patch}"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx"
                 RESULT_VARIABLE _onnx_patch_rv
                 ERROR_VARIABLE _onnx_patch_err)

@@ -266,23 +266,6 @@ void MapHolder::set_from_handle(FileHandle handle, size_t offset, size_t size) {
     setup(owned.get(), offset, size, MmapMode::READ);
 }
 
-namespace {
-
-// Clamps [offset, offset + size) to [0, mapping_size) and page-aligns the result.
-// Returns an empty region (m_length == 0) for a null/empty mapping, an offset at or past the end,
-// or a sub-page request.
-util::AlignedRegion clamp_align_region(const void* data, size_t mapping_size, size_t offset, size_t size) noexcept {
-    const auto page_size = static_cast<size_t>(util::get_system_page_size());
-    if (data == nullptr || mapping_size == 0 || offset >= mapping_size || size < page_size) {
-        return {};
-    }
-    const auto available = mapping_size - offset;
-    const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
-    return util::align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
-}
-
-}  // namespace
-
 void MapHolder::adopt_pending_prefetch(util::PrefetchToken task) noexcept {
     if (task.valid()) {
         try {
