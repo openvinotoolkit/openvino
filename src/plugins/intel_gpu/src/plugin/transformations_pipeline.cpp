@@ -2063,13 +2063,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 }
 
                 const auto& input_shape = root->get_input_partial_shape(0);
-                const size_t input_rank = input_shape.size();
-                if (input_rank > 3) {
-                    GPU_DEBUG_TAGGED(TRACE, "dynquan")
-                        << root->get_friendly_name() << " turned off: input rank " << input_rank << " > 3 is not supported" << std::endl;
-                    return true;
-                }
-
                 auto fc = ov::as_type_ptr<const ov::intel_gpu::op::FullyConnectedCompressed>(root);
                 const auto weight_dims = ov::intel_gpu::op::fc_weight_dims(fc->get_input_partial_shape(1), fc->get_weights_layout());
                 const size_t innermost_size = weight_dims.K.get_length();
@@ -2085,11 +2078,24 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                                     input_shape);
                 }
 
-                const size_t simd = 16;
-                if (innermost_size < 32 || (innermost_size % (simd * 2) != 0)) {
-                    GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: K " << innermost_size
-                                                       << " is smaller than 32 or not aligned to simd*2 (" << simd * 2 << ")" << std::endl;
-                    return true;
+                // Shape-only admissibility, shared with PadFullyConnectedK (dynamic_quantize_fully_connected.hpp).
+                switch (ov::intel_gpu::DynamicQuantizeFullyConnected::CheckActivationShape(input_shape, innermost_size, weight_dims.N)) {
+                    case ov::intel_gpu::DynamicQuantizeFullyConnected::ActivationShapeIssue::None:
+                        break;
+                    case ov::intel_gpu::DynamicQuantizeFullyConnected::ActivationShapeIssue::InputRank:
+                        GPU_DEBUG_TAGGED(TRACE, "dynquan")
+                            << root->get_friendly_name() << " turned off: input rank " << input_shape.size() << " > 3 is not supported" << std::endl;
+                        return true;
+                    case ov::intel_gpu::DynamicQuantizeFullyConnected::ActivationShapeIssue::KAlignment:
+                        GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: K " << innermost_size
+                                                           << " is smaller than 32 or not aligned to simd*2 (32)" << std::endl;
+                        return true;
+                    case ov::intel_gpu::DynamicQuantizeFullyConnected::ActivationShapeIssue::SingleOutputFeature:
+                        GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name()
+                                                           << " turned off: N == 1 (activation quantization is unprofitable;"
+                                                              " keep weight-only quantization with f16 activation)"
+                                                           << std::endl;
+                        return true;
                 }
 
                 // AZP does not support grouped size dyn-quan
@@ -2105,17 +2111,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 if (has_wzp && !cldnn::one_of(root->get_input_element_type(4), {ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4})) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan")
                         << root->get_friendly_name() << " turned off: unsupported weight zp type " << root->get_input_element_type(4) << std::endl;
-                    return true;
-                }
-
-                // A single output feature (N == 1) FC has a matmul too small to amortize
-                // the cost of dynamically quantizing its activation
-                const auto& n_dim = weight_dims.N;
-                if (n_dim.is_static() && n_dim.get_length() == 1) {
-                    GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name()
-                                                       << " turned off: N == 1 (activation quantization is unprofitable;"
-                                                          " keep weight-only quantization with f16 activation)"
-                                                       << std::endl;
                     return true;
                 }
 

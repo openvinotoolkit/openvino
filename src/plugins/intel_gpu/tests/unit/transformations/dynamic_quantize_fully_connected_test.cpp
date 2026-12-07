@@ -311,6 +311,29 @@ TEST(DefaultGroupSize, DivisorFallback) {
     EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1088, 11, four_rows), 128);  // N < 3*M
 }
 
+// The gate's shape checks are one predicate, so that a pass which rewrites shapes asks the gate's own question
+// instead of keeping a copy of it that can drift.
+TEST(CheckActivationShape, SupportedShapes) {
+    using Issue = DynamicQuantizeFullyConnected::ActivationShapeIssue;
+    const ov::PartialShape rows{64, 4352};
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(rows, 4352, ov::Dimension(1152)), Issue::None);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(rows, 32, ov::Dimension(1152)), Issue::None);
+    // A rank above 3 has no kernel
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape({64, 1, 4352}, 4352, ov::Dimension(1152)), Issue::None);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape({8, 8, 8, 4352}, 4352, ov::Dimension(1152)), Issue::InputRank);
+    // K must be a multiple of simd * 2 = 32
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(rows, 4304, ov::Dimension(1152)), Issue::KAlignment);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(rows, 16, ov::Dimension(1152)), Issue::KAlignment);
+    // A single output feature is too small a matmul to amortize the quantize pass
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(rows, 4352, ov::Dimension(1)), Issue::SingleOutputFeature);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(rows, 4352, ov::Dimension(2)), Issue::None);
+    // What cannot be known cannot be rejected
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(ov::PartialShape::dynamic(), 4352, ov::Dimension(1)),
+              Issue::SingleOutputFeature);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::CheckActivationShape(ov::PartialShape::dynamic(), 4352, ov::Dimension::dynamic()),
+              Issue::None);
+}
+
 }  // namespace intel_gpu
 }  // namespace test
 }  // namespace ov
