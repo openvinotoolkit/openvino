@@ -208,7 +208,7 @@ ze_image_handle_t ze_ocl_interop::get_ze_image_legacy(std::vector<ze_image_handl
                                                    &parent_device,
                                                    nullptr);
         OPENVINO_ASSERT(query_error == CL_SUCCESS,
-                        "[GPU] Failed to get OCL parent device (Error code: ", std::to_string(query_error), ")");
+                        "[GPU] Failed to get OCL parent device (Error: 0x", std::hex, static_cast<uint32_t>(query_error), ")");
         return parent_device == nullptr ? context_device : parent_device;
     };
 
