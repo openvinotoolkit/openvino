@@ -28,7 +28,7 @@ DisableFP16CompCumSumSinGen::DisableFP16CompCumSumSinGen() {
     auto transpose3_m = wrap_type<ov::op::v1::Transpose>({interpolate_m, any_input()});
     auto sin_m = wrap_type<ov::op::v0::Sin>({transpose3_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         auto sin_node = pattern_map.at(sin_m).get_node_shared_ptr();

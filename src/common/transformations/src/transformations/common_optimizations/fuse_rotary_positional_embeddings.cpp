@@ -135,7 +135,7 @@ RoPEFusionFlux::RoPEFusionFlux(bool num_heads_transposed) {
 
     auto result = pattern::wrap_type<opset1::Add>({y1, y2}, {{"auto_broadcast", "numpy"}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -216,7 +216,7 @@ RoPEFusionGPTNEOX::RoPEFusionGPTNEOX(int rank) {
 
     auto result = pattern::wrap_type<v1::Add>({mul_cos, mul_sin}, {{"auto_broadcast", "numpy"}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -317,7 +317,7 @@ RoPEFusionCosSinPreprocess::RoPEFusionCosSinPreprocess() {
     auto x = pattern::any_input(pattern::rank_equals(4));
     auto rope = pattern::wrap_type<ov::op::internal::RoPE>({x, cos_tab, sin_tab});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
         auto rope_node = as_type_ptr<ov::op::internal::RoPE>(pattern_map.at(rope).get_node_shared_ptr());
@@ -365,7 +365,7 @@ RoPEFusionIOSlicing::RoPEFusionIOSlicing() {
                      {x | varsplit->output(0), pattern::any_input(), pattern::any_input(), pattern::any_input()});
     auto result = pattern::wrap_type<v0::Concat>({x_emb, y | varsplit->output(1)}, {{"axis", -1}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -417,7 +417,7 @@ RoPEFusionPreprocess::RoPEFusionPreprocess() {
                   pattern::wrap_type<ov::op::internal::RoPE>(
                       {x, pattern::any_input(), pattern::any_input(), pattern::any_input()});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
         auto rope_node = as_type_ptr<ov::op::internal::RoPE>(root);
@@ -1079,7 +1079,7 @@ RoPEShareCosSin::RoPEShareCosSin() {
     // Unsqueeze result pattern (cos or sin)
     auto result = pattern::wrap_type<v0::Unsqueeze>({cos | sin, {1}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -1179,7 +1179,7 @@ RoPEFusionGPTOSS::RoPEFusionGPTOSS() {
 
     auto result = concat_result;
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
         const auto& x_val = pattern_map.at(x);
@@ -1292,7 +1292,7 @@ RoPEFusionLtxVideo::RoPEFusionLtxVideo() {
     // Final result: x * cos + rotated(x) * sin
     auto result = pattern::wrap_type<v1::Add>({real_mul_cos, imag_mul_sin});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -1388,7 +1388,7 @@ RoPEFusionCohere::RoPEFusionCohere() {
     auto mul_sin = pattern::wrap_type<v1::Multiply>({x_rotate, sin_input}, {{"auto_broadcast", "numpy"}});
     auto result = pattern::wrap_type<v1::Add>({mul_cos, mul_sin}, {{"auto_broadcast", "numpy"}});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         // Cohere RoPE is a full rotation: the Add node is the final RoPE output.
@@ -1500,7 +1500,7 @@ RoPEFusionSliceAssign::RoPEFusionSliceAssign() {
     auto scatter2 = wrap_type<op_util::ScatterNDBase>({scatter1, idx2, updates2}, scatter_overwrites);
     auto result = wrap_type<v1::Reshape>({scatter2, any_input()}, target_has_no_zero);
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 

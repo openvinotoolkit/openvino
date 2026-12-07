@@ -47,7 +47,7 @@ ConvertGroupedMatMul3Dx3DToMatMul::ConvertGroupedMatMul3Dx3DToMatMul() {
     auto matrix_b_3d = any_input(rank_equals(3));
     auto gmm_3d_3d = wrap_type<v17::GroupedMatMul>({matrix_a_3d, matrix_b_3d});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         auto gmm = ov::as_type_ptr<v17::GroupedMatMul>(m.get_match_root());
         if (!gmm || transformation_callback(gmm)) {
             return false;
@@ -80,7 +80,7 @@ ConvertGroupedMatMul2Dx3DToMatMul::ConvertGroupedMatMul2Dx3DToMatMul() {
     auto offsets = any_input(rank_equals(1) && type_matches_any({ov::element::i32, ov::element::i64}));
     auto gmm_2d_3d = wrap_type<v17::GroupedMatMul>({matrix_a_2d, matrix_b_3d, offsets});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         auto gmm = ov::as_type_ptr<v17::GroupedMatMul>(m.get_match_root());
         if (!gmm || transformation_callback(gmm)) {
             return false;

@@ -100,7 +100,7 @@ PagedCausalConv1DFusionMatcher::PagedCausalConv1DFusionMatcher(ov::pass::paged_a
     auto p_slice_out =
         ov::pass::pattern::optional<v8::Slice>({p_add_bias, any_input(), any_input(), any_input(), any_input()});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS, &pa_params, &var_ids_to_remove, &layer_index](
+    ov::matcher_pass_callback callback = [=, this, &pa_params, &var_ids_to_remove, &layer_index](
                                              ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;

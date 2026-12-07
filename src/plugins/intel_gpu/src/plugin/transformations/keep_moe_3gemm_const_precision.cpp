@@ -45,7 +45,7 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
     auto moe_compressed_m = std::make_shared<ov::pass::pattern::op::Or>(
         OutputVector{moe_no_shared_m, moe_shared_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto moe_compressed = ov::as_type_ptr<ov::op::internal::MOECompressed>(m.get_match_root());
         if (!moe_compressed || transformation_callback(moe_compressed)) {

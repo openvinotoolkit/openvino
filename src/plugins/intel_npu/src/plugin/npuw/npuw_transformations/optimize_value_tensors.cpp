@@ -232,7 +232,7 @@ private:
             {softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()});
         auto matmul = opp::wrap_type<ov::op::v0::MatMul>({maybe_slice, concat});
 
-        auto callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        auto callback = [=, this](ov::pass::pattern::Matcher& m) {
             auto& node_to_output = m.get_pattern_value_map();
 
             auto matched_node_param = node_to_output.at(param).get_node_shared_ptr();
@@ -284,7 +284,7 @@ private:
             {softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()});
         auto matmul = opp::wrap_type<ov::op::v0::MatMul>({maybe_slice, reshape});
 
-        auto callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        auto callback = [=, this](ov::pass::pattern::Matcher& m) {
             auto& node_to_output = m.get_pattern_value_map();
 
             auto matched_node_param = node_to_output.at(param).get_node_shared_ptr();
@@ -376,7 +376,7 @@ public:
     explicit ScaledDotProductAttentionDecomposition(bool use_high_precision_on_add) {
         auto pattern_node = ov::pass::pattern::wrap_type<ov::op::v13::ScaledDotProductAttention>();
 
-        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
             auto& pattern_to_output = m.get_pattern_value_map();
             auto node = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(
                 pattern_to_output.at(pattern_node).get_node_shared_ptr());

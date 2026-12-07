@@ -24,7 +24,7 @@ DisableFP16CompForDirectMultiplySinCos::DisableFP16CompForDirectMultiplySinCos()
     auto multiply = wrap_type<ov::op::v1::Multiply>({multiply_lhs, multiply_rhs}, type_matches(element::f32));
     auto sin = wrap_type<ov::op::v0::Sin>({multiply}, type_matches(element::f32));
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto multiply_node = pattern_map.at(multiply).get_node_shared_ptr();
         const auto sin_node = pattern_map.at(sin).get_node_shared_ptr();

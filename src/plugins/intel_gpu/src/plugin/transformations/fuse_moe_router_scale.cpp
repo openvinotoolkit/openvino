@@ -50,7 +50,7 @@ FuseMoERouterScale::FuseMoERouterScale() {
                                                                         w2_scale_m,
                                                                         any_input()});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }

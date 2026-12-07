@@ -47,7 +47,7 @@ FuseMoESoftmaxRouter::FuseMoESoftmaxRouter(const std::vector<ov::element::Type>&
     auto reduce_m = wrap_type<ov::op::v1::ReduceSum>({topk_m->output(0), any_input()}, consumers_count(1));
     auto norm_m = wrap_type<ov::op::v1::Divide>({topk_m->output(0), reduce_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }
@@ -109,7 +109,7 @@ FuseMoESigmoidRouter::FuseMoESigmoidRouter(const std::vector<ov::element::Type>&
     auto add_eps_m = wrap_type<ov::op::v1::Add>({reduce_m, eps_value_m}, consumers_count(1));
     auto norm_m = wrap_type<ov::op::v1::Divide>({gather_el_m, add_eps_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }

@@ -83,7 +83,7 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
     auto moe_m = ov::pass::pattern::wrap_type<ov::op::internal::MOECompressed>();
     auto scaled_op_m = convolution_m | matmul_m | moe_m;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         OPENVINO_ASSERT(pattern_map.count(convolution_m) || pattern_map.count(matmul_m) || pattern_map.count(moe_m),
@@ -238,7 +238,7 @@ activations_scaling::EliminateScalarMul::EliminateScalarMul() {
     auto shape_of_m = pattern::wrap_type<ov::op::util::ShapeOfBase>({post_convert_m});
     auto norm_m = mvn_m | rms_m | group_norm_m | shape_of_m;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(m.get_match_root())) {
@@ -304,7 +304,7 @@ activations_scaling::MulShareTransformation::MulShareTransformation() {
     auto shape_of_m = pattern::wrap_type<v3::ShapeOf>({pattern::any_input()});
     auto norm_m = mvn_m | rms_m | group_norm_m | shape_of_m;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(m.get_match_root())) {
@@ -378,7 +378,7 @@ activations_scaling::MoveDownScalarMul::MoveDownScalarMul() {
     auto activation_a_m = pattern::any_input(is_non_const_node);
     auto mul_a_m = pattern::wrap_type<v1::Multiply>({activation_a_m, mul_b_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
 
         if (transformation_callback(m.get_match_root())) {

@@ -559,7 +559,7 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
 
     auto root_pattern = result_a | updated_b;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
@@ -628,7 +628,7 @@ GatedResidualWriteSinkReshape::GatedResidualWriteSinkReshape() {
     };
     auto updated = wrap_type<ov::op::v1::Add>({residual, scaled_flat}, same_rank);
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         auto add = m.get_match_root();
         if (transformation_callback(add)) {

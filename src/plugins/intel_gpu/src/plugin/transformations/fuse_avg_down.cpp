@@ -328,7 +328,7 @@ FuseAvgDown::FuseAvgDown() {
     auto group_reshape_m = wrap_type<ov::op::v1::Reshape>({flatten_reshape_m, any_input()}, consumers_count(1));
     auto reduce_m = wrap_type<ov::op::v1::ReduceMean>({group_reshape_m, wrap_const()}, reduces_group_axis, {{"keep_dims", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto reduce = ov::as_type_ptr<ov::op::v1::ReduceMean>(pattern_map.at(reduce_m).get_node_shared_ptr());
         if (transformation_callback(reduce)) {

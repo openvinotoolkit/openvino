@@ -288,7 +288,7 @@ BatchReplicatedBranches::BatchReplicatedBranches() {
                                                            },
                                                            "not_type_relaxed"));
 
-    auto callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    auto callback = [=, this](Matcher& m) {
         const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(m.get_match_root());
         if (transformation_callback(concat)) {
             return false;

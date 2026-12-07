@@ -485,7 +485,7 @@ SDPAFusionMatcher::SDPAFusionMatcher() {
     auto qkv =
         wrap_type<v0::MatMul>({softmax_opt_reshaped, v}, qkv_shape, {{"transpose_a", false}, {"transpose_b", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         if (transformation_callback(m.get_match_root())) {
             return false;
@@ -582,7 +582,7 @@ SDPAFusionMatcherSinks::SDPAFusionMatcherSinks() {
                        wrap_type<v8::Slice>({softmax, any_input(), any_input(), any_input(), any_input()});
     auto qkv = wrap_type<v0::MatMul>({sinks_slice, v});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         if (transformation_callback(m.get_match_root()))
             return false;
@@ -660,7 +660,7 @@ SDPASplitAttentionFusionMatcher::SDPASplitAttentionFusionMatcher() {
     auto attn_new = wrap_type<v0::MatMul>({vsplit->output(1), v_new_input}, consumers_count(1));
     auto output_add = wrap_type<v1::Add>({attn_cache, attn_new});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& m) {
         if (transformation_callback(m.get_match_root())) {
             return false;
         }

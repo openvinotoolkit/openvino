@@ -48,7 +48,7 @@ ov::pass::ScaledDotProductAttentionDecomposition::ScaledDotProductAttentionDecom
     MATCHER_SCOPE(ScaledDotProductAttentionDecomposition);
     auto pattern_node = ov::pass::pattern::wrap_type<v13::ScaledDotProductAttention>();
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto& pattern_to_output = m.get_pattern_value_map();
         auto node =
             ov::as_type_ptr<v13::ScaledDotProductAttention>(pattern_to_output.at(pattern_node).get_node_shared_ptr());

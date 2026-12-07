@@ -105,7 +105,7 @@ FuseRoPEInputDeinterleave::FuseRoPEInputDeinterleave() {
             const auto input_width = output.get_partial_shape()[3].get_length();
             return config.rotary_ndims == static_cast<size_t>(input_width);
         });
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& matcher) {
+    ov::matcher_pass_callback callback = [=, this](Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         auto rope = ov::as_type_ptr<ov::op::internal::RoPE>(pattern_map.at(rope_pattern).get_node_shared_ptr());
         OPENVINO_ASSERT(rope, "RoPE node is expected");

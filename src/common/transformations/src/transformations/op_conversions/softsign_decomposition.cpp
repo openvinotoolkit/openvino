@@ -24,7 +24,7 @@ namespace v1 = ov::op::v1;
 ov::pass::SoftSignDecomposition::SoftSignDecomposition() {
     MATCHER_SCOPE(SoftSignDecomposition);
     auto softsign = ov::pass::pattern::wrap_type<ov::op::v9::SoftSign>();
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+    matcher_pass_callback callback = [=, this](Matcher& m) {
         auto m_softsign = m.get_match_root();
 
         if (transformation_callback(m_softsign)) {

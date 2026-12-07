@@ -435,7 +435,7 @@ GatedResidualReadFusion::GatedResidualReadFusion(bool systolic) {
 
     auto root_pattern = mixed | reduced_mean;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         auto root = m.get_match_root();
         if (transformation_callback(root)) {
@@ -750,7 +750,7 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
 
     auto root_pattern = result_a | updated_b;
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         auto root = m.get_match_root();
         if (transformation_callback(root)) {
