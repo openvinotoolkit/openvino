@@ -124,10 +124,9 @@ ov::pass::MyFusion::MyFusion() {
 
 `MATCHER_SCOPE` / `RUN_ON_MODEL_SCOPE` are mandatory: they provide the ITT domain name used by transformation profiling and allow the pass to be excluded from conditionally-compiled builds.
 
-Use `[=, this]` in the callback lambda capture list instead of `[=]` or `[&]`,
-unless the callback body never touches `this`/a member (e.g. it only uses captured-by-value
-locals or constructor parameters) — then use plain `[=]`. An unused `this` capture is a hard error
-(`-Werror=unused-lambda-capture`) on GCC/Clang.
+Capture with `[=]` by default. Add `this` (`[=, this]`) only when the callback body uses `this` or a
+member of the pass, e.g. `transformation_callback(...)`. In C++20 the implicit `this` capture of `[=]` is
+deprecated, and an unused `this` capture triggers `-Wunused-lambda-capture` (an error with `-Werror`) on Clang.
 
 A few mechanics are worth remembering:
 
