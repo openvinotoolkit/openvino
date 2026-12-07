@@ -352,8 +352,42 @@ void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-// Folds a scalar multiplier of a native GGUF weight into its f16 dequantization scales during unpacking, so the
-// weight stays one compressed constant. Until then the Multiply is an ordinary weight-side op.
+bool is_exact_downscale(float factor) {
+    const auto magnitude = std::abs(factor);
+    int exponent = 0;
+    return std::isfinite(factor) && magnitude != 0.0f && magnitude <= 1.0f && std::frexp(magnitude, &exponent) == 0.5f;
+}
+
+void copy_runtime_info_to_materialized_nodes(const ov::NodeVector& sources,
+                                             const std::shared_ptr<ov::Node>& materialized) {
+    ov::NodeVector nodes;
+    ov::traverse_nodes(ov::NodeVector{materialized}, [&](const std::shared_ptr<ov::Node>& node) {
+        nodes.push_back(node);
+    });
+    ov::copy_runtime_info(sources, nodes);
+}
+
+// Exact binary downscales preserve F16 mantissas if the decompression stays normal and finite.
+bool can_fold_scale_factor(const WeightTensors& tensors, float factor) {
+    constexpr float min_normal_f16 = 6.103515625e-5f;
+    constexpr float max_finite_f16 = 65504.0f;
+    constexpr float max_integer_delta = 255.0f;
+    if (tensors.zero_point && tensors.zero_point.get_element_type() == ov::element::f16)
+        return false;
+
+    const auto* scales = tensors.scales.data<const ov::float16>();
+    for (size_t i = 0; i < tensors.scales.get_size(); ++i) {
+        const auto scale = static_cast<float>(scales[i]);
+        const auto scaled = scale * factor;
+        const auto scaled_f16 = ov::float16(scaled);
+        if (!std::isfinite(scale) || std::abs(scale) * max_integer_delta > max_finite_f16 ||
+            (scale != 0.0f && std::abs(scale) < min_normal_f16) || !std::isfinite(static_cast<float>(scaled_f16)) ||
+            static_cast<float>(scaled_f16) != scaled || (scaled != 0.0f && std::abs(scaled) < min_normal_f16))
+            return false;
+    }
+    return true;
+}
+
 bool fold_scaled_weights(const std::shared_ptr<ov::Model>& model) {
     bool changed = false;
     for (const auto& node : model->get_ordered_ops()) {
@@ -363,22 +397,23 @@ bool fold_scaled_weights(const std::shared_ptr<ov::Model>& model) {
         const auto leaf = ov::as_type_ptr<GGUFConstant>(multiply->get_input_node_shared_ptr(0));
         const auto factor = ov::as_type_ptr<ov::op::v0::Constant>(multiply->get_input_node_shared_ptr(1));
         if (!leaf || !factor || !leaf->source().native || ov::shape_size(factor->get_shape()) != 1 ||
-            leaf->get_output_target_inputs(0).size() != 1 ||
+            factor->get_element_type() != ov::element::f32 || leaf->get_output_target_inputs(0).size() != 1 ||
             gguf_weight_scale_type(leaf->source()) != ov::element::f16 ||
             multiply->get_output_partial_shape(0) != leaf->get_output_partial_shape(0))
             continue;
-        auto tensors = unpack_gguf_weight(leaf->source());
         const auto scale = factor->cast_vector<float>()[0];
-        auto* scales = tensors.scales.data<ov::float16>();
-        const auto count = tensors.scales.get_size();
-        const bool finite = std::all_of(scales, scales + count, [&](ov::float16 value) {
-            return std::isfinite(static_cast<float>(ov::float16(static_cast<float>(value) * scale)));
-        });
-        if (!finite) {
-            ov::replace_node_update_name(leaf, make_weight_node(tensors, leaf->qtype(), leaf->source().source_name));
+        if (!is_exact_downscale(scale))
+            continue;
+        auto tensors = unpack_gguf_weight(leaf->source());
+        if (!can_fold_scale_factor(tensors, scale)) {
+            auto materialized = make_weight_node(tensors, leaf->qtype(), leaf->source().source_name);
+            copy_runtime_info_to_materialized_nodes(ov::NodeVector{leaf}, materialized);
+            ov::replace_node_update_name(leaf, materialized);
             changed = true;
             continue;
         }
+        auto* scales = tensors.scales.data<ov::float16>();
+        const auto count = tensors.scales.get_size();
         for (size_t i = 0; i < count; ++i)
             scales[i] = static_cast<float>(scales[i]) * scale;
         auto materialized = make_weight_node(tensors, leaf->qtype(), leaf->source().source_name);
@@ -386,9 +421,8 @@ bool fold_scaled_weights(const std::shared_ptr<ov::Model>& model) {
                             materialized->get_output_element_type(0) == multiply->get_output_element_type(0),
                         "Scaled GGUF weight has unexpected shape or type: ",
                         leaf->source().source_name);
-        materialized->set_friendly_name(leaf->get_friendly_name());
-        ov::copy_runtime_info(ov::NodeVector{leaf, multiply}, materialized);
-        ov::replace_node(multiply, materialized);
+        copy_runtime_info_to_materialized_nodes(ov::NodeVector{leaf, multiply}, materialized);
+        ov::replace_node_update_name(multiply, materialized);
         changed = true;
     }
     return changed;
@@ -433,6 +467,7 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
                                 materialized->get_output_element_type(0) == weight->get_output_element_type(0),
                             "Materialized GGUF weight has unexpected shape or type: ",
                             weight->source().source_name);
+            copy_runtime_info_to_materialized_nodes(ov::NodeVector{weight}, materialized);
             ov::replace_node_update_name(weight, materialized);
             changed = true;
         }

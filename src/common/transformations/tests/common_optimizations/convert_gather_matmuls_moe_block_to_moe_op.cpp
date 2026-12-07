@@ -323,7 +323,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     bool restore_output_shape = false,
     const std::optional<MoeCompression>& gate_compression = std::nullopt,
     const std::optional<MoeCompression>& up_compression = std::nullopt,
-    const std::optional<MoeCompression>& down_compression = std::nullopt) {
+    const std::optional<MoeCompression>& down_compression = std::nullopt,
+    float routing_scale = 1.0f) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -358,6 +359,11 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
                                                        element::i64);
     auto topk_indices = router_topk->output(1);    // [batch*seq, topk]
     auto chosen_experts = router_topk->output(0);  // [batch*seq, topk] (values used as routing weights)
+    if (routing_scale != 1.0f) {
+        chosen_experts =
+            std::make_shared<op::v1::Multiply>(chosen_experts,
+                                               op::v0::Constant::create(element::f32, Shape{}, {routing_scale}));
+    }
 
     auto make_bgm = [&](const Output<Node>& a, size_t n, size_t k, const std::optional<MoeCompression>& compression) {
         const auto w = make_expert_weights(number_of_experts, n, k, compression);
@@ -414,7 +420,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     bool has_batch_dim = true,
     bool restore_output_shape = false,
     const std::optional<MoeCompression>& compression = std::nullopt,
-    const std::optional<MoeCompression>& down_compression = std::nullopt) {
+    const std::optional<MoeCompression>& down_compression = std::nullopt,
+    float routing_scale = 1.0f) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -446,6 +453,10 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
                                                        element::i64);
     auto topk_indices = router_topk->output(1);
     auto routing = router_topk->output(0);
+    if (routing_scale != 1.0f) {
+        routing = std::make_shared<op::v1::Multiply>(routing,
+                                                     op::v0::Constant::create(element::f32, Shape{}, {routing_scale}));
+    }
 
     // MOE op with compact routing
     auto hidden_states = input->output(0);
@@ -923,6 +934,16 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_n
     model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression);
+}
+
+TEST_F(TransformationTestsF, MoeOpFusion_CompressedExpertsWithScaledRouting) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    using ov::test::utils::DecompressionType;
+    const MoeCompression compression{ov::element::i8, DecompressionType::full, ov::element::f16};
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression, 32.0f);
+    manager.register_pass<ov::pass::MoeOpFusion>();
+    model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression, compression, 32.0f);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
 // Sub-byte zp of other types keeps its precision

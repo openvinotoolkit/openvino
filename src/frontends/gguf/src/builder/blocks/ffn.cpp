@@ -112,8 +112,7 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
             !ov::op::util::is_on_path<v0::Constant, GGUFConstant>(value))
             return std::nullopt;
         if (i == 1 && cfg.moe_rescale_down_input && has_foldable_scales(value)) {
-            value =
-                std::make_shared<v1::Multiply>(value, v0::Constant::create(ov::element::f32, {}, {1.0f / up_scale}));
+            value = e.value(scale(e, names[i], 1.0f / up_scale, p + "moe_scaled_up"));
             static_rescale = true;
         }
         if (shape.size() == 4)
@@ -137,8 +136,7 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
     ov::Output<ov::Node> routing = e.value(weights);
     if (static_rescale)
-        routing =
-            std::make_shared<v1::Multiply>(routing, v0::Constant::create(routing.get_element_type(), {}, {up_scale}));
+        routing = e.value(scale(e, weights, up_scale, p + "moe_scaled_routing"));
     const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
     const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
     ov::Output<ov::Node> up_out = up;
