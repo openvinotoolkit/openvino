@@ -73,5 +73,11 @@
     "jest": "^30.5.2",
     "prettier": "^3.10.1"
   },
+  "overrides": {
+    "jest": {
+      "glob": "^15.0.2",
+      "minimatch": "^11.0.10"
+    }
+  },
   "license": "Apache-2.0"
 }
