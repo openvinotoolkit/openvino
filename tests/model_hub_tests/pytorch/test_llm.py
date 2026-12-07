@@ -604,6 +604,7 @@ class TestLLMModel(TestTorchConvertModel):
         # initialize model after patching
         self.model(**self.example)
         with _patch_for_jit_trace(), torch.no_grad():
+            self.mode = "trace"
             ovm = super().convert_model_impl(self.model)
         if is_patched:
             unpatch(self.model, "_openvino_module_extension_patch_orig_forward")
@@ -656,7 +657,7 @@ class TestLLMModel(TestTorchConvertModel):
                          torch.cuda.is_bf16_supported,
                          torch.cuda.get_device_capability,
                          torch.cuda.device_count) = self.cuda_available
-                    ovm = convert_model(exported, verbose=True)
+                    ovm = convert_model(exported, verbose=True, dynamo=True)
         finally:
             if is_quant_patched:
                 unpatch_quantized_for_export(self.model)
