@@ -6,26 +6,14 @@ C++-only constructs there. Do not ask for alternatives that support older standa
 target's CMake explicitly pins an older standard. Formatting, naming, and clang-format are enforced by tooling, see
 `ov-ensure-coding-style`; do not report them here.
 
-A component's own guide or `.clang-tidy` overrides the rules below: do not request what that configuration disables, and
+A component's own guide or `.clang-tidy` overrides these rules: do not request what that configuration disables, and
 do not report what it enables, since CI reports it.
-
-Coding conventions (error macros, signatures, language and library practices, headers and namespaces, test style,
-comments) are in [C++ conventions](../../../../docs/dev/coding_style.md#c-conventions). Load that section and report a
-verified violation as a recommendation.
 
 The rules describe patterns, not specific classes or functions. When a rule refers to "the project's" macro, helper, or
 type, find it by reading the surrounding code and the component guide; do not assume a name.
 
 Generic checks (bounds, lifetime, races, performance, tests, caller contracts) are in the `code-review` priority
-checklist; this guide adds only the C++-specific details.
-
-Treat the analyzer defect classes below as part of the review, not as follow-up work.
-
-The rules have two levels:
-
-- **Mandatory requirements:** correctness, safety, and error-handling rules. Every violation is fixed before merge.
-- **Recommendations:** performance, style, and maintainability preferences. Report one only when its consequence is
-  material, as a low finding; it does not block a merge.
+checklist; the C++ rules add only the C++-specific details.
 
 ## How to review the code
 
@@ -40,87 +28,12 @@ to every finding.
 3. **Every exit path.** Early returns, thrown exceptions, and `continue` or `break` inside loops: does each path release
    resources, keep invariants, and leave members initialized?
 
-## Mandatory requirements
+## Rules
 
-### Ownership and lifetime (Coverity RETURN_LOCAL, USE_AFTER_FREE, INVALIDATE_ITERATOR, RESOURCE_LEAK)
+The rules are in [C++ conventions](../../../../docs/dev/coding_style.md#c-conventions); load that section.
 
-- Do not return or store, or capture in a closure that outlives it, anything that only refers to another object (a
-  reference, pointer, iterator, or non-owning view of any type) when the referred object is a local, a temporary, or an
-  element of a container that may be resized or destroyed. Check views created from a temporary owner and iterators
-  kept across a container modification.
-- Every allocation, handle, file, lock, and mapping is released on all paths, unless it is deliberately kept for the
-  process lifetime; use RAII. Prefer containers, smart pointers, or the project's owning buffer types to manual
-  allocation.
-- A holder that only observes an object it does not own (a back-pointer, a cache, a registry) uses a non-owning or
-  weak reference when a strong one would keep the object alive unintentionally or form a reference cycle. Strong
-  references stay where the holder is meant to own the object.
-- A view or borrowed handle states the object whose lifetime it depends on. Per-call data is passed explicitly, not
-  through thread-local or global state, unless the state is intentionally per-thread.
-
-### Object invariants (Coverity UNCAUGHT_EXCEPT)
-
-- Destructors and `noexcept` functions do not throw. Give cleanup a non-throwing path rather than wrapping a throwing
-  call in `catch (...)`. `noexcept` is correct only if the body cannot throw or a failure is deliberately fatal.
-- Do not call a virtual function during construction or destruction when the result depends on dispatch to a
-  more-derived override, and do not make unqualified pure-virtual calls there. A framework hook that a base class
-  documents as called at the end of a derived constructor (for example a validation step) is intentional and stays.
-
-### Null, bounds, and numeric safety (Coverity NULL_RETURNS, FORWARD_NULL, OVERRUN, INTEGER_OVERFLOW, BAD_SHIFT)
-
-- Results that can be null or empty (lookups, casts, `lock()` of a weak pointer, optional values) are checked before
-  use. Do not check a pointer after dereferencing it.
-- Indexing with `operator[]` or `data()` is preceded by a size or range check when the index depends on input. Empty
-  containers, zero-size tensors or arrays, and scalar shapes are handled before `front()`, `back()`, or `begin()` is
-  dereferenced.
-- Arithmetic on sizes, offsets, and element-count products uses a type that cannot overflow for valid inputs, or checks
-  overflow before the operation, with the project's overflow-checked helpers if they exist (search the utility headers
-  before writing one). A product that feeds an allocation or index is the typical defect. Integer division and modulo
-  guard zero; floating point division follows the operation's numerical contract.
-- No unintended comparison or subtraction of mixed signed and unsigned types (`size_t - int`, `i < v.size() - 1` on an
-  empty `v`); sizes that can exceed the range of `int` are not stored in `int`. Narrowing conversions are explicit
-  (`static_cast`, not C-style casts) and range-checked where the value is not known to fit.
-- Shift counts are below the bit width of the promoted operand type. Bit manipulation whose result depends on the sign
-  uses fixed-width unsigned types.
-- Sub-byte and custom element types (4-bit, 3-bit, 8-bit float, bfloat): byte sizes come from the type's own size
-  helper, not from `elements * bits / 8`; values of dynamic or undefined element type are checked before use.
-- Floating point: no `==` to test approximate equality of computed results; exact comparison is correct for exact-zero
-  guards, sentinel values, and equality an operation requires. Conversions between float formats consider NaN,
-  infinity, subnormals, signed zero, and double rounding.
-- `reinterpret_cast` and pointer arithmetic need an alignment and aliasing justification (use `std::bit_cast` for type
-  punning); `const_cast` to modify an object that was defined `const` is a defect.
-
-### Errors and exceptions (Coverity CHECKED_RETURN)
-
-- Return values of functions that report failure (status, `bool`, `optional`, `error_code`, stream state, `fread`) are
-  checked, or explicitly ignored with a reason.
-- No `catch (...)` that drops the error, except in destructors and documented cleanup paths. Do not add a
-  `try`/`catch` only to silence an analyzer.
-
-### Concurrency
-
-- Check lock ordering and locks held while calling user callbacks or virtual functions.
-- Lazy initialization uses `std::call_once` or a function-local static, not a hand-written double-checked flag without
-  atomics.
-
-## Recommendations
-
-### Copies and moves (Coverity AUTO_CAUSES_COPY, COPY_INSTEAD_OF_MOVE)
-
-- `auto x = f();` is fine for a value return. `auto x = obj.accessor();` or `auto x = container[i];` copies when the
-  accessor or `operator[]` returns a reference. Expect `const auto&` (or `auto&`) in that case. Read the declaration of
-  the callee before deciding; a value return needs no reference.
-- Generic lambda parameters (`[](auto s)`) copy by default; use `const auto&`.
-- The last use of an lvalue (a local or by-value parameter) that is passed on or stored is `std::move`d: `m_x =
-  std::move(x);`, `vec.push_back(std::move(item));`, `return Result{std::move(a), std::move(b)};`. Check member
-  initializer lists.
-- Captures: `[=]` and `[x]` copy each captured object into the closure; capture large objects by move (`[x =
-  std::move(x)]`) or by reference when the closure does not outlive them.
-- Return containers and similar values by value. Do not build a temporary only to copy it into its final object when
-  the data can be written in place.
-- In loops: hoist containers and strings that are rebuilt each iteration.
-- A class with a user-defined destructor, copy, or move has a deliberate policy for the others (rule of five).
-
-### Dead and copy-pasted code (Coverity DEADCODE, IDENTICAL_BRANCHES, COPY_PASTE_ERROR)
-
-- Identical branches, duplicated or always-true conditions, and code after `return` or `throw`. In copy-pasted blocks,
-  check that every occurrence was edited consistently.
+- **Mandatory requirements:** Errors (checked return values and `catch (...)`), Ownership and lifetime, Object
+  invariants, Null, bounds, and numeric safety, and Concurrency. Every violation is fixed before merge. Treat them as
+  part of the review, not as follow-up work.
+- **Recommendations:** all other sections. Report one only when its consequence is material, as a low finding; it does
+  not block a merge.
