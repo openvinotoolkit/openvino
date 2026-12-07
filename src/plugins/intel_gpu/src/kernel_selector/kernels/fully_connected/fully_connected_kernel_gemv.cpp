@@ -106,13 +106,20 @@ size_t get_gemv_k_split(const fully_connected_params& fc_params) {
     }
     const size_t n_groups = fc_params.weights.OFM().v / 32;
     const size_t k_blocks = fc_params.weights.IFM().v / 16;
+    const auto in_bf = get_input_bf_size(fc_params);
+    // At B=1 (~32 FMAs per 512B block), >= 256 active subgroups saturate LPDDR5 while minimizing SLM reduction;
+    // at B>=2 (64..192 FMAs per 512B block), scale K-split through {8, 16, 32} until active subgroups cover
+    // the device's hardware EU thread slots (e.g. 672 on 96-EU Xe-LP) so FMA and memory latency stay hidden.
+    const size_t hw_threads = fc_params.engineInfo.maxThreadsPerDevice > 0 ? static_cast<size_t>(fc_params.engineInfo.maxThreadsPerDevice) : 672;
+    const size_t target_sgs = (in_bf.first <= 1) ? 256 : hw_threads;
     const size_t max_lws_ks = fc_params.engineInfo.maxWorkGroupSize >= simd ? (fc_params.engineInfo.maxWorkGroupSize / simd) : 16;
-    // For single-token INT8 GEMV (~32 FMAs per 512B block), >= 256 active subgroups (N/32 >= 32 workgroups * 8)
-    // issue >= 1,024 in-flight 128B cacheline reads to saturate LPDDR5 while halving SLM reduction fan-in;
-    // narrower N (< 1024) scales K-split to 16 so active subgroups still reach 256.
+
     size_t ks = 8;
-    if (n_groups * ks < 256 && k_blocks >= 16 && max_lws_ks >= 16) {
+    if (n_groups * ks < target_sgs && k_blocks >= 16 && max_lws_ks >= 16) {
         ks = 16;
+    }
+    if (in_bf.first > 1 && n_groups * ks < target_sgs && k_blocks >= 32 && max_lws_ks >= 32) {
+        ks = 32;
     }
     return ks;
 }
@@ -158,9 +165,10 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
-    // Only support vector data as input, the data size should be aligned by 16 elements
+    // Support single-token (i4/u4, including shape-agnostic dynamic batch where first == 0) or small multi-token batch <= 6 (i8/u8)
     auto input_size = get_input_bf_size(fc_params);
-    if (input_size.first > 1 || input_size.second == 0 || input_size.second % 16 != 0 || weights.IFM().v % 16 != 0) {
+    const size_t max_batch = is_int8 ? 6 : 1;
+    if (input_size.first > max_batch || input_size.second == 0 || input_size.second % 16 != 0 || weights.IFM().v % 16 != 0) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
@@ -183,7 +191,7 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
         if (fc_params.engineInfo.maxWorkGroupSize < simd * get_gemv_k_split(fc_params)) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
-        if (input_size.first != 1 || input_size.second != weights.IFM().v) {
+        if (input_size.first < 1 || input_size.first > 6 || input_size.second != weights.IFM().v) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
         // Require at least one 16-element K-block per K-split subgroup (16 * 16 = 256).
@@ -268,7 +276,10 @@ KernelsPriority FullyConnected_GEMV::GetKernelsPriority(const Params& params) co
     auto priority = FORCE_PRIORITY_9;
     if (!params.is_shape_agnostic) {
         auto output_size = get_output_aligned_bf_size(fc_params, false);
-        if (output_size.first == 1 && output_size.second % 16 == 0) {
+        const auto wt = fc_params.weights.GetDType();
+        const bool is_int8 = (wt == WeightsType::INT8 || wt == WeightsType::UINT8);
+        if ((output_size.first == 1 && output_size.second % 16 == 0) ||
+            (is_int8 && output_size.first >= 2 && output_size.first <= 6 && output_size.second % 32 == 0)) {
             priority = FORCE_PRIORITY_2;
         }
     }
@@ -317,7 +328,10 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
         OPENVINO_THROW("GEMV only supports INT4/UINT4/INT8/UINT8, doesn't support ", static_cast<size_t>(params.weights.GetDType()));
     }
 
+    const auto gemv_input_size = get_input_bf_size(params);
+    const size_t gemv_batch_m = (gemv_input_size.first >= 1 && gemv_input_size.first <= 6) ? gemv_input_size.first : 1;
     jit.AddConstant(MakeJitConstant("SIMD", simd));
+    jit.AddConstant(MakeJitConstant("GEMV_BATCH_M", gemv_batch_m));
     jit.AddConstant(MakeJitConstant("GEMV_K_SPLIT", get_gemv_k_split(params)));
     jit.AddConstant(MakeJitConstant("WEIGHTS_K", params.weights.IFM().v));
     jit.AddConstant(MakeJitConstant("WEIGHTS_N", params.weights.OFM().v));
@@ -334,7 +348,14 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
         const std::string n_idx = (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) ? "(cur_n + i)" : "(cur_n + 16 * i)";
         const bool is_2d =
             (params.outputs[0].GetLayout() == DataLayout::bf) || (params.outputs[0].Y().v == 1 && params.outputs[0].Feature().v == params.weights.OFM().v);
-        std::vector<std::string> idx_order = is_2d ? std::vector<std::string>{"0", n_idx, "0", "0"} : std::vector<std::string>{"0", "0", n_idx, "0"};
+        std::vector<std::string> idx_order;
+        if (is_2d) {
+            idx_order = {(gemv_batch_m > 1) ? "m" : "0", n_idx, "0", "0"};
+        } else if (gemv_batch_m > 1) {
+            idx_order = {"(m / OUTPUT_FEATURE_NUM)", "(m % OUTPUT_FEATURE_NUM)", n_idx, "0"};
+        } else {
+            idx_order = {"0", "0", n_idx, "0"};
+        }
         FusedOpsConfiguration conf_vec = {"_VEC", idx_order, "sum_value[i]", activation_dt, 1};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_vec}));
     }

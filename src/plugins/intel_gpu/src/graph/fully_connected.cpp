@@ -510,7 +510,7 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
             }
         }
         const size_t batch = shape_size / n;
-        return batch == 1;
+        return batch >= 1 && batch <= 6;
     }
 
     // Single batch
