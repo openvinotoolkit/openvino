@@ -341,10 +341,10 @@ void find_params_by_channel(const T* src,
             min = std::min(min, tmp);
         }
         float temp_scale = (max - min) / integer_range;
-    #if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
+#if defined(OPENVINO_ARCH_X86_64) && !defined(HAVE_AVX2) && !defined(HAVE_AVX512F)
         // Match the SIMD scale calculation in the x64 scalar fallback.
         temp_scale = (max - min) * (1.0F / integer_range);
-    #endif
+#endif
         if (temp_scale == 0) {
             temp_scale = 0.0001F;
         }

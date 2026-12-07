@@ -23,7 +23,9 @@
 #include "nodes/fullyconnected.h"
 #include "nodes/rms_norm.h"
 #include "openvino/core/descriptor/tensor.hpp"
-#include "openvino/core/except.hpp"
+#if defined(SNIPPETS_LIBXSMM_TPP) || (!defined(OPENVINO_ARCH_ARM64) && !defined(OPENVINO_ARCH_RISCV64))
+#    include "openvino/core/except.hpp"
+#endif
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_input.hpp"
@@ -48,7 +50,6 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/gated_residual.hpp"
-#include "openvino/op/group_normalization.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
@@ -57,10 +58,8 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
-#include "openvino/op/squeeze.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
-#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "ov_ops/gather_matmul.hpp"
@@ -107,7 +106,6 @@
 #include "transformations/op_conversions/convert_broadcast3.hpp"
 #include "transformations/op_conversions/convert_broadcast_to_tiles.hpp"
 #include "transformations/op_conversions/convert_depth_to_space.hpp"
-#include "transformations/op_conversions/convert_divide.hpp"
 #include "transformations/op_conversions/convert_gather_downgrade.hpp"
 #include "transformations/op_conversions/convert_gather_to_compressed.hpp"
 #include "transformations/op_conversions/convert_gather_upgrade.hpp"
@@ -126,7 +124,6 @@
 #include "transformations/op_conversions/convert_slicescatter.hpp"
 #include "transformations/op_conversions/convert_space_to_batch.hpp"
 #include "transformations/op_conversions/convert_space_to_depth.hpp"
-#include "transformations/op_conversions/convert_subtract.hpp"
 #include "transformations/op_conversions/convert_ti_to_sequences.hpp"
 #include "transformations/op_conversions/convert_topk11_downgrade.hpp"
 #include "transformations/op_conversions/convert_weight_compressed_conv1x1_to_matmul.hpp"
@@ -176,7 +173,6 @@
 #include "utils/precision_support.h"
 
 // Snippets
-#include "snippets/op/subgraph.hpp"
 #include "snippets/pass/collapse_subgraph.hpp"
 #include "snippets/pass/explicit_transpose_matmul_inputs.hpp"
 #include "snippets/pass/extract_reshapes_from_mha.hpp"
@@ -246,6 +242,17 @@
 #    include "transformations/utils/utils.hpp"
 #endif
 
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "low_precision/convolution.hpp"
+#    include "low_precision/recurrent_cell.hpp"
+#    include "openvino/op/group_normalization.hpp"
+#    include "openvino/op/squeeze.hpp"
+#    include "openvino/op/unsqueeze.hpp"
+#    include "snippets/op/subgraph.hpp"
+#    include "transformations/op_conversions/convert_divide.hpp"
+#    include "transformations/op_conversions/convert_subtract.hpp"
+#endif
+
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 #    include "low_precision/avg_pool.hpp"
 #    include "low_precision/convolution.hpp"
@@ -279,8 +286,6 @@
 #    include "transformations/utils.hpp"
 #else
 #    include "cpu/x64/cpu_isa_traits.hpp"
-#    include "low_precision/convolution.hpp"
-#    include "low_precision/recurrent_cell.hpp"
 #    include "openvino/op/gru_sequence.hpp"
 #    include "openvino/op/lstm_sequence.hpp"
 #endif

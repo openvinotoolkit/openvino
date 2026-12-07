@@ -13,7 +13,9 @@
 #include "common/blocked_desc_creator.h"
 #include "config.h"
 #include "cpu_types.h"
-#include "utils/precision_support.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "utils/precision_support.h"
+#endif
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #endif
