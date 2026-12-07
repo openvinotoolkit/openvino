@@ -31,6 +31,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
@@ -1900,12 +1901,14 @@ TEST_F(MarkSumDivCountTest, SharedWeightWithOtherConsumer) {
 
 namespace {
 
-// sum(x * w, 1) / sum(w, 1) with w = (a * b) * c; with inner_shared, a * b also feeds a Relu
+// sum(x * w, 1) / sum(w, 1) with w = (a * b) * c and a = a0 + a1; with inner_shared, a * b also feeds a Clamp
 shared_ptr<Model> getNestedWeightsModel(bool inner_shared, bool marked) {
     auto x = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
-    auto a = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
+    auto a0 = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
+    auto a1 = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
     auto b = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
     auto c = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
+    auto a = make_shared<Add>(a0, a1);
     auto inner = make_shared<Multiply>(a, b);
     auto w = make_shared<Multiply>(inner, c);
     auto weighted = make_shared<Multiply>(x, w);
@@ -1914,32 +1917,81 @@ shared_ptr<Model> getNestedWeightsModel(bool inner_shared, bool marked) {
     auto mean = make_shared<Divide>(sum, count);
     OutputVector outputs{mean};
     if (inner_shared) {
-        outputs.push_back(make_shared<Relu>(inner));
+        outputs.push_back(make_shared<Clamp>(inner, 0.0, 1.0));
     }
     if (marked) {
-        NodeVector kept{w, weighted, sum, count, mean};
+        NodeVector kept{inner, w, weighted, sum, count, mean};
         if (!inner_shared) {
-            kept.push_back(inner);
+            kept.push_back(a);
         }
         for (const auto& node : kept) {
             disable_conversion(node, element::f16);
         }
     }
-    return make_shared<Model>(outputs, ParameterVector{x, a, b, c});
+    return make_shared<Model>(outputs, ParameterVector{x, a0, a1, b, c});
 }
 
 }  // namespace
 
-// a * b only feeds w: kept in fp32 with it ((a * b) * c can overflow at a * b)
+// a = a0 + a1 and a * b only feed the computation of w: kept in fp32 with it ((a * b) * c can overflow at a * b)
 TEST_F(MarkSumDivCountTest, NestedWeightProduct) {
     model = getNestedWeightsModel(false, false);
     model_ref = getNestedWeightsModel(false, true);
 }
 
-// a * b also feeds a Relu outside the mean: it keeps fp16
+// a * b also feeds a Clamp outside the mean: still kept in fp32 for the mean (256 * 256 overflows fp16), the Clamp
+// will read it through a Convert and keeps fp16; the operations computing a * b are not kept, so a keeps fp16
 TEST_F(MarkSumDivCountTest, NestedWeightProductWithOtherConsumer) {
     model = getNestedWeightsModel(true, false);
     model_ref = getNestedWeightsModel(true, true);
+}
+
+// w = Transpose(a * b) read by both sums: the copies the two paths share lead to a * b, kept in fp32 with the
+// Transpose (in fp16, 256 * 256 is inf before both sums)
+TEST_F(MarkSumDivCountTest, TransposedWeight) {
+    auto getModel = [](bool marked) {
+        auto x = make_shared<Parameter>(element::f32, PartialShape{2, 1, 16});
+        auto a = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
+        auto b = make_shared<Parameter>(element::f32, PartialShape{2, 16, 1});
+        auto product = make_shared<Multiply>(a, b);
+        auto w = make_shared<Transpose>(product, Constant::create(element::i64, Shape{3}, {0, 2, 1}));
+        auto weighted = make_shared<Multiply>(x, w);
+        auto sum = make_shared<ReduceSum>(weighted, Constant::create(element::i64, Shape{1}, {2}), false);
+        auto count = make_shared<ReduceSum>(w, Constant::create(element::i64, Shape{1}, {2}), false);
+        auto mean = make_shared<Divide>(sum, count);
+        if (marked) {
+            for (const auto& node : NodeVector{product, w, weighted, sum, count, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{x, a, b});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// sum(Split(r)[0] * mask) / sum(Split(r)[1]): two outputs of one Split are two tensors, not a weight read by both sums;
+// the residual Add and the Split keep fp16
+TEST_F(MarkSumDivCountTest, SplitOutputsAreNotOneWeight) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
+        auto residual = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
+        auto mask = make_shared<Parameter>(element::f32, PartialShape{2, 16, 4});
+        auto add = make_shared<Add>(hidden, residual);
+        auto split = make_shared<Split>(add, Constant::create(element::i64, Shape{}, {2}), 2);
+        auto weighted = make_shared<Multiply>(split->output(0), mask);
+        auto sum = make_shared<ReduceSum>(weighted, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto count = make_shared<ReduceSum>(split->output(1), Constant::create(element::i64, Shape{1}, {1}), false);
+        auto mean = make_shared<Divide>(sum, count);
+        if (marked) {
+            for (const auto& node : NodeVector{weighted, sum, count, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden, residual, mask});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
 // sentence-transformers weightedmean (without its clamp) with a static length: w = mask * positions, the positions
@@ -2322,6 +2374,32 @@ TEST_F(ConvertPrecisionMaskedMeanTest, ComputedSharedWeightsKeptInFP32) {
         auto classifier = make_shared<Relu>(converted ? make_shared<Convert>(mean, element::f16)->output(0) : mean);
         auto next_layer = make_shared<MatMul>(x, Constant::create(type, Shape{8, 8}, vector<float>(64, 0.5f)));
         return make_shared<Model>(OutputVector{classifier, next_layer}, ParameterVector{hidden, residual, a, b});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// w = (a * b) * 0.5 with Clamp(a * b, 0, 1) as another output, after ConvertPrecision(f32 -> f16): a * b and w are
+// computed in f32 for the mean (256 * 256 is inf in f16), the Clamp reads a * b through a Convert to f16
+TEST_F(ConvertPrecisionMaskedMeanTest, WeightProductWithSideBranchKeptInFP32) {
+    auto getModel = [](bool converted) {
+        const auto type = converted ? element::f16 : element::f32;
+        auto x = make_shared<Parameter>(type, PartialShape{2, 16, 8});
+        auto a = make_shared<Parameter>(type, PartialShape{2, 16, 1});
+        auto b = make_shared<Parameter>(type, PartialShape{2, 16, 1});
+        const auto to_f32 = [&](const Output<Node>& value) -> Output<Node> {
+            return converted ? make_shared<Convert>(value, element::f32)->output(0) : value;
+        };
+        auto product = make_shared<Multiply>(to_f32(a), to_f32(b));
+        auto w = make_shared<Multiply>(product, Constant::create(element::f32, Shape{}, {0.5f}));
+        auto weighted = make_shared<Multiply>(to_f32(x), w);
+        auto sum = make_shared<ReduceSum>(weighted, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto count = make_shared<ReduceSum>(w, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto mean = make_shared<Divide>(sum, count);
+        auto classifier = make_shared<Relu>(converted ? make_shared<Convert>(mean, element::f16)->output(0) : mean);
+        auto side =
+            make_shared<Clamp>(converted ? make_shared<Convert>(product, element::f16)->output(0) : product, 0.0, 1.0);
+        return make_shared<Model>(OutputVector{classifier, side}, ParameterVector{x, a, b});
     };
     model = getModel(false);
     model_ref = getModel(true);
