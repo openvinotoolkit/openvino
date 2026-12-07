@@ -72,7 +72,14 @@ struct state::file_source {
         size_t bytes;
         size_t need;
     };
-    std::vector<std::vector<read_op>> reads;             // per unit
+    std::vector<std::vector<read_op>> reads;  // per unit
+    // A small constant of an imported blob, copied from its mapping into the slot instead of being read from the file.
+    struct copy_op {
+        const char* source;
+        size_t slot_offset;
+        size_t size;
+    };
+    std::vector<std::vector<copy_op>> copies;            // per unit
     std::vector<size_t> sizes;                           // bytes of each unit, padded to the sector alignment
     std::vector<std::vector<state::segment>> host_tier;  // per unit: pinned host copies, empty when the unit is in the file
     std::vector<memory::ptr> slots;
@@ -198,6 +205,10 @@ struct state::file_source {
         if (!ok) {
             return false;
         }
+        char* dst = target(j.slot);
+        for (const auto& c : copies[j.unit]) {
+            std::memcpy(dst + c.slot_offset, c.source, c.size);
+        }
         if (!staging.empty()) {
             slots[j.slot]->copy_from(*copy_stream, *staging[j.slot], 0, 0, sizes[j.unit], true);
         }
@@ -220,6 +231,9 @@ struct state::file_source {
         }
         for (size_t i = 0; i < ops.size(); ++i) {
             DWORD got = 0;
+            for (const auto& c : copies[unit]) {
+                std::memcpy(dst + c.slot_offset, c.source, c.size);
+            }
             const bool ok = GetOverlappedResult(ops[i].file, &o[i], &got, TRUE) && got >= ops[i].need;
             CloseHandle(events[i]);
             OPENVINO_ASSERT(ok, "[GPU] Weight streaming read failed: error ", GetLastError());
@@ -327,13 +341,22 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     uint64_t position = 0;
     std::vector<size_t> file_units;
     std::vector<uint64_t> file_offset(s.units.size());
-    // Reads of a unit whose constants are all sector-aligned in an imported blob file; empty if any of them is not.
-    auto blob_reads = [&](const state::unit& unit) {
-        std::vector<state::file_source::read_op> ops;
+    // Reads of a unit whose constants are all sector-aligned in an imported blob file; false if any of them is not. Small
+    // constants (scales, zero points) lie far from the weights in the blob, so they are copied from the mapping instead of
+    // costing a scattered read each.
+    constexpr size_t small_constant_bytes = 1024 * 1024;
+    auto blob_reads = [&](const state::unit& unit, std::vector<state::file_source::read_op>& ops, std::vector<state::file_source::copy_op>& copies) {
         for (const auto& segment : unit.segments) {
             const auto* in_blob = dynamic_cast<const blob_file_memory*>(segment.host.get());
             if (in_blob == nullptr || in_blob->file_offset % sector != 0) {
-                return std::vector<state::file_source::read_op>{};
+                return false;
+            }
+            const size_t size = segment.host->size();
+            if (size < small_constant_bytes) {
+                const char* mapped = static_cast<const char*>(segment.host->lock(p.get_stream(), mem_lock_type::read));
+                segment.host->unlock(p.get_stream());
+                copies.push_back({mapped, segment.offset, size});
+                continue;
             }
             auto& blob = file->blob_files[*in_blob->file];
             if (blob == nullptr) {
@@ -346,14 +369,13 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
                                    nullptr);
                 OPENVINO_ASSERT(blob != INVALID_HANDLE_VALUE, "[GPU] Weight streaming cannot open ", in_blob->file->string(), ": error ", GetLastError());
             }
-            const size_t size = segment.host->size();
             const size_t padded = (size + sector - 1) / sector * sector;
             for (size_t offset = 0; offset < padded; offset += state::file_source::chunk) {
                 const size_t n = std::min(state::file_source::chunk, padded - offset);
                 ops.push_back({blob, in_blob->file_offset + offset, segment.offset + offset, n, std::min(n, size - std::min(size, offset))});
             }
         }
-        return ops;
+        return true;
     };
     // Host tier units are written too: an export reads every unit back from the file.
     for (size_t u = 0; u < s.units.size(); ++u) {
@@ -372,12 +394,16 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
                 file->host_tier.back().push_back({host, segment.offset});
             }
         }
-        if (auto ops = blob_reads(unit); !ops.empty()) {
-            file->reads.push_back(std::move(ops));
+        std::vector<state::file_source::read_op> blob_ops;
+        std::vector<state::file_source::copy_op> blob_copies;
+        if (blob_reads(unit, blob_ops, blob_copies)) {
+            file->reads.push_back(std::move(blob_ops));
+            file->copies.push_back(std::move(blob_copies));
             blob_bytes += unit.bytes;
             unit.segments.clear();
             continue;
         }
+        file->copies.emplace_back();
         file_offset[u] = position;
         std::vector<state::file_source::read_op> ops;
         for (size_t offset = 0; offset < bytes; offset += state::file_source::chunk) {
