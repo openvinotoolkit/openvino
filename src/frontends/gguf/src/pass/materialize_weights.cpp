@@ -158,7 +158,7 @@ const std::optional<WeightPlan>& plan_weight(const std::shared_ptr<ov::Node>& no
             WeightPlan plan{input->shape, {}, {}};
             for (size_t expert = 0; expert < input->shape[0]; ++expert)
                 for (const auto index : selection)
-                    plan.append({input->runs.front().leaf, expert * input->shape[1] + index, 1});
+                    plan.append({input->runs.front().leaf, expert * input->shape[1] + static_cast<size_t>(index), 1});
             plan.shape[1] = selection.size();
             result = std::move(plan);
         } else if (valid && !selection.empty() && input->shape.size() <= 2) {
