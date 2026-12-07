@@ -62,18 +62,30 @@ protected:
         return make_random({ov::PartialShape{1, 16, height, width}, type, format::bfyx}, 1.0, 8);
     }
 
-    topology make_conv_chain() {
+    struct conv_chain_weights {
+        memory::ptr conv1;
+        memory::ptr conv2;
+        memory::ptr conv3;
+        memory::ptr deconv;
+    };
+
+    conv_chain_weights make_conv_chain_weights() {
+        return {make_weights({32, 16, 3, 3}), make_weights({32, 32, 3, 3}), make_weights({16, 32, 1, 1}), make_weights({16, 16, 2, 2})};
+    }
+
+    // Each network needs its own topology: on dGPU, transfer_memory_to_device() resets the mem of the data primitives.
+    static topology make_conv_chain(const conv_chain_weights& weights) {
         topology topo;
         topo.add(input_layout("input", layout{ov::PartialShape{1, 16, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f16, format::bfyx}));
-        topo.add(data("conv1_weights", make_weights({32, 16, 3, 3})));
+        topo.add(data("conv1_weights", weights.conv1));
         topo.add(convolution("conv1", input_info("input"), "conv1_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
         topo.add(activation("relu1", input_info("conv1"), activation_func::relu));
-        topo.add(data("conv2_weights", make_weights({32, 32, 3, 3})));
+        topo.add(data("conv2_weights", weights.conv2));
         topo.add(convolution("conv2", input_info("relu1"), "conv2_weights", "", 1, {2, 2}, {1, 1}, {1, 1}, {1, 1}, false));
         topo.add(activation("relu2", input_info("conv2"), activation_func::relu));
-        topo.add(data("conv3_weights", make_weights({16, 32, 1, 1})));
+        topo.add(data("conv3_weights", weights.conv3));
         topo.add(convolution("conv3", input_info("relu2"), "conv3_weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
-        topo.add(data("deconv_weights", make_weights({16, 16, 2, 2})));
+        topo.add(data("deconv_weights", weights.deconv));
         topo.add(deconvolution("deconv", input_info("conv3"), "deconv_weights", "", {2, 2}, {0, 0}, {1, 1}));
         topo.add(reorder("output", input_info("deconv"), format::bfyx, data_types::f32));
         return topo;
@@ -108,10 +120,10 @@ protected:
 };
 
 TEST_F(static_impls_ahead, conv_chain_uses_impls_created_ahead) {
-    const auto topo = make_conv_chain();
-    auto net = build_network(topo, 2);
+    const auto weights = make_conv_chain_weights();
+    auto net = build_network(make_conv_chain(weights), 2);
     // The reference creates every static impl when execution reaches its primitive
-    auto ref_net = build_network(topo, 0);
+    auto ref_net = build_network(make_conv_chain(weights), 0);
 
     const std::vector<primitive_id> candidates = {"conv1", "conv2", "conv3", "deconv"};
     for (const auto& id : candidates) {
@@ -180,11 +192,11 @@ TEST_F(static_impls_ahead, conv_with_zero_points_is_not_created_ahead) {
 // The impls created ahead stay out of the implementations cache until they are used, so even a cache that holds a single
 // impl does not evict them before execution reaches their primitives
 TEST_F(static_impls_ahead, impls_created_ahead_are_not_evicted_from_cache) {
-    const auto topo = make_conv_chain();
+    const auto weights = make_conv_chain_weights();
     auto config = get_test_default_config(get_test_engine());
     config.set_property(ov::intel_gpu::impls_cache_capacity(1));
-    auto net = build_network(topo, 2, config);
-    auto ref_net = build_network(topo, 0);
+    auto net = build_network(make_conv_chain(weights), 2, config);
+    auto ref_net = build_network(make_conv_chain(weights), 0);
 
     for (const auto& [height, width] : std::vector<std::pair<int64_t, int64_t>>{{24, 40}, {32, 32}, {17, 9}}) {
         const auto input = make_input(height, width);
