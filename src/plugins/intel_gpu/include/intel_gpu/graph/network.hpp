@@ -242,6 +242,12 @@ public:
     const ov::intel_gpu::VariablesMap& get_variables() const;
     const ov::intel_gpu::VariablesInfoMap& get_variables_info() const;
     void set_reuse_variable_mem(bool reuse = false);
+    void set_moe_prefill(bool prefill) {
+        _moe_prefill = prefill;
+    }
+    bool is_moe_prefill() const {
+        return _moe_prefill;
+    }
     bool is_reuse_variable_mem() const {
         return _reuse_variable_mem;
     }
@@ -272,6 +278,7 @@ private:
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
+    bool _moe_prefill = false;
 
     /* Common memory pointer for shape_info */
     memory::ptr _shape_info_ptr;
