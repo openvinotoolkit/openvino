@@ -4,14 +4,37 @@
 
 #pragma once
 
+#include <algorithm>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <string>
 #include <tuple>
 #include <vector>
 
 #include "intel_npu/config/config.hpp"
 #include "npuw/compiled_model.hpp"
 #include "openvino/runtime/icore.hpp"
+
+namespace ov {
+namespace npuw {
+namespace bagel {
+
+// A tensor can carry several names, so the BAGEL shape and crop rules match against all of them
+inline bool port_has_name(const ov::Output<const ov::Node>& port, const std::string& name) {
+    return port.get_names().count(name) > 0;
+}
+
+inline bool port_has_prefix(const ov::Output<const ov::Node>& port, const std::string& prefix) {
+    const auto& names = port.get_names();
+    return std::any_of(names.begin(), names.end(), [&](const std::string& n) {
+        return n.rfind(prefix, 0) == 0;
+    });
+}
+
+}  // namespace bagel
+}  // namespace npuw
+}  // namespace ov
 
 namespace ov {
 namespace npuw {
@@ -37,9 +60,21 @@ public:
     };
     using ShapeKey = std::vector<ov::Shape>;
 
+    // Factory type for compiling the static variants. The default builds an NPUW compiled model via
+    // ICompiledModel::create(); tests may inject a factory to stub the compilation stage.
+    using CompiledModelFactory =
+        std::function<std::shared_ptr<ov::ICompiledModel>(const std::shared_ptr<ov::Model>&,
+                                                          const std::shared_ptr<const ov::IPlugin>&,
+                                                          const ov::AnyMap&)>;
+
+    static std::shared_ptr<ov::ICompiledModel> make_compiled_model(const std::shared_ptr<ov::Model>& model,
+                                                                   const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                                   const ov::AnyMap& properties);
+
     BagelCompiledModel(const std::shared_ptr<ov::Model>& model,
                        const std::shared_ptr<const ov::IPlugin>& plugin,
-                       const ov::AnyMap& properties);
+                       const ov::AnyMap& properties,
+                       CompiledModelFactory factory = make_compiled_model);
 
     void export_model(std::ostream& model) const override;
     std::shared_ptr<const ov::Model> get_runtime_model() const override;
@@ -66,6 +101,7 @@ private:
                                                   bool drop_logits,
                                                   bool fold_mask) const;
 
+    CompiledModelFactory m_compiled_model_factory;
     std::shared_ptr<ov::Model> m_model;
     // Variants are compiled after compile_model() returns, when the user may have released the Core
     std::shared_ptr<ov::ICore> m_core;

@@ -56,7 +56,8 @@ void copy_seq_block(const ov::SoPtr<ov::ITensor>& src,
 ov::npuw::BagelInferRequest::BagelInferRequest(std::shared_ptr<const BagelCompiledModel> compiled_model)
     : ov::ISyncInferRequest(compiled_model),
       m_compiled_model(std::move(compiled_model)),
-      m_pending(m_compiled_model->outputs().size(), false) {
+      m_pending(m_compiled_model->outputs().size(), false),
+      m_exposed(m_compiled_model->outputs().size(), false) {
     const auto& inputs = m_compiled_model->inputs();
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         for (const auto& name : inputs[i].get_names()) {
@@ -124,7 +125,14 @@ ov::npuw::BagelInferRequest::Variant& ov::npuw::BagelInferRequest::create_varian
 ov::SoPtr<ov::ITensor> ov::npuw::BagelInferRequest::input(const std::string& name) const {
     const auto it = m_input_idx.find(name);
     OPENVINO_ASSERT(it != m_input_idx.end(), "NPUW_BAGEL: model has no input ", name);
-    return ov::ISyncInferRequest::get_tensor(m_compiled_model->inputs()[it->second]);
+    const auto tensor = ov::ISyncInferRequest::get_tensor(m_compiled_model->inputs()[it->second]);
+    if (tensor->is_continuous()) {
+        return tensor;
+    }
+    // The copy routines read raw packed memory, so a strided view is packed first
+    auto contiguous = ov::make_tensor(tensor->get_element_type(), tensor->get_shape());
+    tensor->copy_to(contiguous);
+    return contiguous;
 }
 
 ov::SoPtr<ov::ITensor> ov::npuw::BagelInferRequest::inner_input(const Variant& variant, const std::string& name) const {
@@ -152,11 +160,33 @@ void ov::npuw::BagelInferRequest::infer_per_shape() {
     variant.request->infer();
     const auto& outputs = m_compiled_model->outputs();
     for (std::size_t i = 0; i < outputs.size(); ++i) {
-        ov::ISyncInferRequest::set_tensor(outputs[i], variant.request->get_tensor(*variant.outputs[i]));
+        // Copy into the outer tensor so buffers installed with set_tensor() and handles already handed out
+        // stay valid; copy_to() also resizes a dynamic destination
+        variant.request->get_tensor(*variant.outputs[i])->copy_to(ov::ISyncInferRequest::get_tensor(outputs[i])._ptr);
     }
 }
 
 void ov::npuw::BagelInferRequest::infer_language_model() {
+    // check_tensors() is skipped for the dynamic ports, so rank, fixed dimensions and element type are
+    // checked against the port here, before any shape is indexed or any tensor is copied
+    for (const auto& port : m_compiled_model->inputs()) {
+        const auto tensor = ov::ISyncInferRequest::get_tensor(port);
+        OPENVINO_ASSERT(tensor->get_element_type() == port.get_element_type(),
+                        "NPUW_BAGEL: input ",
+                        port.get_any_name(),
+                        " must be ",
+                        port.get_element_type(),
+                        ", got ",
+                        tensor->get_element_type());
+        OPENVINO_ASSERT(port.get_partial_shape().compatible(ov::PartialShape(tensor->get_shape())),
+                        "NPUW_BAGEL: input ",
+                        port.get_any_name(),
+                        " has shape ",
+                        tensor->get_shape(),
+                        ", incompatible with ",
+                        port.get_partial_shape());
+    }
+
     const auto embeds = input("inputs_embeds");
     const auto und = input("und_index");
     const auto gen = input("gen_index");
@@ -177,8 +207,9 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
                     call.seq);
     OPENVINO_ASSERT(mask->get_element_type() == ov::element::f32, "NPUW_BAGEL: attention_mask must be f32");
 
-    // check_tensors() is skipped for the dynamic ports, so every size the copies below rely on is checked here
+    // Sizes the copies below rely on that the port shapes leave dynamic
     OPENVINO_ASSERT(call.seq > 0, "NPUW_BAGEL: inputs_embeds must not be empty");
+    OPENVINO_ASSERT(input("timestep")->get_size() >= 1, "NPUW_BAGEL: timestep must not be empty");
     OPENVINO_ASSERT(input("position_ids")->get_size() == call.seq,
                     "NPUW_BAGEL: position_ids must have ",
                     call.seq,
@@ -312,6 +343,11 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     m_last = &variant;
     m_call = call;
     std::fill(m_pending.begin(), m_pending.end(), true);
+    for (std::size_t i = 0; i < m_exposed.size(); ++i) {
+        if (m_exposed[i]) {
+            crop_output(i);
+        }
+    }
 }
 
 void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
@@ -319,43 +355,66 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
     const auto& name = port.get_any_name();
     const auto& c = m_call;
     m_pending[idx] = false;
+    // An exposed output keeps its tensor and is filled in place; copy_to() resizes a dynamic destination
+    const auto publish = [&](const ov::SoPtr<ov::ITensor>& result) {
+        if (m_exposed[idx]) {
+            result->copy_to(ov::ISyncInferRequest::get_tensor(port)._ptr);
+        } else {
+            ov::ISyncInferRequest::set_tensor(port, result);
+        }
+    };
     if (!m_last->outputs[idx].has_value()) {
         // Not computed by this variant (logits outside decode): reported with zero rows
         auto shape = port.get_partial_shape();
         shape[0] = 0;
-        ov::ISyncInferRequest::set_tensor(port, ov::make_tensor(port.get_element_type(), shape.to_shape()));
+        publish(ov::make_tensor(port.get_element_type(), shape.to_shape()));
         return;
     }
     const auto src = m_last->request->get_tensor(*m_last->outputs[idx]);
 
     ov::Shape shape = src->get_shape();
-    if (name == "logits") {
+    const bool is_present = bagel::port_has_prefix(port, "present.");
+    if (bagel::port_has_name(port, "logits")) {
         shape[0] = c.und;
-    } else if (name == "v_t") {
+    } else if (bagel::port_has_name(port, "v_t")) {
         shape[0] = c.gen;
-    } else if (name.rfind("present.", 0) == 0) {
+    } else if (is_present) {
         shape[2] = c.kv + c.seq;
     } else {
         OPENVINO_THROW("NPUW_BAGEL: no crop rule for output ", name);
     }
 
     auto dst = ov::make_tensor(src->get_element_type(), shape);
-    if (name.rfind("present.", 0) == 0) {
+    if (is_present) {
         copy_seq_block(src, 0, dst, 0, c.kv);
         copy_seq_block(src, c.kv_padded, dst, c.kv, c.seq);
     } else {
         copy_rows(src, dst, shape[0]);
     }
-    ov::ISyncInferRequest::set_tensor(port, dst);
+    publish(dst);
+}
+
+void ov::npuw::BagelInferRequest::set_tensor(const ov::Output<const ov::Node>& port,
+                                             const ov::SoPtr<ov::ITensor>& tensor) {
+    ov::ISyncInferRequest::set_tensor(port, tensor);
+    // The caller's port may come from the original model, so it is resolved the way the base lookup does
+    auto found = find_port(port);
+    if (found.found() && found.is_output()) {
+        m_exposed[found.idx] = true;
+        // A result already computed goes into the new buffer right away
+        if (m_pending[found.idx]) {
+            crop_output(found.idx);
+        }
+    }
 }
 
 ov::SoPtr<ov::ITensor> ov::npuw::BagelInferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
-    const auto& outputs = m_compiled_model->outputs();
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-        if (m_pending[i] && outputs[i] == port) {
-            const_cast<BagelInferRequest*>(this)->crop_output(i);
-            break;
+    auto found = find_port(port);
+    if (found.found() && found.is_output()) {
+        if (m_pending[found.idx]) {
+            const_cast<BagelInferRequest*>(this)->crop_output(found.idx);
         }
+        m_exposed[found.idx] = true;
     }
     return ov::ISyncInferRequest::get_tensor(port);
 }

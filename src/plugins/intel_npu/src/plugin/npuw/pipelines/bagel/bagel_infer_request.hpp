@@ -24,6 +24,7 @@ public:
 
     void infer() override;
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
+    void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override;
     void check_tensors() const override {}
     std::vector<ov::ProfilingInfo> get_profiling_info() const override {
         return {};
@@ -65,6 +66,9 @@ private:
     // Language-model outputs are cropped on first read, so unread outputs (e.g. the KV cache
     // during diffusion steps) cost nothing
     std::vector<bool> m_pending;
+    // Outputs the caller has bound or retrieved: they are filled in place at the end of infer(), so the
+    // caller's buffer or handle stays valid; only the other outputs are cropped lazily
+    mutable std::vector<bool> m_exposed;
 };
 
 }  // namespace npuw

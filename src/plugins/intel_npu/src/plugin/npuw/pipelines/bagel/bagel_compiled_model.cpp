@@ -203,10 +203,19 @@ bool npu_supports_compiler_dq(const std::shared_ptr<const ov::IPlugin>& plugin) 
 
 }  // namespace
 
+std::shared_ptr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::make_compiled_model(
+    const std::shared_ptr<ov::Model>& model,
+    const std::shared_ptr<const ov::IPlugin>& plugin,
+    const ov::AnyMap& properties) {
+    return ov::npuw::ICompiledModel::create(model, plugin, properties);
+}
+
 ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model>& model,
                                                  const std::shared_ptr<const ov::IPlugin>& plugin,
-                                                 const ov::AnyMap& properties)
+                                                 const ov::AnyMap& properties,
+                                                 CompiledModelFactory factory)
     : ov::npuw::ICompiledModel(model, plugin),
+      m_compiled_model_factory(std::move(factory)),
       m_model(model),
       m_core(plugin->get_core()),
       m_mode(util::has_input(model, "und_index") && util::has_input(model, "gen_index") ? Mode::LANGUAGE_MODEL
@@ -286,7 +295,7 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
         }
     }
     LOG_INFO("BagelCompiledModel: compiling " << m_model->get_friendly_name() << " variant " << tag);
-    return ov::SoPtr<ov::ICompiledModel>(ov::npuw::ICompiledModel::create(model, get_plugin(), m_inner_props), nullptr);
+    return ov::SoPtr<ov::ICompiledModel>(m_compiled_model_factory(model, get_plugin(), m_inner_props), nullptr);
 }
 
 ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMKey& key) const {
@@ -303,19 +312,22 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMK
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         const auto& in = inputs[i];
         const auto& name = in.get_any_name();
+        const auto is = [&](const char* n) {
+            return bagel::port_has_name(in, n);
+        };
         auto shape = in.get_partial_shape();
-        if (name == "inputs_embeds") {
+        if (is("inputs_embeds")) {
             shape[0] = S;
-        } else if (name == "und_index") {
+        } else if (is("und_index")) {
             shape[0] = S - G;
-        } else if (name == "gen_index" || name == "x_t" || name == "vae_position_ids") {
+        } else if (is("gen_index") || is("x_t") || is("vae_position_ids")) {
             shape[0] = G;
-        } else if (name == "position_ids") {
+        } else if (is("position_ids")) {
             shape[0] = S;
-        } else if (name == "attention_mask") {
+        } else if (is("attention_mask")) {
             shape[2] = S;
             shape[3] = P + S;
-        } else if (name.rfind("past_key_values.", 0) == 0) {
+        } else if (bagel::port_has_prefix(in, "past_key_values.")) {
             shape[2] = P;
         }
         OPENVINO_ASSERT(shape.is_static(), "NPUW_BAGEL: no static shape rule for input ", name, " ", shape);
