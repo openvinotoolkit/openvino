@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-23-46-54-450-47937680327",
+  "timestamp": "2026-12-07T23:46:54Z",
+  "run_id": "47937680327",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47937680327",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "1da7ec515d6d5280d03a8261764263b473e70205",
+  "pr_number": "40820",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40820",
+  "author": "alvoron",
+  "category": "Flaky Test",
+  "title": "test_tf_Inv TestComplexInv::test_complex_inv produces inf on CPU FP16 for complex Inv op",
+  "signature": "AssertionError comparing with framework result in test_tf_Inv TestComplexInv test_complex_inv CPU FP16 precision numeric mismatch on complex tensor division|Flaky Test",
+  "signature_hash": "6bebea0d3c14773d",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "TF FE pytest step: 1 failed (test_tf_Inv.py::TestComplexInv::test_complex_inv[input_shape=[3,4,5,6]], CPU FP16), 4661 passed; OpenVINO output contains inf values and the diff is inf"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 only because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED .../tensorflow_tests/test_tf_Inv.py::TestComplexInv::test_complex_inv[ ie_device:CPU - precision:FP16 - params:{'input_shape': [3, 4, 5, 6]} ] - AssertionError: Comparing with Framework failed: ie_res={'Imag:0': array([[[[-4.2138672e-01, ... (inf in the ie_res block at several positions)",
+    "Max diff is inf (tests/layer_tests/common/tf_layer_test_class.py:132 AssertionError)",
+    "= 1 failed, 4661 passed, 1171 skipped, 19 xfailed, 117 xpassed, 49 warnings in 51.18s =",
+    "##[error]Process completed with exit code 1. (ci/gha_overall_status_linux_arm64, propagated from the TensorFlow Layer Tests failure)"
+  ],
+  "root_cause": "Only the [3,4,5,6] shape of TestComplexInv::test_complex_inv failed; the other four complex Inv shapes ([], [2], [1,3], [2,3,4]) passed on the same CPU FP16 run. The failing comparison is not a small tolerance miss: the OpenVINO result (ie_res) contains inf elements while the TensorFlow reference is finite, so widening the comparison tolerance (as the earlier record for this signature suggested) cannot make the test pass. The test draws unseeded random inputs in [-2, 2] on every run, which may explain the intermittent nature. The likely mechanism is an FP16 range or division issue in the complex Inv (reciprocal) path on CPU FP16 for some inputs, but this is NOT confirmed and has not been reproduced locally. The commit under test (1da7ec51, PR #40820) changes the ARM low-precision convolution FP16/FP32 fallback and the CPU transformation pipeline; neither touches complex Inv, so the causal link is weak. The same test also failed on commit caa59b5b (PR #39236, Snippets emitter refactor), so the failure predates this push."
+}
