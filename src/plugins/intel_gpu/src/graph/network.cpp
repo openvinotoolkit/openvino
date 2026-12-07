@@ -1150,10 +1150,20 @@ struct predicted_static_impl {
     kernel_impl_params params;
 };
 
+// Shape data is read through a lock, as in update_shape(). The host reads usm_host, usm_shared and attached host memory in
+// place; locking cl_mem or usm_device memory maps or copies it on the in-order queue, which waits for the commands before it.
+bool is_on_host(const memory::ptr& mem) {
+    if (mem == nullptr) {
+        return false;
+    }
+    const auto type = mem->get_allocation_type();
+    return type == allocation_type::usm_host || type == allocation_type::usm_shared || type == allocation_type::unknown;
+}
+
 // Walks the nodes after `from` in `exec_order` and computes their output layouts as primitive_inst::update_shape() would, from the
 // current layouts of the nodes up to `from`. Returns the static impl lookup params of the nodes that can_create_static_impl_ahead(),
-// and adds every node whose layouts it computed to `predicted_nodes`. A node is skipped when its shape needs data that is not on
-// the host yet or update_shape() handles it specially, and so are its users.
+// and adds every node whose layouts it computed to `predicted_nodes`. A node is skipped, and so are its users, when its shape needs
+// data that is not final or not in host memory, or update_shape() handles it specially.
 std::vector<predicted_static_impl> predict_static_impls(const std::list<std::shared_ptr<primitive_inst>>& exec_order,
                                                         const primitive_inst& from,
                                                         std::set<const primitive_inst*>& predicted_nodes) {
@@ -1212,6 +1222,10 @@ std::vector<predicted_static_impl> predict_static_impls(const std::list<std::sha
             }
             memory_deps.insert({i, dep->output_memory_ptr(static_cast<size_t>(deps[i].second))});
         }
+        // A constant or a CPU output can still be in device memory, e.g. cl_mem without USM
+        known = known && std::all_of(memory_deps.begin(), memory_deps.end(), [](const std::pair<const size_t, memory::ptr>& dep) {
+                    return is_on_host(dep.second);
+                });
         params.memory_deps = memory_deps;
 
         try {

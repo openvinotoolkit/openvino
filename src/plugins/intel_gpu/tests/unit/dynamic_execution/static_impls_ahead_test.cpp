@@ -11,6 +11,7 @@
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
 #include <set>
 #include <string>
 #include <utility>
@@ -250,6 +251,104 @@ TEST_F(static_impls_ahead, conv_with_fused_f32_constant_is_not_created_ahead) {
         EXPECT_TRUE(net->get_primitive("conv2")->get_impl()->is_onednn());
     }
     EXPECT_EQ(net->get_static_impls_used_ahead(), 0u);
+}
+
+// Prediction reads shape data only when it is final and in host memory. A reshape pattern computed on the GPU needs a sync,
+// and one in device memory a blocking copy, so prediction stops at the reshape and the convolution after it creates its
+// static impl itself.
+TEST_F(static_impls_ahead, prediction_reads_only_final_shape_data_in_host_memory) {
+    auto& engine = get_test_engine();
+    if (!engine.supports_allocation(allocation_type::usm_host) || !engine.supports_allocation(allocation_type::usm_device)) {
+        GTEST_SKIP() << "Needs usm_host and usm_device allocations";
+    }
+    const auto conv1_weights = make_weights({32, 16, 3, 3});
+    const auto conv2_weights = make_weights({32, 32, 3, 3});
+    const auto conv3_weights = make_weights({16, 16, 1, 1});
+    // Reshapes [1, 32, H, W] to [1, 16, 2H, W]
+    const layout pattern_layout{ov::PartialShape{4}, data_types::i32, format::bfyx};
+    auto make_pattern = [&](allocation_type type, const std::vector<int32_t>& values) {
+        auto mem = engine.allocate_memory(pattern_layout, type);
+        set_values(mem, values);
+        return mem;
+    };
+    const auto host_pattern = make_pattern(allocation_type::usm_host, {0, 16, -1, 0});
+    const auto device_pattern = make_pattern(allocation_type::usm_device, {0, 16, -1, 0});
+    const auto pattern_zero = make_pattern(allocation_type::usm_host, {0, 0, 0, 0});
+
+    enum class pattern_source { gpu, host_constant, device_constant };
+    // Returns the number of impls created ahead that execution used, for each new input shape
+    auto run_with_pattern = [&](pattern_source source) {
+        auto make_topology = [&]() {
+            topology topo(
+                input_layout("input", layout{ov::PartialShape{1, 16, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f16, format::bfyx}),
+                data("conv1_weights", conv1_weights),
+                convolution("conv1", input_info("input"), "conv1_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false),
+                data("conv2_weights", conv2_weights),
+                convolution("conv2", input_info("conv1"), "conv2_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false),
+                reshape("reshape", input_info("conv2"), input_info("pattern"), true, ov::PartialShape::dynamic(4)),
+                data("conv3_weights", conv3_weights),
+                convolution("conv3", input_info("reshape"), "conv3_weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+                reorder("output", input_info("conv3"), format::bfyx, data_types::f32));
+            if (source == pattern_source::gpu) {
+                topo.add(input_layout("pattern_input", pattern_layout),
+                         data("pattern_zero", pattern_zero),
+                         eltwise("pattern", {input_info("pattern_input"), input_info("pattern_zero")}, eltwise_mode::sum));
+            } else if (source == pattern_source::host_constant) {
+                topo.add(data("pattern", host_pattern));
+            } else {
+                // Skips transfer_memory_to_device(), which would move a shape dependency to host memory
+                topo.add(data("pattern", device_pattern, true));
+            }
+            return topo;
+        };
+        auto net = build_network(make_topology(), 2);
+        auto ref_net = build_network(make_topology(), 0);
+        if (source == pattern_source::gpu) {
+            net->set_input_data("pattern_input", host_pattern);
+            ref_net->set_input_data("pattern_input", host_pattern);
+            const auto* pattern_impl = net->get_primitive("pattern")->get_impl();
+            EXPECT_TRUE(pattern_impl != nullptr && !pattern_impl->is_cpu());
+        } else {
+            const auto expected_type = source == pattern_source::host_constant ? allocation_type::usm_host : allocation_type::usm_device;
+            EXPECT_EQ(net->get_primitive("pattern")->output_memory().get_allocation_type(), expected_type);
+        }
+        EXPECT_TRUE(net->get_primitive("conv3")->can_create_static_impl_ahead());
+        // The reshape is optimized out, but its first execution still creates its static impl and so predicts conv3 itself.
+        // Count from the second execution on.
+        const auto first_input = make_input(8, 8);
+        const auto first_expected = run(*ref_net, first_input);
+        EXPECT_EQ(first_expected, run(*net, first_input));
+
+        std::vector<size_t> used_for_new_shapes;
+        std::set<std::pair<int64_t, int64_t>> seen;
+        for (const auto& [height, width] : std::vector<std::pair<int64_t, int64_t>>{{24, 40}, {32, 32}, {24, 40}, {17, 9}}) {
+            const auto input = make_input(height, width);
+            const auto used_before = net->get_static_impls_used_ahead();
+            const auto expected = run(*ref_net, input);
+            EXPECT_EQ(expected, run(*net, input)) << height << "x" << width;
+            const auto used = net->get_static_impls_used_ahead() - used_before;
+            if (seen.insert({height, width}).second) {
+                used_for_new_shapes.push_back(used);
+            } else {
+                EXPECT_EQ(used, 0u) << height << "x" << width;
+            }
+        }
+        return used_for_new_shapes;
+    };
+
+    const auto host_constant = run_with_pattern(pattern_source::host_constant);
+    const auto gpu = run_with_pattern(pattern_source::gpu);
+    const auto device_constant = run_with_pattern(pattern_source::device_constant);
+    ASSERT_EQ(host_constant.size(), 3u);
+    ASSERT_EQ(gpu.size(), host_constant.size());
+    ASSERT_EQ(device_constant.size(), host_constant.size());
+    for (size_t i = 0; i < host_constant.size(); ++i) {
+        // conv2, before the reshape, is created ahead with any pattern
+        EXPECT_GE(gpu[i], 1u) << i;
+        // conv3, after it, only with a constant pattern in host memory
+        EXPECT_EQ(gpu[i] + 1, host_constant[i]) << i;
+        EXPECT_EQ(device_constant[i] + 1, host_constant[i]) << i;
+    }
 }
 
 }  // namespace
