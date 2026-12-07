@@ -66,7 +66,7 @@
 
 #    include "ze/mp/collective_backend.hpp"
 #    include "ze/mp/rank_communicator.hpp"
-#    include "ze/ze_engine.hpp"
+#    include "ze/ze_device.hpp"
 #endif
 
 // Undef DEVICE_TYPE macro which can be defined somewhere in windows headers as DWORD and conflict with our metric
@@ -428,6 +428,22 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context);
 }
 
+#ifndef ENABLE_MP
+namespace {
+
+// L0_P2P, the only communication backend of the GPU plugin, is built with ENABLE_MP for Level Zero only.
+std::string mp_collectives_unavailable() {
+    const auto runtime = cldnn::get_default_runtime_type();
+    if (runtime == cldnn::runtime_types::ze) {
+        return "communication backend L0_P2P is not built into this GPU plugin (ENABLE_MP=OFF)";
+    }
+    return std::string("communication backend L0_P2P needs the Level Zero runtime (GPU_RT_TYPE=ZE), this GPU plugin runs on ") +
+           (runtime == cldnn::runtime_types::sycl ? "SYCL" : "OpenCL");
+}
+
+}  // namespace
+#endif
+
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_properties) const {
     if (remote_properties.empty()) {
         return get_default_context(m_default_device_id);
@@ -438,7 +454,8 @@ ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_pr
     }
 #else
     OPENVINO_ASSERT(remote_properties.count(ov::mp::internal::device_group.name()) == 0,
-                    "[GPU] model-parallel contexts need a GPU plugin built with ENABLE_MP on the Level Zero runtime");
+                    "[GPU] cannot create a model-parallel context: ",
+                    mp_collectives_unavailable());
 #endif
     return std::make_shared<RemoteContextImpl>(get_default_contexts(), remote_properties);
 }
@@ -503,20 +520,19 @@ cldnn::ze::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<st
         ids.push_back(std::move(id));
     }
     for (size_t r = 0; r < ids.size(); ++r) {
-        const auto& engine = get_default_context(ids[r])->get_engine();
-        if (engine.runtime_type() != cldnn::runtime_types::ze) {
+        const auto device = std::dynamic_pointer_cast<cldnn::ze::ze_device>(m_device_map.at(ids[r]));
+        if (!device) {
             group.problem = "device " + names[r] + " does not run on Level Zero";
             return group;
         }
-        const auto& ze_engine = cldnn::downcast<const cldnn::ze::ze_engine>(engine);
-        const auto driver = ze_engine.get_driver().handle();
+        const auto driver = device->get_driver().handle();
         if (r != 0 && driver != group.driver) {
             group.problem = "all devices of a group must share a Level Zero driver, " + names[r] +
                             " belongs to a different one than " + names[0];
             return group;
         }
         group.driver = driver;
-        group.devices.push_back(ze_engine.get_device().handle());
+        group.devices.push_back(device->get_device().handle());
     }
     return group;
 }
@@ -903,8 +919,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         if (name == ov::mp::internal::communication_backends.name()) {
             return decltype(ov::mp::internal::communication_backends)::value_type{};
         }
-        return decltype(ov::mp::internal::communication_support)::value_type{
-            "the GPU plugin is built without model-parallel collectives (ENABLE_MP on the Level Zero runtime)"};
+        return decltype(ov::mp::internal::communication_support)::value_type{mp_collectives_unavailable()};
 #endif
     }
 

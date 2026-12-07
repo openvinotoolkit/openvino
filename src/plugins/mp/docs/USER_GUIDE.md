@@ -38,8 +38,9 @@ Level Zero context — no host round-trip and no copy through CPU memory.
 
 **Build**
 
-- OpenVINO built with `-DENABLE_MP=ON` and intel_gpu on the Level Zero runtime
-  (`-DGPU_RT_TYPE=L0` or `COMBINED`); the plugin is off by default. See
+- intel_gpu built on the Level Zero runtime (`-DGPU_RT_TYPE=L0` or `COMBINED`).
+  The MP plugin itself is built by default with any runtime; on the default
+  OpenCL one compiling for `MP` fails with the GPU plugin's reason. See
   [DEVELOPER_GUIDE.md § Build](DEVELOPER_GUIDE.md#build).
 
 **Model**
@@ -133,6 +134,7 @@ What `compile_model` checks, in this order, before any rank model is compiled:
 | a model with linear-attention state | `[MP] does not support models with linear-attention state yet.` |
 | a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `[MP] the CPU plugin does not support model-parallel collectives` |
 | a device type nobody registered (`MP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
+| intel_gpu built on the OpenCL runtime (the default `GPU_RT_TYPE`) | the device plugin's reason: `communication backend L0_P2P needs the Level Zero runtime (GPU_RT_TYPE=ZE), this GPU plugin runs on OpenCL` |
 | a device that does not exist (`MP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the group does not exist` |
 | one device twice, also by another name (`MP:GPU.0,GPU.0`, `MP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the group more than once` |
 | a communication backend the devices do not have | the device plugin's reason: `Unknown communication backend "X"` |
@@ -302,8 +304,8 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
 
 The plugin was not built or failed to load. Check:
 
-- OpenVINO was built with the plugin and intel_gpu on Level Zero (see
-  [Requirements](#requirements)); a stock build has no MP at all.
+- OpenVINO was built with the plugin (see [Requirements](#requirements));
+  a build with `-DENABLE_MP=OFF` has no MP at all.
 - The shared object exists next to the runtime, e.g.
   `bin/intel64/Release/libopenvino_mp_plugin.so`: the list of plugins is fixed
   when OpenVINO is built, the library is loaded from there on first use.
