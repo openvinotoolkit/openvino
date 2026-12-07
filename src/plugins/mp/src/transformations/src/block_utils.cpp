@@ -147,8 +147,13 @@ bool read_head_layout(const ov::Output<ov::Node>& projection, int64_t& heads, in
         const auto data = shape->cast_vector<int64_t>();
         if (data.size() < 4)
             continue;
-        heads = data[2];
-        head_dim = data[3];
+        // A -1 is inferred from the features: the Reshape's output has the number.
+        const auto& out = consumer->get_output_partial_shape(0);
+        auto size = [&](size_t i) -> int64_t {
+            return data[i] == -1 && out.rank().is_static() && out[i].is_static() ? out[i].get_length() : data[i];
+        };
+        heads = size(2);
+        head_dim = size(3);
         return true;
     }
     return false;

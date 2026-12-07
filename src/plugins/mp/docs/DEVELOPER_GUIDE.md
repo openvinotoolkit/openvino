@@ -541,8 +541,8 @@ Read the report before changing anything:
 
 ## Adding a New Sharding Pattern
 
-The analysis is **structural**, not name-driven: each block pass is a MatcherPass (or anchors on
-an attention op and walks from it) and annotates what it recognizes; names are read only for the
+The analysis is **structural**, not name-driven: each block pass finds its blocks by a pattern
+(or by the attention op, walking from it) and annotates what it recognizes; names are read only for the
 log. An architecture with unusual layer naming works as-is; one with an unusual pattern needs a
 block pass, and usually nothing else, because it is built from op types that already have
 verifier rules.
@@ -550,8 +550,11 @@ verifier rules.
 To support a new pattern:
 
 1. Add a block pass next to the existing ones (`attention_blocks.cpp`, `mlp_blocks.cpp`) and
-   register it in `TPLayerAnalyzer`. Open its constructor with `MATCHER_SCOPE(<pass>)` and name
-   its matcher `matcher_name`; a new source file goes into the list in
+   register it in `TPLayerAnalyzer`. A block pass derives from `TPBlockPass`, a `ModelPass`,
+   because its annotations reach well past the node it finds the block by; it opens
+   `run_on_model` with `RUN_ON_MODEL_SCOPE(<pass>)`, visits the top-level graph in graph order
+   and returns true when it annotated a block. Document the matched block and what each part
+   gets in the header, as the existing passes do. A new source file goes into the list in
    `src/transformations/CMakeLists.txt`. Annotate with the helpers of `block_utils.hpp`:
    `annotate_projection` (role, weight chain, column-parallel bias), `annotate_shape_input`
    (shape constants: a split size, the lengths or bounds of a fused split), `annotate_chain`.

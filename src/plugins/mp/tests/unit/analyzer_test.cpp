@@ -66,6 +66,27 @@ TEST(TPAnalyzerTest, FindsTheProjectionsAndTheGeometry) {
     EXPECT_EQ(row_parallel(claimed), 2u);
 }
 
+TEST(TPAnalyzerTest, ReadsTheHeadCountAReshapeInfers) {
+    BlockConfig config;
+    config.infer_heads = true;
+    auto model = make_transformer_block(config);
+    const auto report = analyze(model, 2);
+
+    EXPECT_EQ(report->num_heads, static_cast<int64_t>(config.num_heads));
+    EXPECT_EQ(report->num_kv_heads, static_cast<int64_t>(config.num_kv_heads));
+    EXPECT_EQ(report->head_dim, static_cast<int64_t>(config.head_dim));
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+        size_t attentions = 0;
+        for (const auto& node : rank_model(model, rank, 2)->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(node))
+                continue;
+            ++attentions;
+            EXPECT_EQ(node->get_input_partial_shape(0)[1], ov::Dimension(static_cast<int64_t>(config.num_heads / 2)));
+        }
+        EXPECT_EQ(attentions, 1u);
+    }
+}
+
 TEST(TPAnalyzerTest, SplitsTheBiasOfColumnParallelProjections) {
     BlockConfig config;
     config.with_bias = true;

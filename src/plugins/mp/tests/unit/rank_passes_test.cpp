@@ -5,11 +5,14 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <numeric>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
@@ -430,5 +433,150 @@ INSTANTIATE_TEST_SUITE_P(TPRankPasses,
                          [](const ::testing::TestParamInfo<std::tuple<FusedCase, uint32_t>>& info) {
                              return std::get<0>(info.param).name + "_world" + std::to_string(std::get<1>(info.param));
                          });
+
+// Reference models: one rank's model after a pass, on small annotated graphs. TransformationTestsF also
+// checks that every node carries fused names (rt_info is carried over) and that Results keep their
+// tensor names.
+
+namespace {
+
+/// 0, 1, 2, ...
+std::vector<float> sequence(size_t size) {
+    std::vector<float> values(size);
+    std::iota(values.begin(), values.end(), 0.f);
+    return values;
+}
+
+/// x -> o_proj -> [TPAllReduce] -> Add(bias) -> Result
+std::shared_ptr<ov::Model> row_parallel_projection(bool annotated, bool reduced) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, sequence(16));
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight, false, true);
+    matmul->set_friendly_name("o_proj");
+    if (annotated) {
+        ProjectionRole role(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test");
+        role.collective_id = 5;
+        set_role(matmul, role);
+    }
+    std::shared_ptr<ov::Node> output = matmul;
+    if (reduced)
+        output = std::make_shared<ov::op::internal::TPAllReduce>(matmul, 1, 2, 0, 5, ov::op::internal::ReduceOp::SUM);
+    auto bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, sequence(4));
+    auto add = std::make_shared<ov::op::v1::Add>(output, bias);
+    return std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{x});
+}
+
+}  // namespace
+
+// Axis 0 of the [8, 4] weight is one run, cut as a view; axis 1 a run per row, cut as a copy.
+class TPWeightShardingReferenceTest : public TransformationTestsF,
+                                      public ::testing::WithParamInterface<std::tuple<int64_t, uint32_t>> {};
+
+TEST_P(TPWeightShardingReferenceTest, CutsAnAnnotatedWeight) {
+    const auto [axis, rank] = GetParam();
+    const ov::Shape shape{8, 4};
+    const auto values = sequence(ov::shape_size(shape));
+    auto cut = shape;
+    cut[axis] /= 2;
+    std::vector<float> slice;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t index = axis == 0 ? i / shape[1] : i % shape[1];
+        if (index / cut[axis] == rank)
+            slice.push_back(values[i]);
+    }
+    // x[1, ?] -> MatMul(x, weight^T) -> Result
+    auto project = [](const std::shared_ptr<ov::Node>& weight) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight, false, true);
+        return std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{x});
+    };
+
+    const auto weight = ov::op::v0::Constant::create(ov::element::f32, shape, values);
+    const std::vector<Segment> segments{{shape[axis], 1}};
+    set_shard(weight, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, axis, segments, "test"));
+    model = project(weight);
+    manager.register_pass<TPWeightShardingPass>(rank, 2);
+
+    model_ref = project(ov::op::v0::Constant::create(ov::element::f32, cut, slice));
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+INSTANTIATE_TEST_SUITE_P(TPRankPasses,
+                         TPWeightShardingReferenceTest,
+                         ::testing::Combine(::testing::Values(int64_t{0}, int64_t{1}), ::testing::Values(0u, 1u)),
+                         [](const ::testing::TestParamInfo<std::tuple<int64_t, uint32_t>>& info) {
+                             return "axis" + std::to_string(std::get<0>(info.param)) + "_rank" +
+                                    std::to_string(std::get<1>(info.param));
+                         });
+
+using TPRankPassesReferenceTest = TransformationTestsF;
+
+// A column-parallel projection of 4 heads of 4 and its head Reshape, on rank 1 of 2: the weight keeps
+// heads 2 and 3, the shape constant gets their count.
+TEST_F(TPRankPassesReferenceTest, GivesAHeadReshapeTheRanksHeadCount) {
+    auto heads = [](const std::shared_ptr<ov::Node>& weight, const std::shared_ptr<ov::Node>& shape) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 4});
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight, false, true);
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(matmul, shape, true);
+        return std::make_shared<ov::Model>(ov::OutputVector{reshape}, ov::ParameterVector{x});
+    };
+    const auto values = sequence(16 * 4);
+    {
+        const auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{16, 4}, values);
+        set_shard(weight, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, {{16, 4}}, "test"));
+        const auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 4, 4});
+        ShardAnnotation count(ShardStrategy::COLUMN_PARALLEL, -1, {{4, 1}}, "test");
+        count.elements = {2};
+        set_shard(shape, count);
+        model = heads(weight, shape);
+        manager.register_pass<TPWeightShardingPass>(1, 2);
+    }
+    {
+        const std::vector<float> rows(values.begin() + 8 * 4, values.end());
+        model_ref = heads(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{8, 4}, rows),
+                          ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 2, 4}));
+    }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TPRankPassesReferenceTest, PutsAnAllReduceOnARowParallelProjection) {
+    model = row_parallel_projection(true, false);
+    manager.register_pass<TPInsertCollectives>(1, 2);
+    model_ref = row_parallel_projection(false, true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST_F(TPRankPassesReferenceTest, InsertsNothingTheSecondTime) {
+    model = row_parallel_projection(true, false);
+    manager.register_pass<TPInsertCollectives>(1, 2);
+    manager.register_pass<TPInsertCollectives>(1, 2);
+    model_ref = row_parallel_projection(false, true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+// x -> lm_head -> [TPGather] -> Result: the gather now produces the model output, under the
+// projection's tensor names and a name that contains the projection's.
+TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
+    auto lm_head = [](bool annotated, bool gathered) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+        auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{8, 4}, sequence(32));
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight, false, true);
+        matmul->set_friendly_name("lm_head");
+        if (annotated) {
+            ProjectionRole role(ShardStrategy::COLUMN_PARALLEL, Collective::GATHER, 0, "test");
+            role.collective_id = 7;
+            set_role(matmul, role);
+        }
+        std::shared_ptr<ov::Node> output = matmul;
+        if (gathered)
+            output = std::make_shared<ov::op::internal::TPGather>(matmul, 0, 2, 0, 7, -1);
+        return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{x});
+    };
+    model = lm_head(true, false);
+    manager.register_pass<TPInsertCollectives>(0, 2);
+    model_ref = lm_head(false, true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    enable_soft_names_comparison();
+}
 
 }  // namespace ov::mp::tp::tests

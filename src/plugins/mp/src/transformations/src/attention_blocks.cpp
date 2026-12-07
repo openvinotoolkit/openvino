@@ -6,12 +6,12 @@
 
 #include "block_utils.hpp"
 #include "itt.hpp"
+#include "mp_transformations/analyzer.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "mp_transformations/analyzer.hpp"
+#include "openvino/pass/pattern/op/label.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
@@ -292,100 +292,116 @@ void annotate_group_expansion(const ov::pass::pattern::PatternValueMap& map,
 
 }  // namespace
 
-TPPagedAttentionBlock::TPPagedAttentionBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
-    MATCHER_SCOPE(TPPagedAttentionBlock);
-    auto pa = ov::pass::pattern::wrap_type<ov::op::PagedAttentionExtension>();
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(pa, matcher_name),
-                     [=](ov::pass::pattern::Matcher& m) {
-                         const auto attention = m.get_match_root();
-                         const auto g = annotate_attention(attention, config, *report, "TPPagedAttentionBlock");
+bool TPPagedAttentionBlock::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPPagedAttentionBlock);
+    const std::string block = "TPPagedAttentionBlock";
+    bool annotated = false;
+    for (const auto& attention : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(attention))
+            continue;
+        const auto g = annotate_attention(attention, m_config, *m_report, block);
 
-                         // The conversion records the KV head count in rt_info, where the cache sizing
-                         // and the device plugin read it.
-                         ShardAnnotation heads(ShardStrategy::COLUMN_PARALLEL, -1, g.kv_heads_split,
-                                               "TPPagedAttentionBlock");
-                         for (const auto* key : {"num_k_heads", "num_v_heads"}) {
-                             const auto it = attention->get_rt_info().find(key);
-                             if (it == attention->get_rt_info().end())
-                                 continue;
-                             OPENVINO_ASSERT(it->second.as<int64_t>() == g.kv_heads,
-                                             "[MP][TP] '", attention->get_friendly_name(), "' declares ",
-                                             it->second.as<int64_t>(), " for '", key, "' where the model has ",
-                                             g.kv_heads, " kv heads");
-                             heads.rt_keys.emplace_back(key);
-                         }
-                         if (!heads.rt_keys.empty())
-                             set_shard(attention, heads);
-                         return false;
-                     });
+        // The conversion records the KV head count in rt_info, where the cache sizing
+        // and the device plugin read it.
+        ShardAnnotation heads(ShardStrategy::COLUMN_PARALLEL, -1, g.kv_heads_split, block);
+        for (const auto* key : {"num_k_heads", "num_v_heads"}) {
+            const auto it = attention->get_rt_info().find(key);
+            if (it == attention->get_rt_info().end())
+                continue;
+            OPENVINO_ASSERT(it->second.as<int64_t>() == g.kv_heads,
+                            "[MP][TP] '",
+                            attention->get_friendly_name(),
+                            "' declares ",
+                            it->second.as<int64_t>(),
+                            " for '",
+                            key,
+                            "' where the model has ",
+                            g.kv_heads,
+                            " kv heads");
+            heads.rt_keys.emplace_back(key);
+        }
+        if (!heads.rt_keys.empty())
+            set_shard(attention, heads);
+        annotated = true;
+    }
+    return annotated;
 }
 
-TPStatefulSDPABlock::TPStatefulSDPABlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
-    MATCHER_SCOPE(TPStatefulSDPABlock);
-    auto sdpa = ov::pass::pattern::wrap_type<ov::op::v13::ScaledDotProductAttention>();
-    register_matcher(
-        std::make_shared<ov::pass::pattern::Matcher>(sdpa, matcher_name),
-        [=](ov::pass::pattern::Matcher& m) {
-            const auto attention = m.get_match_root();
-            const std::string block = "TPStatefulSDPABlock";
-            const auto g = annotate_attention(attention, config, *report, block);
-            const auto& q_heads = g.q_heads;
-            const auto& kv_heads = g.kv_heads_split;
-            const auto group = static_cast<size_t>(g.heads / g.kv_heads);
-            // A rank expands its KV head to its share of the group only.
-            const std::vector<Segment> group_share{{group, group / g.replicas, 1, g.replicas}};
+bool TPStatefulSDPABlock::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPStatefulSDPABlock);
+    const std::string block = "TPStatefulSDPABlock";
+    bool annotated = false;
+    for (const auto& attention : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v13::ScaledDotProductAttention>(attention))
+            continue;
+        const auto g = annotate_attention(attention, m_config, *m_report, block);
+        const auto& q_heads = g.q_heads;
+        const auto& kv_heads = g.kv_heads_split;
+        const auto group = static_cast<size_t>(g.heads / g.kv_heads);
+        // A rank expands its KV head to its share of the group only.
+        const std::vector<Segment> group_share{{group, group / g.replicas, 1, g.replicas}};
 
-            auto kv_bcst = ov::op::util::match_multi_query_bcst(ov::pass::pattern::any_input());
-            ov::pass::pattern::Matcher broadcast(std::get<0>(kv_bcst), "TPMultiQueryBcst");
-            size_t broadcasts = 0;
+        auto kv_bcst = ov::op::util::match_multi_query_bcst(ov::pass::pattern::any_input());
+        ov::pass::pattern::Matcher broadcast(std::get<0>(kv_bcst), "TPMultiQueryBcst");
+        size_t broadcasts = 0;
 
-            for (size_t i = 1; i < 3; ++i) {
-                for (const auto& node : producers_through_transparent(attention->input_value(i))) {
-                    // The GQA broadcast from KV heads up to query heads, merged back into
-                    // [B, heads, S, head_dim].
-                    if (ov::is_type<ov::op::v1::Reshape>(node) && g.kv_heads != g.heads &&
-                        broadcast.match(node->output(0))) {
-                        const auto shape = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
-                        if (shape) {
-                            const auto data = shape->cast_vector<int64_t>();
-                            if (data.size() == 4 && data[1] == g.heads) {
-                                annotate_shape_input(node, 1, {1}, q_heads, block);
-                                ++broadcasts;
-                            }
+        for (size_t i = 1; i < 3; ++i) {
+            for (const auto& node : producers_through_transparent(attention->input_value(i))) {
+                // The GQA broadcast from KV heads up to query heads, merged back into
+                // [B, heads, S, head_dim].
+                if (ov::is_type<ov::op::v1::Reshape>(node) && g.kv_heads != g.heads &&
+                    broadcast.match(node->output(0))) {
+                    const auto shape = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+                    if (shape) {
+                        const auto data = shape->cast_vector<int64_t>();
+                        if (data.size() == 4 && data[1] == g.heads) {
+                            annotate_shape_input(node, 1, {1}, q_heads, block);
+                            ++broadcasts;
                         }
-                        if (g.replicas > 1)
-                            annotate_group_expansion(broadcast.get_pattern_value_map(), kv_bcst, group, group_share, config, block);
                     }
-
-                    // The KV cache: ReadValue -> [Gather(beam_idx)] -> Concat(past, new) -> Assign.
-                    const auto read = ov::as_type_ptr<ov::op::v6::ReadValue>(node);
-                    if (!read)
-                        continue;
-                    const auto& shape = read->get_variable()->get_info().data_shape;
-                    if (!shape.rank().is_static() || shape.rank().get_length() != 4 || !shape[1].is_static() ||
-                        shape[1].get_length() != g.kv_heads)
-                        continue;
-                    set_shard(read, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, kv_heads, block));
-                    const auto& id = read->get_variable()->get_info().variable_id;
-                    if (std::find(report->sharded_variables.begin(), report->sharded_variables.end(), id) ==
-                        report->sharded_variables.end())
-                        report->sharded_variables.push_back(id);
-
-                    // Its initializer: Broadcast(0, Concat(.., Constant{kv_heads}, ..)), the KV-head axis at element 1.
-                    if (read->get_input_size() == 0)
-                        continue;
-                    const auto init = read->get_input_node_shared_ptr(0);
-                    if (!ov::is_type_any_of<ov::op::v1::Broadcast, ov::op::v3::Broadcast>(init))
-                        continue;
-                    annotate_size(init, 1, 1, g.kv_heads, kv_heads, block);
+                    if (g.replicas > 1)
+                        annotate_group_expansion(broadcast.get_pattern_value_map(),
+                                                 kv_bcst,
+                                                 group,
+                                                 group_share,
+                                                 m_config,
+                                                 block);
                 }
+
+                // The KV cache: ReadValue -> [Gather(beam_idx)] -> Concat(past, new) -> Assign.
+                const auto read = ov::as_type_ptr<ov::op::v6::ReadValue>(node);
+                if (!read)
+                    continue;
+                const auto& shape = read->get_variable()->get_info().data_shape;
+                if (!shape.rank().is_static() || shape.rank().get_length() != 4 || !shape[1].is_static() ||
+                    shape[1].get_length() != g.kv_heads)
+                    continue;
+                set_shard(read, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, kv_heads, block));
+                const auto& id = read->get_variable()->get_info().variable_id;
+                if (std::find(m_report->sharded_variables.begin(), m_report->sharded_variables.end(), id) ==
+                    m_report->sharded_variables.end())
+                    m_report->sharded_variables.push_back(id);
+
+                // Its initializer: Broadcast(0, Concat(.., Constant{kv_heads}, ..)), the KV-head axis at element 1.
+                if (read->get_input_size() == 0)
+                    continue;
+                const auto init = read->get_input_node_shared_ptr(0);
+                if (!ov::is_type_any_of<ov::op::v1::Broadcast, ov::op::v3::Broadcast>(init))
+                    continue;
+                annotate_size(init, 1, 1, g.kv_heads, kv_heads, block);
             }
-            OPENVINO_ASSERT(g.kv_heads == g.heads || broadcasts > 0,
-                            "[MP][TP] The model uses grouped-query attention (", g.kv_heads, " KV heads for ", g.heads,
-                            " Q heads) but no KV broadcast was found to re-shape at '",
-                            attention->get_friendly_name(), "'");
-            return false;
-        });
+        }
+        OPENVINO_ASSERT(g.kv_heads == g.heads || broadcasts > 0,
+                        "[MP][TP] The model uses grouped-query attention (",
+                        g.kv_heads,
+                        " KV heads for ",
+                        g.heads,
+                        " Q heads) but no KV broadcast was found to re-shape at '",
+                        attention->get_friendly_name(),
+                        "'");
+        annotated = true;
+    }
+    return annotated;
 }
 
 }  // namespace tp
