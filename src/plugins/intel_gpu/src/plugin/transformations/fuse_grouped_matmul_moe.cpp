@@ -75,7 +75,9 @@ std::shared_ptr<v0::Constant> slice_half(const v0::Constant& constant, bool seco
 
 }  // namespace
 
-FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>& supported_activation_types, size_t subgroup_size) {
+FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>& supported_activation_types,
+                                           size_t subgroup_size,
+                                           size_t group_size_alignment) {
     // The moe_3gemm kernels take 4 and 8 bit weights, and 3 bit ones that run on the oneDNN grouped GEMM
     const auto weights_type = type_matches_any({ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8, ov::element::u3});
 
@@ -176,6 +178,9 @@ FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>&
             return false;
         }
         const bool per_channel = *group_size == std::numeric_limits<size_t>::max();
+        if (!per_channel && *group_size % group_size_alignment != 0) {
+            return false;
+        }
         const size_t gate_up_group_size = per_channel ? hidden_size : *group_size;
         const size_t down_group_size = per_channel ? inter_size : *group_size;
         // The 3 bit weights decode on other kernels than the batched GEMV ones

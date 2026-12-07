@@ -69,15 +69,28 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
     // N_BLOCK * SUBGROUP_NUM of the batched GEMV kernels: their dispatch is uniform only for sizes that are multiples of it
     static constexpr size_t gemv_n_align = 32;
 
-    /// @brief Whether the batched GEMV (decode) kernels (moe_3gemm_swiglu_mlp.cl) take the shape.
-    /// @details A chunk of min(group sizes, 128) elements is read by a subgroup with 2, 4 or 8 elements per lane (the kernels have
-    /// block-read branches for these only), it must not cross a quantization group, and K must be a whole number of chunks.
+    /// @brief FAKE_GROUP_SIZE of moe_3gemm_swiglu_mlp.cl: the K elements of one iteration of the batched GEMV (decode) kernels.
+    /// @details Groups smaller than 2 lanes' worth are split inside an iteration of 4 elements per lane, which keeps the weight block
+    /// reads a full cache line wide, or 2 for sizes that are not multiples of that.
+    static size_t gemv_iteration_size(size_t hidden_size, size_t inter_size, size_t gate_up_group_size, size_t down_group_size, size_t subgroup_size) {
+        const size_t group_size = std::min(gate_up_group_size, down_group_size);
+        if (group_size >= 2 * subgroup_size) {
+            return std::min(group_size, size_t{128});
+        }
+        return hidden_size % (4 * subgroup_size) == 0 && inter_size % (4 * subgroup_size) == 0 ? 4 * subgroup_size : 2 * subgroup_size;
+    }
+
+    /// @brief Whether the batched GEMV kernels take the shape. They have block-read branches for 2, 4 and 8 elements per lane only, an
+    /// iteration holds whole groups or lies within one (a smaller group has the subgroup size), and K is a whole number of iterations.
     static bool is_gemv_shape_supported(size_t hidden_size, size_t inter_size, size_t gate_up_group_size, size_t down_group_size, size_t subgroup_size) {
-        const size_t chunk = std::min({gate_up_group_size, down_group_size, size_t{128}});
-        const size_t elements_per_lane = chunk / subgroup_size;
-        return chunk % subgroup_size == 0 && (elements_per_lane == 2 || elements_per_lane == 4 || elements_per_lane == 8) &&
-               gate_up_group_size % chunk == 0 && down_group_size % chunk == 0 && hidden_size % chunk == 0 && inter_size % chunk == 0 &&
-               hidden_size % gemv_n_align == 0 && inter_size % gemv_n_align == 0;
+        const size_t iteration = gemv_iteration_size(hidden_size, inter_size, gate_up_group_size, down_group_size, subgroup_size);
+        const size_t elements_per_lane = iteration / subgroup_size;
+        const auto fits = [&](size_t group_size) {
+            return group_size < iteration ? group_size == subgroup_size : group_size % iteration == 0;
+        };
+        return iteration % subgroup_size == 0 && (elements_per_lane == 2 || elements_per_lane == 4 || elements_per_lane == 8) && fits(gate_up_group_size) &&
+               fits(down_group_size) && hidden_size % iteration == 0 && inter_size % iteration == 0 && hidden_size % gemv_n_align == 0 &&
+               inter_size % gemv_n_align == 0;
     }
 
     enum class input_index : size_t {

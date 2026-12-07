@@ -51,9 +51,9 @@ TRANSFORMATIONS_API std::optional<MoEGateActivation> get_moe_gate_activation(
 
 /// Builds the 3-GEMM MOECompressed (GEMM3_SWIGLU) of the gate, up and down projections of all the experts. The config
 /// is derived from the shapes of the weights and of `topk_indices` [tokens, top_k]. Returns nullptr if MOECompressed
-/// cannot take the projections: dynamic shapes, inconsistent weight shapes, a zero point on some of the projections
-/// only or an unsupported one (a scalar one is taken for u3 weights only), projections quantized in groups of different
-/// size. u3 zero points are converted to u8, as oneDNN grouped GEMM has no u3 ones.
+/// cannot take the projections: dynamic shapes, inconsistent weight shapes, projections quantized in groups of different
+/// size, gate and up with different zero point presence (u3: any of the three), an unsupported zero point (a scalar one is
+/// taken for u3 weights only). u3 zero points are converted to u8, as oneDNN grouped GEMM has no u3 ones.
 TRANSFORMATIONS_API std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(
     const ov::Output<ov::Node>& hidden_states,
     const ov::Output<ov::Node>& routing_weights,

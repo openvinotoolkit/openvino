@@ -74,7 +74,8 @@ public:
     OPENVINO_MATCHER_PASS_RTTI("FuseGroupedMatMulMoE");
     /// @param supported_activation_types  element types of the hidden states MOECompressed accepts
     /// @param subgroup_size               SIMD size of the device, the batched GEMV kernels depend on it
-    FuseGroupedMatMulMoE(const std::vector<ov::element::Type>& supported_activation_types, size_t subgroup_size);
+    /// @param group_size_alignment         quantization groups that are not a multiple of it keep the grouped GEMMs (oneDNN prefill)
+    FuseGroupedMatMulMoE(const std::vector<ov::element::Type>& supported_activation_types, size_t subgroup_size, size_t group_size_alignment);
 };
 
 }  // namespace ov::intel_gpu

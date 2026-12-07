@@ -5,6 +5,7 @@
 #include "transformations/utils/moe_compressed_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 #include "openvino/core/except.hpp"
@@ -133,23 +134,29 @@ std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(const
         return nullptr;
     }
 
-    // The zero point of all the projections or of none
-    const bool has_zp = has_zero_point(gate.zero_point);
+    // The zero points are set per projection (an absent one is a dynamic type placeholder). Gate and up share a kernel, and the u3 kernels
+    // take one setting for all the projections.
+    const std::array<bool, 3> has_zero_points{has_zero_point(gate.zero_point),
+                                              has_zero_point(up.zero_point),
+                                              has_zero_point(down.zero_point)};
+    const bool is_u3 = gate.weights.get_element_type() == ov::element::u3;
+    if (has_zero_points[0] != has_zero_points[1] || (is_u3 && has_zero_points[2] != has_zero_points[0])) {
+        return nullptr;
+    }
+    const bool has_zp = std::any_of(has_zero_points.begin(), has_zero_points.end(), [](bool has) {
+        return has;
+    });
     ov::OutputVector zero_points;
-    for (const auto* projection : projections) {
-        if (has_zero_point(projection->zero_point) != has_zp) {
-            return nullptr;
-        }
-        if (!has_zp) {
-            zero_points.push_back(
-                std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0})->output(0));
+    for (size_t i = 0; i < projections.size(); ++i) {
+        const auto& projection = *projections[i];
+        if (!has_zero_points[i]) {
+            zero_points.push_back(std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0})->output(0));
             continue;
         }
-        if (projection->zero_point.get_partial_shape().is_dynamic() ||
-            !is_zero_point_supported(projection->zero_point, projection->weights)) {
+        if (projection.zero_point.get_partial_shape().is_dynamic() || !is_zero_point_supported(projection.zero_point, projection.weights)) {
             return nullptr;
         }
-        zero_points.push_back(prepare_zero_point(projection->zero_point, projection->weights));
+        zero_points.push_back(prepare_zero_point(projection.zero_point, projection.weights));
     }
 
     const ov::op::internal::MOECompressed::Config config{

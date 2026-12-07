@@ -4,6 +4,8 @@
 
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 
+#include <algorithm>
+#include <array>
 #include <limits>
 
 #include "itt.hpp"
@@ -47,7 +49,12 @@ namespace v4 = ov::op::v4;
 namespace v7 = ov::op::v7;
 namespace v8 = ov::op::v8;
 
-Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
+static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::Output<ov::Node>& scale) {
+    const size_t groups = ov::op::util::get_moe_scale_groups(scale.get_shape());
+    return groups <= 1 ? std::numeric_limits<size_t>::max() : ov::op::util::get_moe_weight_k(weights.get_shape()) / groups;
+}
+
+Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment) {
     MATCHER_SCOPE(Convert3GatherMatmulMoeBlockToMoeOp);
 
     auto hidden_states_m = pattern::any_input(pattern::rank_equals(2) || pattern::rank_equals(3));
@@ -139,16 +146,42 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
         const bool is_compressed = is_gate_compressed;
 
         if (is_compressed) {
+            const std::array<ov::Output<ov::Node>, 3> weights{gate_w, up_w, down_w};
+            const std::array<ov::Output<ov::Node>, 3> scales{pm.at(gate_scale_m),
+                                                             pm.at(up_scale_m),
+                                                             pm.at(down_scale_m)};
+            const std::array<ov::Output<ov::Node>, 3> zero_points{pm.at(gate_zp_m), pm.at(up_zp_m), pm.at(down_zp_m)};
+            const auto symmetric = [](const ov::Output<ov::Node>& zp) {
+                return zp.get_element_type() == ov::element::dynamic;
+            };
+            const auto is_signed = [](const ov::Output<ov::Node>& w) {
+                return w.get_element_type() == ov::element::i8 || w.get_element_type() == ov::element::i4;
+            };
+            const bool any_u3 = std::any_of(weights.begin(), weights.end(), [](const ov::Output<ov::Node>& w) {
+                return w.get_element_type() == ov::element::u3;
+            });
+            const size_t group_size = weight_group_size(weights[0], scales[0]);
+            if (group_size != std::numeric_limits<size_t>::max() && group_size % group_size_alignment != 0)
+                return false;
+            for (size_t i = 1; i < weights.size(); ++i) {
+                if (weight_group_size(weights[i], scales[i]) != group_size)
+                    return false;
+                // Gate and up share a kernel; down may differ in signedness and zero point, except for u3
+                const bool must_match = i == 1 || any_u3;
+                if (must_match && (is_signed(weights[i]) != is_signed(weights[0]) ||
+                                   symmetric(zero_points[i]) != symmetric(zero_points[0])))
+                    return false;
+            }
+
             // MOECompressed takes the weights, scales and zero points of the three projections (12 inputs)
-            const auto moe_compressed =
-                ov::op::util::make_gemm3_moe_compressed(hidden_states,
-                                                        routing,
-                                                        topk_indices,
-                                                        {gate_w, pm.at(gate_scale_m), pm.at(gate_zp_m)},
-                                                        {up_w, pm.at(up_scale_m), pm.at(up_zp_m)},
-                                                        {down_w, pm.at(down_scale_m), pm.at(down_zp_m)},
-                                                        *activation,
-                                                        has_batch_dim);
+            const auto moe_compressed = ov::op::util::make_gemm3_moe_compressed(hidden_states,
+                                                                                routing,
+                                                                                topk_indices,
+                                                                                {gate_w, scales[0], zero_points[0]},
+                                                                                {up_w, scales[1], zero_points[1]},
+                                                                                {down_w, scales[2], zero_points[2]},
+                                                                                *activation,
+                                                                                has_batch_dim);
             if (!moe_compressed) {
                 return false;
             }
@@ -353,14 +386,7 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
             OPENVINO_ASSERT(topk_indices_shape[topk_rank - 1].is_static(),
                             "K dimension in moe topk_indices input should be static.");
 
-            // MOECompressed has a single group_size for gate_up and down
-            const auto down_K = ov::op::util::get_moe_weight_k(pm.at(down_w_m).get_partial_shape().to_shape());
-            const auto group_size = ov::op::util::get_moe_group_size(
-                {{hidden, ov::op::util::get_moe_scale_groups(scale_shape)},
-                 {down_K, ov::op::util::get_moe_scale_groups(pm.at(down_scale_m).get_partial_shape().to_shape())}});
-            if (!group_size) {
-                return false;
-            }
+            const size_t group_size = weight_group_size(pm.at(down_w_m), pm.at(down_scale_m));
 
             MOECompressed::Config compressed_config{
                 {ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP, expert_alpha, expert_beta, gate_idx},
@@ -369,7 +395,7 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
                 weight_shape[0],
                 0,  // num_shared_expert
                 static_cast<size_t>(topk_indices_shape[topk_rank - 1].get_length()),
-                *group_size,
+                group_size,
                 has_batch_dim,
                 has_zp,
                 ov::element::dynamic,

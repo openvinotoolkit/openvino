@@ -42,6 +42,7 @@ enum class Defect {
     DownUsesOtherSort,       // the down GEMM has the offsets of another sort than the gate_up GEMM
     HiddenOtherTokens,       // the hidden states are not the tokens of the router ids
     DownGroupSizeDiffers,    // the gate_up and down GEMMs are quantized in groups of different size
+    DownWithoutZeroPoint,    // only the gate_up GEMM has a zero point
 };
 
 struct GroupedMoEParams {
@@ -149,7 +150,9 @@ std::shared_ptr<ov::Model> getModel(const GroupedMoEParams& p) {
         const auto gate_up_zp_shape = p.scalar_zero_point ? ov::Shape{1, 1, 1} : w.gate_up_scale_shape();
         const auto down_zp_shape = p.scalar_zero_point ? ov::Shape{1, 1, 1} : w.down_scale_shape();
         gate_up_zp = ov::op::v0::Constant::create(p.weights_type, gate_up_zp_shape, make_values(ov::shape_size(gate_up_zp_shape), 3));
-        down_zp = ov::op::v0::Constant::create(p.weights_type, down_zp_shape, make_values(ov::shape_size(down_zp_shape), 4));
+        if (p.defect != Defect::DownWithoutZeroPoint) {
+            down_zp = ov::op::v0::Constant::create(p.weights_type, down_zp_shape, make_values(ov::shape_size(down_zp_shape), 4));
+        }
     }
     auto gate_up = make_gmm(rows, gate_up_w, sort->output(1), gate_up_s, gate_up_zp);
 
@@ -209,7 +212,9 @@ std::shared_ptr<ov::Model> getModelRef(const GroupedMoEParams& p) {
             return ov::op::v0::Constant::create(zp_type, shape, values)->output(0);
         };
         const auto down_zp_shape = p.scalar_zero_point ? ov::Shape{1, 1, 1} : w.down_scale_shape();
-        down_zp = zp(down_zp_shape, make_values(ov::shape_size(down_zp_shape), 4));
+        if (p.defect != Defect::DownWithoutZeroPoint) {
+            down_zp = zp(down_zp_shape, make_values(ov::shape_size(down_zp_shape), 4));
+        }
         if (p.scalar_zero_point) {
             gate_zp = up_zp = zp({1, 1, 1}, make_values(1, 3));
         } else {
@@ -291,6 +296,9 @@ public:
         case Defect::DownGroupSizeDiffers:
             name << "_DownGroupSizeDiffers";
             break;
+        case Defect::DownWithoutZeroPoint:
+            name << "_DownWithoutZeroPoint";
+            break;
         }
         return name.str();
     }
@@ -303,7 +311,7 @@ protected:
         if (p.fused) {
             model_ref = getModelRef(p);
         }
-        manager.register_pass<FuseGroupedMatMulMoE>(std::vector<ov::element::Type>{ov::element::f16, ov::element::f32}, p.subgroup_size);
+        manager.register_pass<FuseGroupedMatMulMoE>(std::vector<ov::element::Type>{ov::element::f16, ov::element::f32}, p.subgroup_size, 32);
         // The absent zero point is a constant of the dynamic type, whose values cannot be read
         if (p.zero_point) {
             comparator.enable(FunctionsComparator::CONST_VALUES);
@@ -333,6 +341,8 @@ INSTANTIATE_TEST_SUITE_P(
         GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u3, 32, true, true, Activation::Swish, Defect::None, 16, true},
         // static number of tokens
         GroupedMoEParams{{5, 64}, {5, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, true},
+        // a zero point of the gate_up GEMM only
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::DownWithoutZeroPoint, 16, true},
         // 64 elements of a group are 2 per lane of a 32 wide subgroup
         GroupedMoEParams{{-1, 128}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 64, true, false, Activation::Swish, Defect::None, 32, true}),
     FuseGroupedMatMulMoETest::get_test_case_name);
@@ -373,6 +383,10 @@ INSTANTIATE_TEST_SUITE_P(
                          Defect::DownGroupSizeDiffers,
                          16,
                          false},
+        // 3-bit weights take a zero point for all the GEMMs or for none
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u3, 32, true, true, Activation::Swish, Defect::DownWithoutZeroPoint, 16, false},
+        // the groups are not a multiple of the alignment
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 16, true, false, Activation::Swish, Defect::None, 16, false},
         // bf16 activations are not supported
         GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::bf16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, false},
         // 32 elements of a group are 1 per lane of a 32 wide subgroup, the batched GEMV kernels need 2, 4 or 8

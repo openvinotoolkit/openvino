@@ -129,8 +129,26 @@ TEST_F(MakeGemm3MoECompressedTest, SymmetricQuantizationHasDynamicZeroPoints) {
     EXPECT_EQ(moe->get_input_element_type(5), ov::element::dynamic);
 }
 
-TEST_F(MakeGemm3MoECompressedTest, DeclinesZeroPointOnSomeProjectionsOnly) {
-    EXPECT_FALSE(make(projection(32, 64, 2, true), projection(32, 64, 2, true), projection(64, 32, 2, false)));
+TEST_F(MakeGemm3MoECompressedTest, DownProjectionMayDifferInZeroPoint) {
+    const auto moe = make(projection(32, 64, 2, true), projection(32, 64, 2, true), projection(64, 32, 2, false));
+    ASSERT_TRUE(moe);
+    EXPECT_TRUE(moe->get_config().has_zp);
+    EXPECT_EQ(moe->get_input_element_type(11), ov::element::dynamic);
+}
+
+TEST_F(MakeGemm3MoECompressedTest, DeclinesGateAndUpWithDifferentZeroPoint) {
+    EXPECT_FALSE(make(projection(32, 64, 2, true), projection(32, 64, 2, false), projection(64, 32, 2, true)));
+}
+
+TEST_F(MakeGemm3MoECompressedTest, DeclinesU3ProjectionsWithDifferentZeroPoint) {
+    auto u3_projection = [&](size_t out, size_t in, bool zero_point) {
+        auto result = projection(out, in, 2, zero_point, ov::element::u3);
+        if (zero_point) {
+            result.zero_point = constant(ov::element::u3, {1, 1, 1});
+        }
+        return result;
+    };
+    EXPECT_FALSE(make(u3_projection(32, 64, true), u3_projection(32, 64, true), u3_projection(64, 32, false)));
 }
 
 TEST_F(MakeGemm3MoECompressedTest, DeclinesScalarZeroPointOfNonU3Weights) {
