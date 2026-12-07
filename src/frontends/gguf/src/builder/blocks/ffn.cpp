@@ -105,9 +105,14 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
             shape[1].get_length() % 2 != 0)
             return std::nullopt;
         const auto half = shape[1].get_length() / 2;
-        for (int64_t i = 0; i < 2; ++i)
-            experts[i] =
-                std::make_shared<v8::Slice>(value, ints({i * half}), ints({(i + 1) * half}), ints({1}), ints({1}));
+        for (int64_t i = 0; i < 2; ++i) {
+            e.derive_weight(names[i],
+                            "GGML_OP_VIEW",
+                            {gate_up},
+                            3,
+                            {{"view_slice", std::vector<int64_t>{1, i * half, half}}});
+            experts[i] = e.value(names[i]);
+        }
     }
     for (size_t i = fused_gate_up ? 2 : 0; i < names.size(); ++i) {
         e.add_weight(names[i]);
