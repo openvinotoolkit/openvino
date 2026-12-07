@@ -164,6 +164,14 @@ TEST(type_prop, mla_seqlens_batch_mismatch) {
     OV_EXPECT_THROW(std::ignore = make_mla(args), NodeValidationFailure, HasSubstr("one length per batch entry"));
 }
 
+TEST(type_prop, mla_total_sequence_length_must_hold_one_element) {
+    for (const auto& total : {Shape{0}, Shape{2}}) {
+        auto args = make_args({1, 3, N * D}, {1, 3, D}, no_past(), total_param());
+        args[4] = std::make_shared<Parameter>(element::i32, total);
+        OV_EXPECT_THROW(std::ignore = make_mla(args), NodeValidationFailure, HasSubstr("scalar or hold one element"));
+    }
+}
+
 TEST(type_prop, mla_seqlens_dynamic_batch_is_merged) {
     auto args = make_args({-1, 3, N * D}, {-1, 3, D}, no_past(), total_param());
     args[3] = std::make_shared<Parameter>(element::i32, PartialShape{4});

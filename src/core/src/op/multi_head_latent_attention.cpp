@@ -83,6 +83,13 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
     check_rank(Inputs::KEY, {3}, "key");
     check_rank(Inputs::SEQLENS_K, {1}, "seqlens_k");
     check_rank(Inputs::TOTAL_SEQUENCE_LENGTH, {0, 1}, "total_sequence_length");
+    const auto& total_ps = get_input_partial_shape(port(Inputs::TOTAL_SEQUENCE_LENGTH));
+    NODE_VALIDATION_CHECK(
+        this,
+        total_ps.rank().is_dynamic() || total_ps.rank().get_length() == 0 || total_ps[0].compatible(1),
+        "`total_sequence_length` must be a scalar or hold one element; got shape ",
+        total_ps,
+        ".");
     check_integral(Inputs::SEQLENS_K, "seqlens_k");
     check_integral(Inputs::TOTAL_SEQUENCE_LENGTH, "total_sequence_length");
 
