@@ -3,6 +3,7 @@
 //
 
 #include "test_utils.h"
+#include <cstdlib>
 #include <iostream>
 
 #include "openvino/runtime/core.hpp"
@@ -549,10 +550,18 @@ std::string get_kernels_jit(const cldnn::program_node& node, const cldnn::kernel
     return jit;
 }
 
-int64_t get_jit_int(const std::string& jit, const std::string& name) {
+std::optional<int64_t> get_jit_int(const std::string& jit, const std::string& name) {
     const std::string key = "#define " + name + " ";
     const auto pos = jit.find(key);
-    return pos == std::string::npos ? -1 : std::stoll(jit.substr(pos + key.size()));
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    const auto begin = pos + key.size();
+    const auto value = jit.substr(begin, jit.find('\n', begin) - begin);
+    char* end = nullptr;
+    const int64_t result = std::strtoll(value.c_str(), &end, 10);
+    OPENVINO_ASSERT(!value.empty() && end == value.c_str() + value.size(), "#define ", name, " is not an integer: ", value);
+    return result;
 }
 
 }  // namespace tests

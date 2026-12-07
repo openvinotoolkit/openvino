@@ -47,6 +47,7 @@
 #include <algorithm>
 #include <memory>
 #include <chrono>
+#include <optional>
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof(a[0]))
 
@@ -678,7 +679,8 @@ std::string get_engine_gpu_device_name();
 /// (static or dynamic), e.g. to check which kernel variant it generates.
 std::string get_kernels_jit(const cldnn::program_node& node, const cldnn::kernel_impl_params& params);
 
-/// Returns the integer value of "#define <name> <value>" in a kernel JIT, or -1 if <name> is not defined.
-int64_t get_jit_int(const std::string& jit, const std::string& name);
+/// Returns the value of "#define <name> <value>" in a kernel JIT, or std::nullopt if <name> is not defined.
+/// Throws if <value> is not an integer literal.
+std::optional<int64_t> get_jit_int(const std::string& jit, const std::string& name);
 
 } // namespace tests

@@ -2970,7 +2970,7 @@ struct permute_ref_out_vec_param {
     ov::Shape shape;
     std::vector<uint16_t> order;
     data_types dt;
-    int64_t out_vec_size;  // -1: one value per work item
+    std::optional<int64_t> out_vec_size;  // std::nullopt: one value per work item
 };
 
 class permute_ref_out_vec : public ::testing::TestWithParam<permute_ref_out_vec_param> {
@@ -3031,22 +3031,22 @@ INSTANTIATE_TEST_SUITE_P(smoke_permute_ref_out_vec,
                              // timm PosEmbedRel order: output x = input z, read_run = x * y
                              {{2, 4, 8, 6, 16}, {0, 3, 1, 4, 2}, data_types::f16, 8},
                              {{2, 4, 6, 6, 10}, {0, 3, 1, 4, 2}, data_types::f32, 2},
-                             {{1, 2, 16, 2, 4}, {0, 3, 1, 4, 2}, data_types::f16, 8},   // read_run 8, although x = 4
-                             {{1, 2, 16, 1, 4}, {0, 3, 1, 4, 2}, data_types::f16, -1},  // read_run 4
+                             {{1, 2, 16, 2, 4}, {0, 3, 1, 4, 2}, data_types::f16, 8},             // read_run 8, although x = 4
+                             {{1, 2, 16, 1, 4}, {0, 3, 1, 4, 2}, data_types::f16, std::nullopt},  // read_run 4
                              // output x = input y, read_run = x
                              {{1, 2, 8, 8, 8}, {0, 1, 2, 4, 3}, data_types::f32, 8},
-                             {{1, 2, 8, 8, 7}, {0, 1, 2, 4, 3}, data_types::f32, -1},
+                             {{1, 2, 8, 8, 7}, {0, 1, 2, 4, 3}, data_types::f32, std::nullopt},
                              {{2, 3, 12, 8}, {0, 3, 1, 2}, data_types::f32, 4},
-                             {{2, 3, 12, 5}, {0, 3, 1, 2}, data_types::f32, -1},
-                             {{1, 16, 16, 3}, {0, 3, 1, 2}, data_types::f32, -1},  // NHWC -> NCHW with C = 3
-                             {{1, 3, 7, 5}, {0, 3, 1, 2}, data_types::f16, -1},
+                             {{2, 3, 12, 5}, {0, 3, 1, 2}, data_types::f32, std::nullopt},
+                             {{1, 16, 16, 3}, {0, 3, 1, 2}, data_types::f32, std::nullopt},  // NHWC -> NCHW with C = 3
+                             {{1, 3, 7, 5}, {0, 3, 1, 2}, data_types::f16, std::nullopt},
                              // 6D, output x = input z, which is between y and w in the work item decomposition
                              {{1, 2, 3, 4, 6, 5}, {0, 2, 5, 1, 4, 3}, data_types::f16, 4},
                              // 6D, output x = input w, read_run = x * y * z
-                             {{1, 2, 16, 4, 1, 2}, {0, 1, 3, 4, 5, 2}, data_types::f16, 8},   // read_run 8, although x * y = 2
-                             {{1, 2, 16, 1, 2, 2}, {0, 1, 3, 4, 5, 2}, data_types::f16, -1},  // read_run 4
+                             {{1, 2, 16, 4, 1, 2}, {0, 1, 3, 4, 5, 2}, data_types::f16, 8},             // read_run 8, although x * y = 2
+                             {{1, 2, 16, 1, 2, 2}, {0, 1, 3, 4, 5, 2}, data_types::f16, std::nullopt},  // read_run 4
                              // output x = input f
-                             {{2, 16, 4, 8}, {0, 2, 3, 1}, data_types::f32, -1},
+                             {{2, 16, 4, 8}, {0, 2, 3, 1}, data_types::f32, std::nullopt},
                          }),
                          permute_ref_out_vec::get_test_case_name);
 
@@ -3063,6 +3063,7 @@ TEST(permute_ref_out_vec_dynamic, shape_agnostic_stays_scalar) {
                       permute("permute", input_info("input"), order));
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"permute", {format::bfzyx, "permute_ref"}}}));
     network network(engine, topology, config);
 
     const std::vector<std::pair<ov::Shape, int64_t>> shapes = {{{2, 4, 8, 6, 16}, 8}, {{1, 3, 4, 5, 6}, 4}};
@@ -3077,7 +3078,7 @@ TEST(permute_ref_out_vec_dynamic, shape_agnostic_stays_scalar) {
         ASSERT_TRUE(inst->get_impl()->is_dynamic()) << "the shape-agnostic impl must run, shape " << shape;
         ASSERT_EQ(inst->get_impl()->get_kernel_name(), "permute_ref");
         const auto& node = inst->get_node();
-        EXPECT_EQ(get_jit_int(get_kernels_jit(node, *node.get_kernel_impl_params()), "OUT_VEC_SIZE"), -1);
+        EXPECT_EQ(get_jit_int(get_kernels_jit(node, *node.get_kernel_impl_params()), "OUT_VEC_SIZE"), std::nullopt);
         EXPECT_EQ(get_jit_int(get_kernels_jit(node, *inst->get_impl_params()), "OUT_VEC_SIZE"), out_vec_size) << "shape " << shape;
         ASSERT_NO_FATAL_FAILURE(check_permute_output(output, input_data, shape, order));
     }
