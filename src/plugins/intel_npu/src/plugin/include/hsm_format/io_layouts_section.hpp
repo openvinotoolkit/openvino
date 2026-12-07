@@ -14,7 +14,7 @@ namespace intel_npu {
  */
 class IOLayoutsSection final : public ISection {
 public:
-    IOLayoutsSection(const std::vector<ov::Layout>& input_layouts, const std::vector<ov::Layout>& output_layouts);
+    IOLayoutsSection(std::vector<ov::Layout> input_layouts, std::vector<ov::Layout> output_layouts);
 
     std::vector<ov::Layout> get_input_layouts() const;
 

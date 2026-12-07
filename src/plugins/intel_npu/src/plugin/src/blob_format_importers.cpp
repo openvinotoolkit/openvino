@@ -344,7 +344,8 @@ public:
 
         const auto layouts = extract_layouts();
         if (layouts.has_value()) {
-            hsm_sections_registry.register_section(std::make_shared<IOLayoutsSection>(layouts->first, layouts->second));
+            hsm_sections_registry.register_section(
+                std::make_shared<IOLayoutsSection>(std::move(layouts->first), std::move(layouts->second)));
         }
 
         const auto compiler_version = extract_compiler_version();

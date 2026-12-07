@@ -35,7 +35,7 @@ protected:
         std::vector<ov::Layout> output_layouts;
         std::tie(input_layouts, output_layouts) = GetParam();
 
-        section = std::make_shared<IOLayoutsSection>(input_layouts, output_layouts);
+        section = std::make_shared<IOLayoutsSection>(std::move(input_layouts), std::move(output_layouts));
     }
 
     std::shared_ptr<IOLayoutsSection> section;

@@ -16,8 +16,7 @@ constexpr size_t SIZE_OF_LAYOUT_SIZE = sizeof(uint16_t);
 
 namespace intel_npu {
 
-IOLayoutsSection::IOLayoutsSection(const std::vector<ov::Layout>& input_layouts,
-                                   const std::vector<ov::Layout>& output_layouts)
+IOLayoutsSection::IOLayoutsSection(std::vector<ov::Layout> input_layouts, std::vector<ov::Layout> output_layouts)
     : ISection(SectionTypeCode::IO_LAYOUTS),
       m_input_layouts(std::move(input_layouts)),
       m_output_layouts(std::move(output_layouts)),
