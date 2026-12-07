@@ -257,7 +257,8 @@ void set_element_type(Tensor& tensor, const element::Type& element_type) {
 }
 
 void copy_tensor_names(Tensor& dst, const Tensor& src) {
-    dst.set_names(TensorExtension::get_descriptor(src).get_all_names());
+    // A Result's shared tensor exposes producer aliases via get_all_names; copy only its visible names.
+    dst.set_names(src.get_names());
 }
 
 std::ostream& operator<<(std::ostream& out, const Tensor& tensor) {
