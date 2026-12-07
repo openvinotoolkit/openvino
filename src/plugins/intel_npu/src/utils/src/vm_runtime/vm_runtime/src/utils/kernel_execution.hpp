@@ -398,8 +398,8 @@ protected:
     // Stores event for host sync
     ze_event_handle_t _hostSyncEvent{nullptr};
 
-    npu_vm_runtime_execute_params_t* _executeParamsV1{nullptr};
-    npu_vm_runtime_execute_params2_t* _executeParamsV2{nullptr};
+    npu_vm_execute_params_v1* _executeParamsV1{nullptr};
+    npu_vm_execute_params2* _executeParamsV2{nullptr};
 
     CmdListPool _cmdListPool;
     ze_command_list_handle_t _immediateCmdList{nullptr};
@@ -533,7 +533,7 @@ public:
 
     // Returns a command list handle from the array of command lists in the execution parameters
     // based on the given command list index.
-    ze_command_list_handle_t getCmdList(const npu_vm_runtime_execute_params_t& params, uint32_t cmdListIndex) {
+    ze_command_list_handle_t getCmdList(const npu_vm_execute_params_v1& params, uint32_t cmdListIndex) {
         if (cmdListIndex < params.numCommandLists && params.commandLists != nullptr) {
             return *std::next(params.commandLists, static_cast<std::ptrdiff_t>(cmdListIndex));
         }
@@ -543,7 +543,7 @@ public:
     // Returns a command list handle from the array of command lists in the execution parameters
     // based on the given command list index.
     // In the case of concurrent execution, it will return the command list handle based on the round index.
-    ze_command_list_handle_t getCmdList(const npu_vm_runtime_execute_params2_t&, uint32_t cmdListIndex) {
+    ze_command_list_handle_t getCmdList(const npu_vm_execute_params2&, uint32_t cmdListIndex) {
         if (_concurrentJobCount == 1) {
             return _cmdListPool.getCmdList(cmdListIndex);
         }
@@ -600,7 +600,7 @@ public:
     }
 
     // Sets the execution parameters for the executor, which will be used for executing the graph.
-    result_t setParams(npu_vm_runtime_execute_params_t* params) {
+    result_t setParams(npu_vm_execute_params_v1* params) {
         if (params != nullptr) {
             if (_executionObjectsInitialized == false) {
                 // one time setting is required for level zero handles and DDI tables,
@@ -650,7 +650,7 @@ public:
     }
 
     // Sets the execution parameters for the executor, which will be used for executing the graph.
-    result_t setParams(npu_vm_runtime_execute_params2_t* params) {
+    result_t setParams(npu_vm_execute_params2* params) {
         if (params != nullptr && params->commandQueue != nullptr) {
             if (_commandQueue != params->commandQueue) {
                 _commandQueue = params->commandQueue;

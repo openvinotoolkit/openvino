@@ -23,7 +23,7 @@
 using namespace intel_npu::vm;
 
 std::optional<BufferHandle> intel_npu::vm::extractMemRef(
-        npu_vm_runtime_mem_ref_handle_t handle, BufferManager& bufferManager,
+    MemRef* handle, BufferManager& bufferManager,
         std::unordered_map<BufferHandle, BufferMetadata>& bufferMetadata, Permission permission,
         const FuncParamResType& type, const std::vector<uint16_t>& typeByteSizes) {
     if (!std::holds_alternative<BufferType>(type.type.data)) {
@@ -43,8 +43,7 @@ std::optional<BufferHandle> intel_npu::vm::extractMemRef(
         NPU_VM_LOG_ERROR("Null pointer provided for memref argument");
         return std::nullopt;
     }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-    auto& memRef = *reinterpret_cast<npu_vm_runtime_mem_ref*>(handle);
+    auto& memRef = *handle;
     if (memRef.basePtr == nullptr || memRef.data == nullptr) {
         NPU_VM_LOG_ERROR("Invalid memref argument: basePtr ({}) and data ({}) must not be null", memRef.basePtr,
                          memRef.data);

@@ -8,7 +8,6 @@
 #include "graph.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/options.hpp"
-#include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "weightless_graph.hpp"
 #include "weightless_utils.hpp"
 
@@ -37,15 +36,12 @@ std::shared_ptr<IGraph> Parser::parse(
     const std::optional<BlobType>& blobType) const {
     OV_ITT_TASK_CHAIN(PARSE_BLOB, itt::domains::NPUPlugin, "Parser", "parse");
 
-    const void* data = mainBlob.data();
-    size_t size = mainBlob.get_byte_size();
     if (blobType.has_value() && (blobType.value() == BlobType::BYTECODE)) {
         OPENVINO_ASSERT(
             config.get<ALLOW_BYTECODE>(),
             "The blob declares a payload that runs in-process on the host VM runtime instead of being parsed by the "
             "NPU driver, and NPU_ALLOW_BYTECODE is disabled, so only native NPU device blobs are accepted.");
         _logger.debug("Create graph for dynamic blob, use internal function to get metadata!");
-        NPUVMRuntimeApi::initializeFromBlob(data, size);
         auto dynamicGraph = std::make_shared<DynamicGraph>(_zeroInitStruct, mainBlob, blobType.value());
         dynamicGraph->initialize(config);  // load metadata
         return dynamicGraph;

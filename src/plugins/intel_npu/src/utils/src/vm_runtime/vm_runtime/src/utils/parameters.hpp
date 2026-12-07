@@ -16,33 +16,7 @@
 
 namespace intel_npu::vm {
 
-struct MemRef {
-    enum class DirtyFlag : uint32_t {
-        NONE = 0,
-        BUFFER_PTR = 0x01,
-        OFFSET = 0x02,
-        SIZES = 0x04,
-        STRIDES = 0x08,
-        ALL = 0xFF
-    };
-
-    const void* basePtr = nullptr;
-    const void* data = nullptr;
-    int64_t offset = 0;
-    int64_t dimsCount = 0;
-    std::vector<int64_t> sizes;
-    std::vector<int64_t> strides;
-    uint32_t dirtyFlags = static_cast<uint32_t>(DirtyFlag::NONE);
-
-    explicit MemRef(int64_t dims): dimsCount(dims), sizes(dims, 0), strides(dims, 0) {
-    }
-
-    void resetDirtyBits() {
-        dirtyFlags = static_cast<uint32_t>(DirtyFlag::NONE);
-    }
-};
-
-std::optional<BufferHandle> extractMemRef(npu_vm_runtime_mem_ref_handle_t handle, BufferManager& bufferManager,
+std::optional<BufferHandle> extractMemRef(MemRef* handle, BufferManager& bufferManager,
                                           std::unordered_map<BufferHandle, BufferMetadata>& metadata,
                                           Permission permission, const FuncParamResType& type,
                                           const std::vector<uint16_t>& typeByteSizes);

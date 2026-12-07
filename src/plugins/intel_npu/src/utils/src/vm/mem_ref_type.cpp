@@ -6,7 +6,6 @@
 
 #include <sstream>
 
-#include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/memory_util.hpp"

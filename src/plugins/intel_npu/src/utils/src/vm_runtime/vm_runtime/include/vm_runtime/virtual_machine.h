@@ -7,6 +7,12 @@
 
 #include "vm_runtime/npu_vm_runtime.hpp"
 
+#include <ze_command_queue_npu_ext.h>
+
+namespace intel_npu::vm {
+struct MemRef;
+}
+
 #if defined(__cplusplus)
 #include <cstdint>
 #else
@@ -99,8 +105,43 @@ typedef struct _npu_vm_command_queue_desc {
     uint32_t option_flags;
 } npu_vm_command_queue_desc;
 
+typedef struct _npu_vm_execution_context_params {
+    ze_context_handle_t ctx;
+    ze_device_handle_t device;
+    ze_command_queue_handle_t commandQueue;
+    ze_graph_dditable_ext_t* graphDdiTableExt;
+    ze_command_queue_npu_dditable_ext_t* commandQueueDdiTableExt;
+} npu_vm_execution_context_params;
+
+typedef struct _npu_vm_execute_params_v1 {
+    ze_context_handle_t ctx;
+    ze_device_handle_t device;
+    ze_command_queue_handle_t commandQueue;
+    ze_event_handle_t event;
+    ze_fence_handle_t inferenceFence;
+    ze_graph_dditable_ext_t* graphDdiTableExt;
+    ze_command_list_handle_t* commandLists;
+    uint32_t numCommandLists;
+} npu_vm_execute_params_v1;
+
+typedef struct _npu_vm_execute_params2 {
+    ze_command_queue_handle_t commandQueue;
+    const npu_vm_runtime_config_desc_t* pConfig;
+    intel_npu::vm::MemRef** pInputs;
+    uint32_t numOfInputs;
+    intel_npu::vm::MemRef** pOutputs;
+    uint32_t numOfOutputs;
+} npu_vm_execute_params2;
+
+typedef struct _npu_vm_predict_output_shape_params2 {
+    intel_npu::vm::MemRef** pInputs;
+    uint32_t numOfInputs;
+    intel_npu::vm::MemRef** pOutputs;
+    uint32_t numOfOutputs;
+} npu_vm_predict_output_shape_params2;
+
 typedef struct _npu_vm_module_load_params {
-    npu_vm_runtime_create_execution_context_params_t* create_execution_context_params;
+    npu_vm_execution_context_params* create_execution_context_params;
     /// Stores the number concurrent command lists that can be executed in parallel.
     /// If the value is 1, the runtime will consider that the compiled schedule uses
     /// the max number of tiles
@@ -229,8 +270,6 @@ NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_call_with_results(npu_vm_engin
 /// @return NPU_VM_SUCCESS if the function executed and finalized successfully, or an appropriate error code otherwise
 /// @details The main inference function is expected to have the name 'main' and to have the same number and types of
 /// parameters as specified in the execution parameters (i.e. buffers)
-NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer(npu_vm_engine* engine, npu_vm_runtime_execute_params_t* params);
-
 /// Calls the main inference function with the specified execution parameters
 /// @param engine The engine instance
 /// @param params The execution parameters from the VM Runtime API, including input and output buffer information
@@ -238,7 +277,7 @@ NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer(npu_vm_engine* engine, n
 /// @details The main inference function is expected to have the name 'main' and to have the same number and types of
 /// parameters as specified in the execution parameters (i.e. buffers)
 NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer2(npu_vm_engine* engine,
-                                                         npu_vm_runtime_execute_params2_t* params);
+                                                         npu_vm_execute_params2* params);
 
 /// Calls the output shape prediction function with the specified execution parameters
 /// @param engine The engine instance
@@ -248,19 +287,19 @@ NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL npu_vm_infer2(npu_vm_engine* engine,
 /// @details The output shape prediction function is expected to have the name 'output_shape' and to have the
 /// same number and types of parameters as specified in the output shape prediction execution parameters (i.e. buffers)
 NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL
-npu_vm_predict_output_shape(npu_vm_engine* engine, npu_vm_runtime_predict_output_shape_params_t2* params);
+npu_vm_predict_output_shape(npu_vm_engine* engine, npu_vm_predict_output_shape_params2* params);
 
 /// Returns true if host code execution is required for the given execution parameters
 /// @param params The execution parameters from the VM Runtime API, including input and output buffer information
 /// @return NPU_VM_SUCCESS if the function executed and finalized successfully, or an appropriate error code otherwise
 NPU_VM_EXPORT bool NPU_VM_APICALL npu_vm_host_code_execution_required(npu_vm_engine* engine,
-                                                                      npu_vm_runtime_execute_params2_t* params);
+                                                                      npu_vm_execute_params2* params);
 
 /// Submit recorded command lists
 /// @param engine The engine instance
 /// @return NPU_VM_SUCCESS if the function executed and finalized successfully, or an appropriate error code otherwise
 NPU_VM_EXPORT npu_vm_result NPU_VM_APICALL
-npu_vm_submit_recorded_command_lists(npu_vm_engine* engine, npu_vm_runtime_execute_params2_t* params);
+npu_vm_submit_recorded_command_lists(npu_vm_engine* engine, npu_vm_execute_params2* params);
 
 /// Host synchronizes the engine, blocking until all previously submitted commands have completed execution.
 /// @param engine The engine instance

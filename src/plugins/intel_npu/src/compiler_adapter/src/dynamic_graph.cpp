@@ -44,11 +44,9 @@ void populateRuntimeConfigChain(NpuVMRuntimeConfigChain& configChain, const Conf
 }  // namespace
 
 void DynamicGraph::create_execution_engine(const Config& config) {
-    npu_vm_runtime_blob_desc_t blobDesc;
-    blobDesc.pInput = reinterpret_cast<const uint8_t*>(_blob.value().data());
-    blobDesc.inputSize = _blob.value().get_byte_size();
+    const npu_vm_runtime_blob_desc_t& blobDesc = _blob.value();
 
-    if (npuVMRuntimeGetAPIVersion(&_apiVersion) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+    if (npuVMRuntimeGetAPIVersion(_apiVersion) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
         OPENVINO_THROW("Failed to get VM runtime API version");
     }
     _logger.debug("DynamicGraph: using VM runtime API %u.%u",
@@ -57,7 +55,7 @@ void DynamicGraph::create_execution_engine(const Config& config) {
 
     NpuVMRuntimeConfigChain runtimeConfig;
     populateRuntimeConfigChain(runtimeConfig, config);
-    const auto result = npuVMRuntimeCreate2(&blobDesc, runtimeConfig.head(), &_engine, &_engineProperties);
+    const auto result = npuVMRuntimeCreate2(blobDesc, runtimeConfig.head(), _engine, _engineProperties);
 
     if (result != NPU_VM_RUNTIME_RESULT_SUCCESS) {
         OPENVINO_THROW("Failed to create VM runtime engine");
@@ -74,8 +72,8 @@ void DynamicGraph::prepare_metadata() {
         ze_graph_argument_metadata_t meta = {};
         meta.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_METADATA;
 
-        std::array<int64_t, ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE> upperBound = {};
-        if (npuVMRuntimeGetMetadata(_engine, i, &arg, &meta, upperBound.data()) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+        std::vector<int64_t> upperBound;
+        if (npuVMRuntimeGetMetadata(_engine, i, arg, meta, upperBound) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
             OPENVINO_THROW("Failed to get VM runtime metadata");
         }
         IODescriptor ioDesc = createIODescriptorFromLevelZero(i, arg, meta);
@@ -259,6 +257,10 @@ void DynamicGraph::set_model_priority(const ov::hint::Priority modelPriority) {
 }
 
 void* DynamicGraph::get_handle() const {
+    return nullptr;
+}
+
+std::shared_ptr<void> DynamicGraph::get_shared_handle() const {
     return _engine;
 }
 
@@ -332,13 +334,6 @@ void DynamicGraph::set_last_submitted_id(uint32_t id_index) {
 
 uint32_t DynamicGraph::get_last_submitted_id() const {
     OPENVINO_THROW("Getting last submitted ID is not supported for DynamicGraph");
-}
-
-DynamicGraph::~DynamicGraph() {
-    if (_engine != nullptr) {
-        npuVMRuntimeDestroy(_engine);
-        _engine = nullptr;
-    }
 }
 
 std::optional<bool> DynamicGraph::is_profiling_blob() const {

@@ -7,6 +7,7 @@
 #include "intel_npu/common/network_metadata.hpp"
 #include "intel_npu/utils/vm/mem_ref_type.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_utils.hpp"
+#include "vm_runtime/npu_vm_runtime.hpp"
 #include "zero_pipeline.hpp"
 
 namespace intel_npu {
@@ -21,14 +22,11 @@ struct VMExecutionContext {
     VMExecutionContext& operator=(const VMExecutionContext&) = delete;
     VMExecutionContext(VMExecutionContext&&) = delete;
     VMExecutionContext& operator=(VMExecutionContext&&) = delete;
-    ~VMExecutionContext();
+    ~VMExecutionContext() = default;
 
-    npu_vm_runtime_execution_context_handle_t ensure(npu_vm_runtime_handle_t vmRuntime,
-                                                     ze_context_handle_t ctx,
-                                                     ze_device_handle_t device,
-                                                     ze_command_queue_handle_t commandQueue,
-                                                     ze_graph_dditable_ext_t* graphDdiTableExt,
-                                                     ze_command_queue_npu_dditable_ext_t* queueDdiTableExt);
+        npu_vm_runtime_execution_context_handle_t ensure(
+            const npu_vm_runtime_handle_t& vmRuntime,
+            const npu_vm_runtime_create_execution_context_params_t& params);
     npu_vm_runtime_execution_context_handle_t handle() const {
         return _handle;
     }
@@ -137,9 +135,9 @@ public:
                                                  const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors);
 
 private:
-    void execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
+    void execute_vm_runtime(const npu_vm_runtime_handle_t& vmRuntime,
                             DynamicArguments& args,
-                            ze_command_queue_handle_t commandQueue,
+                            const std::shared_ptr<CommandQueue>& commandQueue,
                             const npu_vm_runtime_config_desc_t* pConfig);
     const npu_vm_runtime_config_desc_t* update_runtime_config(const CommandQueueDesc& previousCommandQueueDesc,
                                                               const CommandQueueDesc& currentCommandQueueDesc);

@@ -12,10 +12,10 @@
 #include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/network_metadata.hpp"
-#include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
 #include "openvino/runtime/so_ptr.hpp"
+#include "vm_runtime/npu_vm_runtime.hpp"
 
 namespace intel_npu {
 class DynamicGraph final : public IGraph {
@@ -27,6 +27,7 @@ public:
     std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const override;
 
     void* get_handle() const override;
+    std::shared_ptr<void> get_shared_handle() const override;
 
     GraphKind get_kind() const override {
         return GraphKind::Dynamic;
@@ -37,7 +38,7 @@ public:
         return std::nullopt;
     }
 
-    ~DynamicGraph() override;
+    ~DynamicGraph() override = default;
 
     const NetworkMetadata& get_metadata() const override;
 
