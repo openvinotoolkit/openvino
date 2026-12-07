@@ -3,6 +3,7 @@
 //
 
 #include "ze_ocl_interop.hpp"
+#include "compute_runtime/ze_intel_gpu.h"
 
 #include <algorithm>
 #include <vector>
@@ -18,6 +19,8 @@ constexpr cl_uint CL_L0_MEM_OBJ_HANDLE = 0x42B3;
 constexpr cl_uint CL_L0_DEVICE_HANDLE = 0x42B4;
 constexpr cl_uint CL_L0_PLATFORM_DRIVER_HANDLE = 0x42B5;
 constexpr cl_uint CL_L0_IMAGE_HANDLE = 0x42B6;
+
+constexpr ze_structure_type_ext_t ZE_IMAGE_ALLOC_PROPS_HANDLE = 0x00030047; // experimental ZE_INTEL_STRUCTURE_TYPE_IMAGE_ALLOCATION_DEVICE_EXP_PROPERTIES
 
 constexpr cl_mem_properties CL_L0_IMAGE_LIST_END_HANDLE = 0;
 
@@ -184,55 +187,29 @@ void* ze_ocl_interop::get_ze_usm(cl_mem ocl_mem) {
 }
 
 ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_t device) {
-    // TODO: Update this function after implementing zeImageGetAllocPropertiesExt in Level Zero API
-    const auto images = get_ze_images(ocl_mem);
-
-    cl_context context = nullptr;
-    cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(context), &context, nullptr);
-    expect_success(error, context, "[GPU] Failed to get OCL context from image");
-
-    size_t devices_size = 0;
-    error = clGetContextInfo(context, CL_CONTEXT_DEVICES, 0, nullptr, &devices_size);
-    OPENVINO_ASSERT(error == CL_SUCCESS && devices_size > 0 && devices_size % sizeof(cl_device_id) == 0,
-                    "[GPU] Failed to query OCL context devices (Error code: ", error, ", size: ", devices_size, ")");
-    std::vector<cl_device_id> context_devices(devices_size / sizeof(cl_device_id));
-    error = clGetContextInfo(context, CL_CONTEXT_DEVICES, devices_size, context_devices.data(), nullptr);
-    OPENVINO_ASSERT(error == CL_SUCCESS, "[GPU] Failed to get OCL context devices (Error code: ", error, ")");
-
-    cl_device_id selected_ocl_device = ze_ocl_interop::get_instance().find_ocl_device(device);
-
-    const auto get_root_device = [](cl_device_id context_device) {
-        cl_device_id parent_device = nullptr;
-        const cl_int query_error = clGetDeviceInfo(context_device,
-                                                   CL_DEVICE_PARENT_DEVICE,
-                                                   sizeof(parent_device),
-                                                   &parent_device,
-                                                   nullptr);
-        OPENVINO_ASSERT(query_error == CL_SUCCESS,
-                        "[GPU] Failed to get OCL parent device (Error code: ", query_error, ")");
-        return parent_device == nullptr ? context_device : parent_device;
-    };
-
-    const auto selected_root = get_root_device(selected_ocl_device);
-    std::vector<cl_device_id> root_devices;
-    size_t selected_image_index = images.size();
-    for (const auto context_device : context_devices) {
-        const auto root_device = get_root_device(context_device);
-        if (std::find(root_devices.begin(), root_devices.end(), root_device) != root_devices.end()) {
-            continue;
+    const auto images = ze_ocl_interop::get_ze_images(ocl_mem);
+    cl_context ocl_context = nullptr;
+    cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(ocl_context), &ocl_context, nullptr);
+    expect_success(error, ocl_context, "[GPU] Failed to get OCL context from image");
+    const auto get_alloc_properties = get_ze_api_instance().zeImageGetAllocPropertiesExt;
+    std::cout << "get alloc properties: " << get_alloc_properties << std::endl;
+    OPENVINO_ASSERT(get_alloc_properties != nullptr,
+                    "[GPU] zeImageGetAllocPropertiesExt is not available in the Level Zero loader");
+    const auto ze_context = ze_ocl_interop::get_ze_context(ocl_context);
+    for (const auto image : images) {
+        struct image_owner_properties {
+            ze_structure_type_ext_t stype = ZE_IMAGE_ALLOC_PROPS_HANDLE;
+            void* pNext = nullptr;
+            ze_device_handle_t hDevice = nullptr;
+        } owner{};
+        ze_image_allocation_ext_properties_t properties{ZE_STRUCTURE_TYPE_IMAGE_ALLOCATION_EXT_PROPERTIES, &owner};
+        const auto result = get_alloc_properties(ze_context, image, &properties);
+        OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && owner.hDevice != nullptr,
+                        "[GPU] Failed to query Level Zero image owner device (Error code: ", result, ")");
+        if (owner.hDevice == device) {
+            return image;
         }
-        if (root_device == selected_root) {
-            selected_image_index = root_devices.size();
-        }
-        root_devices.push_back(root_device);
-    }
-
-    OPENVINO_ASSERT(images.size() == root_devices.size(),
-                    "[GPU] OCL image has ", images.size(), " ZE handles for ", root_devices.size(),
-                    " root devices in its context");
-    OPENVINO_ASSERT(selected_image_index < images.size(),
-                    "[GPU] Selected ZE device is not present in the OCL image context");
-    return images[selected_image_index];
+    OPENVINO_THROW("[GPU] No image handle belongs to the selected ZE device or one of its parent devices");
 }
 
 std::vector<ze_image_handle_t> ze_ocl_interop::get_ze_images(cl_mem ocl_mem) {

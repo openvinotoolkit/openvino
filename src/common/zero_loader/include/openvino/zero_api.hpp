@@ -8,6 +8,7 @@
 #include <level_zero/ze_api.h>
 
 #include <memory>
+#include <iostream>
 
 namespace ov {
 
@@ -108,7 +109,8 @@ namespace ov {
     symbol_statement(zeEventCounterBasedCreate)               \
     symbol_statement(zeCommandQueueSetQosExt)                 \
     symbol_statement(zeCommandQueueGetQosExt)                 \
-    symbol_statement(zeCommandListImmediateAppendCommandListsWithParameters)
+    symbol_statement(zeCommandListImmediateAppendCommandListsWithParameters) \
+    symbol_statement(zeImageGetAllocPropertiesExt)
 // clang-format on
 
 /**
@@ -146,6 +148,7 @@ private:
     inline typename std::invoke_result<decltype(&::symbol), Args...>::type wrapped_##symbol(Args... args) { \
         const auto& ptr = ZeroApi::get_instance();                                                          \
         if (ptr->symbol == nullptr) {                                                                       \
+            std::cout << "error: " << ZE_RESULT_ERROR_UNSUPPORTED_FEATURE << std::endl;                     \
             return ZE_RESULT_ERROR_UNSUPPORTED_FEATURE;                                                     \
         }                                                                                                   \
         return ptr->symbol(std::forward<Args>(args)...);                                                    \
