@@ -131,6 +131,17 @@ private:
     void run(program& p) override;
 };
 
+// in_order only: moves tensor-expanding producers that do not depend on the main data path (e.g. the AdaLN Gather) and the cheap
+// view/eltwise nodes depending only on them to right before their first user, so their (otherwise overlapping) lifetimes get short and
+// the memory pool can reuse their outputs. Keeps the processing order topological.
+class sink_expanding_producers : public base_pass {
+public:
+    sink_expanding_producers() : base_pass("sink_expanding_producers") {}
+
+private:
+    void run(program& p) override;
+};
+
 class mark_shape_of_subgraphs : public base_pass {
     // This optimization pass aggregates nodes into shape_of subgraphs for further optimizations.
     // There are few key requirements to decide if node belongs to shape_of subgraph or not:

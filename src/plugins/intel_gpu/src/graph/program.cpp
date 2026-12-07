@@ -704,6 +704,9 @@ void program::post_optimize_graph(bool is_internal) {
         get_processing_order().calculate_BFS_processing_order();
     }
 
+    // in_order only: schedule tensor-expanding producers that are independent of the main data path right before their first user
+    apply_opt_pass<sink_expanding_producers>();
+
     // F9: after the last PO rewrite, before mark_state_init_subgraphs and the F5 re-freeze below.
     apply_opt_pass<order_runtime_concat_predecessors>();
 

@@ -103,6 +103,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/reorder_inputs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/reorder_transfer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/select_preferred_formats.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/sink_expanding_producers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/skipped_branch_memory_dependencies.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/trim_to_outputs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/graph_optimizer/update_inner_program_io_map.cpp
