@@ -145,7 +145,7 @@ NpuInferStatistics NpuInferProfiling::getNpuInferStatistics() const {
 
     /// if the log isn't full/rolled over yet = skip reporting empty logs
     uint32_t stat_cnt = (_npu_infer_stats_cnt < _npu_infer_log_maxsize) ? _npu_infer_stats_cnt : _npu_infer_log_maxsize;
-    if (stat_cnt != 0 && _loglevel >= ov::log::Level::WARNING) {
+    if (stat_cnt != 0 && _loglevel >= ov::log::Level::DEBUG) {
         /// Populate npuinferstatistics vector
         for (unsigned i = 0; i < stat_cnt; i++) {
             ov::ProfilingInfo info;

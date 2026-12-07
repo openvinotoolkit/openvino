@@ -143,6 +143,12 @@ Note: the current implementation of this property does not estimate or check the
 
 Developers and contributors can find more details on the internal design of an inference request [here](./docs/inference-request.md).
 
+When `ov::enable_profiling` is enabled and `NPU_PROFILING_TYPE` is `INFER`, the plugin logs the average, minimum,
+and maximum Level Zero inference latency in milliseconds with three decimal places at INFO level when an inference
+request is destroyed.
+Set `ov::log::level` to `INFO` or higher to see the report. Statistics are unavailable for dynamic graphs and are
+reset when the inference pipeline is rebuilt.
+
 ## Supported Properties
 
 Properties can be used to query and adjust the behavior of the NPU plugin itself or various parameters that control model compilation and execution.  
