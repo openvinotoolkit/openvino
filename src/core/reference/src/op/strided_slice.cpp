@@ -32,7 +32,7 @@ void strided_slice(const char* arg,
 
     ov::AlignedBuffer slice_out_buffer(shape_size(sp.reshape_in_shape) * elem_type);
     slice(arg,
-          slice_out_buffer.get_ptr<char>(),
+          slice_out_buffer.data_as<char>(),
           arg_shape,
           Coordinate(sp.begins.begin(), sp.begins.end()),
           Coordinate(sp.ends.begin(), sp.ends.end()),
@@ -41,9 +41,9 @@ void strided_slice(const char* arg,
           elem_type);
 
     ov::AlignedBuffer reshape_out_buffer(shape_size(sp.reshape_out_shape) * elem_type);
-    reshape(slice_out_buffer.get_ptr<char>(), reshape_out_buffer.get_ptr<char>(), sp.reshape_in_shape, elem_type);
+    reshape(slice_out_buffer.data_as<char>(), reshape_out_buffer.data_as<char>(), sp.reshape_in_shape, elem_type);
 
-    reverse(reshape_out_buffer.get_ptr<char>(),
+    reverse(reshape_out_buffer.data_as<char>(),
             out,
             sp.reshape_out_shape,
             sp.reshape_out_shape,
