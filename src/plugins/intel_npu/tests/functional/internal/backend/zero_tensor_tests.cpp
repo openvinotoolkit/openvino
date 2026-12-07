@@ -636,6 +636,28 @@ TEST_P(ZeroTensorTestsCheckDataType, IsContinuousDoesNotCrashForDenseTensors) {
     }
 }
 
+TEST_P(ZeroTensorTests, LazyAllocateThenSetPredictedShape) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const Shape initialShape{1, 1, 1, 1};
+    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, initialShape, false, false);
+
+    EXPECT_EQ(initialShape, zero_tensor->get_shape());
+    EXPECT_EQ(nullptr, zero_tensor->data());
+
+    if (init_struct->getMutableCommandListExtVersion() >= ZE_MAKE_VERSION(1, 0)) {
+        const Shape predictedShape{1, 20, 20, 20};
+        zero_tensor->set_shape(predictedShape);
+        EXPECT_EQ(predictedShape, zero_tensor->get_shape());
+        ASSERT_NE(nullptr, zero_tensor->data());
+
+        zero_tensor->allocate_data();
+        ASSERT_NE(nullptr, zero_tensor->data());
+    } else {
+        ASSERT_THROW(zero_tensor->set_shape(Shape{1, 20, 20, 20}), ov::Exception);
+    }
+}
+
 }  // namespace behavior
 }  // namespace test
 }  // namespace ov

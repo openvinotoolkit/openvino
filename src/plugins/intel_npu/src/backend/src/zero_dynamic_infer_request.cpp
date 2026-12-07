@@ -203,7 +203,11 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
         }
     }
 
-    auto tensor = std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput);
+    auto tensor = std::make_shared<ZeroTensor>(_initStructs,
+                                               descriptor.precision,
+                                               allocatedTensorShape,
+                                               isInput,
+                                               isInput || descriptor.relatedDescriptorIndex.has_value() || userTensor != nullptr);
 
     if (isInput) {
         if (get_user_input(index) == nullptr) {
@@ -344,14 +348,7 @@ void ZeroDynamicInferRequest::prepare_outputs() {
 
         bool graphArgsNeedUpdate = false;
 
-        // Ensure the output buffer is allocated (former base prepare_outputs behavior).
-        if (levelZeroTensor->data() == nullptr) {
-            levelZeroTensor->allocate_data();
-            graphArgsNeedUpdate = true;
-        }
-
-        // Resize the output buffer to the predicted shape (former update_tensor behavior). set_shape may
-        // reallocate the buffer, so the single graph-argument refresh below must run after it.
+        // Resize before allocating so plugin-owned outputs are allocated directly at the predicted runtime shape.
         if (reshapeToPredicted && !_metadata.outputs.at(outputIndex).relatedDescriptorIndex.has_value()) {
             const ov::Shape& predictedShape = _predictedShapes[outputIndex];
             if (levelZeroTensor->get_shape() != predictedShape) {
@@ -362,6 +359,12 @@ void ZeroDynamicInferRequest::prepare_outputs() {
                 levelZeroTensor->set_shape(predictedShape);
                 graphArgsNeedUpdate = true;
             }
+        }
+
+        // Ensure the output buffer is allocated after the final runtime shape is known.
+        if (levelZeroTensor->data() == nullptr) {
+            levelZeroTensor->allocate_data();
+            graphArgsNeedUpdate = true;
         }
 
         if (graphArgsNeedUpdate) {

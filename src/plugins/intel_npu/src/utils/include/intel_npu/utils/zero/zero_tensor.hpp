@@ -28,11 +28,13 @@ public:
      * @param type Data type of tensor elements
      * @param shape Tensor shape
      * @param is_input Indicates if the tensor is used as a network input ( true) or output (false)
+     * @param allocate_memory Indicates if the memory should be allocated immediately (true) or lazily (false)
      */
     ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                const ov::element::Type element_type,
                const ov::Shape& shape,
-               const bool is_input);
+               const bool is_input,
+               const bool allocate_memory = true);
 
     /**
      * @brief Creates a ZeroTensor from the given tensor. This constructor will throw if the memory of the given tensor
