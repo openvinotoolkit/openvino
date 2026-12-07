@@ -16,14 +16,16 @@ For transformation unit tests, apply the `ov-transformation-tests` skill and
   ops, test it through that subgraph, not by building the internal op
   directly. This exercises the real fusion, and the TEMPLATE plugin can
   compute the reference from standard ops. Assert that the fused node was
-  created (`CheckNumberOfNodesWithType` / `ov::exec_model_info::LAYER_TYPE`).
+  created (`CheckNumberOfNodesWithType` from `ov_subgraph.hpp`, or
+  `ov::exec_model_info::LAYER_TYPE`).
   Build the internal op directly only when no fusion produces it, for example
   ops created by a frontend or GenAI (PagedAttention). Then the reference
   must be either an op that TEMPLATE can evaluate
   (`src/plugins/template/backend/ops/`) or an explicit `functionRefs` built
   from standard ops.
 - **Mandatory.** Don't run the fusion manually in `SetUp`, and don't add
-  `keep_const_precision` markup in the test to force a pattern. If the plugin
+  markup in the test to force a pattern (`keep_const_precision`,
+  `mark_as_decompression`, or similar rt_info). If the plugin
   doesn't fuse the pattern by itself, the pipeline has a defect (wrong pass
   placement, or earlier passes rewriting the pattern).
 - **Mandatory.** Precommit CI runs CPU functional tests with
@@ -32,12 +34,16 @@ For transformation unit tests, apply the `ov-transformation-tests` skill and
   (e.g. `nightly_`) run only in nightly or manually dispatched runs. If that
   is intentional, the PR must say why. Unit tests (`ov_cpu_unit_tests`) run
   unfiltered.
-- **Mandatory.** New entries in
-  `shared_tests_instances/skip_tests_config.cpp` need a ticket or TODO and a
-  narrow regex. Check that no existing or new regex silently disables the new
-  suite.
-- **Mandatory.** Don't delete an existing regression test to get the PR
-  green. Rename or fix it. If it failed, explain the failure.
+- **Mandatory.** When the diff adds an entry to
+  `shared_tests_instances/skip_tests_config.cpp` that skips a failing test,
+  the entry needs a ticket or TODO comment. Exception: permanent entries for
+  configurations the CPU plugin doesn't support (e.g. dynamic rank), whose
+  comment states that. Fix: add the ticket.
+- **Check.** Skip regexes are narrow, and no existing or new regex silently
+  disables the new suite.
+- **Check.** The PR doesn't delete an existing regression test to get the
+  PR green, unless the feature it tests was removed. Rename or fix it
+  instead. If it failed, ask the author to explain the failure.
 - **Check.** Prefer kernel and executor coverage through functional or
   single-layer tests. Add kernel unit tests only for what a functional test
   can't reach. Don't add exhaustive conversion tests (e.g. all 65536 bf16
@@ -61,34 +67,49 @@ For transformation unit tests, apply the `ov-transformation-tests` skill and
 
 ## Precision coverage
 
-- **Mandatory.** Exercise bf16/f16 through `hint::inference_precision` in
-  the test `configuration` (e.g. `cpu_bf16_plugin_config` from
-  `cpu_test_utils.hpp`). Keep the model and IR precision at f32 or f16.
+- **Mandatory.** When the diff adds a CPU test or a CPU instantiation of
+  a shared test with a bf16/f16 parameter or suite name (i.e. it claims to
+  cover the bf16/f16 path of a node), exercise that path through
+  `hint::inference_precision` in the test `configuration` (e.g.
+  `cpu_bf16_plugin_config` from `cpu_test_utils.hpp`). Building a bf16/f16
+  model without the hint doesn't count. Exception: tests of ops whose
+  subject is the element type itself (e.g. Convert), which need bf16 model
+  tensors. Fix: set the hint from the precision parameter, or drop the
+  bf16/f16 instances.
   `core_configuration` (`shared_tests_instances/core_config.cpp`) runs for
   every CPU functional test that derives from `SubgraphBaseTest`, `custom/`
   tests included. It forces `inference_precision=f32` unless the test sets
   the hint or uses `execution_mode=ACCURACY`. So a test that only builds a
-  bf16 model doesn't cover the production bf16 path. Filter bf16/f16 configs
-  by the requirements of the implementation under test and by the applicable
-  ISA caps (`filterCPUInfo*`). Use `ov::with_cpu_x86_bfloat16()` only for
-  kernels that need native AVX512_BF16. It would skip the software-conversion
-  paths on plain AVX-512 and AVX2_VNNI_2 (see "Which precisions the plugin
-  selects" in [node.md](node.md)).
-- **Check.** By default, `core_configuration` also converts bf16/f16 to f32
-  in the reference model (`convert_precisions`). If a test disables that,
-  uses `ACCURACY` mode, or provides its own reference, check that the
-  reference supports mixed precision cases (e.g. f32 data with a bf16 gain).
-  Otherwise the reference throws and the CPU result is never checked.
+  bf16 model doesn't cover the production bf16 path.
+- **Check.** Build the model as a real IR looks: f32 Parameters, and f32
+  or f16/bf16-compressed weights (f16/bf16 constant plus a decompression
+  `Convert`). The plugin picks the compute precision from the hint. A
+  bf16/f16 model plus the hint tests a less common input form (fully f16
+  IRs exist, e.g. fp16 ONNX models) and misses the f32↔bf16/f16 conversion
+  at the graph boundary.
+- **Check.** Filter bf16/f16 configs by the requirements of the
+  implementation under test and by the applicable ISA caps
+  (`filterCPUInfo*`). `ov::with_cpu_x86_bfloat16()` fits only kernels that
+  need native AVX512_BF16. As a general bf16 filter it skips the
+  software-conversion paths on plain AVX-512 and AVX2_VNNI_2 (see "Which
+  precisions the plugin selects" in [node.md](node.md)).
+- **Check.** By default, `core_configuration` converts bf16/f16 to f32 in
+  the reference model (`convert_precisions`). If a test builds bf16/f16
+  tensors and disables that, uses `ACCURACY` mode, or provides its own
+  reference, check that the reference evaluates them. Otherwise the
+  reference throws and the CPU result is never checked.
 - **Check.** Loosened `abs_threshold` / `rel_threshold` values need a
   justification, should be scoped per precision (bf16/f16 vs f32), and must
   not hide a real accuracy bug.
 - **Check.** For compressed weights, assert that the fused node's weight
   inputs keep the exact compressed type.
+- **Check.** When weights can be f16/bf16-compressed, test them with each
+  hint (e.g. f16 weights with a bf16 hint, bf16 weights with an f16 or f32
+  hint), since the decompression `Convert` then targets a different type
+  than the stored weights.
 - **Check.** `GTEST_SKIP` must not hide a reachable failure, such as a
   configuration that `isSupportedOperation` accepts but `compile_model`
   rejects.
-- **Check.** f32 data with a bf16 hint and similar hint/data mismatches are
-  tested when the node picks a precision from the hint.
 
 ## Shapes and variants
 

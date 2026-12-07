@@ -5,8 +5,7 @@ Applies to `src/plugins/intel_cpu/src/transformations/`
 common passes registered for CPU. Always also apply the
 [transformations reference](../../code-review/references/transformations.md),
 `src/common/transformations/docs/writing_transformations.md`, and the
-`ov-write-transformations` / `ov-transformation-tests` skills. Violations of
-those guides are mandatory findings.
+`ov-write-transformations` / `ov-transformation-tests` skills.
 
 ## Pass placement
 
@@ -39,11 +38,13 @@ those guides are mandatory findings.
   CPU or get a callback, and node support checks belong in that callback
   through the node's `isSupportedOperation`.
 - **Check.** The pass is registered for every architecture and precision it
-  needs, and only those: `CPU_REGISTER_PASS_*`, `CPU_DISABLE_PASS_*`,
-  `CPU_ENABLE_PASS_*`, and `CPU_SET_CALLBACK_*` for `COMMON`, `X64`, `X86`,
-  `ARM`, `ARM64`, `ARM32`, and `RISCV64` (`transformations/defs.hpp`), plus
-  AMX- or bf16-gated blocks. Check each combination where it runs
-  or is skipped.
+  needs, and only those, through the `CPU_REGISTER_PASS_*`,
+  `CPU_DISABLE_PASS_*`, `CPU_ENABLE_PASS_*`, and `CPU_SET_CALLBACK_*` macros
+  in `transformations/defs.hpp`, plus AMX- or bf16-gated blocks. Not every
+  macro exists for every architecture (e.g. RISC-V has only
+  `CPU_SET_CALLBACK_RISCV64`, and ARM32 has only `CPU_REGISTER_PASS_ARM32`),
+  so check `defs.hpp` for the variants that exist. Check each combination
+  where the pass runs or is skipped.
 - **Check.** Fusions that touch FakeQuantize or dequantization subgraphs
   work with LPT both enabled and disabled (`useLpt`), and with the x64 and ARM
   LPT restrictions.
@@ -58,28 +59,33 @@ those guides are mandatory findings.
 
 ## Compressed weights
 
-- **Mandatory.** Follow the established compressed-op flow (FC,
-  GatherMatmul):
+- **Check.** New compressed-weight ops follow the established flow (FC,
+  GatherMatmul, GatedResidual):
   1. fuse the structure on the decompressed weights;
   2. add the op to `benefit_from_decompression` so `KeepConstPrecision`
      marks the constants;
-  3. convert to the compressed form in a common `Convert<Op>ToCompressed`
-     pass (`src/common/transformations/.../op_conversions/`) registered in
+  3. convert to the compressed form in a common `Convert<Op>ToCompressed` pass
+     (`src/common/transformations/.../op_conversions/`) registered in
      `ConvertToCPUSpecificOpset` with the node's support check as callback,
      reusing `CompressedWeightsBlock` and
      `ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights`.
 
   The new op must fit the existing order inside `ConvertToCPUSpecificOpset`
   (compressed conversions, then constant folding, then
-  `MoveReadValueInputsToSubgraph`). `KeepConstPrecision` marking uses the
-  FC supported-types list, so check that the new op's types are covered.
+  `MoveReadValueInputsToSubgraph`).
 
   Don't copy GPU compressed-weight macros, and don't set
-  `keep_const_precision` as a side effect in callbacks.
-- **Mandatory.** Expose the supported compressed weight types through a
+  `keep_const_precision` as a side effect in new callbacks. (The existing
+  GatherCompressed callback in `decompression_handling_manager` does this.
+  It predates the flow and is not a model to copy.)
+- **Mandatory.** When the diff adds a common `Convert<Op>ToCompressed` pass
+  for a CPU node, expose the supported compressed weight types through a
   static node method (e.g. `getSupportedCompressedWeightsTypes()`) and pass
-  them into the common pass as a parameter. Don't repeat the type list in
-  the fusion and the node.
+  them into the pass as a parameter, as FC, GatherMatmul, and GatedResidual
+  do. Fix: replace a type list repeated in the fusion with that parameter.
+- **Check.** `KeepConstPrecision` and `MarkDequantization` use the FC
+  supported-types list for every op. If the new op supports a type that FC
+  doesn't, its constants are not marked.
 - **Check.** `copy_runtime_info` doesn't carry `KeepConstPrecision`, because
   `is_copyable()` is false. Mark the integer constants explicitly.
 - **Check.** Make sure the conversion handles, or explicitly declines, scalar
@@ -90,12 +96,16 @@ those guides are mandatory findings.
 
 ## Matcher correctness in CPU passes
 
-- **Mandatory.** Matcher callbacks must decline, by returning false, any
-  match that the target op's validation would reject. Put the rank, type, and
-  static-dim conditions in the pattern with predicates (`shape_matches`,
-  `rank_more_than`, type predicates), not in the callback. An exception from
+- **Mandatory.** When the diff adds a matcher callback that builds a new op,
+  the callback must decline, by returning false, any match that the new
+  op's validation would reject. An exception from
   `validate_and_infer_types` inside a callback aborts `compile_model` on
-  models that compiled before.
+  models that compiled before. Fix: add the missing rank, type, or
+  static-dim condition, preferably as a pattern predicate.
+- **Check.** Express conditions in the pattern with predicates
+  (`shape_matches`, `rank_more_than`, type predicates) where possible. Use
+  callback checks only for conditions the pattern can't express (e.g. an
+  axis checked against the rank), as `writing_transformations.md` says.
 - **Check.** Calling `get_length()` on a dim bound through `shape_matches`
   can hit a dynamic dim after `SymbolicOptimizations`. Require static dims
   in the pattern, or use `m.get_symbols()`.

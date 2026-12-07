@@ -36,8 +36,10 @@ When the PR adds a new CPU node or op, also check it against the
 `add-cpu-op` is a prototype checklist and is informational only. Don't
 report deviations from it as mandatory findings. Where it conflicts with
 this skill or with [cmake.md](../code-review/references/cmake.md) (for
-example on source lists in `sources.cmake`, ISA checks, how bf16 is tested,
-or test file placement), this skill and `cmake.md` take precedence.
+example on ISA checks, how bf16 is tested, or test file placement), this
+skill and `cmake.md` take precedence. `add-cpu-op` says new files need no
+CMake edits; x64-only node sources still belong in `CPU_PLUGIN_X64_SRCS`
+(see [node.md](references/node.md)).
 
 For a new internal op, also review the core op (`src/core/`), its shape
 inference, and its fusion transformation with the
@@ -67,7 +69,7 @@ query_model / isSupportedOperation
 Build a matrix of **build configuration × host ISA × precision** for every
 kernel:
 
-- builds: default, `ENABLE_AVX512F=OFF`, ARM/RISC-V, `cross_compiled_file`
+- builds: default, ARM/RISC-V, `cross_compiled_file`
   variants;
 - host ISA: SSE4.1, AVX2, AVX2_VNNI(_2), AVX-512, AVX-512 BF16/FP16, AMX;
 - precision: f32, bf16, f16, plus compressed or quantized weights and
@@ -84,10 +86,9 @@ one.
   Verify it against `config.cpp` and `utils/precision_support.cpp` at the
   reviewed revision.
 - Functional test configs force f32 inference precision unless the test sets
-  `inference_precision` or uses `ACCURACY` mode
-  (`shared_tests_instances/core_config.cpp`). They also convert bf16/f16 to
-  f32 in the reference model. A test that builds a bf16 model doesn't
-  exercise the main bf16 path.
+  `inference_precision` or uses `ACCURACY` mode, so a test that builds a
+  bf16 model doesn't exercise the main bf16 path. Details are in "Precision
+  coverage" in [tests.md](references/tests.md).
 - Throughput mode multiplies per-stream resources (scratchpad, caches) by the
   number of streams.
 
@@ -121,6 +122,16 @@ are listed once, in the reference for each component.
 When the PR adds a new abstraction anyway, the PR description should say
 which existing component was considered and why it doesn't fit. If it
 doesn't, ask.
+
+### Leave tooling-enforced style to tooling
+
+clang-format and clang-tidy (`src/plugins/intel_cpu/src/.clang-tidy`) gate
+every PR under `src/plugins/intel_cpu/src/`. Don't report what they catch,
+or what the config disables on purpose (its comments say why). They don't
+run on `src/plugins/intel_cpu/tests/`, so the style rules in
+[tests.md](references/tests.md) apply there. clang-tidy also ignores
+`size_t` narrowing and implicit widening, so the overflow checks in
+[node.md](references/node.md) still apply.
 
 ### Check code comments
 
@@ -191,22 +202,19 @@ Load the references that match the changed behavior:
 | `src/plugins/intel_cpu/tests/` (functional `custom/`, `shared_tests_instances/`, `unit/`), shared tests used by CPU | [Tests](references/tests.md) |
 | `src/plugins/intel_cpu/src/transformations/` (`transformation_pipeline.cpp`, `cpu_opset/`), `graph_optimizer.*`, common passes registered for CPU | [CPU pipeline and graph optimizer](references/pipeline.md), plus [transformations](../code-review/references/transformations.md) and the `ov-write-transformations` / `ov-transformation-tests` skills |
 | `CMakeLists.txt`, `sources.cmake` under the CPU plugin | [CMake](../code-review/references/cmake.md), and the build-variant checks in [Kernels](references/kernels.md) |
+| Other CPU plugin paths (`plugin.cpp`, `config.cpp`, `compiled_model.cpp`, `infer_request.cpp`, `graph.cpp`, `edge.cpp`, `memory_state.cpp`, `weights_cache.cpp`, `cpu_memory.*`, `transformations/snippets/`) | [Plugins](../code-review/references/plugins.md); no CPU-specific guidance |
 
-Not covered yet: plugin, graph, and runtime infrastructure (`plugin.cpp`,
-`config.cpp`, `compiled_model.cpp`, `infer_request.cpp`, `graph.cpp`,
-`edge.cpp`, `memory_state.cpp`, `weights_cache.cpp`, `cpu_memory.*`) and the
-CPU-side Snippets passes (`transformations/snippets/`). For those, apply only
-[Plugins](../code-review/references/plugins.md), and state in the review
-that CPU-specific coverage was not applied.
+The reference files contain two kinds of rules. This narrows the parent
+skill's "Mandatory requirements" to rules a reviewer can apply mechanically:
 
-The reference files contain two kinds of rules:
-
-- **Mandatory** rules are CPU plugin conventions that can be verified from
-  the diff and the surrounding code alone (by reading or grepping), with one
-  prescribed fix. A verified violation is at least a medium finding: cite the
-  rule, state the consequence, and give the prescribed fix. A rule that
-  states an exception doesn't apply when the exception holds. If the PR
-  documents a justified deviation, treat it as a question, not a defect.
+- **Mandatory** rules state a trigger that is visible in the diff, the
+  documented exceptions, and one prescribed fix. Verify them from the diff
+  and the surrounding code alone (by reading or grepping). A verified
+  violation is at least a medium finding: cite the rule, state the
+  consequence, and give the prescribed fix. A rule doesn't apply when one of
+  its exceptions holds. If the PR documents a justified deviation, treat it
+  as a question, not a defect. Existing code that predates a rule is not a
+  finding unless the PR changes it.
 - **Check** items need judgement or measurement. They are investigative
   prompts. If you find no evidence for them, that doesn't make the code
   defective. Rate a finding from a Check by the `code-review` severity rules,
@@ -214,50 +222,26 @@ The reference files contain two kinds of rules:
 
 ## CPU priority checklist (summary)
 
-Use the references for detail. Check at least:
+This list is an index, not a rule set. Apply the rules, their markers, and
+their exceptions as written in the references:
 
-1. **Query-time contract.** Each op, mode, precision, and weight form that
-   `isSupportedOperation` accepts has an implementation on every host it
-   claims. Rejections happen at query time, not by throwing in
-   `initSupportedPrimitiveDescriptors` or `compile_model`.
-2. **Precision vs ISA.** bf16/f16 ports are selected only when an executor
-   can run them on the host, with an f32 fallback otherwise. Compressed weights
-   with f16 or non-native bf16 sources are handled.
-3. **Build vs runtime ISA.** Kernel availability checks the compiled variant
-   (`HAVE_AVX512F` etc.), not only `mayiuse()`. Stubs return a "not
-   available" result instead of throwing, or computing nothing.
-4. **Shape and bounds safety.** The kernels index raw memory without checks,
-   so the node validates every input shape it relies on (ranks, leading dims,
-   cache layouts, page tables) once per inference, before the kernel runs.
-   Check arithmetic for overflow and narrowing (`int32` slot indices,
-   `C*D` products).
-5. **Shape inference and memory binding.** The node has a real
-   `ShapeInferFactory`, not the clone-based fallback that marks ports as
-   data-dependent. Edge memory is bound once. Shape-dependent setup goes in
-   `prepareParams`.
-6. **Scratchpad, threading, caches.** The node uses the shared scratchpad
-   and `CpuParallel` correctly. Thread counts agree with the parallel
-   partitioner. Buffers are sized from actual indexing bounds. Nested
-   parallelism is avoided.
-7. **Kernel quality and performance.** The kernel reuses `load`/`store`
-   emitters, `nodes/kernels/simd`, and `scaled_attn/common.hpp` helpers. It
-   has no hand-rolled conversions or tail loops, no latency-bound single
-   accumulator chains, no huge compile-time unrolling, and no JIT where a
-   simple memory-bound loop or Eltwise fusion is enough.
-8. **Tests.** The tests follow [Tests](references/tests.md): `smoke_` prefix,
-   subgraph-based tests for internal ops that check the fused node, the
-   inference precision set via the config hint, small but targeted shape
-   sets, no forced fusion in `SetUp`, and no deleted regression tests.
-9. **Scope.** Unrelated refactors are split out (e.g. a standalone node's
+1. **Query-time contract and precision vs ISA:** [node.md](references/node.md)
+   "Query-time support contract" and "Precision negotiation".
+2. **Build vs runtime ISA dispatch:** [kernels.md](references/kernels.md)
+   "Build-time vs runtime ISA dispatch".
+3. **Shape inference, input validation, memory binding:**
+   [node.md](references/node.md) "Shape inference", "Input validation at
+   execution", and "Node lifecycle and memory binding".
+4. **Scratchpad, threading, caches, kernel quality:**
+   [kernels.md](references/kernels.md).
+5. **Transformations and compressed weights:**
+   [pipeline.md](references/pipeline.md).
+6. **Tests:** [tests.md](references/tests.md).
+7. **Scope.** Unrelated refactors are split out (e.g. a standalone node's
    precision change, `scaled_attn` edits, or changes to a generic node made
    "for" a new kernel). So are changes to shared infrastructure that affect
    all nodes, unless they are justified and tested.
-10. **Reuse rather than create.** See "Check reuse before accepting new code"
-    above.
-11. **Performance and accuracy impact.** You estimated the impact as described
-    in "Evaluate performance and accuracy impact" above.
-    If it is big, the PR includes before/after performance and accuracy
-    results on the affected ISA and precisions, or the review asks for them.
-12. **Hygiene.** No `ov::serialize` calls or benchmark anecdotes left in code
-    or comments. New or changed comments match the code (see "Check code
-    comments" above).
+8. **Reuse:** "Check reuse before accepting new code" above.
+9. **Performance and accuracy impact:** "Evaluate performance and accuracy
+   impact" above.
+10. **Comments:** "Check code comments" above.
