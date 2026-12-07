@@ -12,6 +12,7 @@
 #include <deque>
 #include <iostream>
 #include <mutex>
+#include <random>
 #include <thread>
 
 #ifdef _WIN32
@@ -285,6 +286,11 @@ struct state::file_source {
             mark_ready(j.ready);
             lock.lock();
         }
+        // Reads that were issued must finish before the slots and the OVERLAPPED structures go away.
+        lock.unlock();
+        for (const auto& pending : in_flight) {
+            complete(pending);
+        }
     }
 };
 
@@ -296,13 +302,15 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     OPENVINO_ASSERT(std::filesystem::is_directory(dir, directory_error), "[GPU] GPU_WEIGHTS_STREAMING_SSD_DIR '", dir, "' is not an existing directory");
     auto file = std::make_shared<state::file_source>();
     static std::atomic<unsigned> counter{0};
-    const std::string path =
-        (std::filesystem::path(dir) / ("ov_gpu_weight_streaming_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(counter++) + ".bin")).string();
+    const std::string path = (std::filesystem::path(dir) / ("ov_gpu_weight_streaming_" + std::to_string(GetCurrentProcessId()) + "_" +
+                                                            std::to_string(counter++) + "_" + std::to_string(std::random_device{}()) + ".bin"))
+                                 .string();
+    // CREATE_NEW: never reuse or follow something that already exists at this path.
     file->handle = CreateFileA(path.c_str(),
                                GENERIC_READ | GENERIC_WRITE,
                                0,
                                nullptr,
-                               CREATE_ALWAYS,
+                               CREATE_NEW,
                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE,
                                nullptr);
     OPENVINO_ASSERT(file->handle != INVALID_HANDLE_VALUE, "[GPU] Weight streaming cannot create ", path, ": error ", GetLastError());
