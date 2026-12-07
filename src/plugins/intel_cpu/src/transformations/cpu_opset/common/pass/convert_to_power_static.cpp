@@ -34,7 +34,9 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/runtime/system_conf.hpp"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "openvino/runtime/system_conf.hpp"
+#endif
 #include "ov_ops/fully_connected.hpp"
 #include "transformations/cpu_opset/common/op/power_static.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"

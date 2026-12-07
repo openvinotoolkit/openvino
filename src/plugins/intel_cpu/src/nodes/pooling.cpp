@@ -45,11 +45,16 @@
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
 #include "openvino/op/util/max_pool_base.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "post_ops.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
 
 // to access and change C pooling primitive desc internal padding field
+
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cpu/x64/cpu_isa_traits.hpp>
+#endif
 
 #if defined(OV_CPU_WITH_ACL)
 #    include <arm_compute/core/CoreTypes.h>
@@ -630,6 +635,14 @@ bool Pooling::canFuse(const NodePtr& node) const {
         })) {
         return false;
     }
+#if defined(OPENVINO_ARCH_X86_64)
+    // On x64 without AVX2, oneDNN falls back to ref_pooling, which applies a fused FakeQuantize twice for average
+    // pooling. Keep FakeQuantize as a separate node below AVX2.
+    if (getAlgorithm() == Algorithm::PoolingAvg &&
+        (!ov::with_cpu_x86_avx2() || !dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2))) {
+        return false;
+    }
+#endif
 #if defined(OV_CPU_WITH_ACL)
     // A pooling that the ACL executor does not support runs on the oneDNN reference pooling.
     // This is the same check that getSupportedDescriptors uses to select the executor.

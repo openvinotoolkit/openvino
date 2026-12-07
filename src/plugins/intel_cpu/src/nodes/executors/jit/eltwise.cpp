@@ -25,7 +25,6 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "utils/general_utils.h"
-#include "utils/precision_support.h"
 
 using namespace dnnl::impl::utils;
 using namespace dnnl::impl::cpu;
@@ -34,6 +33,7 @@ using namespace dnnl::impl::cpu;
 #    include <cpu/x64/cpu_isa_traits.hpp>
 
 #    include "nodes/kernels/x64/jit_uni_eltwise_generic.hpp"
+#    include "utils/precision_support.h"
 using namespace ov::intel_cpu::x64;
 using namespace dnnl::impl::cpu::x64;
 #endif

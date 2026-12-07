@@ -28,7 +28,6 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "utils/arch_macros.h"
 #include "utils/general_utils.h"
-#include "utils/precision_support.h"
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_eltwise.hpp"
@@ -36,6 +35,7 @@
 
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
+#    include "utils/precision_support.h"
 #endif
 
 namespace ov::intel_cpu {
@@ -66,7 +66,7 @@ static bool isI32Comparison(const EltwiseConfig& config) {
                   Algorithm::EltwiseLessEqual);
 }
 
-static bool isI32Clamp(const EltwiseConfig& config) {
+static bool isI32Clamp([[maybe_unused]] const EltwiseConfig& config) {
 #if defined(OPENVINO_ARCH_X86_64)
     return !ov::with_cpu_x86_avx2() && config.attrs.postOps.empty() && config.descs.size() == 2 &&
            config.attrs.data.algo == Algorithm::EltwiseClamp && config.descs.at(ARG_SRC)->getPrecision() == i32 &&
@@ -76,7 +76,7 @@ static bool isI32Clamp(const EltwiseConfig& config) {
 #endif
 }
 
-static bool isI32Arithmetic(const EltwiseConfig& config) {
+static bool isI32Arithmetic([[maybe_unused]] const EltwiseConfig& config) {
 #if defined(OPENVINO_ARCH_X86_64)
     return !hasAvx2Support() && config.attrs.postOps.empty() && config.descs.size() == 3 &&
            config.descs.at(ARG_SRC)->getPrecision() == i32 && config.descs.at(ARG_SRC_1)->getPrecision() == i32 &&
