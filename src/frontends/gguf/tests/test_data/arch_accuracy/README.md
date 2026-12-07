@@ -145,6 +145,14 @@ Use `OV_GGUF_Q4_K_ZP_F16=1` for Q4_K accuracy comparisons. A real checkpoint run
 F32 inference by default; `OV_GGUF_ACCURACY_DEVICE=GPU` compiles it on that device with the
 device's default inference precision and records the device in the XML report.
 
+`OV_GGUF_ACCURACY_DEVICE=GPU` runs this replay with GPU F16 inference; the default
+remains CPU F32. File loading preserves quantized blocks; the device chooses the execution
+representation on its private compile model. The original
+first-prediction/90%-agreement gates remain unchanged. XML properties record raw Constant
+bytes, consumer counts, and executed GGUF FC/Gather implementations by weight type.
+These implementation counts do not distinguish native decode from transcode prefill;
+stage-level dispatch is covered separately by the GPU unit tests.
+
 The `qwen35-mtp.npz` fixture contains a hybrid target plus one full-attention NextN
 block with a distinct draft head. `mtp_oracle.cpp` runs the same three cached token
 batches through a target context and an MTP context (nonzero external hidden

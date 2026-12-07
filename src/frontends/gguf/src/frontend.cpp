@@ -23,6 +23,7 @@
 #include "openvino/frontend/gguf/extension/genai.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/frontend/manager.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/util/file_util.hpp"
 #include "translate_session.hpp"
 
@@ -79,7 +80,10 @@ bool has_gguf_magic(const std::filesystem::path& path) {
 }
 
 std::optional<std::vector<std::filesystem::path>> model_paths(const std::vector<ov::Any>& variants) {
-    auto size = variants.size() - (variants.back().is<bool>() ? 1 : 0);
+    auto size = variants.size();
+    while (size > 0 && (variants[size - 1].is<bool>() || variants[size - 1].is<ov::AnyMap>())) {
+        --size;
+    }
     if (size && variants[size - 1].is<LoadOptions>())
         --size;
     if (!size)
@@ -197,7 +201,9 @@ InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const 
     FRONT_END_GENERAL_CHECK(!variants.empty(),
                             "GGUF Frontend requires at least one parameter in model representation.");
 
-    auto options_index = variants.size() - (variants.back().is<bool>() ? 1 : 0);
+    auto options_index = variants.size();
+    while (options_index && (variants[options_index - 1].is<bool>() || variants[options_index - 1].is<ov::AnyMap>()))
+        --options_index;
     LoadOptions options;
     if (options_index && variants[options_index - 1].is<LoadOptions>())
         options = variants[options_index - 1].as<LoadOptions>();
@@ -219,6 +225,16 @@ InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& variants) const 
                                     ov::util::path_to_string(path));
         }
         const auto discover = paths->size() == 1 && ov::frontend::get_path_from_any(variants.front()).has_value();
+        bool has_properties = false;
+        for (const auto& variant : variants) {
+            if (!variant.is<ov::AnyMap>()) {
+                continue;
+            }
+            FRONT_END_GENERAL_CHECK(!has_properties, "GGUF loading accepts only one property map");
+            has_properties = true;
+            const auto& properties = variant.as<ov::AnyMap>();
+            FRONT_END_GENERAL_CHECK(properties.empty(), "Unsupported GGUF loading property: ", properties.begin()->first);
+        }
         const auto builder = discover ? load_gguf_builder(paths->front(), m_impl->arch_registry)
                                       : load_gguf_builder(*paths, m_impl->arch_registry);
         return std::make_shared<InputModel>(builder, m_extensions, options.include_mtp_draft ? "mtp" : "");

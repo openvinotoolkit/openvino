@@ -36,7 +36,6 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/pass/materialize_weights.cpp"
     "${FE_SRC_DIR}/tokenizer_metadata.cpp"
     "${FE_SRC_DIR}/quant/gguf.cpp"
-    "${FE_SRC_DIR}/quant/gguf_quants.cpp"
     "${FE_SRC_DIR}/quant/weights.cpp"
     "${FE_SRC_DIR}/builder/gguf_builder.cpp"
     "${FE_SRC_DIR}/builder/gguf_builder_decoder.cpp"
@@ -166,6 +165,22 @@ ov_add_test_target(
     LABELS
         OV UNIT GGUF_FE
 )
+
+if(TARGET openvino_ir_frontend)
+    add_dependencies(${TARGET_NAME} openvino_ir_frontend)
+endif()
+
+if(ENABLE_INTEL_GPU AND GPU_RT_TYPE STREQUAL "OCL")
+    if(ENABLE_ONEDNN_FOR_GPU)
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_NATIVE_TESTS=1)
+    else()
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_RAW_OCL_TESTS=1)
+    endif()
+    add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)
+elseif(ENABLE_INTEL_GPU AND GPU_RT_TYPE STREQUAL "ZE")
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_ZE_FALLBACK_TESTS=1)
+    add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)
+endif()
 
 # Install the reference data next to the test binary (found via getExecutableDirectory()):
 # *.npy op/dequant references, plus the per-architecture fixture manifest.

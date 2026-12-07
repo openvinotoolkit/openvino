@@ -8,20 +8,77 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <iostream>
+#include <mutex>
 #include <memory>
 #include <numeric>
 #include <sstream>
 #include <utility>
 
-#include "gguf.hpp"
+#include "transformations/utils/gguf_quants.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
-#include "weights.hpp"
+#include "transformations/utils/gguf_weights.hpp"
 
 namespace ov::frontend::gguf {
 
 using namespace std;
+
+void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
+    static std::once_flag requant_once;
+    static std::once_flag zero_point_once;
+    static std::once_flag q5_k_zero_point_once;
+    static std::once_flag q5_k_symmetric_once;
+    static std::once_flag expert_q8_0_once;
+    switch (kind) {
+    case LossyWeightApproximation::EXPERT_Q8_0_REQUANT:
+        std::call_once(expert_q8_0_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q6_K / Q5_1 MoE expert weights are faithfully decoded and "
+                         "requantized to symmetric int8 with one f16 scale per 32 weights, the grouping GPU expert "
+                         "matmuls require. This adds quantization error, so results may differ slightly from the "
+                         "original GGUF weights. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q8_0_C_REQUANT:
+        std::call_once(requant_once, [] {
+            std::cerr << "[GGUF] accuracy notice: the token embedding / output / Q6_K / Q5_K weights are "
+                         "requantized channel-wise to Q8_0_C (one int8 scale per row). This is lossy, so results "
+                         "may differ slightly from the original GGUF weights. It reproduces the llama.cpp "
+                         "ggml-openvino backend's weight pipeline. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q4_REQUANT:
+        std::call_once(zero_point_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q4_K / Q4_1 weights are faithfully decoded and requantized "
+                         "group-wise to OpenVINO u4. This adds a small quantization error, so results may differ "
+                         "slightly from the original GGUF weights. The integer zero-point keeps decompression "
+                         "foldable into a compressed FullyConnected operation. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q5_K_SYMMETRIC_REQUANT:
+        std::call_once(q5_k_symmetric_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q5_K matrix weights are faithfully decoded and requantized "
+                         "to symmetric int8 with one f16 scale per 32 weights and no zero point. This adds "
+                         "quantization error, so results may differ from the original GGUF weights. "
+                         "Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q5_K_REQUANT:
+        std::call_once(q5_k_zero_point_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q5_K weights are faithfully decoded and requantized group-wise "
+                         "to OpenVINO u8. This adds a small quantization error, so results may differ slightly "
+                         "from the original GGUF weights. The integer zero-point keeps decompression foldable "
+                         "into a compressed FullyConnected operation. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    }
+}
 
 // K-quant 256-element super-block byte sizes (ggml layout), used by fill_* / dequant_row_* / requant.
 static constexpr uint64_t kQ4K_BLOCK_BYTES = 2 + 2 + 12 + 128;       // d + dmin + 12 scales + 128 ql
@@ -29,11 +86,7 @@ static constexpr uint64_t kQ5K_BLOCK_BYTES = 2 + 2 + 12 + 32 + 128;  // Q4_K + 3
 static constexpr uint64_t kQ6K_BLOCK_BYTES = 128 + 64 + 16 + 2;      // ql + qh + 16 scales + d
 
 // Round a fractional zero-point to u8, clamping to avoid a modulo-256 wrap when min/scale > 255.
-static inline uint8_t quantize_zp_u8(float zpval) {
-    OPENVINO_ASSERT(std::isfinite(zpval), "[GGUF] cannot quantize a non-finite zero-point");
-    long r = std::lround(zpval);
-    return static_cast<uint8_t>(std::clamp(r, 0L, 255L));
-}
+using ov::util::quantize_gguf_zp_u8;
 
 // A block's zero-point in quantized units: its affine offset divided by its scale. A zero scale
 // means every value in the block is the same, so any zero-point reconstructs it.
@@ -42,15 +95,7 @@ static inline float zp_from_offset(float offset, float scale) {
 }
 
 // 6-bit packed sub-scale/min extraction for K-quants (Q4_K/Q5_K 12-byte scale block).
-static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
-    if (j < 4) {
-        *d = q[j] & 63;
-        *m = q[j + 4] & 63;
-    } else {
-        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-        *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
-    }
-}
+using ov::util::get_gguf_k_scale_min;
 
 // Writes per-block zero-points in whichever representation the destination tensor selected:
 //   - u8  -> INTEGER zp: keeps the dequant in the low-precision form the CPU plugin fuses into
@@ -74,7 +119,7 @@ public:
 
     void store(size_t idx, float zpval) const {
         if (m_integer) {
-            m_u8[idx] = quantize_zp_u8(zpval);
+            m_u8[idx] = quantize_gguf_zp_u8(zpval);
         } else {
             m_f16[idx] = ov::float16(zpval);
         }
@@ -121,20 +166,6 @@ void quantize_row_q8_0_c(const float* x, size_t cols, int8_t* out_weights, ov::f
     }
 }
 
-void unpack_32_4(const uint8_t* data, uint8_t* dst) {
-    std::fill_n(dst, 16, 0);
-    for (int j = 0; j < 16; ++j) {
-        uint8_t x = (data[j] & 0x0F);
-        uint8_t y = (data[j] >> 4);
-        if (j % 2 != 0) {
-            x <<= 4;
-            y <<= 4;
-        }
-        dst[j / 2] |= x;
-        dst[8 + j / 2] |= y;  // Last 16 weights are in the higher bits
-    }
-}
-
 // Q5_0/Q5_1 block body: |32-bit qh|16 bytes ql (32x4bit low)|. weight = lo | (hi << 4) in
 // [0..31]; `bias` centers it (-16 for Q5_0's symmetric layout, 0 for Q5_1's raw asymmetric one).
 static inline void unpack_q5_block(const uint8_t* qh_ql, int8_t* dst, int bias) {
@@ -161,95 +192,7 @@ static void requantize_group_u4(const uint8_t* source_q,
                                 ov::float16& out_scale,
                                 uint8_t& out_zp,
                                 uint8_t* out_packed) {
-    float values[32];
-    float min_value = 0.0f;
-    float max_value = 0.0f;
-    for (int k = 0; k < 32; ++k) {
-        values[k] = sc * static_cast<float>(source_q[k]) - offset;
-        min_value = std::min(min_value, values[k]);
-        max_value = std::max(max_value, values[k]);
-    }
-
-    struct Error {
-        double squared;
-        float max_abs;
-    };
-    const auto measure = [&](float runtime_scale, uint8_t zp, const uint8_t* quantized) {
-        Error error{0.0, 0.0f};
-        for (int k = 0; k < 32; ++k) {
-            const float diff = values[k] - runtime_scale * (static_cast<int>(quantized[k]) - zp);
-            error.squared += static_cast<double>(diff) * diff;
-            error.max_abs = std::max(error.max_abs, std::fabs(diff));
-        }
-        return error;
-    };
-
-    // Start from the previous compressed-FC representation. Requantization must not
-    // regress either its total error or its worst reconstructed value.
-    uint8_t best_q[32];
-    std::copy_n(source_q, 32, best_q);
-    ov::float16 best_scale(sc);
-    uint8_t best_zp = quantize_zp_u8(zp_from_offset(offset, sc));
-    Error best_error = measure(static_cast<float>(best_scale), best_zp, best_q);
-    const float fallback_max_error = best_error.max_abs;
-
-    float initial_scale = (max_value - min_value) / 15.0f;
-    if (std::fabs(initial_scale) < std::numeric_limits<float>::epsilon()) {
-        initial_scale = std::numeric_limits<float>::epsilon();
-    }
-    const auto rounded_zp = static_cast<long>(std::nearbyint(-min_value / initial_scale));
-    const uint8_t zp = static_cast<uint8_t>(std::clamp(rounded_zp, 0L, 15L));
-
-    const auto evaluate = [&](float scale_candidate, uint8_t* quantized) {
-        const ov::float16 scale_f16(scale_candidate);
-        const float runtime_scale = static_cast<float>(scale_f16);
-        if (!(runtime_scale > 0.0f) || !std::isfinite(runtime_scale)) {
-            return std::make_pair(
-                scale_f16,
-                Error{std::numeric_limits<double>::infinity(), std::numeric_limits<float>::infinity()});
-        }
-        for (int k = 0; k < 32; ++k) {
-            const long rounded = static_cast<long>(std::nearbyint(values[k] / runtime_scale)) + zp;
-            quantized[k] = static_cast<uint8_t>(std::clamp(rounded, 0L, 15L));
-        }
-        return std::make_pair(scale_f16, measure(runtime_scale, zp, quantized));
-    };
-
-    const auto accept = [&](const std::pair<ov::float16, Error>& candidate, const uint8_t* candidate_q) {
-        const auto& [scale, error] = candidate;
-        if (error.squared < best_error.squared && error.max_abs <= fallback_max_error) {
-            best_scale = scale;
-            best_zp = zp;
-            best_error = error;
-            std::copy_n(candidate_q, 32, best_q);
-        }
-    };
-
-    uint8_t candidate_q[32];
-    auto candidate = evaluate(initial_scale, candidate_q);
-    accept(candidate, candidate_q);
-
-    // With the min/max assignments fixed, this is the least-squares optimal scale for
-    // x ~= scale * (q-zp). Requantize once more with it and retain it only if the actual
-    // f16-scale reconstruction improves both criteria versus the retained representation.
-    double numerator = 0.0;
-    double denominator = 0.0;
-    for (int k = 0; k < 32; ++k) {
-        const int centered = static_cast<int>(candidate_q[k]) - zp;
-        numerator += static_cast<double>(values[k]) * centered;
-        denominator += static_cast<double>(centered) * centered;
-    }
-    if (denominator != 0.0) {
-        candidate = evaluate(static_cast<float>(numerator / denominator), candidate_q);
-        accept(candidate, candidate_q);
-    }
-
-    out_scale = best_scale;
-    out_zp = best_zp;
-    std::fill_n(out_packed, 16, 0);
-    for (int k = 0; k < 32; ++k) {
-        out_packed[k / 2] |= static_cast<uint8_t>(best_q[k] << (4 * (k % 2)));
-    }
+    ov::util::requantize_gguf_group_u4(source_q, sc, offset, out_scale, out_zp, out_packed);
 }
 
 // Q4_1 asymmetric: block = |f16 scale|f16 min|32x4bit weights|.
@@ -258,52 +201,18 @@ static void requantize_group_u4(const uint8_t* source_q,
 // block is requantized to a new u4 grid with an integer zero-point, like Q4_K. Unlike Q4_K, a
 // Q4_1 block need not contain zero, and a one-sided block then gets a coarser grid that does.
 void fill_q4_1(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr, ov::Tensor& zp_arr) {
-    const uint64_t bytes_per_block = 20;  // 2 bytes scale, 2 bytes min, 32x0.5 byte weights
-    auto data = static_cast<const uint8_t*>(tensor.weights_data);
-    auto weights = static_cast<uint8_t*>(weights_arr.data());
-    auto scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
-    const ZeroPointWriter zp(zp_arr);
-    if (zp.is_integer()) {
-        notify_lossy_weight_approximation(LossyWeightApproximation::Q4_REQUANT);
+    if (zp_arr.get_element_type() != ov::element::u8) {
+        ov::util::unpack_gguf_q4_1_fractional(tensor.weights_data, tensor.bsize, weights_arr, scales_arr, zp_arr);
+        return;
     }
-    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-        const uint8_t* block = data + i * bytes_per_block;
-        const float sc = static_cast<float>(ov::float16::from_bits(*((uint16_t*)block)));
-        const float mn = static_cast<float>(ov::float16::from_bits(*((uint16_t*)(block + 2))));
-        if (!zp.is_integer()) {
-            scales[i] = ov::float16(sc);
-            zp.store(i, zp_from_offset(-mn, sc));
-            unpack_32_4(block + 4, weights + i * 16);
-            return;
-        }
-        OPENVINO_ASSERT(std::isfinite(sc) && std::isfinite(mn),
-                        "[GGUF] Q4_1 block ",
-                        i,
-                        " has non-finite scale metadata");
-        uint8_t source_q[32];
-        for (int k = 0; k < 16; ++k) {
-            source_q[k] = block[4 + k] & 0x0F;
-            source_q[k + 16] = block[4 + k] >> 4;
-        }
-        uint8_t zp_value = 0;
-        requantize_group_u4(source_q, sc, -mn, scales[i], zp_value, weights + i * 16);
-        zp.store_integer(i, zp_value);
-    });
+    notify_lossy_weight_approximation(LossyWeightApproximation::Q4_REQUANT);
+    ov::util::unpack_gguf_q4_1_integer(tensor.weights_data, tensor.bsize, weights_arr, scales_arr, zp_arr);
 }
 
 // Q8_0 symmetric: block = |f16 scale|32x i8 weights|. Weights are stored as i8 on disk.
 // No zero-point. Output: i8 weights (direct copy) + f16 scales.
 void fill_q8_0(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
-    const uint64_t weights_per_block = 32;
-    const uint64_t bytes_per_block = 34;  // 2 bytes scale, 32x1 byte weights (i8)
-    auto data = static_cast<const uint8_t*>(tensor.weights_data);
-    auto weights = static_cast<int8_t*>(weights_arr.data());
-    auto scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
-    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-        const uint8_t* block_data = data + i * bytes_per_block;
-        scales[i] = ov::float16::from_bits(*(uint16_t*)block_data);
-        std::memcpy(weights + i * weights_per_block, block_data + 2, weights_per_block);
-    });
+    ov::util::unpack_gguf_q8_0(tensor.weights_data, tensor.bsize, weights_arr, scales_arr);
 }
 
 void fill_q8_1(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
@@ -369,52 +278,10 @@ void unpack_256_4(const uint8_t* data, uint8_t* dst) {
 // With a u8 zp, faithfully decode one 32-value group to f32 and requantize it to a NEW u4 grid
 // (see requantize_group_u4). Only 32 f32 values are live per worker.
 void fill_q4_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr, ov::Tensor& zp_arr) {
-    const uint64_t bytes_per_block = kQ4K_BLOCK_BYTES;
-    const uint64_t n_super_block = tensor.bsize / bytes_per_block;
-    auto data = static_cast<const uint8_t*>(tensor.weights_data);
-    auto weights = static_cast<uint8_t*>(weights_arr.data());
-    auto scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
-    const ZeroPointWriter zp_out(zp_arr);
-    if (zp_out.is_integer()) {
-        // An integer zero-point means this tensor is being requantized onto a new u4 grid below.
+    if (zp_arr.get_element_type() == ov::element::u8) {
         notify_lossy_weight_approximation(LossyWeightApproximation::Q4_REQUANT);
     }
-
-    ov::parallel_for(n_super_block, [&](size_t i) {
-        const uint8_t* block_data = data + i * bytes_per_block;
-        const float d = static_cast<float>(ov::float16::from_bits(*((uint16_t*)block_data)));
-        const float dmin = static_cast<float>(ov::float16::from_bits(*((uint16_t*)block_data + 1)));
-        OPENVINO_ASSERT(std::isfinite(d) && std::isfinite(dmin),
-                        "[GGUF] Q4_K block ",
-                        i,
-                        " has non-finite scale metadata");
-        const uint8_t* qs1 = block_data + 4;
-
-        for (int j = 0; j < 8; ++j) {
-            // 8 sub-blocks: 6-bit scale and 6-bit min packed in 12 bytes.
-            uint8_t sc_raw, m_raw;
-            get_scale_min_k4(j, qs1, &sc_raw, &m_raw);
-            const float sc = d * sc_raw;
-            const float mn = dmin * m_raw;
-            if (!zp_out.is_integer()) {
-                scales[i * 8 + j] = ov::float16(sc);
-                zp_out.store(i * 8 + j, zp_from_offset(mn, sc));
-                continue;
-            }
-
-            uint8_t source_q[32];
-            const uint8_t* source = block_data + 16 + (j / 2) * 32;
-            for (int k = 0; k < 32; ++k) {
-                source_q[k] = (j % 2 == 0) ? (source[k] & 0x0F) : (source[k] >> 4);
-            }
-            uint8_t zp_value = 0;
-            requantize_group_u4(source_q, sc, mn, scales[i * 8 + j], zp_value, weights + i * 128 + j * 16);
-            zp_out.store_integer(i * 8 + j, zp_value);
-        }
-        if (!zp_out.is_integer()) {
-            unpack_256_4(block_data + 16, weights + i * 128);
-        }
-    });
+    ov::util::unpack_gguf_q4_k(tensor.weights_data, tensor.bsize, weights_arr, scales_arr, zp_arr);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -432,31 +299,29 @@ static void dequant_row_q45_k_f32(const uint8_t* row, size_t cols, float* y) {
     constexpr uint64_t bpb = HAS_QH ? kQ5K_BLOCK_BYTES : kQ4K_BLOCK_BYTES;
     for (size_t b = 0; b < cols / 256; ++b, y += 256) {
         const uint8_t* blk = row + b * bpb;
+        if constexpr (HAS_QH) {
+            ov::util::dequantize_gguf_q5_k_block(blk, y);
+            continue;
+        }
         const float d = static_cast<float>(ov::float16::from_bits(*((const uint16_t*)blk)));
         const float dmin = static_cast<float>(ov::float16::from_bits(*((const uint16_t*)blk + 1)));
         const uint8_t* sc = blk + 4;
-        const uint8_t* qh = blk + 16;
-        const uint8_t* ql = HAS_QH ? blk + 48 : blk + 16;
+        const uint8_t* ql = blk + 16;
         int is = 0;
-        uint8_t u1 = 1, u2 = 2;
         float* yy = y;
         for (int j = 0; j < 256; j += 64) {
             uint8_t s1, m1, s2, m2;
-            get_scale_min_k4(is + 0, sc, &s1, &m1);
-            get_scale_min_k4(is + 1, sc, &s2, &m2);
+            get_gguf_k_scale_min(is + 0, sc, &s1, &m1);
+            get_gguf_k_scale_min(is + 1, sc, &s2, &m2);
             const float d1 = d * s1, mn1 = dmin * m1, d2 = d * s2, mn2 = dmin * m2;
             for (int l = 0; l < 32; ++l) {
-                const int hi = (HAS_QH && (qh[l] & u1)) ? 16 : 0;
-                yy[l] = d1 * static_cast<float>((ql[l] & 0xF) + hi) - mn1;
+                yy[l] = d1 * static_cast<float>(ql[l] & 0xF) - mn1;
             }
             for (int l = 0; l < 32; ++l) {
-                const int hi = (HAS_QH && (qh[l] & u2)) ? 16 : 0;
-                yy[32 + l] = d2 * static_cast<float>((ql[l] >> 4) + hi) - mn2;
+                yy[32 + l] = d2 * static_cast<float>(ql[l] >> 4) - mn2;
             }
             ql += 32;
             is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
             yy += 64;
         }
     }
@@ -501,27 +366,7 @@ void gguf_fill_q5_k_i8(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor
                         scales.get_element_type() == ov::element::f16 &&
                         scales.get_size() == tensor.num_weights / group_size,
                     "[GGUF] invalid Q5_K symmetric requantization buffers");
-    auto* dst = weights.data<int8_t>();
-    auto* scale_data = scales.data<ov::float16>();
-    ov::parallel_for(tensor.num_weights / 256, [&](size_t block) {
-        std::array<float, 256> values;
-        dequant_row_q45_k_f32<true>(tensor.weights_data + block * kQ5K_BLOCK_BYTES, 256, values.data());
-        for (size_t offset = 0; offset < 256; offset += group_size) {
-            float amax = 0.0f;
-            for (size_t k = offset; k < offset + group_size; ++k) {
-                OPENVINO_ASSERT(std::isfinite(values[k]), "[GGUF] cannot requantize non-finite Q5_K values");
-                amax = std::max(amax, std::fabs(values[k]));
-            }
-            const ov::float16 scale_f16(amax / 127.0f);
-            const float scale = static_cast<float>(scale_f16);
-            OPENVINO_ASSERT(std::isfinite(scale), "[GGUF] Q5_K symmetric scale exceeds f16 range");
-            scale_data[(block * 256 + offset) / group_size] = scale_f16;
-            for (size_t k = offset; k < offset + group_size; ++k) {
-                const float code = scale > 0.0f ? std::round(values[k] / scale) : 0.0f;
-                dst[block * 256 + k] = static_cast<int8_t>(std::clamp(code, -127.0f, 127.0f));
-            }
-        }
-    });
+    ov::util::unpack_gguf_q5_k_i8(tensor.weights_data, tensor.bsize, weights, scales);
     if (tensor.num_weights != 0) {
         notify_lossy_weight_approximation(LossyWeightApproximation::Q5_K_SYMMETRIC_REQUANT);
     }
@@ -648,9 +493,9 @@ void fill_q5_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& sc
         uint8_t u1 = 1, u2 = 2;
         for (int j = 0; j < 256; j += 64) {
             uint8_t sc, m;
-            get_scale_min_k4(is + 0, scales_data, &sc, &m);
+            get_gguf_k_scale_min(is + 0, scales_data, &sc, &m);
             const float d1 = d * sc, m1 = dmin * m;
-            get_scale_min_k4(is + 1, scales_data, &sc, &m);
+            get_gguf_k_scale_min(is + 1, scales_data, &sc, &m);
             const float d2 = d * sc, m2 = dmin * m;
             uint8_t q1[32], q2[32];
             for (int l = 0; l < 32; ++l) {
@@ -797,35 +642,7 @@ void fill_q2_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& sc
 // 16 sub-blocks of 16 with i8 scale each. Values in [0..63]; center = 32 → i8 [-32..31].
 // Output: i8 weights (value - 32) + f16 scales. No zero-point.
 void fill_q6_k(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
-    const uint64_t bytes_per_block = kQ6K_BLOCK_BYTES;
-    const uint64_t n_super_block = tensor.bsize / bytes_per_block;
-    auto data = static_cast<const uint8_t*>(tensor.weights_data);
-    auto weights = static_cast<int8_t*>(weights_arr.data());
-    auto scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
-    // Each super-block writes a disjoint 256-element region, so parallelize like the other fill_*
-    // functions (Q6_K is used for the largest tensors -- output/embed -- so the serial loop left
-    // most cores idle on the biggest weight in the model).
-    ov::parallel_for(n_super_block, [&](size_t i) {
-        const uint8_t* block_data = data + i * bytes_per_block;
-        const float d = static_cast<float>(ov::float16::from_bits(*((uint16_t*)block_data + 104)));  // (128+64+16)/2
-        for (size_t j = 0; j < 16; j++) {
-            scales[j + i * 16] = ov::float16(d * static_cast<float>(*((int8_t*)(block_data + 128 + 64 + j))));
-        }
-        const uint8_t* ql = block_data;
-        const uint8_t* qh = block_data + 128;
-        for (int64_t j = 0; j < 32; ++j) {
-            weights[i * 256 + j] = static_cast<int8_t>(((ql[j] & 0xF) | (((qh[j] >> 0) & 3) << 4)) - 32);
-            weights[i * 256 + j + 32] = static_cast<int8_t>(((ql[32 + j] & 0xF) | (((qh[j] >> 2) & 3) << 4)) - 32);
-            weights[i * 256 + j + 64] = static_cast<int8_t>(((ql[j] >> 4) | (((qh[j] >> 4) & 3) << 4)) - 32);
-            weights[i * 256 + j + 96] = static_cast<int8_t>(((ql[32 + j] >> 4) | (((qh[j] >> 6) & 3) << 4)) - 32);
-            weights[i * 256 + j + 128] =
-                static_cast<int8_t>(((ql[64 + j] & 0xF) | (((qh[32 + j] >> 0) & 3) << 4)) - 32);
-            weights[i * 256 + j + 160] =
-                static_cast<int8_t>(((ql[96 + j] & 0xF) | (((qh[32 + j] >> 2) & 3) << 4)) - 32);
-            weights[i * 256 + j + 192] = static_cast<int8_t>(((ql[64 + j] >> 4) | (((qh[32 + j] >> 4) & 3) << 4)) - 32);
-            weights[i * 256 + j + 224] = static_cast<int8_t>(((ql[96 + j] >> 4) | (((qh[32 + j] >> 6) & 3) << 4)) - 32);
-        }
-    });
+    ov::util::unpack_gguf_q6_k(tensor.weights_data, tensor.bsize, weights_arr, scales_arr);
 }
 
 // MXFP4 (gpt-oss): per-32 block = 1-byte E8M0 scale + 16 bytes of 4-bit E2M1 indices.
@@ -875,17 +692,7 @@ void gguf_fill_mxfp4(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& 
 // flip the MSB of every nibble, converting u4 [0..15] to i4 [-8..7] in-place. No bias
 // tensor is produced (zp is exactly -8 * scale = a fixed shift, not per-element).
 static void fill_q4_0(const GgufTensor& tensor, ov::Tensor& weights_arr, ov::Tensor& scales_arr) {
-    const uint64_t bytes_per_block = 18;
-    auto data = static_cast<const uint8_t*>(tensor.weights_data);
-    auto weights = static_cast<uint8_t*>(weights_arr.data());
-    auto scales = scales_arr.data<ov::element_type_traits<ov::element::f16>::value_type>();
-
-    ov::parallel_for(scales_arr.get_size(), [&](size_t i) {
-        scales[i] = ov::float16::from_bits(*((uint16_t*)(data + i * bytes_per_block)));
-        unpack_32_4(data + i * bytes_per_block + 2, weights + i * 16);
-        for (int b = 0; b < 16; ++b)
-            weights[i * 16 + b] ^= 0x88;  // u4→i4: flip MSB of both nibbles per byte
-    });
+    ov::util::unpack_gguf_q4_0(tensor.weights_data, tensor.bsize, weights_arr, scales_arr);
 }
 
 // GGML binary codes are LSB-first; OpenVINO u1 codes are MSB-first.

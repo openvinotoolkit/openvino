@@ -30,6 +30,10 @@ public:
         return m_graph->mtp_draft;
     }
 
+    const std::optional<std::vector<int64_t>>& file_quantized_types() const {
+        return m_graph->file_quantized_types;
+    }
+
     // Per-node accessors (bound to the node this decoder instance was cloned for).
     ov::Any get_attribute(const std::string& name) const override;
     PartialShape get_input_shape(const std::string& name) const override;

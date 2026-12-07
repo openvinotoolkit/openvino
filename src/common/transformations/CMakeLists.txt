@@ -17,6 +17,7 @@ source_group("include" FILES ${PUBLIC_HEADERS})
 
 # Create library
 add_library(${TARGET_NAME}_obj OBJECT ${LIBRARY_SRC} ${PUBLIC_HEADERS})
+ov_set_threading_interface_for(${TARGET_NAME}_obj)
 target_compile_definitions(${TARGET_NAME}_obj PRIVATE IMPLEMENT_OPENVINO_API)
 
 ov_build_target_faster(${TARGET_NAME}_obj

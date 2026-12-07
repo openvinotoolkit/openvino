@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <type_traits>
 
@@ -132,20 +133,32 @@ GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry) {
         if (auto generation_config = extract_generation_config(meta_view); !generation_config.empty())
             graph->model_rt_info.emplace("generation_config", std::move(generation_config));
         graph->architecture = meta_view.architecture();
-        if (graph->mtp_draft)
+        std::set<int64_t> types;
+        for (const auto& entry : weights) {
+            if (type_traits(entry.second.qtype).items_per_block > 1)
+                types.insert(entry.second.qtype);
+        }
+        graph->file_quantized_types.emplace(types.begin(), types.end());
+        if (graph->mtp_draft) {
             graph->mtp_draft->architecture = graph->architecture;
+            graph->mtp_draft->file_quantized_types = graph->file_quantized_types;
+        }
         return graph;
     };
 }
 
 }  // namespace
 
-GraphBuilder load_gguf_builder(const std::filesystem::path& file, const ArchRegistry& registry) {
-    return make_gguf_builder(get_gguf_data(file), registry);
+GraphBuilder load_gguf_builder(const std::filesystem::path& file,
+                              const ArchRegistry& registry,
+                              const GGUFLoadOptions& options) {
+    return make_gguf_builder(get_gguf_data(file, options), registry);
 }
 
-GraphBuilder load_gguf_builder(const std::vector<std::filesystem::path>& files, const ArchRegistry& registry) {
-    return make_gguf_builder(get_gguf_data(files), registry);
+GraphBuilder load_gguf_builder(const std::vector<std::filesystem::path>& files,
+                              const ArchRegistry& registry,
+                              const GGUFLoadOptions& options) {
+    return make_gguf_builder(get_gguf_data(files, options), registry);
 }
 
 }  // namespace ov::frontend::gguf
