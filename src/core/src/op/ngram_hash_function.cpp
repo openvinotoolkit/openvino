@@ -6,6 +6,7 @@
 
 #include <limits>
 
+#include "compare.hpp"
 #include "itt.hpp"
 #include "ngram_hash_function_shape_inference.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -44,8 +45,8 @@ size_t NGramHashFunction::get_num_heads() const {
         int64_t next_heads = 0;
         NODE_VALIDATION_CHECK(this,
                               !ov::util::add_overflow(heads, h, next_heads) &&
-                                  static_cast<uint64_t>(next_heads) <= std::numeric_limits<size_t>::max(),
-                              "sum(heads_per_order) must fit int64 and size_t.");
+                                  ov::cmp::le(next_heads, std::numeric_limits<size_t>::max()),
+                              "sum(heads_per_order) exceeds the supported limit.");
         heads = next_heads;
     }
     return static_cast<size_t>(heads);
