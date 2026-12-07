@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <tuple>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
@@ -143,7 +144,7 @@ protected:
                     int64_t expected = std::lround(values[i] / expected_scale);
                     expected = std::min<int64_t>(127, std::max<int64_t>(-127, expected));
                     // 1 step of slack: the fused kernel's own reductions can flip a tie.
-                    if (std::labs(expected - static_cast<int64_t>(payload[r * row + i])) > 1)
+                    if (std::abs(expected - static_cast<int64_t>(payload[r * row + i])) > 1)
                         mismatched++;
                 }
             }

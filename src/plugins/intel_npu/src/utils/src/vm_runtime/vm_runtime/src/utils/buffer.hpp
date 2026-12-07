@@ -20,12 +20,12 @@ using BufferHandle = uint64_t;
 // Logical budget cap enforced by BufferManager (sum of owned-buffer sizes), not an eager allocation.
 inline constexpr uint64_t DEFAULT_BUFFER_MEMORY_LIMIT_BYTES = uint64_t{1} << 32;  // 4 GiB
 
-enum class NPU_VM_EXPORT Permission : uint8_t {
+enum class Permission : uint8_t {
     Read = 0,
     ReadWrite = 1,
 };
 
-enum class NPU_VM_EXPORT Ownership : uint8_t {
+enum class Ownership : uint8_t {
     Owned = 0,
     Unowned = 1,
 };
