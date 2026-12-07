@@ -71,6 +71,14 @@ std::vector<float> read_all(const memory::ptr& m) {
     return std::vector<float>(p.begin(), p.begin() + m->get_layout().count());
 }
 
+// Reads only the valid elements: a dynamic output buffer can be preallocated larger than the actual shape (shape predictor), so
+// memory->get_layout().count() may exceed the element count of the round and the tail is uninitialised.
+std::vector<float> read_valid(const memory::ptr& m, size_t valid_count) {
+    cldnn::mem_lock<float, mem_lock_type::read> p(m, get_test_stream());
+    const size_t n = std::min(valid_count, m->get_layout().count());
+    return std::vector<float>(p.begin(), p.begin() + n);
+}
+
 memory::ptr fill_f32(engine& eng, const ov::PartialShape& ps, int seed) {
     auto m = eng.allocate_memory(layout{ps, data_types::f32, format::bfyx});
     std::vector<float> v(m->get_layout().count());
@@ -819,7 +827,7 @@ cpu_probe_result cpu_probe_run(engine& eng, const std::function<topology()>& mak
         for (int i = 0; i < rounds; ++i) {
             feed(eng, net, i);
             auto outs = net.execute();
-            r.outs.push_back(read_all(outs.at(out_id).get_memory()));
+            r.outs.push_back(read_valid(outs.at(out_id).get_memory(), net.get_primitive(out_id)->get_output_layout().count()));
             for (auto& row : r.rows) {
                 auto inst = net.get_primitive(row.id);
                 row.runtime_cpu.push_back(inst->get_impl() ? (inst->get_impl()->is_cpu() ? 1 : 0) : -1);
