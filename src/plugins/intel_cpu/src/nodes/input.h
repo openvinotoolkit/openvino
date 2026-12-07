@@ -6,6 +6,7 @@
 
 #include <node.h>
 
+#include <cstdint>
 #include <memory>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <openvino/op/constant.hpp>
@@ -24,23 +25,29 @@ namespace ov::intel_cpu::node {
 
 class Input : public Node {
 public:
+    enum class InPlaceMode : uint8_t {
+        None,          // not in-place
+        MemoryObject,  // in-place, reuse the outer edge's Memory object
+        MemoryBlock,   // in-place, own Memory object per port over the outer edge's memory block
+    };
+
     struct InputConfig {
         MemoryDescPtr desc;
-        bool inPlace;
+        InPlaceMode inPlace = InPlaceMode::None;
     };
 
     struct OutputConfig {
         OutputConfig() = default;
-        OutputConfig(bool useParentMemoryDesc_, bool inPlace_)
+        OutputConfig(bool useParentMemoryDesc_, InPlaceMode inPlace_)
             : useParentMemoryDescForOutput(useParentMemoryDesc_),
               inPlace(inPlace_) {}
 
-        OutputConfig(MemoryDescPtr desc_, bool inPlace_) : desc(std::move(desc_)), inPlace(inPlace_) {}
+        OutputConfig(MemoryDescPtr desc_, InPlaceMode inPlace_) : desc(std::move(desc_)), inPlace(inPlace_) {}
 
         // @todo better to use memory desc with any layout and undefined precision
         MemoryDescPtr desc = nullptr;
         bool useParentMemoryDescForOutput = false;
-        bool inPlace = false;
+        InPlaceMode inPlace = InPlaceMode::None;
     };
 
     Input(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
@@ -100,7 +107,7 @@ private:
     bool isMeanImage = false;
     MemoryDescPtr extMemDesc = nullptr;
     bool m_useParentMemoryDescForOutput = false;
-    bool m_isInPlace = false;
+    InPlaceMode m_inPlaceMode = InPlaceMode::None;
 };
 
 }  // namespace ov::intel_cpu::node
