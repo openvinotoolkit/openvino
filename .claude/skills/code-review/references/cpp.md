@@ -17,6 +17,9 @@ verified violation as a recommendation.
 The rules describe patterns, not specific classes or functions. When a rule refers to "the project's" macro, helper, or
 type, find it by reading the surrounding code and the component guide; do not assume a name.
 
+Generic checks (bounds, lifetime, races, performance, tests, caller contracts) are in the `code-review` priority
+checklist; this guide adds only the C++-specific details.
+
 Most of the core runtime has no clang-tidy configuration, and a nightly Coverity scan (`.github/workflows/coverity.yml`)
 reports what review misses. Treat the analyzer defect classes below as part of the review, not as follow-up work.
 
@@ -38,11 +41,6 @@ to every finding.
    copies at the last use, and references to temporaries or to elements of a container that may grow.
 3. **Every exit path.** Early returns, thrown exceptions, and `continue` or `break` inside loops: does each path release
    resources, keep invariants, and leave members initialized?
-4. **Every value that crosses a boundary.** Sizes, indices, offsets, shapes, and pointers from callers, models, or
-   files: are they validated before use (null, empty, zero, dynamic, overflow, signed/unsigned)?
-5. **Every loop.** Per-iteration allocation, copy, lookup, or lock that could move out of the loop; loop variable types
-   and ranges.
-6. **Tests.** Does a test fail without the change and cover the boundary cases from step 4?
 
 ## Mandatory requirements
 
@@ -81,8 +79,7 @@ to every finding.
 ### Null, bounds, and numeric safety (Coverity NULL_RETURNS, FORWARD_NULL, OVERRUN, INTEGER_OVERFLOW, BAD_SHIFT)
 
 - Results that can be null or empty (lookups, casts, `lock()` of a weak pointer, optional values) are checked before
-  use. Do not check a pointer after dereferencing it. Do not add a null check for a value the caller guarantees; assert
-  the guarantee instead.
+  use. Do not check a pointer after dereferencing it.
 - Indexing with `operator[]` or `data()` is preceded by a size or range check when the index depends on input. Empty
   containers, zero-size tensors or arrays, and scalar shapes are handled before `front()`, `back()`, or `begin()` is
   dereferenced.
@@ -113,17 +110,10 @@ to every finding.
 
 ### Concurrency
 
-- State shared by several requests, streams, or threads is synchronized or read-only after construction.
 - Check lock ordering, locks held while calling user callbacks or virtual functions, and a `std::lock_guard` without a
   name (a temporary that unlocks at once).
 - Lazy initialization uses `std::call_once` or a function-local static, not a hand-written double-checked flag without
   atomics.
-
-### Tests
-
-- A testable bug fix has a test that fails without it and uses the reported input.
-- Cover the boundary cases the change can reach: dynamic and interval dimensions, empty and zero-size inputs, special
-  values (`-1`, min, max, NaN, signed zero), embedded NUL in strings, and the element types the change touches.
 
 ## Recommendations
 
