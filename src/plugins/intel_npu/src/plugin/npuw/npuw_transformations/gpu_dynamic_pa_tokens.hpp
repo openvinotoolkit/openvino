@@ -10,16 +10,8 @@
 
 namespace ov::npuw {
 
-// GPU workaround, to go when the GPU PA op sizes its buffers at execution.
-//
-// A GPU builds a PagedAttention op only with a dynamic token count, as the CB
-// pipeline's model has it. With a fixed one the output of the op is static, so
-// the GPU allocates the internal buffers of the op while it builds the
-// network, and sizes them from the value of max_context_len. That is an input:
-// it has no value before the first infer, and compile_model() throws.
-//
-// Gives the queries, keys and values of every PA op a dynamic token count where
-// they are model inputs, as in the PA blocks NPUW cuts out of a variant, and
+// GPU workaround. Reshapes a PA subgraph assigned to a GPU to dynamic Q/K/V
+// shapes, to maintain the internal shape inference contracts of the GPU, and
 // reshapes the results back, so the ports keep their static shapes. Returns
 // false for a model without such a PA op.
 class GPUDynamicPATokens : public ov::pass::ModelPass {

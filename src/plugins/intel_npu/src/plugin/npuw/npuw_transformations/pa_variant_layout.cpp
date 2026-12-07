@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../llm_compiled_model_utils.hpp"
+#include "../util.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -19,9 +20,9 @@
 
 namespace {
 
-// The target of a Reshape to `shape`, whose one dynamic dimension is the
+// The Constant a Reshape to `shape` takes, whose one dynamic dimension is the
 // token count.
-std::shared_ptr<ov::Node> reshape_target(const ov::PartialShape& shape) {
+std::shared_ptr<ov::Node> reshape_const_for(const ov::PartialShape& shape) {
     std::vector<int64_t> target;
     for (const auto& dim : shape) {
         target.push_back(dim.is_static() ? dim.get_length() : -1);
@@ -34,9 +35,9 @@ std::shared_ptr<ov::Node> reshape_target(const ov::PartialShape& shape) {
 }  // anonymous namespace
 
 bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& model) {
-    // Per-layer embeddings, as Gemma models take them, come as [tokens, 1, layers, size]. The
-    // model has them all dynamic, which the shapes after them inherit, so they are pinned
-    // first, to the layers and size of what reads them.
+    // Gemma models take an embedding per layer for every token, [tokens, 1, layers, embedding size].
+    // The model has these dimensions all dynamic, which the shapes after them inherit, so the
+    // last two are pinned first, to those of what reads the input.
     if (ov::npuw::util::has_input(model, "per_layer_inputs")) {
         const auto param =
             ov::as_type_ptr<ov::op::v0::Parameter>(model->input("per_layer_inputs").get_node_shared_ptr());
@@ -44,7 +45,7 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         const auto shape =
             readers.empty() ? ov::PartialShape::dynamic() : readers.begin()->get_node()->get_output_partial_shape(0);
         OPENVINO_ASSERT(shape.rank() == 4 && shape[2].is_static() && shape[3].is_static(),
-                        "PA: per_layer_inputs are not read as [tokens, 1, layers, size]");
+                        "PA: per_layer_inputs are not read as [tokens, 1, layers, embedding size]");
         param->set_partial_shape(ov::PartialShape{-1, 1, shape[2], shape[3]});
         model->validate_nodes_and_infer_types();
     }
@@ -56,25 +57,25 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
             continue;
         }
         // Queries, keys and values: [tokens, heads * head_size].
-        for (std::size_t i = 0; i < 3; ++i) {
+        for (const auto i : {util::PAInput::Query, util::PAInput::Key, util::PAInput::Value}) {
             token_first.emplace_back(node->input(i), node->get_input_partial_shape(i));
         }
         // The settings a PA op computes from Constants become Constants. A
         // model with sliding window attention has such a window in some layers
         // and a Constant in the others, and the PA blocks must be alike to fold.
-        for (std::size_t i = 3; i < node->get_input_size(); ++i) {
+        for (std::size_t i = util::PAInput::Scale; i < node->get_input_size(); ++i) {
             if (const auto value = ov::util::get_constant_from_source(node->input_value(i))) {
                 node->input(i).replace_source_output(value);
             }
         }
-        // The result returns to the layers through a Reshape to
-        // [tokens, 1, heads, head_size], now to [1, tokens, heads, head_size].
+        // The result returns to the layers through a Reshape. Its target was
+        // [tokens, 1, heads, head_size] and becomes [1, tokens, heads, head_size].
         for (const auto& reader : node->output(0).get_target_inputs()) {
             auto shape = reader.get_node()->get_output_partial_shape(0);
             OPENVINO_ASSERT(ov::is_type<ov::op::v1::Reshape>(reader.get_node()) && shape.size() == 4 && shape[1] == 1,
                             "PA: the PA result is not reshaped to [tokens, 1, heads, head_size]");
             std::swap(shape[0], shape[1]);
-            reader.get_node()->input(1).replace_source_output(reshape_target(shape));
+            reader.get_node()->input(1).replace_source_output(reshape_const_for(shape));
         }
     }
     // The Gather of the sampled rows: [tokens, 1, hidden].
@@ -100,7 +101,6 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         if (std::string(name) == "inputs_embeds") {
             shape.push_back(hidden);
         }
-        param->set_partial_shape(shape);
         for (const auto& unsqueeze : param->output(0).get_target_inputs()) {
             const auto& unsqueezed = unsqueeze.get_node()->get_output_partial_shape(0);
             OPENVINO_ASSERT(unsqueezed.size() == shape.size() && unsqueezed[1] == 1,
@@ -109,6 +109,7 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
                 reader.replace_source_output(param->output(0));
             }
         }
+        param->set_partial_shape(shape);
     }
     // The per-layer embeddings pinned above take their tokens second too.
     if (ov::npuw::util::has_input(model, "per_layer_inputs")) {
@@ -119,7 +120,7 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         param->set_partial_shape(shape);
     }
     for (const auto& [input, shape] : token_first) {
-        const auto target = reshape_target(shape);
+        const auto target = reshape_const_for(shape);
         input.replace_source_output(std::make_shared<ov::op::v1::Reshape>(input.get_source_output(), target, false));
     }
     model->validate_nodes_and_infer_types();

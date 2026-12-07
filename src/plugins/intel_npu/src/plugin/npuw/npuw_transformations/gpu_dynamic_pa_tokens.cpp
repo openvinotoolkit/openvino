@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "../util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -25,8 +26,8 @@ bool ov::npuw::GPUDynamicPATokens::run_on_model(const std::shared_ptr<ov::Model>
         if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
             continue;
         }
-        // Inputs 0, 1 and 2 are the queries, keys and values, [tokens, heads * head_size].
-        for (std::size_t i = 0; i < 3; ++i) {
+        // Queries, keys and values: [tokens, heads * head_size].
+        for (const auto i : {util::PAInput::Query, util::PAInput::Key, util::PAInput::Value}) {
             const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(node->get_input_node_shared_ptr(i));
             if (!param) {
                 continue;

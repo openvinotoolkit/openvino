@@ -144,12 +144,11 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
 }
 
 // The Gather of the sampled rows before the LM head, the one reader of
-// sampled_tokens_indices, or none.
+// sampled_tokens_indices.
 std::shared_ptr<ov::Node> sampled_rows_gather(const std::shared_ptr<ov::Model>& model) {
     const auto readers = model->input("sampled_tokens_indices").get_target_inputs();
-    if (readers.size() != 1 || !ov::is_type<ov::op::v8::Gather>(readers.begin()->get_node())) {
-        return nullptr;
-    }
+    OPENVINO_ASSERT(readers.size() == 1 && ov::is_type<ov::op::v8::Gather>(readers.begin()->get_node()),
+                    "PA: no Gather of the sampled rows before the LM head");
     return readers.begin()->get_node()->shared_from_this();
 }
 
@@ -167,7 +166,7 @@ bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
             first = node;
             continue;
         }
-        for (std::size_t i = 3; i < node->get_input_size(); ++i) {
+        for (std::size_t i = ov::npuw::util::PAInput::Scale; i < node->get_input_size(); ++i) {
             const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(i));
             const auto first_setting = ov::as_type_ptr<ov::op::v0::Constant>(first->get_input_node_shared_ptr(i));
             if ((setting || first_setting) &&
@@ -343,7 +342,6 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
 std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::make_lm_head_model(const std::shared_ptr<ov::Model>& base_model) {
     auto model = base_model->clone();
     const auto gather = sampled_rows_gather(model);
-    OPENVINO_ASSERT(gather, "PA: no Gather of the sampled rows before the LM head");
     auto shape = gather->get_output_partial_shape(0);
     shape[0] = 1;
     auto rows = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0), shape);
