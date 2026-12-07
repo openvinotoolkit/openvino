@@ -58,6 +58,11 @@ public:
     // ordered to match the section headers. Valid only after a successful parseFile() call.
     const std::vector<Span<uint8_t>>& getSections() const;
 
+    /// Looks up an entry of a data section. Valid only after a successful parseFile() call.
+    /// @return The entry, which may be empty (e.g. the shape of a rank-0 tensor), or std::nullopt if it does not exist
+    std::optional<Span<uint8_t>> findDataSectionEntry(SectionType sectionType, size_t entryIndex) const;
+
+    /// Same as findDataSectionEntry, but returns an empty span for an entry that does not exist
     Span<uint8_t> getDataSectionEntry(SectionType sectionType, size_t entryIndex) const;
 
     /// Retrieves a string from the string section given its index, Valid only after a successful parseFile() call.
