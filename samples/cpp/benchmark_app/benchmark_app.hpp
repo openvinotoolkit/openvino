@@ -255,6 +255,11 @@ static const char no_warmup_message[] =
     "Optional. Skip warmup inference. Useful for benchmarking purposes in simulated environments.\n"
     "Otherwise, not recommended.";
 
+static const char weights_streaming_budget_message[] =
+    "Optional. GPU only. Enables weight streaming: device memory for model weights in bytes (e.g. 3000000000) or "
+    "the percentage of streamable weights kept in device memory (e.g. 50%). Weights that do not fit are streamed "
+    "from host memory.";
+
 /// @brief Define flag for showing help message <br>
 DEFINE_bool(h, false, help_message);
 
@@ -389,6 +394,9 @@ DEFINE_string(dump_config, "", dump_config_message);
 /// @brief Skips warmup inference and measures only the first inference
 DEFINE_bool(no_warmup, false, no_warmup_message);
 
+/// @brief Weight streaming budget in bytes or percent
+DEFINE_string(weights_streaming_budget, "", weights_streaming_budget_message);
+
 /**
  * @brief This function show a help message
  */
@@ -435,6 +443,7 @@ static void show_usage() {
     std::cout << "    -nthreads  <integer>          " << infer_num_threads_message << std::endl;
     std::cout << "    -pin  <string>  \"YES\" / \"NO\" " << infer_threads_pinning_message << std::endl;
     std::cout << "    -use_device_mem           " << use_device_mem_message << std::endl;
+    std::cout << "    -weights_streaming_budget <bytes or N%>  " << weights_streaming_budget_message << std::endl;
     std::cout << std::endl;
     std::cout << "Statistics dumping options:" << std::endl;
     std::cout << "    -latency_percentile     " << infer_latency_percentile_message << std::endl;

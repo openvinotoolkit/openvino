@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -146,6 +148,25 @@ public:
         return _is_encrypted;
     }
 
+    // File that holds the stream bytes from `offset` on, when the blob is a file mapping.
+    void set_file(std::filesystem::path path, uint64_t offset) {
+        _file = std::make_shared<const std::filesystem::path>(std::move(path));
+        _file_offset = offset;
+    }
+    const std::shared_ptr<const std::filesystem::path>& get_file() const {
+        return _file;
+    }
+    uint64_t get_file_offset() const {
+        return _file_offset;
+    }
+    // Host constants then only reference the mapped blob; weight streaming reads them from the file.
+    void set_reference_file(bool enable) {
+        _reference_file = enable && _file != nullptr;
+    }
+    bool references_file() const {
+        return _reference_file;
+    }
+
 protected:
     void set_read_limit(size_t limit) {
         _read_limit = limit;
@@ -158,6 +179,9 @@ private:
     const size_t* _tensor_base_ptr;
     bool _is_encrypted;
     size_t _offset;
+    std::shared_ptr<const std::filesystem::path> _file;
+    uint64_t _file_offset = 0;
+    bool _reference_file = false;
 };
 
 class EncryptedBinaryOutputBuffer : public BinaryOutputBuffer {

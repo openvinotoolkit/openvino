@@ -114,6 +114,14 @@ public:
         return m_id;
     }
 
+    std::filesystem::path get_file_path() const override {
+        return m_path;
+    }
+
+    size_t get_file_offset() const noexcept override {
+        return m_file_offset;
+    }
+
     void hint_evict(size_t offset, size_t size) noexcept override;
 
     void hint_prefetch(size_t offset, size_t size) noexcept override;
@@ -139,6 +147,8 @@ private:
     std::byte* m_data{};  //!< pointer exposed to callers
     size_t m_size{};      //!< user-visible byte count
     std::optional<uint64_t> m_id;
+    std::filesystem::path m_path;  //!< empty when mapped from a handle
+    size_t m_file_offset{};
 
     HandleHolder m_handle{};       //!< section object from CreateFileMappingW
     HandleHolder m_file_handle{};  //!< file HANDLE kept open to block DeleteFile (set-by-path only)
@@ -238,6 +248,8 @@ void MapHolder::set(const std::filesystem::path& path, size_t offset, size_t siz
 
     HandleHolder fh_holder{fh};
     setup(fh, offset, size, mode);
+    m_path = path;
+    m_file_offset = offset;
     // Keep the file handle alive so the section object can always resolve page faults
     // back to the original file data, even if the caller deletes or renames the file.
     // FILE_SHARE_DELETE allows std::filesystem::remove() to succeed while the mapping is alive.
@@ -252,6 +264,7 @@ void MapHolder::set_from_handle(FileHandle handle, size_t offset, size_t size) {
     }
     // m_handle keeps the file data accessible after the file handle is closed.
     setup(owned.get(), offset, size, MmapMode::READ);
+    m_file_offset = offset;
 }
 
 namespace {

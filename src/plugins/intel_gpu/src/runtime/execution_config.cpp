@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iostream>
+#include <set>
 
 #include "intel_gpu/op/gated_residual.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
@@ -187,16 +189,25 @@ ExecutionConfig ExecutionConfig::clone() const {
 }
 
 bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
-    // The envelope selector is not part of the existing positional graph codec.
+    // The envelope selector is not part of the existing positional graph codec, and where streamed weights are kept is a
+    // property of the machine that imports the blob.
+    static const std::set<std::string> not_serialized = {ov::intel_gpu::export_hsm_format.name(),
+                                                         ov::intel_gpu::weights_streaming_ssd_dir.name(),
+                                                         ov::intel_gpu::weights_streaming_host_budget.name(),
+                                                         ov::intel_gpu::weights_streaming_ssd_direct.name()};
     auto properties = m_user_properties;
-    properties.erase(ov::intel_gpu::export_hsm_format.name());
-    visitor.on_attribute("m_user_properties", properties);
-    if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
-        properties.insert(*it);
+    ov::AnyMap kept;
+    for (const auto& name : not_serialized) {
+        if (const auto it = properties.find(name); it != properties.end()) {
+            kept.insert(*it);
+            properties.erase(it);
+        }
     }
+    visitor.on_attribute("m_user_properties", properties);
+    properties.insert(kept.begin(), kept.end());
     m_user_properties = std::move(properties);
     for (auto& [name, option] : m_options_map) {
-        if (name != ov::intel_gpu::export_hsm_format.name()) {
+        if (not_serialized.count(name) == 0) {
             visitor.on_attribute(name + "__internal", option);
         }
     }
@@ -435,6 +446,40 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
+
+    // Weight streaming orders its copies with the in-order compute queue.
+    bool weights_streaming = get_weights_streaming_budget() != 0 || get_weights_streaming_budget_percent() < 100;
+    auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue();
+    if (weights_streaming) {
+        std::string reason;
+        if (external_queue &&
+            dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type() != QueueTypes::in_order) {
+            reason = "the external queue is out of order";
+        } else if (get_cache_mode() == ov::CacheMode::OPTIMIZE_SIZE) {
+            // program::save serializes streamed constants only with OPTIMIZE_SPEED.
+            reason = std::string(ov::cache_mode.name()) + " is OPTIMIZE_SIZE";
+        }
+        if (!reason.empty()) {
+            std::cerr << "[GPU] Warning: weight streaming is disabled because " << reason << std::endl;
+            m_weights_streaming_budget = 0;
+            m_weights_streaming_budget_percent = 100;
+            weights_streaming = false;
+        }
+    }
+    if (weights_streaming && external_queue == nullptr) {
+        m_queue_type = QueueTypes::in_order;
+    }
+    // The streaming slots are shared by all executions of the program and are refilled on every pass.
+    if (weights_streaming && get_num_streams() != 1) {
+        std::cerr << "[GPU] Warning: weight streaming supports a single stream, " << ov::num_streams.name() << " is reduced from " << get_num_streams()
+                  << " to 1" << std::endl;
+        m_num_streams = 1;
+    }
+    if (weights_streaming && get_record_replay()) {
+        std::cerr << "[GPU] Warning: weight streaming changes the commands of every pass, " << ov::intel_gpu::record_replay.name() << " is disabled"
+                  << std::endl;
+        m_record_replay = false;
+    }
 
     // Enable dynamic quantization by default, unless accuracy is prioritized.
     // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).

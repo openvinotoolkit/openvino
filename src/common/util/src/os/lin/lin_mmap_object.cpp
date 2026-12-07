@@ -112,6 +112,8 @@ class MapHolder final : public MappedMemory {
     std::byte* m_data = nullptr;
     size_t m_size = 0;
     std::optional<uint64_t> m_id;
+    std::filesystem::path m_path;  // empty when mapped from a descriptor
+    size_t m_file_offset = 0;
     HandleHolder m_handle;
     // Handles shared with hint_prefetch_async()'s caller; joined before unmapping (see ~MapHolder).
     std::mutex m_pending_prefetch_mutex;
@@ -159,12 +161,14 @@ public:
                                      " for mapping. Ensure that file exists and has appropriate permissions.");
         }
         set_from_fd(fd, offset, size, mmap_mode);
+        m_path = path;
         m_id = (mmap_mode == MmapMode::READ_WRITE) ? std::nullopt
                                                    : std::optional<uint64_t>(util::get_id_for_file(path, offset, size));
     }
 
     void set_from_fd(const int fd, const size_t offset, const size_t size, const MmapMode mmap_mode = MmapMode::READ) {
         m_handle = HandleHolder(fd);
+        m_file_offset = offset;
 
         struct stat sb = {};
         if (fstat(fd, &sb) == -1) {
@@ -196,6 +200,14 @@ public:
 
     std::optional<uint64_t> get_id() const noexcept override {
         return m_id;
+    }
+
+    std::filesystem::path get_file_path() const override {
+        return m_path;
+    }
+
+    size_t get_file_offset() const noexcept override {
+        return m_file_offset;
     }
 
     ~MapHolder() {

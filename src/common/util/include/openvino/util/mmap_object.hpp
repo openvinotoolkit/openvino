@@ -58,6 +58,16 @@ public:
     virtual size_t size() const noexcept override = 0;
     const util::MemoryProperties& get_properties() const noexcept override final;
 
+    /** @brief Returns the path of the mapped file, empty when the mapping was created from a handle. */
+    virtual std::filesystem::path get_file_path() const {
+        return {};
+    }
+
+    /** @brief Returns the offset in the mapped file of the first byte of data(). */
+    virtual size_t get_file_offset() const noexcept {
+        return 0;
+    }
+
     virtual void hint_evict(size_t offset, size_t size) noexcept = 0;
     void hint_evict() noexcept override final;
 

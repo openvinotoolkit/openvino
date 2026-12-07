@@ -798,4 +798,17 @@ std::shared_ptr<util::IMemoryHints> get_memory_hints(const ov::Tensor& tensor) {
     return nullptr;
 }
 
+std::optional<TensorFileRegion> get_tensor_file_region(const ov::Tensor& tensor) {
+    const auto owner = get_buffer_owner(get_tensor_impl(tensor)._ptr);
+    if (!owner || !tensor.is_continuous()) {
+        return std::nullopt;
+    }
+    const auto mapping = std::dynamic_pointer_cast<MappedMemory>(owner->get_buffer());
+    if (!mapping || mapping->get_file_path().empty()) {
+        return std::nullopt;
+    }
+    const auto offset = static_cast<uint64_t>(static_cast<const std::byte*>(tensor.data()) - mapping->data());
+    return TensorFileRegion{mapping->get_file_path(), mapping->get_file_offset() + offset};
+}
+
 }  // namespace ov
