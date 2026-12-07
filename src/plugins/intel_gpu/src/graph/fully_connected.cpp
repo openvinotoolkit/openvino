@@ -444,7 +444,7 @@ std::optional<layout> fully_connected_inst::get_fused_peer_2d_layout(const layou
 
 bool fully_connected_inst::can_view_fused_peer_in_2d(const layout& peer, const ov::PartialShape& output_shape) {
     // A single value reads the same with any view, even if its rank differs from the output's
-    const bool is_static_scalar = peer.is_static() && peer.count() == 1;
+    const bool is_static_scalar = peer.is_static() && !peer.data_padding.is_dynamic() && peer.count() == 1;
     return is_static_scalar || get_fused_peer_2d_layout(peer, output_shape).has_value();
 }
 
