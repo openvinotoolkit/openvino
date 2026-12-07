@@ -34,7 +34,6 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/depth_to_space.hpp"
 #include "openvino/runtime/system_conf.hpp"
-#include "openvino/util/pp.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
 

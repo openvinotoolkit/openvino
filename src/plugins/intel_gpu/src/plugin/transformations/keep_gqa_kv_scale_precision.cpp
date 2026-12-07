@@ -7,7 +7,6 @@
 #include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 
 namespace ov::intel_gpu {
 

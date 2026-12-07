@@ -8,7 +8,6 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace ov::frontend::gguf::pass {

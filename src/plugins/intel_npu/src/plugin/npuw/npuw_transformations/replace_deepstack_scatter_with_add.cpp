@@ -19,7 +19,6 @@
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/validate.hpp"
-#include "openvino/util/pp.hpp"
 
 namespace opp = ov::pass::pattern;
 

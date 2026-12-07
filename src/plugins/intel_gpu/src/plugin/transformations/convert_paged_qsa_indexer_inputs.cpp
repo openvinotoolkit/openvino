@@ -12,7 +12,6 @@
 #include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
-#include "openvino/util/pp.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 
 namespace ov::intel_gpu {
