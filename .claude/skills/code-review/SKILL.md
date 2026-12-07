@@ -233,7 +233,6 @@ shared tests and documentation according to the behavior exercised or described.
 
 | Changed paths or behavior | Reference |
 | --- | --- |
-| Any `*.cpp`, `*.hpp`, `*.h`, `*.inl` file | [C++](references/cpp.md), plus the owning-component guidance below |
 | Installed or developer-package headers, exported symbols, interfaces implemented by plugins or extensions, public properties, serialized or cache formats, language-binding APIs, installed CMake package contracts | [Public API review skill](../ov-public-api-review/SKILL.md), plus [Bindings and public APIs](references/bindings.md) to check the language bindings |
 | `src/core/`, `src/inference/` | [Runtime and core](references/runtime.md) |
 | `src/common/transformations/`, `src/common/low_precision_transformations/`, `src/common/offline_transformations/`, `src/common/snippets/`, `src/core/src/pass/`, `src/core/src/pattern/`, `src/core/include/openvino/pass/`, transformation passes and tests under frontends or plugins, `src/bindings/python/tests/test_transformations/` | [Transformations](references/transformations.md), plus owning-component guidance |
@@ -244,10 +243,17 @@ shared tests and documentation according to the behavior exercised or described.
 | `src/bindings/` | [Bindings and public APIs](references/bindings.md) |
 | `.github/workflows/`, `.github/actions/`, `.github/scripts/`, `.github/dockerfiles/`, Smart CI and dependency configuration under `.github/`, dependency manifests and integration changes | [CI, build, and dependencies](references/ci.md) |
 | `cmake/`, `CMakeLists.txt`, `*.cmake`, and `*.cmake.in` at any depth, toolchain files | [CMake and build system](references/cmake.md), plus [CI, build, and dependencies](references/ci.md) for dependency changes |
+| Any `*.cpp`, `*.hpp`, `*.h`, `*.inl` file | [C++](references/cpp.md) after the component rows above; the component guide wins on conflict. Coding conventions: [C++ conventions](../../../docs/dev/coding_style.md#c-conventions) |
 | Any C++ change that matches a known LTO-only issue pattern (for example inserting temporary or moved `std::string` into `std::unordered_set` or `std::unordered_map`), and any new `-Wno-stringop-*` or other warning suppression for LTO builds | [LTO-only issues](../ov-lto-issues/SKILL.md) |
 
 This skill defines the common evidence and reporting contract. Component
 references add domain-specific checks and explicit requirements.
+
+Precedence: a component reference, component documentation, or a `.clang-tidy`
+applying to the changed file overrides the common guides (`references/cpp.md`
+and the generic checks here) where they conflict. Report component-guide
+findings first, then common-guide findings. A violation of `references/cpp.md`
+takes the severity of its consequence, not the at-least-medium floor below.
 
 Distinguish:
 

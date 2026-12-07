@@ -44,10 +44,6 @@ to every finding.
    and ranges.
 6. **Tests.** Does a test fail without the change and cover the boundary cases from step 4?
 
-Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::shared_ptr<`, `std::move`, `std::string
-`, `std::vector<`, `[=]`, `[&]`, `throw`, `new `, `malloc`, `static_cast`, `(int)`, `reinterpret_cast`, `const_cast`,
-`catch`, `mutex`, `static `, `TODO`, `#define`.
-
 ## Mandatory requirements
 
 ### Ownership and lifetime (Coverity RETURN_LOCAL, USE_AFTER_FREE, INVALIDATE_ITERATOR, RESOURCE_LEAK)
