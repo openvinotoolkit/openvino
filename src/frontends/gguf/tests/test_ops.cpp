@@ -31,6 +31,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
@@ -1172,6 +1173,31 @@ TEST(GGUFOps, TopKRejectsUnknownK) {
                            .output("out", ov::element::i32, shape);
         EXPECT_THROW(builder.build(), ov::Exception);
     }
+}
+
+TEST(GGUFOps, TopKGroupedExpertSelectionUsesScoreTypeMask) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_TOP_K")
+                     .input("x", ov::element::f32, {1, 1, 1, 6})
+                     .output("out", ov::element::i32, {1, 1, 1, 3})
+                     .attr<int>("expert_groups", 3)
+                     .attr<int>("expert_groups_used", 2)
+                     .build();
+
+    size_t scatter_count = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (const auto scatter = ov::as_type_ptr<ov::op::v3::ScatterElementsUpdate>(node)) {
+            ++scatter_count;
+            EXPECT_EQ(scatter->input_value(0).get_element_type(), ov::element::f32);
+        }
+    }
+    EXPECT_EQ(scatter_count, 1u);
+
+    auto out = run_on_cpu(model, {{"x", make_f32_tensor({1, 1, 1, 6}, {0.95f, 0.9f, 0.99f, 0.01f, 0.8f, 0.7f})}});
+    ASSERT_EQ(out.get_element_type(), ov::element::i32);
+    std::vector<int32_t> selected(out.data<int32_t>(), out.data<int32_t>() + out.get_size());
+    std::sort(selected.begin(), selected.end());
+    EXPECT_EQ(selected, (std::vector<int32_t>{0, 1, 4}));
 }
 
 // Repeat: tile src to fill the output shape (integer multiples per axis).
