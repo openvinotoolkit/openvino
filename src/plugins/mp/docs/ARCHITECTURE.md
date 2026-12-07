@@ -201,6 +201,8 @@ that depends on OpenVINO core and the collective ops only. It runs in three stag
    recognize a block structurally and annotate it in `rt_info`:
    `TPPagedAttentionBlock`, `TPStatefulSDPABlock` (both also for a fused `qkv_proj`),
    `TPGatedMLPBlock`, `TPFusedGateUpMLPBlock`, `TPDenseMLPBlock`, `TPVocabParallelBlock`.
+   They look at the top-level graph only, as do the verifier and the rank passes: a block inside
+   a `Loop` or `If` body runs whole on every rank.
    A projection gets a `tp_role` (column- or row-parallel, the collective after it, and that
    collective's id: the analyzer numbers the collectives once, in graph order, so every rank
    model and every compilation of the model gets the same ids); every
@@ -232,7 +234,8 @@ that depends on OpenVINO core and the collective ops only. It runs in three stag
    annotated constants (a zero-copy view of a single contiguous range, a copy otherwise) and gives
    the annotated shape elements, variable shapes and `rt_info` head counts the rank's values;
    `TPInsertCollectives(rank, N)` inserts the collectives the roles
-   name. The annotations are then stripped.
+   name. A collective takes over its projection's `rt_info` and output tensor names; a cut
+   constant keeps the `rt_info` of the one it replaces. The annotations are then stripped.
 
 The analysis also reports what the plugin logs and keeps: the block counts, the geometry, the
 KV-cache variables split by head and how many ranks share each KV head.
