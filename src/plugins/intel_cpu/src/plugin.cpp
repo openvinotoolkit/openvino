@@ -513,7 +513,18 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
             ov::AnyMap input_map = it->second.as<ov::AnyMap>();
             for (const auto& item : m_compiled_model_runtime_properties) {
                 auto it = input_map.find(item.first);
-                if (it == input_map.end() || it->second.as<std::string>() != item.second.as<std::string>()) {
+                if (it == input_map.end()) {
+                    res = false;
+                    break;
+                }
+                const auto blob_value = it->second.as<std::string>();
+                const auto runtime_value = item.second.as<std::string>();
+                if (item.first == "OV_VERSION") {
+                    if (!is_openvino_version_compatible(blob_value)) {
+                        res = false;
+                        break;
+                    }
+                } else if (blob_value != runtime_value) {
                     res = false;
                     break;
                 }
