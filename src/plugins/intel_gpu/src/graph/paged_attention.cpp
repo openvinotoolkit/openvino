@@ -9,6 +9,20 @@
 #include <sstream>
 
 namespace cldnn {
+template <>
+std::vector<input_write_effect> primitive_type_base<paged_attention>::get_input_write_effects(const program_node& node) const {
+    std::vector<input_write_effect> effects;
+    const size_t n_deps = node.get_dependencies().size();
+    const size_t k_idx = static_cast<size_t>(cldnn::paged_attention::PagedAttentionInputIdx::KEY_CACHE);
+    const size_t v_idx = static_cast<size_t>(cldnn::paged_attention::PagedAttentionInputIdx::VALUE_CACHE);
+    if (k_idx < n_deps) {
+        effects.push_back({k_idx, write_effect_kind::paged_cache_update, false});
+    }
+    if (v_idx < n_deps) {
+        effects.push_back({v_idx, write_effect_kind::paged_cache_update, false});
+    }
+    return effects;
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(paged_attention)
 
 paged_attention_node::typed_program_node(const std::shared_ptr<paged_attention> prim, program& prog)

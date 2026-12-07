@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "pass_manager.h"
 #include "program_node.h"
@@ -23,6 +24,9 @@ public:
         size_t storage_idx = idx >> 6;
         uint64_t mask = 1ULL << (idx & 0x3F);
         return (storage[storage_idx] & mask) != 0U;
+    }
+    const uint64_t* data() const {
+        return storage.data();
     }
     void set(size_t idx) {
         size_t storage_idx = idx >> 6;
@@ -48,10 +52,40 @@ protected:
     std::vector<uint64_t> storage;
 };
 
+thread_local oooq_prune_stats g_last_stats;
+
+#ifndef NDEBUG
+bool g_force_full_path = false;
+oooq_pre_pass_hook g_pre_pass_hook;
+#endif
+
 }  // namespace
+
+const oooq_prune_stats& cldnn::last_oooq_prune_stats() {
+    return g_last_stats;
+}
+
+#ifndef NDEBUG
+void cldnn::set_oooq_force_full_path_for_test(bool force) {
+    g_force_full_path = force;
+}
+
+bool cldnn::oooq_force_full_path_for_test() {
+    return g_force_full_path;
+}
+
+void cldnn::set_oooq_pre_pass_hook_for_test(oooq_pre_pass_hook fn) {
+    g_pre_pass_hook = std::move(fn);
+}
+#endif
 
 void oooq_memory_dependencies::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::OooqMemoryDependencies");
+#ifndef NDEBUG
+    if (g_pre_pass_hook) {
+        g_pre_pass_hook(p);
+    }
+#endif
     // For oooq memory dependencies nodes A and B can't share memory if
     // processing_num(A) < processing_num(B) and there is no path from A to B.
 
@@ -133,6 +167,44 @@ void oooq_memory_dependencies::run(program& p) {
         }
     }
 
+    g_last_stats = oooq_prune_stats{};
+    g_last_stats.nodes = num_nodes;
+    if (m_pruner != nullptr && is_topological) {
+        const std::vector<program_node*> order_vec(processing_order_except_const.begin(), processing_order_except_const.end());
+        std::string why;
+        // dev3 census (debug log only)
+        GPU_DEBUG_IF(ov::intel_gpu::ExecutionConfig::get_verbose() >= 2) {
+            if (m_pruner->prepare(p, order_vec, why)) {
+                m_pruner->fill_census(g_last_stats);
+                GPU_DEBUG_LOG << "[dev3 census] N=" << num_nodes << " I=" << g_last_stats.inelig << " T=" << g_last_stats.tainted << " sumM=" << g_last_stats.sum_m
+                              << " sumM2=" << g_last_stats.sum_m2 << " kept_pairs=" << m_pruner->count_kept_pairs()
+                              << " total_pairs=" << (num_nodes > 1 ? static_cast<size_t>(num_nodes - 1) * num_nodes / 2 : 0) << std::endl;
+                GPU_DEBUG_LOG << "[dev3 census] " << g_last_stats.detail << std::endl;
+            } else {
+                GPU_DEBUG_LOG << "[dev3 census] pruner not applicable: " << why << std::endl;
+            }
+            why.clear();
+        }
+        std::vector<const uint64_t*> rows(num_nodes);
+        std::vector<uint8_t> suspect(num_nodes);
+        for (unsigned i = 0; i < num_nodes; ++i) {
+            rows[i] = user_bitmap[i].data();
+            suspect[i] = suspect_nodes.is_set(i) ? 1 : 0;
+        }
+        if (m_pruner->solve(p, order_vec, rows, (static_cast<size_t>(num_nodes) / 64) + 1, suspect, g_last_stats, why)) {
+            g_last_stats.pruned = true;
+            g_last_stats.add_calls = m_add_calls;
+            GPU_DEBUG_LOG << "[dev3 solver] N=" << num_nodes << " G=" << g_last_stats.solver_g_pairs << " applied=" << g_last_stats.solver_applied
+                          << " written=" << g_last_stats.solver_written << " us(anc/init/prop/extract)=" << g_last_stats.us_anc << "/" << g_last_stats.us_init
+                          << "/" << g_last_stats.us_prop << "/" << g_last_stats.us_extract << std::endl;
+            return;
+        }
+        g_last_stats.why_not = why;
+        GPU_DEBUG_LOG << "[dev3 solver] not applicable: " << why << std::endl;
+    } else if (m_pruner != nullptr) {
+        g_last_stats.why_not = "PO is not topological";
+    }
+
     // Connection query:
     auto are_connected = [&](unsigned int A, unsigned int B) {
         return user_bitmap[A].is_set(B);
@@ -186,4 +258,5 @@ void oooq_memory_dependencies::run(program& p) {
             B++;
         }
     }
+    g_last_stats.add_calls = m_add_calls;
 }

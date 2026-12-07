@@ -16,7 +16,9 @@
 #include "fully_connected_inst.h"
 #include "gather_inst.h"
 #include "group_normalization_inst.h"
+#include "inplace_proposal_guard.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "loop_inst.h"
 #include "mvn_inst.h"
 #include "one_hot_inst.h"
 #include "pass_manager.h"
@@ -63,7 +65,6 @@ void remove_redundant_reorders::run(program& p) {
             return;
         }
 
-        node.set_unique_id();
         node.set_selected_impl(node.type()->create_impl(node));
         if (auto* impl = node.get_selected_impl()) {
             auto params = node.get_kernel_impl_params();
@@ -313,13 +314,22 @@ void remove_redundant_reorders::run(program& p) {
 
         auto& r_node = node->as<reorder>();
         auto& dep_node = r_node.get_dependency(0);
+        // UIA-3a-i (MO-a): the guard is per port of the producer. A multi-output producer whose port is read by exactly this reorder qualifies even though
+        // its other ports have readers; extract() then records the port in the endpoint table instead of renaming the producer.
+        const size_t dep_port = static_cast<size_t>(std::max<int32_t>(r_node.get_dependency_with_port(0).second, 0));
 
-        bool no_output_optimization = remove_output_reorders ? r_node.is_output() && (dep_node.is_output() || dep_node.is_type<input_layout>() ||
-                                                                                      dep_node.can_be_optimized() || dep_node.get_users().size() != 1)
+        bool no_output_optimization = remove_output_reorders ? r_node.is_output() && (dep_node.is_output_port(dep_port) || dep_node.is_type<input_layout>() ||
+                                                                                      dep_node.can_be_optimized() || dep_node.get_port_users_count(dep_port) != 1)
                                                              : r_node.is_output();
 
         // Do not opt out result reorder of Loop body network
         no_output_optimization |= (r_node.get_program().is_body_program() && r_node.is_output());
+
+        // loop/condition address their output consumers by id (external ids of the output maps, remapped by program::extract). Only the plain rename
+        // (single-output producer that is not an output yet, port 0) keeps that id alive; the per-port endpoint path of extract() (MO-a) would leave
+        // the id of the removed Result dangling.
+        no_output_optimization |= r_node.is_output() && (dep_node.is_type<loop>() || dep_node.is_type<condition>()) &&
+                                  (dep_node.is_output() || dep_node.get_outputs_count() != 1 || dep_port != 0 || dep_node.get_users().size() != 1);
 
         // Prevent optimizing out reorder when a sum post-op is used, as it relies on replacing the
         // original primitive's output buffer with a dependency input. If the output reorder is removed,
@@ -327,8 +337,14 @@ void remove_redundant_reorders::run(program& p) {
         if (dep_node.get_preferred_impl_type() == impl_types::onednn && !no_output_optimization) {
             for (auto& fused_op : dep_node.get_fused_primitives()) {
                 if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1) {
-                    auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(dep_node, fused_op);
-                    if (fusing_type == add_fusing_type::sum) {
+                    // guard_superset: the early guard must answer "may be sum" (F10/F11 only narrow the exact predicate). After the
+                    // oneDNN attribute freeze the answer is "guard says sum OR frozen sum" (F5): the impl was built around the frozen
+                    // value and a reorder chain shrink or a padding merge may have flipped the live one. Before the freeze the list is
+                    // empty and this is the plain guard.
+                    auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(dep_node, fused_op, onednn_eltwise_fusing_helpers::add_fusing_query::guard_superset);
+                    const bool frozen_sum = fused_op.has_outer_dep() &&
+                        onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(dep_node, fused_op.outer_dep_start_idx, eltwise_mode::sum);
+                    if (fusing_type == add_fusing_type::sum || frozen_sum) {
                         no_output_optimization |= true;
                         break;
                     }
@@ -343,7 +359,7 @@ void remove_redundant_reorders::run(program& p) {
         auto o_layout = r_node.get_output_layout();
         const auto& i_layout = r_node.get_input_layout(0);
 
-        auto is_r_node_rank_changed = r_node.get_output_layout().get_rank() != dep_node.get_output_layout().get_rank();
+        auto is_r_node_rank_changed = r_node.get_output_layout().get_rank() != dep_node.get_output_layout(false, dep_port).get_rank();
         if (is_r_node_rank_changed && ((!update_implementations && dep_node.is_type<crop>()) || (dep_node.is_type<crop>() && dep_node.can_be_optimized()))) {
             continue;
         }
@@ -358,9 +374,6 @@ void remove_redundant_reorders::run(program& p) {
             // If the newly aligned pad is merged into output layout during post_optimize_graph phase
             // and then buffer is reinterpreted, user node cannot handle pad properly for kernel execution
             if (!update_implementations || (i_layout.feature() % 16 == 0 && !i_layout.data_padding && !o_layout.data_padding) || i_layout.batch() == 1) {
-                r_node.can_be_optimized(true);
-                r_node.requires_reinterpret(true);
-
                 std::vector<ov::Dimension::value_type> pad_lo(o_layout.data_padding._lower_size.begin(),
                                                               o_layout.data_padding._lower_size.begin() + o_layout.get_rank());
                 std::vector<ov::Dimension::value_type> pad_hi(o_layout.data_padding._upper_size.begin(),
@@ -377,6 +390,11 @@ void remove_redundant_reorders::run(program& p) {
                 }
 
                 r_node.merge_output_padding(padding{pad_lo, pad_hi});
+                const auto off = r_node.get_output_layout(false).data_padding ? offset_mode::layout_padding : offset_mode::zero;
+                const auto cert = r_node.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+                if (inplace_proposal_guard::propose_view(r_node, 0, 0, cert, off, 0, exec_mode::noop_skip)) {
+                    r_node.requires_reinterpret(true);
+                }
                 continue;
             }
         }
@@ -390,7 +408,11 @@ void remove_redundant_reorders::run(program& p) {
         }
 
         // mark as optimized
-        r_node.can_be_optimized(true);
+        const auto cert = r_node.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+        const auto off = (!o_layout.identical(i_layout) && r_node.get_output_layout(false).data_padding) ? offset_mode::layout_padding : offset_mode::zero;
+        if (!inplace_proposal_guard::propose_view(r_node, 0, 0, cert, off, 0, exec_mode::noop_skip)) {
+            continue;
+        }
         r_node.requires_reinterpret(!o_layout.identical(i_layout));
         if (o_layout.identical(i_layout)) {  // no need of reshape
             if (r_node.is_output()) {

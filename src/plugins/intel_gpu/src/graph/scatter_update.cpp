@@ -6,9 +6,15 @@
 
 #include "primitive_type_base.h"
 #include "json_object.h"
+#include "program_node.h"
 #include <string>
 
 namespace cldnn {
+
+template <>
+void primitive_type_base<scatter_update>::propose_inplace_bindings(program_node& node) const {
+    // no in-place proposal: neither the default view proposal nor an overwrite
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(scatter_update)
 
 layout scatter_update_inst::calc_output_layout(scatter_update_node const& node, kernel_impl_params const& impl_param) {
@@ -53,12 +59,16 @@ void scatter_update_inst::on_execute() {
 }
 
 void scatter_update_inst::update_output_memory() {
-    if (!can_be_optimized() || _impl_params->is_dynamic()) {
+    if (!can_be_optimized()) {
+        return;
+    }
+    if (is_output() || _impl_params->is_dynamic()) {
         return;
     }
 
     if (!_outputs.empty() && static_cast<bool>(_outputs[0])
-        && _network.get_engine().is_the_same_buffer(output_memory(), input_memory())) {
+        && _network.get_engine().is_the_same_buffer(output_memory(), input_memory())
+        && output_memory().get_layout().identical(_impl_params->get_output_layout())) {
         return;
     }
 
@@ -70,13 +80,10 @@ void scatter_update_inst::update_output_memory() {
         return;
     }
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
-        get_node().get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
+    if (_outputs.empty()) {
+        _outputs.resize(1);
     }
-    _outputs = {_network.get_engine().reinterpret_buffer(input_memory(), _impl_params->get_output_layout())};
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }
 }  // namespace cldnn

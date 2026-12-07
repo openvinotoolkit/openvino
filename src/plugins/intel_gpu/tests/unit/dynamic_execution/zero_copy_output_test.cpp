@@ -14,6 +14,8 @@
 #include "intel_gpu/plugin/output_memory_block.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/reference/matmul.hpp"
 #include "openvino/runtime/core.hpp"
@@ -571,7 +573,15 @@ protected:
             auto topk_inst = net->get_primitive("topk");
             ASSERT_NE(topk_inst->output_memory_ptr(0), nullptr);
             ASSERT_NE(topk_inst->output_memory_ptr(1), nullptr);
-            ASSERT_EQ(output_block.memory(), nullptr) << "OutputMemoryBlock should NOT be allocated for a multi-output producer";
+            // This branch binds the Result port of a multi-output producer per (instance, port) (UIA-3a-ii), so the registered block may be
+            // filled zero-copy by that port. The port that feeds no Result must keep its own, distinct buffer (no aliasing of the block),
+            // and the two producer ports must never share a buffer.
+            if (binding == OutputBinding::ext_block && output_block.memory() != nullptr) {
+                const size_t other = port == 0 ? 1 : 0;
+                ASSERT_FALSE(engine.is_the_same_buffer(*topk_inst->output_memory_ptr(other), *output_block.memory()))
+                    << "the unconsumed producer port must not alias the ext block of the other port";
+            }
+            ASSERT_FALSE(engine.is_the_same_buffer(*topk_inst->output_memory_ptr(0), *topk_inst->output_memory_ptr(1)));
 
             const auto [ref_values, ref_indices] = reference_topk(input_data, M);
             auto output_mem = outputs.at("output").get_memory();
@@ -634,6 +644,66 @@ protected:
     }
 };
 
+// Both ports of the multi-output producer feed a network output, each with its own registered ext block: every port must be written
+// into a distinct, valid buffer and both results must be numerically correct in every round.
+TEST_F(ZeroCopyMultiOutputProducerTest, both_ports_are_outputs_distinct_blocks) {
+    auto input_layout_dyn = layout{ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(L)}, data_types::f32, format::bfyx};
+    auto topk = arg_max_min("topk", {input_info("input")}, ov::op::TopKMode::MAX, top_k, 1, ov::op::TopKSortType::SORT_VALUES, true, false, data_types::f32, 2);
+    topk.output_data_types = {data_types::f32, data_types::i32};
+
+    topology topo;
+    topo.add(input_layout("input", input_layout_dyn));
+    topo.add(topk);
+    topo.add(reorder("output0", input_info("topk", 0), format::bfyx, data_types::f32));
+    topo.add(reorder("output1", input_info("topk", 1), format::bfyx, data_types::i32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+    ov::intel_gpu::OutputMemoryBlock block0(engine), block1(engine);
+    net->register_output_memory_block("output0", &block0);
+    net->register_output_memory_block("output1", &block1);
+
+    for (size_t M : {1, 5, 3, 5}) {
+        SCOPED_TRACE("M = " + std::to_string(M));
+        const auto input_data = make_input(M);
+        auto input_mem = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(M), static_cast<int64_t>(L)}, data_types::f32, format::bfyx});
+        set_values(input_mem, input_data);
+        net->set_input_data("input", input_mem);
+
+        std::map<primitive_id, network_output> outputs;
+        OV_ASSERT_NO_THROW(outputs = net->execute());
+
+        auto topk_inst = net->get_primitive("topk");
+        ASSERT_NE(topk_inst->output_memory_ptr(0), nullptr);
+        ASSERT_NE(topk_inst->output_memory_ptr(1), nullptr);
+        ASSERT_FALSE(engine.is_the_same_buffer(*topk_inst->output_memory_ptr(0), *topk_inst->output_memory_ptr(1)));
+        if (block0.memory() != nullptr && block1.memory() != nullptr) {
+            ASSERT_FALSE(engine.is_the_same_buffer(*block0.memory(), *block1.memory())) << "the two ext blocks must be distinct buffers";
+        }
+
+        const auto [ref_values, ref_indices] = reference_topk(input_data, M);
+        auto values_mem = outputs.at("output0").get_memory();
+        auto indices_mem = outputs.at("output1").get_memory();
+        ASSERT_NE(values_mem, nullptr);
+        ASSERT_NE(indices_mem, nullptr);
+        ASSERT_FALSE(engine.is_the_same_buffer(*values_mem, *indices_mem));
+        {
+            cldnn::mem_lock<float, mem_lock_type::read> lock(values_mem, get_test_stream());
+            for (size_t i = 0; i < ref_values.size(); ++i)
+                ASSERT_EQ(lock[i], ref_values[i]) << "values mismatch at index " << i;
+        }
+        {
+            cldnn::mem_lock<int32_t, mem_lock_type::read> lock(indices_mem, get_test_stream());
+            for (size_t i = 0; i < ref_indices.size(); ++i)
+                ASSERT_EQ(lock[i], ref_indices[i]) << "indices mismatch at index " << i;
+        }
+    }
+    net->clear_output_memory_blocks();
+}
+
 TEST_F(ZeroCopyMultiOutputProducerTest, values_only) {
     run(0, OutputBinding::ext_block);
 }
@@ -652,4 +722,75 @@ TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only) {
 
 TEST_F(ZeroCopyMultiOutputProducerTest, infer_request_indices_only_caller_usm_host) {
     run_infer_request(true);
+}
+
+// ===================================================================
+// A port that is bound to a plugin-owned output memory block but whose network output is not written into the block in the current round
+// (selective_ssm re-points output 1 to its recurrent-state input when the sequence is empty).
+//
+//   5 inputs + state ---> SelectiveSSM ---> output 0 (Result)
+//                                      \--> output 1 (Result)
+//
+// The block of output 1 only ever grew to the small state of the first round. When the state is large and the sequence is empty, the output
+// tensor must not be backed by that block: it would claim more bytes than the block owns, the copy would overflow the block and reading the
+// tensor would run past the mapping.
+// ===================================================================
+class ZeroCopyAliasedPortTest : public ZeroCopyOutputTestBase {
+protected:
+    struct ssm_case {
+        size_t batch, seq_len, num_heads, num_groups, head_dim, state_size;
+    };
+
+    static std::vector<float> values(size_t count, float scale, float shift = 0.f) {
+        std::vector<float> v(count);
+        for (size_t i = 0; i < count; i++)
+            v[i] = (static_cast<int32_t>(i % 11) - 5) * scale + shift;
+        return v;
+    }
+
+    static ov::Tensor tensor(const ov::Shape& shape, const std::vector<float>& v) {
+        ov::Tensor t(ov::element::f32, shape);
+        std::copy(v.begin(), v.end(), t.data<float>());
+        return t;
+    }
+
+    void run(const std::vector<ssm_case>& cases) {
+        const auto P = [](const ov::PartialShape& shape) {
+            return std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        };
+        auto A = P({-1}), dt = P({-1, -1, -1}), B = P({-1, -1, -1, -1}), x = P({-1, -1, -1, -1}), C = P({-1, -1, -1, -1}), st = P({-1, -1, -1, -1});
+        auto ssm = std::make_shared<ov::op::internal::SelectiveSSM>(A, dt, B, x, C, st);
+        auto model = std::make_shared<ov::Model>(
+            ov::ResultVector{std::make_shared<ov::op::v0::Result>(ssm->output(0)), std::make_shared<ov::op::v0::Result>(ssm->output(1))},
+            ov::ParameterVector{A, dt, B, x, C, st});
+
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        for (const auto& c : cases) {
+            SCOPED_TRACE("seq_len=" + std::to_string(c.seq_len) + " state_size=" + std::to_string(c.state_size));
+            const auto state = values(c.batch * c.num_heads * c.head_dim * c.state_size, 0.008f);
+            request.set_input_tensor(0, tensor({c.num_heads}, values(c.num_heads, -0.03f, -0.25f)));
+            request.set_input_tensor(1, tensor({c.batch, c.seq_len, c.num_heads}, values(c.batch * c.seq_len * c.num_heads, 0.007f, 0.08f)));
+            request.set_input_tensor(2, tensor({c.batch, c.seq_len, c.num_groups, c.state_size}, values(c.batch * c.seq_len * c.num_groups * c.state_size, 0.01f)));
+            request.set_input_tensor(3, tensor({c.batch, c.seq_len, c.num_heads, c.head_dim}, values(c.batch * c.seq_len * c.num_heads * c.head_dim, 0.015f)));
+            request.set_input_tensor(4, tensor({c.batch, c.seq_len, c.num_groups, c.state_size}, values(c.batch * c.seq_len * c.num_groups * c.state_size, 0.012f)));
+            request.set_input_tensor(5, tensor({c.batch, c.num_heads, c.head_dim, c.state_size}, state));
+            OV_ASSERT_NO_THROW(request.infer());
+
+            auto out1 = request.get_output_tensor(1);
+            ASSERT_EQ(out1.get_shape(), (ov::Shape{c.batch, c.num_heads, c.head_dim, c.state_size}));
+            ASSERT_EQ(out1.get_byte_size(), state.size() * sizeof(float));
+            if (c.seq_len == 0) {
+                // an empty sequence leaves the state unchanged; touching every element also walks to the end of the tensor's backing memory
+                const auto* data = out1.data<const float>();
+                for (size_t i = 0; i < state.size(); i++)
+                    ASSERT_EQ(data[i], state[i]) << "index=" << i;
+            }
+        }
+    }
+};
+
+TEST_F(ZeroCopyAliasedPortTest, selective_ssm_empty_sequence_large_state_after_small_state) {
+    // 480 B state first (the block stays far below a page), then a 128 KiB state with an empty sequence, then small again
+    run({{2, 3, 4, 2, 3, 5}, {1, 0, 1, 1, 1, 32 * 1024 + 1}, {2, 3, 4, 2, 3, 5}});
 }

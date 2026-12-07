@@ -24,7 +24,21 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include <optional>
+#include "alias_analysis.h"
+#include "class_lifetime.h"
+#include "exec_axis.h"
+#include "oooq_gate_shadow.h"
+#include "alias_validation.h"
+#include "class_level_memory_dependencies.h"
 #include "intel_gpu/graph/tensor_conversion.hpp"
+
+// Phase 1a Debug assertion D6 (zero Release cost); I-1a-4 lives in add_onednn_optimization_attributes.cpp under the same macro.
+#ifndef INPLACE_CONFLICT_DEBUG_CHECKS
+#    ifndef NDEBUG
+#        define INPLACE_CONFLICT_DEBUG_CHECKS 1
+#    endif
+#endif
 
 
 #include "allocation_order.hpp"
@@ -178,7 +192,6 @@ program::program(engine& engine_ref,
     GPU_DEBUG_INFO << "Program config\n" << _config.to_string();
     init_program();
     prepare_nodes(topology);
-    program_node::reset_unique_id();
     if (no_optimizations) {
         init_graph();
     } else {
@@ -241,6 +254,18 @@ program::program(engine& engine, const ExecutionConfig& config)
 }
 
 program::~program() = default;
+
+void program::set_exec_axis(std::unique_ptr<exec_axis> axis) {
+    _exec_axis = std::move(axis);
+}
+
+void program::set_storage_graph(std::unique_ptr<storage_graph> sg) {
+    _storage_graph = std::move(sg);
+}
+
+void program::set_inplace_conflict_report(std::unique_ptr<inplace_conflict_report> rep) {
+    _inplace_conflict_report = std::move(rep);
+}
 
 void program::init_program() {
     set_options();
@@ -554,7 +579,25 @@ void program::init_graph() {
     apply_opt_pass<mark_shape_of_subgraphs>();
 }
 
-void program::run_graph_compilation() { apply_opt_pass<compile_graph>(); }
+void program::assign_missing_unique_ids() {
+    for (auto* node : processing_order) {
+        if (node->get_unique_id() == 0) {
+            node->set_unique_id();
+        }
+    }
+    for (auto* node : processing_order) {
+        for (auto& spec : node->get_port_binding_specs()) {
+            if (spec.anchor == provider_anchor::downstream_holder && spec.transient_holder != nullptr) {
+                spec.holder_uid = static_cast<uint32_t>(spec.transient_holder->get_unique_id());
+            }
+        }
+    }
+}
+
+void program::run_graph_compilation() {
+    assign_missing_unique_ids();
+    apply_opt_pass<compile_graph>();
+}
 
 void program::pre_optimize_graph(bool is_internal) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "Program::pre_optimize_graph");
@@ -661,7 +704,16 @@ void program::post_optimize_graph(bool is_internal) {
         get_processing_order().calculate_BFS_processing_order();
     }
 
+    // F9: after the last PO rewrite, before mark_state_init_subgraphs and the F5 re-freeze below.
+    apply_opt_pass<order_runtime_concat_predecessors>();
+
     apply_opt_pass<mark_state_init_subgraphs>();
+
+    assign_missing_unique_ids();
+
+    // F5: the single point where the oneDNN in-place post-ops become final. Last statement of the phase and outside the dry_run gate of
+    // build_program(); F9 (order_runtime_concat_predecessors) rewrites the processing order before this line, and war_safe (Phase 1a) extends this pass.
+    apply_opt_pass<refreeze_onednn_inplace_post_ops>();
 }
 
 // mark if the node is constant assuming that all dependencies are marked properly
@@ -846,7 +898,110 @@ void program::prepare_memory_dependencies() {
     }
     apply_opt_pass<basic_memory_dependencies>();
     apply_opt_pass<skipped_branch_memory_dependencies>();
-    apply_opt_pass<oooq_memory_dependencies>();
+    // P2-shadow (observation only, default off): snapshot of the restrictions before oooq; compared right after the alias classes are built.
+    std::unique_ptr<oooq_gate_shadow::snapshot> oooq_gate_s0;
+    if (oooq_gate_shadow::enabled()) {
+        oooq_gate_s0 = oooq_gate_shadow::take_snapshot(*this);
+    }
+    // Phase 0.5a: behaviour-neutral. Builds the alias classes once (all queue types: OOOQ classes carry fb_oooq for shadow validation).
+    // P2-a S2: moved in front of oooq (the analysis neither reads nor writes restrictions); still built exactly once per call and NOT guarded:
+    // an exception keeps its HEAD semantics (compilation fails).
+    _alias_analysis = std::make_unique<alias_analysis>(alias_analysis::build(*this));
+    std::unique_ptr<inorder_leaf_filter> leaf_filter;
+    std::unique_ptr<oooq_pair_pruner> oooq_pruner;  // dev3: unified_pool only
+    // UIA-4: with unified_active the memory pool judges the lifetimes of eligible tensors by interval; the oooq closure only keeps the entries that
+    // involve an ineligible node (fallback boundary).
+    const bool unified_pool_active = _storage_graph != nullptr && _storage_graph->unified_active();
+    if (unified_pool_active) {
+        leaf_filter = make_unified_leaf_filter(*this, *_storage_graph);
+        oooq_pruner = make_unified_oooq_pair_pruner(*_storage_graph);
+        GPU_DEBUG_LOG << "[UIA-4] unified_active: interval pool authoritative, oooq restricted to the fallback boundary" << std::endl;
+    } else if (_config.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool) {
+        GPU_DEBUG_LOG << "[UIA-4] memory_optimization_mode=unified_pool requested but not active for this program (needs an in-order OCL queue, a plain "
+                         "program and a valid execution axis): legacy restriction rules" << std::endl;
+    }
+#ifndef NDEBUG
+    // UIA-4 A2 (Debug): trial run of oooq with a filter that skips and records every insertion. It writes no restriction (insert_edge is the only
+    // writer and the filter always skips), so the real pass below sees the same state. Afterwards every recorded entry must either be present or be a
+    // pair the unified filter may drop (eligible, no common class): fallback_boundary >= oooq.
+    std::unique_ptr<recording_leaf_filter> oooq_recorder;
+    if (unified_pool_active) {
+        oooq_recorder = std::make_unique<recording_leaf_filter>();
+        apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(oooq_recorder.get()));
+    }
+#endif
+    apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(leaf_filter.get()), oooq_pruner.get());
+#ifndef NDEBUG
+    if (oooq_recorder) {
+        // dev3 S1': the fixpoint solver (if it took effect) must have exactly the pairs the full enumeration called
+        if (oooq_pruner) {
+            oooq_pruner->verify_recorded(oooq_recorder->pairs());
+        }
+        verify_fallback_boundary_superset(*_storage_graph, *oooq_recorder);
+    }
+#endif
+    GPU_DEBUG_LOG << "[prepare_memory_dependencies] restriction_entries " << [this]() {
+        size_t n = 0;
+        for (const auto* node : get_processing_order()) {
+            n += node->get_memory_dependencies().size();
+        }
+        return n;
+    }() << " unified_pool=" << (unified_pool_active ? "on" : "off") << std::endl;
+    if (oooq_gate_s0) {
+        oooq_gate_shadow::finish(*this, std::move(oooq_gate_s0), _alias_analysis.get());
+    }
+#ifdef INPLACE_CONFLICT_DEBUG_CHECKS
+    // Phase 1a D6 (Debug): after refreeze_onednn_inplace_post_ops every surviving oneDNN sum writer is war-Safe on the final graph (design 17
+    // §3.2 I-1a-1; lemma 1: the graph does not change between the pass and this point). Covers onednn_sum and onednn_mul.
+    if (_config.get_queue_type() == QueueTypes::in_order && !is_internal_program() && !is_body_program() && _alias_analysis) {
+        const auto axis = _exec_axis ? *_exec_axis : exec_axis::build(*this);
+        if (axis.valid()) {
+            const auto unsafe = find_unsafe_surviving_inplace_writers(*_alias_analysis, axis);
+            if (!unsafe.empty()) {
+                std::string msg;
+                for (const auto& a : unsafe) {
+                    msg += " [" + a.writer->id() + " dep " + std::to_string(a.mem_dep) + " reasons " + std::to_string(a.r.reasons) + "]";
+                }
+                OPENVINO_THROW("[GPU] 1a D6: a surviving oneDNN in-place sum / mul is not war-Safe after resolve_inplace_conflicts:", msg);
+            }
+        }
+    }
+#endif
+    // Class-level pool identity of in-place concat holders and sum roots. No-op unless memory_optimization_mode=unified_pool.
+    apply_opt_pass<class_level_memory_dependencies>();
+    // Phase 0.5b: shadow validation of the alias analysis. Report only: it reads the graph and the engine, writes nothing but its own
+    // report, and an exception never leaves this block (B1).
+    _alias_validation_report.reset();
+    if (_config.get_enable_alias_shadow_validation()) {
+        auto report = std::make_unique<alias_validation_report>();
+        try {
+            if (is_internal_program() || is_body_program() || !_alias_analysis) {
+                if (is_internal_program()) {
+                    report->skipped_reason = "internal";
+                } else if (is_body_program()) {
+                    report->skipped_reason = "body";
+                } else {
+                    report->skipped_reason = "no_analysis";
+                }
+            } else {
+                *report = validate_alias_rules(*this, *_alias_analysis);
+            }
+        } catch (const std::exception& e) {
+            try {
+                *report = alias_validation_report{};
+                report->skipped_reason = std::string("exception: ") + e.what();
+            } catch (...) {
+            }
+        } catch (...) {
+            try {
+                *report = alias_validation_report{};
+                report->skipped_reason = "exception: unknown";
+            } catch (...) {
+            }
+        }
+        GPU_DEBUG_LOG << report->summary() << std::endl;
+        _alias_validation_report = std::move(report);
+    }
     // Publish sorted restriction vectors before runtime consumers can access them.
     for (const auto& node : get_processing_order()) {
         node->get_memory_dependencies();
@@ -1123,9 +1278,11 @@ void program::replace(program_node& old_node, program_node& new_node) {
     old_node.users.clear();
 
     bool old_was_output = false;
+    std::vector<bool> old_output_ports;
     // copy node's state
     if (old_node.is_output()) {
         old_was_output = true;
+        old_output_ports = old_node.get_output_ports_mask();
         old_node.set_output(false);
         outputs.erase(std::remove(outputs.begin(), outputs.end(), &old_node), outputs.end());
     }
@@ -1151,7 +1308,16 @@ void program::replace(program_node& old_node, program_node& new_node) {
 
     // mark new node as an output after renaming
     if (old_was_output) {
+        // UIA-3a-i: keep the per-port output mask of the replaced node (a node-level set_output(true) would silently move the output to port 0).
         new_node.set_output(true);
+        for (size_t port = 0; port < old_output_ports.size(); ++port) {
+            if (old_output_ports[port]) {
+                new_node.set_output_port(port, true);
+            }
+        }
+        if (!old_output_ports.empty() && !old_output_ports[0]) {
+            new_node.set_output_port(0, false);
+        }
         outputs.push_back(&new_node);
     }
 }
@@ -1178,23 +1344,78 @@ bool program::remove_if_dangling(program_node& node) {
     return true;
 }
 
+void program::retarget_output_endpoints(const primitive_id& from_target_id, program_node& to, int32_t port) {
+    bool found = false;
+    for (auto& ep : _output_endpoints) {
+        if (ep.target_id == from_target_id) {
+            ep.target_id = to.id();
+            ep.target_port = static_cast<uint16_t>(port);
+            found = true;
+        }
+    }
+    if (!found) {
+        // the extracted node was an implicit endpoint (no table entry): its name stays the external name
+        _output_endpoints.push_back({from_target_id, to.id(), static_cast<uint16_t>(port)});
+    }
+}
+
+std::vector<output_endpoint> program::get_effective_output_endpoints() const {
+    std::vector<output_endpoint> res;
+    std::set<std::pair<primitive_id, uint16_t>> covered;
+    for (const auto& ep : _output_endpoints) {
+        auto it = nodes_map.find(ep.target_id);
+        if (it == nodes_map.end() || !it->second->is_output_port(ep.target_port)) {
+            continue;
+        }
+        res.push_back(ep);
+        covered.emplace(ep.target_id, ep.target_port);
+    }
+    // outputs that no endpoint describes keep the legacy contract: external name == node id, data of port 0
+    for (const auto* o : outputs) {
+        if (covered.count({o->id(), static_cast<uint16_t>(0)}) == 0 && o->is_output_port(0) &&
+            std::none_of(res.begin(), res.end(), [&](const output_endpoint& e) { return e.endpoint_id == o->id(); })) {
+            res.push_back({o->id(), o->id(), 0});
+            covered.emplace(o->id(), 0);
+        }
+    }
+    return res;
+}
+
 bool program::extract(program_node& node) {
     if (node.get_dependencies().size() != 1) {
         return false;
     }
 
     if (node.is_output()) {
-        auto& prev = node.get_dependency(0);
+        const auto [prev_ptr, dep_port] = node.get_dependency_with_port(0);
+        auto& prev = *prev_ptr;
         auto node_id = node.id();
+
+        // The output maps of loop/condition refer to their consumers by id (the external ids); a producer that keeps its own name (per-port endpoint path below)
+        // would leave that id dangling and the network fails at the first execution. Such a Result stays in the graph.
+        if ((prev.is_type<loop>() || prev.is_type<condition>()) && (prev.is_output() || prev.get_outputs_count() != 1 || dep_port != 0)) {
+            return false;
+        }
 
         node.set_output(false);
         outputs.erase(std::remove(outputs.begin(), outputs.end(), &node), outputs.end());
 
-        rename(node, "_cldnn_tmp_" + node_id);
-        rename(prev, node_id);
-
-        prev.set_output(true);
-        outputs.push_back(&prev);
+        // UIA-3a-i (MO-b / MO-g): the output flag may only move by renaming when the producer is a plain single-output node whose port 0 is read. Otherwise
+        // the producer keeps its name (renaming would hide the multi-output node behind one Result) and the output is recorded per port in the endpoint
+        // table, so the host receives the data of the port that was really connected to the Result.
+        const bool plain_rename = !prev.is_output() && prev.get_outputs_count() == 1 && dep_port == 0;
+        if (plain_rename) {
+            rename(node, "_cldnn_tmp_" + node_id);
+            rename(prev, node_id);
+            prev.set_output(true);
+            retarget_output_endpoints(node_id, prev, 0);
+        } else {
+            prev.set_output_port(static_cast<size_t>(dep_port), true);
+            retarget_output_endpoints(node_id, prev, dep_port);
+        }
+        if (std::find(outputs.begin(), outputs.end(), &prev) == outputs.end()) {
+            outputs.push_back(&prev);
+        }
     }
 
     auto input_with_port = node.get_dependency_with_port(0);
@@ -1908,7 +2129,12 @@ std::pair<int64_t, int64_t> program::get_estimated_device_mem_usage() {
         }
         #endif
 
-        if (node->can_be_optimized()) {
+        // P1-B-S: route-aware. A promoted in-place concat holder is a pool allocation; zero-allocation class members allocate nothing.
+        const auto route = primitive_inst::allocation_route(*node, 0, node->can_be_optimized());
+        if (node->can_be_optimized() && route != primitive_inst::alloc_route::POOL_AS_ROOT) {
+            continue;
+        }
+        if (route == primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) {
             continue;
         }
         if (node->is_type<data>()) {
@@ -1999,6 +2225,14 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
         ob << output->id();
     }
 
+    // UIA-3a-i (blob v5): the host-visible endpoint table.
+    ob << _output_endpoints.size();
+    for (const auto& ep : _output_endpoints) {
+        ob << ep.endpoint_id;
+        ob << ep.target_id;
+        ob << ep.target_port;
+    }
+
     ob << _is_body_program;
     ob << _can_be_optimized;
 
@@ -2079,6 +2313,55 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
         }
     }
 }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+namespace {
+// F5 cache-import validation. The frozen list is deserialized together with the oneDNN impls, nothing is recomputed, so the pair has to
+// be consistent by construction. A blob that is not (written by a build with another predicate, truncated, tampered) must not run: a
+// frozen sum over an impl that is not a sum, or the reverse, silently produces wrong numbers. Throwing here makes core_impl drop the
+// cache entry and compile the model from scratch. The same decision function as the compile-time re-freeze is used (no second rule).
+void check_imported_onednn_inplace_post_ops(program& p) {
+    for (const auto& node_ptr : p.get_processing_order()) {
+        const auto& node = *node_ptr;
+        const auto& list = node.get_fused_primitives_onednn();
+        const auto* impl = node.get_selected_impl();
+        if (node.is_dynamic() || list.empty() || impl == nullptr || !impl->is_onednn()) {
+            continue;
+        }
+        auto fail = [&](const char* what) {
+            GPU_DEBUG_LOG << "[F5] cache import rejected for " << node.id() << ": " << what << std::endl;
+            OPENVINO_THROW("[GPU] Imported oneDNN post-op state of ", node.id(), " is inconsistent (", what, ")");
+        };
+        size_t num_inplace = 0;
+        for (const auto& e : list) {
+            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum ||
+                e.op_type == onednn_post_op_type::binary_mul_inplace) {
+                num_inplace++;
+            }
+        }
+        if (num_inplace > 1) {
+            fail("more than one in-place post-op");
+        }
+        if (!impl->post_op_structure_matches(get_compiled_post_op_slots(list, 0, {}).kinds)) {
+            fail("compiled post-op chain does not match the frozen list");
+        }
+        for (const auto& e : list) {
+            if (e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum) {
+                continue;
+            }
+            if (onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(node, static_cast<int32_t>(e.mem_dep)) !=
+                onednn_eltwise_fusing_helpers::sum_downgrade_reason::none) {
+                fail("frozen in-place sum is no longer supported by the graph");
+            }
+            const auto slots = get_compiled_post_op_slots(list, e.mem_dep, {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});
+            if (!slots.slot || !impl->is_sum_post_op(slots.kinds, *slots.slot)) {
+                fail("frozen in-place sum is not a sum in the compiled impl");
+            }
+        }
+    }
+}
+}  // namespace
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 void program::load(cldnn::BinaryInputBuffer& ib,
                    std::shared_ptr<const ov::Model> model_ptr,
@@ -2179,6 +2462,7 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         ib >> prim_id;
         auto& p_node = get_node(prim_id);
         p_node.load(ib);
+        _next_unique_id = std::max(_next_unique_id, p_node.get_unique_id() + 1);
         size_t num_dep_nodes;
         ib >> num_dep_nodes;
         for (size_t i = 0; i < num_dep_nodes; ++i) {
@@ -2204,6 +2488,16 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         ib >> prim_id;
         auto& p_node = get_node(prim_id);
         outputs.emplace_back(&p_node);
+    }
+
+    ib >> num_nodes;
+    _output_endpoints.clear();
+    for (size_t i = 0; i < num_nodes; ++i) {
+        output_endpoint ep;
+        ib >> ep.endpoint_id;
+        ib >> ep.target_id;
+        ib >> ep.target_port;
+        _output_endpoints.push_back(std::move(ep));
     }
 
     ib >> _is_body_program;
@@ -2240,6 +2534,9 @@ void program::load(cldnn::BinaryInputBuffer& ib,
             ib >> cached_kernel_ids;
             p_node.selected_impl->init_by_cached_kernels(get_kernels_cache(), cached_kernel_ids);
         }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        check_imported_onednn_inplace_post_ops(*this);
+#endif
 
         size_t conversion_count;
         ib >> conversion_count;
@@ -2335,4 +2632,9 @@ void program::load(cldnn::BinaryInputBuffer& ib,
             ib.seek_current_ptr(pad);
         }
     }
+
+    // UIA-2a: deterministically rebuild exec_axis and _storage_graph from deserialized port_binding_specs and _exec_mode.
+    _exec_axis = std::make_unique<exec_axis>(exec_axis::build(*this));
+    const auto mag = mutable_alias_graph::build(*this);
+    _storage_graph = std::make_unique<storage_graph>(storage_graph::build(*this, mag, *_exec_axis));
 }

@@ -316,12 +316,8 @@ reshape_inst::typed_primitive_inst(network& network, reshape_node const& node) :
     // if reshape operated in-place, postpone creation of the output until network run,
     // then create new memory object as the reinterpreted output of the previous primitive
     if (input_layout.is_static() && output_layout.is_static() && !node.get_dependency(0).is_type<read_value>()) {
-        if (!node.can_be_optimized()) {
-            _outputs = allocate_outputs();
-            _mem_allocated = true;
-        } else {
-            update_output_memory();
-        }
+        // UIA-1b-ii: an optimized-out static reshape no longer binds at construction; network::allocate_primitives() binds it in processing
+        // order once all instances exist (writers that need its memory defer, see rebind_reused_eltw_output()).
     } else {
         if (!_exec_deps.empty() && input_memory_ptr()) {
             update_output_memory();
@@ -348,13 +344,11 @@ void reshape_inst::update_output_memory() {
         return;
     }
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
-        get_node().get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
+    // _outputs has exactly one port here (reshape is single output); bind_output_tensor() releases the old pool block first
+    if (_outputs.empty()) {
+        _outputs.resize(1);
     }
-    _outputs = {_network.get_engine().reinterpret_buffer(input_memory(), _impl_params->get_output_layout())};
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }
 

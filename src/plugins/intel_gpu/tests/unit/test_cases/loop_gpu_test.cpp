@@ -26,6 +26,10 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/lstm_cell.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/tensor_iterator.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -1497,3 +1501,78 @@ TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
     std::filesystem::remove_all(dump_dir);
 }
 #endif  // GPU_DEBUG_CONFIG
+
+// A TensorIterator with two iteration-value outputs becomes one loop with two outputs. The loop addresses the consumers of its outputs by id,
+// so removing the Result reorders of a multi-output loop must not leave those ids dangling. With f32 inference precision no conversion
+// separates the loop from the Result reorders and the network failed at the first inference with
+// "Program doesn't contain primitive node: result:...".
+TEST(loop_gpu, dynamic_tensor_iterator_two_outputs_keeps_result_ids) {
+    constexpr size_t H = 16;
+    constexpr size_t I = 32;
+    const auto et = ov::element::f32;
+    auto sent = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, -1, static_cast<int64_t>(I)});
+    auto h_init = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto c_init = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto h_t = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto c_t = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto x = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, I});
+    auto w = ov::op::v0::Constant::create(et, ov::Shape{4 * H, I}, std::vector<float>(4 * H * I, 0.01f));
+    auto r = ov::op::v0::Constant::create(et, ov::Shape{4 * H, H}, std::vector<float>(4 * H * H, 0.01f));
+    auto c_h = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, static_cast<int64_t>(H)});
+    auto c_x = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, static_cast<int64_t>(I)});
+    auto cell = std::make_shared<ov::op::v4::LSTMCell>(std::make_shared<ov::op::v1::Reshape>(x, c_x, false),
+                                                       std::make_shared<ov::op::v1::Reshape>(h_t, c_h, false),
+                                                       std::make_shared<ov::op::v1::Reshape>(c_t, c_h, false),
+                                                       w,
+                                                       r,
+                                                       H);
+    auto c_out = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, 1, static_cast<int64_t>(H)});
+    auto h_o = std::make_shared<ov::op::v1::Reshape>(cell->output(0), c_out, false);
+    auto c_o = std::make_shared<ov::op::v1::Reshape>(cell->output(1), c_out, false);
+    auto body = std::make_shared<ov::Model>(ov::OutputVector{h_o, c_o}, ov::ParameterVector{x, h_t, c_t});
+    auto ti = std::make_shared<ov::op::v0::TensorIterator>();
+    ti->set_body(body);
+    ti->set_merged_input(h_t, h_init, h_o);
+    ti->set_merged_input(c_t, c_init, c_o);
+    ti->set_sliced_input(x, sent, 0, 1, 1, -1, 1);
+    auto out_h = ti->get_iter_value(h_o, -1);
+    auto out_c = ti->get_iter_value(c_o, -1);
+    auto model = std::make_shared<ov::Model>(
+        ov::ResultVector{std::make_shared<ov::op::v0::Result>(out_h), std::make_shared<ov::op::v0::Result>(out_c)},
+        ov::ParameterVector{sent, h_init, c_init});
+
+    auto run = [&](const ov::element::Type precision) {
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(precision)).create_infer_request();
+        std::vector<std::vector<float>> res;
+        for (const size_t len : {size_t{6}, size_t{3}, size_t{6}}) {
+            ov::Tensor s(et, ov::Shape{1, len, I});
+            std::fill_n(s.data<float>(), s.get_size(), 0.5f);
+            ov::Tensor h(et, ov::Shape{1, 1, H});
+            std::fill_n(h.data<float>(), h.get_size(), 0.1f);
+            request.set_input_tensor(0, s);
+            request.set_input_tensor(1, h);
+            request.set_input_tensor(2, h);
+            EXPECT_NO_THROW(request.infer());
+            for (size_t i = 0; i < 2; ++i) {
+                const auto out = request.get_output_tensor(i);
+                EXPECT_EQ(out.get_shape(), (ov::Shape{1, 1, H}));
+                res.emplace_back(out.data<float>(), out.data<float>() + out.get_size());
+            }
+        }
+        return res;
+    };
+    const auto f32_res = run(ov::element::f32);
+    ASSERT_EQ(f32_res.size(), 6u);
+    // the same input gives the same output for the first and the third run
+    EXPECT_EQ(f32_res[0], f32_res[4]);
+    EXPECT_EQ(f32_res[1], f32_res[5]);
+    // the f16 pipeline (conversion nodes between the loop and the Result) agrees within half precision
+    const auto f16_res = run(ov::element::f16);
+    ASSERT_EQ(f16_res.size(), f32_res.size());
+    for (size_t i = 0; i < f32_res.size(); ++i) {
+        for (size_t j = 0; j < f32_res[i].size(); ++j) {
+            EXPECT_NEAR(f32_res[i][j], f16_res[i][j], 2e-2f) << "run " << i << " element " << j;
+        }
+    }
+}

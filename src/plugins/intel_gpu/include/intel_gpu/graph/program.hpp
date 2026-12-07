@@ -13,6 +13,7 @@
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 
+#include <atomic>
 #include <list>
 #include <string>
 #include <vector>
@@ -29,6 +30,11 @@ struct topology;
 struct program_node;
 class layout_optimizer;
 class pass_manager;
+class alias_analysis;
+class storage_graph;
+class exec_axis;
+struct alias_validation_report;
+struct inplace_conflict_report;
 class base_pass;
 class program_wrapper;
 class kernels_cache;
@@ -36,6 +42,14 @@ class tensor_conversion;
 class ICompilationContext;
 using tensor_conversion_key = std::pair<data_types, data_types>;
 
+
+// UIA-3a-i: one network output as seen by the host. `endpoint_id` is the stable external name (Result / primitiveIDs); `target_id` + `target_port`
+// is where the data really is. They are equal with port 0 until an output reorder is extracted from behind a multi-output producer.
+struct output_endpoint {
+    primitive_id endpoint_id;
+    primitive_id target_id;
+    uint16_t target_port = 0;
+};
 
 struct program {
     using ptr = std::shared_ptr<program>;
@@ -50,6 +64,7 @@ struct program {
     friend class reorder_inputs;                    // to be removed when possible
     friend class remove_redundant_reorders;         // to be removed when possible
     friend class post_optimize_weights;             // to be removed when possible
+    friend class refreeze_onednn_inplace_post_ops;  // Phase 1a: publishes the inplace_conflict_report
     friend class prepare_primitive_fusing_through;  // to be removed when possible
     friend class reorder_transfer;                  // to be removed when possible
     friend class fuse_constant_transposes;          // to be removed when possible
@@ -162,9 +177,43 @@ public:
     std::vector<program_node*>& get_outputs() {
         return outputs;
     }  // ToDo: redesign reorder-inputs pass to make it const as_well as get_engine and get options
+    // UIA-3a-i: the single source of truth for host-visible outputs. Nodes that are marked as output but have no endpoint (e.g. built by hand or loaded from
+    // an old path) get an implicit {id, id, 0}; endpoints whose target no longer exists are dropped.
+    const std::vector<output_endpoint>& get_output_endpoints() const { return _output_endpoints; }
+    std::vector<output_endpoint> get_effective_output_endpoints() const;
     bool is_body_program() const { return _is_body_program; }
     bool can_be_optimized() const { return _can_be_optimized; }
     bool is_internal_program() const { return is_internal; }
+    // Phase 0.5a: alias classes of the compiled graph; built once in prepare_memory_dependencies (nullptr before it, and when it is skipped).
+    const alias_analysis* get_alias_analysis() const { return _alias_analysis.get(); }
+    // UIA-2a: unified port-level storage classes and cached execution axis; built once at the end of post_optimize_graph and rebuilt in program::load().
+    const storage_graph* get_storage_graph() const { return _storage_graph.get(); }
+    const exec_axis* get_exec_axis() const { return _exec_axis.get(); }
+    void set_exec_axis(std::unique_ptr<exec_axis> axis);
+    void set_storage_graph(std::unique_ptr<storage_graph> sg);
+    void set_inplace_conflict_report(std::unique_ptr<inplace_conflict_report> rep);
+    bool has_resolved_inplace_conflicts() const noexcept { return _has_resolved_inplace_conflicts; }
+    void mark_resolved_inplace_conflicts() noexcept { _has_resolved_inplace_conflicts = true; }
+    void increment_inplace_analysis_exception_count() noexcept { ++m_inplace_analysis_exception_count; }
+    uint64_t get_inplace_analysis_exception_count() const noexcept { return m_inplace_analysis_exception_count; }
+    void set_inplace_conflict_fault_for_test(bool inject, bool force_release_fallback = false) const noexcept {
+        m_force_release_exception_fallback_for_test = force_release_fallback;
+        m_inject_inplace_conflict_fault.store(inject);
+    }
+    bool take_inplace_conflict_fault_for_test(bool* force_release_fallback = nullptr) const noexcept {
+        const bool v = m_inject_inplace_conflict_fault.exchange(false);
+        if (force_release_fallback != nullptr) {
+            *force_release_fallback = v && m_force_release_exception_fallback_for_test;
+        }
+        if (v) {
+            m_force_release_exception_fallback_for_test = false;
+        }
+        return v;
+    }
+    // Phase 0.5b: shadow validation report (report only). nullptr when enable_alias_shadow_validation is off or prepare_memory_dependencies did not run.
+    const alias_validation_report* get_alias_validation_report() const { return _alias_validation_report.get(); }
+    // Phase 1a: record of the last resolve_inplace_conflicts run (counters / log; nullptr before post_optimize_graph ran the pass).
+    const inplace_conflict_report* get_inplace_conflict_report() const { return _inplace_conflict_report.get(); }
     const nodes_ordering& get_processing_order() const;
     nodes_ordering& get_processing_order();
     const std::vector<primitive_id>& get_allocating_order(bool forced_update = false);
@@ -223,6 +272,8 @@ public:
     bool extract_and_remove(program_node& node);
 
     bool extract(program_node& node);
+    // UIA-3a-i: re-point the endpoints that targeted `from_target_id` at `port` of `to`.
+    void retarget_output_endpoints(const primitive_id& from_target_id, program_node& to, int32_t port);
 
     bool move_node(program_node& node,
                    program_node& new_prev,
@@ -319,8 +370,12 @@ public:
     bool is_new_shape_infer() const { return new_shape_infer; }
     layout_optimizer& get_layout_optimizer() const { return *_layout_optimizer; }
 
+    uint32_t allocate_unique_id() { return static_cast<uint32_t>(_next_unique_id++); }
+    void assign_missing_unique_ids();
+
 private:
     uint32_t prog_id = 0;
+    size_t _next_unique_id = 1;
     engine& _engine;
     stream::ptr _stream;
     // TODO: Consider moving it to engine
@@ -331,9 +386,19 @@ private:
     std::shared_ptr<ov::threading::IStreamsExecutor> _task_executor = nullptr;
     std::list<program_node*> inputs;
     std::vector<program_node*> outputs;
+    std::vector<output_endpoint> _output_endpoints;
     nodes_ordering processing_order;
     std::vector<primitive_id> allocating_order;
     std::unique_ptr<pass_manager> pm;
+    std::unique_ptr<exec_axis> _exec_axis;
+    std::unique_ptr<storage_graph> _storage_graph;
+    std::unique_ptr<alias_analysis> _alias_analysis;
+    std::unique_ptr<alias_validation_report> _alias_validation_report;
+    std::unique_ptr<inplace_conflict_report> _inplace_conflict_report;
+    bool _has_resolved_inplace_conflicts = false;
+    uint64_t m_inplace_analysis_exception_count = 0;
+    mutable std::atomic<bool> m_inject_inplace_conflict_fault{false};
+    mutable bool m_force_release_exception_fallback_for_test = false;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     bool is_internal = false;
     // Forced oneDNN impls optimization attribute

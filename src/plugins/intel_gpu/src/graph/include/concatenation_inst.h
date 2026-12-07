@@ -40,6 +40,10 @@ public:
     static std::string to_string(concatenation_node const& node);
 
     typed_primitive_inst(network& network, concatenation_node const& node);
+
+    // UIA-1b-ii Pass 2a: bind the output memory of this in-place concat (the holder) to all its predecessors, nested in-place concats included.
+    // Called by network::allocate_primitives() in processing order (inner holders first, so the outermost holder wins), not by the constructor.
+    void bind_slot_predecessors();
 };
 
 using concatenation_inst = typed_primitive_inst<concatenation>;
