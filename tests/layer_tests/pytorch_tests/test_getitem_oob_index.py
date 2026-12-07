@@ -77,7 +77,7 @@ class TestSplitGetitemOOBIndex(PytorchLayerTest):
         # exception for out-of-bounds index.
         # Static input shape is required so the OOB check can compute num_splits.
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,), input=[1, 10])
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,), input=[1, 10])
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -93,7 +93,7 @@ class TestSplitGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,), input=[1, 10])
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,), input=[1, 10])
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -109,7 +109,7 @@ class TestSplitGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         # Valid indices should convert successfully
-        ov_model = ov.convert_model(scripted, example_input=(sample_input,), input=[1, 10])
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(sample_input,), input=[1, 10])
         assert ov_model is not None
 
 
@@ -154,7 +154,7 @@ class TestSplitSizesGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,))
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -170,7 +170,7 @@ class TestSplitSizesGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,))
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -185,7 +185,7 @@ class TestSplitSizesGetitemOOBIndex(PytorchLayerTest):
         except Exception:
             pytest.skip("torch.jit.script rejected the model")
 
-        ov_model = ov.convert_model(scripted, example_input=(sample_input,))
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
         assert ov_model is not None
 
 
@@ -223,7 +223,7 @@ class TestChunkGetitemOOBIndex(PytorchLayerTest):
         except Exception:
             pytest.skip("torch.jit.script rejected the model")
 
-        ov_model = ov.convert_model(scripted, example_input=(sample_input,))
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
         assert ov_model is not None
 
 
@@ -274,7 +274,7 @@ class TestListConstructGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,))
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -290,7 +290,7 @@ class TestListConstructGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,))
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -305,7 +305,7 @@ class TestListConstructGetitemOOBIndex(PytorchLayerTest):
         except Exception:
             pytest.skip("torch.jit.script rejected the model")
 
-        ov_model = ov.convert_model(scripted, example_input=(sample_input,))
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
         assert ov_model is not None
 
 
@@ -381,7 +381,7 @@ class TestListUnpackGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,))
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -397,7 +397,7 @@ class TestListUnpackGetitemOOBIndex(PytorchLayerTest):
             pytest.skip("torch.jit.script rejected the model")
 
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(sample_input,))
+            ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -412,7 +412,7 @@ class TestListUnpackGetitemOOBIndex(PytorchLayerTest):
         except Exception:
             pytest.skip("torch.jit.script rejected the model")
 
-        ov_model = ov.convert_model(scripted, example_input=(sample_input,))
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
         assert ov_model is not None
 
     @pytest.mark.precommit
@@ -428,5 +428,5 @@ class TestListUnpackGetitemOOBIndex(PytorchLayerTest):
         except Exception:
             pytest.skip("torch.jit.script rejected the model")
 
-        ov_model = ov.convert_model(scripted, example_input=(sample_input,))
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(sample_input,))
         assert ov_model is not None

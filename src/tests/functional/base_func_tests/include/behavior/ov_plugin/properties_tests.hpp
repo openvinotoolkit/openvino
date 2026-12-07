@@ -53,6 +53,8 @@ public:
 
     void SetUp() override;
 
+    void TearDown() override;
+
     AnyMap compileModelProperties;
 };
 

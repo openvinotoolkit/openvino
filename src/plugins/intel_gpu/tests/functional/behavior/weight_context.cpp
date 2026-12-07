@@ -70,7 +70,7 @@ std::tuple<std::shared_ptr<ov::weight_sharing::Context>, std::shared_ptr<::ov::S
     const size_t source_id = source_id_generator();
     auto raw = std::make_shared<ov::AlignedBuffer>(source_buffer_size, alignment);
 
-    auto source_buffer = std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(raw->get_ptr<char>(),
+    auto source_buffer = std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(raw->data_as<char>(),
                                                                                                   raw->size(),
                                                                                                   raw,
                                                                                                   ::ov::create_base_descriptor(source_id, 0, raw));
@@ -83,7 +83,7 @@ std::tuple<std::shared_ptr<ov::weight_sharing::Context>, std::shared_ptr<::ov::S
     for (const auto& constant : constants) {
         auto const_descriptor = ::ov::create_base_descriptor(source_id, constant_id, source_buffer);
         auto weight_sharing_constant_buffer_view =
-            std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(source_buffer->get_ptr<char>() + constant_id,
+            std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(source_buffer->data_as<char>() + constant_id,
                                                                                      constant->get_byte_size(),
                                                                                      source_buffer,
                                                                                      const_descriptor);
@@ -91,7 +91,7 @@ std::tuple<std::shared_ptr<ov::weight_sharing::Context>, std::shared_ptr<::ov::S
         auto shared_constant =
             std::make_shared<ov::op::v0::Constant>(constant->get_element_type(), constant->get_shape(), weight_sharing_constant_buffer_view);
         shared_constant->set_friendly_name(constant->get_friendly_name());
-        std::memcpy(weight_sharing_constant_buffer_view->get_ptr(), constant->get_data_ptr(), constant->get_byte_size());
+        std::memcpy(weight_sharing_constant_buffer_view->data(), constant->get_data_ptr(), constant->get_byte_size());
 
         ov::replace_node(constant, shared_constant);
 
