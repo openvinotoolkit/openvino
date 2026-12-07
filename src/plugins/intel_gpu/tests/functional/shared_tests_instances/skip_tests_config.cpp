@@ -257,7 +257,8 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"__(.*smoke_LPT/GroupConvolutionTransformationGPU\..*f16_\[1,6,24,24\]_GPU_f32_4D_\[1,6,24,24\]_\[1,6,18,18\]_.*_reshape_on_weights_max_pool_.*)__"));
             patterns.push_back(std::regex(R"__(.*smoke_LPT/MatMulTransformation\..*f16_GPU_\[1,4,12,2\]_level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 25\.5 \}.*\[1,4,2,12\]_level=256_shape=\[\]_input_low=\{ -12\.8 \}.*)__"));
             patterns.push_back(std::regex(R"__(.*smoke_LPT_4D/ConvolutionBackpropDataTransformationGPU\..*/f16_.*input_high=\{ 255 \}_output_low=\{ -12\.7 \}.*)__"));
-            // Failed in CI Win platform
+#if defined(_WIN32)
+            // Failed in CI Win PTL
             // patterns.push_back(std::regex(R"(.*MatmulWeightsDecompression.*)"));
             // patterns.push_back(std::regex(R"(.*MoECompressed.*)"));
             // patterns.push_back(std::regex(R"(.*ScaledAttnLayerGPUTest.*)"));
@@ -271,6 +272,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // patterns.push_back(std::regex(R"(.*smoke_MatMul/UserQueueWeightsUpdateTest.*)"));
             // patterns.push_back(std::regex(R"(.*smoke_BehaviorTests/OVInferRequestIOTensorTest.failToSetTensorWithIncorrectName/targetDevice=GPU_configItem=NUM_STREAMS_AUTO.*)"));
             // patterns.push_back(std::regex(R"(.*smoke_LPT/ClampTransformation.CompareWithRefImpl/f32_\[1,3,16,16\]_GPU_f32_level=256_shape=\[1,1,1,1\]_input_low=\{ 0 \}_input_high=\{ 255 \}_output_low=\{ 0 \}_output_high\{ 127 \}_precision=_min=0max=127.*)"));
+#endif
         }
 
         return patterns;

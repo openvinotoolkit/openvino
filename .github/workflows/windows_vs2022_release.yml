@@ -109,7 +109,7 @@ jobs:
       GTEST_TOTAL_SHARDS: '1'
       GTEST_SHARD_INDEX: ${{ matrix.shard }}
       NEO_CACHE_PERSISTENT: '1'
-      NEO_CACHE_MAX_SIZE: '10737418240' # 10 GB
+      NEO_CACHE_MAX_SIZE: '16106127360' # 15 GB, TODO: extend to Unit tests as well
       NEO_CACHE_STATS: '1'
       PARALLEL_TEST_SCRIPT: "${{ github.workspace }}\\install\\tests\\functional_test_utils\\layer_tests_summary\\run_parallel.py"
       PARALLEL_TEST_CACHE: "${{ github.workspace }}\\install\\tests\\test_cache_gpu_func_ptl.lst"
@@ -144,8 +144,9 @@ jobs:
 
       - name: Check NEO cache dir size
         run: |
-          $dir = $env:NEO_CACHE_DIR
-          if (-not $dir) { $dir = Join-Path $env:LOCALAPPDATA 'NEO\neo_compiler_cache' }
+          # Single source of truth for the NEO cache dir; shared with the following steps via GITHUB_ENV
+          $dir = Join-Path $env:LOCALAPPDATA 'OpenVINO\ptl-compiler-cache'
+          "NEO_CACHE_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "NEO cache dir: $dir"
           if (Test-Path $dir) {
             $size = (Get-ChildItem $dir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
@@ -173,10 +174,25 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-tests-gpu-func-ptl-stamp-
               
       - name: Run GPU functional tests
+        # run: |
+        #   . "${{ env.INSTALL_DIR }}\\setupvars.ps1"
+        #   & "${{ env.INSTALL_TEST_DIR }}\\ov_gpu_func_tests.exe" "--gtest_filter=*smoke*" "--gtest_output=xml:${{ env.INSTALL_TEST_DIR }}\\TEST-gpu-functional-${{ matrix.shard }}.xml"
+        # timeout-minutes: 240
+        env:
+          NEO_CACHE_PERSISTENT: '1'
+          GPU_TEST_FILTER: '*smoke*'
         run: |
-          . "${{ env.INSTALL_DIR }}\\setupvars.ps1"
-          & "${{ env.INSTALL_TEST_DIR }}\\ov_gpu_func_tests.exe" "--gtest_filter=*smoke*" "--gtest_output=xml:${{ env.INSTALL_TEST_DIR }}\\TEST-gpu-functional-${{ matrix.shard }}.xml"
-        timeout-minutes: 240
+          . "$env:INSTALL_DIR\setupvars.ps1"
+          New-Item -ItemType Directory -Force -Path $env:NEO_CACHE_DIR | Out-Null
+          if (Test-Path -LiteralPath $env:TEST_RESULTS_DIR) {
+            Remove-Item -LiteralPath $env:TEST_RESULTS_DIR -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $env:TEST_RESULTS_DIR | Out-Null
+          if (-not (Test-Path -LiteralPath $env:PARALLEL_TEST_CACHE)) {
+            New-Item -ItemType File -Path $env:PARALLEL_TEST_CACHE | Out-Null
+          }
+          python "$env:PARALLEL_TEST_SCRIPT" -e "$env:INSTALL_TEST_DIR\ov_gpu_func_tests.exe" -c "$env:PARALLEL_TEST_CACHE" -w "$env:TEST_RESULTS_DIR" -j 16 -s suite -rf 1 --process_timeout 5400 -- --gtest_print_time=1 --report_unique_name "--gtest_filter=$env:GPU_TEST_FILTER"
+        timeout-minutes: 500
 
       - name: Save tests execution time
         if: github.ref_name == 'master'
@@ -189,11 +205,7 @@ jobs:
         if: always()
         run: |
           $f = $env:NEO_STATS_FILE
-          if (-not $f) {
-            $dir = $env:NEO_CACHE_DIR
-            if (-not $dir) { $dir = Join-Path $env:LOCALAPPDATA 'NEO\neo_compiler_cache' }
-            $f = Join-Path $dir 'stats'
-          }
+          if (-not $f) { $f = Join-Path $env:NEO_CACHE_DIR 'stats' }
           $dir = Split-Path $f -Parent
           Write-Host "NEO stats file: $f"
           if (-not (Test-Path $f)) {
