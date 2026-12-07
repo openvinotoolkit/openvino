@@ -1258,9 +1258,9 @@ void program::fuse_nodes(program_node &fused_node,
                          program_node &peer_node,
                          std::map<primitive_id, std::vector<std::pair<primitive_id, size_t>>>* fusing_history) {
     auto peer_layouts = peer_node.get_output_layouts();
-    OPENVINO_ASSERT(peer_layouts.size() == 1 || (peer_layouts.size() == 2 && peer_node.is_type<dynamic_quantize>()));
-    if (peer_layouts.size() == 2) {
-        fused_node.set_num_outputs(2);
+    OPENVINO_ASSERT(peer_layouts.size() == 1 || ((peer_layouts.size() == 2 || peer_layouts.size() == 3) && peer_node.is_type<dynamic_quantize>()));
+    if (peer_layouts.size() > 1) {
+        fused_node.set_num_outputs(peer_layouts.size());
     }
 
     fused_primitive_desc local_desc(peer_node.get_primitive());

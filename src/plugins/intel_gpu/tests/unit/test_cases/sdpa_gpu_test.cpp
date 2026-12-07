@@ -1009,9 +1009,7 @@ TEST_P(sdpa_micro_prefetch_k_test, multi_tile_k_runs_micro_sdpa) {
         GTEST_SKIP() << "sdpa_micro requires a device with systolic (immad) support";
     if (device_info.arch < cldnn::gpu_arch::xe_hpc)
         GTEST_SKIP() << "PREFETCH_K0/PREFETCH_K are only emitted for arch >= xe_hpc; this device "
-                        "runs sdpa_micro without the prefetch under test"; 
-    if (device_info.arch == cldnn::gpu_arch::xe3p && p.head_size <= 64)
-        GTEST_SKIP() << "micro SDPA is disabled on xe3p for head_size <= 64";
+                        "runs sdpa_micro without the prefetch under test";
 
     const ov::Shape q_shape{1, static_cast<size_t>(p.num_heads), static_cast<size_t>(p.seq_len_q),
                             static_cast<size_t>(p.head_size)};
@@ -5061,5 +5059,151 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_opt_f32_output_scale_input,
                                            sdpa_opt_f32_output_scale_input_params{-2, false},
                                            sdpa_opt_f32_output_scale_input_params{-16, false}),
                          sdpa_opt_f32_output_scale_input_test::PrintToStringParamName);
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+struct sdpa_micro_prefill_opt_params {
+    size_t head_size;
+    size_t num_heads;
+    size_t seq_len;
+    bool is_causal;
+    data_types dt = data_types::f16;
+};
+
+class sdpa_micro_prefill_opt_test : public ::testing::TestWithParam<sdpa_micro_prefill_opt_params> {
+public:
+    static std::string PrintToStringParamName(const testing::TestParamInfo<sdpa_micro_prefill_opt_params>& info) {
+        const auto& p = info.param;
+        return std::string(p.dt == data_types::bf16 ? "bf16" : "f16") + "_d" + std::to_string(p.head_size) + "_h" +
+               std::to_string(p.num_heads) + "_s" + std::to_string(p.seq_len) + (p.is_causal ? "_causal" : "_full");
+    }
+
+protected:
+    template <typename T>
+    void run() {
+        const auto& p = GetParam();
+        auto& engine = get_test_engine();
+        const auto& device_info = engine.get_device_info();
+        if (!device_info.supports_immad) {
+            GTEST_SKIP() << "sdpa_micro requires a device with systolic (immad) support";
+        }
+
+        tests::random_generator rg;
+        rg.set_seed(GET_SUITE_NAME);
+
+        const ov::Shape qkv_shape{1, p.num_heads, p.seq_len, p.head_size};
+        const layout qkv_layout(qkv_shape, p.dt, format::bfyx);
+
+        const auto q_data = rg.generate_random_1d<T>(qkv_layout.count(), -1.0f, 1.0f);
+        const auto k_data = rg.generate_random_1d<T>(qkv_layout.count(), -1.0f, 1.0f);
+        const auto v_data = rg.generate_random_1d<T>(qkv_layout.count(), -1.0f, 1.0f);
+
+        auto q_mem = engine.allocate_memory(qkv_layout);
+        auto k_mem = engine.allocate_memory(qkv_layout);
+        auto v_mem = engine.allocate_memory(qkv_layout);
+        set_values(q_mem, q_data);
+        set_values(k_mem, k_data);
+        set_values(v_mem, v_data);
+
+        topology topo;
+        topo.add(input_layout("q", qkv_layout));
+        topo.add(input_layout("k", qkv_layout));
+        topo.add(input_layout("v", qkv_layout));
+        topo.add(scaled_dot_product_attention("sdpa",
+                                              {input_info("q"), input_info("k"), input_info("v")},
+                                              p.is_causal,
+                                              -1,
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {0, 1, 2, 3},
+                                              {},
+                                              false));
+        topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+
+        auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+        net->set_input_data("q", q_mem);
+        net->set_input_data("k", k_mem);
+        net->set_input_data("v", v_mem);
+        auto output = net->execute().at("result").get_memory();
+
+        std::string sdpa_id;
+        for (const auto& info : net->get_primitives_info()) {
+            if (info.type_id == "scaled_dot_product_attention") {
+                sdpa_id = info.original_id;
+                break;
+            }
+        }
+        ASSERT_FALSE(sdpa_id.empty()) << "Expected an SDPA primitive";
+        const auto inst = net->get_primitive(sdpa_id);
+        const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+        ASSERT_NE(kernels.find("sdpa_micro"), std::string::npos) << "Executed kernels: " << kernels;
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(p.head_size));
+        std::vector<double> expected(p.num_heads * p.seq_len * p.head_size, 0.0);
+        std::vector<double> weights(p.seq_len);
+        for (size_t h = 0; h < p.num_heads; ++h) {
+            for (size_t i = 0; i < p.seq_len; ++i) {
+                const size_t visible = p.is_causal ? (i + 1) : p.seq_len;
+                double max_logit = -std::numeric_limits<double>::infinity();
+                for (size_t j = 0; j < visible; ++j) {
+                    double dot = 0.0;
+                    for (size_t e = 0; e < p.head_size; ++e) {
+                        dot += static_cast<double>(q_data[(h * p.seq_len + i) * p.head_size + e]) *
+                               static_cast<double>(k_data[(h * p.seq_len + j) * p.head_size + e]);
+                    }
+                    weights[j] = dot * scale;
+                    max_logit = std::max(max_logit, weights[j]);
+                }
+                double sum = 0.0;
+                for (size_t j = 0; j < visible; ++j) {
+                    weights[j] = std::exp(weights[j] - max_logit);
+                    sum += weights[j];
+                }
+                auto* out = &expected[(h * p.seq_len + i) * p.head_size];
+                for (size_t j = 0; j < visible; ++j) {
+                    const double prob = weights[j] / sum;
+                    for (size_t e = 0; e < p.head_size; ++e) {
+                        out[e] += prob * static_cast<double>(v_data[(h * p.seq_len + j) * p.head_size + e]);
+                    }
+                }
+            }
+        }
+
+        ASSERT_EQ(output->get_layout().get_shape(), qkv_shape);
+        cldnn::mem_lock<float, mem_lock_type::read> output_data(output, get_test_stream());
+        ASSERT_EQ(output_data.size(), expected.size());
+        const double tolerance = p.dt == data_types::bf16 ? 2e-2 : 1e-2;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(output_data[i])) << "Non-finite output at index " << i;
+            ASSERT_NEAR(static_cast<double>(output_data[i]), expected[i], tolerance) << "Mismatch at index " << i;
+        }
+    }
+};
+
+TEST_P(sdpa_micro_prefill_opt_test, matches_reference) {
+    if (GetParam().dt == data_types::bf16)
+        run<ov::bfloat16>();
+    else
+        run<ov::float16>();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_sdpa_micro_prefill_opt,
+    sdpa_micro_prefill_opt_test,
+    ::testing::Values(
+        // d=64 non-causal unaligned S=290 (xe3_h64 + BLOCK_Q + BLOCK_2D_A)
+        sdpa_micro_prefill_opt_params{64, 4, 290, false, data_types::f16},
+        // d=96 causal unaligned S=257 (BLOCK_Q_PARTIAL_UINTS=3 + LPT + dead-VS skip + BLOCK_2D_A)
+        sdpa_micro_prefill_opt_params{96, 4, 257, true, data_types::f16},
+        sdpa_micro_prefill_opt_params{96, 4, 257, true, data_types::bf16},
+        // d=128 causal unaligned S=257 (BLOCK_Q + LPT + BLOCK_2D_A)
+        sdpa_micro_prefill_opt_params{128, 4, 257, true, data_types::f16}),
+    sdpa_micro_prefill_opt_test::PrintToStringParamName);
+#endif
 
 } // namespace

@@ -298,6 +298,8 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
 
 #if IS_PAGED_ATTENTION
     uint wg_j0 = subsequence_query_block_idx;
+#elif IS_CAUSAL
+    uint wg_j0 = (get_num_groups(0) - 1 - get_group_id(0)) * ugemm_kq_wg_tile_n;
 #else
     uint wg_j0 = get_group_id(0) * ugemm_kq_wg_tile_n;
 #endif
@@ -584,6 +586,57 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
 #ifdef BLOCK_Q
     tile_load_block_rem_q(
             &Q_tile, (global uint *)Q, q, ldq >> 1, 0, wg_j0 + q0_copy);
+#elif defined(BLOCK_Q_PARTIAL_UINTS)
+#define Q_PARTIAL_OFF8 0
+#define Q_PARTIAL_OFF4 (Q_PARTIAL_OFF8 + ((BLOCK_Q_PARTIAL_UINTS) & 8))
+#define Q_PARTIAL_OFF2 (Q_PARTIAL_OFF4 + ((BLOCK_Q_PARTIAL_UINTS) & 4))
+#define Q_PARTIAL_OFF1 (Q_PARTIAL_OFF2 + ((BLOCK_Q_PARTIAL_UINTS) & 2))
+    tile_fill(Q_tile, 0u);
+#pragma unroll
+    for (int jj = 0; jj < q_tile_sg_n; jj++) {
+#if REMAINDER_Q
+        if ((int)(wg_j0 + q0_copy + jj) < q)
+#endif
+        {
+            const global uint *q_row = (const global uint *)Q
+                    + (size_t)(wg_j0 + q0_copy + jj) * (ldq >> 1);
+#if (BLOCK_Q_PARTIAL_UINTS & 8)
+            uint8 v8 = intel_sub_group_block_read8(
+                    q_row + Q_PARTIAL_OFF8 * SUBGROUP_SIZE);
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 0] = v8.s0;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 1] = v8.s1;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 2] = v8.s2;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 3] = v8.s3;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 4] = v8.s4;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 5] = v8.s5;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 6] = v8.s6;
+            Q_tile.x[jj][Q_PARTIAL_OFF8 + 7] = v8.s7;
+#endif
+#if (BLOCK_Q_PARTIAL_UINTS & 4)
+            uint4 v4 = intel_sub_group_block_read4(
+                    q_row + Q_PARTIAL_OFF4 * SUBGROUP_SIZE);
+            Q_tile.x[jj][Q_PARTIAL_OFF4 + 0] = v4.s0;
+            Q_tile.x[jj][Q_PARTIAL_OFF4 + 1] = v4.s1;
+            Q_tile.x[jj][Q_PARTIAL_OFF4 + 2] = v4.s2;
+            Q_tile.x[jj][Q_PARTIAL_OFF4 + 3] = v4.s3;
+#endif
+#if (BLOCK_Q_PARTIAL_UINTS & 2)
+            uint2 v2 = intel_sub_group_block_read2(
+                    q_row + Q_PARTIAL_OFF2 * SUBGROUP_SIZE);
+            Q_tile.x[jj][Q_PARTIAL_OFF2 + 0] = v2.s0;
+            Q_tile.x[jj][Q_PARTIAL_OFF2 + 1] = v2.s1;
+#endif
+#if (BLOCK_Q_PARTIAL_UINTS & 1)
+            uint v1 = intel_sub_group_block_read(
+                    q_row + Q_PARTIAL_OFF1 * SUBGROUP_SIZE);
+            Q_tile.x[jj][Q_PARTIAL_OFF1 + 0] = v1;
+#endif
+        }
+    }
+#undef Q_PARTIAL_OFF1
+#undef Q_PARTIAL_OFF2
+#undef Q_PARTIAL_OFF4
+#undef Q_PARTIAL_OFF8
 #elif Q_ALIGN >= 4
     tile_load(&Q_tile, (global uint *)Q, (d + 1) >> 1, q, ldq >> 1, 0,
             wg_j0 + q0_copy);
@@ -745,11 +798,14 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
     const float neg_inf = -INFINITY;
 
 #pragma unroll
-    for (int q = 0; q < n_col_sg; q++)
-        intel_sub_group_block_write(
-                (local uint *)&S_max_slm[(q + sg_ij * n_col_sg)
-                        * SUBGROUP_SIZE],
-                as_uint(neg_inf));
+    for (uint q_col_init = 0; q_col_init < n_col_sg; q_col_init++) {
+        if ((q_col_init + sg_ij * n_col_sg) * SUBGROUP_SIZE < ugemm_kq_wg_tile_n) {
+            intel_sub_group_block_write(
+                    (local uint *)&S_max_slm[(q_col_init + sg_ij * n_col_sg)
+                            * SUBGROUP_SIZE],
+                    as_uint(neg_inf));
+        }
+    }
 
     /* Clear accumulator */
     a_tile_type A_tile;
@@ -1737,25 +1793,33 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
         }
     #endif
 #else
-        /* When FOLD_VAL_SCALES_INTO_OUTPUT, the micro-kernel is generated without A scaling or
-           offsetting, so it takes no quantization arguments; they are applied in the epilogue. */
-        a_tile_type A_tile1 = ugemm_vs(
-                V, ldv, S_slm, ugemm_kq_wg_tile_m, d, ugemm_kq_wg_tile_n,
-                k_chunk, 0, 0, 0, sg_i_vs, sg_j_vs, (local char *)ugemm_slm
+    #if !V_FULL
+        if (ugemm_vs_barrier_count > 0
+                || (int)(sg_i_vs * ugemm_vs_sg_tile_m) < d) {
+    #endif
+            /* When FOLD_VAL_SCALES_INTO_OUTPUT, the micro-kernel is generated without A scaling or
+               offsetting, so it takes no quantization arguments; they are applied in the epilogue. */
+            a_tile_type A_tile1 = ugemm_vs(
+                    V, ldv, S_slm, ugemm_kq_wg_tile_m, d, ugemm_kq_wg_tile_n,
+                    k_chunk, 0, 0, 0, sg_i_vs, sg_j_vs, (local char *)ugemm_slm
 #if (VAL_SCALES == QUANTIZE_2D) && !FOLD_VAL_SCALES_INTO_OUTPUT
-                ,
-                V_scales
+                    ,
+                    V_scales
 #endif
 #if VAL_ZERO_POINTS && !FOLD_VAL_SCALES_INTO_OUTPUT
-                ,
-                V_zp
+                    ,
+                    V_zp
 #endif
 #if ((VAL_SCALES == QUANTIZE_2D) || VAL_ZERO_POINTS) \
         && !FOLD_VAL_SCALES_INTO_OUTPUT
-                ,
-                ldvq
+                    ,
+                    ldvq
 #endif
-        );
+            );
+            tile_binary(A_tile, A_tile1, binary_add);
+    #if !V_FULL
+        }
+    #endif
 
         V += (TRANSPOSE_V ? ugemm_kq_wg_tile_m : ldv * ugemm_kq_wg_tile_m) / VAL_ELEMENTS_PER_BYTE;
 #endif
@@ -1769,11 +1833,6 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
   #if !IS_VALUE_BY_CHANNEL
         V_zp += ldvq * ugemm_kq_wg_tile_m / VAL_ZP_ELEMENTS_PER_BYTE;
   #endif
-#endif
-#if IS_PAGED_ATTENTION && !IS_PREFILL
-        // already done
-#else
-        tile_binary(A_tile, A_tile1, binary_add);
 #endif
     k0 += k_chunk;
     }

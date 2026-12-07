@@ -27,6 +27,8 @@
 #include "border_inst.h"
 #include "lora_inst.h"
 #include "mvn_inst.h"
+#include "rms_inst.h"
+#include "dynamic_quantize_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "qsa_indexer_inst.h"
 #include "sparse_pa_inst.h"
@@ -624,6 +626,13 @@ bool crop_in_place_optimization::match(const program_node& node,
             if (mvn_prim->requires_alignment(crop_layout.get_partial_shape())) {
                 return false;
             }
+        }
+        // Fused MVN/RMS + DynamicQuantize kernels require contiguous unpadded inputs.
+        if ((user->is_type<mvn>() || user->is_type<rms>()) &&
+            std::any_of(user->get_fused_primitives().begin(), user->get_fused_primitives().end(), [](const fused_primitive_desc& f) {
+                return f.is_type<dynamic_quantize>();
+            })) {
+            return false;
         }
     }
 

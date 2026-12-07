@@ -4,8 +4,10 @@
 
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/dynamic_quantize.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
@@ -1648,3 +1650,534 @@ INSTANTIATE_TEST_SUITE_P(rms_gpu_fsv16,
                          [](const ::testing::TestParamInfo<rms_fsv16_case>& info) {
                              return info.param.name;
                          });
+
+// Dynamic shapes for d=64 (4D QK-Norm), d=2560 (items=10 cascade 8+2), and d=3584 (items=14 cascade 8+4+2)
+TEST(rms_gpu_test, rms_test_bfyx_opt_qk_norm_d64_dyn) {
+    auto& engine = get_test_engine();
+    const ov::PartialShape in_shape{1, 4, 16, 64};
+    auto in_layout_dyn = layout{ov::PartialShape{-1, 4, -1, 64}, data_types::f16, format::bfyx};
+    auto input = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+    auto gamma = engine.allocate_memory({ov::PartialShape{1, 1, 1, 64}, data_types::f16, format::bfyx});
+    auto output_ref = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+
+    tests::set_random_values<ov::float16>(input, true, 8, 16);
+    tests::set_random_values<ov::float16>(gamma, false, 8, 16);
+    rms_ref<ov::float16>(input, gamma, output_ref, 1e-6f);
+
+    topology topology;
+    topology.add(input_layout("input", in_layout_dyn));
+    topology.add(data("gamma", gamma));
+    topology.add(rms("rms", input_info("input"), input_info("gamma"), 1e-6f));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"rms", {format::bfyx, "rms_gpu_bfyx_opt"}}
+    }));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto impl = network.get_primitive("rms")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_TRUE(impl->is_dynamic());
+    ASSERT_EQ(impl->get_kernel_name(), "rms_gpu_bfyx_opt");
+
+    auto output = network.execute().at("rms").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(output, get_test_stream());
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(output_ref, get_test_stream());
+    for (size_t i = 0; i < output_ref->count(); ++i) {
+        const float tol = std::max(0.01f, std::fabs(static_cast<float>(ref_ptr[i])) * 0.01f);
+        ASSERT_NEAR(static_cast<float>(out_ptr[i]), static_cast<float>(ref_ptr[i]), tol) << "i=" << i;
+    }
+}
+
+TEST(rms_gpu_test, rms_test_bfyx_opt_cascade_d2560_and_d3584_dyn) {
+    run_rms_typed<ov::float16>("rms_gpu_bfyx_opt", ov::PartialShape{2, 3, 2560}, /*with_gamma=*/true, /*dynamic=*/true);
+    run_rms_typed<ov::float16>("rms_gpu_bfyx_opt", ov::PartialShape{2, 3, 3584}, /*with_gamma=*/true, /*dynamic=*/true);
+}
+
+class rms_int8_dynamic_quantize_test : public ::testing::TestWithParam<std::tuple<size_t, uint64_t>> {};
+
+TEST_P(rms_int8_dynamic_quantize_test, rms_test_bfyx_opt_static_int8_dynamic_quantize) {
+    auto& engine = get_test_engine();
+    const auto& [data_size, group_size] = GetParam();
+    const ov::Shape input_shape{4, 2, data_size};
+    constexpr float epsilon = 1e-6f;
+
+    auto input = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    auto gamma = engine.allocate_memory({ov::Shape{1, 1, data_size}, data_types::f16, format::bfyx});
+
+    std::vector<ov::float16> input_data(ov::shape_size(input_shape));
+    std::vector<ov::float16> gamma_data(data_size);
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = ov::float16(static_cast<float>(static_cast<int>(i % 127) - 63) / 16.0f);
+    }
+    for (size_t i = 0; i < gamma_data.size(); ++i) {
+        gamma_data[i] = ov::float16(0.75f + static_cast<float>(i % 17) / 32.0f);
+    }
+    set_values(input, input_data);
+    set_values(gamma, gamma_data);
+
+    dynamic_quantize::Attributes dq_config;
+    dq_config.quantization_type = QuantizationType::Symmetric;
+    dq_config.quantization_dt = data_types::i8;
+    dq_config.scale_dt = data_types::f16;
+    dq_config.zp_dt = data_types::dynamic;
+    dq_config.group_sizes = {1, 1, group_size};
+    dq_config.scales_zp_output_order = {0, 1, 2};
+    dq_config.output_storage_type = OutputStorageType::Planar;
+
+    ov::Shape scale_shape = input_shape;
+    scale_shape.back() = (group_size == UINT64_MAX) ? 1 : (input_shape.back() / static_cast<size_t>(group_size));
+
+    auto make_topology = [&]() {
+        topology topo;
+        topo.add(input_layout("input", input->get_layout()));
+        topo.add(data("gamma", gamma));
+        topo.add(rms("rms", input_info("input"), input_info("gamma"), epsilon));
+        topo.add(dynamic_quantize("dyn_quan", input_info("rms"), dq_config));
+        topo.add(reorder("output_data", input_info("dyn_quan", 0), layout{input_shape, data_types::f16, format::bfyx}));
+        topo.add(reorder("output_scale", input_info("dyn_quan", 1), layout{scale_shape, data_types::f16, format::bfyx}));
+        return topo;
+    };
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network fused_network(engine, make_topology(), config);
+    fused_network.set_input_data("input", input);
+    auto outputs = fused_network.execute();
+
+    auto ref_config = get_test_default_config(engine);
+    ref_config.set_property(ov::intel_gpu::optimize_data(false));
+    ref_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network ref_network(engine, make_topology(), ref_config);
+    ref_network.set_input_data("input", input);
+    auto ref_outputs = ref_network.execute();
+
+    const auto fused_network_prims = fused_network.get_all_primitive_ids();
+    ASSERT_EQ(fused_network.get_primitive("rms")->outputs_memory_count(), 2);
+    ASSERT_EQ(std::find(fused_network_prims.begin(), fused_network_prims.end(), "dyn_quan"), fused_network_prims.end());
+
+    {
+        auto out_scale = outputs.at("output_scale").get_memory();
+        auto ref_scale = ref_outputs.at("output_scale").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> s_ptr(out_scale, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> s_ref(ref_scale, get_test_stream());
+        ASSERT_EQ(s_ptr.size(), s_ref.size());
+        for (size_t i = 0; i < s_ref.size(); ++i) {
+            const float ref_v = static_cast<float>(s_ref[i]);
+            ASSERT_NEAR(static_cast<float>(s_ptr[i]), ref_v, std::max(1e-3f, std::fabs(ref_v) * 0.02f)) << "scale i=" << i;
+        }
+    }
+    {
+        auto out_data = outputs.at("output_data").get_memory();
+        auto ref_data = ref_outputs.at("output_data").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> d_ptr(out_data, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> d_ref(ref_data, get_test_stream());
+        ASSERT_EQ(d_ptr.size(), d_ref.size());
+        for (size_t i = 0; i < d_ref.size(); ++i) {
+            ASSERT_NEAR(static_cast<float>(d_ptr[i]), static_cast<float>(d_ref[i]), 1.0f) << "data i=" << i;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(rms_int8_dq,
+                         rms_int8_dynamic_quantize_test,
+                         ::testing::Combine(::testing::Values(size_t{2432}, size_t{2560}, size_t{4096}),
+                                            ::testing::Values(uint64_t{128}, UINT64_MAX)));
+
+// Test 1: Dynamic RMS -> DynamicQuantize(i8, gs=128 / per-token, 2- & 3-output precomputed_reduction) -> FC_compressed:
+// verifies DQ IS fused into RMS AND executes accurately at both S=1 (runtime decode skip -> f16/bf16 path)
+// and S=128 (> threshold=64 -> i8 quantized path), including prefill -> decode transitions.
+TEST(rms_gpu_test, rms_test_bfyx_opt_dynamic_int8_dq_fc_fused_with_decode_skip) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Compressed FC dynamic quantization requires XMX/IMMAD oneDNN support";
+    }
+
+    constexpr size_t K = 4096;
+    constexpr size_t N = 64;
+    constexpr size_t w_gs = 128;
+    constexpr float epsilon = 1e-6f;
+
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(N), static_cast<int64_t>(K)}, data_types::i8, format::bfyx});
+    auto w_scale_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(N), static_cast<int64_t>(K / w_gs)}, data_types::f16, format::bfyx});
+    auto w_zp_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(N), static_cast<int64_t>(K / w_gs)}, data_types::i8, format::bfyx});
+
+    std::vector<int8_t> w_vals(N * K);
+    for (size_t i = 0; i < w_vals.size(); ++i) {
+        w_vals[i] = static_cast<int8_t>(static_cast<int>(i % 15) - 7);
+    }
+    std::vector<ov::float16> ws_vals(N * (K / w_gs));
+    std::vector<int8_t> wzp_vals(N * (K / w_gs));
+    for (size_t i = 0; i < ws_vals.size(); ++i) {
+        ws_vals[i] = ov::float16(0.03125f + static_cast<float>(i % 7) * 0.0078125f);
+        wzp_vals[i] = static_cast<int8_t>(static_cast<int>(i % 5) - 2);
+    }
+    set_values(weights_mem, w_vals);
+    set_values(w_scale_mem, ws_vals);
+    set_values(w_zp_mem, wzp_vals);
+
+    struct TestCase {
+        data_types act_dt;
+        uint64_t dq_gs;
+        bool precomp_reduction;
+    };
+    const std::vector<TestCase> cases = {
+        {data_types::f16, 128, false},
+        {data_types::f16, 128, true},
+        {data_types::f16, UINT64_MAX, false},
+    };
+
+    for (const auto& tc : cases) {
+        auto dyn_in_layout = layout{ov::PartialShape{-1, -1, static_cast<int64_t>(K)}, tc.act_dt, format::bfyx};
+        auto gamma = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(K)}, tc.act_dt, format::bfyx});
+        if (tc.act_dt == data_types::f16) {
+            std::vector<ov::float16> g_vals(K);
+            for (size_t i = 0; i < K; ++i) {
+                g_vals[i] = ov::float16(0.75f + static_cast<float>(i % 17) / 32.0f);
+            }
+            set_values(gamma, g_vals);
+        } else {
+            std::vector<ov::bfloat16> g_vals(K);
+            for (size_t i = 0; i < K; ++i) {
+                g_vals[i] = ov::bfloat16(0.75f + static_cast<float>(i % 17) / 32.0f);
+            }
+            set_values(gamma, g_vals);
+        }
+
+        dynamic_quantize::Attributes dq_config;
+        dq_config.quantization_type = QuantizationType::Symmetric;
+        dq_config.quantization_dt = data_types::i8;
+        dq_config.scale_dt = data_types::f16;
+        dq_config.zp_dt = data_types::dynamic;
+        dq_config.group_sizes = {1, 1, tc.dq_gs};
+        dq_config.scales_zp_output_order = {0, 1, 2};
+        dq_config.output_storage_type = OutputStorageType::Planar;
+        dq_config.precomputed_reduction = tc.precomp_reduction;
+        dq_config.precomputed_reduction_dt = tc.precomp_reduction ? data_types::i32 : data_types::dynamic;
+
+        auto make_topo = [&](bool allow_rms_dq_fusion) {
+            topology topo;
+            topo.add(input_layout("input", dyn_in_layout));
+            topo.add(data("gamma", gamma));
+            topo.add(data("weights", weights_mem));
+            topo.add(data("w_scale", w_scale_mem));
+            if (tc.precomp_reduction) {
+                topo.add(data("w_zp", w_zp_mem));
+            }
+            topo.add(rms("rms", input_info("input"), input_info("gamma"), epsilon));
+            if (!allow_rms_dq_fusion) {
+                topo.add(reorder("rms_tap", input_info("rms"), layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+            }
+            topo.add(dynamic_quantize("dyn_quan", input_info("rms"), dq_config));
+            topo.add(fully_connected("fc",
+                                     input_info("dyn_quan", 0),
+                                     "weights",
+                                     "",
+                                     "w_scale",
+                                     tc.precomp_reduction ? "w_zp" : "",
+                                     input_info("dyn_quan", 1),
+                                     input_info(),
+                                     tc.precomp_reduction ? input_info("dyn_quan", 2) : input_info(),
+                                     data_types::f16,
+                                     3,
+                                     2));
+            topo.add(reorder("fc_out", input_info("fc"), layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+            return topo;
+        };
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+
+        network fused_net(engine, make_topo(true), config);
+        network ref_net(engine, make_topo(false), config);
+
+        const auto fused_org_ids = fused_net.get_all_primitive_org_ids();
+        ASSERT_EQ(std::find(fused_org_ids.begin(), fused_org_ids.end(), "dyn_quan"), fused_org_ids.end());
+        auto rms_prim_inst = fused_net.get_primitive("rms");
+        ASSERT_NE(rms_prim_inst, nullptr);
+        ASSERT_EQ(rms_prim_inst->outputs_memory_count(), tc.precomp_reduction ? 3u : 2u);
+        ASSERT_NE(rms_prim_inst->get_impl(), nullptr);
+        ASSERT_EQ(rms_prim_inst->get_impl()->get_kernel_name(), "rms_gpu_bfyx_opt");
+
+        const auto ref_org_ids = ref_net.get_all_primitive_org_ids();
+        ASSERT_NE(std::find(ref_org_ids.begin(), ref_org_ids.end(), "dyn_quan"), ref_org_ids.end());
+
+        // Test S=1 (decode skip -> f16/bf16), S=128 (prefill -> i8), and S=1 again (prefill -> decode transition)
+        for (size_t seq_len : {size_t{1}, size_t{128}, size_t{1}}) {
+            const ov::PartialShape run_shape{1, static_cast<int64_t>(seq_len), static_cast<int64_t>(K)};
+            auto in_mem = engine.allocate_memory({run_shape, tc.act_dt, format::bfyx});
+            if (tc.act_dt == data_types::f16) {
+                std::vector<ov::float16> vals(seq_len * K);
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    vals[i] = ov::float16(static_cast<float>(static_cast<int>((i * 13 + seq_len * 7) % 127) - 63) / 32.0f);
+                }
+                set_values(in_mem, vals);
+            } else {
+                std::vector<ov::bfloat16> vals(seq_len * K);
+                for (size_t i = 0; i < vals.size(); ++i) {
+                    vals[i] = ov::bfloat16(static_cast<float>(static_cast<int>((i * 13 + seq_len * 7) % 127) - 63) / 32.0f);
+                }
+                set_values(in_mem, vals);
+            }
+
+            fused_net.set_input_data("input", in_mem);
+            auto fused_outputs = fused_net.execute();
+
+            ref_net.set_input_data("input", in_mem);
+            auto ref_outputs = ref_net.execute();
+
+            if (seq_len == 1) {
+                EXPECT_EQ(rms_prim_inst->get_output_layout(0).data_type, tc.act_dt);
+            } else {
+                EXPECT_EQ(rms_prim_inst->get_output_layout(0).data_type, data_types::i8);
+            }
+
+            auto fused_mem = fused_outputs.at("fc_out").get_memory();
+            auto ref_mem = ref_outputs.at("fc_out").get_memory();
+            cldnn::mem_lock<float, mem_lock_type::read> f_ptr(fused_mem, get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> r_ptr(ref_mem, get_test_stream());
+            ASSERT_EQ(f_ptr.size(), seq_len * N);
+            ASSERT_EQ(f_ptr.size(), r_ptr.size());
+            for (size_t i = 0; i < r_ptr.size(); ++i) {
+                const float tol = std::max(0.05f, std::fabs(r_ptr[i]) * 0.02f);
+                ASSERT_NEAR(f_ptr[i], r_ptr[i], tol)
+                    << "seq_len=" << seq_len << " gs=" << tc.dq_gs << " precomp=" << tc.precomp_reduction << " idx=" << i;
+            }
+        }
+    }
+}
+
+// Test 2: Dynamic-shape RMS -> DynamicQuantize(i8) where DQ is a network output (not feeding FC) MUST NOT fuse.
+TEST(rms_gpu_test, rms_test_bfyx_opt_dynamic_int8_dq_not_fused) {
+    auto& engine = get_test_engine();
+    const ov::Shape actual_shape{1, 1, 4096};
+    auto dyn_in_layout = layout{ov::PartialShape{-1, -1, 4096}, data_types::f16, format::bfyx};
+    auto input = engine.allocate_memory({actual_shape, data_types::f16, format::bfyx});
+    auto gamma = engine.allocate_memory({ov::Shape{1, 1, 4096}, data_types::f16, format::bfyx});
+    tests::set_random_values<ov::float16>(input, true, 8, 16);
+    tests::set_random_values<ov::float16>(gamma, false, 8, 16);
+
+    dynamic_quantize::Attributes dq_config;
+    dq_config.quantization_type = QuantizationType::Symmetric;
+    dq_config.quantization_dt = data_types::i8;
+    dq_config.scale_dt = data_types::f16;
+    dq_config.zp_dt = data_types::dynamic;
+    dq_config.group_sizes = {1, 1, 128};
+    dq_config.scales_zp_output_order = {0, 1, 2};
+    dq_config.output_storage_type = OutputStorageType::Planar;
+
+    topology topo;
+    topo.add(input_layout("input", dyn_in_layout));
+    topo.add(data("gamma", gamma));
+    topo.add(rms("rms", input_info("input"), input_info("gamma"), 1e-6f));
+    topo.add(dynamic_quantize("dyn_quan", input_info("rms"), dq_config));
+    topo.add(reorder("output_data", input_info("dyn_quan", 0), layout{ov::PartialShape::dynamic(3), data_types::f16, format::bfyx}));
+    topo.add(reorder("output_scale", input_info("dyn_quan", 1), layout{ov::PartialShape::dynamic(3), data_types::f16, format::bfyx}));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+    const auto org_ids = net.get_all_primitive_org_ids();
+    ASSERT_NE(std::find(org_ids.begin(), org_ids.end(), "dyn_quan"), org_ids.end());
+    ASSERT_EQ(net.get_primitive("rms")->outputs_memory_count(), 1);
+}
+
+TEST(rms_gpu_test, rms_test_bfyx_opt_static_eltwise_int8_dynamic_quantize) {
+    auto& engine = get_test_engine();
+    constexpr size_t data_size = 2432;
+    const ov::Shape input_shape{1, 8, data_size};
+    constexpr float epsilon = 1e-6f;
+
+    auto input = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    auto gamma = engine.allocate_memory({ov::Shape{1, 1, data_size}, data_types::f16, format::bfyx});
+
+    std::vector<ov::float16> input_data(ov::shape_size(input_shape));
+    std::vector<ov::float16> gamma_data(data_size);
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = ov::float16(static_cast<float>(static_cast<int>(i % 127) - 63) / 16.0f);
+    }
+    for (size_t i = 0; i < gamma_data.size(); ++i) {
+        gamma_data[i] = ov::float16(0.8f + static_cast<float>(i % 23) / 64.0f);
+    }
+    set_values(input, input_data);
+    set_values(gamma, gamma_data);
+
+    for (uint64_t group_size : {uint64_t{128}, UINT64_MAX}) {
+        dynamic_quantize::Attributes dq_config;
+        dq_config.quantization_type = QuantizationType::Symmetric;
+        dq_config.quantization_dt = data_types::i8;
+        dq_config.scale_dt = data_types::f16;
+        dq_config.zp_dt = data_types::dynamic;
+        dq_config.group_sizes = {1, 1, group_size};
+        dq_config.scales_zp_output_order = {0, 1, 2};
+        dq_config.output_storage_type = OutputStorageType::Planar;
+
+        ov::Shape scale_shape = input_shape;
+        scale_shape.back() = (group_size == UINT64_MAX) ? 1 : (input_shape.back() / static_cast<size_t>(group_size));
+
+        auto make_topology = [&]() {
+            topology topo;
+            topo.add(input_layout("input", input->get_layout()));
+            topo.add(data("gamma", gamma));
+            topo.add(rms("rms", input_info("input"), epsilon));
+            topo.add(eltwise("mul_gamma", {input_info("rms"), input_info("gamma")}, eltwise_mode::prod, data_types::f16));
+            topo.add(dynamic_quantize("dyn_quan", input_info("mul_gamma"), dq_config));
+            topo.add(reorder("output_data", input_info("dyn_quan", 0), layout{input_shape, data_types::f16, format::bfyx}));
+            topo.add(reorder("output_scale", input_info("dyn_quan", 1), layout{scale_shape, data_types::f16, format::bfyx}));
+            return topo;
+        };
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network fused_network(engine, make_topology(), config);
+        fused_network.set_input_data("input", input);
+        auto outputs = fused_network.execute();
+
+        auto ref_config = get_test_default_config(engine);
+        ref_config.set_property(ov::intel_gpu::optimize_data(false));
+        ref_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network ref_network(engine, make_topology(), ref_config);
+        ref_network.set_input_data("input", input);
+        auto ref_outputs = ref_network.execute();
+
+        const auto fused_org_ids = fused_network.get_all_primitive_org_ids();
+        ASSERT_EQ(fused_network.get_primitive("rms")->outputs_memory_count(), 2);
+        ASSERT_EQ(fused_network.get_primitive("rms")->get_impl()->get_kernel_name(), "rms_gpu_bfyx_opt");
+        ASSERT_EQ(std::find(fused_org_ids.begin(), fused_org_ids.end(), "mul_gamma"), fused_org_ids.end());
+        ASSERT_EQ(std::find(fused_org_ids.begin(), fused_org_ids.end(), "dyn_quan"), fused_org_ids.end());
+
+        {
+            auto out_scale = outputs.at("output_scale").get_memory();
+            auto ref_scale = ref_outputs.at("output_scale").get_memory();
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> s_ptr(out_scale, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> s_ref(ref_scale, get_test_stream());
+            ASSERT_EQ(s_ptr.size(), s_ref.size());
+            for (size_t i = 0; i < s_ref.size(); ++i) {
+                const float ref_v = static_cast<float>(s_ref[i]);
+                ASSERT_NEAR(static_cast<float>(s_ptr[i]), ref_v, std::max(1e-3f, std::fabs(ref_v) * 0.02f)) << "gs=" << group_size << " scale i=" << i;
+            }
+        }
+        {
+            auto out_data = outputs.at("output_data").get_memory();
+            auto ref_data = ref_outputs.at("output_data").get_memory();
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> d_ptr(out_data, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> d_ref(ref_data, get_test_stream());
+            ASSERT_EQ(d_ptr.size(), d_ref.size());
+            for (size_t i = 0; i < d_ref.size(); ++i) {
+                ASSERT_NEAR(static_cast<float>(d_ptr[i]), static_cast<float>(d_ref[i]), 1.0f) << "gs=" << group_size << " data i=" << i;
+            }
+        }
+    }
+}
+
+TEST(rms_gpu_test, rms_test_bfyx_opt_bf16_int8_dynamic_quantize) {
+    auto& engine = get_test_engine();
+    constexpr size_t data_size = 2432;
+    const ov::Shape input_shape{2, 4, data_size};
+    constexpr float epsilon = 1e-6f;
+
+    auto input = engine.allocate_memory({input_shape, data_types::bf16, format::bfyx});
+    auto gamma = engine.allocate_memory({ov::Shape{1, 1, data_size}, data_types::bf16, format::bfyx});
+
+    std::vector<ov::bfloat16> input_data(ov::shape_size(input_shape));
+    std::vector<ov::bfloat16> gamma_data(data_size);
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = ov::bfloat16(static_cast<float>(static_cast<int>(i % 127) - 63) / 16.0f);
+    }
+    for (size_t i = 0; i < gamma_data.size(); ++i) {
+        gamma_data[i] = ov::bfloat16(0.75f + static_cast<float>(i % 17) / 32.0f);
+    }
+    set_values(input, input_data);
+    set_values(gamma, gamma_data);
+
+    struct Bf16Case {
+        uint64_t group_size;
+        bool precomp_reduction;
+    };
+    for (const auto& tc : {Bf16Case{128, false}, Bf16Case{128, true}, Bf16Case{UINT64_MAX, false}}) {
+        dynamic_quantize::Attributes dq_config;
+        dq_config.quantization_type = QuantizationType::Symmetric;
+        dq_config.quantization_dt = data_types::i8;
+        dq_config.scale_dt = data_types::f16;
+        dq_config.zp_dt = data_types::dynamic;
+        dq_config.group_sizes = {1, 1, tc.group_size};
+        dq_config.scales_zp_output_order = {0, 1, 2};
+        dq_config.output_storage_type = OutputStorageType::Planar;
+        dq_config.precomputed_reduction = tc.precomp_reduction;
+        dq_config.precomputed_reduction_dt = tc.precomp_reduction ? data_types::i32 : data_types::dynamic;
+
+        ov::Shape scale_shape = input_shape;
+        scale_shape.back() = (tc.group_size == UINT64_MAX) ? 1 : (input_shape.back() / static_cast<size_t>(tc.group_size));
+
+        auto make_topology = [&]() {
+            topology topo;
+            topo.add(input_layout("input", input->get_layout()));
+            topo.add(data("gamma", gamma));
+            topo.add(rms("rms", input_info("input"), input_info("gamma"), epsilon));
+            topo.add(dynamic_quantize("dyn_quan", input_info("rms"), dq_config));
+            topo.add(reorder("output_data", input_info("dyn_quan", 0), layout{input_shape, data_types::f32, format::bfyx}));
+            topo.add(reorder("output_scale", input_info("dyn_quan", 1), layout{scale_shape, data_types::f32, format::bfyx}));
+            if (tc.precomp_reduction) {
+                topo.add(reorder("output_precomp", input_info("dyn_quan", 2), layout{scale_shape, data_types::i32, format::bfyx}));
+            }
+            return topo;
+        };
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network fused_network(engine, make_topology(), config);
+        fused_network.set_input_data("input", input);
+        auto outputs = fused_network.execute();
+
+        auto ref_config = get_test_default_config(engine);
+        ref_config.set_property(ov::intel_gpu::optimize_data(false));
+        ref_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network ref_network(engine, make_topology(), ref_config);
+        ref_network.set_input_data("input", input);
+        auto ref_outputs = ref_network.execute();
+
+        const auto fused_prims = fused_network.get_all_primitive_org_ids();
+        ASSERT_EQ(fused_network.get_primitive("rms")->outputs_memory_count(), tc.precomp_reduction ? 3u : 2u);
+        ASSERT_EQ(fused_network.get_primitive("rms")->get_impl()->get_kernel_name(), "rms_gpu_bfyx_opt");
+        ASSERT_EQ(std::find(fused_prims.begin(), fused_prims.end(), "dyn_quan"), fused_prims.end());
+
+        {
+            auto out_scale = outputs.at("output_scale").get_memory();
+            auto ref_scale = ref_outputs.at("output_scale").get_memory();
+            cldnn::mem_lock<float, mem_lock_type::read> s_ptr(out_scale, get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> s_ref(ref_scale, get_test_stream());
+            ASSERT_EQ(s_ptr.size(), s_ref.size());
+            for (size_t i = 0; i < s_ref.size(); ++i) {
+                ASSERT_NEAR(s_ptr[i], s_ref[i], std::max(1e-3f, std::fabs(s_ref[i]) * 0.02f)) << "gs=" << tc.group_size << " scale i=" << i;
+            }
+        }
+        {
+            auto out_data = outputs.at("output_data").get_memory();
+            auto ref_data = ref_outputs.at("output_data").get_memory();
+            cldnn::mem_lock<float, mem_lock_type::read> d_ptr(out_data, get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> d_ref(ref_data, get_test_stream());
+            ASSERT_EQ(d_ptr.size(), d_ref.size());
+            for (size_t i = 0; i < d_ref.size(); ++i) {
+                ASSERT_NEAR(d_ptr[i], d_ref[i], 1.0f) << "gs=" << tc.group_size << " data i=" << i;
+            }
+        }
+        if (tc.precomp_reduction) {
+            auto out_pre = outputs.at("output_precomp").get_memory();
+            auto ref_pre = ref_outputs.at("output_precomp").get_memory();
+            cldnn::mem_lock<int32_t, mem_lock_type::read> p_ptr(out_pre, get_test_stream());
+            cldnn::mem_lock<int32_t, mem_lock_type::read> p_ref(ref_pre, get_test_stream());
+            ASSERT_EQ(p_ptr.size(), p_ref.size());
+            for (size_t i = 0; i < p_ref.size(); ++i) {
+                ASSERT_NEAR(static_cast<double>(p_ptr[i]), static_cast<double>(p_ref[i]), 8.0) << "precomp i=" << i;
+            }
+        }
+    }
+}

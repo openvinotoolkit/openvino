@@ -7,12 +7,16 @@
 
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/mvn.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/dynamic_quantize.hpp>
+#include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
 
 #include <iostream>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <sstream>
@@ -1704,5 +1708,173 @@ TEST(mvn_gpu_test, crop_then_mvn_last_axis_contiguous_input) {
     const float tolerance = 1e-4f;
     for (size_t i = 0; i < reference.size(); ++i) {
         ASSERT_NEAR(out_ptr[i], reference[i], tolerance) << " mismatch at index " << i;
+    }
+}
+
+// Verifies SD3.5 DiT dynamic MVN([-1,-1,2432]) -> Multiply([-1,1,2432]) -> Add([-1,1,2432]) ->
+// DynamicQuantize(i8, gs=128, 2- & 3-output precomputed_reduction) -> FC_compressed fuses into mvn_gpu_bfyx_opt
+// and passes accuracy at S=1 (runtime decode skip -> f16), S=128 (i8 quantized path, including batch=2 AdaLN), and S=1 transition.
+TEST(mvn_gpu_test, sd35_dynamic_2432_fused_adaln_int8_dq_fc_with_decode_skip) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Compressed FC dynamic quantization requires XMX/IMMAD oneDNN support";
+    }
+
+    constexpr size_t K = 2432;
+    constexpr size_t N = 64;
+    constexpr size_t w_gs = 128;
+    constexpr float eps = 1e-6f;
+
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(N), static_cast<int64_t>(K)}, data_types::i8, format::bfyx});
+    auto w_scale_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(N), static_cast<int64_t>(K / w_gs)}, data_types::f16, format::bfyx});
+    auto w_zp_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(N), static_cast<int64_t>(K / w_gs)}, data_types::i8, format::bfyx});
+
+    std::vector<int8_t> w_vals(N * K);
+    for (size_t i = 0; i < w_vals.size(); ++i) {
+        w_vals[i] = static_cast<int8_t>(static_cast<int>(i % 15) - 7);
+    }
+    std::vector<ov::float16> ws_vals(N * (K / w_gs));
+    std::vector<int8_t> wzp_vals(N * (K / w_gs));
+    for (size_t i = 0; i < ws_vals.size(); ++i) {
+        ws_vals[i] = ov::float16(0.03125f + static_cast<float>(i % 7) * 0.0078125f);
+        wzp_vals[i] = static_cast<int8_t>(static_cast<int>(i % 5) - 2);
+    }
+    set_values(weights_mem, w_vals);
+    set_values(w_scale_mem, ws_vals);
+    set_values(w_zp_mem, wzp_vals);
+
+    using QuantizationType = ov::op::internal::DynamicQuantize::QuantizationType;
+    using OutputStorageType = ov::op::internal::DynamicQuantize::OutputStorageType;
+
+    struct DqSubCase {
+        uint64_t group_size;
+        bool precomp_reduction;
+    };
+    for (const auto& sc : {DqSubCase{128, false}, DqSubCase{128, true}, DqSubCase{UINT64_MAX, false}}) {
+        const bool precomp_reduction = sc.precomp_reduction;
+        layout in_dyn_layout{ov::PartialShape{-1, -1, static_cast<int64_t>(K)}, data_types::f16, format::bfyx};
+        layout mod_dyn_layout{ov::PartialShape{-1, 1, static_cast<int64_t>(K)}, data_types::f16, format::bfyx};
+
+        dynamic_quantize::Attributes dq_config;
+        dq_config.quantization_type = QuantizationType::Symmetric;
+        dq_config.quantization_dt = data_types::i8;
+        dq_config.scale_dt = data_types::f16;
+        dq_config.zp_dt = data_types::dynamic;
+        dq_config.group_sizes = {1, 1, sc.group_size};
+        dq_config.scales_zp_output_order = {0, 1, 2};
+        dq_config.output_storage_type = OutputStorageType::Planar;
+        dq_config.precomputed_reduction = precomp_reduction;
+        dq_config.precomputed_reduction_dt = precomp_reduction ? data_types::i32 : data_types::dynamic;
+
+        auto make_topo = [&](bool allow_mvn_dq_fusion) {
+            topology topo;
+            topo.add(input_layout("input0", in_dyn_layout));
+            topo.add(input_layout("scale", mod_dyn_layout));
+            topo.add(input_layout("shift", mod_dyn_layout));
+            topo.add(data("weights", weights_mem));
+            topo.add(data("w_scale", w_scale_mem));
+            if (precomp_reduction) {
+                topo.add(data("w_zp", w_zp_mem));
+            }
+            topo.add(mvn("mvn", input_info("input0"), true, eps, true, {2}));
+            topo.add(eltwise("mul", {input_info("mvn"), input_info("scale")}, eltwise_mode::prod, data_types::f16));
+            topo.add(eltwise("add", {input_info("mul"), input_info("shift")}, eltwise_mode::sum, data_types::f16));
+            if (!allow_mvn_dq_fusion) {
+                topo.add(reorder("adaln_tap", input_info("add"), layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+            }
+            topo.add(dynamic_quantize("dyn_quan", input_info("add"), dq_config));
+            topo.add(fully_connected("fc",
+                                     input_info("dyn_quan", 0),
+                                     "weights",
+                                     "",
+                                     "w_scale",
+                                     precomp_reduction ? "w_zp" : "",
+                                     input_info("dyn_quan", 1),
+                                     input_info(),
+                                     precomp_reduction ? input_info("dyn_quan", 2) : input_info(),
+                                     data_types::f16,
+                                     3,
+                                     2));
+            topo.add(reorder("fc_out", input_info("fc"), layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+            return topo;
+        };
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+
+        network fused_net(engine, make_topo(true), config);
+        network ref_net(engine, make_topo(false), config);
+
+        const auto fused_org_ids = fused_net.get_all_primitive_org_ids();
+        ASSERT_EQ(std::find(fused_org_ids.begin(), fused_org_ids.end(), "mul"), fused_org_ids.end());
+        ASSERT_EQ(std::find(fused_org_ids.begin(), fused_org_ids.end(), "add"), fused_org_ids.end());
+        ASSERT_EQ(std::find(fused_org_ids.begin(), fused_org_ids.end(), "dyn_quan"), fused_org_ids.end());
+        auto mvn_prim_inst = fused_net.get_primitive("mvn");
+        ASSERT_NE(mvn_prim_inst, nullptr);
+        ASSERT_EQ(mvn_prim_inst->outputs_memory_count(), precomp_reduction ? 3u : 2u);
+        ASSERT_NE(mvn_prim_inst->get_impl(), nullptr);
+        ASSERT_EQ(mvn_prim_inst->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+
+        const auto ref_org_ids = ref_net.get_all_primitive_org_ids();
+        ASSERT_NE(std::find(ref_org_ids.begin(), ref_org_ids.end(), "dyn_quan"), ref_org_ids.end());
+
+        struct ShapeStep {
+            size_t batch;
+            size_t seq;
+        };
+        for (const auto& step : {ShapeStep{1, 1}, ShapeStep{1, 128}, ShapeStep{2, 154}, ShapeStep{1, 1}}) {
+            const ov::PartialShape in_shape{static_cast<int64_t>(step.batch), static_cast<int64_t>(step.seq), static_cast<int64_t>(K)};
+            const ov::PartialShape mod_shape{static_cast<int64_t>(step.batch), 1, static_cast<int64_t>(K)};
+            auto in_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+            auto scale_mem = engine.allocate_memory({mod_shape, data_types::f16, format::bfyx});
+            auto shift_mem = engine.allocate_memory({mod_shape, data_types::f16, format::bfyx});
+
+            std::vector<ov::float16> in_vals(step.batch * step.seq * K);
+            for (size_t i = 0; i < in_vals.size(); ++i) {
+                in_vals[i] = ov::float16(static_cast<float>(static_cast<int>((i * 13 + step.seq * 7) % 127) - 63) / 32.0f);
+            }
+            std::vector<ov::float16> scale_vals(step.batch * K);
+            std::vector<ov::float16> shift_vals(step.batch * K);
+            for (size_t i = 0; i < scale_vals.size(); ++i) {
+                scale_vals[i] = ov::float16(0.75f + static_cast<float>((i * 5 + step.batch * 3) % 17) / 32.0f);
+                shift_vals[i] = ov::float16(static_cast<float>(static_cast<int>((i * 11 + step.batch) % 19) - 9) / 64.0f);
+            }
+            set_values(in_mem, in_vals);
+            set_values(scale_mem, scale_vals);
+            set_values(shift_mem, shift_vals);
+
+            fused_net.set_input_data("input0", in_mem);
+            fused_net.set_input_data("scale", scale_mem);
+            fused_net.set_input_data("shift", shift_mem);
+            auto fused_outputs = fused_net.execute();
+
+            ref_net.set_input_data("input0", in_mem);
+            ref_net.set_input_data("scale", scale_mem);
+            ref_net.set_input_data("shift", shift_mem);
+            auto ref_outputs = ref_net.execute();
+
+            if (step.batch * step.seq == 1) {
+                EXPECT_EQ(mvn_prim_inst->get_output_layout(0).data_type, data_types::f16);
+            } else {
+                EXPECT_EQ(mvn_prim_inst->get_output_layout(0).data_type, data_types::i8);
+            }
+
+            auto fused_mem = fused_outputs.at("fc_out").get_memory();
+            auto ref_mem = ref_outputs.at("fc_out").get_memory();
+            cldnn::mem_lock<float, mem_lock_type::read> f_ptr(fused_mem, get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> r_ptr(ref_mem, get_test_stream());
+            const size_t expected_elems = step.batch * step.seq * N;
+            ASSERT_EQ(fused_outputs.at("fc_out").get_layout().count(), expected_elems);
+            ASSERT_EQ(ref_outputs.at("fc_out").get_layout().count(), expected_elems);
+            ASSERT_GE(f_ptr.size(), expected_elems);
+            ASSERT_GE(r_ptr.size(), expected_elems);
+            for (size_t idx = 0; idx < expected_elems; ++idx) {
+                const float tol = std::max(0.05f, std::fabs(r_ptr[idx]) * 0.02f);
+                ASSERT_NEAR(f_ptr[idx], r_ptr[idx], tol)
+                    << "batch=" << step.batch << " seq=" << step.seq << " gs=" << sc.group_size
+                    << " precomp=" << precomp_reduction << " idx=" << idx;
+            }
+        }
     }
 }

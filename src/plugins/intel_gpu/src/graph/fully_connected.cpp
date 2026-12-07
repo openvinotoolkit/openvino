@@ -11,6 +11,10 @@
 
 #include "matmul_shape_inference.hpp"
 #include "glu_shape_inference.hpp"
+#include "registry/registry.hpp"
+#if OV_GPU_WITH_OCL
+#include "impls/ocl_v2/fully_connected_gemv_woq_opt.hpp"
+#endif
 
 namespace cldnn {
 GPU_DEFINE_PRIMITIVE_TYPE_ID(fully_connected)
@@ -344,6 +348,13 @@ kernel_impl_params fully_connected_inst::get_fake_aligned_params(kernel_impl_par
         if (batch_size == 1 && input_shape.back() >= 1024) {
             return std::move(orig_impl_param);
         }
+#if OV_GPU_WITH_OCL
+        // Keep M == 1 unpadded for compressed FCs when gemm_gemv_woq_opt is active so small-K M=1 shapes aren't padded to M=8.
+        if (batch_size == 1 && prim != nullptr && prim->compressed_weights &&
+            ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::is_enabled(orig_impl_param.get_device_info())) {
+            return std::move(orig_impl_param);
+        }
+#endif
 
         // A 4-bit FC with 2..4 rows has a 128-register gemm kernel (4 columns); padding the rows to 16 sends it
         // to the 256-register systolic kernel, which runs half the hardware threads per EU. Both are oneDNN

@@ -46,6 +46,7 @@
 #include "lora_inst.h"
 #include "mutable_data_inst.h"
 #include "non_max_suppression_inst.h"
+#include "ov_ops/dynamic_quantize.hpp"
 #include "paged_attention_inst.h"
 #include "permute_inst.h"
 #include "pooling_inst.h"
@@ -1314,6 +1315,17 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                         updated_layouts[i] = dyn_quan_layouts[i];
                         updated_output_layouts[i] = dyn_quan_layouts[i];
                     }
+                } else if (dep_idx == 0 && updated_layouts.size() > 1 &&
+                           !cldnn::data_type_traits::is_floating_point(updated_layouts[0].data_type) &&
+                           get_node().has_fused_primitives() &&
+                           get_node().get_fused_primitives().back().is_type<dynamic_quantize>()) {
+                    ov::op::internal::DynamicQuantize dq_op;
+                    dq_op.set_attrs(get_node().get_fused_primitives().back().typed_desc<dynamic_quantize>()->attrs);
+                    const auto dq_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {updated_layouts[0].get_partial_shape()});
+                    for (size_t i = 1; i < dq_shapes.size() && i < updated_layouts.size(); ++i) {
+                        updated_layouts[i].set_partial_shape(dq_shapes[i]);
+                        updated_output_layouts[i].set_partial_shape(dq_shapes[i]);
+                    }
                 }
             }
         }
@@ -1395,6 +1407,17 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     }
 
     int32_t tmp_prealloc_count = get_prealloc_iter_num();
+    for (size_t i = 0; i < actual_layouts.size(); ++i) {
+        if (_outputs[i] && _outputs[i]->get_layout().data_type != actual_layouts[i].data_type) {
+            const size_t new_bw = ov::element::Type(actual_layouts[i].data_type).bitwidth();
+            if (_outputs[i]->get_mem_tracker() != nullptr && new_bw > 0) {
+                _max_output_layout_count[i] = (_outputs[i]->get_mem_tracker()->size() * 8) / new_bw;
+            } else if (new_bw > 0) {
+                _max_output_layout_count[i] =
+                    (_max_output_layout_count[i] * ov::element::Type(_outputs[i]->get_layout().data_type).bitwidth()) / new_bw;
+            }
+        }
+    }
     // Small buffers are kept: when the shape alternates (e.g. LLM prefill <-> decode), reallocating them on every switch
     // costs more host time than the memory it frees.
     const size_t reclaim_min_size = get_config().get_output_reclaim_min_size();
@@ -1797,21 +1820,6 @@ void primitive_inst::update_impl(bool use_async_compilation) {
     }
 
     if (!get_node().is_type<data>() && (!get_node().is_type<mutable_data>() || !get_node().get_dependencies().empty())) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
-        if (_impls_factory->has(impl_types::onednn)) {
-            // create() modifies attrs_onednn: only one thread may create impls from it, see the async push in get_primitive_impl_for_params.
-            auto attrs_onednn = std::make_shared<dnnl::primitive_attr>();
-            std::vector<cldnn::fused_primitive_desc_onednn> fused_desc_onednn;
-            get_node().create_onednn_primitive_attributes(_impl_params->fused_desc, attrs_onednn, fused_desc_onednn, _impl_params.get());
-            _impl_params->attrs_onednn = attrs_onednn;
-            {
-                auto& fused_prims_onednn = _impl_params->fused_desc_onednn;
-                fused_prims_onednn.erase(fused_prims_onednn.begin(), fused_prims_onednn.end());
-                fused_prims_onednn.insert(fused_prims_onednn.end(), fused_desc_onednn.begin(), fused_desc_onednn.end());
-            }
-        }
-#endif
-
         _impl = _impls_factory->get_primitive_impl_for_params(*this, *_impl_params, use_async_compilation);
         GPU_DEBUG_TRACE_DETAIL << id() << " impl update: was: " << prev_impl_str << " now: " << _impl->get_kernel_name() << std::endl;
     }
@@ -3593,11 +3601,12 @@ bool primitive_inst::is_valid_fusion() const {
         if (!get_node().get_selected_impl()) {
             LOG_AND_RETURN_FALSE(_node);
         }
-        // ternocl_int2 folds its fused chain into the GEMM epilogue itself (see its validate_impl).
+        // ternocl_int2 and gemm_gemv_woq_opt fold their fused chain into the GEMM epilogue themselves.
         if (!data_type_traits::is_i8_u8(get_node().get_input_layout(0).data_type) &&
             (get_node().get_selected_impl()->get_kernel_name().find("fully_connected_gpu_bf_tiled") == std::string::npos) &&
             (get_node().get_selected_impl()->get_kernel_name().find("fully_connected_gpu_bfyx_ref") == std::string::npos) &&
-            (get_node().get_selected_impl()->get_kernel_name() != "ternocl_int2")) {
+            (get_node().get_selected_impl()->get_kernel_name() != "ternocl_int2") &&
+            (get_node().get_selected_impl()->get_kernel_name() != "gemm_gemv_woq_opt")) {
             LOG_AND_RETURN_FALSE(_node);
         }
     }
@@ -3753,13 +3762,43 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     // Both branches are prvalues, so nothing is copied (kernel_impl_params has no move constructor); the default one is cheap.
     auto updated_params = has_updated_params ? get_updated_params() : kernel_impl_params();
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    auto ensure_onednn_attrs = [&inst](kernel_impl_params& p) {
+        // create() modifies attrs_onednn: only one thread may create impls from it, see the async push below.
+        auto attrs_onednn = std::make_shared<dnnl::primitive_attr>();
+        std::vector<cldnn::fused_primitive_desc_onednn> fused_desc_onednn;
+        inst.get_node().create_onednn_primitive_attributes(p.fused_desc, attrs_onednn, fused_desc_onednn, &p);
+        p.attrs_onednn = std::move(attrs_onednn);
+        p.fused_desc_onednn = std::move(fused_desc_onednn);
+    };
+#endif
+
     // 1. If we have static impl in the cache - use it
     if (lookup_static_impl) {
         auto cached_impl = m_static_impls_cache.get(updated_params);
         if (cached_impl) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            if (cached_impl->is_onednn()) {
+                if (!inst._impl_params->fused_desc.empty()) {
+                    ensure_onednn_attrs(*inst._impl_params);
+                } else {
+                    inst._impl_params->fused_desc_onednn.clear();
+                }
+            }
+#endif
             return cached_impl->clone();
         }
     }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    if (has(impl_types::onednn)) {
+        ensure_onednn_attrs(*inst._impl_params);
+        if (has_updated_params) {
+            updated_params.attrs_onednn = inst._impl_params->attrs_onednn;
+            updated_params.fused_desc_onednn = inst._impl_params->fused_desc_onednn;
+        }
+    }
+#endif
 
     std::shared_ptr<primitive_impl> dynamic_impl = nullptr;
     // 2. Try to find existing dynamic impl which supports given shapes

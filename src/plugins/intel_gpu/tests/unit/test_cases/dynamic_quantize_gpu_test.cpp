@@ -13,6 +13,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include "intel_gpu/primitives/dynamic_quantize.hpp"
 #include <intel_gpu/primitives/quantize.hpp>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 
 #include "intel_gpu/runtime/compilation_context.hpp"
@@ -872,3 +873,130 @@ INSTANTIATE_TEST_SUITE_P(
         name += p.storage_type == OutputStorageType::InterleavedScalesZP ? "_asym_interleaved" : "_asym_planar";
         return name + (p.zp_dt == data_types::i8 ? "_i8_zp" : "_bf16_zp");
     });
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_sg_block_io_gs128_and_per_token) {
+    // Coalesced subgroup block I/O + block_num tiling on [65, 2560] and [65, 4096]
+    this->test_dynamic_quantization(false, {-1, 1, 2560}, {65, 1, 2560}, QuantizationType::Symmetric, 128,
+                                    data_types::i8, data_types::f16, data_types::i8, OutputStorageType::Planar,
+                                    "dynamic_quantize_gpu_opt", SetInnerMostDimValuesZero::No, PrecomputeSum::Enabled);
+    ASSERT_TRUE(dyn_quan_kernel_id.find("_opt") != std::string::npos);
+
+    this->test_dynamic_quantization(false, {-1, 1, 4096}, {65, 1, 4096}, QuantizationType::Symmetric, 128,
+                                    data_types::i8, data_types::f16, data_types::i8, OutputStorageType::Planar,
+                                    "dynamic_quantize_gpu_opt", SetInnerMostDimValuesZero::No, PrecomputeSum::Enabled);
+    ASSERT_TRUE(dyn_quan_kernel_id.find("_opt") != std::string::npos);
+
+    this->test_dynamic_quantization(false, {-1, 1, 2560}, {65, 1, 2560}, QuantizationType::Symmetric, UINT64_MAX,
+                                    data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                    "dynamic_quantize_gpu_opt");
+    ASSERT_TRUE(dyn_quan_kernel_id.find("_opt") != std::string::npos);
+
+    this->test_dynamic_quantization(false, {-1, 1, 4096}, {65, 1, 4096}, QuantizationType::Symmetric, UINT64_MAX,
+                                    data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                    "dynamic_quantize_gpu_opt");
+    ASSERT_TRUE(dyn_quan_kernel_id.find("_opt") != std::string::npos);
+
+    this->test_dynamic_quantization(false, {-1, 1, 3072}, {65, 1, 3072}, QuantizationType::Symmetric, 128,
+                                    data_types::i8, data_types::f16, data_types::i8, OutputStorageType::Planar,
+                                    "dynamic_quantize_gpu_opt", SetInnerMostDimValuesZero::No, PrecomputeSum::Enabled);
+    ASSERT_TRUE(dyn_quan_kernel_id.find("_opt") != std::string::npos);
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_outer_dyn_pad_and_per_token_coalesced) {
+    auto& engine = get_test_engine();
+    constexpr int64_t dim_b = 2;
+    constexpr int64_t dim_f = 12;
+    constexpr int64_t split0 = 4;
+    constexpr int64_t split1 = 8;
+    constexpr int64_t dim_y = 2432;
+
+    auto input_mem = engine.allocate_memory({ov::PartialShape{dim_b, dim_f, dim_y}, data_types::f16, format::bfyx});
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    auto splits_mem = engine.allocate_memory({ov::PartialShape{2}, data_types::i64, format::bfyx});
+
+    std::vector<ov::float16> in_vals(static_cast<size_t>(dim_b * dim_f * dim_y));
+    for (size_t i = 0; i < in_vals.size(); ++i) {
+        in_vals[i] = ov::float16(static_cast<float>(static_cast<int>((i * 19 + 7) % 251) - 125) * 0.0625f);
+    }
+    set_values(input_mem, in_vals);
+    set_values<int64_t>(axis_mem, {1});
+    set_values<int64_t>(splits_mem, {split0, split1});
+
+    for (uint64_t gs : {uint64_t{128}, UINT64_MAX}) {
+        dynamic_quantize::Attributes dq_config;
+        dq_config.quantization_type = QuantizationType::Symmetric;
+        dq_config.quantization_dt = data_types::i8;
+        dq_config.scale_dt = data_types::f16;
+        dq_config.zp_dt = data_types::dynamic;
+        dq_config.group_sizes = {1, 1, gs};
+        dq_config.scales_zp_output_order = {0, 1, 2};
+        dq_config.output_storage_type = OutputStorageType::Planar;
+
+        auto dyn_in_layout = layout{ov::PartialShape{-1, -1, dim_y}, data_types::f16, format::bfyx};
+        const auto dyn_f32_layout = layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx};
+
+        topology topo;
+        topo.add(input_layout("input", dyn_in_layout));
+        topo.add(data("axis", axis_mem));
+        topo.add(data("splits", splits_mem));
+        topo.add(crop("crop_1",
+                      {input_info("input"), input_info("axis"), input_info("splits")},
+                      tensor(1),
+                      tensor(0, split0, 0, 0),
+                      cldnn::crop_ngraph_op_mode::variadic_split,
+                      1,
+                      1));
+        topo.add(dynamic_quantize("dq", input_info("crop_1"), dq_config));
+        topo.add(reorder("out_data", input_info("dq", 0), dyn_f32_layout));
+        topo.add(reorder("out_scale", input_info("dq", 1), dyn_f32_layout));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"dq", {format::bfyx, "dynamic_quantize_gpu_opt", impl_types::ocl}}
+        }));
+
+        network net(engine, topo, config);
+        net.set_input_data("input", input_mem);
+        auto outputs = net.execute();
+
+        ASSERT_TRUE(net.get_primitive("crop_1")->can_be_optimized());
+        auto dq_inst = net.get_primitive("dq");
+        ASSERT_NE(dq_inst->get_impl(), nullptr);
+        ASSERT_EQ(dq_inst->get_impl()->get_kernel_name(), "dynamic_quantize_gpu_opt");
+
+        auto data_mem = outputs.at("out_data").get_memory();
+        auto scale_mem = outputs.at("out_scale").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> data_ptr(data_mem, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::read> scale_ptr(scale_mem, get_test_stream());
+
+        const size_t elem_per_grp = (gs == UINT64_MAX) ? static_cast<size_t>(dim_y) : static_cast<size_t>(gs);
+        const size_t grps_per_row = static_cast<size_t>(dim_y) / elem_per_grp;
+        ASSERT_EQ(data_ptr.size(), static_cast<size_t>(dim_b * split1 * dim_y));
+        ASSERT_EQ(scale_ptr.size(), static_cast<size_t>(dim_b * split1) * grps_per_row);
+
+        for (int64_t b = 0; b < dim_b; ++b) {
+            for (int64_t f = 0; f < split1; ++f) {
+                const size_t in_row_base = static_cast<size_t>((b * dim_f + (split0 + f)) * dim_y);
+                const size_t out_row_idx = static_cast<size_t>(b * split1 + f);
+                for (size_t g = 0; g < grps_per_row; ++g) {
+                    float grp_max = 0.003f;
+                    for (size_t e = 0; e < elem_per_grp; ++e) {
+                        grp_max = std::max(grp_max, std::fabs(static_cast<float>(in_vals[in_row_base + g * elem_per_grp + e])));
+                    }
+                    const float exp_scale = grp_max / 127.0f;
+                    const float got_scale = scale_ptr[out_row_idx * grps_per_row + g];
+                    ASSERT_NEAR(got_scale, exp_scale, std::max(1e-3f, exp_scale * 0.02f))
+                        << "gs=" << gs << " b=" << b << " f=" << f << " g=" << g;
+                    for (size_t e = 0; e < elem_per_grp; ++e) {
+                        const float src_v = static_cast<float>(in_vals[in_row_base + g * elem_per_grp + e]);
+                        const float exp_q = std::nearbyint(src_v / exp_scale);
+                        ASSERT_NEAR(data_ptr[out_row_idx * static_cast<size_t>(dim_y) + g * elem_per_grp + e], exp_q, 1.0f)
+                            << "gs=" << gs << " b=" << b << " f=" << f << " g=" << g << " e=" << e;
+                    }
+                }
+            }
+        }
+    }
+}

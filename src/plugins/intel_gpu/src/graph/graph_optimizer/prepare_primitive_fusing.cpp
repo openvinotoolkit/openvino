@@ -60,6 +60,9 @@
 #if OV_GPU_WITH_CM
 #include "impls/cm/fully_connected_woq_u2.hpp"
 #endif
+#if OV_GPU_WITH_OCL
+#include "impls/ocl_v2/fully_connected_gemv_woq_opt.hpp"
+#endif
 
 using namespace cldnn;
 
@@ -667,6 +670,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             if (node.get_input_layout(1).data_type == data_types::u2 &&
                 ov::intel_gpu::cm::FullyConnectedWoqU2ImplementationManager::accepts_post_op_fusion(node)) {
                 return !node.bias_term();
+            }
+#endif
+#if OV_GPU_WITH_OCL
+            if (!node.is_valid_output_layout()) {
+                node.get_output_layout(false);
+            }
+            if (ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::accepts_post_op_fusion(node)) {
+                return true;
             }
 #endif
             if (lo.has_all_enabled_onednn_impls_optimization_attribute() && lo.get_preferred_impl_type(node, format::any /*dummy*/) == impl_types::onednn) {
@@ -1552,7 +1563,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = dynamic_quantize_node.get_dependency(0);
-            if (!input_data.is_type<rms>() || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            const bool is_rms_parent = input_data.is_type<rms>();
+            const bool is_mvn_parent = input_data.is_type<mvn>();
+            if ((!is_rms_parent && !is_mvn_parent) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1560,19 +1573,249 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
-            // Incompatible with feature axis.
-            const auto rms_prim = input_data.as<rms>().get_primitive();
-            if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
-                return;
+            if (is_rms_parent) {
+                // Incompatible with feature axis.
+                const auto rms_prim = input_data.as<rms>().get_primitive();
+                if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+                    return;
+                }
+            } else if (is_mvn_parent) {
+                const auto mvn_prim = input_data.as<mvn>().get_primitive();
+                const auto in_pshape = input_data.get_input_layout(0).get_partial_shape();
+                if (in_pshape.rank().is_dynamic() || in_pshape.size() < 2 || in_pshape.size() > 4) {
+                    return;
+                }
+                const int64_t rank = static_cast<int64_t>(in_pshape.size());
+                auto axes = mvn_prim->reduction_axes;
+                for (auto& a : axes) {
+                    if (a < 0) {
+                        a += rank;
+                    }
+                }
+                bool valid_mvn_axes = false;
+                if (rank == 2) {
+                    valid_mvn_axes = (axes.size() == 1 && axes[0] == 1);
+                } else if (rank == 3) {
+                    valid_mvn_axes = !mvn_prim->across_channels() && (axes.size() == 1 && axes[0] == 2);
+                } else if (rank == 4) {
+                    valid_mvn_axes = !mvn_prim->across_channels() &&
+                                     !mvn_prim->requires_alignment(in_pshape) &&
+                                     in_pshape[2].is_static() && in_pshape[2].get_length() == 1 &&
+                                     std::find(axes.begin(), axes.end(), int64_t{3}) != axes.end() &&
+                                     std::find(axes.begin(), axes.end(), int64_t{0}) == axes.end();
+                }
+                if (!valid_mvn_axes) {
+                    return;
+                }
             }
 
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
             auto attrs = dyn_quan_prim->attrs;
 
-            bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
-                            (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
+            bool is_mxfp8 = is_rms_parent &&
+                            attrs.scale_dt == ov::element::f8e8m0 &&
+                            (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) &&
+                            !attrs.group_sizes.empty() && attrs.group_sizes.back() == 32;
 
+            bool is_int8_sym = false;
             if (!is_mxfp8) {
+                const auto& norm_in_layout = input_data.get_input_layout(0);
+                const auto& act_layout = input_data.get_output_layout();
+                dynamic_quantize_node.get_output_layouts();
+                const auto& dq_out_layout = std::as_const(dynamic_quantize_node).get_output_layout(0);
+                const auto pshape = act_layout.get_partial_shape();
+                const bool is_dyn = dynamic_quantize_node.is_dynamic() || input_data.is_dynamic();
+                const auto unfused_dt = act_layout.data_type;
+
+                bool dq_outputs_unpadded = true;
+                for (size_t out_i = 0; out_i < dynamic_quantize_node.get_outputs_count(); ++out_i) {
+                    const auto& out_lay = std::as_const(dynamic_quantize_node).get_output_layout(out_i);
+                    if (out_lay.data_padding || out_lay.data_padding.is_dynamic()) {
+                        dq_outputs_unpadded = false;
+                        break;
+                    }
+                }
+
+                const bool plain_unpadded =
+                    cldnn::one_of(norm_in_layout.format, {format::bfyx, format::bfzyx}) &&
+                    cldnn::one_of(act_layout.format, {format::bfyx, format::bfzyx}) &&
+                    cldnn::one_of(dq_out_layout.format, {format::bfyx, format::bfzyx}) &&
+                    (!is_dyn || (norm_in_layout.format == format::bfyx &&
+                                 act_layout.format == format::bfyx &&
+                                 dq_out_layout.format == format::bfyx &&
+                                 (pshape.size() == 2 || pshape.size() == 3 ||
+                                  (is_mvn_parent && pshape.size() == 4)))) &&
+                    norm_in_layout.get_partial_shape() == pshape &&
+                    !norm_in_layout.data_padding &&
+                    !norm_in_layout.data_padding.is_dynamic() &&
+                    !act_layout.data_padding &&
+                    !act_layout.data_padding.is_dynamic() &&
+                    dq_outputs_unpadded &&
+                    cldnn::one_of(norm_in_layout.data_type, {data_types::f16, data_types::bf16, data_types::f32}) &&
+                    (is_dyn ? cldnn::one_of(unfused_dt, {data_types::f16, data_types::bf16})
+                            : cldnn::one_of(unfused_dt, {data_types::f16, data_types::bf16, data_types::f32}));
+
+                const int64_t data_size =
+                    (pshape.rank().is_static() && pshape.rank().get_length() > 0 && pshape.rbegin()->is_static())
+                        ? pshape.rbegin()->get_length()
+                        : 0;
+
+                bool valid_gamma = true;
+                if (is_rms_parent && input_data.as<rms>().get_primitive()->elementwise_affine) {
+                    if (input_data.get_dependencies().size() < 2) {
+                        valid_gamma = false;
+                    } else {
+                        const auto& gamma_layout = input_data.get_input_layout(1);
+                        if (!gamma_layout.is_static() || gamma_layout.data_padding || gamma_layout.data_padding.is_dynamic() ||
+                            (gamma_layout.count() != 1 && gamma_layout.count() < 16)) {
+                            valid_gamma = false;
+                        }
+                    }
+                }
+
+                bool valid_fused_ops = true;
+                for (const auto& f : input_data.get_fused_primitives()) {
+                    if (!f.is_type<eltwise>() && !f.is_type<activation>()) {
+                        valid_fused_ops = false;
+                        break;
+                    }
+                    if (f.output_layouts.empty() ||
+                        !cldnn::one_of(f.get_output_layout().data_type, {data_types::f16, data_types::bf16, data_types::f32}) ||
+                        f.get_output_layout().data_padding ||
+                        f.get_output_layout().data_padding.is_dynamic()) {
+                        valid_fused_ops = false;
+                        break;
+                    }
+                    if (f.has_outer_dep()) {
+                        for (size_t dep_i = 0; dep_i < f.deps.size(); ++dep_i) {
+                            const size_t in_idx = static_cast<size_t>(f.outer_dep_start_idx) + dep_i;
+                            if (in_idx >= input_data.get_dependencies().size()) {
+                                valid_fused_ops = false;
+                                break;
+                            }
+                            const auto& dep_layout = input_data.get_input_layout(in_idx);
+                            const auto& dep_pshape = dep_layout.get_partial_shape();
+                            if (dep_pshape.rank().is_dynamic() ||
+                                dep_layout.data_padding || dep_layout.data_padding.is_dynamic() ||
+                                !cldnn::one_of(dep_layout.format, {format::bfyx, format::bfzyx})) {
+                                valid_fused_ops = false;
+                                break;
+                            }
+                            const bool is_static_scalar = dep_layout.is_static() && dep_layout.count() == 1;
+                            if (!is_static_scalar) {
+                                if (dep_layout.format != act_layout.format || dep_pshape.size() != pshape.size() ||
+                                    dep_pshape.size() == 0) {
+                                    valid_fused_ops = false;
+                                    break;
+                                }
+                                const size_t last_d = pshape.size() - 1;
+                                if (!dep_pshape[last_d].is_static() ||
+                                    (dep_pshape[last_d].get_length() != 1 && dep_pshape[last_d].get_length() != data_size)) {
+                                    valid_fused_ops = false;
+                                    break;
+                                }
+                                for (size_t d = 0; d < last_d; ++d) {
+                                    if (pshape[d].is_dynamic()) {
+                                        if (dep_pshape[d].is_static() && dep_pshape[d].get_length() == 1) {
+                                            continue;
+                                        }
+                                        if (!pshape[d].compatible(dep_pshape[d])) {
+                                            valid_fused_ops = false;
+                                            break;
+                                        }
+                                    } else if (!dep_pshape[d].is_static() ||
+                                               (dep_pshape[d].get_length() != 1 && dep_pshape[d].get_length() != pshape[d].get_length())) {
+                                        valid_fused_ops = false;
+                                        break;
+                                    }
+                                }
+                                if (!valid_fused_ops) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (!valid_fused_ops) {
+                            break;
+                        }
+                    }
+                }
+
+                bool all_users_fc = !dynamic_quantize_node.get_users().empty();
+                for (const auto& user : dynamic_quantize_node.get_users()) {
+                    if (!user->is_type<fully_connected>()) {
+                        all_users_fc = false;
+                        break;
+                    }
+                }
+
+                bool valid_skip_policy = false;
+                if (is_dyn) {
+                    valid_skip_policy = all_users_fc;
+                } else {
+                    size_t input_batch = act_layout.batch();
+                    if (act_layout.format == format::bfyx && pshape.size() != 2) {
+                        input_batch = act_layout.batch() * act_layout.feature();
+                    }
+                    valid_skip_policy =
+                        !all_users_fc || (input_batch > p.get_config().get_dynamic_quantization_threshold());
+                }
+
+                const bool valid_precomp_reduction =
+                    !attrs.precomputed_reduction ||
+                    (!attrs.group_sizes.empty() && attrs.group_sizes.back() == 128 &&
+                     attrs.precomputed_reduction_dt == ov::element::i32);
+                const bool valid_gs = attrs.group_sizes.back() == 128 ||
+                                      (attrs.group_sizes.back() == UINT64_MAX && !attrs.precomputed_reduction);
+                const bool valid_attrs =
+                    attrs.quantization_dt == ov::element::i8 &&
+                    attrs.scale_dt == ov::element::f16 &&
+                    attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
+                    attrs.output_storage_type == ov::op::internal::DynamicQuantize::OutputStorageType::Planar &&
+                    !attrs.group_sizes.empty() &&
+                    std::all_of(attrs.group_sizes.begin(), attrs.group_sizes.end() - 1, [](uint64_t g) {
+                        return g == 1;
+                    }) &&
+                    valid_gs &&
+                    valid_precomp_reduction;
+
+                bool valid_tiling = data_size >= 128 && (data_size % 128) == 0;
+                if (valid_tiling) {
+                    const auto& dev_info = p.get_engine().get_device_info();
+                    const size_t in_elem_bytes = ov::element::Type(norm_in_layout.data_type).size();
+                    const size_t max_lws = std::min<size_t>(
+                        dev_info.max_work_group_size,
+                        in_elem_bytes > 0 ? (dev_info.max_local_mem_size / (2 * in_elem_bytes)) : dev_info.max_work_group_size);
+                    const size_t groups_128 = static_cast<size_t>(data_size) / 128;
+                    if (is_mvn_parent) {
+                        const bool is_per_token = !attrs.group_sizes.empty() && attrs.group_sizes.back() == UINT64_MAX;
+                        const size_t mvn_lws = (is_per_token && (data_size % 256) == 0 && max_lws >= 256) ? 256 : 128;
+                        const size_t mvn_iters = static_cast<size_t>(data_size) / mvn_lws;
+                        valid_tiling = dev_info.supports_work_group_collective_functions &&
+                                       max_lws >= 128 &&
+                                       mvn_iters >= 1 &&
+                                       mvn_iters <= 64;
+                    } else {
+                        const size_t max_sg = std::min<size_t>({size_t{32}, groups_128, max_lws / 16});
+                        bool found_sg = false;
+                        for (size_t num_sg = max_sg; num_sg >= 1; --num_sg) {
+                            if ((groups_128 % num_sg) == 0 && (groups_128 / num_sg) * 8 <= 64) {
+                                found_sg = true;
+                                break;
+                            }
+                        }
+                        valid_tiling = found_sg;
+                    }
+                }
+
+                is_int8_sym = plain_unpadded &&
+                              valid_gamma &&
+                              valid_skip_policy &&
+                              valid_fused_ops &&
+                              valid_attrs &&
+                              valid_tiling;
+            }
+
+            if (!is_mxfp8 && !is_int8_sym) {
                 return;
             }
 

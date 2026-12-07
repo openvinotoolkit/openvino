@@ -4,9 +4,13 @@
 
 #include "primitive_base.hpp"
 
+#include "dynamic_quantize_inst.h"
+#include "fully_connected_inst.h"
 #include "rms_inst.h"
 #include "rms/rms_kernel_selector.h"
 #include "rms/rms_kernel_ref.h"
+
+#include <algorithm>
 
 namespace cldnn {
 namespace ocl {
@@ -39,10 +43,33 @@ struct rms_impl : typed_primitive_impl_ocl<rms> {
         if (primitive->elementwise_affine) {
             params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(1)));
         }
+        for (size_t i = 1; i < impl_param.output_layouts.size(); ++i) {
+            params.outputs.push_back(convert_data_tensor(impl_param.get_output_layout(i)));
+        }
         params.epsilon = primitive->epsilon;
         params.ov_input_rank = static_cast<int32_t>(impl_param.get_input_layout().get_partial_shape().size());
         params.elementwise_affine = primitive->elementwise_affine;
         params.axis = primitive->axis;
+        params.unfused_output_dt = to_data_type(primitive->output_data_types[0].value_or(impl_param.get_input_layout(0).data_type));
+
+        if (impl_param.has_fused_primitives()) {
+            const auto dq_it = std::find_if(impl_param.fused_desc.begin(), impl_param.fused_desc.end(), [](const fused_primitive_desc& f) {
+                return f.is_type<dynamic_quantize>();
+            });
+            if (dq_it != impl_param.fused_desc.end()) {
+                params.unfused_output_dt = to_data_type(dq_it->input_layout.data_type);
+                if (impl_param.prog != nullptr && impl_param.prog->has_node(primitive->id)) {
+                    const auto& rms_node = impl_param.prog->get_node(primitive->id);
+                    const auto& users = rms_node.get_users();
+                    const bool all_users_fc = !users.empty() && std::all_of(users.begin(), users.end(), [](const program_node* u) {
+                        return u->is_type<fully_connected>();
+                    });
+                    if (rms_node.is_dynamic() && all_users_fc) {
+                        params.dq_skip_threshold = impl_param.prog->get_config().get_dynamic_quantization_threshold();
+                    }
+                }
+            }
+        }
         return params;
     }
 
@@ -73,6 +100,7 @@ attach_rms_impl::attach_rms_impl() {
         data_types::f16,
         data_types::bf16,
         data_types::i32,
+        data_types::i8,
         data_types::f8e4m3,
         data_types::f8e5m2
     };

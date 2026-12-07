@@ -472,6 +472,8 @@ sdpa_config_t xe2_q_h256_s384_2nd_integrated = {16, 16, 16, 16, 16, 1, 16, 1};
 // not distinguish FMA and systolic configurations during config selection, so
 // FMA/f32 labels below preserve source catalog provenance.
 sdpa_config_t xe3_fma_h32 = {16, 16, 16, 16, 2, 2, 2, 2};
+sdpa_config_t xe3_h64 = {32, 32, 32, 32, 2, 4, 2, 4};
+sdpa_config_t xe3_q_h64 = {32, 32, 32, 16, 4, 2, 2, 4};
 sdpa_config_t xe3_fma_h64_2nd = {16, 16, 16, 16, 8, 4, 8, 4};
 sdpa_config_t xe3_fma_q_h32_2nd = {16, 16, 16, 16, 2, 2, 2, 2};
 sdpa_config_t xe3_fma_q_h64_2nd = {16, 16, 16, 16, 8, 4, 8, 4};
@@ -484,9 +486,15 @@ sdpa_config_t xe3_h128 = {32, 32, 32, 32, 4, 4, 4, 4};
 sdpa_config_t xe3_h128_pa_sw0 = {16, 16, 16, 16, 8, 1, 8, 1};
 sdpa_config_t xe3_h128_pa = {16, 16, 16, 16, 16, 4, 16, 4};
 sdpa_config_t xe3_h128_2nd = {32, 32, 32, 32, 4, 1, 4, 1};
-sdpa_config_t xe3_q_h128 = {32, 32, 32, 32, 4, 4, 4, 4};
+sdpa_config_t xe3_q_h128 = {32, 32, 32, 16, 8, 2, 4, 4};
 sdpa_config_t xe3_q_h128_2nd = {32, 32, 32, 32, 4, 1, 4, 1};
 
+// Zero-spill discrete Xe3p systolic prefill configurations.
+sdpa_config_t xe3p_discrete_h64 = {64, 32, 32, 16, 4, 1, 2, 2};
+sdpa_config_t xe3p_discrete_h64_pa = {64, 32, 32, 16, 4, 4, 2, 8};
+sdpa_config_t xe3p_discrete_h96 = {64, 32, 32, 32, 4, 4, 4, 4};
+sdpa_config_t xe3p_discrete_h128 = {64, 32, 32, 32, 4, 4, 4, 4};
+sdpa_config_t xe3p_discrete_h256 = {32, 32, 32, 32, 8, 2, 8, 2};
 sdpa_config_t xe3_h256_2nd = {32, 32, 32, 32, 8, 1, 8, 1};
 sdpa_config_t xe3_h256_pa = {16, 16, 16, 16, 16, 1, 16, 1};
 sdpa_config_t xe3_q_h256 = {32, 32, 32, 32, 8, 2, 8, 2};
@@ -994,12 +1002,24 @@ choose_config_xe3p(int head_size, int seq, bool thin_q, bool quantized, bool is_
             return &xe3_fma_h32;
         }
     }
-    if (head_size <= 64 && thin_q) {
-        return quantized ? &xe3_fma_q_h64_2nd : &xe3_fma_h64_2nd;
+    if (head_size <= 64) {
+        if (thin_q) {
+            return quantized ? &xe3_fma_q_h64_2nd : &xe3_fma_h64_2nd;
+        }
+        if (!quantized && !is_integrated) {
+            return (seq > 0 && seq <= 2048) ? &xe3p_discrete_h64 : &xe3p_discrete_h64_pa;
+        }
+        return quantized ? &xe3_q_h64 : &xe3_h64;
+    }
+    if (head_size <= 96 && !thin_q && !quantized && !is_integrated) {
+        return &xe3p_discrete_h96;
     }
     if (head_size <= 128) {
         if (thin_q) {
             return quantized ? &xe3_q_h128_2nd : &xe3_h128_2nd;
+        }
+        if (!quantized && !is_integrated) {
+            return &xe3p_discrete_h128;
         }
         return quantized ? &xe3_q_h128 : &xe3_h128;
     }
@@ -1009,6 +1029,9 @@ choose_config_xe3p(int head_size, int seq, bool thin_q, bool quantized, bool is_
         }
         if (quantized) {
             return &xe3_q_h256;
+        }
+        if (!is_integrated) {
+            return &xe3p_discrete_h256;
         }
         return choose_config_xe2(head_size, seq, thin_q, quantized, is_integrated, is_pa, is_prefill, v_head_size, gpu_arch::xe3p);
     }
@@ -1155,12 +1178,6 @@ KernelData SDPAMicroGenerator::get_kernel_data(const kernel_impl_params& params)
     shim_options.decorator = "vs";
     kd.code->jit += micro::generate_shim(gemms[vs_id], micro::HostLanguage::OpenCL_C, shim_options);
 
-    bool need_256_grf = false;
-    if (gemms[kq_id].grfMin > 128 || gemms[vs_id].grfMin > 128) {
-        need_256_grf = true;
-        kd.code->options += " -cl-intel-256-GRF-per-thread";
-    }
-
     kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[kq_id]));
     kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[vs_id]));
 
@@ -1173,12 +1190,26 @@ KernelData SDPAMicroGenerator::get_kernel_data(const kernel_impl_params& params)
         shim_options.decorator = "vcs";
         kd.code->jit += micro::generate_shim(gemms[vcs_id], micro::HostLanguage::OpenCL_C, shim_options);
 
-        if (!need_256_grf && (gemms[kcq_id].grfMin > 128 || gemms[vcs_id].grfMin > 128)) {
-            kd.code->options += " -cl-intel-256-GRF-per-thread";
-        }
-
         kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[kcq_id]));
         kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[vcs_id]));
+    }
+
+    int max_grf_min = std::max(gemms[kq_id].grfMin, gemms[vs_id].grfMin);
+    if (!m_is_prefill && !m_is_gqa_single_token) {
+        max_grf_min = std::max(max_grf_min, std::max(gemms[kcq_id].grfMin, gemms[vcs_id].grfMin));
+    }
+    const int sg_per_wg = gemms[kq_id].getSetting("sg_per_wg_m") * gemms[kq_id].getSetting("sg_per_wg_n");
+    const int kq_c_bytes = gemms[kq_id].getSetting("sg_tile_m") * gemms[kq_id].getSetting("sg_tile_n") * static_cast<int>(sizeof(float));
+    const int vs_c_bytes = gemms[vs_id].getSetting("sg_tile_m") * gemms[vs_id].getSetting("sg_tile_n") * static_cast<int>(sizeof(float));
+    const int softmax_bytes = 3 * gemms[kq_id].getSetting("sg_tile_n") * static_cast<int>(sizeof(float));
+    const int est_total_grfs = max_grf_min + (kq_c_bytes + vs_c_bytes + softmax_bytes + 63) / 64;
+    // On Xe3p, 512-GRF mode supports up to 16 SGs/XeCore (sg_per_wg <= 16).
+    // Enable -cl-intel-512-GRF-per-thread when microkernel grfMin > 256 or combined ukernel + live host tiles > 248 GRFs.
+    const bool is_discrete_xe3p = (device_info.arch >= gpu_arch::xe3p) && (device_info.dev_type == device_type::discrete_gpu);
+    if (device_info.arch >= gpu_arch::xe3p && sg_per_wg <= 16 && (max_grf_min > 256 || (is_discrete_xe3p && est_total_grfs > 248))) {
+        kd.code->options += " -cl-intel-512-GRF-per-thread";
+    } else if (max_grf_min > 128 || (sg_per_wg <= 32 && is_discrete_xe3p && est_total_grfs > 128)) {
+        kd.code->options += " -cl-intel-256-GRF-per-thread";
     }
 
     return kd;
@@ -1517,6 +1548,7 @@ JitConstants SDPAMicroGenerator::get_jit_constants(const kernel_impl_params& par
 
     bool d_full = (head_size == static_cast<size_t>(d_max));
     bool v_full = (head_size == static_cast<size_t>(tile_v));
+    jit.make("V_FULL", v_full ? 1 : 0);
     bool k_full = !n_keys.is_dynamic() && (n_keys.get_length() % tile_k) == 0;
     bool q_full = !n_queries.is_dynamic() && (n_queries.get_length() % tile_q) == 0;
 
@@ -1541,15 +1573,66 @@ JitConstants SDPAMicroGenerator::get_jit_constants(const kernel_impl_params& par
         //     jit.make("BLOCK_A", 1);
         jit.make("REMAINDER_Q", !q_full);
     } else if (device_info.arch >= gpu_arch::xe_hpc) {
-        auto vbytes = n_values.get_length() * ov::element::Type(V.data_type).size();
-        const auto sg_tile_m = static_cast<size_t>(gemm_vs.getSetting("sg_tile_m"));
         const auto sg_size = get_subgroup_size(device_info.arch);
-        // tile_ops.cl defines DEF_BLOCK2D_LOAD_STORE for half up to vl=16 (BR=32, BC=8).
-        // tile element vector = sg_tile_m * max_BC / sg_size; must be <= 16 (max defined vl).
-        const bool block2d_compatible = (sg_tile_m * 8 / sg_size) <= 16;  // sg_tile_m <= 32
-        const bool use_block2d = lda % 16 == 0 && vbytes % 4 == 0 && block2d_compatible;
-        GPU_DEBUG_TRACE_DETAIL << "BLOCK_2D_A check: sg_tile_m=" << sg_tile_m << " sg_size=" << sg_size << " lda=" << lda << " vbytes=" << vbytes
-                               << " block2d_compatible=" << block2d_compatible << " => " << (use_block2d ? "enabled" : "disabled") << std::endl;
+        const auto q_elem_size = ov::element::Type(Q.data_type).size();
+        constexpr size_t packed_elems_per_uint = sizeof(uint32_t) / sizeof(ov::float16);
+        constexpr size_t max_block_elems = 16;
+        const auto q_full_block_elems = (d_max / packed_elems_per_uint) / sg_size;
+        bool q_pad_aligned = !Q.data_padding.is_dynamic();
+        if (config.is_paged_attention) {
+            const size_t pa_ldq_elems = (m_is_gqa_single_token ? k_head_size : (k_head_size * static_cast<size_t>(config.heads_num))) +
+                                        static_cast<size_t>(Q.data_padding._lower_size[1] + Q.data_padding._upper_size[1]);
+            q_pad_aligned = q_pad_aligned && (pa_ldq_elems * q_elem_size) % 16 == 0 &&
+                            (static_cast<size_t>(Q.data_padding._lower_size[1]) * q_elem_size) % 16 == 0 && Q.data_padding._lower_size[0] == 0 &&
+                            Q.data_padding._lower_size[2] == 0 && Q.data_padding._upper_size[2] == 0 && Q.data_padding._lower_size[3] == 0 &&
+                            Q.data_padding._upper_size[3] == 0;
+        } else {
+            q_pad_aligned = q_pad_aligned && !Q.data_padding;
+        }
+        if (q_elem_size == sizeof(ov::float16) && ldq % 16 == 0 && (head_size % (packed_elems_per_uint * sg_size)) == 0 &&
+            q_full_block_elems <= max_block_elems && q_pad_aligned) {
+            const auto q_valid_block_elems = (head_size / packed_elems_per_uint) / sg_size;
+            if (q_valid_block_elems > 0 && q_valid_block_elems < q_full_block_elems) {
+                jit.make("BLOCK_Q_PARTIAL_UINTS", q_valid_block_elems);
+                jit.make("REMAINDER_Q", !q_full);
+            }
+        }
+    }
+
+    if (device_info.arch >= gpu_arch::xe_hpc) {
+        const auto out_elem_size = ov::element::Type(out.data_type).size();
+        const auto vbytes = static_cast<size_t>(n_values.get_length()) * out_elem_size;
+        const auto sg_tile_m = static_cast<size_t>(gemm_vs.getSetting("sg_tile_m"));
+        const auto sg_tile_n = static_cast<size_t>(gemm_vs.getSetting("sg_tile_n"));
+        const auto sg_size = get_subgroup_size(device_info.arch);
+        size_t lda_bytes = 0;
+        bool lda_known = false;
+        if (!out.data_padding && !out.data_padding.is_dynamic()) {
+            if (config.is_paged_attention) {
+                const size_t lda_elems = m_is_gqa_single_token ? v_head_size : (v_head_size * static_cast<size_t>(config.heads_num));
+                lda_bytes = lda_elems * out_elem_size;
+                lda_known = true;
+            } else {
+                const auto ext_out_order = extend_order_in_num_heads_dim(params.typed_desc<scaled_dot_product_attention>()->output_transpose_order);
+                if (ext_out_order[3] == 3) {
+                    if (ext_out_order[2] == 2) {
+                        lda_bytes = v_head_size * out_elem_size;
+                        lda_known = true;
+                    } else if (ext_out_order[2] == 1) {
+                        lda_bytes = static_cast<size_t>(head_num) * v_head_size * out_elem_size;
+                        lda_known = true;
+                    }
+                }
+            }
+        }
+        // tile_ops.cl defines DEF_BLOCK2D_LOAD_STORE for half/bf16 with SG=16, BR in {16, 32}, BC=8.
+        const bool block2d_compatible =
+            out_elem_size == sizeof(ov::float16) && sg_size == 16 && (sg_tile_m == 16 || sg_tile_m == 32) && sg_tile_n >= 8 && (sg_tile_n % 8) == 0;
+        const bool use_block2d =
+            lda_known && lda_bytes >= 64 && lda_bytes <= 262144 && (lda_bytes % 16) == 0 && vbytes >= 64 && (vbytes % 4) == 0 && block2d_compatible;
+        GPU_DEBUG_TRACE_DETAIL << "BLOCK_2D_A check: sg_tile_m=" << sg_tile_m << " sg_tile_n=" << sg_tile_n << " sg_size=" << sg_size
+                               << " lda_bytes=" << lda_bytes << " vbytes=" << vbytes << " block2d_compatible=" << block2d_compatible << " => "
+                               << (use_block2d ? "enabled" : "disabled") << std::endl;
         if (use_block2d) {
             jit.make("BLOCK_2D_A", 1);
         }
@@ -1916,27 +1999,104 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
     }
     }
 
-    if (!is_prefill) {
-        const auto& wg_cfg = GPU_DEBUG_VALUE_OR(params.get_program().get_config().get_micro_sdpa_workgroup_config(), std::vector<int>{});
-        if (wg_cfg.size() >= 4) {
-            config->wg_m_kq = wg_cfg[0];
-            config->wg_n_kq = wg_cfg[1];
-            config->wg_m_vs = wg_cfg[2];
-            config->wg_n_vs = wg_cfg[3];
-        }
-    }
-    GPU_DEBUG_TRACE_DETAIL << "is_prefill=" << is_prefill << " single_token " << is_gqa_single_token << " Chosen config for xe_hpg: " << config->wg_m_kq << ", "
-                           << config->wg_n_kq << ", " << config->wg_m_vs << ", " << config->wg_n_vs << ", " << std::endl;
     OPENVINO_ASSERT(config != nullptr);
+    sdpa_config_t selected_cfg = *config;
+    config = &selected_cfg;
+
+    const auto wg_cfg = GPU_DEBUG_VALUE_OR(params.get_program().get_config().get_micro_sdpa_workgroup_config(), std::vector<int>{});
+    if (wg_cfg.size() == 8) {
+        config->unroll_m_kq = wg_cfg[0];
+        config->unroll_n_kq = wg_cfg[1];
+        config->unroll_m_vs = wg_cfg[2];
+        config->unroll_n_vs = wg_cfg[3];
+        config->wg_m_kq = wg_cfg[4];
+        config->wg_n_kq = wg_cfg[5];
+        config->wg_m_vs = wg_cfg[6];
+        config->wg_n_vs = wg_cfg[7];
+    } else if (!is_prefill && wg_cfg.size() >= 4) {
+        config->wg_m_kq = wg_cfg[0];
+        config->wg_n_kq = wg_cfg[1];
+        config->wg_m_vs = wg_cfg[2];
+        config->wg_n_vs = wg_cfg[3];
+    }
+    GPU_DEBUG_TRACE_DETAIL << "is_prefill=" << is_prefill << " single_token " << is_gqa_single_token << " Chosen config: " << config->unroll_m_kq << ", "
+                           << config->unroll_n_kq << ", " << config->unroll_m_vs << ", " << config->unroll_n_vs << ", " << config->wg_m_kq << ", "
+                           << config->wg_n_kq << ", " << config->wg_m_vs << ", " << config->wg_n_vs << std::endl;
 
     /* Get device information */
-    micro::HWInformation hw_info;
+    micro::HWInformation hw_info{};
     hw_info.euCount = device_info.execution_units_count;
     hw_info.gmdid = device_info.ip_version;
     hw_info.systolicAvailable = device_info.supports_immad;
+    hw_info.isEfficient64Bit = (device_info.arch >= gpu_arch::xe3p);
 
-    /* Host kernel facts: the microkernel registers must not overlap the host thread payload */
-    const micro::HostPayload host{static_cast<int>(get_subgroup_size(device_info.arch)), host_argument_bytes};
+    const int sg_per_wg_cfg = config->wg_m_kq * config->wg_n_kq;
+    void (*adjust_kq_512_ok)(micro::GEMMStrategy&) = nullptr;
+    void (*adjust_kq_cap240)(micro::GEMMStrategy&) = [](micro::GEMMStrategy& s) {
+        if (s.GRFs >= 256) {
+            s.GRFs = 240;
+        }
+    };
+    void (*adjust_kq_cap112)(micro::GEMMStrategy&) = [](micro::GEMMStrategy& s) {
+        if (s.GRFs >= 128) {
+            s.GRFs = 112;
+        }
+    };
+    void (*adjust_vs_512_ok)(micro::GEMMStrategy&) = [](micro::GEMMStrategy& s) {
+        s.dpasw |= s.fused;
+    };
+    void (*adjust_vs_cap240)(micro::GEMMStrategy&) = [](micro::GEMMStrategy& s) {
+        if (s.GRFs >= 256) {
+            s.GRFs = 240;
+        }
+        s.dpasw |= s.fused;
+    };
+    void (*adjust_vs_cap112)(micro::GEMMStrategy&) = [](micro::GEMMStrategy& s) {
+        if (s.GRFs >= 128) {
+            s.GRFs = 112;
+        }
+        s.dpasw |= s.fused;
+    };
+
+    /* Host kernel facts: the microkernel registers must not overlap the host thread payload,
+     * and GRF sizing must leave room for host tiles live across ugemm calls. */
+    const int kq_c_bytes = config->unroll_m_kq * config->unroll_n_kq * static_cast<int>(sizeof(float));
+    const int vs_c_bytes = config->unroll_m_vs * config->unroll_n_vs * static_cast<int>(sizeof(float));
+    const int softmax_bytes = 3 * config->unroll_n_kq * static_cast<int>(sizeof(float));
+    const int host_live_bytes = kq_c_bytes + vs_c_bytes + softmax_bytes;
+    const int sg_sz = static_cast<int>(get_subgroup_size(device_info.arch));
+    const micro::HostPayload host{sg_sz, host_argument_bytes, host_live_bytes};
+    const micro::HostPayload host_fallback{sg_sz, host_argument_bytes, 0};
+    auto run_select = [&](micro::GEMMOptions& opts,
+                          const micro::SizeParams& sz,
+                          const micro::GEMMProblem& prob,
+                          const std::vector<micro::StrategyRequirement>& reqs,
+                          void (*adj)(micro::GEMMStrategy&)) -> micro::Package {
+        try {
+            return micro::select_gemm_microkernel(opts, host, hw_info, sz, prob, reqs, adj);
+        } catch (const std::runtime_error&) {
+            return micro::select_gemm_microkernel(opts, host_fallback, hw_info, sz, prob, reqs, adj);
+        }
+    };
+    auto select_ukernel = [&](micro::GEMMOptions& opts,
+                              const micro::SizeParams& sz,
+                              const micro::GEMMProblem& prob,
+                              const std::vector<micro::StrategyRequirement>& reqs,
+                              bool is_vs) -> micro::Package {
+        void (*adj)(micro::GEMMStrategy&) = is_vs ? (sg_per_wg_cfg <= 16 ? adjust_vs_512_ok : adjust_vs_cap240)
+                                                  : (sg_per_wg_cfg <= 16 ? adjust_kq_512_ok : adjust_kq_cap240);
+        auto pkg = run_select(opts, sz, prob, reqs, adj);
+        if (sg_per_wg_cfg > 16 && pkg.grfMin > 256) {
+            pkg = run_select(opts, sz, prob, reqs, is_vs ? adjust_vs_cap240 : adjust_kq_cap240);
+        }
+        if (sg_per_wg_cfg > 32 && pkg.grfMin > 128) {
+            try {
+                pkg = run_select(opts, sz, prob, reqs, is_vs ? adjust_vs_cap112 : adjust_kq_cap112);
+            } catch (const std::runtime_error&) {
+            }
+        }
+        return pkg;
+    };
 
     /* Set up GEMMProblem structure for first GEMM: K^T * Q */
     micro::GEMMProblem problem;
@@ -2087,7 +2247,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
 
     /* Ask microkernel provider for microkernel */
     try {
-        gemm_kq = micro::select_gemm_microkernel(opts_kq, host, hw_info, sizes, problem_kq, reqs_kq);
+        gemm_kq = select_ukernel(opts_kq, sizes, problem_kq, reqs_kq, false);
     } catch (const std::runtime_error& ex) {
         GPU_DEBUG_TRACE_DETAIL << "Can't create KQ sdpa_micro kernel: " << ex.what() << "\n";
         throw;
@@ -2113,7 +2273,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
 
         /* Ask microkernel provider for microkernel */
         try {
-            gemm_kcq = micro::select_gemm_microkernel(opts_kq, host, hw_info, sizes, problem_kcq, reqs_kq);
+            gemm_kcq = select_ukernel(opts_kq, sizes, problem_kcq, reqs_kq, false);
         } catch (const std::runtime_error& ex) {
             GPU_DEBUG_TRACE_DETAIL << "Can't create KcQ sdpa_micro kernel: " << ex.what() << "\n";
             throw;
@@ -2239,13 +2399,9 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
     reqs_vs.push_back(micro::StrategyRequirement::WGM == config->wg_m_vs);
     reqs_vs.push_back(micro::StrategyRequirement::WGN == config->wg_n_vs);
 
-    auto adjust_vs = [](micro::GEMMStrategy& strategy) {
-        /* Enable dpasw */
-        strategy.dpasw |= strategy.fused;
-    };
     /* Ask microkernel provider for microkernel */
     try {
-        gemm_vs = micro::select_gemm_microkernel(opts_vs, host, hw_info, sizes, problem_vs, reqs_vs, adjust_vs);
+        gemm_vs = select_ukernel(opts_vs, sizes, problem_vs, reqs_vs, true);
     } catch (const std::runtime_error& ex) {
         GPU_DEBUG_TRACE_DETAIL << "Can't create VS sdpa_micro kernel: " << ex.what() << "\n";
         throw;
@@ -2273,7 +2429,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
 
         /* Ask microkernel provider for microkernel */
         try {
-            gemm_vcs = micro::select_gemm_microkernel(opts_vs, host, hw_info, sizes, problem_vcs, reqs_vs, adjust_vs);
+            gemm_vcs = select_ukernel(opts_vs, sizes, problem_vcs, reqs_vs, true);
         } catch (const std::runtime_error& ex) {
             GPU_DEBUG_TRACE_DETAIL << "Can't create VcS sdpa_micro kernel: " << ex.what() << "\n";
             throw;

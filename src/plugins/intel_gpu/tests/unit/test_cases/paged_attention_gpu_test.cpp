@@ -1835,3 +1835,50 @@ INSTANTIATE_TEST_SUITE_P(smoke_kv_cache_by_channel_large_head, kv_cache_by_chann
     paged_attention_test_params{ {{1, 10}, {1, 14}}, 2, 2, 512, 512, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2 },
 }));
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+class paged_attention_micro_prefill_lpt_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_micro_prefill_lpt_test, matches_cpu_reference) {
+    if (!tests::get_test_engine().get_device_info().supports_immad)
+        GTEST_SKIP() << "Micro SDPA requires DPAS/XMX support";
+
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam_ref = *this->pam;
+
+    auto result = run_gpu_inference(pam_ref, p);
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    auto* impl = pa_inst->get_impl();
+    ASSERT_NE(impl, nullptr);
+    const auto dump_info = impl->get_kernels_dump_info(*pa_inst->get_impl_params());
+    ASSERT_NE(dump_info.get_entries().find("sdpa_micro"), std::string::npos)
+        << "Prefill must execute micro SDPA: " << dump_info.get_entries();
+
+    this->tolerance = 1e-2f;
+    const auto reference = PagedAttentionReference(pam_ref).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_paged_attention_micro_prefill_lpt,
+    paged_attention_micro_prefill_lpt_test,
+    ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+        // d=64 prefill (S=290, unaligned multi-block LPT + xe3_h64 + BLOCK_2D_A)
+        paged_attention_test_params{{{290, 0}}, 4, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION,
+                                    ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD,
+                                    DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2},
+        // d=96 prefill (S=260, unaligned multi-block LPT + BLOCK_Q_PARTIAL_UINTS=3 + dead-VS skip + BLOCK_2D_A)
+        paged_attention_test_params{{{260, 0}}, 4, 2, 96, 96, 16, 0, DISABLE_CACHE_COMPRESSION,
+                                    ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD,
+                                    DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2},
+        // d=128 prefill (S=260, unaligned multi-block LPT + BLOCK_2D_A)
+        paged_attention_test_params{{{260, 0}}, 4, 2, 128, 128, 16, 0, DISABLE_CACHE_COMPRESSION,
+                                    ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD,
+                                    DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2},
+        // Multi-subsequence prefill (S=260 + S=140, d=96)
+        paged_attention_test_params{{{260, 0}, {140, 0}}, 4, 2, 96, 96, 16, 0, DISABLE_CACHE_COMPRESSION,
+                                    ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD,
+                                    DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2},
+    }));
+#endif

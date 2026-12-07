@@ -4,7 +4,11 @@
 
 #include "fc_horizontal_fusion.hpp"
 
+#include <algorithm>
+#include <map>
+#include <numeric>
 #include <string_view>
+#include <vector>
 
 #include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
@@ -58,16 +62,18 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         };
 
         const auto& fc = ov::as_type_ptr<op::FullyConnectedCompressed>(output.get_node_shared_ptr());
+        if (!fc || fc->get_users().empty()) {
+            return false;
+        }
         const auto input = fc->input_value(0);
         if (!fc->get_input_partial_shape(0).is_dynamic()) {
             return false;
         }
         size_t user_fc_count = 0;
-        int32_t nodes_with_bias = 0;
-        int32_t nodes_with_zp = 0;
+        std::map<ov::element::Type, size_t> dtype_counts;
         for (const auto& u : input.get_node_shared_ptr()->get_users()) {
             const auto& fc_user = ov::as_type_ptr<op::FullyConnectedCompressed>(u);
-            if (!fc_user || fc_user->input_value(0) != input) {
+            if (!fc_user || fc_user->input_value(0) != input || fc_user->get_users().empty()) {
                 continue;
             }
 
@@ -81,23 +87,19 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             }
 
             auto num_inputs = fc_user->inputs().size();
-            if (num_inputs >= 5) {
-                nodes_with_zp++;
-            }
             for (size_t i = 2; i < num_inputs; ++i) {
                 const auto& fc_input = fc_user->get_input_node_shared_ptr(i);
                 if (!is_constant(fc_input) && !is_placeholder(fc_input)) {
                     return false;
                 }
-                if (i == 2 && !is_placeholder(fc_input)) {
-                    nodes_with_bias++;
-                }
             }
+            dtype_counts[fc_user->get_input_element_type(1)]++;
             user_fc_count++;
         }
-        return (user_fc_count >= min_num_fcs_to_fuse) && (user_fc_count <= max_num_fcs_to_fuse) &&
-               (nodes_with_bias == static_cast<int32_t>(user_fc_count) || nodes_with_bias == 0) &&
-               (nodes_with_zp == static_cast<int32_t>(user_fc_count) || nodes_with_zp == 0);
+        const bool has_fusable_dtype_group = std::any_of(dtype_counts.begin(), dtype_counts.end(), [](const auto& kv) {
+            return kv.second >= 2;
+        });
+        return (user_fc_count >= min_num_fcs_to_fuse) && (user_fc_count <= max_num_fcs_to_fuse) && has_fusable_dtype_group;
     };
 
     auto target_fc = wrap_type<op::FullyConnectedCompressed>(is_target_pattern);
@@ -105,71 +107,31 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
     ov::matcher_pass_callback callback = [=](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto m_fc = pattern_map.at(target_fc).get_node_shared_ptr();
-        const auto input = m_fc->input_value(0);
-        auto input_node = input.get_node_shared_ptr();
-        std::vector<std::shared_ptr<op::FullyConnectedCompressed>> fc_nodes;
-        ov::NodeVector fc_nodes_vec;
-        ov::OutputVector weight_nodes;
-        ov::OutputVector scale_nodes;
-        ov::OutputVector bias_nodes;
-        ov::OutputVector zp_nodes;
-        int32_t bias_rank = -1;
-        for (auto user : input_node->get_users()) {
-            auto fc_user = ov::as_type_ptr<op::FullyConnectedCompressed>(user);
-            if (fc_user && fc_user->input_value(0) == input) {
-                OPENVINO_ASSERT(fc_user->inputs().size() >= 4, "Compressed FC should have at least 4 inputs");
-                fc_nodes.push_back(fc_user);
-                fc_nodes_vec.push_back(fc_user);
-                weight_nodes.push_back(fc_user->input_value(1));
-                if (!ov::as_type_ptr<op::Placeholder>(fc_user->get_input_node_shared_ptr(2))) {
-                    if (bias_rank == -1) {
-                        bias_rank = static_cast<int32_t>(fc_user->get_input_partial_shape(2).size());
-                    }
-                    if (bias_rank != static_cast<int32_t>(fc_user->get_input_partial_shape(2).size())) {
-                        return false;
-                    }
-                    bias_nodes.push_back(fc_user->input_value(2));
-                }
-                scale_nodes.push_back(fc_user->input_value(3));
-                if (fc_user->inputs().size() > 4) {
-                    zp_nodes.push_back(fc_user->input_value(4));
-                }
-            }
-        }
-        // Weight layout depends on transpose_b: [N, K] when transpose_b=true (default),
-        // [K, N] when transpose_b=false.
-        const size_t weight_idx = 1;
-        if (fc_nodes[0]->get_input_shape(weight_idx).size() != 2) {
+        if (!m_fc || m_fc->get_users().empty()) {
             return false;
         }
-        const bool transpose_b = fc_nodes[0]->get_transpose_b();
-        // n_axis is the output (N) dimension, k_axis the contraction (K) dimension.
-        const size_t n_axis = transpose_b ? 0 : 1;
-        const size_t k_axis = transpose_b ? 1 : 0;
-        auto weight_dtype = fc_nodes[0]->get_input_element_type(weight_idx);
-        auto k_size = fc_nodes[0]->get_input_shape(weight_idx)[k_axis];
-        const bool transpose_b_scale = fc_nodes[0]->get_transpose_b_scale();
-        const bool transpose_b_zp = fc_nodes[0]->get_transpose_b_zp();
+        const auto input = m_fc->input_value(0);
+        auto input_node = input.get_node_shared_ptr();
+
+        const size_t max_num_fcs_to_fuse = 3;
+        std::vector<std::shared_ptr<op::FullyConnectedCompressed>> all_fc_nodes;
+        for (auto user : input_node->get_users()) {
+            auto fc_user = ov::as_type_ptr<op::FullyConnectedCompressed>(user);
+            if (fc_user && fc_user->input_value(0) == input && !fc_user->get_users().empty()) {
+                OPENVINO_ASSERT(fc_user->inputs().size() >= 4, "Compressed FC should have at least 4 inputs");
+                all_fc_nodes.push_back(fc_user);
+            }
+        }
+        if (all_fc_nodes.size() < min_num_fcs_to_fuse || all_fc_nodes.size() > max_num_fcs_to_fuse) {
+            return false;
+        }
+
         // Scale/ZP are [N, groups] when transposed, [groups, N] otherwise.
         auto get_param_n_axis = [](const ov::Output<ov::Node>& output, bool transposed) -> int64_t {
             const auto rank = static_cast<int64_t>(output.get_partial_shape().size());
             return transposed ? 0 : std::max<int64_t>(0, rank - 1);
         };
-        std::vector<int64_t> orig_n_sizes;
-        // merge weights, scale, zp
-        for (auto fc : fc_nodes) {
-            if (k_size != fc->get_input_shape(weight_idx)[k_axis]) {
-                return false;
-            }
-            if (weight_dtype != fc->get_input_element_type(weight_idx)) {
-                return false;
-            }
-            if (transpose_b != fc->get_transpose_b() || transpose_b_scale != fc->get_transpose_b_scale() ||
-                transpose_b_zp != fc->get_transpose_b_zp() || fc->get_weights_layout() == op::FcWeightsLayout::GNK) {
-                return false;
-            }
-            orig_n_sizes.push_back(fc->get_input_shape(weight_idx)[n_axis]);
-        }
+
         // Concatenates and folds the given constant-like nodes into a Constant right away, instead of relying on ConstantFolding pass:
         // unfolded Concat on weights (e.g. in case of unsupported precision) may then fail the pipeline if the GPU also doesn't support this.
         // So if the concatenation at ov::Model is not possible, the transformation just returns false
@@ -201,245 +163,348 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             return folded;
         };
 
-        // Fold weights and scales before the graph is modified below, so that bailing out leaves the model intact
-        auto fused_weight = concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
-        if (!fused_weight) {
-            return false;
-        }
-
-        auto fused_scale = concat_and_fold(scale_nodes, get_param_n_axis(scale_nodes[0], transpose_b_scale), "_fused_scale");
-        if (!fused_scale) {
-            return false;
-        }
-
-        std::shared_ptr<ov::Node> fused_zps;
-        if (!zp_nodes.empty()) {
-            bool single_zp_value = (ov::shape_size(zp_nodes[0].get_shape()) == 1);
-            int32_t scalar_zp_val = 0;
-            if (single_zp_value) {
-                if (auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_nodes[0].get_node_shared_ptr())) {
-                    scalar_zp_val = zp_const->cast_vector<int32_t>()[0];
-                } else if (auto zp_convert = ov::as_type_ptr<ov::op::v0::Convert>(zp_nodes[0].get_node_shared_ptr())) {
-                    auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_convert->get_input_node_shared_ptr(0));
-                    scalar_zp_val = zp_const->cast_vector<int32_t>()[0];
-                }
-                fused_zps = zp_nodes[0].get_node_shared_ptr();
+        auto fuse_fc_group = [&](std::vector<std::shared_ptr<op::FullyConnectedCompressed>>& fc_nodes) -> bool {
+            if (fc_nodes.size() < 2) {
+                return false;
             }
-            if (single_zp_value) {
-                for (size_t i = 1; i < zp_nodes.size(); ++i) {
-                    bool current_is_scalar = (ov::shape_size(zp_nodes[i].get_shape()) == 1);
-                    if (!current_is_scalar) {
+
+            ov::NodeVector fc_nodes_vec;
+            ov::OutputVector weight_nodes;
+            ov::OutputVector scale_nodes;
+            ov::OutputVector bias_nodes;
+            ov::OutputVector zp_nodes;
+            int32_t bias_rank = -1;
+            for (const auto& fc_user : fc_nodes) {
+                fc_nodes_vec.push_back(fc_user);
+                weight_nodes.push_back(fc_user->input_value(1));
+                if (!ov::as_type_ptr<op::Placeholder>(fc_user->get_input_node_shared_ptr(2))) {
+                    if (bias_rank == -1) {
+                        bias_rank = static_cast<int32_t>(fc_user->get_input_partial_shape(2).size());
+                    }
+                    if (bias_rank != static_cast<int32_t>(fc_user->get_input_partial_shape(2).size())) {
                         return false;
                     }
-                    // validate all zp values are same
-                    int32_t cur_zp_val = 0;
-                    if (auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_nodes[i].get_node_shared_ptr())) {
-                        cur_zp_val = zp_const->cast_vector<int32_t>()[0];
-                    } else if (auto zp_convert = ov::as_type_ptr<ov::op::v0::Convert>(zp_nodes[i].get_node_shared_ptr())) {
-                        auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_convert->get_input_node_shared_ptr(0));
-                        cur_zp_val = zp_const->cast_vector<int32_t>()[0];
-                    } else {
-                        OPENVINO_THROW("Unsupported zp input node for FC horizontal fusion");
-                    }
-                    if (cur_zp_val != scalar_zp_val) {
-                        return false;
-                    }
+                    bias_nodes.push_back(fc_user->input_value(2));
                 }
-            } else {
-                fused_zps = concat_and_fold(zp_nodes, get_param_n_axis(zp_nodes[0], transpose_b_zp), "_fused_zps");
-                if (!fused_zps) {
+                scale_nodes.push_back(fc_user->input_value(3));
+                if (fc_user->inputs().size() > 4) {
+                    zp_nodes.push_back(fc_user->input_value(4));
+                }
+            }
+
+            if (!bias_nodes.empty() && bias_nodes.size() != fc_nodes.size()) {
+                return false;
+            }
+            if (!zp_nodes.empty() && zp_nodes.size() != fc_nodes.size()) {
+                return false;
+            }
+
+            // Weight layout depends on transpose_b: [N, K] when transpose_b=true (default),
+            // [K, N] when transpose_b=false.
+            const size_t weight_idx = 1;
+            if (!fc_nodes[0]->get_input_partial_shape(weight_idx).is_static() || fc_nodes[0]->get_input_shape(weight_idx).size() != 2) {
+                return false;
+            }
+            const bool transpose_b = fc_nodes[0]->get_transpose_b();
+            // n_axis is the output (N) dimension, k_axis the contraction (K) dimension.
+            const size_t n_axis = transpose_b ? 0 : 1;
+            const size_t k_axis = transpose_b ? 1 : 0;
+            auto weight_dtype = fc_nodes[0]->get_input_element_type(weight_idx);
+            auto output_type = fc_nodes[0]->get_output_type();
+            auto k_size = fc_nodes[0]->get_input_shape(weight_idx)[k_axis];
+            const bool transpose_b_scale = fc_nodes[0]->get_transpose_b_scale();
+            const bool transpose_b_zp = fc_nodes[0]->get_transpose_b_zp();
+
+            std::vector<int64_t> orig_n_sizes;
+            // merge weights, scale, zp
+            for (const auto& fc : fc_nodes) {
+                if (!fc->get_input_partial_shape(weight_idx).is_static() || fc->get_input_shape(weight_idx).size() != 2) {
                     return false;
                 }
+                if (k_size != fc->get_input_shape(weight_idx)[k_axis]) {
+                    return false;
+                }
+                if (weight_dtype != fc->get_input_element_type(weight_idx) || output_type != fc->get_output_type()) {
+                    return false;
+                }
+                if (transpose_b != fc->get_transpose_b() || transpose_b_scale != fc->get_transpose_b_scale() ||
+                    transpose_b_zp != fc->get_transpose_b_zp() || fc->get_weights_layout() == op::FcWeightsLayout::GNK) {
+                    return false;
+                }
+                orig_n_sizes.push_back(fc->get_input_shape(weight_idx)[n_axis]);
             }
-        }
 
-        // Biases are processed last, as only here the graph gets modified: all the checks that may decline the fusion are done by now
-        // check if the FCs do not have bias inputs, but all of the fc has a bias add user, set them as bias inputs
-        // Currently horizontal fusing is applied only when fusing is applied for N dim
-        // Also, fuse biases for the last dimension too, if
-        // - Biases are constant
-        // - Rank of the bias shapes are same
-        // - all other dims except last dim is 1 (e.g., [1, 1, N])
-        size_t n_bias_users = 0;
-        bool bias_from_add_users = false;
-        if (bias_nodes.empty()) {
-            for (auto fc : fc_nodes) {
-                if (fc->get_users().size() == 1 && fc->get_users()[0]->get_type_info() == ov::opset1::Add::get_type_info_static() &&
-                    ov::is_type<ov::op::v0::Constant>(fc->get_users()[0]->inputs()[1].get_source_output().get_node())) {
-                    auto bias_input1_shape = fc->get_users()[0]->get_input_partial_shape(1).get_shape();
-                    if (bias_rank == -1) {
-                        bias_rank = static_cast<int32_t>(bias_input1_shape.size());
+            // Fold weights and scales before the graph is modified below, so that bailing out leaves the model intact
+            auto fused_weight = concat_and_fold(weight_nodes, transpose_b ? 0 : 1, "_fused_weight");
+            if (!fused_weight) {
+                return false;
+            }
+
+            auto fused_scale = concat_and_fold(scale_nodes, get_param_n_axis(scale_nodes[0], transpose_b_scale), "_fused_scale");
+            if (!fused_scale) {
+                return false;
+            }
+
+            std::shared_ptr<ov::Node> fused_zps;
+            if (!zp_nodes.empty()) {
+                if (!zp_nodes[0].get_partial_shape().is_static()) {
+                    return false;
+                }
+                bool single_zp_value = (ov::shape_size(zp_nodes[0].get_shape()) == 1);
+                int32_t scalar_zp_val = 0;
+                if (single_zp_value) {
+                    if (auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_nodes[0].get_node_shared_ptr())) {
+                        scalar_zp_val = zp_const->cast_vector<int32_t>()[0];
+                    } else if (auto zp_convert = ov::as_type_ptr<ov::op::v0::Convert>(zp_nodes[0].get_node_shared_ptr())) {
+                        auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_convert->get_input_node_shared_ptr(0));
+                        scalar_zp_val = zp_const->cast_vector<int32_t>()[0];
+                    } else {
+                        return false;
                     }
-                    if (bias_rank != static_cast<int32_t>(bias_input1_shape.size())) {
-                        break;
+                    fused_zps = zp_nodes[0].get_node_shared_ptr();
+                }
+                if (single_zp_value) {
+                    for (size_t i = 1; i < zp_nodes.size(); ++i) {
+                        if (!zp_nodes[i].get_partial_shape().is_static()) {
+                            return false;
+                        }
+                        bool current_is_scalar = (ov::shape_size(zp_nodes[i].get_shape()) == 1);
+                        if (!current_is_scalar) {
+                            return false;
+                        }
+                        // validate all zp values are same
+                        int32_t cur_zp_val = 0;
+                        if (auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_nodes[i].get_node_shared_ptr())) {
+                            cur_zp_val = zp_const->cast_vector<int32_t>()[0];
+                        } else if (auto zp_convert = ov::as_type_ptr<ov::op::v0::Convert>(zp_nodes[i].get_node_shared_ptr())) {
+                            auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(zp_convert->get_input_node_shared_ptr(0));
+                            cur_zp_val = zp_const->cast_vector<int32_t>()[0];
+                        } else {
+                            OPENVINO_THROW("Unsupported zp input node for FC horizontal fusion");
+                        }
+                        if (cur_zp_val != scalar_zp_val) {
+                            return false;
+                        }
                     }
-                    size_t ndim_size = bias_input1_shape.back();
-                    // allow only [1, 1, N] shape bias
-                    if (std::accumulate(bias_input1_shape.begin(), bias_input1_shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) != ndim_size) {
-                        break;
+                } else {
+                    fused_zps = concat_and_fold(zp_nodes, get_param_n_axis(zp_nodes[0], transpose_b_zp), "_fused_zps");
+                    if (!fused_zps) {
+                        return false;
                     }
-                    n_bias_users++;
                 }
             }
 
-            if (n_bias_users == fc_nodes.size()) {
+            // Biases are processed last, as only here the graph gets modified: all the checks that may decline the fusion are done by now
+            // check if the FCs do not have bias inputs, but all of the fc has a bias add user, set them as bias inputs
+            // Currently horizontal fusing is applied only when fusing is applied for N dim
+            // Also, fuse biases for the last dimension too, if
+            // - Biases are constant
+            // - Rank of the bias shapes are same
+            // - all other dims except last dim is 1 (e.g., [1, 1, N])
+            size_t n_bias_users = 0;
+            bool bias_from_add_users = false;
+            if (bias_nodes.empty()) {
+                for (auto fc : fc_nodes) {
+                    if (fc->get_users().size() == 1 && fc->get_users()[0]->get_type_info() == ov::opset1::Add::get_type_info_static() &&
+                        ov::is_type<ov::op::v0::Constant>(fc->get_users()[0]->inputs()[1].get_source_output().get_node())) {
+                        auto bias_input1_shape = fc->get_users()[0]->get_input_partial_shape(1).get_shape();
+                        if (bias_rank == -1) {
+                            bias_rank = static_cast<int32_t>(bias_input1_shape.size());
+                        }
+                        if (bias_rank != static_cast<int32_t>(bias_input1_shape.size())) {
+                            break;
+                        }
+                        size_t ndim_size = bias_input1_shape.back();
+                        // allow only [1, 1, N] shape bias
+                        if (std::accumulate(bias_input1_shape.begin(), bias_input1_shape.end(), static_cast<size_t>(1), std::multiplies<size_t>()) != ndim_size) {
+                            break;
+                        }
+                        n_bias_users++;
+                    }
+                }
+
+                if (n_bias_users == fc_nodes.size()) {
+                    for (size_t i = 0; i < fc_nodes.size(); ++i) {
+                        auto orig_fc = fc_nodes[i];
+                        auto bias_node = orig_fc->get_users()[0];
+                        bias_nodes.push_back(bias_node->input_value(1));
+                    }
+                    bias_from_add_users = true;
+                }
+            }
+
+            std::shared_ptr<ov::Node> fused_bias;
+            if (bias_nodes.size() == fc_nodes.size()) {
+                fused_bias = concat_and_fold(bias_nodes, bias_rank - 1, "_fused_bias");
+                if (!fused_bias) {
+                    return false;
+                }
+            } else {
+                fused_bias = std::make_shared<op::Placeholder>();
+            }
+
+            if (bias_from_add_users) {
                 for (size_t i = 0; i < fc_nodes.size(); ++i) {
                     auto orig_fc = fc_nodes[i];
                     auto bias_node = orig_fc->get_users()[0];
-                    bias_nodes.push_back(bias_node->input_value(1));
+                    GPU_DEBUG_TRACE_DETAIL << "Set Add op user " << bias_node->get_friendly_name() << " as the FC " << orig_fc->get_friendly_name()
+                                           << "'s bias input" << std::endl;
+                    auto bias_const = orig_fc->get_users()[0]->input_value(1);
+                    auto orig_users_of_bias_user = bias_node->get_users();
+                    ov::OutputVector fc_inputs = orig_fc->input_values();
+                    fc_inputs[2] = bias_const;
+                    auto new_fc = orig_fc->clone_with_new_inputs(fc_inputs);
+                    new_fc->set_friendly_name(orig_fc->get_friendly_name() + "_with_bias");
+                    ov::copy_runtime_info(orig_fc, new_fc);
+                    for (auto u : orig_users_of_bias_user) {
+                        for (size_t idx = 0; idx < u->inputs().size(); ++idx) {
+                            if (u->get_input_node_shared_ptr(idx) == bias_node) {
+                                u->input(idx).replace_source_output(new_fc->output(0));
+                            }
+                        }
+                    }
+                    fc_nodes[i] = ov::as_type_ptr<op::FullyConnectedCompressed>(new_fc);
+                    bias_node->clear_control_dependencies();
+                    orig_fc->clear_control_dependencies();
                 }
-                bias_from_add_users = true;
             }
-        }
 
-        std::shared_ptr<ov::Node> fused_bias;
-        if (bias_nodes.size() == fc_nodes.size()) {
-            fused_bias = concat_and_fold(bias_nodes, bias_rank - 1, "_fused_bias");
-            if (!fused_bias) {
-                return false;
+            // Create new fc with merged weights, bias, scale, zp. GNK FCs are rejected above, so the default NK / KN layout is correct.
+            std::shared_ptr<ov::Node> new_fc;
+            if (fused_zps) {
+                new_fc = std::make_shared<op::FullyConnectedCompressed>(input,
+                                                                        fused_weight,
+                                                                        fused_bias,
+                                                                        fused_scale,
+                                                                        fused_zps,
+                                                                        fc_nodes[0]->get_output_type(),
+                                                                        transpose_b,
+                                                                        fc_nodes[0]->get_transpose_b_scale(),
+                                                                        fc_nodes[0]->get_transpose_b_zp());
+            } else {
+                new_fc = std::make_shared<op::FullyConnectedCompressed>(input,
+                                                                        fused_weight,
+                                                                        fused_bias,
+                                                                        fused_scale,
+                                                                        fc_nodes[0]->get_output_type(),
+                                                                        transpose_b,
+                                                                        fc_nodes[0]->get_transpose_b_scale(),
+                                                                        fc_nodes[0]->get_transpose_b_zp());
             }
-        } else {
-            fused_bias = std::make_shared<op::Placeholder>();
-        }
 
-        if (bias_from_add_users) {
+            auto new_fc_name = fc_nodes[0]->get_friendly_name() + "_fused_" + std::to_string(fc_nodes.size()) + "FCs";
+            new_fc->set_friendly_name(new_fc_name);
+            copy_runtime_info(fc_nodes_vec, new_fc);
+
+            // Split output and connect to the orig users
+            auto split_name = fc_nodes[0]->get_friendly_name() + "_split";
+            auto axis_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {new_fc->get_output_partial_shape(0).size() - 1});
+            auto split_size = fc_nodes.size();
+            auto split_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{split_size}, orig_n_sizes);
+            auto output_split = std::make_shared<ov::op::v1::VariadicSplit>(new_fc, axis_const, split_const);
+            copy_runtime_info(fc_nodes_vec, output_split);
+            output_split->set_friendly_name(split_name);
             for (size_t i = 0; i < fc_nodes.size(); ++i) {
-                auto orig_fc = fc_nodes[i];
-                auto bias_node = orig_fc->get_users()[0];
-                GPU_DEBUG_TRACE_DETAIL << "Set Add op user " << bias_node->get_friendly_name() << " as the FC " << orig_fc->get_friendly_name()
-                                       << "'s bias input" << std::endl;
-                auto bias_const = orig_fc->get_users()[0]->input_value(1);
-                auto orig_users_of_bias_user = bias_node->get_users();
-                ov::OutputVector fc_inputs = orig_fc->input_values();
-                fc_inputs[2] = bias_const;
-                auto new_fc = orig_fc->clone_with_new_inputs(fc_inputs);
-                new_fc->set_friendly_name(orig_fc->get_friendly_name() + "_with_bias");
-                ov::copy_runtime_info(orig_fc, new_fc);
-                for (auto u : orig_users_of_bias_user) {
+                auto org_fc = fc_nodes[i];
+                for (auto u : org_fc->get_users()) {
                     for (size_t idx = 0; idx < u->inputs().size(); ++idx) {
-                        if (u->get_input_node_shared_ptr(idx) == bias_node) {
-                            u->input(idx).replace_source_output(new_fc->output(0));
+                        if (u->get_input_node_shared_ptr(idx) == org_fc) {
+                            u->input(idx).replace_source_output(output_split->output(i));
                         }
                     }
                 }
-                fc_nodes[i] = ov::as_type_ptr<op::FullyConnectedCompressed>(new_fc);
-                bias_node->clear_control_dependencies();
-                orig_fc->clear_control_dependencies();
+                org_fc->clear_control_dependencies();
             }
-        }
 
-        // Create new fc with merged weights, bias, scale, zp. GNK FCs are rejected above, so the default NK / KN layout is correct.
-        std::shared_ptr<ov::Node> new_fc;
-        if (fused_zps) {
-            new_fc = std::make_shared<op::FullyConnectedCompressed>(input,
-                                                                    fused_weight,
-                                                                    fused_bias,
-                                                                    fused_scale,
-                                                                    fused_zps,
-                                                                    fc_nodes[0]->get_output_type(),
-                                                                    transpose_b,
-                                                                    fc_nodes[0]->get_transpose_b_scale(),
-                                                                    fc_nodes[0]->get_transpose_b_zp());
-        } else {
-            new_fc = std::make_shared<op::FullyConnectedCompressed>(input,
-                                                                    fused_weight,
-                                                                    fused_bias,
-                                                                    fused_scale,
-                                                                    fc_nodes[0]->get_output_type(),
-                                                                    transpose_b,
-                                                                    fc_nodes[0]->get_transpose_b_scale(),
-                                                                    fc_nodes[0]->get_transpose_b_zp());
-        }
+            // Merge scalar multiply layers into one when all scalar constants have the same value.
+            //
+            //          FusedFC                     FusedFC
+            //             |                           |
+            //       VariadicSplit      ==>         new_Mul  (to be fused with FusedFC)
+            //      /      |      \                    |
+            //    Mul     Mul     Mul            VariadicSplit
+            //     |       |       |             |     |     |
+            const auto is_scalar_const = [](const ov::Output<ov::Node>& output) -> bool {
+                if (!ov::is_type<ov::op::v0::Constant>(output.get_node())) {
+                    return false;
+                }
+                const auto shape = output.get_partial_shape();
+                if (shape.is_dynamic()) {
+                    return false;
+                }
+                return ov::shape_size(shape.to_shape()) == 1;
+            };
 
-        auto new_fc_name = fc_nodes[0]->get_friendly_name() + "_fused_" + std::to_string(fc_nodes.size()) + "FCs";
-        new_fc->set_friendly_name(new_fc_name);
-        copy_runtime_info(fc_nodes_vec, new_fc);
+            std::vector<float> const_values;
+            bool can_be_merged = true;
+            std::shared_ptr<ov::op::v0::Constant> const_node = nullptr;
+            for (auto& output : output_split->outputs()) {
+                if (output.get_target_inputs().size() != 1) {
+                    can_be_merged = false;
+                    break;
+                }
+                auto* target_node = output.get_target_inputs().begin()->get_node();
+                if (!ov::is_type<ov::op::v1::Multiply>(target_node)) {
+                    can_be_merged = false;
+                    break;
+                }
 
-        // Split output and connect to the orig users
-        auto split_name = fc_nodes[0]->get_friendly_name() + "_split";
-        auto axis_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {new_fc->get_output_partial_shape(0).size() - 1});
-        auto split_size = fc_nodes.size();
-        auto split_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{split_size}, orig_n_sizes);
-        auto output_split = std::make_shared<ov::op::v1::VariadicSplit>(new_fc, axis_const, split_const);
-        copy_runtime_info(fc_nodes_vec, output_split);
-        output_split->set_friendly_name(split_name);
-        for (size_t i = 0; i < fc_nodes.size(); ++i) {
-            auto org_fc = fc_nodes[i];
-            for (auto u : org_fc->get_users()) {
-                for (size_t idx = 0; idx < u->inputs().size(); ++idx) {
-                    if (u->get_input_node_shared_ptr(idx) == org_fc) {
-                        u->input(idx).replace_source_output(output_split->output(i));
+                for (auto& in : target_node->inputs()) {
+                    if (in.get_source_output() != output) {
+                        if (is_scalar_const(in.get_source_output())) {
+                            const_node = ov::as_type_ptr<ov::op::v0::Constant>(in.get_source_output().get_node_shared_ptr());
+                            const_values.emplace_back(const_node->cast_vector<float>()[0]);
+                        } else {
+                            can_be_merged = false;
+                            break;
+                        }
                     }
                 }
             }
-            org_fc->clear_control_dependencies();
-        }
 
-        // Merge scalar multiply layers into one when all scalar constants have the same value.
-        //
-        //          FusedFC                     FusedFC
-        //             |                           |
-        //       VariadicSplit      ==>         new_Mul  (to be fused with FusedFC)
-        //      /      |      \                    |
-        //    Mul     Mul     Mul            VariadicSplit
-        //     |       |       |             |     |     |
-        const auto is_scalar_const = [](const ov::Output<ov::Node>& output) -> bool {
-            if (!ov::is_type<ov::op::v0::Constant>(output.get_node())) {
-                return false;
+            if (const_values.size() != split_size || !std::equal(const_values.begin() + 1, const_values.end(), const_values.begin())) {
+                can_be_merged = false;
             }
-            const auto shape = output.get_partial_shape();
-            if (shape.is_dynamic()) {
-                return false;
+
+            if (can_be_merged) {
+                auto new_mul = std::make_shared<ov::op::v1::Multiply>(new_fc, const_node);
+                new_mul->set_friendly_name(new_fc->get_friendly_name() + "_mul");
+                ov::NodeVector fused_mul_nodes;
+                output_split->input(0).replace_source_output(new_mul);
+                for (auto& output : output_split->outputs()) {
+                    auto* target_node = output.get_target_inputs().begin()->get_node();
+                    fused_mul_nodes.push_back(target_node->shared_from_this());
+                    ov::replace_output_update_name(target_node->output(0), output);
+                }
+                ov::copy_runtime_info(fused_mul_nodes, new_mul);
             }
-            return ov::shape_size(shape.to_shape()) == 1;
+
+            GPU_DEBUG_TRACE_DETAIL << "Created a new fused FC " << new_fc_name << std::endl;
+            return true;
         };
 
-        std::vector<float> const_values;
-        bool can_be_merged = true;
-        std::shared_ptr<ov::op::v0::Constant> const_node = nullptr;
-        for (auto& output : output_split->outputs()) {
-            if (output.get_target_inputs().size() != 1) {
-                can_be_merged = false;
-                break;
+        // Partition sibling FCs by weight_dtype (preserving relative order within each bucket).
+        // Single-dtype QKV blocks land in a single bucket (preserving all-or-nothing validation),
+        // while mixed-precision QKV blocks (e.g. [q_u8, k_u4, v_u8] or [q_u4, k_u4, v_u8]) fuse
+        // the matching 2-FC bucket and leave the remaining FC standalone.
+        std::vector<ov::element::Type> bucket_order;
+        std::map<ov::element::Type, std::vector<std::shared_ptr<op::FullyConnectedCompressed>>> dtype_buckets;
+        for (const auto& fc : all_fc_nodes) {
+            auto w_dt = fc->get_input_element_type(1);
+            if (dtype_buckets.find(w_dt) == dtype_buckets.end()) {
+                bucket_order.push_back(w_dt);
             }
-            auto* target_node = output.get_target_inputs().begin()->get_node();
-            if (!ov::is_type<ov::op::v1::Multiply>(target_node)) {
-                can_be_merged = false;
-                break;
-            }
-
-            for (auto& input : target_node->inputs()) {
-                if (input.get_source_output() != output) {
-                    if (is_scalar_const(input.get_source_output())) {
-                        const_node = ov::as_type_ptr<ov::op::v0::Constant>(input.get_source_output().get_node_shared_ptr());
-                        const_values.emplace_back(const_node->cast_vector<float>()[0]);
-                    } else {
-                        can_be_merged = false;
-                        break;
-                    }
-                }
-            }
+            dtype_buckets[w_dt].push_back(fc);
         }
 
-        if (const_values.size() != split_size || !std::equal(const_values.begin() + 1, const_values.end(), const_values.begin())) {
-            can_be_merged = false;
-        }
-
-        if (can_be_merged) {
-            auto new_mul = std::make_shared<ov::op::v1::Multiply>(new_fc, const_node);
-            new_mul->set_friendly_name(new_fc->get_friendly_name() + "_mul");
-            ov::NodeVector fused_mul_nodes;
-            output_split->input(0).replace_source_output(new_mul);
-            for (auto& output : output_split->outputs()) {
-                auto* target_node = output.get_target_inputs().begin()->get_node();
-                fused_mul_nodes.push_back(target_node->shared_from_this());
-                ov::replace_output_update_name(target_node->output(0), output);
+        bool any_fused = false;
+        for (const auto& w_dt : bucket_order) {
+            auto& bucket = dtype_buckets[w_dt];
+            if (bucket.size() >= 2) {
+                any_fused |= fuse_fc_group(bucket);
             }
-            ov::copy_runtime_info(fused_mul_nodes, new_mul);
         }
-
-        GPU_DEBUG_TRACE_DETAIL << "Created a new fused FC " << new_fc_name << std::endl;
-        return true;
+        return any_fused;
     };
 
     auto m = std::make_shared<ov::pass::pattern::Matcher>(target_fc, "FullyConnectedHorizontalFusion");

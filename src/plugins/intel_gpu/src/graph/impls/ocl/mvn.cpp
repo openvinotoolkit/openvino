@@ -4,9 +4,13 @@
 
 #include "primitive_base.hpp"
 
+#include "dynamic_quantize_inst.h"
+#include "fully_connected_inst.h"
 #include "mvn_inst.h"
 #include "mvn/mvn_kernel_selector.h"
 #include "mvn/mvn_kernel_base.h"
+
+#include <algorithm>
 
 namespace cldnn {
 namespace ocl {
@@ -36,6 +40,10 @@ struct mvn_impl : typed_primitive_impl_ocl<mvn> {
         const auto& primitive = impl_param.typed_desc<mvn>();
         auto params = get_default_params<kernel_selector::mvn_params>(impl_param, is_shape_agnostic);
 
+        for (size_t i = 1; i < impl_param.output_layouts.size(); ++i) {
+            params.outputs.push_back(convert_data_tensor(impl_param.get_output_layout(i)));
+        }
+
         params.mvnMode = primitive->across_channels() ? kernel_selector::mvn_mode::ACROSS_CHANNELS
                                                       : kernel_selector::mvn_mode::WITHIN_CHANNELS;
         params.mvnNormalizeVariance = primitive->normalize_variance;
@@ -43,6 +51,26 @@ struct mvn_impl : typed_primitive_impl_ocl<mvn> {
 
         params.mvnEpsMode = primitive->eps_inside_sqrt ? kernel_selector::mvn_eps_mode::INSIDE_SQRT
                                                        : kernel_selector::mvn_eps_mode::OUTSIDE_SQRT;
+        params.unfused_output_dt = to_data_type(primitive->output_data_types[0].value_or(impl_param.get_input_layout(0).data_type));
+
+        if (impl_param.has_fused_primitives()) {
+            const auto dq_it = std::find_if(impl_param.fused_desc.begin(), impl_param.fused_desc.end(), [](const fused_primitive_desc& f) {
+                return f.is_type<dynamic_quantize>();
+            });
+            if (dq_it != impl_param.fused_desc.end()) {
+                params.unfused_output_dt = to_data_type(dq_it->input_layout.data_type);
+                if (impl_param.prog != nullptr && impl_param.prog->has_node(primitive->id)) {
+                    const auto& mvn_node = impl_param.prog->get_node(primitive->id);
+                    const auto& users = mvn_node.get_users();
+                    const bool all_users_fc = !users.empty() && std::all_of(users.begin(), users.end(), [](const program_node* u) {
+                        return u->is_type<fully_connected>();
+                    });
+                    if (mvn_node.is_dynamic() && all_users_fc) {
+                        params.dq_skip_threshold = impl_param.prog->get_config().get_dynamic_quantization_threshold();
+                    }
+                }
+            }
+        }
         return params;
     }
 
@@ -52,39 +80,43 @@ struct mvn_impl : typed_primitive_impl_ocl<mvn> {
 
         auto& input_layout = updated_impl_params.input_layouts[0];
         auto input_pshape = input_layout.get_partial_shape();
+        if (input_pshape.rank().is_dynamic()) {
+            return updated_impl_params;
+        }
         auto input_rank = input_pshape.size();
 
         if (prim->requires_alignment(input_pshape)) {
             auto axes = prim->reduction_axes;
+            const auto rank = static_cast<int64_t>(input_rank);
+            std::for_each(axes.begin(), axes.end(), [rank](int64_t& v) {
+                if (v < 0) {
+                    v += rank;
+                }
+            });
             auto min_it = std::min_element(axes.begin(), axes.end());
             auto min = min_it == axes.end() ? 1 : *min_it;
 
             auto new_rank = std::max<size_t>(4, input_rank);
-            ov::PartialShape shape = ov::PartialShape::dynamic(new_rank);
+            ov::PartialShape shape(std::vector<ov::Dimension>(new_rank, 1));
 
             auto& output_layout = updated_impl_params.output_layouts[0];
 
-            if (input_pshape.is_static()) {
-                size_t flatten_axis = 0;
-                // Change flatten axis if the format is single fsv.
-                auto block_sizes = format::block_sizes(input_layout.format);
-                if (block_sizes.size() == 1
-                    && (input_pshape[block_sizes[0].first].get_length() % block_sizes[0].second == 0)
-                    && (std::count(axes.begin(), axes.end(), block_sizes[0].first) == 0)
-                    && block_sizes[0].first == 1) {
-                    flatten_axis = 1;
-                }
+            size_t flatten_axis = 0;
+            // Change flatten axis if the format is single fsv.
+            auto block_sizes = format::block_sizes(input_layout.format);
+            if (block_sizes.size() == 1
+                && input_pshape[block_sizes[0].first].is_static()
+                && (input_pshape[block_sizes[0].first].get_length() % block_sizes[0].second == 0)
+                && (std::count(axes.begin(), axes.end(), block_sizes[0].first) == 0)
+                && block_sizes[0].first == 1) {
+                flatten_axis = 1;
+            }
 
-                for (size_t i = 0; i < new_rank; i++) {
-                    shape[i] = 1;
-                }
-
-                // Split all dimensions into 2 parts:
-                // 1. normalized dimensions which are flattened and written to the last dim
-                // 2. not normalized dims which are flattened and written to the first dim
-                for (size_t i = 0; i < input_rank; i++) {
-                    shape[static_cast<int64_t>(i) < min ? flatten_axis : (new_rank - 1)] *= input_pshape[i];
-                }
+            // Split all dimensions into 2 parts:
+            // 1. normalized dimensions which are flattened and written to the last dim
+            // 2. not normalized dims which are flattened and written to the first dim
+            for (size_t i = 0; i < input_rank; i++) {
+                shape[static_cast<int64_t>(i) < min ? flatten_axis : (new_rank - 1)] *= input_pshape[i];
             }
 
             input_layout.set_partial_shape(shape);

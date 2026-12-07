@@ -24,6 +24,7 @@ struct DeviceOps {
         add_ops_to_map(ops_mad,  ops, data_types::f32, 1);
         add_ops_to_map(ops_mad,  ops, data_types::f16, 2);
         add_ops_to_map(ops_dpas, ops, data_types::f16, 3);
+        add_ops_to_map(ops_dpas, ops, data_types::bf16, 3);
         add_ops_to_map(ops_dpas, ops, data_types::i8,  4);
         add_ops_to_map(ops_dp4a, ops, data_types::i8,  5);
     }
@@ -105,7 +106,8 @@ const std::vector<DeviceOps> device_ops_table = {
     { { {12, 74,  0}, {12, 74, MAX_REVISION} }, {     0.5,   16,     32,    128,    256,     0 }, {} },    // ARL-H
     { { {20,  1,  0}, {20,  2, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} },    // BMG
     { { {20,  4,  0}, {20,  4, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} },    // LNL
-    { { {30,  0,  0}, {30,  1, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} }     // PTL
+    { { {30,  0,  0}, {30,  1, MAX_REVISION} }, {     1,     16,     32,    128,    256,     0 }, {} },    // PTL
+    { { {35, 11,  0}, {35, 11, MAX_REVISION} }, {     8,     16,     32,    512,   1024,     0 }, {} }     // Xe3p
 };
 
 float device::get_gops(data_types dt) const {

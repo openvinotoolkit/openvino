@@ -2326,10 +2326,19 @@ public:
 
             if (micro_sdpa_block_starts_and_gws_mapping_lock) {
                 const auto block_size = static_cast<int>(query_block_size);
-                for (int32_t j = 0; j < seq_length; j += block_size) {
-                    auto block_start_pos = subsequence_begins_mem_lock[i] + j;
-                    micro_sdpa_block_starts_and_gws_mapping_lock->operator[](micro_sdpa_index++) = block_start_pos;
-                    micro_sdpa_block_starts_and_gws_mapping_lock->operator[](micro_sdpa_index++) = static_cast<int32_t>(i);
+                if (seq_length > block_size) {
+                    const int32_t last_j = ((seq_length - 1) / block_size) * block_size;
+                    for (int32_t j = last_j; j >= 0; j -= block_size) {
+                        auto block_start_pos = subsequence_begins_mem_lock[i] + j;
+                        micro_sdpa_block_starts_and_gws_mapping_lock->operator[](micro_sdpa_index++) = block_start_pos;
+                        micro_sdpa_block_starts_and_gws_mapping_lock->operator[](micro_sdpa_index++) = static_cast<int32_t>(i);
+                    }
+                } else {
+                    for (int32_t j = 0; j < seq_length; j += block_size) {
+                        auto block_start_pos = subsequence_begins_mem_lock[i] + j;
+                        micro_sdpa_block_starts_and_gws_mapping_lock->operator[](micro_sdpa_index++) = block_start_pos;
+                        micro_sdpa_block_starts_and_gws_mapping_lock->operator[](micro_sdpa_index++) = static_cast<int32_t>(i);
+                    }
                 }
             }
 

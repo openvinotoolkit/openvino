@@ -61,6 +61,10 @@
 #include "strided_slice_inst.h"
 #include "tile_inst.h"
 #include "to_string_utils.h"
+#include "registry/registry.hpp"
+#if OV_GPU_WITH_OCL
+#include "impls/ocl_v2/fully_connected_gemv_woq_opt.hpp"
+#endif
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <oneapi/dnnl/dnnl.hpp>
@@ -1560,6 +1564,23 @@ impl_types layout_optimizer::get_preferred_impl_type(program_node& node, format 
     });
 
     if (impl) {
+#if OV_GPU_WITH_OCL && OV_GPU_WITH_ONEDNN
+        // `gemm_gemv_woq_opt` is an M=1 decode specialist sharing oneDNN's exact plain tensor formats;
+        // dynamic FC nodes still execute M>1 prefill on oneDNN, so preserve `impl_types::onednn` as
+        // `preferred_impl_type` for compile-time fusion, padding, and in-place buffer aliasing passes.
+        if (node.is_type<fully_connected>() && node.is_dynamic() &&
+            impl->get_type_info() == ov::intel_gpu::ocl::FullyConnectedGemvWoqOpt::get_type_info_static() &&
+            contains_onednn_impls_optimization_attribute(&node)) {
+            const bool onednn_supported = test_format<bool>(node, preferred_format, [&](program_node& n) {
+                return test_no_input_pad<bool>(n, [&](program_node& n) {
+                    return n.type()->has_impl_for(n, impl_types::onednn, shape_type);
+                });
+            });
+            if (onednn_supported) {
+                return impl_types::onednn;
+            }
+        }
+#endif
         return impl->get_impl_type();
     }
     return impl_types::any;

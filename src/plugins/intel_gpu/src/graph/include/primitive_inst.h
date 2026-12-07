@@ -213,6 +213,7 @@ class primitive_inst {
     template <class PType>
     friend class typed_primitive_inst;
     friend class PrimitiveInstTestHelper;
+    friend struct ImplementationsFactory;
 
 public:
     primitive_inst(network& network);

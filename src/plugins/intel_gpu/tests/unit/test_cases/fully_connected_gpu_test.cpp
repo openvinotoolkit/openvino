@@ -13,6 +13,7 @@
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/crop.hpp"
+#include "intel_gpu/primitives/dynamic_quantize.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
@@ -8615,3 +8616,685 @@ TEST(fully_connected_onednn_gpu, f32_residual_add_fused_as_binary_post_op) {
     }
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU
+
+namespace {
+
+enum class gemv_woq_zp_kind { none, scalar, per_channel, grouped_u4 };
+enum class gemv_woq_epilogue { none, bias, eltwise_prod, eltwise_sum, swish_prod, swish };
+
+struct gemv_woq_test_params {
+    data_types wei_dt;
+    int64_t n;
+    int64_t k;
+    int64_t group_size;  // 0 = per-channel
+    gemv_woq_zp_kind zp_kind;
+    gemv_woq_epilogue epilogue;
+};
+
+std::ostream& operator<<(std::ostream& os, const gemv_woq_test_params& p) {
+    auto dt_str = [](data_types dt) {
+        switch (dt) {
+        case data_types::u8: return "u8";
+        case data_types::i8: return "i8";
+        case data_types::u4: return "u4";
+        case data_types::i4: return "i4";
+        default: return "unk";
+        }
+    };
+    static const char* zp_names[] = {"nozp", "scalarzp", "perchzp", "gru4zp"};
+    static const char* epi_names[] = {"none", "bias", "prod", "sum", "swish_prod", "swish"};
+    return os << dt_str(p.wei_dt) << "_n" << p.n << "_k" << p.k << "_gs" << p.group_size
+              << "_" << zp_names[static_cast<int>(p.zp_kind)]
+              << "_" << epi_names[static_cast<int>(p.epilogue)];
+}
+
+bool gemv_woq_test_supported(engine& eng) {
+    const auto& info = eng.get_device_info();
+    const auto rt = eng.runtime_type();
+    return (rt == runtime_types::ocl || rt == runtime_types::ze) && info.vendor_id == INTEL_VENDOR_ID &&
+           info.arch >= gpu_arch::xe2 && info.supports_immad;
+}
+
+bool is_discrete_xe3p(engine& eng) {
+    const auto& info = eng.get_device_info();
+    return info.vendor_id == INTEL_VENDOR_ID && info.arch >= gpu_arch::xe3p && info.dev_type == device_type::discrete_gpu && info.supports_immad;
+}
+
+class fully_connected_gpu_gemv_woq_opt : public ::testing::TestWithParam<gemv_woq_test_params> {
+public:
+    static std::string GetTestCaseName(const testing::TestParamInfo<gemv_woq_test_params>& obj) {
+        std::ostringstream ss;
+        ss << obj.param;
+        return ss.str();
+    }
+
+    static void run(const gemv_woq_test_params& p, bool dynamic, const std::vector<int64_t>& ms, bool force_gemv_kernel) {
+        auto& engine = get_test_engine();
+        if (!gemv_woq_test_supported(engine)) {
+            GTEST_SKIP() << "gemm_gemv_woq_opt requires Xe2+ Intel GPU with immad";
+        }
+
+        const int64_t gs = (p.group_size <= 0) ? p.k : p.group_size;
+        const int64_t groups = p.k / gs;
+        const bool is_4bit = (p.wei_dt == data_types::u4 || p.wei_dt == data_types::i4);
+        const bool is_signed = (p.wei_dt == data_types::i4 || p.wei_dt == data_types::i8);
+
+        tests::random_generator rg(GET_SUITE_NAME);
+        std::vector<int32_t> w_int(p.n * p.k);
+        std::vector<uint8_t> w_bytes;
+
+        if (is_4bit) {
+            w_bytes.assign(p.n * p.k / 2, 0);
+            auto raw = rg.generate_random_1d<int32_t>(p.n * p.k, is_signed ? -8 : 0, is_signed ? 7 : 15);
+            for (int64_t i = 0; i < p.n * p.k; ++i) {
+                w_int[i] = raw[i];
+                const uint8_t nib = static_cast<uint8_t>(raw[i] & 0xF);
+                w_bytes[i / 2] |= static_cast<uint8_t>(nib << ((i % 2) * 4));
+            }
+        } else {
+            w_bytes.resize(p.n * p.k);
+            auto raw = rg.generate_random_1d<int32_t>(p.n * p.k, is_signed ? -128 : 0, is_signed ? 127 : 255);
+            for (int64_t i = 0; i < p.n * p.k; ++i) {
+                w_int[i] = raw[i];
+                w_bytes[i] = static_cast<uint8_t>(raw[i] & 0xFF);
+            }
+        }
+
+        auto scales = rg.generate_random_1d<ov::float16>(p.n * groups, 0.005f, 0.03f, 1000);
+        auto weights_mem = engine.allocate_memory({{p.n, p.k}, p.wei_dt, format::bfyx});
+        auto scale_mem = engine.allocate_memory({{p.n, groups}, data_types::f16, format::bfyx});
+        set_values(weights_mem, w_bytes);
+        set_values(scale_mem, scales);
+
+        std::vector<float> zp_ref(p.n * groups, 0.0f);
+        memory::ptr zp_mem = nullptr;
+        std::optional<float> zp_scalar_opt;
+
+        if (p.zp_kind == gemv_woq_zp_kind::scalar) {
+            const int32_t zv = is_signed ? -1 : (is_4bit ? 8 : 128);
+            zp_scalar_opt = static_cast<float>(zv);
+            std::fill(zp_ref.begin(), zp_ref.end(), static_cast<float>(zv));
+            zp_mem = engine.allocate_memory({{1, 1}, is_signed ? data_types::i8 : data_types::u8, format::bfyx});
+            set_values<uint8_t>(zp_mem, {static_cast<uint8_t>(zv & 0xFF)});
+        } else if (p.zp_kind == gemv_woq_zp_kind::per_channel) {
+            auto zv = rg.generate_random_1d<int32_t>(p.n, is_signed ? -16 : (is_4bit ? 5 : 110), is_signed ? 16 : (is_4bit ? 10 : 140));
+            zp_mem = engine.allocate_memory({{p.n, 1}, is_signed ? data_types::i8 : data_types::u8, format::bfyx});
+            std::vector<uint8_t> zb(p.n);
+            for (int64_t n = 0; n < p.n; ++n) {
+                zb[n] = static_cast<uint8_t>(zv[n] & 0xFF);
+                for (int64_t g = 0; g < groups; ++g) {
+                    zp_ref[n * groups + g] = static_cast<float>(zv[n]);
+                }
+            }
+            set_values(zp_mem, zb);
+        } else if (p.zp_kind == gemv_woq_zp_kind::grouped_u4) {
+            auto zv = rg.generate_random_1d<int32_t>(p.n * groups, 5, 10);
+            zp_mem = engine.allocate_memory({{p.n, groups}, data_types::u4, format::bfyx});
+            std::vector<uint8_t> zb((p.n * groups + 1) / 2, 0);
+            for (int64_t i = 0; i < p.n * groups; ++i) {
+                zp_ref[i] = static_cast<float>(zv[i]);
+                zb[i / 2] |= static_cast<uint8_t>((zv[i] & 0xF) << ((i % 2) * 4));
+            }
+            set_values(zp_mem, zb);
+        }
+
+        const bool has_bias = (p.epilogue == gemv_woq_epilogue::bias);
+        auto bias_vals = rg.generate_random_1d<ov::float16>(p.n, -0.5f, 0.5f);
+
+        const int64_t max_m = *std::max_element(ms.begin(), ms.end());
+        auto in_layout = dynamic ? layout{{-1, 1, p.k}, data_types::f16, format::bfyx}
+                                 : layout{{max_m, 1, p.k}, data_types::f16, format::bfyx};
+
+        topology topo(input_layout("input", in_layout), data("weights", weights_mem), data("scale", scale_mem));
+        if (zp_mem != nullptr) {
+            topo.add(data("zp", zp_mem));
+        }
+        if (has_bias) {
+            auto bias_mem = engine.allocate_memory({{1, 1, p.n}, data_types::f16, format::bfyx});
+            set_values(bias_mem, bias_vals);
+            topo.add(data("bias", bias_mem));
+        }
+
+        // Dynamic quantization node when testing dynamic {16, 1, 1} unforced on discrete Xe3p
+        std::string fc_in_id = "input";
+        bool use_dyn_quan_node = dynamic && !force_gemv_kernel && is_discrete_xe3p(engine) && (p.k % 128 == 0);
+        if (use_dyn_quan_node) {
+            cldnn::dynamic_quantize::Attributes dq_attrs;
+            dq_attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+            dq_attrs.quantization_dt = data_types::i8;
+            dq_attrs.scale_dt = data_types::f16;
+            dq_attrs.group_sizes = {1, 1, 128};
+            dq_attrs.scales_zp_output_order = {0, 1, 2};
+            topo.add(cldnn::dynamic_quantize("dq", input_info("input"), dq_attrs));
+            fc_in_id = "dq";
+        }
+
+        fully_connected fc = use_dyn_quan_node
+                                 ? fully_connected("fc_prim",
+                                                   input_info("dq", 0),
+                                                   "weights",
+                                                   has_bias ? "bias" : "",
+                                                   "scale",
+                                                   zp_mem ? "zp" : "",
+                                                   input_info("dq", 1),
+                                                   input_info(),
+                                                   input_info(),
+                                                   data_types::f16,
+                                                   3,
+                                                   2)
+                                 : fully_connected("fc_prim",
+                                                   input_info(fc_in_id),
+                                                   "weights",
+                                                   has_bias ? "bias" : "",
+                                                   "scale",
+                                                   zp_mem ? "zp" : "",
+                                                   data_types::f16,
+                                                   3,
+                                                   2);
+        if (zp_scalar_opt.has_value()) {
+            fc.decompression_zero_point_scalar = *zp_scalar_opt;
+        }
+        topo.add(fc);
+
+        const bool has_peer = (p.epilogue == gemv_woq_epilogue::eltwise_prod ||
+                               p.epilogue == gemv_woq_epilogue::eltwise_sum ||
+                               p.epilogue == gemv_woq_epilogue::swish_prod);
+        const bool has_standalone_swish = (p.epilogue == gemv_woq_epilogue::swish);
+        std::string out_id = "fc_prim";
+        if (has_peer) {
+            auto peer_layout = dynamic ? layout{{-1, 1, p.n}, data_types::f16, format::bfyx}
+                                       : layout{{max_m, 1, p.n}, data_types::f16, format::bfyx};
+            topo.add(input_layout("peer_in", peer_layout));
+            // Compute peer inside network so binary/sum post-op fusion rules match LLM graphs
+            topo.add(activation("peer", input_info("peer_in"), activation_func::swish, {1.0f, 0.0f}));
+            std::string elt_lhs = "fc_prim";
+            if (p.epilogue == gemv_woq_epilogue::swish_prod) {
+                topo.add(activation("fc_swish", input_info("fc_prim"), activation_func::swish, {1.0f, 0.0f}));
+                elt_lhs = "fc_swish";
+            }
+            const auto mode = (p.epilogue == gemv_woq_epilogue::eltwise_sum) ? eltwise_mode::sum : eltwise_mode::prod;
+            topo.add(eltwise("post_elt", {input_info(elt_lhs), input_info("peer")}, mode, data_types::f16));
+            // Add trailing consumer so eltwise fuses into fc_prim
+            topo.add(reorder("out", input_info("post_elt"), format::bfyx, data_types::f32));
+            out_id = "out";
+        } else if (has_standalone_swish) {
+            topo.add(activation("fc_swish", input_info("fc_prim"), activation_func::swish, {1.0f, 0.0f}));
+            // Add trailing consumer so standalone swish fuses into fc_prim
+            topo.add(reorder("out", input_info("fc_swish"), format::bfyx, data_types::f32));
+            out_id = "out";
+        }
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        if (force_gemv_kernel) {
+            config.set_property(ov::intel_gpu::force_implementations(
+                ov::intel_gpu::ImplForcingMap{{"fc_prim", {format::bfyx, "gemm_gemv_woq_opt", impl_types::ocl}}}));
+        }
+
+        network::ptr net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+        // Verify zero weight reorder: original weights_mem content is untouched
+        {
+            cldnn::mem_lock<uint8_t, mem_lock_type::read> w_lock(weights_mem, get_test_stream());
+            ASSERT_TRUE(std::equal(w_bytes.begin(), w_bytes.end(), w_lock.begin()));
+        }
+
+        for (int64_t m : ms) {
+            auto x = rg.generate_random_1d<ov::float16>(m * p.k, -1.0f, 1.0f, 100);
+            auto in_mem = engine.allocate_memory({{m, 1, p.k}, data_types::f16, format::bfyx});
+            set_values(in_mem, x);
+            net->set_input_data("input", in_mem);
+
+            std::vector<ov::float16> peer_raw;
+            if (has_peer) {
+                peer_raw = rg.generate_random_1d<ov::float16>(m * p.n, -1.0f, 1.0f, 100);
+                auto peer_mem = engine.allocate_memory({{m, 1, p.n}, data_types::f16, format::bfyx});
+                set_values(peer_mem, peer_raw);
+                net->set_input_data("peer_in", peer_mem);
+            }
+
+            auto outputs = net->execute();
+            const auto& infos = net->get_primitives_info();
+            auto fc_info = std::find_if(infos.begin(), infos.end(), [](const primitive_info& info) {
+                return info.type_id == "fully_connected";
+            });
+            ASSERT_NE(fc_info, infos.end());
+            auto fc_inst = net->get_primitive(fc_info->original_id);
+            ASSERT_NE(fc_inst->get_impl(), nullptr);
+
+            const char* env_opt = std::getenv("OV_GPU_GEMV_WOQ_OPT");
+            const bool opt_disabled = (env_opt != nullptr && env_opt[0] != '\0' && std::atoi(env_opt) == 0);
+            const bool opt_force_all = (env_opt != nullptr && std::atoi(env_opt) == 2);
+            const char* env_u4_max_n = std::getenv("OV_GPU_GEMV_WOQ_U4_MAX_N");
+            const bool has_u4_max_n_env = (env_u4_max_n != nullptr && env_u4_max_n[0] != '\0');
+            const int64_t u4_max_n = has_u4_max_n_env ? std::atoll(env_u4_max_n) : 16384;
+            const char* env_u4_max_k = std::getenv("OV_GPU_GEMV_WOQ_U4_MAX_K");
+            const int64_t u4_max_k = (env_u4_max_k != nullptr && env_u4_max_k[0] != '\0') ? std::atoll(env_u4_max_k) : 0;
+            const char* env_allow_swish = std::getenv("OV_GPU_GEMV_WOQ_ALLOW_SWISH");
+            const bool allow_swish_env = (env_allow_swish != nullptr && env_allow_swish[0] != '\0' && std::atoi(env_allow_swish) > 0);
+            const bool has_prod_postop =
+                (p.epilogue == gemv_woq_epilogue::eltwise_prod || p.epilogue == gemv_woq_epilogue::swish_prod);
+            const bool has_swish_postop =
+                (p.epilogue == gemv_woq_epilogue::swish || p.epilogue == gemv_woq_epilogue::swish_prod);
+            const bool u4_k_allowed = (u4_max_k <= 0 || p.k <= u4_max_k);
+            const bool u4_n_allowed =
+                has_u4_max_n_env ? (p.n <= u4_max_n)
+                                 : (p.n <= 16384 && (p.n <= 2048 || (p.n >= 4096 && p.k >= 12288) || has_prod_postop ||
+                                                     (allow_swish_env && has_swish_postop)));
+            const bool u4_auto_allowed = opt_force_all || (u4_k_allowed && u4_n_allowed);
+            if (force_gemv_kernel || (!opt_disabled && is_discrete_xe3p(engine) && m == 1 && (!is_4bit || u4_auto_allowed))) {
+                const auto impl_name = fc_inst->get_impl()->get_kernel_name();
+                EXPECT_NE(impl_name.find("gemm_gemv_woq_opt"), std::string::npos) << "impl_name=" << impl_name << " m=" << m << " " << p;
+            }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+            if (!force_gemv_kernel && is_discrete_xe3p(engine) && m > 1) {
+                EXPECT_TRUE(fc_inst->get_impl()->is_onednn()) << "m=" << m << " should use oneDNN prefill";
+            }
+            if (!force_gemv_kernel && !opt_disabled && is_discrete_xe3p(engine) && m == 1 && is_4bit && !u4_auto_allowed) {
+                EXPECT_TRUE(fc_inst->get_impl()->is_onednn()) << "u4 shape outside winning GEMV envelope should stay on oneDNN: " << p;
+            }
+#endif
+
+            std::vector<float> ref(m * p.n, 0.0f);
+            float max_abs = 0.0f;
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t c = 0; c < p.n; ++c) {
+                    float acc = 0.0f;
+                    for (int64_t g = 0; g < groups; ++g) {
+                        const float s = static_cast<float>(scales[c * groups + g]);
+                        const float z = zp_ref[c * groups + g];
+                        float sub = 0.0f;
+                        for (int64_t kk = g * gs; kk < (g + 1) * gs; ++kk) {
+                            sub += (static_cast<float>(w_int[c * p.k + kk]) - z) * static_cast<float>(x[r * p.k + kk]);
+                        }
+                        acc += sub * s;
+                    }
+                    if (has_bias) {
+                        acc += static_cast<float>(bias_vals[c]);
+                    }
+                    if (has_peer) {
+                        const float pv_in = static_cast<float>(peer_raw[r * p.n + c]);
+                        const float pv = pv_in / (1.0f + std::exp(-pv_in));
+                        if (p.epilogue == gemv_woq_epilogue::swish_prod) {
+                            acc = (acc / (1.0f + std::exp(-acc))) * pv;
+                        } else if (p.epilogue == gemv_woq_epilogue::eltwise_prod) {
+                            acc *= pv;
+                        } else if (p.epilogue == gemv_woq_epilogue::eltwise_sum) {
+                            acc += pv;
+                        }
+                    } else if (has_standalone_swish) {
+                        acc = acc / (1.0f + std::exp(-acc));
+                    }
+                    ref[r * p.n + c] = acc;
+                    max_abs = std::max(max_abs, std::fabs(acc));
+                }
+            }
+
+            const float tol = ((m > 1 && use_dyn_quan_node) ? 0.03f : 0.008f) * std::max(max_abs, 1.0f);
+            auto out_mem = outputs.at(out_id).get_memory();
+            if (has_peer || has_standalone_swish) {
+                cldnn::mem_lock<float, mem_lock_type::read> got(out_mem, get_test_stream());
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    ASSERT_NEAR(ref[i], got[i], tol) << "m=" << m << " idx=" << i << " " << p;
+                }
+            } else {
+                cldnn::mem_lock<ov::float16, mem_lock_type::read> got(out_mem, get_test_stream());
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    ASSERT_NEAR(ref[i], static_cast<float>(got[i]), tol) << "m=" << m << " idx=" << i << " " << p;
+                }
+            }
+        }
+    }
+};
+
+}  // namespace
+
+TEST_P(fully_connected_gpu_gemv_woq_opt, static_m1_forced_and_auto) {
+    const auto& p = GetParam();
+    run(p, false, {1}, true);
+    if (is_discrete_xe3p(get_test_engine())) {
+        run(p, false, {1}, false);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    fully_connected_gpu_gemv_woq_opt,
+    ::testing::Values(
+        // u8 / i8 per-channel & grouped, no ZP / scalar ZP / per-channel ZP, bias & fused prod/sum
+        gemv_woq_test_params{data_types::u8, 128, 512, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u8, 256, 512, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::eltwise_prod},
+        gemv_woq_test_params{data_types::i8, 128, 256, 0, gemv_woq_zp_kind::none, gemv_woq_epilogue::bias},
+        gemv_woq_test_params{data_types::i8, 96, 256, 128, gemv_woq_zp_kind::scalar, gemv_woq_epilogue::eltwise_sum},
+        // u4 / i4 grouped (gs=128, gs=64, gs=32) & per-channel, grouped_u4 ZP, scalar ZP, no ZP, post-ops
+        gemv_woq_test_params{data_types::u4, 128, 512, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 256, 512, 64, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::eltwise_prod},
+        gemv_woq_test_params{data_types::u4, 128, 256, 32, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::eltwise_sum},
+        gemv_woq_test_params{data_types::i4, 128, 512, 128, gemv_woq_zp_kind::none, gemv_woq_epilogue::bias},
+        gemv_woq_test_params{data_types::i4, 96, 256, 32, gemv_woq_zp_kind::scalar, gemv_woq_epilogue::swish_prod},
+        gemv_woq_test_params{data_types::u4, 64, 256, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::none},
+        // Exercise k += 1024u (U4_PREFETCH_U=2) + k += 512u cleanup with SIMD32 u4 gs=32/64/128/per-channel,
+        // medium-N u8 {8,1,1} wave-utilization tile ([5120, 4096]), down_proj_u4 [4096, 14336] LWS=256 {2,4,4},
+        // standalone swish epilogue gating, and K % 128 != 0 (64, 32, 96) tails
+        gemv_woq_test_params{data_types::u8, 2048, 4096, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u8, 5120, 4096, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 128, 2048, 64, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 1024, 2048, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::i4, 64, 1024, 32, gemv_woq_zp_kind::scalar, gemv_woq_epilogue::bias},
+        gemv_woq_test_params{data_types::u4, 128, 1536, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 128, 1760, 32, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 4096, 1024, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::eltwise_prod},
+        gemv_woq_test_params{data_types::u4, 4096, 1024, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::swish},
+        gemv_woq_test_params{data_types::u4, 3072, 8192, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 4096, 12288, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 4096, 14336, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 5120, 2048, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 8192, 512, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 16512, 256, 128, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::u4, 96, 288, 32, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::bias},
+        gemv_woq_test_params{data_types::u4, 96, 320, 64, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::none},
+        gemv_woq_test_params{data_types::i4, 96, 352, 32, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::bias},
+        gemv_woq_test_params{data_types::i4, 96, 288, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::none}),
+    fully_connected_gpu_gemv_woq_opt::GetTestCaseName);
+
+TEST(fully_connected_gpu_gemv_woq_opt_dynamic, onednn_prefill_to_gemv_decode_switch) {
+    auto& engine = get_test_engine();
+    if (!gemv_woq_test_supported(engine)) {
+        GTEST_SKIP();
+    }
+    // Note: `FullyConnectedGemvWoqOpt` is registered for `shape_types::static_shape` only (invoked at runtime M=1 via
+    // shape-agnostic dynamic execution), so dynamic-shape tests must use auto-selection (`force_gemv_kernel = false`).
+    // M = {16, 1, 1}: on discrete Xe3p, verifies oneDNN INT8-DQ prefill at M=16 -> gemm_gemv_woq_opt f16 decode at M=1
+    // for both u8 and SIMD32 u4 (N <= 16384 default) with zero weight reorder!
+    fully_connected_gpu_gemv_woq_opt::run(
+        gemv_woq_test_params{data_types::u8, 256, 512, 0, gemv_woq_zp_kind::per_channel, gemv_woq_epilogue::eltwise_prod},
+        true,
+        {16, 1, 1},
+        false);
+    fully_connected_gpu_gemv_woq_opt::run(
+        gemv_woq_test_params{data_types::u4, 256, 512, 64, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::eltwise_sum},
+        true,
+        {16, 1, 1},
+        false);
+    // Also verify cold dynamic decode start at M = {1, 1} without prior prefill (auto-selects gemm_gemv_woq_opt on discrete Xe3p).
+    fully_connected_gpu_gemv_woq_opt::run(
+        gemv_woq_test_params{data_types::u4, 256, 512, 64, gemv_woq_zp_kind::grouped_u4, gemv_woq_epilogue::eltwise_sum},
+        true,
+        {1, 1},
+        false);
+}
+
+TEST(fully_connected_gpu_gemv_woq_opt_e2e, mixed_qkv_horizontal_fusion_and_decode_gemv) {
+    auto& engine = get_test_engine();
+    if (!gemv_woq_test_supported(engine)) {
+        GTEST_SKIP();
+    }
+    ov::Core core;
+    const auto available = core.get_available_devices();
+    if (std::find_if(available.begin(), available.end(), [](const std::string& d) { return d.find("GPU") == 0; }) == available.end()) {
+        GTEST_SKIP() << "GPU plugin not available in ov::Core";
+    }
+    const auto device_name = get_engine_gpu_device_name();
+
+    constexpr size_t K = 256;
+    constexpr size_t N_Q = 128;
+    constexpr size_t N_K = 64;
+    constexpr size_t N_V = 64;
+    constexpr size_t GS = 64;
+    constexpr size_t G = K / GS;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto make_u8_branch = [&](const ov::Output<ov::Node>& x, size_t N, std::vector<float>& w_deq_out) {
+        auto w_raw = rg.generate_random_1d<uint8_t>(N * K, 0, 255);
+        auto z_raw = rg.generate_random_1d<uint8_t>(N, 120, 136);
+        auto s_raw = rg.generate_random_1d<ov::float16>(N, 0.002f, 0.01f, 1000);
+        w_deq_out.resize(N * K);
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t k = 0; k < K; ++k) {
+                w_deq_out[n * K + k] = (static_cast<float>(w_raw[n * K + k]) - static_cast<float>(z_raw[n])) * static_cast<float>(s_raw[n]);
+            }
+        }
+        auto w_c = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{N, K}, w_raw.data());
+        auto z_c = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{N, 1}, z_raw.data());
+        auto s_c = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{N, 1}, s_raw.data());
+        auto sub = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Convert>(w_c, ov::element::f16),
+                                                          std::make_shared<ov::op::v0::Convert>(z_c, ov::element::f16));
+        auto mul = std::make_shared<ov::op::v1::Multiply>(sub, s_c);
+        return std::make_shared<ov::op::v0::MatMul>(x, mul, false, true);
+    };
+
+    auto make_u4_branch = [&](const ov::Output<ov::Node>& x, size_t N, std::vector<float>& w_deq_out) {
+        auto w_vals = rg.generate_random_1d<int32_t>(N * K, 0, 15);
+        auto z_vals = rg.generate_random_1d<int32_t>(N * G, 6, 10);
+        auto s_raw = rg.generate_random_1d<ov::float16>(N * G, 0.005f, 0.02f, 1000);
+        std::vector<uint8_t> w_packed(N * K / 2, 0);
+        std::vector<uint8_t> z_packed(N * G / 2, 0);
+        w_deq_out.resize(N * K);
+        for (size_t i = 0; i < N * K; ++i) {
+            w_packed[i / 2] |= static_cast<uint8_t>((w_vals[i] & 0xF) << ((i % 2) * 4));
+        }
+        for (size_t i = 0; i < N * G; ++i) {
+            z_packed[i / 2] |= static_cast<uint8_t>((z_vals[i] & 0xF) << ((i % 2) * 4));
+        }
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t g = 0; g < G; ++g) {
+                for (size_t j = 0; j < GS; ++j) {
+                    const size_t k = g * GS + j;
+                    w_deq_out[n * K + k] = (static_cast<float>(w_vals[n * K + k]) - static_cast<float>(z_vals[n * G + g])) *
+                                           static_cast<float>(s_raw[n * G + g]);
+                }
+            }
+        }
+        auto w_c = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{N, G, GS}, w_packed.data());
+        auto z_c = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{N, G, 1}, z_packed.data());
+        auto s_c = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{N, G, 1}, s_raw.data());
+        auto sub = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Convert>(w_c, ov::element::f16),
+                                                          std::make_shared<ov::op::v0::Convert>(z_c, ov::element::f16));
+        auto mul = std::make_shared<ov::op::v1::Multiply>(sub, s_c);
+        auto w2d = std::make_shared<ov::op::v1::Reshape>(
+            mul,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {static_cast<int64_t>(N), static_cast<int64_t>(K)}),
+            false);
+        return std::make_shared<ov::op::v0::MatMul>(x, w2d, false, true);
+    };
+
+    // Test both [q_u8, k_u4, v_u8] and [q_u4, k_u4, v_u8] patterns
+    for (bool q_is_u8 : {true, false}) {
+        auto x_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, static_cast<int64_t>(K)});
+        std::vector<float> qw_deq, kw_deq, vw_deq;
+        auto q_mm = q_is_u8 ? make_u8_branch(x_param, N_Q, qw_deq) : make_u4_branch(x_param, N_Q, qw_deq);
+        auto k_mm = make_u4_branch(x_param, N_K, kw_deq);
+        auto v_mm = make_u8_branch(x_param, N_V, vw_deq);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{q_mm, k_mm, v_mm}, ov::ParameterVector{x_param});
+        auto compiled = core.compile_model(model, device_name, ov::hint::inference_precision(ov::element::f16));
+        auto req = compiled.create_infer_request();
+
+        // Verify partial 2-way QKV fusion reduced 3 FCs -> 2 FCs in runtime graph
+        size_t fc_cnt = 0;
+        for (const auto& op : compiled.get_runtime_model()->get_ops()) {
+            const auto& rt = op->get_rt_info();
+            auto it = rt.find("layerType");
+            if (it != rt.end() && it->second.as<std::string>() == "FullyConnected") {
+                fc_cnt++;
+            }
+        }
+        EXPECT_EQ(fc_cnt, 2u) << "Expected 2 FullyConnected ops after partial 2-way QKV fusion (q_is_u8=" << q_is_u8 << ")";
+
+        for (size_t M : {size_t{16}, size_t{1}}) {
+            auto x_vals = rg.generate_random_1d<ov::float16>(M * K, -1.0f, 1.0f, 100);
+            req.set_input_tensor(0, ov::Tensor(ov::element::f16, {1, M, K}, x_vals.data()));
+            req.infer();
+
+            auto check_out = [&](size_t out_idx, size_t N, const std::vector<float>& w_deq) {
+                const auto* got = req.get_output_tensor(out_idx).data<const ov::float16>();
+                for (size_t m = 0; m < M; ++m) {
+                    for (size_t n = 0; n < N; ++n) {
+                        float ref = 0.0f;
+                        for (size_t k = 0; k < K; ++k) {
+                            ref += static_cast<float>(x_vals[m * K + k]) * w_deq[n * K + k];
+                        }
+                        const float tol = (M > 1 ? 0.08f : 0.02f) * std::max(std::fabs(ref), 1.0f);
+                        ASSERT_NEAR(static_cast<float>(got[m * N + n]), ref, tol)
+                            << "q_is_u8=" << q_is_u8 << " M=" << M << " out=" << out_idx << " m=" << m << " n=" << n;
+                    }
+                }
+            };
+            check_out(0, N_Q, qw_deq);
+            check_out(1, N_K, kw_deq);
+            check_out(2, N_V, vw_deq);
+        }
+    }
+}
+
+TEST(fully_connected_gpu_gemv_woq_opt_e2e, vision_tower_static_3d_compressed_fc_post_ops) {
+    auto& engine = get_test_engine();
+    if (!gemv_woq_test_supported(engine)) {
+        GTEST_SKIP();
+    }
+    ov::Core core;
+    const auto available = core.get_available_devices();
+    if (std::find_if(available.begin(), available.end(), [](const std::string& d) { return d.find("GPU") == 0; }) == available.end()) {
+        GTEST_SKIP() << "GPU plugin not available in ov::Core";
+    }
+    const auto device_name = get_engine_gpu_device_name();
+
+    // Regression test for static 3D vision_tower [1, 196, 1152] compressed FC + post-op chain
+    // where upstream bias/activation/quantization passes invalidate the static FC output layout
+    // before `prepare_primitive_fusing` queries `FullyConnectedGemvWoqOpt::accepts_post_op_fusion`.
+    constexpr size_t M = 196;
+    constexpr size_t D = 1152;
+    constexpr size_t H = 256;
+    constexpr size_t GS = 128;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto make_u4_linear = [&](const ov::Output<ov::Node>& x,
+                              size_t N,
+                              size_t K,
+                              std::vector<float>& w_deq_out,
+                              std::vector<ov::float16>& bias_out) {
+        const size_t G = K / GS;
+        auto w_vals = rg.generate_random_1d<int32_t>(N * K, 0, 15);
+        auto z_vals = rg.generate_random_1d<int32_t>(N * G, 6, 10);
+        auto s_raw = rg.generate_random_1d<ov::float16>(N * G, 0.003f, 0.012f, 1000);
+        bias_out = rg.generate_random_1d<ov::float16>(N, -0.1f, 0.1f, 1000);
+
+        std::vector<uint8_t> w_packed(N * K / 2, 0);
+        std::vector<uint8_t> z_packed(N * G / 2, 0);
+        w_deq_out.resize(N * K);
+        for (size_t i = 0; i < N * K; ++i) {
+            w_packed[i / 2] |= static_cast<uint8_t>((w_vals[i] & 0xF) << ((i % 2) * 4));
+        }
+        for (size_t i = 0; i < N * G; ++i) {
+            z_packed[i / 2] |= static_cast<uint8_t>((z_vals[i] & 0xF) << ((i % 2) * 4));
+        }
+        for (size_t n = 0; n < N; ++n) {
+            for (size_t g = 0; g < G; ++g) {
+                for (size_t j = 0; j < GS; ++j) {
+                    const size_t k = g * GS + j;
+                    w_deq_out[n * K + k] = (static_cast<float>(w_vals[n * K + k]) - static_cast<float>(z_vals[n * G + g])) *
+                                           static_cast<float>(s_raw[n * G + g]);
+                }
+            }
+        }
+
+        auto w_c = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{N, G, GS}, w_packed.data());
+        auto z_c = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{N, G, 1}, z_packed.data());
+        auto s_c = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{N, G, 1}, s_raw.data());
+        auto sub = std::make_shared<ov::op::v1::Subtract>(std::make_shared<ov::op::v0::Convert>(w_c, ov::element::f16),
+                                                          std::make_shared<ov::op::v0::Convert>(z_c, ov::element::f16));
+        auto mul = std::make_shared<ov::op::v1::Multiply>(sub, s_c);
+        auto w2d = std::make_shared<ov::op::v1::Reshape>(
+            mul,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {static_cast<int64_t>(N), static_cast<int64_t>(K)}),
+            false);
+        auto mm = std::make_shared<ov::op::v0::MatMul>(x, w2d, false, true);
+        auto b_c = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 1, N}, bias_out.data());
+        return std::make_shared<ov::op::v1::Add>(mm, b_c);
+    };
+
+    auto x_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, M, D});
+    std::vector<float> w1_deq, w2_deq;
+    std::vector<ov::float16> b1_vals, b2_vals;
+    auto fc1 = make_u4_linear(x_param, H, D, w1_deq, b1_vals);
+    auto act1 = std::make_shared<ov::op::v4::Swish>(fc1);
+    auto fc2 = make_u4_linear(act1, D, H, w2_deq, b2_vals);
+    auto res_add = std::make_shared<ov::op::v1::Add>(fc2, x_param);
+    // Keep `res_add` non-output so `fuse_eltwise_f` evaluates `fc_supports_fusings(fc2)` after upstream fusions.
+    auto out_relu = std::make_shared<ov::op::v0::Relu>(res_add);
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{out_relu}, ov::ParameterVector{x_param});
+    auto compiled = core.compile_model(model, device_name, ov::hint::inference_precision(ov::element::f16));
+    auto req = compiled.create_infer_request();
+
+    auto x_vals = rg.generate_random_1d<ov::float16>(M * D, -0.5f, 0.5f, 100);
+    req.set_input_tensor(0, ov::Tensor(ov::element::f16, {1, M, D}, x_vals.data()));
+    req.infer();
+
+    const auto* got = req.get_output_tensor(0).data<const ov::float16>();
+    std::vector<float> hidden(H);
+    for (size_t m = 0; m < M; ++m) {
+        for (size_t h = 0; h < H; ++h) {
+            float s = static_cast<float>(b1_vals[h]);
+            for (size_t k = 0; k < D; ++k) {
+                s += static_cast<float>(x_vals[m * D + k]) * w1_deq[h * D + k];
+            }
+            hidden[h] = s / (1.0f + std::exp(-s));
+        }
+        for (size_t c = 0; c < D; ++c) {
+            float s = static_cast<float>(b2_vals[c]);
+            for (size_t h = 0; h < H; ++h) {
+                s += hidden[h] * w2_deq[c * H + h];
+            }
+            const float ref = std::max(0.0f, s + static_cast<float>(x_vals[m * D + c]));
+            const float tol = 0.05f * std::max(std::fabs(ref), 1.0f);
+            ASSERT_NEAR(static_cast<float>(got[m * D + c]), ref, tol) << "m=" << m << " c=" << c;
+        }
+    }
+
+    // Also exercise direct cldnn::topology where `fuse_bias` replaces `fc1` -> `fc1_tmp` and invalidates
+    // downstream static 3D [1, 196, 1152] compressed `fc2` right before `fuse_eltwise_f` queries `accepts_post_op_fusion`.
+    {
+        const layout in_lay{ov::PartialShape{1, static_cast<int64_t>(M), static_cast<int64_t>(D)}, data_types::f16, format::bfyx};
+        auto w1_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(H), static_cast<int64_t>(D)}, data_types::i4, format::bfyx});
+        auto s1_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(H), static_cast<int64_t>(D / GS)}, data_types::f16, format::bfyx});
+        auto b1_mem = engine.allocate_memory({ov::PartialShape{1, 1, static_cast<int64_t>(H)}, data_types::f16, format::bfyx});
+        auto w2_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(D), static_cast<int64_t>(H)}, data_types::i4, format::bfyx});
+        auto s2_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(D), static_cast<int64_t>(H / GS)}, data_types::f16, format::bfyx});
+        set_values(w1_mem, std::vector<uint8_t>(H * D / 2, 0x00));
+        set_values(s1_mem, std::vector<ov::float16>(H * (D / GS), ov::float16(0.01f)));
+        set_values(b1_mem, b1_vals);
+        set_values(w2_mem, std::vector<uint8_t>(D * H / 2, 0x00));
+        set_values(s2_mem, std::vector<ov::float16>(D * (H / GS), ov::float16(0.01f)));
+
+        fully_connected fc1_prim("vt_fc1", input_info("vt_in"), "vt_w1", "", "vt_s1", "", data_types::f16, 3, 2);
+        fully_connected fc2_prim("vt_fc2", input_info("vt_act1"), "vt_w2", "", "vt_s2", "", data_types::f16, 3, 2);
+
+        topology vt_topo(input_layout("vt_in", in_lay),
+                         data("vt_w1", w1_mem),
+                         data("vt_s1", s1_mem),
+                         data("vt_b1", b1_mem),
+                         data("vt_w2", w2_mem),
+                         data("vt_s2", s2_mem),
+                         fc1_prim,
+                         eltwise("vt_fc1_bias", {input_info("vt_fc1"), input_info("vt_b1")}, eltwise_mode::sum, data_types::f16),
+                         activation("vt_act1", input_info("vt_fc1_bias"), activation_func::swish, {1.0f, 0.0f}),
+                         fc2_prim,
+                         eltwise("vt_res", {input_info("vt_fc2"), input_info("vt_in")}, eltwise_mode::sum, data_types::f16),
+                         activation("vt_out", input_info("vt_res"), activation_func::relu));
+
+        auto cfg = get_test_default_config(engine);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg.set_property(ov::intel_gpu::optimize_data(true));
+        auto vt_net = get_network(engine, vt_topo, cfg, get_test_stream_ptr(), false);
+        auto in_mem = engine.allocate_memory(in_lay);
+        set_values(in_mem, x_vals);
+        vt_net->set_input_data("vt_in", in_mem);
+        auto vt_outputs = vt_net->execute();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> vt_got(vt_outputs.at("vt_out").get_memory(), get_test_stream());
+        for (size_t i = 0; i < M * D; ++i) {
+            const float expected = std::max(0.0f, static_cast<float>(x_vals[i]));
+            ASSERT_NEAR(static_cast<float>(vt_got[i]), expected, 1e-3f) << "idx=" << i;
+        }
+    }
+}
