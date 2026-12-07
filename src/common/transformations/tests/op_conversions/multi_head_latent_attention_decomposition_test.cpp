@@ -282,6 +282,22 @@ TEST_F(MlaDecompositionF16, MaskedKeyIsExcludedWithLargeLogits) {
     };
 }
 
+// A scale that rounds to the narrow type's maximum must still build the constant (no range-check failure).
+TEST(MlaDecompositionScale, BoundaryScalesDecompose) {
+    for (const auto& [type, scale] : {std::pair{element::f16, 65505.f},
+                                      std::pair{element::f16, 65536.f},
+                                      std::pair{element::bf16, 3.4e38f},
+                                      std::pair{element::bf16, 1e-39f}}) {
+        auto model = getModel(MlaCase{"scale", 1, 2, 0, {1}, 2, 1, 2, 1, 0, true, scale}, type);
+        pass::Manager manager;
+        manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
+        ASSERT_NO_THROW(manager.run_passes(model));
+        for (const auto& op : model->get_ops()) {
+            EXPECT_FALSE(ov::is_type<op::internal::MultiHeadLatentAttention>(op));
+        }
+    }
+}
+
 // The f32 scale attribute must survive an f16 model: 65536 is not an f16 value, yet the scaled logits are finite.
 TEST_F(MlaDecompositionF16, ScaleOutsideF16RangeIsPreserved) {
     const MlaCase c{"f16_wide_scale", 1, 2, 0, {1}, 2, 1, 2, 1, 0, true, 65536.0f};
