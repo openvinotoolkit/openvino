@@ -44,7 +44,10 @@ CommonDispatchData DepthToSpaceKernelRef::SetDefault(const depth_to_space_params
     // Large X*Y*Z lws size is better than large batch lws, but current GetOptimalLocalWorkGroupSizes not work like that.
     reverse(dims_by_gws.begin(), dims_by_gws.end());
     reverse(dispatchData.gws.begin(), dispatchData.gws.end());
-    dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, params.engineInfo, in_layout, out_layout, dims_by_gws);
+    // The per-dimension work-group limits have to be reversed along with gws, so that each lws value
+    // respects the limit of the dimension it is assigned back to.
+    dispatchData.lws = GetOptimalLocalWorkGroupSizes(dispatchData.gws, PermuteWorkItemLimits(params.engineInfo, {2, 1, 0}),
+                                                     in_layout, out_layout, dims_by_gws);
     reverse(dispatchData.lws.begin(), dispatchData.lws.end());
     reverse(dispatchData.gws.begin(), dispatchData.gws.end());
 

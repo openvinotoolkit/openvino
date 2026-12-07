@@ -1336,6 +1336,9 @@ void set_params(const kernel_impl_params& param_info, kernel_selector::params& p
     params.engineInfo.supports_register_file_size_option = query_register_file_size_option_supported(engine, config);
     params.engineInfo.deviceType = get_device_type(device_info.dev_type);
     params.engineInfo.maxWorkGroupSize = device_info.max_work_group_size;
+    params.engineInfo.maxWorkItemSizes = {static_cast<size_t>(device_info.max_work_item_sizes[0]),
+                                          static_cast<size_t>(device_info.max_work_item_sizes[1]),
+                                          static_cast<size_t>(device_info.max_work_item_sizes[2])};
     params.engineInfo.maxLocalMemSize = device_info.max_local_mem_size;
     params.engineInfo.maxImage2dWidth = device_info.max_image2d_width;
     params.engineInfo.maxImage2dHeight = device_info.max_image2d_height;

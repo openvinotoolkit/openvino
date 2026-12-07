@@ -353,6 +353,11 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
     }
 
     size_t lws_max = info.maxWorkGroupSize;
+    // Some devices limit each work-group dimension separately (CUDA allows at most 64 along z), so a local size
+    // that fits lws_max can still be unlaunchable; the lookup tables below end with 1, so a value always fits.
+    auto max_lws_by_dim = [&info](size_t dim) -> size_t {
+        return std::max<size_t>(1, info.GetMaxWorkItemSize(dim));
+    };
     const size_t optimal_lws_values[] = { 1024, 960, 896, 832, 768, 704, 640, 576,
                                           512, 480, 448, 416, 384, 352, 320, 288,
                                           256, 227, 224, 192, 160, 128, 96, 64, 32, 16, 8, 7, 6, 5, 4, 2, 1 };
@@ -419,6 +424,7 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
                                    optimal_lws_values;
 
         while (rest_lws < lws_values[lws_idx]) lws_idx++;
+        while (lws_values[lws_idx] > max_lws_by_dim(priority_order[i])) lws_idx++;
         if (i == 0) {
             while (lws_values[lws_idx] > max_optimal_lws0_value) lws_idx++;
         }
@@ -448,6 +454,7 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
             const size_t* lws_values = suboptimal_lws_values;
 
             while (rest_lws < lws_values[lws_idx]) lws_idx++;
+            while (lws_values[lws_idx] > max_lws_by_dim(priority_order[i])) lws_idx++;
             while (gws[priority_order[i]] % lws_values[lws_idx]) lws_idx++;
 
             lws[priority_order[i]] = lws_values[lws_idx];
@@ -457,6 +464,15 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
     }
 
     return lws;
+}
+
+EngineInfo PermuteWorkItemLimits(const EngineInfo& info, const std::vector<size_t>& order) {
+    EngineInfo permuted = info;
+    permuted.maxWorkItemSizes.assign(order.size(), 0);
+    for (size_t i = 0; i < order.size(); ++i) {
+        permuted.maxWorkItemSizes[i] = info.GetMaxWorkItemSize(order[i]);
+    }
+    return permuted;
 }
 
 bool CheckInputsOutputNoPitchSameDims(const base_params& params) {

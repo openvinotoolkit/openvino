@@ -6,6 +6,7 @@
 
 #include "openvino/runtime/properties.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -93,6 +94,9 @@ struct device_info {
     uint32_t gpu_frequency;                     ///< Clock frequency in MHz.
 
     uint64_t max_work_group_size;               ///< Maximum number of work-items in a work-group executing a kernel using the data parallel execution model.
+    /// Maximum number of work-items in each dimension of a work-group, in OpenCL dimension order (dim 0 is the
+    /// fastest-varying one). 0 means the per-dimension limit is unknown; callers fall back to max_work_group_size.
+    std::array<uint64_t, 3> max_work_item_sizes = {0, 0, 0};
     uint64_t max_local_mem_size;                ///< Maximum size of local memory arena in bytes.
     uint64_t max_global_mem_size;               ///< Maximum size of global device memory in bytes.
     uint64_t max_alloc_mem_size;                ///< Maximum size of memory object allocation in bytes.

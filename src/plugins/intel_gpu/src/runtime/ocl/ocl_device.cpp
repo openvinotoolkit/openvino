@@ -174,6 +174,13 @@ device_info init_device_info(const cl::Device& device, const cl::Context& contex
         info.max_work_group_size = 64;
     }
 
+    {
+        const auto sizes = device.getInfo<CL_DEVICE_MAX_WORK_ITEM_SIZES>();
+        for (size_t i = 0; i < info.max_work_item_sizes.size() && i < sizes.size(); i++) {
+            info.max_work_item_sizes[i] = static_cast<uint64_t>(sizes[i]);
+        }
+    }
+
     info.max_local_mem_size = static_cast<uint64_t>(device.getInfo<CL_DEVICE_LOCAL_MEM_SIZE>());
     info.max_global_mem_size = static_cast<uint64_t>(device.getInfo<CL_DEVICE_GLOBAL_MEM_SIZE>());
     info.max_alloc_mem_size = static_cast<uint64_t>(device.getInfo<CL_DEVICE_MAX_MEM_ALLOC_SIZE>());

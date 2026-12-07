@@ -150,6 +150,15 @@ device_info init_device_info(const ::sycl::device& device, const ::sycl::context
     info.gpu_frequency = device.get_info<::sycl::info::device::max_clock_frequency>();
 
     info.max_work_group_size = static_cast<uint64_t>(device.get_info<::sycl::info::device::max_work_group_size>());
+    {
+        // SYCL lists dimensions slowest-varying first (index 2 is the fastest-varying one), whereas device_info
+        // follows the OpenCL order the kernels are written in (dim 0 is the fastest-varying one), so reverse it.
+        // On NVIDIA this yields (1024, 1024, 64): CUDA allows at most 64 threads along blockDim.z.
+        const auto sizes = device.get_info<::sycl::info::device::max_work_item_sizes<3>>();
+        info.max_work_item_sizes = {static_cast<uint64_t>(sizes[2]),
+                                    static_cast<uint64_t>(sizes[1]),
+                                    static_cast<uint64_t>(sizes[0])};
+    }
 
     info.max_local_mem_size = device.get_info<::sycl::info::device::local_mem_size>();
     info.max_global_mem_size = device.get_info<::sycl::info::device::global_mem_size>();

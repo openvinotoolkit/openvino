@@ -19,8 +19,10 @@ std::vector<size_t> GetLimitedOptimalLocalWorkGroupSizes(std::vector<size_t> gws
     std::vector<size_t> lws;
     for (size_t i = 0; i < gws.size(); ++i) {
         auto rest_lws = lws_max / total_lws;
+        // The table ends with 1, so the search below always stops inside it.
+        const size_t limit = std::max<size_t>(1, std::min(limited_size_lws[i], info.GetMaxWorkItemSize(i)));
         size_t lws_idx = 0;
-        while (rest_lws < optimal_lws_values[lws_idx] || optimal_lws_values[lws_idx] > limited_size_lws[i]) {
+        while (rest_lws < optimal_lws_values[lws_idx] || optimal_lws_values[lws_idx] > limit) {
             lws_idx++;
         }
 
@@ -910,14 +912,16 @@ EltwiseKernelBase::DispatchData EltwiseKernelBase::SetDefault(const eltwise_para
                 params.outputs[0].GetLayout() == DataLayout::bs_fs_zyx_bsv16_fsv32 || params.outputs[0].GetLayout() == DataLayout::bs_fs_zyx_bsv32_fsv32)) {
         if (params.layoutBased || params.int8_quantization || params.broadcast) {
             auto bs_fsv32_local =
-                GetLimitedOptimalLocalWorkGroupSizes({dispatchData.gws[1], dispatchData.gws[2], dispatchData.gws[0]}, params.engineInfo, {32, 32, 1024});
+                GetLimitedOptimalLocalWorkGroupSizes({dispatchData.gws[1], dispatchData.gws[2], dispatchData.gws[0]},
+                                                     PermuteWorkItemLimits(params.engineInfo, {1, 2, 0}), {32, 32, 1024});
             dispatchData.lws[0] = bs_fsv32_local[2];
             dispatchData.lws[1] = bs_fsv32_local[0];
             dispatchData.lws[2] = bs_fsv32_local[1];
         } else if (dispatchData.gws[0] == params.outputs[0].LogicalSize()) {
             dispatchData.lws = local;
         } else {
-            auto bs_fsv32_local = GetOptimalLocalWorkGroupSizes({dispatchData.gws[2], dispatchData.gws[0], dispatchData.gws[1]}, params.engineInfo);
+            auto bs_fsv32_local = GetOptimalLocalWorkGroupSizes({dispatchData.gws[2], dispatchData.gws[0], dispatchData.gws[1]},
+                                                                PermuteWorkItemLimits(params.engineInfo, {2, 0, 1}));
             dispatchData.lws[0] = bs_fsv32_local[1];
             dispatchData.lws[1] = bs_fsv32_local[2];
             dispatchData.lws[2] = bs_fsv32_local[0];
@@ -926,7 +930,8 @@ EltwiseKernelBase::DispatchData EltwiseKernelBase::SetDefault(const eltwise_para
                 params.outputs[0].GetLayout() == DataLayout::bs_fs_zyx_bsv16_fsv16 || params.outputs[0].GetLayout() == DataLayout::bs_fs_zyx_bsv32_fsv16) &&
                (params.outputs[0].Feature().v % 16 != 0 || dispatchData.gws[1] % 16 != 0)) {
         auto bs_fsv16_local =
-            GetLimitedOptimalLocalWorkGroupSizes({dispatchData.gws[2], dispatchData.gws[0], dispatchData.gws[1]}, params.engineInfo, {32 * 16, 1024, 1024});
+            GetLimitedOptimalLocalWorkGroupSizes({dispatchData.gws[2], dispatchData.gws[0], dispatchData.gws[1]},
+                                                 PermuteWorkItemLimits(params.engineInfo, {2, 0, 1}), {32 * 16, 1024, 1024});
         dispatchData.lws[0] = bs_fsv16_local[1];
         dispatchData.lws[1] = bs_fsv16_local[2];
         dispatchData.lws[2] = bs_fsv16_local[0];

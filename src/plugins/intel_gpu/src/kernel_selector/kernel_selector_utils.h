@@ -97,5 +97,9 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
                                                       {{ Tensor::DataChannelName::X, Tensor::DataChannelName::Y },
                                                        { Tensor::DataChannelName::FEATURE },
                                                        { Tensor::DataChannelName::BATCH }});
+// Copy of info whose per-dimension work-group limits follow a permuted gws: lws computed for
+// {gws[order[0]], gws[order[1]], ...} then respects the limit of the dimension each value is assigned back to.
+// Use it whenever a kernel permutes gws before choosing a local size and permutes the result back.
+EngineInfo PermuteWorkItemLimits(const EngineInfo& info, const std::vector<size_t>& order);
 bool CheckInputsOutputNoPitchSameDims(const base_params& params);
 }  // namespace kernel_selector

@@ -192,6 +192,9 @@ device_info init_device_info(ze_driver_handle_t driver, ze_device_handle_t devic
     info.has_separate_cache = true;
 
     info.max_work_group_size = device_compute_properties.maxTotalGroupSize;
+    info.max_work_item_sizes = {device_compute_properties.maxGroupSizeX,
+                                device_compute_properties.maxGroupSizeY,
+                                device_compute_properties.maxGroupSizeZ};
     info.max_local_mem_size = device_compute_properties.maxSharedLocalMemory;
     uint32_t cache_properties_count = 0;
     OV_ZE_EXPECT(ze::zeDeviceGetCacheProperties(device, &cache_properties_count, nullptr));
