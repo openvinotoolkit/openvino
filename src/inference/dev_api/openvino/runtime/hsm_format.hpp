@@ -301,7 +301,7 @@ inline constexpr SectionTag model_tag = SectionTag::make(model, /*is_inline=*/fa
  */
 inline constexpr SectionTag runtime_requirements_tag = SectionTag::make(runtime_requirements, /*is_inline=*/false);
 
-/// Wire tag for #weights - always pointer-mode. Payload contract: CVS-196451.
+/// Wire tag for #weights - always pointer-mode. Payload: see openvino/runtime/hsm_weights.hpp.
 inline constexpr SectionTag weights_tag = SectionTag::make(weights, /*is_inline=*/false);
 
 /// Wire tag for #compile_options - always pointer-mode. Payload: see openvino/runtime/hsm_compile_options_codec.hpp.
