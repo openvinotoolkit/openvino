@@ -128,7 +128,7 @@ jobs:
   Samples:
     needs: [Docker, Build, Smart_CI]
     if: fromJSON(needs.smart_ci.outputs.affected_components).samples
-    uses: ./.github/workflows/job_samples.yml
+    uses: ./.github/workflows/job_samples_tests.yml
     with:
       runner: 'aks-linux-16-cores-32gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
