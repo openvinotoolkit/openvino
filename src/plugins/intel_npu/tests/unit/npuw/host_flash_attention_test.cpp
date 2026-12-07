@@ -2260,6 +2260,89 @@ TEST_F(HFAHostMaskBindingTest, BindingMultiChunkPrefillMatchesOff) {
     compare(2 * chunk_size + 3);
 }
 
+TEST_F(HFAHostMaskBindingTest, BindingWithDumpIOMatchesOff) {
+    struct DumpDirectory {
+        DumpDirectory() : original(std::filesystem::current_path()) {
+            const auto prefix =
+                "hfa_dump_io_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            for (size_t attempt = 0;; ++attempt) {
+                path = std::filesystem::temp_directory_path() / (prefix + "_" + std::to_string(attempt));
+                if (std::filesystem::create_directory(path)) {
+                    break;
+                }
+            }
+            try {
+                std::filesystem::current_path(path);
+            } catch (...) {
+                std::error_code error;
+                std::filesystem::remove_all(path, error);
+                throw;
+            }
+        }
+        ~DumpDirectory() {
+            std::error_code error;
+            std::filesystem::current_path(original, error);
+            EXPECT_FALSE(error) << error.message();
+            if (!error) {
+                std::filesystem::remove_all(path, error);
+                EXPECT_FALSE(error) << error.message();
+            }
+        }
+        std::filesystem::path original;
+        std::filesystem::path path;
+    } directory;
+
+    auto dump_model = compile_llm(true, {{"NPUW_DUMP_IO", "YES"}});
+    const auto prefill = std::dynamic_pointer_cast<ov::npuw::CompiledModel>(dump_model->prefill());
+    ASSERT_NE(prefill, nullptr);
+    ASSERT_EQ(prefill->get_property("NPUW_DUMP_IO").as<std::string>(), "YES");
+    const auto host_name = ov::npuw::hfa_host_mask_input_name(ov::element::f32, chunk_size);
+    ASSERT_TRUE(ov::npuw::util::find_port_by_name(prefill->inputs(), host_name).has_value());
+    ASSERT_NO_FATAL_FAILURE(check_chunk_length(*dump_model));
+    ASSERT_NO_FATAL_FAILURE(compare(dump_model->create_infer_request(), m_off_request, 2 * chunk_size + 3));
+
+    const auto files = std::filesystem::directory_iterator(directory.path);
+    ASSERT_TRUE(std::any_of(begin(files), end(files), [](const auto& file) {
+        return file.path().extension() == ".bin";
+    }));
+    bool checked_mask = false;
+    for (size_t idx = 0; idx < prefill->m_compiled_submodels.size(); ++idx) {
+        const auto& desc = prefill->m_compiled_submodels[idx];
+        const auto real_idx = desc.replaced_by.value_or(idx);
+        const auto& real_desc = prefill->m_compiled_submodels[real_idx];
+        const auto* hfa = ov::npuw::attn::get_compiled_hfa(real_desc.pipeline.context);
+        if (!hfa) {
+            continue;
+        }
+        const auto mask_idx = hfa->_sdpa_attention_info._tile_input_indices.mask;
+        const auto& port = hfa->_compiled_final_tile_model->inputs().at(mask_idx);
+        const auto base =
+            directory.path / (prefill->m_name + "_" + ov::npuw::util::fmt(idx, prefill->m_compiled_submodels.size()) +
+                              "_input_" + ov::npuw::util::fmt(mask_idx, real_desc.compiled_model->inputs().size()));
+        std::ifstream meta(base.string() + ".txt");
+        ASSERT_TRUE(meta.is_open());
+        std::string actual_meta;
+        ASSERT_TRUE(static_cast<bool>(std::getline(meta, actual_meta)));
+        std::ostringstream expected_meta;
+        expected_meta << port.get_element_type() << ' ' << port.get_shape();
+        ASSERT_EQ(actual_meta, expected_meta.str());
+        ASSERT_EQ(port.get_element_type(), ov::element::f32);
+        ASSERT_EQ(port.get_shape(), (ov::Shape{1, 1, chunk_size, chunk_size}));
+        std::ifstream bin(base.string() + ".bin", std::ios::binary);
+        ASSERT_TRUE(bin.is_open());
+        std::vector<float> values(ov::shape_size(port.get_shape()));
+        ASSERT_TRUE(static_cast<bool>(bin.read(reinterpret_cast<char*>(values.data()),
+                                               static_cast<std::streamsize>(values.size() * sizeof(float)))));
+        ASSERT_EQ(bin.peek(), std::char_traits<char>::eof());
+        EXPECT_TRUE(std::all_of(values.begin(), values.end(), [](float value) {
+            return value == 0.0f || value == -65504.0f;
+        }));
+        checked_mask = true;
+        break;
+    }
+    EXPECT_TRUE(checked_mask);
+}
+
 TEST_F(HFAHostMaskBindingTest, OptionOffIgnoresUnrelatedHostMaskAlias) {
     const auto row = m_source_model->input("attention_mask");
     auto names = row.get_names();
