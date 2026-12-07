@@ -414,9 +414,11 @@ std::optional<std::shared_ptr<ISection>> DynamicScheduleSection::decode(const ov
         return std::nullopt;
     }
 
-    return std::make_shared<DynamicScheduleSection>(
-        std::dynamic_pointer_cast<ELFMainScheduleSection>(main_schedule_section.value())->get_schedule(),
-        nullptr);
+    const auto main_schedule_section_casted =
+        std::dynamic_pointer_cast<ELFMainScheduleSection>(main_schedule_section.value());
+    OPENVINO_ASSERT(main_schedule_section_casted != nullptr);
+
+    return std::make_shared<DynamicScheduleSection>(main_schedule_section_casted->get_schedule(), nullptr);
 };
 
 std::optional<std::string> DynamicScheduleSection::get_individual_runtime_requirements() const {

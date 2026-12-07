@@ -74,7 +74,7 @@ parse_and_evaluate_runtime_requirements(
                     "The imported model is not compatible");
     logger.debug("Runtime requirements evaluation result: %s",
                  evaluation_result.final_result == ov::CompatibilityCheck::SUPPORTED ? "SUPPORTED" : "NOT_APPLICABLE");
-    return std::make_pair(runtime_requirements, evaluation_result);
+    return std::make_pair(std::move(runtime_requirements), std::move(evaluation_result));
 }
 
 void parse_section(
