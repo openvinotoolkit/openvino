@@ -7,8 +7,7 @@ target's CMake explicitly pins an older standard. Formatting, naming, and clang-
 `ov-ensure-coding-style`; do not report them here.
 
 A component's own guide or `.clang-tidy` overrides the rules below: do not request what that configuration disables, and
-do not report what it enables, since CI reports it. Read the `.clang-tidy` that applies to the changed file; code
-without one gets the full review.
+do not report what it enables, since CI reports it.
 
 Coding conventions (error macros, signatures, language and library practices, headers and namespaces, test style,
 comments) are in [C++ conventions](../../../../docs/dev/coding_style.md#c-conventions). Load that section and report a
@@ -20,8 +19,7 @@ type, find it by reading the surrounding code and the component guide; do not as
 Generic checks (bounds, lifetime, races, performance, tests, caller contracts) are in the `code-review` priority
 checklist; this guide adds only the C++-specific details.
 
-Most of the core runtime has no clang-tidy configuration, and a nightly Coverity scan (`.github/workflows/coverity.yml`)
-reports what review misses. Treat the analyzer defect classes below as part of the review, not as follow-up work.
+Treat the analyzer defect classes below as part of the review, not as follow-up work.
 
 The rules have two levels:
 
@@ -58,18 +56,9 @@ to every finding.
   references stay where the holder is meant to own the object.
 - A view or borrowed handle states the object whose lifetime it depends on. Per-call data is passed explicitly, not
   through thread-local or global state, unless the state is intentionally per-thread.
-- Do not use a moved-from object in a way that assumes its value or has a precondition the move may have broken;
-  assigning, destroying, or calling operations without preconditions (such as `clear()`) is fine. A forwarding
-  reference is passed on with `std::forward`, not `std::move`.
 
-### Initialization and object invariants (Coverity UNINIT_CTOR, UNINIT, UNCAUGHT_EXCEPT)
+### Object invariants (Coverity UNCAUGHT_EXCEPT)
 
-- Every member of fundamental, pointer, or enum type is initialized in its declaration (`size_t m_size = 0;`,
-  `T* m_ptr = nullptr;`) or in the constructor initializer list, including members added to classes with several
-  constructors; members with a default constructor need no initializer. Initializer order follows declaration order.
-  Locals of those types are initialized at the declaration.
-- A class that can be deleted through a base pointer has a `virtual` destructor; other polymorphic bases have a
-  `virtual` or a protected non-virtual destructor.
 - Destructors and `noexcept` functions do not throw. Give cleanup a non-throwing path rather than wrapping a throwing
   call in `catch (...)`. `noexcept` is correct only if the body cannot throw or a failure is deliberately fatal.
 - Do not call a virtual function during construction or destruction when the result depends on dispatch to a
@@ -98,61 +87,40 @@ to every finding.
   guards, sentinel values, and equality an operation requires. Conversions between float formats consider NaN,
   infinity, subnormals, signed zero, and double rounding.
 - `reinterpret_cast` and pointer arithmetic need an alignment and aliasing justification (use `std::bit_cast` for type
-  punning); `const_cast` to modify an object that was defined `const` is a defect; `memcpy` and `memset` are only for
-  trivially copyable types and use `sizeof` of the right object.
+  punning); `const_cast` to modify an object that was defined `const` is a defect.
 
 ### Errors and exceptions (Coverity CHECKED_RETURN)
 
 - Return values of functions that report failure (status, `bool`, `optional`, `error_code`, stream state, `fread`) are
   checked, or explicitly ignored with a reason.
-- No empty `catch` and no `catch (...)` that drops the error, except in destructors and documented cleanup paths. Do not
-  add a `try`/`catch` only to silence an analyzer.
+- No `catch (...)` that drops the error, except in destructors and documented cleanup paths. Do not add a
+  `try`/`catch` only to silence an analyzer.
 
 ### Concurrency
 
-- Check lock ordering, locks held while calling user callbacks or virtual functions, and a `std::lock_guard` without a
-  name (a temporary that unlocks at once).
+- Check lock ordering and locks held while calling user callbacks or virtual functions.
 - Lazy initialization uses `std::call_once` or a function-local static, not a hand-written double-checked flag without
   atomics.
 
 ## Recommendations
 
-### Copies and moves (Coverity AUTO_CAUSES_COPY, COPY_INSTEAD_OF_MOVE, PASS_BY_VALUE)
+### Copies and moves (Coverity AUTO_CAUSES_COPY, COPY_INSTEAD_OF_MOVE)
 
 - `auto x = f();` is fine for a value return. `auto x = obj.accessor();` or `auto x = container[i];` copies when the
   accessor or `operator[]` returns a reference. Expect `const auto&` (or `auto&`) in that case. Read the declaration of
   the callee before deciding; a value return needs no reference.
-- Range-for over elements that own memory or are not trivially copyable uses `const auto&` or `auto&`. A plain
-  `for (auto e : v)` copies each element, and `for (auto [k, v] : map)` copies the pair; use `const auto& [k, v]`.
-- Structured bindings and generic lambda parameters (`[](auto s)`) copy by default; use `const auto&`.
-- A large or memory-owning value (string, container, map, callable, shape or tensor-like type) passed by value to a
-  function that only reads it: take `const T&` (or a non-owning view where one exists). If the function stores it, take
-  by value and `std::move` it into the member (constructors and setters).
+- Generic lambda parameters (`[](auto s)`) copy by default; use `const auto&`.
 - The last use of an lvalue (a local or by-value parameter) that is passed on or stored is `std::move`d: `m_x =
-  std::move(x);`, `vec.push_back(std::move(item));`, `return Result{std::move(a), std::move(b)};`. Do not wrap a
-  prvalue temporary or a returned local in `std::move`. Check member initializer lists and `emplace_back` calls.
-- Moves that do nothing or hurt: `std::move` on a `const` object (silently copies), and `return std::move(local);`
-  (blocks copy elision).
+  std::move(x);`, `vec.push_back(std::move(item));`, `return Result{std::move(a), std::move(b)};`. Check member
+  initializer lists.
 - Captures: `[=]` and `[x]` copy each captured object into the closure; capture large objects by move (`[x =
-  std::move(x)]`) or by reference when the closure does not outlive them. `[=]` also captures `this` implicitly
-  (deprecated); write `[this]` when that is the intent.
-- Return containers and similar values by value; do not return `const` values. Do not build a temporary only to copy it
-  into its final object when the data can be written in place.
-- In loops: hoist containers and strings that are rebuilt each iteration; `reserve` before `push_back` when the size is
-  known; `emplace_back` for construct-in-place.
-- A class with a user-defined destructor, copy, or move has a deliberate policy for the others (rule of five). Copying a
-  polymorphic type through a base value slices it.
+  std::move(x)]`) or by reference when the closure does not outlive them.
+- Return containers and similar values by value. Do not build a temporary only to copy it into its final object when
+  the data can be written in place.
+- In loops: hoist containers and strings that are rebuilt each iteration.
+- A class with a user-defined destructor, copy, or move has a deliberate policy for the others (rule of five).
 
-### Code quality (SonarQube-style)
+### Dead and copy-pasted code (Coverity DEADCODE, IDENTICAL_BRANCHES, COPY_PASTE_ERROR)
 
-- Long boolean conditions get a named variable.
-- Identical branches, duplicated or always-true conditions, and code after `return` or `throw` (Coverity DEADCODE,
-  IDENTICAL_BRANCHES). In copy-pasted blocks, check that every occurrence was edited consistently (COPY_PASTE_ERROR).
-- Redundant code: a namespace qualification the enclosing namespace already provides (`a::b::T` inside `namespace a::b`)
-  unless it resolves hiding or an ambiguity, or deliberately blocks ADL for a function call.
-- Boolean flag parameters and output parameters: consider an enum, a struct, or a return value.
-- Commented-out code and unused functions.
-- Similar logic across operator versions, reference implementations, passes, or plugins: ask for a shared helper or base
-  class, and first search the utility headers for an existing helper before accepting a new one.
-- For each new mutex, atomic, or function-local `static`, name the data it protects and check that the lock scope is the
-  narrowest correct one. Question locks in code that runs per operator or per request.
+- Identical branches, duplicated or always-true conditions, and code after `return` or `throw`. In copy-pasted blocks,
+  check that every occurrence was edited consistently.
