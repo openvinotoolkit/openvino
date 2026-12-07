@@ -193,7 +193,7 @@ TEST_F(WeightShareExtensionTest, set_aligned_weight_buffer) {
     weight_sharing::Context shared_ctx;
     auto buffer = std::make_shared<ov::AlignedBuffer>(4000);
     auto wt_buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        buffer->get_ptr<char>(),
+        buffer->data_as<char>(),
         buffer->size(),
         buffer,
         ov::create_base_descriptor(12, 0, buffer));
@@ -237,7 +237,7 @@ TEST_F(WeightShareExtensionTest, set_constant_buffer_with_id) {
 
     auto buffer = std::make_shared<ov::AlignedBuffer>(4000);
     auto wt_buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        buffer->get_ptr<char>() + 100,
+        buffer->data_as<char>() + 100,
         buffer->size() - 100,
         buffer,
         ov::create_base_descriptor(12, 0, buffer));
@@ -274,7 +274,7 @@ TEST_F(WeightShareExtensionTest, get_constant_buffer_for_null_weights) {
     EXPECT_TRUE(weight_sharing::set_weight_source(shared_ctx, wt_buffer));
     auto c = Constant(element::f32,
                       Shape{10},
-                      std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(wt_buffer->get_ptr<char>(),
+                      std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(wt_buffer->data_as<char>(),
                                                                                              4 * 10,
                                                                                              wt_buffer));
     weight_sharing::set_constant(shared_ctx, c);
@@ -307,13 +307,13 @@ TEST_F(WeightShareExtensionTest, rebuild_constant_from_shared_context) {
         ov::wsh::set_weight_source(shared_ctx, w_mmap);
         const auto& [c1_offset, c1_size, c1_type] = const_a_1;
         auto w1 =
-            std::make_shared<SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(w_mmap->get_ptr<char>() + c1_offset,
+            std::make_shared<SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(w_mmap->data_as<char>() + c1_offset,
                                                                                c1_size,
                                                                                w_mmap);
 
         const auto& [c2_offset, c2_size, c2_type] = const_a_2;
         auto w2 =
-            std::make_shared<SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(w_mmap->get_ptr<char>() + c2_offset,
+            std::make_shared<SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(w_mmap->data_as<char>() + c2_offset,
                                                                                c2_size,
                                                                                w_mmap);
 
@@ -389,7 +389,7 @@ TEST_F(WeightShareExtensionTest, get_buffer_by_source_id_oob_throws) {
 
     auto raw = std::make_shared<ov::AlignedBuffer>(20);
     auto src_buf = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        raw->get_ptr<char>(),
+        raw->data_as<char>(),
         raw->size(),
         raw,
         ov::create_base_descriptor(source_id, 0, raw));
@@ -406,7 +406,7 @@ TEST_F(WeightShareExtensionTest, get_buffer_by_aligned_buffer_oob_throws) {
 
     auto raw = std::make_shared<ov::AlignedBuffer>(20);
     auto src_buf = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        raw->get_ptr<char>(),
+        raw->data_as<char>(),
         raw->size(),
         raw,
         ov::create_base_descriptor(source_id, 0, raw));

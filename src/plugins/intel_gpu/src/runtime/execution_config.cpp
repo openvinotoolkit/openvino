@@ -27,6 +27,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_selective_ssm.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/search_sorted.hpp"
 #include "openvino/op/selective_ssm.hpp"
@@ -185,6 +186,23 @@ ExecutionConfig ExecutionConfig::clone() const {
     return new_config;
 }
 
+bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
+    // The envelope selector is not part of the existing positional graph codec.
+    auto properties = m_user_properties;
+    properties.erase(ov::intel_gpu::export_hsm_format.name());
+    visitor.on_attribute("m_user_properties", properties);
+    if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
+        properties.insert(*it);
+    }
+    m_user_properties = std::move(properties);
+    for (auto& [name, option] : m_options_map) {
+        if (name != ov::intel_gpu::export_hsm_format.name()) {
+            visitor.on_attribute(name + "__internal", option);
+        }
+    }
+    return true;
+}
+
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     PluginConfig::finalize(ctx.get(), nullptr);
@@ -218,7 +236,11 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
         apply_rt_info_property(ov::hint::activations_scale_factor, rt_info);
     }
 
-    apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    // ACCURACY mode keeps dynamic quantization off, so the model's runtime_options must not turn it back on.
+    // An explicit user value still wins (apply_rt_info_property skips properties set by the user).
+    if (get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
+        apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    }
     apply_rt_info_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max, rt_info);
 
     // WEIGHTS_PATH is used for the weightless cache mechanism which is used only as defined by
@@ -233,7 +255,8 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
 void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) {
     auto is_paged_attention_model = false;
     const auto is_LLM = ov::op::util::is_large_language_model(model, [&is_paged_attention_model](std::shared_ptr<ov::Node> node) {
-        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+        // PagedSparseAttention layers use the paged KV cache too, so they get the same KV cache defaults and checks.
+        if (ov::is_type_any_of<ov::op::PagedAttentionExtension, ov::op::internal::PagedSparseAttention>(node)) {
             is_paged_attention_model = true;
             return true;
         }
@@ -413,8 +436,10 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     }
 #endif
 
-    // Enable dynamic quantization by default for non-systolic platforms
-    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0) {
+    // Enable dynamic quantization by default, unless accuracy is prioritized.
+    // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).
+    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0 &&
+        get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
          if (info.supports_immad) {
             m_dynamic_quantization_group_size = std::numeric_limits<uint64_t>::max();
          } else {
@@ -444,7 +469,15 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     // Without this, OCL/ZE streams are created without CL_QUEUE_PROFILING_ENABLE and
     // event::get_profiling_info() yields no data, leaving average_counters with zero times.
     // Mirrors CPU plugin's Config::applyDebugCapsProperties().
-    if (!get_dump_profiling_data_path().empty() || !get_average_counters().empty()) {
+    // PluginConfig::finalize() applies environment variables only after finalize_impl(), so check them as well.
+    // Otherwise OV_GPU_DUMP_PROFILING_DATA_PATH / OV_GPU_AVERAGE_COUNTERS leave the queue without profiling,
+    // and oneDNN primitives fail with "could not reset profiling".
+    const auto env_options = read_env();
+    const auto is_requested = [&env_options](const std::string& value, const std::string& name) {
+        return !value.empty() || env_options.count(name) != 0;
+    };
+    if (is_requested(get_dump_profiling_data_path(), ov::intel_gpu::dump_profiling_data_path.name()) ||
+        is_requested(get_average_counters(), ov::intel_gpu::average_counters.name())) {
         m_enable_profiling = true;
     }
 #endif // ENABLE_DEBUG_CAPS
