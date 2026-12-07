@@ -1329,8 +1329,8 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     }
 
     // Resident prefill on the OneDNN grouped GEMM quantizes the activations for u4 weights; u8 ones have a zero point
-    const bool dyn_quan = param.lru_expert_num == 0 && config.seq_len > 32 && config.seq_len > param.dq_threshold &&
-                          engine.get_device_info().arch >= gpu_arch::xe2 && param.is_u4 &&
+    const bool dyn_quan = net_config.get_moe_use_grouped_gemm_prefill() && param.lru_expert_num == 0 && config.seq_len > 32 &&
+                          config.seq_len > param.dq_threshold && engine.get_device_info().arch >= gpu_arch::xe2 && param.is_u4 &&
                           expects_moe_dyn_quan(param.dq_group_size, param.dq_group_size_max, config.group_size);
     const auto moe_inst = network.get_primitive("moe_3gemm_fused_compressed");
     const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
