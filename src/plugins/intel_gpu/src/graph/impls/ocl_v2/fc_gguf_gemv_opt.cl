@@ -168,6 +168,16 @@ KERNEL(fc_gguf_q4k_sg)(
 
         // --- Per-sub-block activation sums (weight independent) ---
         float isum[8];
+#if (K_SIZE == 4096 && N_SIZE == 12288 && KSPLIT == 1) || (K_SIZE == 4096 && N_SIZE == 4096 && KSPLIT == 8) || \
+    (K_SIZE == 12288 && N_SIZE == 4096 && KSPLIT == 16)
+        float lane_sum = 0.0f;
+        __attribute__((opencl_unroll_hint))
+        for (uint offset = 0; offset < 32; ++offset)
+            lane_sum += sb[(hh & 7u) * 32 + offset];
+        __attribute__((opencl_unroll_hint))
+        for (uint block = 0; block < 8; ++block)
+            isum[block] = sub_group_broadcast(lane_sum, block);
+#else
         __attribute__((opencl_unroll_hint))
         for (int j = 0; j < 8; ++j) {
             float s = 0.0f;
@@ -176,6 +186,7 @@ KERNEL(fc_gguf_q4k_sg)(
                 s += sb[j * 32 + i];
             isum[j] = s;
         }
+#endif
 
         // --- Dot products + factored scale/min combine ---
         float dot;
@@ -419,6 +430,15 @@ KERNEL(fc_gguf_q5k_sg)(
 
         // --- Per-sub-block activation sums (weight independent) ---
         float isum[8];
+#if K_SIZE == 4096 && ((N_SIZE == 8192 && KSPLIT == 1) || (N_SIZE == 4096 && KSPLIT == 8))
+        float lane_sum = 0.0f;
+        __attribute__((opencl_unroll_hint))
+        for (uint offset = 0; offset < 32; ++offset)
+            lane_sum += sb[(hh & 7u) * 32 + offset];
+        __attribute__((opencl_unroll_hint))
+        for (uint block = 0; block < 8; ++block)
+            isum[block] = sub_group_broadcast(lane_sum, block);
+#else
         __attribute__((opencl_unroll_hint))
         for (int j = 0; j < 8; ++j) {
             float s = 0.0f;
@@ -427,6 +447,7 @@ KERNEL(fc_gguf_q5k_sg)(
                 s += sb[j * 32 + i];
             isum[j] = s;
         }
+#endif
 
         // --- Dot products + factored scale/min combine ---
         float dot;
