@@ -1578,7 +1578,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = dynamic_quantize_node.get_dependency(0);
-            if (!input_data.is_type<rms>() || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            const bool base_is_rms = input_data.is_type<rms>();
+            const bool base_is_swiglu = input_data.is_type<swiglu>();
+            if ((!base_is_rms && !base_is_swiglu) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1586,20 +1588,108 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
-            // Incompatible with feature axis.
-            const auto rms_prim = input_data.as<rms>().get_primitive();
-            if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
-                return;
+            // Reject pre-existing padding before fusing; buffer-fusing views added later are indexed via GET_INDEX.
+            const auto unpadded = [](const layout& l) {
+                const auto& pad = l.get_padding();
+                return !static_cast<bool>(pad) && !pad.is_dynamic();
+            };
+
+            if (base_is_rms) {
+                // Incompatible with feature axis.
+                const auto rms_prim = input_data.as<rms>().get_primitive();
+                if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+                    return;
+                }
+            } else if (base_is_swiglu) {
+                const auto swiglu_prim = input_data.as<swiglu>().get_primitive();
+                const auto out_layout = input_data.get_output_layout();
+                const auto in_layout = input_data.get_input_layout(0);
+                // A SwiGLU requested through custom_outputs must keep its floating-point output, so it must not be fused.
+                if (input_data.is_output() || input_data.has_fused_primitives() || dynamic_quantize_node.has_fused_primitives() ||
+                    out_layout.is_dynamic() || in_layout.is_dynamic() || out_layout.count() == 0U ||
+                    out_layout.data_type != in_layout.data_type ||
+                    (out_layout.format != format::bfyx && out_layout.format != format::bfzyx) ||
+                    in_layout.format != out_layout.format || !unpadded(out_layout) || !unpadded(in_layout) ||
+                    (in_layout.data_type != data_types::f16 && in_layout.data_type != data_types::bf16 && in_layout.data_type != data_types::f32)) {
+                    return;
+                }
+                const auto& dq_out_layouts = dynamic_quantize_node.get_output_layouts();
+                if (dq_out_layouts.empty() ||
+                    !std::all_of(dq_out_layouts.begin(), dq_out_layouts.end(), [&out_layout, &unpadded](const layout& l) {
+                        return !l.is_dynamic() && l.format == out_layout.format && unpadded(l);
+                    })) {
+                    return;
+                }
+                const auto& out_shape = out_layout.get_partial_shape();
+                const auto rank = static_cast<int64_t>(out_shape.size());
+                const auto axis = swiglu_prim->axis < 0 ? swiglu_prim->axis + rank : swiglu_prim->axis;
+                const auto row_size = dynamic_quantize_node.get_primitive()->innermost_size;
+                if (rank == 0 || axis != rank - 1 || row_size == 0 ||
+                    out_shape[rank - 1].get_length() != static_cast<int64_t>(row_size) ||
+                    (swiglu_prim->glu_stride != static_cast<int64_t>(row_size) && swiglu_prim->glu_stride != 2)) {
+                    return;
+                }
             }
 
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
             auto attrs = dyn_quan_prim->attrs;
+            if (attrs.group_sizes.empty()) {
+                return;
+            }
 
             bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
                             (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
+            // The fused RMS kernel publishes and binds only two MXFP8 outputs.
+            const bool is_mxfp8_over_rms = is_mxfp8 && base_is_rms && !attrs.precomputed_reduction &&
+                                           dynamic_quantize_node.get_output_layouts().size() == 2U;
 
-            if (!is_mxfp8) {
+            // The fused path must reproduce the standalone dynamic_quantize math.
+            const bool is_sym_i8 = attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
+                                   attrs.quantization_dt == ov::element::i8 && attrs.scale_dt == ov::element::f16;
+            const bool is_sym_i8_over_swiglu = is_sym_i8 && base_is_swiglu;
+
+            if (!is_mxfp8_over_rms && !is_sym_i8_over_swiglu) {
                 return;
+            }
+
+            if (is_sym_i8_over_swiglu) {
+                if (attrs.output_storage_type != ov::op::internal::DynamicQuantize::OutputStorageType::Planar ||
+                    (attrs.precomputed_reduction && attrs.precomputed_reduction_dt != ov::element::i32)) {
+                    return;
+                }
+                // Every quantization block has to be a part of exactly one row.
+                const auto row_size = dyn_quan_prim->innermost_size;
+                const uint64_t group_size = attrs.group_sizes.back();
+                // Other axes need one scale per batch element; the fused kernel has one row index.
+                const bool other_axes_are_alone = std::all_of(attrs.group_sizes.begin(),
+                                                              attrs.group_sizes.end() - 1,
+                                                              [](uint64_t g) { return g == 1U; });
+                if (!other_axes_are_alone || row_size == 0 || group_size < 32 ||
+                    group_size == std::numeric_limits<uint64_t>::max() || group_size > row_size || row_size % group_size != 0) {
+                    return;
+                }
+                // Fused kernels index scales without axis permutation, so only identity scales_zp_output_order may fuse.
+                bool scales_order_is_identity = true;
+                for (size_t i = 0; i < attrs.scales_zp_output_order.size(); ++i) {
+                    if (attrs.scales_zp_output_order[i] != i) {
+                        scales_order_is_identity = false;
+                        break;
+                    }
+                }
+                if (!scales_order_is_identity) {
+                    return;
+                }
+                // Mirrors SwiGLUKernelOpt::Validate so the fused node always gets an impl.
+                constexpr size_t subgroup_size = 16;
+                constexpr size_t max_items_num = 64;
+                const auto& device_info = p.get_engine().get_device_info();
+                if (!device_info.supports_fp16 || !device_info.supports_intel_subgroups ||
+                    device_info.max_work_group_size < subgroup_size) {
+                    return;
+                }
+                if (group_size % subgroup_size != 0 || group_size / subgroup_size > max_items_num) {
+                    return;
+                }
             }
 
             p.fuse_nodes(input_data, dynamic_quantize_node, &fusing_history);

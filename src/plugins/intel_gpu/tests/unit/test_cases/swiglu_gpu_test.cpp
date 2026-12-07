@@ -4,11 +4,22 @@
 
 #include "test_utils.h"
 
-#include <intel_gpu/primitives/input_layout.hpp>
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "program_wrapper.h"
+
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/dynamic_quantize.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/swiglu.hpp>
 #include "ov_ops/glu.hpp"
 #include "swiglu_inst.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -528,4 +539,681 @@ TEST_P(swiglu_2dtype_test, dynamic) {
         ASSERT_LE(diff, tolerance) << "Mismatch at i=" << i
             << " gpu=" << gpu_val << " ref=" << ref_val << " diff=" << diff;
     }
+}
+
+namespace {
+
+bool has_primitive_id(const network& net, const primitive_id& id) {
+    const auto ids = net.get_all_primitive_ids();
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+dynamic_quantize::Attributes make_sym_i8_dq_attrs(size_t rank, size_t group_size, bool precomputed_reduction) {
+    using DQ = ov::op::internal::DynamicQuantize;
+    dynamic_quantize::Attributes attrs;
+    attrs.quantization_type = DQ::QuantizationType::Symmetric;
+    attrs.quantization_dt = ov::element::i8;
+    attrs.scale_dt = ov::element::f16;
+    attrs.zp_dt = ov::element::dynamic;
+    attrs.group_sizes.assign(rank, 1U);
+    attrs.group_sizes.back() = group_size;
+    attrs.scales_zp_output_order.resize(rank);
+    for (size_t i = 0U; i < rank; ++i) {
+        attrs.scales_zp_output_order[i] = static_cast<uint64_t>(i);
+    }
+    attrs.output_storage_type = DQ::OutputStorageType::Planar;
+    attrs.precomputed_reduction = precomputed_reduction;
+    if (precomputed_reduction) {
+        attrs.precomputed_reduction_dt = ov::element::i32;
+    }
+    return attrs;
+}
+
+void verify_swiglu_dq_f16_ref(const std::vector<ov::float16>& input_data,
+                              size_t rows,
+                              size_t out_row,
+                              size_t group_size,
+                              int64_t glu_stride,
+                              size_t gate_idx,
+                              float clamp_min,
+                              float clamp_max,
+                              float swish_beta,
+                              float up_add_val,
+                              float scale_factor,
+                              const int8_t* payload_ptr,
+                              const ov::float16* scale_ptr,
+                              size_t scale_row_stride,
+                              size_t scale_row_offset,
+                              const int32_t* red_ptr) {
+    const size_t in_row = 2U * out_row;
+    const size_t groups = out_row / group_size;
+    const bool use_clamp = clamp_min > std::numeric_limits<float>::lowest() ||
+                           clamp_max < std::numeric_limits<float>::max();
+    size_t payload_mismatches = 0U;
+
+    for (size_t r = 0U; r < rows; ++r) {
+        const size_t row_base = r * in_row;
+        std::vector<double> values(out_row);
+        for (size_t i = 0U; i < out_row; ++i) {
+            double a = 0.0;
+            double b = 0.0;
+            if (glu_stride == 2) {
+                a = static_cast<double>(input_data[row_base + 2U * i]);
+                b = static_cast<double>(input_data[row_base + 2U * i + 1U]);
+            } else {
+                a = static_cast<double>(input_data[row_base + i]);
+                b = static_cast<double>(input_data[row_base + out_row + i]);
+            }
+            double gate = (gate_idx == 0U) ? a : b;
+            double up = (gate_idx == 0U) ? b : a;
+            if (scale_factor > 0.0F) {
+                gate *= static_cast<double>(scale_factor);
+                up *= static_cast<double>(scale_factor);
+            }
+            if (use_clamp) {
+                gate = std::min(static_cast<double>(clamp_max), gate);
+                up = std::min(static_cast<double>(clamp_max), std::max(static_cast<double>(clamp_min), up));
+            }
+            gate = gate / (1.0 + std::exp(-static_cast<double>(swish_beta) * gate));
+            double res = (up + static_cast<double>(up_add_val)) * gate;
+            if (scale_factor > 0.0F) {
+                res /= static_cast<double>(scale_factor);
+            }
+            values[i] = static_cast<double>(ov::float16(static_cast<float>(res)));
+        }
+
+        for (size_t g = 0U; g < groups; ++g) {
+            double amax = 0.003;
+            for (size_t i = g * group_size; i < (g + 1U) * group_size; ++i) {
+                amax = std::max(amax, std::fabs(values[i]));
+            }
+            const double ref_scale = amax / 127.0;
+            const size_t s_idx = r * scale_row_stride + scale_row_offset + g;
+            EXPECT_NEAR(static_cast<double>(scale_ptr[s_idx]), ref_scale, ref_scale * 5e-3)
+                << "row=" << r << " group=" << g;
+
+            int32_t sum = 0;
+            for (size_t i = g * group_size; i < (g + 1U) * group_size; ++i) {
+                int64_t expected = std::lround(values[i] / ref_scale);
+                expected = std::min<int64_t>(127, std::max<int64_t>(-127, expected));
+                const int8_t actual = payload_ptr[r * out_row + i];
+                if (std::labs(expected - static_cast<int64_t>(actual)) > 1) {
+                    payload_mismatches++;
+                }
+                sum += static_cast<int32_t>(actual);
+            }
+            if (red_ptr != nullptr) {
+                EXPECT_EQ(sum, red_ptr[r * groups + g]) << "row=" << r << " group=" << g;
+            }
+        }
+    }
+    EXPECT_EQ(payload_mismatches, 0U);
+}
+
+std::vector<ov::float16> make_deterministic_f16(size_t count, float scale = 1.0F) {
+    std::vector<ov::float16> data(count);
+    for (size_t i = 0U; i < count; ++i) {
+        const float v = (static_cast<float>(static_cast<int>(i % 97U) - 48) / 24.0F) * scale;
+        data[i] = ov::float16(v);
+    }
+    return data;
+}
+
+}  // namespace
+
+TEST(swiglu_gpu_test, swiglu_dq_alternating_clamp_up_add) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 4, 1, 512};
+    constexpr size_t rows = 4U;
+    constexpr size_t out_row = 256U;
+    constexpr size_t group_size = 64U;
+    constexpr float clamp_min = -7.0F;
+    constexpr float clamp_max = 7.0F;
+    constexpr float swish_beta = 1.702F;
+    constexpr float up_add_val = 1.0F;
+
+    auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+    const auto input_data = make_deterministic_f16(ov::shape_size(in_shape), 4.0F);
+    set_values(input_mem, input_data);
+
+    for (size_t gate_idx : {0U, 1U}) {
+        for (bool precomputed_reduction : {false, true}) {
+            topology topology;
+            topology.add(input_layout("input", input_mem->get_layout()));
+            topology.add(swiglu("swiglu",
+                                input_info("input"),
+                                3,
+                                2,
+                                ov::op::internal::GLU::GluType::Swish,
+                                gate_idx,
+                                clamp_min,
+                                clamp_max,
+                                swish_beta,
+                                up_add_val,
+                                tensor()));
+            topology.add(dynamic_quantize("dq",
+                                          input_info("swiglu"),
+                                          make_sym_i8_dq_attrs(4U, group_size, precomputed_reduction),
+                                          4U,
+                                          out_row));
+            topology.add(reorder("out_data",
+                                 input_info("dq", 0),
+                                 layout{ov::Shape{1, 4, 1, out_row}, data_types::f32, format::bfyx}));
+
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+            network net(engine, topology, config);
+            net.set_input_data("input", input_mem);
+            auto outputs = net.execute();
+            ASSERT_NE(outputs.find("out_data"), outputs.end());
+            outputs.at("out_data").get_memory();
+            net.get_stream().finish();
+
+            ASSERT_FALSE(has_primitive_id(net, "dq"));
+            auto swiglu_inst = net.get_primitive("swiglu");
+            ASSERT_TRUE(swiglu_inst->has_fused_primitives());
+            ASSERT_EQ(swiglu_inst->outputs_memory_count(), precomputed_reduction ? 3U : 2U);
+
+            cldnn::mem_lock<int8_t, mem_lock_type::read> payload_ptr(swiglu_inst->output_memory_ptr(0), get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> scale_ptr(swiglu_inst->output_memory_ptr(1), get_test_stream());
+            if (precomputed_reduction) {
+                cldnn::mem_lock<int32_t, mem_lock_type::read> red_ptr(swiglu_inst->output_memory_ptr(2), get_test_stream());
+                verify_swiglu_dq_f16_ref(input_data,
+                                         rows,
+                                         out_row,
+                                         group_size,
+                                         2,
+                                         gate_idx,
+                                         clamp_min,
+                                         clamp_max,
+                                         swish_beta,
+                                         up_add_val,
+                                         -1.0F,
+                                         payload_ptr.data(),
+                                         scale_ptr.data(),
+                                         out_row / group_size,
+                                         0U,
+                                         red_ptr.data());
+            } else {
+                verify_swiglu_dq_f16_ref(input_data,
+                                         rows,
+                                         out_row,
+                                         group_size,
+                                         2,
+                                         gate_idx,
+                                         clamp_min,
+                                         clamp_max,
+                                         swish_beta,
+                                         up_add_val,
+                                         -1.0F,
+                                         payload_ptr.data(),
+                                         scale_ptr.data(),
+                                         out_row / group_size,
+                                         0U,
+                                         nullptr);
+            }
+        }
+    }
+}
+
+TEST(swiglu_gpu_test, swiglu_dq_scale_factor) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 4, 1, 512};
+    constexpr size_t rows = 4U;
+    constexpr size_t out_row = 256U;
+    constexpr size_t group_size = 64U;
+    constexpr float clamp_min = -7.0F;
+    constexpr float clamp_max = 7.0F;
+    constexpr float scale_factor = 2.0F;
+
+    auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+    const auto input_data = make_deterministic_f16(ov::shape_size(in_shape), 2.5F);
+    set_values(input_mem, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(swiglu("swiglu",
+                        input_info("input"),
+                        3,
+                        static_cast<int64_t>(out_row),
+                        ov::op::internal::GLU::GluType::Swish,
+                        0U,
+                        clamp_min,
+                        clamp_max,
+                        1.0F,
+                        0.0F,
+                        tensor(),
+                        scale_factor));
+    topology.add(dynamic_quantize("dq",
+                                  input_info("swiglu"),
+                                  make_sym_i8_dq_attrs(4U, group_size, true),
+                                  4U,
+                                  out_row));
+    topology.add(reorder("out_data",
+                         input_info("dq", 0),
+                         layout{ov::Shape{1, 4, 1, out_row}, data_types::f32, format::bfyx}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network net(engine, topology, config);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+    ASSERT_NE(outputs.find("out_data"), outputs.end());
+    outputs.at("out_data").get_memory();
+    net.get_stream().finish();
+
+    ASSERT_FALSE(has_primitive_id(net, "dq"));
+    auto swiglu_inst = net.get_primitive("swiglu");
+    ASSERT_TRUE(swiglu_inst->has_fused_primitives());
+    ASSERT_EQ(swiglu_inst->outputs_memory_count(), 3U);
+
+    cldnn::mem_lock<int8_t, mem_lock_type::read> payload_ptr(swiglu_inst->output_memory_ptr(0), get_test_stream());
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> scale_ptr(swiglu_inst->output_memory_ptr(1), get_test_stream());
+    cldnn::mem_lock<int32_t, mem_lock_type::read> red_ptr(swiglu_inst->output_memory_ptr(2), get_test_stream());
+    verify_swiglu_dq_f16_ref(input_data,
+                             rows,
+                             out_row,
+                             group_size,
+                             static_cast<int64_t>(out_row),
+                             0U,
+                             clamp_min,
+                             clamp_max,
+                             1.0F,
+                             0.0F,
+                             scale_factor,
+                             payload_ptr.data(),
+                             scale_ptr.data(),
+                             out_row / group_size,
+                             0U,
+                             red_ptr.data());
+}
+
+TEST(swiglu_gpu_test, swiglu_dq_mixed_precision_unfused) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 4, 512};
+    constexpr size_t out_row = 256U;
+    constexpr size_t group_size = 64U;
+
+    auto input_mem = engine.allocate_memory({in_shape, data_types::f32, format::bfyx});
+    std::vector<float> input_data(ov::shape_size(in_shape));
+    for (size_t i = 0U; i < input_data.size(); ++i) {
+        input_data[i] = static_cast<float>(static_cast<int>(i % 97U) - 48) / 24.0F;
+    }
+    set_values(input_mem, input_data);
+
+    auto swiglu_prim = swiglu("swiglu",
+                              input_info("input"),
+                              2,
+                              static_cast<int64_t>(out_row),
+                              ov::op::internal::GLU::GluType::Swish,
+                              0U,
+                              tensor());
+    swiglu_prim.output_data_types = {optional_data_type{data_types::f16}};
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(swiglu_prim);
+    topology.add(dynamic_quantize("dq",
+                                  input_info("swiglu"),
+                                  make_sym_i8_dq_attrs(3U, group_size, false),
+                                  3U,
+                                  out_row));
+    topology.add(reorder("out_data",
+                         input_info("dq", 0),
+                         layout{ov::Shape{1, 4, out_row}, data_types::f32, format::bfyx}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network net(engine, topology, config);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+    ASSERT_TRUE(has_primitive_id(net, "dq"));
+    ASSERT_FALSE(net.get_primitive("swiglu")->has_fused_primitives());
+    ASSERT_NE(outputs.find("out_data"), outputs.end());
+    outputs.at("out_data").get_memory();
+    net.get_stream().finish();
+}
+
+TEST(swiglu_gpu_test, swiglu_dq_custom_output_unfused) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 4, 512};
+    constexpr size_t rows = 4U;
+    constexpr size_t out_row = 256U;
+    constexpr size_t group_size = 64U;
+    constexpr float clamp_min = -7.0F;
+    constexpr float clamp_max = 7.0F;
+    constexpr float swish_beta = 1.702F;
+    constexpr float up_add_val = 1.0F;
+
+    auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+    const auto input_data = make_deterministic_f16(ov::shape_size(in_shape), 4.0F);
+    set_values(input_mem, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(swiglu("swiglu",
+                        input_info("input"),
+                        2,
+                        2,
+                        ov::op::internal::GLU::GluType::Swish,
+                        0U,
+                        clamp_min,
+                        clamp_max,
+                        swish_beta,
+                        up_add_val,
+                        tensor()));
+    topology.add(dynamic_quantize("dq",
+                                  input_info("swiglu"),
+                                  make_sym_i8_dq_attrs(3U, group_size, false),
+                                  3U,
+                                  out_row));
+    topology.add(reorder("out_data",
+                         input_info("dq", 0),
+                         layout{ov::Shape{1, 4, out_row}, data_types::f32, format::bfyx}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"swiglu", "out_data"}));
+
+    network net(engine, topology, config);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+    net.get_stream().finish();
+
+    // custom_outputs must block the fusion so swiglu keeps its floating-point output.
+    ASSERT_TRUE(has_primitive_id(net, "dq"));
+    ASSERT_FALSE(net.get_primitive("swiglu")->has_fused_primitives());
+    ASSERT_NE(outputs.find("swiglu"), outputs.end());
+    const auto swiglu_mem = outputs.at("swiglu").get_memory();
+    ASSERT_NE(swiglu_mem, nullptr);
+    ASSERT_EQ(swiglu_mem->get_layout().data_type, data_types::f16);
+    ASSERT_EQ(swiglu_mem->get_layout().count(), rows * out_row);
+
+    std::vector<double> expected(rows * out_row);
+    for (size_t r = 0U; r < rows; ++r) {
+        for (size_t i = 0U; i < out_row; ++i) {
+            double gate = static_cast<double>(input_data[r * 2U * out_row + 2U * i]);
+            double up = static_cast<double>(input_data[r * 2U * out_row + 2U * i + 1U]);
+            gate = std::min(static_cast<double>(clamp_max), gate);
+            up = std::min(static_cast<double>(clamp_max), std::max(static_cast<double>(clamp_min), up));
+            gate = gate / (1.0 + std::exp(-static_cast<double>(swish_beta) * gate));
+            expected[r * out_row + i] = static_cast<double>(ov::float16(static_cast<float>((up + up_add_val) * gate)));
+        }
+    }
+
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> gpu_ptr(swiglu_mem, get_test_stream());
+    const auto swiglu_layout = swiglu_mem->get_layout();
+    for (size_t r = 0U; r < rows; ++r) {
+        for (size_t i = 0U; i < out_row; ++i) {
+            const size_t offset = swiglu_layout.get_linear_offset(tensor(cldnn::batch(0), cldnn::feature(r), cldnn::spatial(0, i, 0, 0)));
+            const double gpu_val = static_cast<double>(gpu_ptr[offset]);
+            const double ref = expected[r * out_row + i];
+            EXPECT_LE(std::fabs(gpu_val - ref), std::max(0.05, std::fabs(ref) * 0.03))
+                << "r=" << r << " i=" << i << " gpu=" << gpu_val << " ref=" << ref;
+        }
+    }
+}
+
+TEST(swiglu_gpu_test, swiglu_dq_padded_scale_and_reduction_outputs) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 2, 3, 256};
+    constexpr size_t batch = 1U;
+    constexpr size_t feature = 2U;
+    constexpr size_t y_size = 3U;
+    constexpr size_t in_row = 256U;
+    constexpr size_t out_row = 128U;
+    constexpr size_t group_size = 64U;
+    constexpr size_t groups = out_row / group_size;
+
+    auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+    const auto input_data = make_deterministic_f16(ov::shape_size(in_shape), 3.0F);
+    set_values(input_mem, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(swiglu("swiglu",
+                        input_info("input"),
+                        3,
+                        static_cast<int64_t>(out_row),
+                        ov::op::internal::GLU::GluType::Swish,
+                        0U,
+                        tensor()));
+    topology.add(dynamic_quantize("dq",
+                                  input_info("swiglu"),
+                                  make_sym_i8_dq_attrs(4U, group_size, true),
+                                  4U,
+                                  out_row));
+    topology.add(reorder("out_data",
+                         input_info("dq", 0),
+                         layout{ov::Shape{1, 2, 3, out_row}, data_types::f32, format::bfyx}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto prog = program::build_program(engine, topology, config, nullptr, nullptr, false, false, false);
+
+    program_wrapper::init_graph(*prog);
+    auto& prog_config = const_cast<ExecutionConfig&>(prog->get_config());
+    prog_config.finalize(prog->get_engine());
+    prog->get_engine().set_enable_large_allocations(prog_config.get_enable_large_allocations());
+    program_wrapper::pre_optimize_graph(*prog, false);
+
+    ASSERT_FALSE(prog->has_node("dq"));
+    auto& swiglu_node = prog->get_node("swiglu");
+    ASSERT_TRUE(swiglu_node.has_fused_primitives());
+    ASSERT_EQ(swiglu_node.get_output_layouts().size(), 3U);
+
+    // Different paddings on the scale and the precomputed reduction outputs mimic what buffer fusing produces in real models.
+    swiglu_node.merge_output_padding(padding({0, 1, 1, 2}, {0, 1, 1, 3}), 1);
+    swiglu_node.merge_output_padding(padding({0, 0, 2, 1}, {0, 1, 1, 2}), 2);
+
+    program_wrapper::run_graph_compilation(*prog);
+    program_wrapper::post_optimize_graph(*prog, false);
+    program_wrapper::prepare_memory_dependencies(*prog);
+    program_wrapper::apply_opt_pass<build_implementations>(*prog);
+    if (prog->get_engine().get_device_info().has_separate_cache) {
+        program_wrapper::transfer_memory_to_device(*prog);
+    }
+
+    network net(prog);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+    net.get_stream().finish();
+
+    auto swiglu_inst = net.get_primitive("swiglu");
+    ASSERT_NE(swiglu_inst, nullptr);
+    ASSERT_TRUE(swiglu_inst->has_fused_primitives());
+    ASSERT_EQ(swiglu_inst->outputs_memory_count(), 3U);
+
+    const auto payload_layout = swiglu_inst->get_output_layout(0);
+    const auto scale_layout = swiglu_inst->get_output_layout(1);
+    const auto red_layout = swiglu_inst->get_output_layout(2);
+
+    // Both secondary outputs must be padded, and padded differently, so their origins cannot share one offset.
+    ASSERT_TRUE(static_cast<bool>(scale_layout.data_padding));
+    ASSERT_TRUE(static_cast<bool>(red_layout.data_padding));
+    const auto origin = tensor(cldnn::batch(0), cldnn::feature(0), cldnn::spatial(0, 0, 0, 0));
+    const auto scale_origin = scale_layout.get_linear_offset(origin);
+    const auto red_origin = red_layout.get_linear_offset(origin);
+    ASSERT_GT(scale_origin, 0U);
+    ASSERT_GT(red_origin, 0U);
+    ASSERT_NE(scale_origin, red_origin);
+
+    const auto payload_mem = swiglu_inst->output_memory_ptr(0);
+    const auto scale_mem = swiglu_inst->output_memory_ptr(1);
+    const auto red_mem = swiglu_inst->output_memory_ptr(2);
+    ASSERT_GT(scale_mem->size(), scale_layout.count() * sizeof(ov::float16));
+    ASSERT_GT(red_mem->size(), red_layout.count() * sizeof(int32_t));
+
+    cldnn::mem_lock<int8_t, mem_lock_type::read> payload_ptr(payload_mem, get_test_stream());
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> scale_ptr(scale_mem, get_test_stream());
+    cldnn::mem_lock<int32_t, mem_lock_type::read> red_ptr(red_mem, get_test_stream());
+
+    const auto coord = [](size_t b, size_t f, size_t x, size_t y) {
+        return tensor(cldnn::batch(b), cldnn::feature(f), cldnn::spatial(x, y, 0, 0));
+    };
+
+    size_t payload_mismatches = 0U;
+    for (size_t b = 0U; b < batch; ++b) {
+        for (size_t f = 0U; f < feature; ++f) {
+            for (size_t y = 0U; y < y_size; ++y) {
+                const size_t row_base = ((b * feature + f) * y_size + y) * in_row;
+                std::vector<double> vals(out_row);
+                for (size_t i = 0U; i < out_row; ++i) {
+                    const double gate = static_cast<double>(input_data[row_base + i]);
+                    const double up = static_cast<double>(input_data[row_base + out_row + i]);
+                    const double activated = gate / (1.0 + std::exp(-gate));
+                    vals[i] = static_cast<double>(ov::float16(static_cast<float>(up * activated)));
+                }
+                for (size_t g = 0U; g < groups; ++g) {
+                    double amax = 0.003;
+                    for (size_t i = g * group_size; i < (g + 1U) * group_size; ++i) {
+                        amax = std::max(amax, std::fabs(vals[i]));
+                    }
+                    const double ref_scale = amax / 127.0;
+                    const size_t scale_idx = scale_layout.get_linear_offset(coord(b, f, g, y));
+                    EXPECT_NEAR(static_cast<double>(scale_ptr[scale_idx]), ref_scale, ref_scale * 5e-3)
+                        << "b=" << b << " f=" << f << " y=" << y << " g=" << g;
+                    int32_t sum = 0;
+                    for (size_t i = g * group_size; i < (g + 1U) * group_size; ++i) {
+                        int64_t expected = std::lround(vals[i] / ref_scale);
+                        expected = std::min<int64_t>(127, std::max<int64_t>(-127, expected));
+                        const size_t payload_idx = payload_layout.get_linear_offset(coord(b, f, i, y));
+                        if (std::labs(expected - static_cast<int64_t>(payload_ptr[payload_idx])) > 1) {
+                            payload_mismatches++;
+                        }
+                        sum += static_cast<int32_t>(payload_ptr[payload_idx]);
+                    }
+                    const size_t red_idx = red_layout.get_linear_offset(coord(b, f, g, y));
+                    EXPECT_EQ(sum, red_ptr[red_idx]) << "b=" << b << " f=" << f << " y=" << y << " g=" << g;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(payload_mismatches, 0U);
+}
+
+// Buffer fusing can leave padding on the dynamic_quantize outputs before primitive fusing runs, and the
+// fused SwiGLU kernel cannot publish it, so the fusion has to be rejected and the DQ node must stay.
+TEST(swiglu_gpu_test, swiglu_dq_preexisting_dq_padding_unfused) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 4, 512};
+    constexpr size_t out_row = 256U;
+    constexpr size_t group_size = 64U;
+
+    topology topology;
+    topology.add(input_layout("input", layout{in_shape, data_types::f16, format::bfyx}));
+    topology.add(swiglu("swiglu",
+                        input_info("input"),
+                        2,
+                        static_cast<int64_t>(out_row),
+                        ov::op::internal::GLU::GluType::Swish,
+                        0U,
+                        tensor()));
+    topology.add(dynamic_quantize("dq",
+                                  input_info("swiglu"),
+                                  make_sym_i8_dq_attrs(3U, group_size, false),
+                                  3U,
+                                  out_row));
+    topology.add(reorder("out_data",
+                         input_info("dq", 0),
+                         layout{ov::Shape{1, 4, out_row}, data_types::f32, format::bfyx}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto prog = program::build_program(engine, topology, config, false, true);
+    ASSERT_TRUE(prog->has_node("dq"));
+    auto& dq_node = prog->get_node("dq");
+    // Pre-existing padding on the physical singleton X dim of the rank-3 bfyx scale output must block fusion.
+    dq_node.merge_output_padding(padding({0, 0, 0, 1}, {0, 0, 0, 1}), 1);
+    ASSERT_TRUE(static_cast<bool>(dq_node.get_output_layout(false, 1).data_padding));
+
+    program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+    ASSERT_TRUE(prog->has_node("dq"));
+    ASSERT_FALSE(prog->get_node("swiglu").has_fused_primitives());
+}
+
+TEST(swiglu_gpu_test, swiglu_dq_bfzyx_5d) {
+    auto& engine = get_test_engine();
+    const ov::Shape in_shape{1, 2, 2, 2, 256};
+    constexpr size_t rows = 8U;
+    constexpr size_t out_row = 128U;
+    constexpr size_t group_size = 64U;
+    constexpr float clamp_min = -7.0F;
+    constexpr float clamp_max = 7.0F;
+    constexpr float swish_beta = 1.702F;
+    constexpr float up_add_val = 1.0F;
+
+    auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfzyx});
+    const auto input_data = make_deterministic_f16(ov::shape_size(in_shape), 3.0F);
+    set_values(input_mem, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(swiglu("swiglu",
+                        input_info("input"),
+                        4,
+                        2,
+                        ov::op::internal::GLU::GluType::Swish,
+                        0U,
+                        clamp_min,
+                        clamp_max,
+                        swish_beta,
+                        up_add_val,
+                        tensor()));
+    topology.add(dynamic_quantize("dq",
+                                  input_info("swiglu"),
+                                  make_sym_i8_dq_attrs(5U, group_size, true),
+                                  5U,
+                                  out_row));
+    topology.add(reorder("out_data",
+                         input_info("dq", 0),
+                         layout{ov::Shape{1, 2, 2, 2, out_row}, data_types::f32, format::bfzyx}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network net(engine, topology, config);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+    ASSERT_NE(outputs.find("out_data"), outputs.end());
+    outputs.at("out_data").get_memory();
+    net.get_stream().finish();
+
+    ASSERT_FALSE(has_primitive_id(net, "dq"));
+    auto swiglu_inst = net.get_primitive("swiglu");
+    ASSERT_TRUE(swiglu_inst->has_fused_primitives());
+    ASSERT_EQ(swiglu_inst->outputs_memory_count(), 3U);
+
+    cldnn::mem_lock<int8_t, mem_lock_type::read> payload_ptr(swiglu_inst->output_memory_ptr(0), get_test_stream());
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> scale_ptr(swiglu_inst->output_memory_ptr(1), get_test_stream());
+    cldnn::mem_lock<int32_t, mem_lock_type::read> red_ptr(swiglu_inst->output_memory_ptr(2), get_test_stream());
+    verify_swiglu_dq_f16_ref(input_data,
+                             rows,
+                             out_row,
+                             group_size,
+                             2,
+                             0U,
+                             clamp_min,
+                             clamp_max,
+                             swish_beta,
+                             up_add_val,
+                             -1.0F,
+                             payload_ptr.data(),
+                             scale_ptr.data(),
+                             out_row / group_size,
+                             0U,
+                             red_ptr.data());
 }

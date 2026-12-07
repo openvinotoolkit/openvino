@@ -375,6 +375,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/sdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/serialize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/shared_constant.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/swiglu_dynamic_quantize_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/transpose_split_vlsdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/vlsdpa.cpp
