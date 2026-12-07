@@ -829,9 +829,19 @@ bool AutoSchedule::ensure_device_ready(DeviceInformation& device) {
                       device.device_name.c_str());
     }
     m_failure_policy.record_success(device.device_name);
-    LOG_INFO_TAG("[dynamic] device:%s is ready in %lf ms",
-                 device.device_name.c_str(),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count());
+    const auto ready_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count();
+    LOG_INFO_TAG("[dynamic] device:%s is ready in %lf ms", device.device_name.c_str(), ready_ms);
+    // a reload that missed the cache is the freeze the two-model bound accepts, so it is reported where it costs;
+    // devices not reporting ov::loaded_from_cache are left alone
+    if (state == DeviceExecutionContext::State::Released && device.device_name == requested_device_name) {
+        const auto stats = m_compile_service->stats(device.device_name);
+        if (stats && stats->last_loaded_from_cache == false) {
+            LOG_WARNING_TAG("[dynamic] device:%s has no usable cache blob, switching back to it cost %lf ms",
+                            device.device_name.c_str(),
+                            ready_ms);
+        }
+    }
     return true;
 }
 
@@ -866,12 +876,6 @@ void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
         if (get_device_context(instance).try_release()) {
             LOG_INFO_TAG("[dynamic] device:%s is inactive, its compiled model is released",
                          instance.to_string().c_str());
-            // only a released model is recompiled on the way back, and only probed once the
-            // release actually happened, not on every dispatch that merely considers it
-            if (!m_compile_service->has_cache_blob(instance.device, m_dynamic_model)) {
-                LOG_WARNING_TAG("[dynamic] device:%s has no cache blob, switching back to it recompiles the model",
-                                instance.to_string().c_str());
-            }
         }
     }
 }
