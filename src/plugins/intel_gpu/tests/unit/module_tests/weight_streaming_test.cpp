@@ -133,7 +133,7 @@ TEST(weight_streaming_model, streamed_matches_resident) {
     }
 }
 
-#ifdef _WIN32
+#    ifdef _WIN32
 // Units are written to a file and read back for every pass, either through pinned staging into device slots or
 // straight into host slots that the kernels read (the integrated GPU path).
 TEST(weight_streaming_model, streamed_from_file_matches_resident) {
@@ -181,6 +181,23 @@ TEST(weight_streaming_model, streamed_from_file_matches_resident) {
     }
 }
 
+TEST(weight_streaming_model, missing_ssd_dir_is_an_error) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto missing = std::filesystem::temp_directory_path() / "ov_gpu_ws_no_such_directory";
+    std::filesystem::remove_all(missing);
+    auto config = streaming(4 * layer_bytes);
+    config.insert(ov::intel_gpu::weights_streaming_ssd_dir(missing.string()));
+    try {
+        core.compile_model(make_model(), "GPU", config);
+        FAIL() << "compile_model must reject a missing directory";
+    } catch (const ov::Exception& e) {
+        EXPECT_NE(std::string(e.what()).find("GPU_WEIGHTS_STREAMING_SSD_DIR"), std::string::npos) << e.what();
+    }
+}
+
 // With a cache directory the first compile exports the blob and the second one imports it, both streaming from a file.
 TEST(weight_streaming_model, streamed_from_file_with_cache_dir) {
     ov::Core core;
@@ -218,7 +235,7 @@ TEST(weight_streaming_model, streamed_from_file_with_cache_dir) {
         }
     }
 }
-#endif
+#    endif
 
 TEST(weight_streaming_model, export_import_keeps_streaming) {
     ov::Core core;

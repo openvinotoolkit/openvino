@@ -117,8 +117,8 @@ struct state::file_source {
         size_t bytes;
         size_t need;
     };
-    std::vector<std::vector<read_op>> reads;  // per unit
-    std::vector<size_t> sizes;                // bytes of each unit, padded to the sector alignment
+    std::vector<std::vector<read_op>> reads;             // per unit
+    std::vector<size_t> sizes;                           // bytes of each unit, padded to the sector alignment
     std::vector<std::vector<state::segment>> host_tier;  // per unit: pinned host copies, empty when the unit is in the file
     std::vector<memory::ptr> slots;
     std::vector<memory::ptr> staging;  // empty when the reads go straight into the slots
@@ -159,6 +159,13 @@ struct state::file_source {
         }
         if (handle != INVALID_HANDLE_VALUE) {
             CloseHandle(handle);
+        }
+    }
+
+    void fail(const std::string& message) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (error.empty()) {
+            error = message;
         }
     }
 
@@ -204,7 +211,11 @@ struct state::file_source {
             o.OffsetHigh = static_cast<DWORD>(ops[i].offset >> 32);
             o.hEvent = io_events[j.slot][i];
             if (!ReadFile(ops[i].file, dst + ops[i].slot_offset, static_cast<DWORD>(ops[i].bytes), nullptr, &o) && GetLastError() != ERROR_IO_PENDING) {
-                error = "ReadFile error " + std::to_string(GetLastError());
+                fail("ReadFile error " + std::to_string(GetLastError()));
+                for (size_t k = 0; k < i; ++k) {
+                    DWORD ignored = 0;
+                    GetOverlappedResult(ops[k].file, &io[j.slot][k], &ignored, TRUE);
+                }
                 return false;
             }
         }
@@ -219,13 +230,18 @@ struct state::file_source {
             copy_stream->finish();
             return true;
         }
+        // Every read is waited for, so that none is still writing into the slot after an error.
         const auto& ops = reads[j.unit];
+        bool ok = true;
         for (size_t i = 0; i < ops.size(); ++i) {
             DWORD got = 0;
             if (!GetOverlappedResult(ops[i].file, &io[j.slot][i], &got, TRUE) || got < ops[i].need) {
-                error = "read error " + std::to_string(GetLastError());
-                return false;
+                fail("read error " + std::to_string(GetLastError()));
+                ok = false;
             }
+        }
+        if (!ok) {
+            return false;
         }
         if (!staging.empty()) {
             slots[j.slot]->copy_from(*copy_stream, *staging[j.slot], 0, 0, sizes[j.unit], true);
@@ -243,8 +259,8 @@ struct state::file_source {
             o[i].Offset = static_cast<DWORD>(ops[i].offset);
             o[i].OffsetHigh = static_cast<DWORD>(ops[i].offset >> 32);
             o[i].hEvent = events[i];
-            const bool started = ReadFile(ops[i].file, dst + ops[i].slot_offset, static_cast<DWORD>(ops[i].bytes), nullptr, &o[i]) ||
-                                 GetLastError() == ERROR_IO_PENDING;
+            const bool started =
+                ReadFile(ops[i].file, dst + ops[i].slot_offset, static_cast<DWORD>(ops[i].bytes), nullptr, &o[i]) || GetLastError() == ERROR_IO_PENDING;
             OPENVINO_ASSERT(started, "[GPU] Weight streaming read failed: error ", GetLastError());
         }
         for (size_t i = 0; i < ops.size(); ++i) {
@@ -293,8 +309,9 @@ struct state::file_source {
                 }
                 job j = std::move(queue.front());
                 queue.pop_front();
+                const bool healthy = error.empty();
                 lock.unlock();
-                const bool ok = error.empty() && issue(j);
+                const bool ok = healthy && issue(j);
                 lock.lock();
                 if (!ok) {
                     j.ready->set();
@@ -323,9 +340,12 @@ namespace {
 // slot, units worth up to `host_budget` bytes, spread evenly over the order, stay in pinned host memory instead.
 std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const std::string& dir, bool direct, size_t slot_bytes, uint64_t host_budget) {
     constexpr size_t sector = 4096;
+    std::error_code directory_error;
+    OPENVINO_ASSERT(std::filesystem::is_directory(dir, directory_error), "[GPU] GPU_WEIGHTS_STREAMING_SSD_DIR '", dir, "' is not an existing directory");
     auto file = std::make_shared<state::file_source>();
     static std::atomic<unsigned> counter{0};
-    const std::string path = dir + "\\ov_gpu_weight_streaming_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(counter++) + ".bin";
+    const std::string path =
+        (std::filesystem::path(dir) / ("ov_gpu_weight_streaming_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(counter++) + ".bin")).string();
     file->handle = CreateFileA(path.c_str(),
                                GENERIC_READ | GENERIC_WRITE,
                                0,
@@ -409,6 +429,18 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
         position += bytes;
     }
 
+    ULARGE_INTEGER available{};
+    if (GetDiskFreeSpaceExA(dir.c_str(), &available, nullptr, nullptr)) {
+        OPENVINO_ASSERT(available.QuadPart >= position,
+                        "[GPU] Weight streaming needs ",
+                        position,
+                        " bytes in GPU_WEIGHTS_STREAMING_SSD_DIR '",
+                        dir,
+                        "', only ",
+                        available.QuadPart,
+                        " bytes are free");
+    }
+
     // NTFS serializes writes that extend a file, so one writer thread drains the buffers while the next units are
     // gathered. Gathering copies in parallel pieces, which keeps several page faults on the model file in flight.
     constexpr size_t buffers = 3;
@@ -487,6 +519,9 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
             write_cv.wait(lock, [&] {
                 return !busy[b];
             });
+            if (write_error != 0) {
+                break;
+            }
         }
         const auto gather_start = std::chrono::steady_clock::now();
         const size_t bytes = file->sizes[u];
@@ -524,14 +559,23 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     for (auto b : buffer) {
         VirtualFree(b, 0, MEM_RELEASE);
     }
-    OPENVINO_ASSERT(write_error == 0, "[GPU] Weight streaming cannot write ", path, ": error ", write_error);
+    OPENVINO_ASSERT(write_error == 0,
+                    "[GPU] Weight streaming cannot write ",
+                    path,
+                    ": error ",
+                    write_error,
+                    write_error == ERROR_DISK_FULL || write_error == ERROR_HANDLE_DISK_FULL ? " (disk full)" : "");
     s.host_sources.clear();
     if (p.get_config().get_weights_streaming_verbose()) {
         const auto write_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - write_start).count();
-        std::cerr << "[GPU] weight streaming tiers: host_units=" << std::count_if(file->host_tier.begin(), file->host_tier.end(), [](const auto& v) {
-            return !v.empty();
-        }) << " host_bytes=" << host_bytes << " blob_bytes=" << blob_bytes << " file_bytes=" << position << " write_ms=" << static_cast<int64_t>(write_ms)
-                  << " gather_ms=" << static_cast<int64_t>(gather_ms) << std::endl;
+        std::cerr << "[GPU] weight streaming tiers: host_units="
+                  << std::count_if(file->host_tier.begin(),
+                                   file->host_tier.end(),
+                                   [](const auto& v) {
+                                       return !v.empty();
+                                   })
+                  << " host_bytes=" << host_bytes << " blob_bytes=" << blob_bytes << " file_bytes=" << position
+                  << " write_ms=" << static_cast<int64_t>(write_ms) << " gather_ms=" << static_cast<int64_t>(gather_ms) << std::endl;
     }
 
     file->slots = s.slots;
@@ -971,7 +1015,11 @@ void pack_modules(program& p) {
     if (verbose) {
         std::cerr << "[GPU] weight streaming packed: units=" << streaming->units.size() << " streamed_bytes=" << streamed_bytes << " slots=" << slot_count
                   << " slot_bytes=" << slot_bytes << " resident_bytes=" << resident_bytes << " device_bytes=" << device_bytes << " budget=" << budget
-                  << " source=" << (file_dir == nullptr ? "host" : direct ? "file->host slots" : "file->staging->device slots") << std::endl;
+                  << " source="
+                  << (file_dir == nullptr ? "host"
+                      : direct            ? "file->host slots"
+                                          : "file->staging->device slots")
+                  << std::endl;
     }
     OPENVINO_ASSERT(budget == 0 || device_bytes <= budget,
                     "[GPU] Weight streaming needs ",

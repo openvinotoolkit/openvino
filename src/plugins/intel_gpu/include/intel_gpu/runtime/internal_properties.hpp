@@ -165,7 +165,9 @@ static constexpr Property<bool, PropertyMutability::RW> record_replay{"GPU_RECOR
  *   in pinned host memory, read in place by the GPU. Meant for rarely executed sub-models, e.g. a vision encoder.
  * - weights_streaming_ssd_dir: directory on a fast local drive (NVMe SSD) for a temporary file with the streamed weights.
  *   The weights are read from it for every inference instead of being kept in pinned host memory, so neither device nor
- *   host memory holds them. Empty (default) keeps them in pinned host memory. Windows only.
+ *   host memory holds them. Empty (default) keeps them in pinned host memory. Windows only. The directory must exist and
+ *   have room for all streamed weights, otherwise compile_model throws. With ov::cache_dir the exported blob stores the
+ *   streamed weights 4 KiB aligned, and a model loaded from the cache reads them from the blob instead of writing the file.
  * - weights_streaming_host_budget: with weights_streaming_ssd_dir on a discrete GPU, bytes of the streamed weights that
  *   stay in pinned host memory; the rest is read from the file. Ignored on integrated GPUs, where the budget itself is
  *   the memory that holds weights.

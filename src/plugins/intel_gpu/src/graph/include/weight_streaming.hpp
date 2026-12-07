@@ -129,7 +129,7 @@ struct state {
 
     std::vector<unit> units;
     std::map<std::string, size_t> unit_of_constant;   // data node id -> index in units
-    std::map<std::string, size_t> offset_of_constant; // data node id -> offset in its unit
+    std::map<std::string, size_t> offset_of_constant;  // data node id -> offset in its unit
     std::map<std::string, memory::ptr> host_sources;  // data node id -> host memory with the original bytes
     std::vector<memory::ptr> slots;
     std::vector<memory::ptr> views;  // sub-buffers of the slots bound to the data nodes
