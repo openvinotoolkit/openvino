@@ -26,10 +26,6 @@ struct MicroKernelPackage;
 
 namespace kernel_selector {
 
-#ifndef UNUSED
-#define UNUSED(a) (void)a
-#endif
-
 // TODO: current solution until we will have kernel selection time based
 #define KernelsPriority float
 #define FORCE_PRIORITY_1 (0.0000001f)
