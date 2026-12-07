@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-04-58-00-000-47749120466",
+  "timestamp": "2026-12-07T04:58:00Z",
+  "run_id": "47749120466",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47749120466",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "commit_sha": "2cf165666a017690512f663d917a40455e1019ea",
+  "pr_number": "37854",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37854",
+  "author": null,
+  "category": "Network",
+  "title": "Upload OpenVINO developer package artifact fails with CreateArtifact ECONNREFUSED on Windows Build job",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload OpenVINO developer package' (ababushk/upload-artifact) fails with CreateArtifact ECONNREFUSED after the build and the openvino_tests upload succeeded"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Aggregation job exits 1 because Build / Build failed (downstream of the artifact upload failure)"
+    }
+  ],
+  "key_errors": [
+    "2026-12-07T04:53:21.9208092Z Artifact openvino_tests has been successfully uploaded! Final size is 441970155 bytes. Artifact ID is 16030324783",
+    "2026-12-07T04:53:22.1466654Z [VERBOSE] Calling artifact.uploadArtifact with name 'openvino_developer_package', 1 file(s), root 'C:\\actions-runner\\_work\\openvino\\openvino\\openvino_build', options: {\"compressionLevel\":6}\n2026-12-07T04:53:22.1469482Z Root directory input is valid!\n2026-12-07T04:53:24.2163052Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
+  ],
+  "root_cause": "The build itself succeeded and the 'openvino_tests' artifact uploaded fully. The subsequent 'openvino_developer_package' upload failed in the CreateArtifact call to the GitHub Actions artifact service, which was refused at the TCP level (ECONNREFUSED) about 2 seconds after the file search completed. The file to upload (developer_package.zip) was found and the artifact name was valid, so the failure is not in the OpenVINO build or in the uploaded content. This is a transient connectivity failure between the self-hosted Windows runner (AKS) and the Actions artifact service. The commit 2cf1656 only changes intel_gpu sources (5 files), which are unrelated to artifact transport. The overall-status job failure is a downstream aggregation of Build / Build.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run the failed 'Build / Build' job. The upload is expected to succeed on retry if the failure was transient.",
+    "If ECONNREFUSED on CreateArtifact recurs for the Windows self-hosted runner pool, check DNS and outbound HTTPS egress from the AKS Windows runners to the GitHub Actions artifact and results endpoints. Escalate to the CI infrastructure team if it is frequent.",
+    "Consider automatic retries (for example 2-3 attempts with backoff) for upload-artifact steps in job_build_windows.yml, since the same ECONNREFUSED signature has recurred across several jobs."
+  ],
+  "prevention_strategies": "Add retry with backoff around ababushk/upload-artifact steps on self-hosted runners so transient ArtifactService connection errors do not fail the whole build. Track the frequency of this signature in the CI Doctor pattern database and escalate to infrastructure owners if it keeps recurring.",
+  "historical_context": "Pattern b6957c2b9e09de1c ('Failed to CreateArtifact: ECONNREFUSED') was previously recorded once (2026-10-20, run 39398307178). This is its second occurrence. Related ECONNREFUSED pattern 0c33a04c2cbe783c (FinalizeArtifact) and ListArtifacts pattern 1808e665f1f70825 were also seen, all on the Actions artifact service side, which points to intermittent connectivity from self-hosted runners rather than code regressions."
+}

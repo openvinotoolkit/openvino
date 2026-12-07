@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 201,
+  "total": 202,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2026,6 +2026,17 @@
       "category": "Code Issue",
       "signature_hash": "649975162c29f361",
       "commit_sha": "ac39fd73cb78218e1bc437a51704004174ae993e"
+    },
+    {
+      "investigation_id": "2026-12-07-04-58-00-000-47749120466",
+      "run_id": "47749120466",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47749120466",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+      "timestamp": "2026-12-07T04:58:00Z",
+      "title": "Upload OpenVINO developer package artifact fails with CreateArtifact ECONNREFUSED on Windows Build job",
+      "category": "Network",
+      "signature_hash": "b6957c2b9e09de1c",
+      "commit_sha": "2cf165666a017690512f663d917a40455e1019ea"
     }
   ]
 }
