@@ -488,7 +488,7 @@ public:
                 ib.seek_current_ptr(pad);
             }
             if (reference_file) {
-                auto* bytes = reinterpret_cast<const uint8_t*>(ib.get_tensor()) + ib.get_offset();
+                const auto* bytes = reinterpret_cast<const uint8_t*>(ib.get_tensor()) + ib.get_offset();
                 mem = std::make_shared<blob_file_memory>(output_layout, const_cast<uint8_t*>(bytes), ib.get_file(), ib.get_file_offset() + ib.get_offset());
                 ib.seek_current_ptr(data_size);
             } else if (can_use_zero_copy_mode) {

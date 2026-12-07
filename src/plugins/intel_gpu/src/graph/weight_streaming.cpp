@@ -1040,7 +1040,9 @@ memory::ptr state::export_source(const std::string& id, const layout& layout, en
         return nullptr;
     }
     auto mem = engine.allocate_memory(layout, allocation_type::usm_host, false);
-    std::memcpy(mem->buffer_ptr(), file->exported_bytes(unit->second, offset_of_constant.at(id)), mem->size());
+    const auto* src = file->exported_bytes(unit->second, offset_of_constant.at(id));
+    OPENVINO_ASSERT(src != nullptr, "[GPU] Weight streaming: no exported bytes for constant ", id);
+    std::memcpy(mem->buffer_ptr(), src, mem->size());
     return mem;
 }
 
