@@ -5,6 +5,7 @@
 #include "infer_request_utils.hpp"
 
 #include <climits>
+#include <limits>
 
 #include "logging.hpp"
 #include "openvino/core/memory_util.hpp"
@@ -65,13 +66,20 @@ void ov::npuw::util::copy_tensor_elements(const ov::SoPtr<ov::ITensor>& src,
                     src_type,
                     " to ",
                     dst_type);
+    if (src_type == dst_type && src_type.bitwidth() < CHAR_BIT) {
+        const auto is_byte_aligned = [&](size_t elements) {
+            return (elements % CHAR_BIT) * src_type.bitwidth() % CHAR_BIT == 0;
+        };
+        OPENVINO_ASSERT(is_byte_aligned(src_offset) && is_byte_aligned(dst_offset) && is_byte_aligned(count),
+                        "Sub-byte tensor copy requires byte-aligned source offset, destination offset and count");
+    }
     if (count == 0) {
         return;
     }
     if (src_type == dst_type) {
-        std::copy_n(static_cast<const uint8_t*>(src->data()) + src_offset * src_type.size(),
-                    count * src_type.size(),
-                    static_cast<uint8_t*>(dst->data()) + dst_offset * dst_type.size());
+        std::copy_n(static_cast<const uint8_t*>(src->data()) + ov::util::get_memory_size(src_type, src_offset),
+                    ov::util::get_memory_size(src_type, count),
+                    static_cast<uint8_t*>(dst->data()) + ov::util::get_memory_size(dst_type, dst_offset));
     } else {
         OPENVINO_ASSERT(src->is_continuous() && dst->is_continuous(), "Staging conversion requires continuous tensors");
         const auto* src_data = src->data<float>() + src_offset;
@@ -370,6 +378,10 @@ void ov::npuw::util::copy_per_layer_inputs_chunk_to_right(const ov::SoPtr<ov::IT
                     ", dst=",
                     dst_per_token_elements);
 
+    OPENVINO_ASSERT(chunk_tokens <= std::numeric_limits<size_t>::max() / src_per_token_elements,
+                    "per_layer_inputs chunk element count overflows size_t");
+    OPENVINO_ASSERT(src_offset_tokens <= std::numeric_limits<size_t>::max() / src_per_token_elements,
+                    "per_layer_inputs source element offset overflows size_t");
     const size_t chunk_elements = static_cast<size_t>(chunk_tokens) * src_per_token_elements;
     const size_t offset_elements = static_cast<size_t>(src_offset_tokens) * src_per_token_elements;
     copy_tensor_elements(src, dst, offset_elements, dst_elements - chunk_elements, chunk_elements);

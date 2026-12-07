@@ -258,6 +258,47 @@ TEST(PerLayerInputsCopyTest, EqualTypesCopyBytesWithoutConversion) {
     }
 }
 
+TEST(PerLayerInputsCopyTest, PackedU4ChunkCopiesRightAlignedWithoutChangingGuards) {
+    constexpr size_t guard_bytes = 64;
+    constexpr size_t src_bytes = 24;
+    constexpr size_t dst_bytes = 32;
+    constexpr uint8_t sentinel = 0x7b;
+    std::vector<uint8_t> src_buffer(guard_bytes + src_bytes + guard_bytes, sentinel);
+    std::vector<uint8_t> dst_buffer(guard_bytes + dst_bytes + guard_bytes, sentinel);
+    for (size_t i = 0; i < src_bytes; ++i) {
+        src_buffer[guard_bytes + i] = static_cast<uint8_t>(0x10 + i);
+    }
+    const auto original_src = src_buffer;
+    auto expected_dst = dst_buffer;
+    std::copy_n(src_buffer.data() + guard_bytes + 8, 8, expected_dst.data() + guard_bytes + 24);
+    auto src = ov::get_tensor_impl(ov::Tensor(ov::element::u4, {1, 6, 2, 4}, src_buffer.data() + guard_bytes));
+    auto dst = ov::get_tensor_impl(ov::Tensor(ov::element::u4, {1, 8, 2, 4}, dst_buffer.data() + guard_bytes));
+
+    ASSERT_NO_THROW(ov::npuw::util::copy_per_layer_inputs_chunk_to_right(src, dst, 2, 2));
+
+    EXPECT_EQ(dst_buffer, expected_dst);
+    EXPECT_EQ(src_buffer, original_src);
+}
+
+TEST(PerLayerInputsCopyTest, PackedU4ChunkRejectsMisalignedElementRanges) {
+    struct Case {
+        size_t dst_seq_len;
+        uint32_t src_offset;
+        uint32_t chunk_tokens;
+    };
+    for (const auto& test : {Case{8, 1, 2}, Case{7, 0, 2}, Case{8, 0, 1}}) {
+        SCOPED_TRACE(test.dst_seq_len);
+        SCOPED_TRACE(test.src_offset);
+        SCOPED_TRACE(test.chunk_tokens);
+        std::array<uint8_t, 64> src_buffer{};
+        std::array<uint8_t, 64> dst_buffer{};
+        auto src = ov::get_tensor_impl(ov::Tensor(ov::element::u4, {1, 6, 1, 3}, src_buffer.data()));
+        auto dst = ov::get_tensor_impl(ov::Tensor(ov::element::u4, {1, test.dst_seq_len, 1, 3}, dst_buffer.data()));
+        EXPECT_THROW(ov::npuw::util::copy_per_layer_inputs_chunk_to_right(src, dst, test.src_offset, test.chunk_tokens),
+                     ov::Exception);
+    }
+}
+
 TEST(PerLayerInputsCopyTest, UnsupportedTypePairsThrow) {
     auto f32 = make_per_layer_tensor(3, 2, 4);
     auto f16 = ov::get_tensor_impl(ov::Tensor(ov::element::f16, ov::Shape{1, 5, 2, 4}));

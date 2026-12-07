@@ -524,6 +524,42 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsKeepPublicPortsF32) {
     }
 }
 
+TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsConvertNamesAreStableAcrossCompiles) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const auto model = ov::test::npuw::build_per_layer_inputs_probe_model(cfg);
+    std::array<std::vector<std::string>, 2> names_by_compile;
+    for (auto& names : names_by_compile) {
+        RecordingFactory recorder;
+        auto compiled =
+            create_compiled_model(model, {{"NPUW_F16IC", "YES"}, {"NPUW_ONLINE_PIPELINE", "REP"}}, recorder);
+        for (const auto* call : {&require_call(recorder, "_prefill"), &require_call_containing(recorder, "_kv")}) {
+            SCOPED_TRACE(call->friendly_name);
+            for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+                SCOPED_TRACE(name);
+                const auto input = call->model->input(name);
+                ASSERT_EQ(input.get_element_type(), ov::element::f16);
+                const auto targets = input.get_target_inputs();
+                ASSERT_EQ(targets.size(), 1u);
+                const auto* convert = ov::as_type<ov::op::v0::Convert>(targets.begin()->get_node());
+                ASSERT_NE(convert, nullptr);
+                EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+                const std::string expected_name = std::string(name) + "/f16_to_f32";
+                EXPECT_EQ(convert->get_friendly_name(), expected_name);
+                const auto ops = call->model->get_ops();
+                EXPECT_EQ(std::count_if(ops.begin(),
+                                        ops.end(),
+                                        [&](const auto& op) {
+                                            return op->get_friendly_name() == expected_name;
+                                        }),
+                          1);
+                names.push_back(convert->get_friendly_name());
+            }
+        }
+    }
+    EXPECT_EQ(names_by_compile[0], names_by_compile[1]);
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsRespectDisabledF16ICAndPipelineNone) {
     auto cfg = ov::test::npuw::make_test_model_config();
     cfg.use_inputs_embeds = true;

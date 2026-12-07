@@ -278,7 +278,7 @@ void convert_embedding_inputs_to_f16(std::shared_ptr<ov::Model>& model,
     }
 
     ov::preprocess::PrePostProcessor ppp(model);
-    bool changed = false;
+    std::vector<std::string> converted_inputs;
     for (const auto* name : {ov::npuw::LLMInferRequest::layer_names::inputs_embeds,
                              ov::npuw::LLMInferRequest::layer_names::per_layer_inputs}) {
         const auto input = ov::npuw::util::find_port_by_name(std::as_const(*model).inputs(), name);
@@ -290,11 +290,18 @@ void convert_embedding_inputs_to_f16(std::shared_ptr<ov::Model>& model,
             continue;
         }
         ppp.input(name).tensor().set_element_type(ov::element::f16);
-        changed = true;
+        converted_inputs.emplace_back(name);
         LOG_INFO("Using f16 for " << stage << " input " << name);
     }
-    if (changed) {
+    if (!converted_inputs.empty()) {
         model = ppp.build();
+        for (const auto& name : converted_inputs) {
+            for (const auto& target : model->input(name).get_target_inputs()) {
+                if (auto* convert = ov::as_type<ov::op::v0::Convert>(target.get_node())) {
+                    convert->set_friendly_name(name + "/f16_to_f32");
+                }
+            }
+        }
     }
 }
 
