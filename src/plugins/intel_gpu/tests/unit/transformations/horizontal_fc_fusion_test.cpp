@@ -88,7 +88,7 @@ TEST_P(FullyConnectedHorizontalFusionGGUFFormats, FusesOnlySupportedFormatsAndPr
     ov::pass::Manager manager;
     manager.register_pass<FullyConnectedHorizontalFusion>();
     manager.run_passes(model);
-    if (type != ov::element::gguf_q4_1 && type != ov::element::gguf_q4_k) {
+    if (type != ov::element::gguf_q4_k) {
         for (size_t index = 0; index < results.size(); ++index) {
             EXPECT_EQ(results[index]->input_value(0), original_outputs[index]);
         }
@@ -163,7 +163,7 @@ TEST(FullyConnectedHorizontalFusionGGUF, RejectsUnsupportedPatternsWithoutChangi
                 const bool special = index + 1 == count;
                 const auto type = scenario == "other_q4_0" ? ov::element::gguf_q4_0
                                 : scenario == "mixed_k" ? (special ? ov::element::gguf_q6_k : ov::element::gguf_q4_k)
-                                : special && scenario == "mixed_type" ? ov::element::gguf_q4_k : ov::element::gguf_q4_1;
+                                : special && scenario == "mixed_type" ? ov::element::gguf_q4_1 : ov::element::gguf_q4_k;
                 const size_t columns = special && scenario == "different_k" ? 256 : 512;
                 std::shared_ptr<ov::Node> weight = std::make_shared<ov::op::v0::Constant>(type, ov::Shape{64, columns});
                 if (special && scenario == "parameter_weight") {

@@ -62,7 +62,7 @@ inline int gguf_shuffle_choose_ksplit(size_t N, size_t K) {
 }
 
 // =================================================================================================
-// Q4_K / Q5_K / Q6_K / Q4_0 / Q4_1 / Q8_0 weight-shuffle GEMV generator.
+// Q4_K / Q5_K / Q6_K / Q8_0 weight-shuffle GEMV generator.
 // Targets fc_gguf_gemv_opt.cl; the format section is selected by the GG_FMT_* define.
 // Reads the SG-transposed plane-separated weight with intel_sub_group_block_read.
 // Activation is f16 (INPUT0). Explicit-args; static K, N + output dtype baked in.

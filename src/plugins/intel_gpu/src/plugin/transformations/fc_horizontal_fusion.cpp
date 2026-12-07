@@ -102,7 +102,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         }
         const auto weight_type = fc->get_input_element_type(1);
         const bool gguf_qkv = weight_type.is_gguf_block();
-        if (gguf_qkv && weight_type != ov::element::gguf_q4_1 && weight_type != ov::element::gguf_q4_k) {
+        if (gguf_qkv && weight_type != ov::element::gguf_q4_k) {
             return false;
         }
         size_t user_fc_count = 0;

@@ -215,7 +215,7 @@ GgufTranscodeTarget transcode_target(element::Type_t t, size_t N) {
 // SG weight-shuffle format classification (shared by the transcode generator, the shuffle GEMV
 // generators and the impl gate). Two families take the shuffle layout:
 //   * K-block formats (Q4_K / Q5_K / Q6_K): native 256-elem block == one SG super-block.
-//   * Small-block formats (Q4_0 / Q4_1 / Q8_0): native 32-elem block; EIGHT are grouped into one
+//   * Q8_0: native 32-elem block; EIGHT are grouped into one
 //     256-elem super-block so they reuse the same OPG=16 sub-group-block-read machinery.
 bool gguf_is_small_shuffle_format(element::Type_t t) {
     return t == element::Type_t::gguf_q8_0;
@@ -546,7 +546,7 @@ protected:
         // GGUF_SHUFFLE=1 enables coalesced reads of the shuffled layout; TRANSCODE_TO_F16=0 so the
         // decoded blk_vals go through asymmetric (Q4_K: u4) or symmetric (Q5_K/Q6_K: s8) requant.
         const bool shuffled = params.typed_desc<fully_connected>()->gguf_weights_shuffled;
-        // Small-block formats (Q4_0/Q4_1/Q8_0) shuffle 8 native 32-elem blocks into one 256-elem
+        // Q8_0 shuffles 8 native 32-elem blocks into one 256-elem
         // super-block, so the transcode work-item owns a 256-elem super-block (GGUF_BLOCK_ELEM=256,
         // GGUF_BLOCK_BYTES = 8 * native bytes). K-block formats keep their native 256-elem block.
         const bool small_shuffle = shuffled && gguf_is_small_shuffle_format(in1.data_type);
@@ -850,7 +850,7 @@ private:
 // -------------------------------------------------------------------------------------------------
 std::string gguf_gemm_common_blocker(const RuntimeParams& params, bool shuffled_family, size_t align) {
     if (!shuffled_family) {
-        return "weight is not a shuffled Q4_0/Q4_1/Q4_K/Q5_K/Q6_K/Q8_0 tensor (OV_GPU_GGUF_SHUFFLE=0, N%16 / K%256 misaligned, or no GEMM kernel for the "
+        return "weight is not an eligible shuffled Q4_K/Q5_K/Q6_K/Q8_0 tensor (OV_GPU_GGUF_SHUFFLE=0, N%16 / K%256 misaligned, or no GEMM kernel for the "
                "format)";
     }
     const auto& dev = params.get_device_info();
@@ -930,7 +930,7 @@ public:
     Stage::Ptr q4k_sg_stage = make_stage<FCGGUFQ4kSgGenerator>();
     Stage::Ptr q5k_sg_stage = make_stage<FCGGUFQ5kSgGenerator>();
     Stage::Ptr q6k_sg_stage = make_stage<FCGGUFQ6kSgGenerator>();
-    // Small-block (Q4_0 / Q4_1 / Q8_0) weight-shuffle decode stages.
+    // Small-block weight-shuffle decode stages.
     Stage::Ptr q8_0_sg_stage = make_stage<FCGGUFQ80SgGenerator>();
     // Prefill GEMM stages, indexed by gguf_gemm_fmt_index(): OCL dpas GEMM (default) ...
     std::array<Stage::Ptr, GGUF_GEMM_FORMATS> gemm_stages = {make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[0], kOclGemmFormatDefines[0]),
@@ -958,7 +958,7 @@ public:
     bool m_q4k_shuffle = false;
     bool m_q5k_shuffle = false;
     bool m_q6k_shuffle = false;
-    // Small-block (Q4_0 / Q4_1 / Q8_0) weight-shuffle decode path (same gate as the K-block formats):
+    // Q8_0 is the only small-block shuffle format selected for new graphs.
     // decode uses the coalesced SG GEMV, prefill uses the shuffle-aware transcode + f16 matmul.
     bool m_q4_0_shuffle = false;
     bool m_q4_1_shuffle = false;
@@ -1203,7 +1203,7 @@ public:
                                params.desc->id,
                                "' does not match the output layout, so the prefill GEMM cannot be used.");
             }
-            // Decode: Q4_K/Q5_K/Q6_K and small-block Q4_0/Q4_1/Q8_0 shuffle nodes run the coalesced
+            // Decode: Q4_K/Q5_K/Q6_K and Q8_0 shuffle nodes run the coalesced
             // sub-group-block-read GEMV.
             if (m_q4k_shuffle || m_q5k_shuffle || m_q6k_shuffle || m_q4_0_shuffle || m_q4_1_shuffle || m_q8_0_shuffle) {
                 return execute_shuffle_gemv(events, instance, M);
@@ -1477,7 +1477,7 @@ private:
         const int N = static_cast<int>(shape_w[0]);
         const int K = static_cast<int>(shape_w[1]);
         const auto et = static_cast<element::Type_t>(in1.data_type);
-        // Small-block (Q4_0/Q4_1/Q8_0) shuffle nodes transcode one 256-elem SG super-block per work-item
+        // Small-block shuffle nodes transcode one 256-elem SG super-block per work-item
         // (block_elem 256), matching the shuffle-aware decode in fc_gguf_transcode.cl; every other node
         // uses its native block granularity.
         const bool small_shuffle = (m_q4_0_shuffle || m_q4_1_shuffle || m_q8_0_shuffle);

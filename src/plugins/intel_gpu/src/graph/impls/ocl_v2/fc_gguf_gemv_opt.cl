@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// GGUF weight-shuffle GEMV (decode / small M) for Q4_0, Q4_1, Q4_K, Q5_K, Q6_K and Q8_0.
+// GGUF weight-shuffle GEMV (decode / small M) for Q4_K, Q5_K, Q6_K and Q8_0.
 //
 // One source for all six formats: the host defines exactly one GG_FMT_* macro per kernel and gives each
 // format its own entry point (fc_gguf_<fmt>_sg). Every format reads the SG-transposed, plane-separated weight

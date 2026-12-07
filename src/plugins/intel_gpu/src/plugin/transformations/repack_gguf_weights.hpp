@@ -8,10 +8,10 @@
 
 namespace ov::intel_gpu {
 
-/// @brief Compile-time "weight shuffle" repack of Q4_K / Q5_K / Q6_K and small-block Q4_0 / Q4_1 /
-/// Q8_0 GGUF FullyConnected weights into the SG-transposed layout consumed by the sub-group-block-read
+/// @brief Compile-time "weight shuffle" repack of Q4_K / Q5_K / Q6_K and small-block Q8_0
+/// GGUF FullyConnected weights into the SG-transposed layout consumed by the sub-group-block-read
 /// GEMV kernels (fc_gguf_gemv_opt.cl) and the shuffle-aware prefill transcode (fc_gguf_transcode.cl).
-/// Small-block formats (native 32-elem block) are grouped 8-to-a 256-elem super-block first.
+/// Q8_0 blocks (32 elements) are grouped 8-to-a 256-elem super-block first.
 ///
 /// The repack is a two-step, value-preserving reorder of the weight Constant (no dequant):
 ///   1) shuffle: re-encode each native GGUF block into the plane-separated row-major layout
@@ -29,7 +29,7 @@ namespace ov::intel_gpu {
 /// raw buffer after completion. The default CPU mode remains available as a byte-exact oracle.
 /// Prefill and decode share the uploaded shuffled weight without a first-token repack.
 ///
-/// Gated on: weight is a shuffle-eligible GGUF format (Q4_K/Q5_K/Q6_K or Q4_0/Q4_1/Q8_0) AND
+/// Gated on: weight is a shuffle-eligible GGUF format (Q4_K/Q5_K/Q6_K/Q8_0) AND
 /// N % 16 == 0 (SG grouping) AND K % 256 == 0. The same formula on the same (dtype, N, K) keeps the
 /// transform and FCGGUFOptImpl in lockstep.
 bool gguf_weight_shuffle_enabled();

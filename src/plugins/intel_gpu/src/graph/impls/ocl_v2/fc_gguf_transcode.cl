@@ -283,7 +283,7 @@ inline void FUNC(tq_decode_shuffle_q6k)(const __private uchar* pql, const __priv
 }
 #endif
 
-// ---- SG-shuffle small-block (Q4_0 / Q4_1 / Q8_0) super-block decoders. EIGHT native 32-weight
+// ---- SG-shuffle small-block super-block decoders (only Q8_0 is selected for new graphs). EIGHT native 32-weight
 //      blocks are grouped into one 256-weight super-block; the shuffle scatter (RepackGGUFWeightsShuffle)
 //      is byte-identical to the sibling GEMV kernels (fc_gguf_gemv_opt.cl: Q4_0 / Q4_1 / Q8_0). pd/pm are SoA
 //      fp16 per-lane fields; pqs is chunk-interleaved (128 B for 4-bit, 256 B for 8-bit). ----

@@ -120,8 +120,8 @@ The type columns describe extracted tensors; their decompression or Convert outp
 | Q8_K | 256 | 292 | `i8` | `f32` | — | `256 + 4` = 260 | -11.0% |
 | MXFP4 | 32 | 17 | `f4e2m1` | `f8e8m0` | — | `16 + 1` = 17 | 0% |
 
-Ordinary native Q4_1/Q4_K matrix weights use integer zero points by default.
-Ordinary native Q5_K matrix weights use symmetric i8 by default, with one F16 scale per 32 weights
+In the compatibility conversion, ordinary Q4_1/Q4_K matrix weights use integer zero points by default.
+Ordinary Q5_K matrix weights convert to symmetric i8 by default, with one F16 scale per 32 weights
 and no zero point. Source values are decoded and requantized using the group maximum
 absolute value; this adds rounding error and changes the grid from the former asymmetric u8
 representation. Conversion uses a 256-value scratch buffer per source block. The converted
@@ -153,8 +153,15 @@ CPU converts the weights on its private compile model. Intel GPU keeps native bl
 on a supported OpenCL device when every weight use is eligible. The native weight types are
 Q4_K, Q5_K, Q6_K and Q8_0. A full column permutation on a matrix input can be represented by
 the inverse permutation on the activation. Partial or repeated column selections, unsupported
-consumers or other formats require compatibility conversion for the whole model. Neither route
-changes the model held by the caller.
+consumers or formats with a compatibility representation outside the native set require conversion
+for the whole model. Q4_0 and Q4_1 use this common conversion; they do not have a native GPU
+execution path. IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S have no compatibility representation and are
+rejected by the default frontend loader. Neither compilation route changes the model held by the caller.
+
+### Historical internal loader experiments
+
+The following notes describe the earlier raw loader experiments, not the public frontend or
+the current GPU support matrix. The internal `preserve_*` fields are not public load options.
 
 The internal `GGUFLoadOptions` fields select raw formats independently and default
 to false; the existing `GGUFLoadOptions{true}` still selects only Q4_K. A preserved tensor

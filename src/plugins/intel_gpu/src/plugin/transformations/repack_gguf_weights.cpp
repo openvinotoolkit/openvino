@@ -232,9 +232,8 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
         if (!gguf_weight_shuffle_enabled()) {
             return false;
         }
-        // Weight is input(1). Q4_K, Q5_K, Q6_K (native 256-elem block) and the small-block formats
-        // Q4_0, Q4_1, Q8_0 (native 32-elem block, grouped 8-to-a 256-elem super-block) get the shuffle
-        // layout; every other format keeps its native block layout (read by the native float-decode GEMV).
+        // Weight is input(1). Shuffle Q4_K, Q5_K, Q6_K (256-element blocks) and Q8_0
+        // (eight 32-element blocks per super-block).
         const auto w_out = fc->input_value(1);
         const auto et = w_out.get_element_type();
         const bool is_q4k = (et == ov::element::gguf_q4_k);

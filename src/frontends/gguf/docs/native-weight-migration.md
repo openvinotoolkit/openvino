@@ -1,5 +1,8 @@
 # GGUF native weights: whole-model conversion plan
 
+Implementation checkpoints below are historical. For current support, see
+[file loading and device selection](quantization.md#file-loading-and-device-selection).
+
 Base: `51d49ad1685aad2930ff55a2fb4eed2ac403c674`. Reference only: local branch
 `archive/gguf-native-before-redesign-20261202`, checkpoint `137e2a6267`.
 Do not merge the archive or use its generated binaries as the baseline.
@@ -66,8 +69,10 @@ CPU: apply the complete legacy conversion once, before normal plugin passes.
 GPU: inspect all raw uses before mutating anything. Keep the whole model native
 only for eligible OCL uses of Q4_K, Q5_K, Q6_K and Q8_0. Check runtime, consumer,
 rank, layout and device constraints, not just dtype. Otherwise apply the same
-whole-model conversion as CPU. Do not convert plain weights, mix policies per
-tensor, or mutate the caller's model. Remove the public switch only after parity.
+whole-model conversion as CPU before kernel selection. All other supported
+quantized file types follow that same conversion path by default; there is no
+per-format GPU fallback. Do not convert plain weights, mix policies per tensor,
+or mutate the caller's model. Remove the public switch only after parity.
 
 Gate: a supported-only model takes native OCL; one unsupported format or one
 unsupported use of a supported format forces complete conversion. Check no raw
@@ -107,11 +112,11 @@ current file path: 204/204 full-vocabulary rows identical.
 
 Remove extra native OCL formats and GGUF-specific CM kernels/registrations in
 separate changes after routing is correct. Use the archive for the four-format
-dispatch, upload-shuffle IDs, Q4 fallback tests and actual kernel observations;
+dispatch, upload-shuffle IDs, conversion regression tests and actual kernel observations;
 do not remove a compatible file format or unrelated CM kernels.
 
-Compare fallback to the old file frontend (not the old native kernel): Q4_1
-affine rounding, Q5_K head vs ordinary matrix, Q8_1 F32 multiplication, Q8_K
+Compare the common conversion path to the old file frontend (not the old native
+kernel): affine rounding, Q5_K head vs ordinary matrix, Q8_1 F32 multiplication, Q8_K
 F32 scales, affine zero-scale/nonzero-offset, packed ternary Gather and shared
 zero points, negative indices and expert weight port only. Do not infer the
 supplied-reader policy from a file weight name. Run the existing 9B frozen
