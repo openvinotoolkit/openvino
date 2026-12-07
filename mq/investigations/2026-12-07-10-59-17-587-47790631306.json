@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-10-59-17-587-47790631306",
+  "timestamp": "2026-12-07T10:59:17.587Z",
+  "run_id": "47790631306",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47790631306",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40663",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40663",
+  "author": "sungeunk",
+  "category": "Infrastructure",
+  "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model): TF Hub could not finalize the MobileNetV2 feature-vector cache entry."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate check propagated the failed NPU job; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "UnknownError: Failed to rename: [temporary directory in tfhub_modules] to: [final cache directory] : Access is denied.",
+    "; Input/output error",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 220.66s (0:03:40) ="
+  ],
+  "root_cause": "Attempt 1 failed while TestTFHubConvertModel.test_convert_model_precommit loaded imagenet/mobilenet_v2_100_224/feature_vector via hub.load (install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py:72; caller models_hub_common\\test_convert_model.py:118). TensorFlow Hub 0.16.1 resolver.py:433 called gfile.Rename to publish an extracted temporary directory to its final cache path; Windows denied that operation before OpenVINO conversion or NPU compilation. A temporary open handle or conflicting cache access is plausible; the logs cannot distinguish it from a persistent per-path permissions or filesystem issue. Other model conversions and the read_model step passed. The merge-group diff consists of five Intel GPU quantization files and does not touch this path.",
+  "reproduction_steps": "Not reliably reproducible on demand. On an equivalent Windows test install with Python 3.11.9, TensorFlow 2.20.0, TensorFlow Hub 0.16.1, the job PYTHONPATH, TEST_DEVICE=NPU and NPU_PLATFORM=4000, run python -m pytest install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py -m precommit -k \"TestTFHubConvertModel and mobilenet_v2_100_224\" -v -s. Compare the default cache with a fresh job-private, writable TFHUB_CACHE_DIR.",
+  "recommended_actions": [
+    "Request gated remediation for this attempt; a fresh job can clear a temporary cache conflict without changing the GPU PR.",
+    "If it repeats, set TFHUB_CACHE_DIR to a fresh writable per-job path for the Windows NPU TensorFlow Hub step and compare results.",
+    "If it still reproduces with an isolated cache, have CI owners distinguish an open-handle conflict from persistent permissions on the cache destination before adding a targeted retry."
+  ],
+  "prevention_strategies": "Keep Windows TF Hub caches job-private. Log model resolution and cache promotion separately from OpenVINO conversion and NPU compilation.",
+  "historical_context": "The same MobileNetV2 TF Hub rename error was recorded on December 1 for PR #40519 (https://github.com/openvinotoolkit/openvino/actions/runs/46734932069); no successful rerun of that prior workflow is recorded. Repository issue search for the exact symptom found no match."
+}
