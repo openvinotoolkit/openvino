@@ -14,6 +14,7 @@
 #include "low_precision/lpt_itt.hpp"
 #include "low_precision/network_helper.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/shape_util.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/abs.hpp"
@@ -66,11 +67,18 @@ public:
         : m_scale_divisor(scale_divisor),
           m_fq(fq.get()) {}
 
-    void adjust() {
+    // Returns true when all propagated paths reach scale-invariant nodes, i.e. when the activation
+    // magnitude can be changed without affecting the inference result. The scaling is applied only
+    // when `apply_scaling` is true (f16 inference); the analysis is always performed.
+    bool adjust(bool apply_scaling = true) {
         propagate_backward(m_fq);
         propagate_forward(m_fq);
 
-        if (scale_adjustment_possible()) {
+        if (!scale_adjustment_possible()) {
+            return false;
+        }
+
+        if (apply_scaling) {
             for (auto& input : m_pending_adjustments) {
                 auto original_const = input.get_source_output();
                 auto divisor_const =
@@ -81,6 +89,7 @@ public:
                 input.replace_source_output(new_const);
             }
         }
+        return true;
     }
 
 private:
@@ -103,8 +112,8 @@ private:
         if (is_forward && is_scale_invariant(n)) {
             return;
         }
-        // Note: the set of supported nodes is intentionally limited to avoid overcomplicating the adjuster logic and make it safer.
-        // The current set is enough for covering all existing models which require scale adjustment.
+        // Note: the set of supported nodes is intentionally limited to avoid overcomplicating the adjuster logic and
+        // make it safer. The current set is enough for covering all existing models which require scale adjustment.
         if (!ov::is_type_any_of<ov::op::v1::Add,
                                 ov::op::v0::Constant,
                                 ov::op::v0::Convert,
@@ -198,8 +207,11 @@ private:
 };
 }  // namespace
 
-// Strips FakeQuantize operations with specified levels by replacing them with Clamp operations.
-// FakeQuantize which can't be removed without losing a model output name is replaced with Identity.
+// Strips FakeQuantize operations with the specified levels.
+// When every path from the FakeQuantize reaches a scale-invariant node, the FakeQuantize is removed
+// completely (the activation magnitude is adjusted instead). Otherwise it is replaced with a Clamp
+// that preserves its saturation. FakeQuantize which can't be removed without losing a model output
+// name is replaced with Identity.
 class FQStrippingTransformation : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("low_precision::FQStrippingTransformation");
@@ -292,18 +304,41 @@ bool FQStrippingTransformation::run_on_model(const std::shared_ptr<ov::Model>& f
         const auto max_dq_scale = *std::max_element(dq_scale_values.begin(), dq_scale_values.end());
         constexpr auto threshold = 1.0f;
 
-        if (need_weights_adjustment && max_dq_scale > threshold) {
-            constexpr auto ratio = 10.0f;
-            ScaleAdjuster adjuster(max_dq_scale * ratio, fq);
-            adjuster.adjust();
+        constexpr auto ratio = 10.0f;
+        const bool need_scaling = need_weights_adjustment && max_dq_scale > threshold;
+        ScaleAdjuster adjuster(max_dq_scale * ratio, fq);
+        if (adjuster.adjust(need_scaling)) {
+            // Every path from the stripped FQ leads to a scale-invariant node, so the activation
+            // magnitude can be adjusted instead of clamped: remove the FQ completely.
+            if (!replace_output_update_name(fq->output(0), fq->input_value(0))) {
+                const auto identity = std::make_shared<ov::op::v16::Identity>(fq->input_value(0));
+                OPENVINO_ASSERT(replace_output_update_name(fq->output(0), identity), "FQ stripping failed");
+            }
+            model_changed = true;
+            continue;
         }
 
-        // If FQ input can't take the model output name (e.g. Parameter, multi-output node or another
-        // model output), replace FQ with Identity, so the output keeps its name
-        if (!replace_output_update_name(fq->output(0), fq->input_value(0))) {
-            const auto identity = std::make_shared<ov::op::v16::Identity>(fq->input_value(0));
-            OPENVINO_ASSERT(replace_output_update_name(fq->output(0), identity), "FQ stripping failed");
+        // Otherwise the FQ range is a real value constraint which must be kept: replace the FQ with
+        // a Clamp over its input range. For 16-bit QDQ with zero point 0 the saturation at 0 is the
+        // ReLU folded into QuantizeLinear, so dropping it changes the model semantics, not just
+        // the numerical precision.
+        const auto input_low = ov::util::get_constant_from_source(fq->input_value(1));
+        const auto input_high = ov::util::get_constant_from_source(fq->input_value(2));
+        if (!input_low || !input_high) {
+            continue;
         }
+        if (ov::shape_size(input_low->get_shape()) != 1 || ov::shape_size(input_high->get_shape()) != 1) {
+            // Clamp only supports scalar bounds: keep per-channel FakeQuantize as is.
+            continue;
+        }
+        const auto low = input_low->cast_vector<double>()[0];
+        const auto high = input_high->cast_vector<double>()[0];
+        if (low > high) {
+            continue;
+        }
+        const auto clamp = std::make_shared<ov::op::v0::Clamp>(fq->input_value(0), low, high);
+        ov::copy_runtime_info(fq, clamp);
+        OPENVINO_ASSERT(replace_output_update_name(fq->output(0), clamp->output(0)), "FQ stripping failed");
         model_changed = true;
     }
 
