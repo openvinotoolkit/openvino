@@ -9,6 +9,9 @@ from openvino import Core, save_model
 from openvino.op import _MultiHeadLatentAttentionExtension
 
 onnx = pytest.importorskip("onnx")
+# A stray `onnx` directory on sys.path imports as a namespace package without the real API.
+if not hasattr(onnx, "TensorProto"):
+    pytest.skip("onnx package is not installed", allow_module_level=True)
 
 
 def make_mla_onnx(path):
