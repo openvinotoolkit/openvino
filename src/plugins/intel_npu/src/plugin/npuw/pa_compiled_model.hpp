@@ -33,8 +33,7 @@ public:
                     const ov::AnyMap& properties);
 
     // The model the variants are reshaped from, made once: a clone in the
-    // layout of PAVariantLayout, its bf16 weights converted to f16. None for a
-    // model the pass does not take.
+    // layout of PAVariantLayout, its bf16 weights converted to f16.
     static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
 
     // The part of the model behind the pick of the sampled rows, the LM head,

@@ -267,8 +267,8 @@ TEST(PAVariantModel, MakesThePABlocksAlike) {
     }
 }
 
-// A model whose PA ops are read otherwise gets no variants: it runs 1:1.
-TEST(PAVariantModel, LeavesAModelWithOtherPAReadersAlone) {
+// A model whose PA ops are read otherwise is not one the variants can be made from.
+TEST(PAVariantModel, RefusesAModelWithOtherPAReaders) {
     const auto pa_model = make_pipeline_pa_model();
     for (const auto& node : pa_model->get_ordered_ops()) {
         if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
@@ -280,7 +280,16 @@ TEST(PAVariantModel, LeavesAModelWithOtherPAReadersAlone) {
             break;
         }
     }
-    EXPECT_EQ(PACompiledModel::prepare_variant_model(pa_model), nullptr);
+    EXPECT_THROW(PACompiledModel::prepare_variant_model(pa_model), ov::Exception);
+}
+
+// Nor is a model whose tokens are not in the batch position, [tokens, 1].
+TEST(PAVariantModel, RefusesTokensUnsqueezedFirst) {
+    const auto pa_model = make_pipeline_pa_model();
+    for (const auto& unsqueeze : pa_model->input("input_ids").get_target_inputs()) {
+        unsqueeze.get_node()->input(1).replace_source_output(ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
+    }
+    EXPECT_THROW(PACompiledModel::prepare_variant_model(pa_model), ov::Exception);
 }
 
 // The variants share one weights bank, which identifies a weight by the memory

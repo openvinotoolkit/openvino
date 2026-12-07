@@ -208,9 +208,8 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
             continue;
         }
         const auto& queries = node->get_input_partial_shape(0);
-        if (queries.is_dynamic() || queries[0] != static_cast<int64_t>(chunk_size)) {
-            return nullptr;  // The layers do not keep the token count
-        }
+        OPENVINO_ASSERT(queries.is_static() && queries[0] == static_cast<int64_t>(chunk_size),
+                        "PA: the layers do not keep the token count");
     }
     derived->set_friendly_name(base_model->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
     return derived;
@@ -269,18 +268,13 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     }
 
     const auto prepared = ov::npuw::PACompiledModel::prepare_variant_model(base_model);
-    if (prepared && is_gpu(pa_device) && !pa_settings_alike(prepared)) {
+    if (is_gpu(pa_device) && !pa_settings_alike(prepared)) {
         LOG_WARN("PA: the PA settings differ between layers, which a GPU cannot fold; every dispatch runs 1:1");
         return {};
     }
     std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
     for (const auto chunk_size : kChunkSizes) {
-        auto variant = prepared ? derive_pa_semi_static_model(prepared, chunk_size) : nullptr;
-        if (!variant) {
-            LOG_WARN("PA: the model does not take its tokens as [1, tokens]; every dispatch runs 1:1");
-            return {};
-        }
-        derived.emplace(chunk_size, std::move(variant));
+        derived.emplace(chunk_size, derive_pa_semi_static_model(prepared, chunk_size));
     }
 
     // One bank for all the variants, unless the caller names one.
@@ -342,9 +336,7 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
     // way, so they are converted here, once, as the NPUW LLM path does.
     ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
 
-    if (!ov::npuw::PAVariantLayout().run_on_model(model)) {
-        return nullptr;
-    }
+    ov::npuw::PAVariantLayout().run_on_model(model);
     return model;
 }
 

@@ -20,18 +20,14 @@
 namespace {
 
 // The target of a Reshape to `shape`, whose one dynamic dimension is the
-// token count, or none if it has no such single dimension.
+// token count.
 std::shared_ptr<ov::Node> reshape_target(const ov::PartialShape& shape) {
-    if (shape.rank().is_dynamic()) {
-        return nullptr;
-    }
     std::vector<int64_t> target;
     for (const auto& dim : shape) {
         target.push_back(dim.is_static() ? dim.get_length() : -1);
     }
-    if (std::count(target.begin(), target.end(), -1) != 1) {
-        return nullptr;
-    }
+    OPENVINO_ASSERT(std::count(target.begin(), target.end(), -1) == 1,
+                    "PA: the tokens are not the one dynamic dimension");
     return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{target.size()}, target);
 }
 
@@ -47,21 +43,18 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         const auto readers = param->output(0).get_target_inputs();
         const auto shape =
             readers.empty() ? ov::PartialShape::dynamic() : readers.begin()->get_node()->get_output_partial_shape(0);
-        if (shape.rank() != 4 || shape[2].is_dynamic() || shape[3].is_dynamic()) {
-            return false;
-        }
+        OPENVINO_ASSERT(shape.rank() == 4 && shape[2].is_static() && shape[3].is_static(),
+                        "PA: per_layer_inputs are not read as [tokens, 1, layers, size]");
         param->set_partial_shape(ov::PartialShape{-1, 1, shape[2], shape[3]});
         model->validate_nodes_and_infer_types();
     }
 
     // The inputs that stay token-first, with the shapes they have for it.
     std::vector<std::pair<ov::Input<ov::Node>, ov::PartialShape>> token_first;
-    std::vector<std::shared_ptr<ov::Node>> pa_ops;
     for (const auto& node : model->get_ordered_ops()) {
         if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
             continue;
         }
-        pa_ops.push_back(node);
         // Queries, keys and values: [tokens, heads * head_size].
         for (std::size_t i = 0; i < 3; ++i) {
             token_first.emplace_back(node->input(i), node->get_input_partial_shape(i));
@@ -78,23 +71,17 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         // [tokens, 1, heads, head_size], now to [1, tokens, heads, head_size].
         for (const auto& reader : node->output(0).get_target_inputs()) {
             auto shape = reader.get_node()->get_output_partial_shape(0);
-            if (!ov::is_type<ov::op::v1::Reshape>(reader.get_node()) || shape.size() != 4 || shape[1] != 1) {
-                return false;
-            }
+            OPENVINO_ASSERT(ov::is_type<ov::op::v1::Reshape>(reader.get_node()) && shape.size() == 4 && shape[1] == 1,
+                            "PA: the PA result is not reshaped to [tokens, 1, heads, head_size]");
             std::swap(shape[0], shape[1]);
-            const auto target = reshape_target(shape);
-            if (!target) {
-                return false;
-            }
-            reader.get_node()->input(1).replace_source_output(target);
+            reader.get_node()->input(1).replace_source_output(reshape_target(shape));
         }
     }
     // The Gather of the sampled rows: [tokens, 1, hidden].
     ov::Dimension hidden;
     for (const auto& reader : model->input("sampled_tokens_indices").get_target_inputs()) {
-        if (!ov::is_type<ov::op::v8::Gather>(reader.get_node())) {
-            return false;
-        }
+        const auto gather = ov::as_type<ov::op::v8::Gather>(reader.get_node());
+        OPENVINO_ASSERT(gather && gather->get_axis() == 0, "PA: the sampled rows are not gathered by the token");
         const auto& shape = reader.get_node()->get_input_partial_shape(0);
         token_first.emplace_back(reader.get_node()->input(0), shape);
         if (shape.rank() == 3) {
@@ -111,15 +98,13 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(model->input(name).get_node_shared_ptr());
         ov::PartialShape shape{1, -1};
         if (std::string(name) == "inputs_embeds") {
-            if (param->get_partial_shape().rank() != 2 || hidden.is_dynamic()) {
-                return false;
-            }
             shape.push_back(hidden);
-        } else if (param->get_partial_shape().rank() != 1) {
-            return false;
         }
         param->set_partial_shape(shape);
         for (const auto& unsqueeze : param->output(0).get_target_inputs()) {
+            const auto& unsqueezed = unsqueeze.get_node()->get_output_partial_shape(0);
+            OPENVINO_ASSERT(unsqueezed.size() == shape.size() && unsqueezed[1] == 1,
+                            "PA: the tokens are not unsqueezed to [tokens, 1, ...]");
             for (const auto& reader : unsqueeze.get_node()->output(0).get_target_inputs()) {
                 reader.replace_source_output(param->output(0));
             }
@@ -135,9 +120,6 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
     }
     for (const auto& [input, shape] : token_first) {
         const auto target = reshape_target(shape);
-        if (!target) {
-            return false;
-        }
         input.replace_source_output(std::make_shared<ov::op::v1::Reshape>(input.get_source_output(), target, false));
     }
     model->validate_nodes_and_infer_types();
