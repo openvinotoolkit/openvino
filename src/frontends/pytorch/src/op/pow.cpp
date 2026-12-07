@@ -14,7 +14,7 @@ OutputVector translate_pow(const NodeContext& context) {
     auto rhs = context.get_input(1);
     auto inplace = normalize_op_type(context.get_op_type()) == "aten::pow_";
     if (inplace) {
-        rhs = std::make_shared<ov::op::v1::ConvertLike>(rhs, lhs);
+        rhs = context.mark_node(std::make_shared<ov::op::v1::ConvertLike>(rhs, lhs));
     } else {
         std::tie(lhs, rhs) = get_inputs_with_promoted_types(context, 0, 1);
     }

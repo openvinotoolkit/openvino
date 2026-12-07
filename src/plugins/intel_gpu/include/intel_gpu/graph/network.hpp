@@ -81,12 +81,6 @@ public:
             bool is_internal = false,
             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor = nullptr);
 
-    network(engine& engine,
-            const std::set<std::shared_ptr<program_node>>& nodes,
-            const ExecutionConfig& config,
-            std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-            bool is_internal);
-
     network(program::ptr program, uint16_t stream_id = 0);
 
     network(program::ptr program, stream::ptr stream, uint16_t stream_id);
@@ -98,12 +92,6 @@ public:
                              const ExecutionConfig& config = {},
                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor = nullptr,
                              bool is_internal = false);
-
-    static ptr build_network(engine& engine,
-                             const std::set<std::shared_ptr<program_node>>& nodes,
-                             const ExecutionConfig& config,
-                             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                             bool is_internal);
 
     static ptr allocate_network(stream::ptr stream,
                                 program::ptr program,
@@ -118,7 +106,7 @@ public:
     program::ptr get_program() { return _program; }
     engine& get_engine() const { return _engine; }
 
-    void reset_execution(bool wait = true);
+    void reset_execution(bool wait = true) const;
     event::ptr set_input_data(const primitive_id& id, memory::ptr data, bool need_to_check_memory_to_set = true);
     std::vector<event::ptr> set_output_memory(const primitive_id& id, memory::ptr mem, bool is_remote = false);
 
@@ -190,13 +178,11 @@ public:
     uint32_t get_id() const { return net_id; }
     stream& get_stream() const { return *_stream; }
     stream::ptr get_stream_ptr() const { return _stream; }
-    ov::intel_gpu::mlir::MLIRGpuRuntime* gc_runtime() const {
 #ifdef ENABLE_MLIR_FOR_GPU
+    ov::intel_gpu::mlir::MLIRGpuRuntime* gc_runtime() const {
         return _gc_runtime.get();
-#else
-        return nullptr;
-#endif
     }
+#endif
     bool is_internal() const { return _internal; }
     bool is_primary_stream() const { return _is_primary_stream; }
     bool is_dynamic() const { return _is_dynamic; }
@@ -242,7 +228,9 @@ public:
     const ov::intel_gpu::VariablesMap& get_variables() const;
     const ov::intel_gpu::VariablesInfoMap& get_variables_info() const;
     void set_reuse_variable_mem(bool reuse = false);
-    bool is_reuse_variable_mem() { return _reuse_variable_mem; }
+    bool is_reuse_variable_mem() const {
+        return _reuse_variable_mem;
+    }
 
     const ExecutionConfig& get_config() const { return _program->get_config(); }
 
@@ -309,6 +297,11 @@ private:
     void prepare_record_replay();
     void build_exec_order();
     void allocate_primitive_instance(program_node const& node);
+    // A temporary instance of a node that may belong to another program, outside the execution order, and its removal.
+    // Only propagate_constants runs such instances.
+    std::shared_ptr<primitive_inst> add_detached_instance(const program_node& node);
+    void remove_detached_instance(const primitive_id& id);
+    friend class propagate_constants;
     void transfer_memory_to_device(std::shared_ptr<primitive_inst> instance, program_node const& node);
     void add_to_exec_order(const primitive_id& id);
     std::shared_ptr<primitive_inst> find_primitive(const primitive_id& id) const;

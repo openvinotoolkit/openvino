@@ -107,7 +107,7 @@ ov::Tensor Const::eval() const {
         validate_weight_range(mapped_memory->size());
         m_mmaped_weights =
             std::make_shared<ov::npuw::s11n::Weights>(mapped_memory->data(), mapped_memory->size(), mapped_memory);
-        return ov::Tensor(m_cached_type, m_cached_shape, m_mmaped_weights->get_ptr(m_offset));
+        return ov::Tensor(m_cached_type, m_cached_shape, m_mmaped_weights->data() + m_offset);
     }
 
     NPUW_ASSERT(m_read_from_bin && "Underlying data should have been read first! Or the tensor is already detached.");
@@ -144,7 +144,7 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
             // Read original bf16 weight
             auto bf16_tensor = ov::Tensor(ov::element::bf16, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_byte_size() == m_byte_size);
-            std::memcpy(bf16_tensor.data(), ctx.weights->get_ptr(m_offset), m_byte_size);
+            std::memcpy(bf16_tensor.data(), ctx.weights->data() + m_offset, m_byte_size);
 
             m_read_from_bin = ov::Tensor(m_cached_type, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_size() == m_read_from_bin.get_size());

@@ -191,6 +191,9 @@ struct fully_connected : public primitive_base<fully_connected> {
     input_info activation_zero_point = {"", 0};
     input_info activation_precomputed_reduction = {"", 0};
     std::optional<float> decompression_zero_point_scalar;
+    /// @brief The zero point is subtracted after scaling (w = scale * q - zp) instead of before (w = scale * (q - zp)).
+    /// Set by prepare_quantization for oneDNN's static_sbzp mode, which then holds zp * scale in the zero point input.
+    bool decompression_zero_point_after_scale = false;
 
     /// @brief Input pre-transform: blockwise normalised Walsh-Hadamard of size
     /// hadamard_block along K, after an optional per-element sign flip. Set by
@@ -227,7 +230,8 @@ struct fully_connected : public primitive_base<fully_connected> {
         seed = hash_combine(seed, activation_zero_point.is_valid());
         seed = hash_combine(seed, activation_precomputed_reduction.is_valid());
         seed = hash_combine(seed, decompression_zero_point_scalar.has_value());
-        seed = hash_combine(seed, decompression_zero_point_scalar.value_or(0.0f));
+        seed = hash_combine(seed, decompression_zero_point_scalar.value_or(0.0F));
+        seed = hash_combine(seed, decompression_zero_point_after_scale);
         seed = hash_combine(seed, hadamard_block);
         seed = hash_combine(seed, hadamard_signs.size());
         return seed;
@@ -253,7 +257,8 @@ struct fully_connected : public primitive_base<fully_connected> {
                activation_scale.is_valid() == rhs_casted.activation_scale.is_valid() &&
                activation_zero_point.is_valid() == rhs_casted.activation_zero_point.is_valid() &&
                activation_precomputed_reduction.is_valid() == rhs_casted.activation_precomputed_reduction.is_valid() &&
-               decompression_zero_point_scalar.value_or(0.0f) == rhs_casted.decompression_zero_point_scalar.value_or(0.0f) &&
+               decompression_zero_point_scalar.value_or(0.0F) == rhs_casted.decompression_zero_point_scalar.value_or(0.0F) &&
+               decompression_zero_point_after_scale == rhs_casted.decompression_zero_point_after_scale &&
                hadamard_block == rhs_casted.hadamard_block && hadamard_signs == rhs_casted.hadamard_signs;
     }
 
@@ -275,6 +280,7 @@ struct fully_connected : public primitive_base<fully_connected> {
         ob << dynamic_quantized_activation;
         ob << dynamic_quantized_activation_zp;
         ob << dynamic_quantized_precomputed_reduction;
+        ob << decompression_zero_point_after_scale;
 
         if (decompression_zero_point_scalar.has_value()) {
             ob << true;
@@ -306,11 +312,12 @@ struct fully_connected : public primitive_base<fully_connected> {
         ib >> dynamic_quantized_activation;
         ib >> dynamic_quantized_activation_zp;
         ib >> dynamic_quantized_precomputed_reduction;
+        ib >> decompression_zero_point_after_scale;
 
         bool has_value;
         ib >> has_value;
         if (has_value) {
-            float decompression_zero_point_value = 0.f;
+            float decompression_zero_point_value = 0.F;
             ib >> decompression_zero_point_value;
             decompression_zero_point_scalar = decompression_zero_point_value;
         } else {
