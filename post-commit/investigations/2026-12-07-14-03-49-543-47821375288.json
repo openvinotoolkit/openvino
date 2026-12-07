@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-14-03-49-543-47821375288",
+  "timestamp": "2026-12-07T14:03:49Z",
+  "run_id": "47821375288",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47821375288",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "8d638a073e24319a0dd7cc0eba99d70dc11931e0",
+  "pr_number": "40051",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40051",
+  "author": "wilson-seok",
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+  "signature": "sub-ms latency sample test asserts ' us' unit in benchmark_app console output but output reports ' ms' when average latency is not below the 1.0 ms formatter threshold|Flaky Test",
+  "signature_hash": "b878ff5ddae8734f",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "tests/smoke_tests/test_benchmark_app.py:527 AssertionError on assert ' us' in output for test_benchmark_app_sub_ms_console_output_only[False-Python]; pytest result 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status check failed because upstream Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "tests\\smoke_tests\\test_benchmark_app.py:527: AssertionError",
+    "E       assert ' us' in \"... [ INFO ] Latency:\\n[ INFO ]    Median:        0.27 ms\\n[ INFO ]    Average:       1.14 ms\\n[ INFO ]    Min:           0.02 ms\\n[ INFO ]    Max:           8.65 ms\\n[ INFO ] Throughput:   745.07 FPS\\n\"",
+    "[gw0] [ 69%] FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-Python]"
+  ],
+  "root_cause": "The Python benchmark_app prints latency in microseconds only when the average latency is below 1.0 ms (tools/benchmark_tool/openvino/tools/benchmark/main.py:85-91, use_console_microseconds/format_console_latency, applied to Median/Average at lines 744-745). The C++ equivalent uses the same average-based rule (samples/cpp/common/utils/src/latency_metrics.cpp:27). In this run the [False-Python] case reported Median 0.27 ms but Average 1.14 ms (Max 8.65 ms, one outlier iteration on a shared Windows runner), so the unit printed was ' ms' and the test's unconditional assert ' us' in output (tests/samples_tests/smoke_tests/test_benchmark_app.py:527) failed. The test implicitly assumes the 20-iteration average stays under 1 ms, which depends on runner timing. The three sibling parametrizations ([True-Python], [False-C++], [True-C++]) passed on the same runner. The commit's changed files (6 files, all under src/plugins/intel_gpu) do not touch this CPU benchmark path, so the failure is not attributable to PR #40051.",
+  "reproduction_steps": "Not reliably reproducible outside CI. Locally on Windows with a Release build and a CPU device, run the sub-ms test repeatedly: pytest -k test_benchmark_app_sub_ms_console_output_only from the samples test directory, and watch for a case where the printed Average is at or above 1.0 ms. Alternatively run benchmark_app on a small ReLU model with -d CPU -api sync -nireq 1 -niter 20 -report_type no_counters and check the unit printed on the Average line.",
+  "recommended_actions": [
+    "Make test_benchmark_app_sub_ms_console_output_only deterministic: parse the Average line from the output and assert the unit matches the formatter rule (' us' when the average is below 1.0 ms, otherwise ' ms'), instead of unconditionally asserting ' us' at tests/samples_tests/smoke_tests/test_benchmark_app.py:527.",
+    "If the test must keep asserting sub-millisecond output, make the model and iteration count reduce outlier impact (warm-up iterations, more iterations, or a smaller model) so the average reliably stays below 1 ms on Windows CPU runners.",
+    "Measure the flake rate before changing the test: re-run the sub-ms test on the aks-win-4-cores-8gb runner (repeated runs) and record how often [False-Python] or other variants print ' ms'.",
+    "Do not change the unit threshold in tools/benchmark_tool or samples/cpp/common/utils without a separate review; the formatter behaves as designed and the test expectation is the part that is timing-sensitive.",
+    "Route this to the owner of tests/samples_tests/smoke_tests/test_benchmark_app.py for triage. The PR author (wilson-seok) does not need to act unless the team determines the GPU change affected CPU benchmark output."
+  ],
+  "prevention_strategies": "Avoid asserting runner-dependent latency thresholds through unit strings. Derive expected formatting from the measured values in the same output, or assert format-agnostic properties such as the presence of a Latency block and a numeric value. Keep unit-formatting tests deterministic by controlling the workload, not by relying on wall-clock averages.",
+  "historical_context": "Signature b878ff5ddae8734f is new: no existing pattern record or investigation matches this sub-ms unit assertion. Prior Windows CC failures (761a41dcfadcfd72 StackOverflowException during benchmark_app compilation, 80cfa127185fbf3e linker out-of-memory) are build-infrastructure issues and do not match this failure. An issue search for the test name returned matches, but none were visible to this run because of the integrity policy, so no related tracking issue could be confirmed."
+}

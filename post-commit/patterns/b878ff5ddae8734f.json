@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "sub-ms latency sample test asserts ' us' unit in benchmark_app console output but output reports ' ms' when average latency is not below the 1.0 ms formatter threshold|Flaky Test",
+  "signature_hash": "b878ff5ddae8734f",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails on latency unit assertion (us vs ms)",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-07T14:03:49Z",
+  "last_seen": "2026-12-07T14:03:49Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47821375288"
+  ],
+  "affected_commits": [
+    "8d638a073e24319a0dd7cc0eba99d70dc11931e0"
+  ],
+  "recent_timestamps": [
+    "2026-12-07T14:03:49Z"
+  ]
+}
