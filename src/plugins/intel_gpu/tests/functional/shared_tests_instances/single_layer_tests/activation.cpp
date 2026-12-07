@@ -133,6 +133,33 @@ INSTANTIATE_TEST_SUITE_P(smoke_Activation_Basic_Prelu, ActivationLayerTest, basi
 
 INSTANTIATE_TEST_SUITE_P(smoke_Activation_Basic, ActivationParamLayerTest, basicPreluCases(), ActivationLayerTest::getTestCaseName);
 
+const std::vector<std::pair<std::vector<ov::test::InputShape>, ov::Shape>> preluSlopeAxisShapes = {
+    // One slope per channel
+    {{{{}, {{2, 10}}}}, {10}},
+    {{{{}, {{2, 10, 5}}}}, {10}},
+    {{{{}, {{2, 10, 4, 5}}}}, {10}},
+    {{{{}, {{2, 10, 3, 4, 5}}}}, {10}},
+    {{{{-1, 10}, {{2, 10}, {5, 10}}}}, {10}},
+    {{{{-1, 10, 5}, {{2, 10, 5}, {1, 10, 5}}}}, {10}},
+    {{{{-1, 10, -1, -1}, {{2, 10, 4, 5}, {1, 10, 6, 3}}}}, {10}},
+    {{{{-1, -1, -1, -1}, {{2, 10, 4, 5}, {1, 10, 6, 3}}}}, {10}},
+    {{{{-1, 10, -1, -1, -1}, {{2, 10, 3, 4, 5}, {1, 10, 2, 6, 3}}}}, {10}},
+    // Numpy broadcasting
+    {{{{}, {{2, 10, 12}}}}, {12}},
+    {{{{-1, 10, 12}, {{2, 10, 12}, {1, 10, 12}}}}, {12}},
+    {{{{-1, 10, 5}, {{2, 10, 5}, {1, 10, 5}}}}, {10, 5}},
+    {{{{-1, 10, -1, -1}, {{2, 10, 4, 5}, {1, 10, 6, 3}}}}, {10, 1, 1}},
+};
+
+// ActivationLayerTest gives every slope another value if no value is set, so a slope on a wrong axis is noticed
+INSTANTIATE_TEST_SUITE_P(smoke_Activation_PreluSlopeAxis,
+                         ActivationLayerTest,
+                         ::testing::Combine(::testing::Values(std::make_pair(ActivationTypes::PReLu, std::vector<float>{})),
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(preluSlopeAxisShapes),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         ActivationLayerTest::getTestCaseName);
+
 const auto clampLowerBoundInputShapes = std::make_pair(
     ov::test::static_shapes_to_test_representation(std::vector<ov::Shape>{{1, 8}}),
     ov::Shape{});
