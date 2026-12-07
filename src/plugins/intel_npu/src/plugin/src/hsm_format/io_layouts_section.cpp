@@ -97,7 +97,8 @@ std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runt
                  number_of_input_layouts,
                  number_of_output_layouts);
 
-    const auto read_n_layouts = [&](const uint32_t number_of_layouts, const char* logger_addition) {
+    const auto read_n_layouts = [&](const uint32_t number_of_layouts,
+                                    const char* logger_addition) -> std::optional<std::vector<ov::Layout>> {
         std::vector<ov::Layout> layouts;
         if (!number_of_layouts) {
             return layouts;
@@ -107,17 +108,17 @@ std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runt
         layouts.reserve(number_of_layouts);
         for (uint32_t layout_index = 0; layout_index < number_of_layouts; ++layout_index) {
             if (!section.read(offset, sizeof(string_length), &string_length)) {
-                OPENVINO_THROW("");
+                return std::nullopt;
             }
             offset += sizeof(string_length);
             if (string_length > section_length - offset) {
                 logger.error("The size of at least one layout exceeds the limit of the section");
-                OPENVINO_THROW("");
+                return std::nullopt;
             }
 
             std::string layout_string(string_length, 0);
-            if (!section.read(offset, string_length, const_cast<char*>(layout_string.c_str()))) {
-                OPENVINO_THROW("");
+            if (!section.read(offset, string_length, layout_string.data())) {
+                return std::nullopt;
             }
             offset += string_length;
 
@@ -134,14 +135,14 @@ std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runt
                 layouts.push_back(ov::Layout());
             }
         }
-        return layouts;
+        return std::make_optional(std::move(layouts));
     };
 
-    std::vector<ov::Layout> input_layouts, output_layouts;
-    try {
-        input_layouts = read_n_layouts(number_of_input_layouts, "Input");
-        output_layouts = read_n_layouts(number_of_output_layouts, "Output");
-    } catch (const std::exception&) {
+    std::optional<std::vector<ov::Layout>> input_layouts, output_layouts;
+    if (input_layouts = read_n_layouts(number_of_input_layouts, "Input"); !input_layouts.has_value()) {
+        return std::nullopt;
+    }
+    if (output_layouts = read_n_layouts(number_of_output_layouts, "Output"); !output_layouts.has_value()) {
         return std::nullopt;
     }
 
@@ -149,7 +150,7 @@ std::optional<std::shared_ptr<ISection>> IOLayoutsSection::decode(const ov::runt
         logger.error("Failed to read the whole content of the section");
         return std::nullopt;
     }
-    return std::make_shared<IOLayoutsSection>(input_layouts, output_layouts);
+    return std::make_shared<IOLayoutsSection>(input_layouts.value(), output_layouts.value());
 };
 
 }  // namespace intel_npu
