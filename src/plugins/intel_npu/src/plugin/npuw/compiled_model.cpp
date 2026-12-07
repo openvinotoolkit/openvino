@@ -25,6 +25,7 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/util/common_util.hpp"
@@ -1214,6 +1215,24 @@ void ov::npuw::CompiledModel::validate_submodels(const std::vector<CompiledModel
     }
 }
 
+bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_gather_closure(int64_t closure_id) const {
+    return host_gather.dst_idx != -1 && host_gather.src_idx >= 0 &&
+           static_cast<std::size_t>(host_gather.src_idx) == get_closure_param_id(closure_id);
+}
+
+bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_quantized_gather_closure(int64_t closure_id) const {
+    const auto closure_param_id = get_closure_param_id(closure_id);
+    const auto matches_closure = [closure_param_id](int64_t idx) {
+        return idx >= 0 && static_cast<std::size_t>(idx) == closure_param_id;
+    };
+    if (quant_unpack_gather.dst_idx != -1 &&
+        (matches_closure(quant_unpack_gather.src_w_idx) || matches_closure(quant_unpack_gather.src_z_idx) ||
+         matches_closure(quant_unpack_gather.src_s_idx))) {
+        return true;
+    }
+    return false;
+}
+
 void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Stream& stream,
                                                            const ov::npuw::s11n::WeightsContext& ctx,
                                                            std::optional<std::size_t> orc_device_index,
@@ -1744,6 +1763,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
                peek_child_header(decrypted_stream, decrypted_reader.remaining()).type == CompiledModelDesc::kOrcType) {
             consume_submodel(decrypted_stream, decrypted_reader.remaining());
         }
+        // Validate before consuming the weights bank: closure reconstruction can dereference
+        // replaced_by and routing indices.
+        validate_import_routing_tables(compiled);
         if (require_weights_bank) {
             if (decrypted_reader.remaining() == 0u) {
                 OPENVINO_THROW("Missing ORC weights bank container");
@@ -1754,6 +1776,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         while (!root.done() && peek_child_header(stream, root.remaining()).type == CompiledModelDesc::kOrcType) {
             consume_submodel(stream, root.remaining());
         }
+        // Validate before consuming the weights bank: closure reconstruction can dereference
+        // replaced_by and routing indices.
+        validate_import_routing_tables(compiled);
         if (require_weights_bank) {
             if (root.done()) {
                 OPENVINO_THROW("Missing ORC weights bank container");
@@ -1814,7 +1839,8 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
+            const auto real_idx = compiled->m_compiled_submodels.at(link.first).replaced_by.value_or(link.first);
+            const auto& submodel_desc = compiled->m_compiled_submodels.at(real_idx);
             if (submodel_desc.compiled_model == nullptr) {
                 return;
             }
@@ -1844,7 +1870,8 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
+            const auto real_idx = compiled->m_compiled_submodels.at(link.first).replaced_by.value_or(link.first);
+            const auto& submodel_desc = compiled->m_compiled_submodels.at(real_idx);
             if (submodel_desc.compiled_model != nullptr &&
                 link.second >= submodel_desc.compiled_model->outputs().size()) {
                 OPENVINO_THROW("Invalid ",
@@ -1871,6 +1898,14 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                            " (submodel count: ",
                            num_submodels,
                            ")");
+        }
+        if (submodel_desc.replaced_by.has_value() &&
+            compiled->m_compiled_submodels[submodel_desc.replaced_by.value()].compiled_model == nullptr) {
+            OPENVINO_THROW("Invalid m_compiled_submodels[",
+                           idx,
+                           "].replaced_by target ",
+                           submodel_desc.replaced_by.value(),
+                           " has no compiled model");
         }
     }
 
@@ -2005,7 +2040,7 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
-    auto finalize_weights = [&]() {
+    auto finalize_weights = [&, this]() {
         // Register lazy tensors
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
             auto& comp_model_desc = m_compiled_submodels[idx];
@@ -2024,12 +2059,17 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.scales.size(),
                                             comp_model_desc.zerops.size());
 
+            std::string preferred_device = submodel_device(real_idx);
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
                 }
+                ov::AnyMap params;
+                if (!this->is_read_by_host(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
+                    params.insert(ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT));
+                }
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
-                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], submodel_device(real_idx));
+                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], preferred_device, std::move(params));
             }
         }
 
@@ -3022,7 +3062,7 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx) const {
 }
 
 bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::size_t cidx) const {
-    if (is_gather_closure(idx, cidx)) {
+    if (is_host_write_gather_closure(idx, cidx)) {
         return false;
     }
 
@@ -3031,18 +3071,43 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
     auto& closure = comp_model_desc.closure.get().closure.at(cidx);
-    const auto closure_param_id = comp_model_desc.param_base + cidx;
+    const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
 
     auto& iport = func_desc.compiled_model->inputs()[closure_param_id];
     return (closure.get_element_type() != iport.get_element_type());
 }
 
-bool ov::npuw::CompiledModel::is_gather_closure(const std::size_t idx, const std::size_t cidx) const {
+bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx, const std::size_t cidx) const {
+    // True if the host reads this closure at inference time (host gather source, quantized gather source, or CPU
+    // unpack because the closure type differs from the function's port type); such weights must stay cacheable.
     auto& comp_model_desc = m_compiled_submodels.at(idx);
     const auto real_idx = comp_model_desc.replaced_by.value();
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
-    const auto closure_param_id = comp_model_desc.param_base + cidx;
+    // Source routing may be attached to either the call descriptor or the reusable function body.
+    // The destination predicate is different: it checks the function body's compiled input.
+    // That's why we check both the call descriptor and the reusable function body for host reads.
+    for (const auto* d : {&comp_model_desc, &func_desc}) {
+        if (d->is_host_read_gather_closure(cidx) || d->is_host_read_quantized_gather_closure(cidx)) {
+            return true;
+        }
+    }
+    // Check if the closure needs to be unpacked on host due to type mismatch with the function's input port.
+    if (func_desc.compiled_model) {
+        const auto& iport = func_desc.compiled_model->inputs()[comp_model_desc.get_closure_param_id(cidx)];
+        if (comp_model_desc.lazy_closure[cidx].eval_meta().type != iport.get_element_type()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ov::npuw::CompiledModel::is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const {
+    auto& comp_model_desc = m_compiled_submodels.at(idx);
+    const auto real_idx = comp_model_desc.replaced_by.value();
+    auto& func_desc = m_compiled_submodels.at(real_idx);
+
+    const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
 
     if (func_desc.host_gather.dst_idx != -1 &&
         static_cast<uint64_t>(func_desc.host_gather.dst_idx) == closure_param_id) {
