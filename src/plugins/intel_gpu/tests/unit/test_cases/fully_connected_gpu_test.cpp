@@ -9010,3 +9010,125 @@ TEST(fc_4d_dynamic, f16_u4_compressed_dynamic_quantization) {
 TEST(fc_4d_dynamic, f16_dynamic_k_only) {
     run_fc_4d_dynamic({data_types::f16, data_types::f16, false, 0, true});
 }
+
+namespace {
+// OCL kernels compute an FC with input_size > 3 on the 2D view [B * H * W, K] of input 0, which can't describe an N-D
+// padding, so a crop or a concat must not run in place on that input. Each test compares the network with the one
+// without buffer fusing optimizations. They don't share a topology, as a program may move data memory to the device.
+ExecutionConfig get_fc_4d_padded_input_config(bool optimize_data) {
+    auto config = get_test_default_config(get_test_engine());
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(optimize_data));
+    config.set_user_property(ov::intel_gpu::use_onednn(false));
+    return config;
+}
+
+void execute_and_compare(network& net, network& ref_net, const std::map<primitive_id, memory::ptr>& inputs) {
+    for (const auto& input : inputs) {
+        net.set_input_data(input.first, input.second);
+        ref_net.set_input_data(input.first, input.second);
+    }
+    auto out_mem = net.execute().at("out").get_memory();
+    auto ref_mem = ref_net.execute().at("out").get_memory();
+    const auto count = ref_net.get_primitive("out")->get_output_layout().count();
+    ASSERT_EQ(net.get_primitive("out")->get_output_layout().count(), count);
+    mem_lock<float, mem_lock_type::read> out(out_mem, get_test_stream());
+    mem_lock<float, mem_lock_type::read> ref(ref_mem, get_test_stream());
+    for (size_t i = 0; i < count; ++i) {
+        ASSERT_NEAR(out[i], ref[i], 2e-2f * std::max(1.f, std::fabs(ref[i]))) << "i = " << i;
+    }
+}
+
+memory::ptr make_random_f16_memory(tests::random_generator& rg, const ov::Shape& shape, format fmt = format::bfyx) {
+    auto mem = get_test_engine().allocate_memory({ov::PartialShape(shape), data_types::f16, fmt});
+    set_values(mem, rg.generate_random_1d<ov::float16>(ov::shape_size(shape), -1, 1));
+    return mem;
+}
+}  // namespace
+
+TEST(fc_4d_padded_input, dynamic_crop) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t K = 32;
+    const int64_t N = 16;
+    const int64_t axis = 1;
+    auto weights_mem = make_random_f16_memory(rg, ov::Shape{N, K});
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {axis});
+    auto split_lengths_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+    set_values<int64_t>(split_lengths_mem, {1, 2, 1});
+
+    auto make_topology = [&]() {
+        return topology(input_layout("input", layout{ov::PartialShape{-1, 4, -1, K}, data_types::f16, format::bfyx}),
+                        data("axis", axis_mem),
+                        data("split_lengths", split_lengths_mem),
+                        data("weights", weights_mem),
+                        crop("crop", {input_info("input"), input_info("axis"), input_info("split_lengths")},
+                             tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 1, axis),
+                        fully_connected("fc_prim", input_info("crop"), "weights", "", data_types::f16, 4, 2),
+                        reorder("out", input_info("fc_prim"), format::bfyx, data_types::f32));
+    };
+    network net(engine, make_topology(), get_fc_4d_padded_input_config(true));
+    network ref_net(engine, make_topology(), get_fc_4d_padded_input_config(false));
+    for (const ov::Shape& shape : {ov::Shape{2, 4, 5, K}, ov::Shape{3, 4, 2, K}}) {
+        execute_and_compare(net, ref_net, {{"input", make_random_f16_memory(rg, shape)}});
+        ASSERT_TRUE(net.get_primitive("fc_prim")->get_impl()->is_dynamic());
+    }
+}
+
+TEST(fc_4d_padded_input, static_concat) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t K = 32;
+    const int64_t N = 16;
+    const int64_t axis = 1;
+    const ov::Shape shape{2, 3, 5, K};
+    const ov::Shape other_shape{2, 2, 5, K};
+    auto weights_mem = make_random_f16_memory(rg, ov::Shape{N, K});
+
+    auto make_topology = [&]() {
+        return topology(input_layout("input", layout{ov::PartialShape(shape), data_types::f16, format::bfyx}),
+                        input_layout("other_input", layout{ov::PartialShape(other_shape), data_types::f16, format::bfyx}),
+                        data("weights", weights_mem),
+                        activation("relu", input_info("input"), activation_func::relu),
+                        activation("other_relu", input_info("other_input"), activation_func::relu),
+                        concatenation("concat", {input_info("other_relu"), input_info("relu")}, axis),
+                        reorder("concat_out", input_info("concat"), format::bfyx, data_types::f32),
+                        fully_connected("fc_prim", input_info("relu"), "weights", "", data_types::f16, 4, 2),
+                        reorder("out", input_info("fc_prim"), format::bfyx, data_types::f32));
+    };
+    network net(engine, make_topology(), get_fc_4d_padded_input_config(true));
+    network ref_net(engine, make_topology(), get_fc_4d_padded_input_config(false));
+    execute_and_compare(net, ref_net, {{"input", make_random_f16_memory(rg, shape)}, {"other_input", make_random_f16_memory(rg, other_shape)}});
+}
+
+// A dynamic crop propagates its padding through a reshape at runtime
+TEST(fc_4d_padded_input, dynamic_crop_reshape) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t K = 32;
+    const int64_t N = 16;
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {0});
+    auto split_lengths_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, format::bfyx});
+    set_values<int64_t>(split_lengths_mem, {1, 1, 1});
+    auto weights_mem = make_random_f16_memory(rg, ov::Shape{N, K});
+
+    auto make_topology = [&]() {
+        return topology(input_layout("input", layout{ov::PartialShape{3, -1, 3, 5, K}, data_types::f16, format::bfzyx}),
+                        data("axis", axis_mem),
+                        data("split_lengths", split_lengths_mem),
+                        data("weights", weights_mem),
+                        crop("crop", {input_info("input"), input_info("axis"), input_info("split_lengths")},
+                             tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 1, 0),
+                        reshape("reshape", input_info("crop"), false, std::vector<int64_t>{-1, 3, 5, K}, ov::PartialShape{-1, 3, 5, K}),
+                        fully_connected("fc_prim", input_info("reshape"), "weights", "", data_types::f16, 4, 2),
+                        reorder("out", input_info("fc_prim"), format::bfyx, data_types::f32));
+    };
+    network net(engine, make_topology(), get_fc_4d_padded_input_config(true));
+    network ref_net(engine, make_topology(), get_fc_4d_padded_input_config(false));
+    for (const size_t b : {2, 4}) {
+        execute_and_compare(net, ref_net, {{"input", make_random_f16_memory(rg, ov::Shape{3, b, 3, 5, K}, format::bfzyx)}});
+        ASSERT_TRUE(net.get_primitive("fc_prim")->get_impl()->is_dynamic());
+    }
+}

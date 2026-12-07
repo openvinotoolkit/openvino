@@ -67,6 +67,18 @@ bool fc_users_keep_fused_peers_readable(const program_node& node, const layout& 
     }
     return true;
 }
+
+// True if @p node is input 0 of an FC with input_size > 3, directly or through reshapes. The OCL impl reads it on the
+// 2D view [B * H * W, K], which can't describe an N-D padding. The impl isn't selected yet, so this holds for any impl.
+bool feeds_fc_input_flattened_to_2d(const program_node& node) {
+    const auto& users = node.get_users();
+    return std::any_of(users.begin(), users.end(), [&node](const program_node* user) {
+        if (user->is_type<reshape>()) {
+            return feeds_fc_input_flattened_to_2d(*user);
+        }
+        return user->is_type<fully_connected>() && user->as<fully_connected>().get_primitive()->input_size > 3 && user->get_dependency_index(node) == 0;
+    });
+}
 }  // namespace
 
 namespace cldnn {
@@ -200,6 +212,9 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
         }
         // TODO: Investigate if this condition is needed
         if (pred.first->get_users().size() > 2) {
+            return false;
+        }
+        if (feeds_fc_input_flattened_to_2d(*pred.first)) {
             return false;
         }
         // In-place concat pads the predecessor along the axis. Any non-zero pad is unreadable on the FC 2D view, so 1 stands for it.
@@ -609,6 +624,10 @@ bool crop_in_place_optimization::match(const program_node& node,
     // Loop and If do not run do_runtime_in_place_crop(), so a dynamic crop offset stays 0.
     if (dyn_aware && !node.get_dependencies().empty() &&
         (node.get_dependency(0).is_type<loop>() || node.get_dependency(0).is_type<condition>())) {
+        return false;
+    }
+
+    if (feeds_fc_input_flattened_to_2d(node)) {
         return false;
     }
 
