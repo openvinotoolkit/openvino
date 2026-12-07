@@ -540,18 +540,39 @@ kernel_impl_params SDPABase::static_canonicalize_shapes(const kernel_impl_params
         return padding(pad_low, pad_up, input_padding._dynamic_dims_mask);
     };
 
+    // The padding (values and dynamic-pad bits) of a mask follows its axes when `count` unit axes are inserted at `at`.
+    auto insert_padding_axes = [](const padding& input_padding, size_t input_rank, size_t at, size_t count) {
+        std::vector<ov::Dimension::value_type> pad_low(input_padding._lower_size.begin(), input_padding._lower_size.begin() + input_rank);
+        std::vector<ov::Dimension::value_type> pad_up(input_padding._upper_size.begin(), input_padding._upper_size.begin() + input_rank);
+        pad_low.insert(pad_low.begin() + at, count, 0);
+        pad_up.insert(pad_up.begin() + at, count, 0);
+        padding::DynamicDimsMask dynamic_dims;
+        for (size_t i = 0; i < input_rank; ++i) {
+            dynamic_dims[i < at ? i : i + count] = input_padding._dynamic_dims_mask[i];
+        }
+        return padding(pad_low, pad_up, dynamic_dims);
+    };
+
     const auto attn_mask_idx = 3;
     // An attention_mask input with an empty (rank 0) shape is just a placeholder (e.g. used when only a
     // scalar attn_mask_val is provided, or no mask is used at all) and must remain scalar - do not extend
     // it to a false higher-rank shape, otherwise it becomes indistinguishable from a real static mask.
     if (updated_impl_params.input_layouts.size() > attn_mask_idx) {
-        const auto attn_mask_shape = updated_impl_params.input_layouts[attn_mask_idx].get_partial_shape();
-        // A rank-3 mask [B, Lq, Lk] of a rank-3 SDPA is aligned with Q/K/V [B, L, E]: the generic loop below inserts its
-        // num_heads dim (shape and padding) like theirs. Prepending a 1 ([1, B, Lq, Lk]) would read B as num_heads and
-        // make every batch use mask[0].
-        const bool mask_aligned_with_3d_qkv = attn_mask_shape.size() == 3 && updated_impl_params.input_layouts[0].get_partial_shape().size() == 3;
-        if (attn_mask_shape.size() != 0 && !mask_aligned_with_3d_qkv) {
-            updated_impl_params.input_layouts[attn_mask_idx].set_partial_shape(extend_shape_to_rank_from_begin(attn_mask_shape));
+        auto& attn_mask_layout = updated_impl_params.input_layouts[attn_mask_idx];
+        const auto attn_mask_shape = attn_mask_layout.get_partial_shape();
+        const size_t attn_mask_rank = attn_mask_shape.size();
+        // A rank-3 mask [B, Lq, Lk] of a rank-3 SDPA is aligned with Q/K/V [B, L, E] and gets their num_heads dim. Prepending a
+        // 1 ([1, B, Lq, Lk]) would read B as num_heads and make every batch use mask[0]. Other masks are extended from the begin.
+        const bool mask_aligned_with_3d_qkv = attn_mask_rank == 3 && updated_impl_params.input_layouts[0].get_partial_shape().size() == 3;
+        if (attn_mask_rank != 0 && attn_mask_rank < 4) {
+            attn_mask_layout.set_partial_shape(mask_aligned_with_3d_qkv ? extend_pshape_to_rank_in_num_heads_dim(attn_mask_shape)
+                                                                        : extend_shape_to_rank_from_begin(attn_mask_shape));
+            // A cropped (in-place) mask is padded: keep the padding on its axes, the offset and pitches follow it. A dynamic
+            // padding has zero sizes at compile time, which `operator bool` does not count.
+            if (attn_mask_layout.data_padding || attn_mask_layout.data_padding.is_dynamic()) {
+                attn_mask_layout.data_padding =
+                    insert_padding_axes(attn_mask_layout.data_padding, attn_mask_rank, mask_aligned_with_3d_qkv ? 1 : 0, 4 - attn_mask_rank);
+            }
         }
     }
 
@@ -602,6 +623,12 @@ void SDPAImplBase::update(cldnn::primitive_inst& inst, const RuntimeParams& impl
 
         // SDPA maybe 3D or 4D, need shape_canonicalization to 4D
         auto new_impl_params = SDPABase::requires_shape_canonicalization(impl_params) ? SDPABase::static_canonicalize_shapes(impl_params) : impl_params;
+        // fill_shape_info_data() takes a dynamic pad's position from the node's mask layout and its value from this layout at
+        // the same index, so it gets the mask's own padding; the kernel reads those slots on the canonical axes.
+        const size_t attn_mask_idx = 3;
+        if (new_impl_params.input_layouts.size() > attn_mask_idx) {
+            new_impl_params.input_layouts[attn_mask_idx].data_padding = impl_params.input_layouts[attn_mask_idx].data_padding;
+        }
         inst.update_shape_info_tensor(new_impl_params);
     } else {
         // PA needn't do shape_canonicalization

@@ -141,11 +141,14 @@ protected:
         const auto split_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{2});
         const auto split = std::make_shared<ov::op::v1::Split>(qkv, split_axis, 3);
 
-        // [b, s, H, D] -> [b, H, s, D]
-        const auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 2, 1, 3});
-        const auto q = std::make_shared<ov::op::v1::Transpose>(split->output(0), order);
-        const auto k = std::make_shared<ov::op::v1::Transpose>(split->output(1), order);
-        const auto v = std::make_shared<ov::op::v1::Transpose>(split->output(2), order);
+        // [b, s, H, D] -> [b, H, s, D]. One order constant per Transpose: TransposeSDPAMatcher takes an order with a single
+        // consumer, and a shared one leaves three permutes that hand the SDPA dense Q/K/V.
+        const auto order = [] {
+            return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 2, 1, 3});
+        };
+        const auto q = std::make_shared<ov::op::v1::Transpose>(split->output(0), order());
+        const auto k = std::make_shared<ov::op::v1::Transpose>(split->output(1), order());
+        const auto v = std::make_shared<ov::op::v1::Transpose>(split->output(2), order());
 
         // MSK_D2 > 1 && MSK_D3 > 1 -> the full 2D mask path (MASK_KIND 2).
         const auto mask = std::make_shared<ov::op::v0::Parameter>(inType, ov::Shape{1, 1, seq_len, seq_len});
@@ -166,8 +169,9 @@ protected:
         rel_threshold = 0.02;
     }
 
-    // Same tight range SDPAFusion uses -- keeps the f16 softmax over 256 keys well conditioned, so
-    // a real regression is not lost in accumulated rounding.
+    // Values in [-1, 1) keep the f16 softmax over 256 keys unsaturated, so the f16 reference has no near-ties to get wrong.
+    // The resolution is not a power of two: range * resolution = 256 repeats the data every 256 elements, and a token pitch
+    // that ignores the padding (16 * 72 instead of 48 * 72, 9 periods apart) would read the same values.
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         inputs.clear();
         const auto& params = function->get_parameters();
@@ -175,7 +179,7 @@ protected:
             inputs.insert({params[i],
                            ov::test::utils::create_and_fill_tensor(inType,
                                                                   targetInputStaticShapes[i],
-                                                                  ov::test::utils::InputGenerateData(0, 8, 32, 1))});
+                                                                  ov::test::utils::InputGenerateData(-1, 2, 31, 1))});
         }
     }
 };

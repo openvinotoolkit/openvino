@@ -18,6 +18,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 
@@ -381,5 +382,155 @@ INSTANTIATE_TEST_SUITE_P(smoke_SDPA3DExpandingMask,
                                            SDPA3DExpandingMaskParams{"batch_from_mask", {1, 32, 64}, 128, {2, 32, 128}},
                                            SDPA3DExpandingMaskParams{"aligned_mask", {2, 32, 64}, 128, {2, 32, 128}}),
                          SDPA3DExpandingMaskTest::get_test_case_name);
+
+// A mask that reaches the SDPA as an in-place crop (here an output of VariadicSplit) is a padded view of its source. The kernel
+// takes the mask at rank 4 (SDPABase::static_canonicalize_shapes()): a rank-2 mask, or a rank-3 one next to a rank-4 Q, is
+// extended from the begin, a rank-3 one of a rank-3 Q gets the num_heads axis. The padding and its dynamic-pad bits must
+// move with the axes, or the kernel reads the mask from the wrong origin or with the wrong row pitch. Each crop keeps that
+// misread inside the source buffer (a row crop starts at row 1 and has Lq - 1 rows after it, a key crop starts at key 0), so a
+// regression shows as wrong values, not as an out-of-bounds read. Dynamic: the crop runs in place at run time with a
+// dynamic padding. A static rank-4 SDPA prefers the oneDNN impl where oneDNN is built, and the crop is not fused for such a
+// user: those two cases then check the values on a dense mask.
+struct SDPACroppedMaskParams {
+    std::string name;
+    ov::Shape q;  // [B, L, E] or [B, H, L, D]; K and V take seq_kv for L
+    size_t seq_kv;
+    ov::Shape mask_src;
+    int64_t axis;                  // VariadicSplit axis of mask_src
+    std::vector<int64_t> lengths;  // VariadicSplit lengths (-1: the rest); output `part` is the mask
+    size_t part;
+    bool dynamic;
+};
+
+std::shared_ptr<ov::Model> make_cropped_mask_model(const SDPACroppedMaskParams& p) {
+    const auto et = ov::element::f16;
+    auto kv = p.q;
+    kv[kv.size() - 2] = p.seq_kv;
+    // Dynamic: batch and sequence of Q / K / V (heads and head size stay static) and every mask dim.
+    const auto qkv_shape = [&](const ov::Shape& s) {
+        ov::PartialShape ps(s);
+        if (p.dynamic) {
+            ps[0] = ov::Dimension::dynamic();
+            ps[ps.size() - 2] = ov::Dimension::dynamic();
+        }
+        return ps;
+    };
+    auto query = std::make_shared<ov::op::v0::Parameter>(et, qkv_shape(p.q));
+    auto key = std::make_shared<ov::op::v0::Parameter>(et, qkv_shape(kv));
+    auto value = std::make_shared<ov::op::v0::Parameter>(et, qkv_shape(kv));
+    auto mask_src =
+        std::make_shared<ov::op::v0::Parameter>(et,
+                                                p.dynamic ? ov::PartialShape::dynamic(static_cast<int64_t>(p.mask_src.size())) : ov::PartialShape(p.mask_src));
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(mask_src,
+                                                             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {p.axis}),
+                                                             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{p.lengths.size()}, p.lengths));
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, split->output(p.part), false);
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)}, ov::ParameterVector{query, key, value, mask_src});
+}
+
+// The VariadicSplit output `part` of `src`, as a dense tensor.
+ov::Tensor crop_reference(const ov::Tensor& src, size_t axis, const std::vector<int64_t>& lengths, size_t part) {
+    auto shape = src.get_shape();
+    const size_t n = shape[axis];
+    size_t begin = 0;
+    for (size_t i = 0; i < part; ++i) {
+        begin += static_cast<size_t>(lengths[i]);
+    }
+    const size_t length = lengths[part] >= 0 ? static_cast<size_t>(lengths[part]) : n - begin;
+    size_t outer = 1;
+    size_t inner = 1;
+    for (size_t a = 0; a < shape.size(); ++a) {
+        if (a < axis) {
+            outer *= shape[a];
+        } else if (a > axis) {
+            inner *= shape[a];
+        }
+    }
+    shape[axis] = length;
+    ov::Tensor out(ov::element::f16, shape);
+    const auto* s = src.data<const ov::float16>();
+    auto* d = out.data<ov::float16>();
+    for (size_t o = 0; o < outer; ++o) {
+        std::copy_n(s + (o * n + begin) * inner, length * inner, d + o * length * inner);
+    }
+    return out;
+}
+
+class SDPACroppedMaskTest : public ::testing::TestWithParam<SDPACroppedMaskParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<SDPACroppedMaskParams>& info) {
+        return info.param.name + (info.param.dynamic ? "_dynamic" : "_static");
+    }
+};
+
+TEST_P(SDPACroppedMaskTest, MatchesReference) {
+    const auto& p = GetParam();
+    auto core = ov::test::utils::PluginCache::get().core();
+    auto compiled = core->compile_model(make_cropped_mask_model(p), ov::test::utils::DEVICE_GPU, ov::hint::inference_precision(ov::element::f16));
+    auto request = compiled.create_infer_request();
+
+    auto kv = p.q;
+    kv[kv.size() - 2] = p.seq_kv;
+    std::mt19937 gen(static_cast<uint32_t>(p.q.size() * 1000 + p.mask_src.size() * 100 + static_cast<size_t>(p.axis)));
+    std::vector<ov::Tensor> inputs{random_tensor(p.q, gen, -1.0f, 1.0f),
+                                   random_tensor(kv, gen, -1.0f, 1.0f),
+                                   random_tensor(kv, gen, -1.0f, 1.0f),
+                                   random_tensor(p.mask_src, gen, -3.0f, 0.0f)};
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        request.set_input_tensor(i, inputs[i]);
+    }
+    request.infer();
+    // A decomposed SDPA would pass without reading the padded mask.
+    EXPECT_EQ(count_fused_sdpa(compiled), 1u) << "SDPA is not fused: the test no longer exercises the SDPA kernel";
+
+    const auto actual = request.get_output_tensor(0);
+    ASSERT_EQ(actual.get_shape(), p.q);
+    ASSERT_EQ(actual.get_element_type(), ov::element::f16);
+    // broadcast_reference() takes one batch dim: the leading dims of Q / K / V as one (B is 1 where a rank-3 mask meets a
+    // rank-4 Q, so its dim lines up with the heads).
+    const size_t L = p.q[p.q.size() - 2];
+    const size_t D = p.q.back();
+    const size_t n = ov::shape_size(p.q) / (L * D);
+    std::vector<ov::Tensor> ref_inputs{ov::Tensor(ov::element::f16, ov::Shape{n, L, D}, inputs[0].data()),
+                                       ov::Tensor(ov::element::f16, ov::Shape{n, p.seq_kv, D}, inputs[1].data()),
+                                       ov::Tensor(ov::element::f16, ov::Shape{n, p.seq_kv, D}, inputs[2].data()),
+                                       crop_reference(inputs[3], static_cast<size_t>(p.axis), p.lengths, p.part)};
+    const auto e = broadcast_reference(ref_inputs, ov::Shape{n, L, D});
+    ASSERT_EQ(e.size(), actual.get_size());
+    const auto* a = actual.data<const ov::float16>();
+    size_t mismatches = 0;
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < e.size(); ++i) {
+        const float diff = std::fabs(e[i] - static_cast<float>(a[i]));
+        if (!(diff <= 0.01f)) {  // NaN counts as a mismatch
+            ++mismatches;
+        }
+        if (diff > max_diff || std::isnan(diff)) {
+            max_diff = diff;
+        }
+    }
+    EXPECT_EQ(mismatches, 0u) << mismatches << " of " << e.size() << " elements off by more than 0.01, max diff " << max_diff;
+}
+
+std::vector<SDPACroppedMaskParams> make_cropped_mask_params() {
+    // Rows 1..32 of 64 (lower pad 1, upper 31), keys 0..127 of 144 (upper pad 16).
+    const std::vector<SDPACroppedMaskParams> cases = {
+        {"rank3_q_rank2_mask_rows", {2, 32, 64}, 128, {64, 128}, 0, {1, 32, -1}, 1, false},
+        {"rank3_q_rank2_mask_keys", {2, 32, 64}, 128, {32, 144}, 1, {128, -1}, 0, false},
+        {"rank3_q_rank3_mask_rows", {2, 32, 64}, 128, {2, 64, 128}, 1, {1, 32, -1}, 1, false},
+        {"rank4_q_rank2_mask_rows", {1, 4, 32, 64}, 128, {64, 128}, 0, {1, 32, -1}, 1, false},
+        {"rank4_q_rank3_mask_rows", {1, 4, 32, 64}, 128, {4, 64, 128}, 1, {1, 32, -1}, 1, false},
+    };
+    std::vector<SDPACroppedMaskParams> params;
+    for (const bool dynamic : {false, true}) {
+        for (auto c : cases) {
+            c.dynamic = dynamic;
+            params.push_back(c);
+        }
+    }
+    return params;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_SDPACroppedMask, SDPACroppedMaskTest, ::testing::ValuesIn(make_cropped_mask_params()), SDPACroppedMaskTest::get_test_case_name);
 
 }  // namespace

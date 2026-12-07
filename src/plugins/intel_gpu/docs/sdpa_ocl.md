@@ -499,6 +499,11 @@ The 2D block builtins need a surface width >= 64 B and a multiple of 4, a pitch 
 - `HAS_SCALAR_ATTN_MASK` / `STATIC_SCALAR_ATTN_MASK_VALUE` broadcast a single-element mask to every logit.
 - A padded runtime mask is read from its layout offset (`INPUT3_OFFSET`), as Q / K / V; the `MSK_S*` pitches include
   the padding. The xe_hpg PREFILL kernel refuses a padded mask.
+- A mask of rank < 4 (an in-place crop is padded) is taken at rank 4 by `SDPABase::static_canonicalize_shapes()`:
+  extended from the begin, or given the num_heads axis when it is a rank-3 mask of a rank-3 Q. Its padding and
+  dynamic-pad bits move with the axes. `SDPAImplBase::update()` hands `fill_shape_info_data()` the mask's own padding,
+  because that function pairs the node layout's dynamic-pad bits with the pads at the same index; the kernel reads
+  those shape_info slots on the canonical axes.
 - Under `is_causal` the plain-SDPA mask is ignored, as in the spec, the CPU reference, `sdpa_opt.cl` and `sdpa_ref.cl`:
   `add_mask_jit()` emits no mask term and `get_arguments_desc()` binds no mask, whatever its type (a boolean mask
   arrives as u8).
@@ -800,6 +805,11 @@ A negative control that passes its suite means the suite does not observe the fe
   be wrong.
 - `unaligned_head_size()` applies the rank-3 descriptor orders to 4D-canonicalized layouts, so it reads the sequence
   length instead of the head size. It does not move an op that `sdpa_ocl` serves (heads that are multiples of 16 only).
+- Rank-3 Q / K / V with a dynamic padding on an axis after the batch (a run-time in-place crop of a fused QKV, for
+  example) are read with the wrong pitch. `static_canonicalize_shapes()` moves their pad values with the inserted
+  num_heads axis but not the dynamic-pad bits, and `fill_shape_info_data()` takes the values at the old index. Its
+  `if (data_padding)` also skips a dynamic padding when the kernel is built, because the sizes are 0 then. The mask
+  handles all three (see "Masks"). Master has the same code. This comes from reading the code: not reproduced.
 - `tiling_fits_device()` allows 1,024 work-items whatever the GRF mode, but a 256 GRF kernel cannot dispatch that many.
   Only an override reaches it (`SDPA_OCL_KQ_PER_WG_KEYS=16 SDPA_OCL_KQ_PER_WG_QUERIES=4`: `CL_INVALID_WORK_GROUP_SIZE`).
 
