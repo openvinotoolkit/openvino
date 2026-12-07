@@ -5,22 +5,25 @@
 #include "ref_convert.hpp"
 
 #include <cassert>
-#include <cstddef>
 #include <oneapi/dnnl/dnnl.hpp>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "cpu_memory.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/common/cpu_convert.h"
 #include "nodes/executors/convert.hpp"
-#include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/core/type/element_type_traits.hpp"
-#include "openvino/reference/convert.hpp"
-#include "openvino/runtime/system_conf.hpp"
-#include "openvino/runtime/tensor.hpp"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <cstddef>
+#    include <type_traits>
+#    include <utility>
+
+#    include "openvino/core/except.hpp"
+#    include "openvino/core/type/element_type_traits.hpp"
+#    include "openvino/reference/convert.hpp"
+#    include "openvino/runtime/system_conf.hpp"
+#    include "openvino/runtime/tensor.hpp"
+#endif
 
 namespace ov::intel_cpu {
 

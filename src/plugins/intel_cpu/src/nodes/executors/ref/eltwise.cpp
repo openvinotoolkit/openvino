@@ -36,9 +36,11 @@
 #include "openvino/reference/erfinv.hpp"
 #include "openvino/reference/floor_mod.hpp"
 #include "openvino/reference/mod.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "utils/general_utils.h"
-#include "utils/precision_support.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "openvino/runtime/system_conf.hpp"
+#    include "utils/precision_support.h"
+#endif
 
 namespace ov::intel_cpu {
 
@@ -95,13 +97,12 @@ static bool isComparisonAlgorithm(Algorithm algorithm) {
 }
 
 static bool isIntegerArithmeticAlgorithm(Algorithm algorithm) {
-    if (any_of(algorithm, Algorithm::EltwiseAdd, Algorithm::EltwiseSubtract, Algorithm::EltwiseMultiply)) {
-        return true;
-    }
+    const bool isBasicArithmetic =
+        any_of(algorithm, Algorithm::EltwiseAdd, Algorithm::EltwiseSubtract, Algorithm::EltwiseMultiply);
 #if defined(OPENVINO_ARCH_X86_64)
-    return !hasAvx2Support() && algorithm == Algorithm::EltwiseSquaredDifference;
+    return isBasicArithmetic || (!hasAvx2Support() && algorithm == Algorithm::EltwiseSquaredDifference);
 #else
-    return false;
+    return isBasicArithmetic;
 #endif
 }
 
@@ -397,8 +398,9 @@ void EltwiseRefExecutor<T, Enable>::execFloatingPoint(const jit_eltwise_call_arg
     if (!ov::with_cpu_x86_avx2() && this->m_opData.algo == Algorithm::EltwiseClamp) {
         const auto* src = reinterpret_cast<const T*>(args_ptrs.src_ptr[0]);
         auto* dst = reinterpret_cast<T*>(args_ptrs.dst_ptr);
-        const auto lowerBound = static_cast<T>(this->m_opData.alpha);
-        const auto upperBound = static_cast<T>(this->m_opData.beta);
+        using BoundType = std::conditional_t<std::is_floating_point_v<T>, T, float>;
+        const auto lowerBound = static_cast<T>(static_cast<BoundType>(this->m_opData.alpha));
+        const auto upperBound = static_cast<T>(static_cast<BoundType>(this->m_opData.beta));
         cpu_parallel->parallel_for(this->m_fullWorkAmount, [&](size_t index) {
             if (src[index] < lowerBound) {
                 dst[index] = lowerBound;

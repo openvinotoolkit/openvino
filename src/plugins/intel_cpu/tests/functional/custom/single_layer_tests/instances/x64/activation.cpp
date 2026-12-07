@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "custom/single_layer_tests/classes/activation.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
 #include "common_test_utils/test_enums.hpp"
@@ -176,7 +177,7 @@ protected:
 TEST_P(ExpNanLayerCPUTest, CompareWithRefs) {
     run();
     if (std::get<7>(GetParam())) {
-        CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
+        CheckNumberOfNodesWithType(compiledModel, "Subgraph", ov::with_cpu_x86_avx2() ? 1 : 0);
     }
     CheckPluginRelatedResults(compiledModel, "Eltwise");
 }
