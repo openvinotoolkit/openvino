@@ -11,6 +11,7 @@
 // test_ops.cpp -- run it on CPU and compare against the same real-ggml reference data used by
 // test_dequant_vs_ggml.cpp.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/split.hpp"
@@ -242,6 +244,56 @@ TEST(GGUFWeight, MoeExpertRequantKeepsF32ArithmeticOutsideF16Range) {
     ASSERT_EQ(out.get_size(), 256);
     for (size_t i = 0; i < out.get_size(); ++i)
         ASSERT_EQ(out.data<float>()[i], -130048.f) << i;
+}
+
+namespace {
+
+size_t count_multiplies(const std::shared_ptr<ov::Model>& model) {
+    const auto ops = model->get_ops();
+    return std::count_if(ops.begin(), ops.end(), [](const auto& node) {
+        return ov::is_type<ov::op::v1::Multiply>(node);
+    });
+}
+
+std::shared_ptr<ov::Model> scaled_q8_0_experts(float factor) {
+    using namespace ov::frontend::gguf;
+    GgufWeight source;
+    source.data = bytes_to_u8_tensor(load_npy<uint8_t>("q8_0_qbytes"));
+    source.shape = {2, 2, kCols};
+    source.qtype = GGUF_TYPE_Q8_0;
+    source.source_name = "blk.0.ffn_up_exps.weight";
+    const auto scaled =
+        std::make_shared<ov::op::v1::Multiply>(std::make_shared<GGUFConstant>(source),
+                                               ov::op::v0::Constant::create(ov::element::f32, {}, {factor}));
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{scaled}, ov::ParameterVector{});
+    EXPECT_TRUE(pass::MaterializeGGUFWeights().run_on_model(model));
+    return model;
+}
+
+void expect_scaled_reference(const std::shared_ptr<ov::Model>& model, float factor) {
+    const auto reference = load_npy<float>("q8_0_deq");
+    const auto output = run_on_cpu(model, {});
+    ASSERT_EQ(output.get_size(), reference.size());
+    for (size_t i = 0; i < reference.size(); ++i)
+        EXPECT_FLOAT_EQ(output.data<const float>()[i], reference[i] * factor) << i;
+}
+
+}  // namespace
+
+TEST(GGUFWeight, ScalarMultiplierFoldsIntoExpertScales) {
+    const auto model = scaled_q8_0_experts(1.0f / 32.0f);
+    const auto layout = weight_layout(model);
+    EXPECT_EQ(layout.i8_weights, 1);
+    EXPECT_EQ(layout.f16_constants, 1);
+    EXPECT_EQ(count_multiplies(model), 1) << "only the dequantization multiply should remain";
+    expect_scaled_reference(model, 1.0f / 32.0f);
+}
+
+TEST(GGUFWeight, ScalarMultiplierOverflowingF16ScalesStaysInGraph) {
+    const auto model = scaled_q8_0_experts(1e20f);
+    EXPECT_EQ(weight_layout(model).i8_weights, 1);
+    EXPECT_EQ(count_multiplies(model), 2);
+    expect_scaled_reference(model, 1e20f);
 }
 
 TEST(GGUFWeight, DenseQ6KKeepsGroup16Scales) {

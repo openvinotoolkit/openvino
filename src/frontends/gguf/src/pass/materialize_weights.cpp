@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -21,6 +22,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
@@ -350,12 +352,55 @@ void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
+// Folds a scalar multiplier of a native GGUF weight into its f16 dequantization scales during unpacking, so the
+// weight stays one compressed constant. Until then the Multiply is an ordinary weight-side op.
+bool fold_scaled_weights(const std::shared_ptr<ov::Model>& model) {
+    bool changed = false;
+    for (const auto& node : model->get_ordered_ops()) {
+        const auto multiply = ov::as_type_ptr<ov::op::v1::Multiply>(node);
+        if (!multiply)
+            continue;
+        const auto leaf = ov::as_type_ptr<GGUFConstant>(multiply->get_input_node_shared_ptr(0));
+        const auto factor = ov::as_type_ptr<ov::op::v0::Constant>(multiply->get_input_node_shared_ptr(1));
+        if (!leaf || !factor || !leaf->source().native || ov::shape_size(factor->get_shape()) != 1 ||
+            leaf->get_output_target_inputs(0).size() != 1 ||
+            gguf_weight_scale_type(leaf->source()) != ov::element::f16 ||
+            multiply->get_output_partial_shape(0) != leaf->get_output_partial_shape(0))
+            continue;
+        auto tensors = unpack_gguf_weight(leaf->source());
+        const auto scale = factor->cast_vector<float>()[0];
+        auto* scales = tensors.scales.data<ov::float16>();
+        const auto count = tensors.scales.get_size();
+        const bool finite = std::all_of(scales, scales + count, [&](ov::float16 value) {
+            return std::isfinite(static_cast<float>(ov::float16(static_cast<float>(value) * scale)));
+        });
+        if (!finite) {
+            ov::replace_node_update_name(leaf, make_weight_node(tensors, leaf->qtype(), leaf->source().source_name));
+            changed = true;
+            continue;
+        }
+        for (size_t i = 0; i < count; ++i)
+            scales[i] = static_cast<float>(scales[i]) * scale;
+        auto materialized = make_weight_node(tensors, leaf->qtype(), leaf->source().source_name);
+        OPENVINO_ASSERT(materialized->get_output_partial_shape(0) == multiply->get_output_partial_shape(0) &&
+                            materialized->get_output_element_type(0) == multiply->get_output_element_type(0),
+                        "Scaled GGUF weight has unexpected shape or type: ",
+                        leaf->source().source_name);
+        materialized->set_friendly_name(leaf->get_friendly_name());
+        ov::copy_runtime_info(ov::NodeVector{leaf, multiply}, materialized);
+        ov::replace_node(multiply, materialized);
+        changed = true;
+    }
+    return changed;
+}
+
 }  // namespace
 
 bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
     bool changed = false;
     for (const auto& node : model->get_ordered_ops())
         changed |= ov::op::util::process_subgraph(*this, node);
+    changed |= fold_scaled_weights(model);
     separate_incompatible_projections(model);
     fuse_projections(model);
     Plans plans;

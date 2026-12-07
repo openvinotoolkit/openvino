@@ -25,7 +25,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "ov_ops/gather_matmul.hpp"
-#include "quant/weights.hpp"
+#include "quant/gguf.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils.hpp"
 
@@ -33,18 +33,10 @@ namespace ov::frontend::gguf::blocks {
 
 namespace {
 
-// Builds a quantized GGUF weight with a power-of-two factor folded into its f16 dequantization scales.
-std::optional<ov::Output<ov::Node>> scale_quantized_weight(const ov::Output<ov::Node>& value, float factor) {
+// Whether MaterializeGGUFWeights can fold a scalar multiplier of this weight into its f16 dequantization scales.
+bool has_foldable_scales(const ov::Output<ov::Node>& value) {
     const auto constant = ov::as_type_ptr<GGUFConstant>(value.get_node_shared_ptr());
-    if (!constant || !constant->source().native)
-        return std::nullopt;
-    auto tensors = unpack_gguf_weight(constant->source());
-    if (!tensors.scales || tensors.scales.get_element_type() != ov::element::f16)
-        return std::nullopt;
-    auto* scales = tensors.scales.data<ov::float16>();
-    for (size_t i = 0; i < tensors.scales.get_size(); ++i)
-        scales[i] = static_cast<float>(scales[i]) * factor;
-    return make_weight_node(tensors, constant->qtype(), constant->source().source_name)->output(0);
+    return constant && constant->source().native && gguf_weight_scale_type(constant->source()) == ov::element::f16;
 }
 
 std::string gated_gate_up(GraphEmitter& e,
@@ -108,6 +100,10 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     const std::array<std::string, 3> names{p + "ffn_gate_exps.weight",
                                            p + "ffn_up_exps.weight",
                                            p + "ffn_down_exps.weight"};
+    // Keep the F16 SwiGLU product and down output of the fused GPU MoE in range: dividing the up projection by a
+    // power of two shrinks both, and the routing weight multiplies the expert output back.
+    constexpr float up_scale = 32.0f;
+    bool static_rescale = false;
     for (size_t i = 0; i < names.size(); ++i) {
         e.add_weight(names[i]);
         auto value = e.value(names[i]);
@@ -115,6 +111,11 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
         if (!shape.is_static() || shape.size() < 3 || shape.size() > 4 || (shape.size() == 4 && shape[0] != 1) ||
             !ov::op::util::is_on_path<v0::Constant, GGUFConstant>(value))
             return std::nullopt;
+        if (i == 1 && cfg.moe_rescale_down_input && has_foldable_scales(value)) {
+            value =
+                std::make_shared<v1::Multiply>(value, v0::Constant::create(ov::element::f32, {}, {1.0f / up_scale}));
+            static_rescale = true;
+        }
         if (shape.size() == 4)
             value = std::make_shared<v1::Reshape>(
                 value,
@@ -135,18 +136,9 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
         x = std::make_shared<v0::Convert>(x, ov::element::f32);
     const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
     ov::Output<ov::Node> routing = e.value(weights);
-    bool static_rescale = false;
-    if (cfg.moe_rescale_down_input) {
-        // Keep the F16 SwiGLU product and down output of the fused GPU MoE in range: dividing the up projection by
-        // a power of two shrinks both, and the routing weight multiplies the expert output back.
-        constexpr float up_scale = 32.0f;
-        if (const auto scaled = scale_quantized_weight(experts[1], 1.0f / up_scale)) {
-            experts[1] = *scaled;
-            routing = std::make_shared<v1::Multiply>(routing,
-                                                     v0::Constant::create(routing.get_element_type(), {}, {up_scale}));
-            static_rescale = true;
-        }
-    }
+    if (static_rescale)
+        routing =
+            std::make_shared<v1::Multiply>(routing, v0::Constant::create(routing.get_element_type(), {}, {up_scale}));
     const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
     const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
     ov::Output<ov::Node> up_out = up;

@@ -470,6 +470,11 @@ size_t gguf_weight_group_size(const GgufWeight& source) {
     return layout ? layout->group_size : 1;
 }
 
+ov::element::Type gguf_weight_scale_type(const GgufWeight& source) {
+    const auto layout = quant_layout(source.qtype, source.source_name);
+    return layout ? layout->scale_type : ov::element::dynamic;
+}
+
 bool gguf_column_groups_are_aligned(const GgufWeight& source, const std::vector<int64_t>& columns) {
     const auto group = gguf_weight_group_size(source);
     if (columns.size() % group != 0)

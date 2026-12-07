@@ -160,6 +160,8 @@ void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destinatio
 WeightTensors unpack_gguf_weight(const GgufWeight& source);
 bool gguf_column_groups_are_aligned(const GgufWeight& source, const std::vector<int64_t>& columns);
 size_t gguf_weight_group_size(const GgufWeight& source);
+// Element type of the unpacked dequantization scales, or dynamic for weights without scales.
+ov::element::Type gguf_weight_scale_type(const GgufWeight& source);
 // Q2_0, PQ2_0 and PTQ1_0 share the ternary Q2_0 code layout.
 bool gguf_is_q2_0_family(GgufTensorType type);
 // Whether rows of `a` and `b` unpack into tensors of the same types, so they can share one buffer.
