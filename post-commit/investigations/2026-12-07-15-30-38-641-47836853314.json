@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-15-30-38-641-47836853314",
+  "timestamp": "2026-12-07T15:30:38Z",
+  "run_id": "47836853314",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47836853314",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "68beeef5156b455e7996af00e2bc8d373c4b54fe",
+  "pr_number": "40544",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40544",
+  "author": "praasz",
+  "category": "Flaky Test",
+  "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails average latency below 1.0 ms threshold on CPU",
+  "signature": "test_benchmark_app_sub_ms_console_output_only asserts average latency < 1.0 ms; measured average at or above threshold on shared runner|Flaky Test",
+  "signature_hash": "2d113551d2accd3b",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Samples",
+      "conclusion": "failure",
+      "symptom": "tests/smoke_tests/test_benchmark_app.py:536 AssertionError: assert 1.718575 < 1.0 for test_benchmark_app_sub_ms_console_output_only[False-C++]; pytest result 1 failed, 205 passed, 13 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status check exited with code 1 because the upstream Samples job failed"
+    }
+  ],
+  "key_errors": [
+    "E       AssertionError: assert 1.718575 < 1.0",
+    "tests\\smoke_tests\\test_benchmark_app.py:536: AssertionError",
+    "FAILED tests/smoke_tests/test_benchmark_app.py::test_benchmark_app_sub_ms_console_output_only[False-C++] - AssertionError: assert 1.718575 < 1.0",
+    "============ 1 failed, 205 passed, 13 skipped in 156.62s (0:02:36) ============"
+  ],
+  "root_cause": "The test asserts that the average latency of a single-ReLU model on CPU is below 1.0 ms (tests/samples_tests/smoke_tests/test_benchmark_app.py:536). That is a wall-clock threshold, so it depends on runner load and is not a deterministic property of the code. The failing case measured 1.718575 ms. The same job's other three parametrizations (False-Python, True-C++, True-Python) passed, which points to intermittent runner timing noise. The sub-ms console formatter switches to microseconds only when the average is below 1.0 ms (tools/benchmark_tool/openvino/tools/benchmark/main.py:85-91; samples/cpp/common/utils/src/latency_metrics.cpp:27), so the test premise itself depends on the timing. The same test already failed in run 47821375288 on commit 8d638a07 with a different assertion (the ' us' unit check, pattern b878ff5ddae8734f), which confirms the test is unreliable on this runner pool. Commit 68beeef5 (PR #40544, AlignedBuffer to common buffer interface in core) is the head commit. The pre-analysis changed-file areas (src/core, intel_npu, intel_gpu, intel_cpu) do not list the samples or benchmark tool, but this shallow clone could not produce a reliable diff for the commit, so a latency regression cannot be excluded by inspection alone.",
+  "reproduction_steps": "Not reliably reproducible outside CI. Locally on Windows with a Release build and a CPU device, run the test repeatedly: pytest -k test_benchmark_app_sub_ms_console_output_only in the samples smoke tests directory, and watch for a case where the average is at or above 1.0 ms. Alternatively, run benchmark_app on a single-ReLU model with -d CPU -api sync -nireq 1 -niter 20 -report_type no_counters several times and check the average in benchmark_report.csv.",
+  "recommended_actions": [
+    "Make test_benchmark_app_sub_ms_console_output_only deterministic: parse the Average value from the same run's output and assert the unit matches the formatter rule (' us' when the average is below 1.0 ms, otherwise ' ms'), instead of asserting a fixed sub-ms threshold in tests/samples_tests/smoke_tests/test_benchmark_app.py:536.",
+    "Alternatively, drop the absolute 1.0 ms latency assertion and keep only the structural checks (Latency:, Average:, Throughput, a numeric average) that do not depend on wall-clock timing.",
+    "If the test is blocking master, quarantine the failing parametrization on Windows CPU until the assertion is fixed.",
+    "Confirm that commit 68beeef5 does not shift latency: compare the average for this model on the parent commit and on 68beeef5 over several runs on the same runner."
+  ],
+  "prevention_strategies": "Do not assert wall-clock latency thresholds on shared CI runners. Derive expected output formatting from the measured values in the same run, or assert format-agnostic properties. Control the workload rather than relying on absolute timing.",
+  "historical_context": "Related but distinct signature: b878ff5ddae8734f (run 47821375288, commit 8d638a07). It failed the same test on the same Samples job, but on the ' us' unit assertion at line 527, not the 1.0 ms threshold. Both come from the same runner-timing sensitivity. This is the first record for signature 2d113551d2accd3b. Unrelated prior pattern 761a41dcfadcfd72 (MSBuild StackOverflowException during benchmark_app build) is a build-infrastructure issue. A GitHub issue search for the test name returned 5 matches, but all were hidden by the integrity policy and were not reviewed."
+}

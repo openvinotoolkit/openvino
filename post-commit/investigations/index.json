@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 204,
+  "total": 205,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2059,6 +2059,17 @@
       "category": "Flaky Test",
       "signature_hash": "b878ff5ddae8734f",
       "commit_sha": "8d638a073e24319a0dd7cc0eba99d70dc11931e0"
+    },
+    {
+      "investigation_id": "2026-12-07-15-30-38-641-47836853314",
+      "run_id": "47836853314",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47836853314",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-07T15:30:38Z",
+      "title": "Windows Samples test_benchmark_app_sub_ms_console_output_only fails average latency below 1.0 ms threshold on CPU",
+      "category": "Flaky Test",
+      "signature_hash": "2d113551d2accd3b",
+      "commit_sha": "68beeef5156b455e7996af00e2bc8d373c4b54fe"
     }
   ]
 }
