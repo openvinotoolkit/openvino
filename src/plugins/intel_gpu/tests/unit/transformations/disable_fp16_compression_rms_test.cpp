@@ -8,7 +8,6 @@
 #include <memory>
 #include <cstdint>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -42,8 +41,18 @@ static const std::string name_gather_unsqueeze = "gather_output_unsqueeze";
 static const std::string name_attention_rms = "gather_attention_rms";
 static const std::string name_final_add = "gather_final_add";
 static const std::string name_final_rms = "gather_final_rms";
-static const std::string name_unprotected_add = "unprotected_add";
-static const std::string name_fp32_consumer = "unprotected_fp32_consumer";
+static const std::string name_unprotected_rms = "unprotected_control_rms";
+static const std::vector<std::string> gather_precision_node_names = {
+    name_previous_rms,
+    name_previous_add,
+    name_previous_residual_add,
+    name_data_reshape,
+    name_gather,
+    name_gather_unsqueeze,
+    name_attention_rms,
+    name_final_add,
+    name_final_rms
+};
 
 // This model creates the exact pattern that DisableFP16CompForGemma3RMSPattern is looking for.
 // (Add, RMS) -> Add -> RMS
@@ -138,40 +147,13 @@ static std::shared_ptr<ov::Model> create_model_to_match_gather_topology() {
                                        ov::ParameterVector{previous_input, residual_input_1, residual_input_2, attention_input});
 }
 
-static std::shared_ptr<ov::Model> create_model_to_match_gather_topology_with_unprotected_add() {
-    auto model = create_model_to_match_gather_topology();
-    auto unprotected_input_1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 1, 4});
-    auto unprotected_input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, 1, 4});
-    auto unprotected_add = std::make_shared<ov::op::v1::Add>(unprotected_input_1, unprotected_input_2);
-    unprotected_add->set_friendly_name(name_unprotected_add);
-    auto fp32_consumer = std::make_shared<ov::op::v0::Convert>(unprotected_add, ov::element::f32);
-    fp32_consumer->set_friendly_name(name_fp32_consumer);
-    ov::disable_conversion(fp32_consumer, ov::element::f16);
-
-    std::shared_ptr<ov::Node> replaced_attention_input;
-    for (const auto& node : model->get_ops()) {
-        if (node->get_friendly_name() == name_attention_rms) {
-            replaced_attention_input = node->input_value(0).get_node_shared_ptr();
-            node->input(0).replace_source_output(fp32_consumer->output(0));
-            break;
-        }
-    }
-
-    ov::ParameterVector parameters;
-    for (const auto& parameter : model->get_parameters()) {
-        if (parameter.get() != replaced_attention_input.get()) {
-            parameters.push_back(parameter);
-        }
-    }
-    parameters.push_back(unprotected_input_1);
-    parameters.push_back(unprotected_input_2);
-
-    ov::OutputVector outputs;
-    for (const auto& result : model->get_results()) {
-        outputs.push_back(result->input_value(0));
-    }
-    auto converted_model = std::make_shared<ov::Model>(outputs, parameters);
-    return converted_model;
+static std::shared_ptr<ov::Model> create_unprotected_rms_control_model() {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 1, 4});
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, {1.0f});
+    auto rms = std::make_shared<ov::op::internal::RMS>(input, scale, 1e-5);
+    rms->set_friendly_name(name_unprotected_rms);
+    auto output = std::make_shared<ov::op::v0::Convert>(rms, ov::element::f16);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
 }
 
 static std::shared_ptr<ov::Model> create_model_with_residual_only_in_gather_indices() {
@@ -222,7 +204,9 @@ static std::shared_ptr<ov::Model> create_model_with_non_row_gather(int64_t batch
     previous_residual_add->set_friendly_name(name_previous_residual_add);
 
     auto data_shape_const = ov::op::v0::Constant::create(
-        ov::element::i32, ov::Shape{data_shape.size()}, std::vector<int32_t>(data_shape.begin(), data_shape.end()));
+        ov::element::i32,
+        ov::Shape{data_shape.size()},
+        std::vector<int32_t>{static_cast<int32_t>(data_shape[0]), static_cast<int32_t>(data_shape[1])});
     auto data_reshape = std::make_shared<ov::op::v1::Reshape>(previous_residual_add, data_shape_const, false);
     data_reshape->set_friendly_name(name_data_reshape);
     auto indices = ov::op::v0::Constant::create(ov::element::i32, indices_shape, indices_values);
@@ -246,39 +230,6 @@ static std::shared_ptr<ov::Model> create_model_with_non_row_gather(int64_t batch
                                                            attention_input});
 }
 
-static void disable_fp16_conversion_on_gather_residual_path(const std::shared_ptr<ov::Model>& model) {
-    const std::unordered_set<std::string> protected_names = {
-        name_previous_rms,
-        name_previous_add,
-        name_previous_residual_add,
-        name_data_reshape,
-        name_gather,
-        name_gather_unsqueeze,
-        name_attention_rms,
-        name_final_add,
-        name_final_rms
-    };
-
-    for (const auto& node : model->get_ops()) {
-        if (protected_names.count(node->get_friendly_name())) {
-            ov::disable_conversion(node, ov::element::f16);
-        }
-    }
-}
-
-static std::shared_ptr<ov::Model> create_fp16_converted_gather_reference() {
-    auto model = create_model_to_match_gather_topology_with_unprotected_add();
-    disable_fp16_conversion_on_gather_residual_path(model);
-
-    const precisions_map fp_convert_precision_map = {
-        {ov::element::f32, ov::element::f16}
-    };
-    const type_to_fuse_map empty_fuse_map;
-    ov::pass::ConvertPrecision convert_precision(fp_convert_precision_map, empty_fuse_map, true, false, true);
-    convert_precision.run_on_model(model);
-    return model;
-}
-
 static std::shared_ptr<ov::Node> find_node_by_friendly_name(const std::shared_ptr<ov::Model>& model,
                                                             const std::string& friendly_name) {
     for (const auto& node : model->get_ops()) {
@@ -287,6 +238,37 @@ static std::shared_ptr<ov::Node> find_node_by_friendly_name(const std::shared_pt
         }
     }
     return nullptr;
+}
+
+static void disable_fp16_conversion_on_gather_residual_path(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& name : gather_precision_node_names) {
+        const auto node = find_node_by_friendly_name(model, name);
+        ASSERT_NE(node, nullptr) << "Missing protected node: " << name;
+        ov::disable_conversion(node, ov::element::f16);
+    }
+}
+
+// Mirrors the GPU pipeline settings used around ConvertPrecision.
+static void register_fp16_conversion(ov::pass::Manager& manager) {
+    manager.register_pass<ov::pass::ConvertPrecision>(
+        precisions_map{{ov::element::f32, ov::element::f16}}, type_to_fuse_map{}, true, false, true);
+}
+
+static void expect_gather_residual_fp32(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& friendly_name : gather_precision_node_names) {
+        const auto node = find_node_by_friendly_name(model, friendly_name);
+        ASSERT_NE(node, nullptr) << "Missing protected node: " << friendly_name;
+        EXPECT_EQ(node->get_output_element_type(0), ov::element::f32)
+            << "Protected residual node changed precision: " << friendly_name;
+    }
+
+    const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(find_node_by_friendly_name(model, name_gather));
+    ASSERT_NE(gather, nullptr);
+    EXPECT_EQ(gather->get_input_element_type(0), ov::element::f32);
+
+    const auto final_rms = find_node_by_friendly_name(model, name_final_rms);
+    ASSERT_NE(final_rms, nullptr);
+    EXPECT_EQ(final_rms->get_input_element_type(0), ov::element::f32);
 }
 
 static void run_test(std::shared_ptr<ov::Model> model,
@@ -375,33 +357,47 @@ TEST_F(TransformationTestsF, OriginalRmsMatcherDoesNotProtectGatherResidual) {
     manager.register_pass<DisableFP16CompForGemma3RMSPattern>();
 }
 
-TEST_F(TransformationTestsF, GatherResidualStaysFP32DuringConversion) {
-    model = create_model_to_match_gather_topology_with_unprotected_add();
-    model_ref = create_fp16_converted_gather_reference();
+TEST(TransformationTests, GatherResidualStaysFP32DuringConversion) {
+    auto model = create_model_to_match_gather_topology();
 
-    const auto reference_gather = find_node_by_friendly_name(model_ref, name_gather);
-    const auto reference_final_rms = find_node_by_friendly_name(model_ref, name_final_rms);
-    const auto reference_unprotected_add = find_node_by_friendly_name(model_ref, name_unprotected_add);
-    const auto reference_fp32_consumer = find_node_by_friendly_name(model_ref, name_fp32_consumer);
-    ASSERT_NE(reference_gather, nullptr);
-    ASSERT_NE(reference_final_rms, nullptr);
-    ASSERT_NE(reference_unprotected_add, nullptr);
-    ASSERT_NE(reference_fp32_consumer, nullptr);
-    EXPECT_EQ(reference_gather->get_output_element_type(0), ov::element::f32);
-    EXPECT_EQ(reference_final_rms->get_output_element_type(0), ov::element::f32);
-    EXPECT_EQ(reference_unprotected_add->get_output_element_type(0), ov::element::f16);
-    EXPECT_EQ(reference_fp32_consumer->get_input_element_type(0), ov::element::f16);
-    EXPECT_EQ(reference_fp32_consumer->get_output_element_type(0), ov::element::f32);
-
+    ov::pass::Manager manager;
     manager.register_pass<DisableFP16CompForGemma3RMSGatherPattern>();
-    manager.register_pass<ov::pass::InjectionPass>([](std::shared_ptr<ov::Model> model) {
-        const auto unprotected_add = find_node_by_friendly_name(model, name_unprotected_add);
-        ASSERT_NE(unprotected_add, nullptr);
-        EXPECT_FALSE(ov::is_conversion_disabled(unprotected_add, ov::element::f16));
+    manager.register_pass<ov::pass::InjectionPass>([](std::shared_ptr<ov::Model> actual) {
+        for (const auto& friendly_name : gather_precision_node_names) {
+            const auto node = find_node_by_friendly_name(actual, friendly_name);
+            ASSERT_NE(node, nullptr) << "Missing actual node: " << friendly_name;
+            EXPECT_TRUE(ov::is_conversion_disabled(node, ov::element::f16))
+                << "Missing FP16 conversion protection for " << friendly_name;
+        }
     });
-    const precisions_map fp_convert_precision_map = {
-        {ov::element::f32, ov::element::f16}
-    };
-    const type_to_fuse_map empty_fuse_map;
-    manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map, empty_fuse_map, true, false, true);
+
+    register_fp16_conversion(manager);
+    manager.run_passes(model);
+
+    expect_gather_residual_fp32(model);
+}
+
+TEST(TransformationTests, UnprotectedRmsConvertsToFP16) {
+    auto model = create_unprotected_rms_control_model();
+
+    ov::pass::Manager manager;
+    manager.register_pass<DisableFP16CompForGemma3RMSGatherPattern>();
+    manager.register_pass<ov::pass::InjectionPass>([](std::shared_ptr<ov::Model> actual) {
+        for (const auto& node : actual->get_ops()) {
+            if (ov::is_type<ov::op::internal::RMS>(node)) {
+                EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f16));
+            }
+        }
+    });
+    register_fp16_conversion(manager);
+    manager.run_passes(model);
+
+    bool found_fp16_rms = false;
+    for (const auto& node : model->get_ops()) {
+        if (ov::is_type<ov::op::internal::RMS>(node)) {
+            found_fp16_rms = true;
+            EXPECT_EQ(node->get_output_element_type(0), ov::element::f16);
+        }
+    }
+    EXPECT_TRUE(found_fp16_rms) << "Unprotected RMS operation was not found after conversion";
 }

@@ -181,7 +181,6 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
     auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1, 2}, {0, 1});
     auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
     auto gather = std::make_shared<ov::op::v8::Gather>(data_reshape, indices, axis);
-    gather->set_friendly_name("gemma_gather");
 
     auto unsqueeze_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
     auto gather_unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(gather, unsqueeze_axis);
@@ -189,7 +188,6 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
     auto attention_rms = std::make_shared<ov::op::internal::RMS>(attention_input, scale, 1e-5);
     auto final_add = std::make_shared<ov::op::v1::Add>(attention_rms, gather_unsqueeze);
     auto final_rms = std::make_shared<ov::op::internal::RMS>(final_add, scale, 1e-5);
-    final_rms->set_friendly_name("gemma_final_rms");
     auto model = std::make_shared<ov::Model>(ov::OutputVector{final_rms},
                                              ov::ParameterVector{previous_input,
                                                                  residual_input_1,
@@ -237,19 +235,15 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
 
     const auto runtime_model = compiled_model.get_runtime_model();
     std::shared_ptr<ov::Node> runtime_gather;
-    std::shared_ptr<ov::Node> runtime_final_rms;
     for (const auto& node : runtime_model->get_ordered_ops()) {
-        if (node->get_friendly_name() == "gemma_gather") {
-            runtime_gather = node;
-        } else if (node->get_friendly_name() == "gemma_final_rms") {
-            runtime_final_rms = node;
+        if (const auto gather_node = ov::as_type_ptr<ov::op::v8::Gather>(node)) {
+            runtime_gather = gather_node;
+            break;
         }
     }
     ASSERT_NE(runtime_gather, nullptr);
-    ASSERT_NE(runtime_final_rms, nullptr);
     EXPECT_EQ(runtime_gather->get_input_element_type(0), ov::element::f32);
     EXPECT_EQ(runtime_gather->get_output_element_type(0), ov::element::f32);
-    EXPECT_EQ(runtime_final_rms->get_input_element_type(0), ov::element::f32);
 }
 
 const std::vector<ov::element::Type> input_precisions = {ov::element::f32, ov::element::f16};
