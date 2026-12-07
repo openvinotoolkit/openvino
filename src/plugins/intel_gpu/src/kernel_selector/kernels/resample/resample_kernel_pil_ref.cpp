@@ -133,6 +133,18 @@ DataTensor GetIntermediateBufferSize(const resample_params& params) {
     return result;
 }
 
+// The coefficient kernels compute one output column/row per work-item and return early for ids >= OUT_DIM_SIZE, so
+// the GWS is rounded up to a multiple of the LWS. Without the rounding, an output size above maxWorkGroupSize that is
+// not a multiple of it (e.g. 3392 with maxWorkGroupSize 1024) gives a GWS that is not divisible by the LWS, the kernel
+// is rejected by CheckDispatchData and the node has no implementation.
+ResampleKernelBase::DispatchData GetCoefficientsDispatchData(size_t outputSize, size_t maxWorkGroupSize) {
+    ResampleKernelBase::DispatchData dispatchData;
+    const size_t lws = std::max<size_t>(1, std::min(outputSize, maxWorkGroupSize));
+    dispatchData.gws = {RoundUp(outputSize, lws), 1, 1};
+    dispatchData.lws = {lws, 1, 1};
+    return dispatchData;
+}
+
 } // anonymous namespace
 
 ParamsKey ResampleKernelPilRef::GetSupportedKey() const {
@@ -166,10 +178,7 @@ ResampleKernelBase::DispatchData ResampleKernelPilRef::SetDefaultForKernel(Kerne
     ResampleKernelBase::DispatchData dispatchData;
     switch (id) {
     case ResampleKernelPilRef::eCalcHorizontalCoefficients: {
-        auto outputHorizontalSize = ExtractDim(arg.outputs[0], arg.axes[eHorizontal]).v;
-        dispatchData.gws = std::vector<std::size_t>{outputHorizontalSize, 1, 1};
-        dispatchData.lws = std::vector<std::size_t>{std::min(outputHorizontalSize, arg.engineInfo.maxWorkGroupSize), 1, 1};
-        return dispatchData;
+        return GetCoefficientsDispatchData(getOutputHorizontalSize(arg), arg.engineInfo.maxWorkGroupSize);
     }
     case ResampleKernelPilRef::eResampleHorizontal: {
         const auto& output = NeedVerticalPass(arg) ? GetIntermediateBufferSize(arg) : arg.outputs[0];
@@ -183,10 +192,7 @@ ResampleKernelBase::DispatchData ResampleKernelPilRef::SetDefaultForKernel(Kerne
         return dispatchData;
     }
     case ResampleKernelPilRef::eCalcVerticalCoefficients: {
-        auto outputVerticalSize = ExtractDim(arg.outputs[0], arg.axes[eVertical]).v;
-        dispatchData.gws = std::vector<std::size_t>{outputVerticalSize, 1, 1};
-        dispatchData.lws = std::vector<std::size_t>{std::min(outputVerticalSize, arg.engineInfo.maxWorkGroupSize), 1, 1};
-        return dispatchData;
+        return GetCoefficientsDispatchData(getOutputVerticalSize(arg), arg.engineInfo.maxWorkGroupSize);
     }
     case ResampleKernelPilRef::eResampleVertical: {
         const auto& output = arg.outputs[0];

@@ -23,12 +23,19 @@
 #include "moe_3gemm_fused_inst.h"
 #include "moe_3gemm_test_data.h"
 #include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
 
-class moe_3gemm_offload_fallback : public ::testing::TestWithParam<std::tuple<size_t, bool, bool>> {
+// tokens, u4 weights, shared expert, offloaded expert slots (0: resident)
+using moe_3gemm_offload_params = std::tuple<size_t, bool, bool, size_t>;
+
+class moe_3gemm_offload_fallback : public ::testing::TestWithParam<moe_3gemm_offload_params> {
 protected:
+    static constexpr size_t hidden = 128;
+    static constexpr size_t experts = 4;
+    static constexpr size_t top_k = 2;
     std::filesystem::path weights_path;
 
     void TearDown() override {
@@ -38,154 +45,206 @@ protected:
             EXPECT_FALSE(error) << error.message();
         }
     }
+
+    // Distinct per expert so that a scale or zero point read for another expert changes the result
+    static float routed_scale(size_t expert) {
+        return static_cast<float>(ov::float16(0.01f * (1.0f + 0.25f * static_cast<float>(expert))));
+    }
+    static uint8_t routed_zp(size_t expert) {
+        return static_cast<uint8_t>(expert % 2);
+    }
+    static uint8_t routed_weight(size_t expert, size_t projection) {
+        return static_cast<uint8_t>(expert + projection + 1);
+    }
+
+    // Only the routed weights are streamed from the weights file (partially uploaded constants), scales and zero points stay resident
+    topology build_topology(size_t tokens, bool is_u4, bool shared, size_t capacity) {
+        auto& engine = get_test_engine();
+        auto& stream = get_test_stream();
+        const auto weight_type = is_u4 ? data_types::u4 : data_types::u8;
+        topology topo;
+        topo.add(input_layout("hidden", layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("routing", layout{ov::Shape{1, tokens, top_k}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("indices", layout{ov::Shape{1, tokens, top_k}, data_types::i32, format::bfyx}));
+        std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
+
+        weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + ".bin");
+        std::ofstream file(weights_path, std::ios::binary);
+        OPENVINO_ASSERT(file.is_open());
+        std::vector<size_t> offsets(moe_3gemm_fused_compressed::serialized_weight_offset_count);
+        size_t file_offset = 0;
+        const auto pack = [is_u4](uint8_t value) {
+            return is_u4 ? static_cast<uint8_t>(value | (value << 4)) : value;
+        };
+        for (size_t part = 0; part < (shared ? 2U : 1U); ++part) {
+            const bool routed = part == 0;
+            const size_t count = routed ? experts : 1;
+            for (size_t projection = 0; projection < 3; ++projection) {
+                for (size_t kind = 0; kind < 3; ++kind) {
+                    const auto type = kind == 1 ? data_types::f16 : weight_type;
+                    const ov::Shape shape = kind == 0 ? ov::Shape{count, hidden, 1, hidden} : ov::Shape{count, hidden, 1};
+                    const layout full_layout{shape, type, format::bfyx};
+                    auto full = engine.allocate_memory(full_layout);
+                    if (kind == 1) {
+                        std::vector<ov::float16> scales(count * hidden);
+                        for (size_t e = 0; e < count; ++e) {
+                            std::fill_n(scales.begin() + e * hidden, hidden, ov::float16(routed ? routed_scale(e) : 0.01f));
+                        }
+                        set_values(full, scales);
+                    } else {
+                        std::vector<uint8_t> bytes(full_layout.bytes_count(), 0);
+                        const size_t expert_bytes = bytes.size() / count;
+                        for (size_t e = 0; e < count; ++e) {
+                            const uint8_t value = kind == 0 ? (routed ? routed_weight(e, projection) : 2) : (routed ? routed_zp(e) : 0);
+                            std::fill_n(bytes.begin() + e * expert_bytes, expert_bytes, pack(value));
+                        }
+                        set_values(full, bytes);
+                    }
+                    stream.finish();
+                    const std::string name = "weight_" + std::to_string(part) + "_" + std::to_string(projection) + "_" + std::to_string(kind);
+                    if (routed && kind == 0 && capacity > 0) {
+                        offsets[projection] = file_offset;
+                        mem_lock<uint8_t, mem_lock_type::read> bytes(full, stream);
+                        file.write(reinterpret_cast<const char*>(bytes.data()), full_layout.bytes_count());
+                        OPENVINO_ASSERT(file.good());
+                        file_offset += full_layout.bytes_count();
+                        auto slot_shape = shape;
+                        slot_shape[0] = capacity;
+                        auto slot = engine.allocate_memory(layout{slot_shape, type, format::bfyx}, engine.get_preferred_memory_allocation_type(), false);
+                        topo.add(data(name, engine.reinterpret_buffer(*slot, full_layout), true));
+                    } else {
+                        topo.add(data(name, full));
+                    }
+                    inputs.emplace_back(name);
+                }
+            }
+        }
+        file.close();
+        OPENVINO_ASSERT(!file.fail());
+        if (shared) {
+            auto scalar = engine.allocate_memory(layout{ov::PartialShape{1, hidden}, data_types::f16, format::bfyx});
+            set_values(scalar, std::vector<ov::float16>(hidden, ov::float16(0)));
+            topo.add(data("shared_scalar", scalar));
+            inputs.emplace_back("shared_scalar");
+        }
+
+        MOECompressed::Config config{};
+        config.hidden_size = hidden;
+        config.inter_size = hidden;
+        config.num_expert = experts;
+        config.top_k = top_k;
+        config.group_size = hidden;
+        config.num_shared_expert = shared ? 1 : 0;
+        config.has_zp = true;
+        config.out_type = data_types::f16;
+        topo.add(moe_3gemm_fused_compressed("moe", inputs, config, offsets, weights_path, capacity));
+        return topo;
+    }
+
+    static ExecutionConfig get_config() {
+        auto config = get_test_default_config(get_test_engine());
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        return config;
+    }
+
+    // Runs `iterations` steps with experts {0, 1} or {2, 3}, so the slots are reloaded, and checks the outputs
+    static void run_and_check(network& net, size_t tokens, bool shared, size_t iterations) {
+        auto& engine = get_test_engine();
+        auto& stream = net.get_stream();
+        auto input = engine.allocate_memory(layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx});
+        auto routing = engine.allocate_memory(layout{ov::Shape{1, tokens, top_k}, data_types::f16, format::bfyx});
+        auto indices = engine.allocate_memory(layout{ov::Shape{1, tokens, top_k}, data_types::i32, format::bfyx});
+        net.set_input_data("hidden", input);
+        net.set_input_data("routing", routing);
+        net.set_input_data("indices", indices);
+        for (size_t iteration = 0; iteration < iterations; ++iteration) {
+            SCOPED_TRACE(iteration);
+            const size_t first_expert = iteration % 2 == 1 ? 2 : 0;
+            const ov::float16 x(0.1f * static_cast<float>(iteration % 3 + 1));
+            set_values(input, std::vector<ov::float16>(tokens * hidden, x));
+            std::vector<int32_t> ids(tokens * top_k);
+            std::vector<ov::float16> routes(tokens * top_k);
+            for (size_t t = 0; t < tokens; ++t) {
+                ids[t * top_k] = static_cast<int32_t>(first_expert);
+                ids[t * top_k + 1] = static_cast<int32_t>(first_expert + 1);
+                routes[t * top_k] = ov::float16(0.25f);
+                routes[t * top_k + 1] = ov::float16(0.75f);
+            }
+            set_values(indices, ids);
+            set_values(routing, routes);
+            stream.finish();
+            const auto outputs = net.execute();
+            auto output = outputs.at("moe").get_memory();
+            mem_lock<ov::float16, mem_lock_type::read> result(output, stream);
+            auto expert_output = [&](float gate_weight, float up_weight, float down_weight, float scale) {
+                const float gate = hidden * static_cast<float>(x) * gate_weight * scale;
+                const float up = hidden * static_cast<float>(x) * up_weight * scale;
+                return hidden * (gate / (1.0f + std::exp(-gate))) * up * down_weight * scale;
+            };
+            auto routed_output = [&](size_t e) {
+                const auto w = [&](size_t projection) {
+                    return static_cast<float>(routed_weight(e, projection)) - static_cast<float>(routed_zp(e));
+                };
+                return expert_output(w(0), w(1), w(2), routed_scale(e));
+            };
+            float expected = 0.25f * routed_output(first_expert) + 0.75f * routed_output(first_expert + 1);
+            if (shared) {
+                expected += 0.5f * expert_output(2, 2, 2, static_cast<float>(ov::float16(0.01f)));
+            }
+            ASSERT_EQ(output->get_layout().count(), tokens * hidden);
+            for (size_t i = 0; i < tokens * hidden; ++i) {
+                ASSERT_NEAR(static_cast<float>(result[i]), expected, std::abs(expected) * 0.01f + 0.002f) << i;
+            }
+            mem_lock<ov::float16, mem_lock_type::read> routing_result(routing, stream);
+            for (size_t i = 0; i < routes.size(); ++i) {
+                EXPECT_EQ(routing_result[i], routes[i]);
+            }
+        }
+    }
 };
 
 TEST_P(moe_3gemm_offload_fallback, one_slot_matches_reference) {
-    const auto [tokens, is_u4, shared] = GetParam();
+    const auto [tokens, is_u4, shared, capacity] = GetParam();
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "No immad support";
     }
-    auto& stream = get_test_stream();
-    constexpr size_t hidden = 128;
-    constexpr size_t experts = 4;
-    constexpr size_t top_k = 2;
-    const auto weight_type = is_u4 ? data_types::u4 : data_types::u8;
-    topology topo;
-    auto input = engine.allocate_memory(layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx});
-    auto routing = engine.allocate_memory(layout{ov::Shape{1, tokens, top_k}, data_types::f16, format::bfyx});
-    auto indices = engine.allocate_memory(layout{ov::Shape{1, tokens, top_k}, data_types::i32, format::bfyx});
-    topo.add(input_layout("hidden", input->get_layout()));
-    topo.add(input_layout("routing", routing->get_layout()));
-    topo.add(input_layout("indices", indices->get_layout()));
-    std::vector<input_info> inputs{input_info("hidden"), input_info("routing"), input_info("indices")};
-
-    weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + ".bin");
-    std::ofstream file(weights_path, std::ios::binary);
-    ASSERT_TRUE(file.is_open());
-    std::vector<size_t> offsets(9);
-    size_t file_offset = 0;
-    for (size_t part = 0; part < (shared ? 2U : 1U); ++part) {
-        const bool routed = part == 0;
-        const size_t count = routed ? experts : 1;
-        for (size_t projection = 0; projection < 3; ++projection) {
-            for (size_t kind = 0; kind < 3; ++kind) {
-                const auto type = kind == 1 ? data_types::f16 : weight_type;
-                const ov::Shape shape = kind == 0 ? ov::Shape{count, hidden, 1, hidden}
-                                                 : ov::Shape{count, hidden, 1};
-                const layout full_layout{shape, type, format::bfyx};
-                auto full = engine.allocate_memory(full_layout);
-                if (kind == 1) {
-                    set_values(full, std::vector<ov::float16>(count * hidden, ov::float16(0.01f)));
-                } else {
-                    std::vector<uint8_t> bytes(full_layout.bytes_count(), 0);
-                    const size_t expert_bytes = bytes.size() / count;
-                    if (kind == 0) {
-                        for (size_t e = 0; e < count; ++e) {
-                            const uint8_t value = static_cast<uint8_t>(routed ? e + projection + 1 : 2);
-                            std::fill_n(bytes.begin() + e * expert_bytes,
-                                        expert_bytes,
-                                        is_u4 ? static_cast<uint8_t>(value | (value << 4)) : value);
-                        }
-                    }
-                    set_values(full, bytes);
-                }
-                stream.finish();
-                const std::string name = "weight_" + std::to_string(part) + "_" +
-                                         std::to_string(projection) + "_" + std::to_string(kind);
-                if (routed) {
-                    offsets[kind * 3 + projection] = file_offset;
-                    mem_lock<uint8_t, mem_lock_type::read> bytes(full, stream);
-                    file.write(reinterpret_cast<const char*>(bytes.data()), full_layout.bytes_count());
-                    ASSERT_TRUE(file.good());
-                    file_offset += full_layout.bytes_count();
-                    auto slot_shape = shape;
-                    slot_shape[0] = 1;
-                    auto slot = engine.allocate_memory(layout{slot_shape, type, format::bfyx},
-                                                       engine.get_preferred_memory_allocation_type(),
-                                                       false);
-                    ASSERT_EQ(slot->size(), full_layout.bytes_count() / experts);
-                    topo.add(data(name, engine.reinterpret_buffer(*slot, full_layout), true));
-                } else {
-                    topo.add(data(name, full));
-                }
-                inputs.emplace_back(name);
-            }
-        }
-    }
-    file.close();
-    ASSERT_FALSE(file.fail());
-    if (shared) {
-        auto scalar = engine.allocate_memory(layout{ov::PartialShape{1, hidden}, data_types::f16, format::bfyx});
-        set_values(scalar, std::vector<ov::float16>(hidden, ov::float16(0)));
-        topo.add(data("shared_scalar", scalar));
-        inputs.emplace_back("shared_scalar");
+    network net(engine, build_topology(tokens, is_u4, shared, capacity), get_config());
+    const auto moe_inst = net.get_primitive("moe");
+    std::vector<memory::ptr> constant_inputs;
+    for (size_t i = 3; i < moe_inst->dependencies().size(); ++i) {
+        constant_inputs.push_back(moe_inst->input_memory_ptr(i));
     }
 
-    MOECompressed::Config config{};
-    config.hidden_size = hidden;
-    config.inter_size = hidden;
-    config.num_expert = experts;
-    config.top_k = top_k;
-    config.group_size = hidden;
-    config.num_shared_expert = shared ? 1 : 0;
-    config.has_zp = true;
-    config.out_type = data_types::f16;
-    topo.add(moe_3gemm_fused_compressed("moe", inputs, config, offsets, weights_path, 1));
-    auto net_config = get_test_default_config(engine);
-    net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    network net(engine, topo, net_config);
-    net.set_input_data("hidden", input);
-    net.set_input_data("routing", routing);
-    net.set_input_data("indices", indices);
+    run_and_check(net, tokens, shared, 3);
 
-    const float scale = static_cast<float>(ov::float16(0.01f));
-    for (size_t iteration = 0; iteration < 3; ++iteration) {
-        SCOPED_TRACE(iteration);
-        const int32_t first_expert = iteration == 1 ? 2 : 0;
-        const ov::float16 x(0.1f * static_cast<float>(iteration + 1));
-        set_values(input, std::vector<ov::float16>(tokens * hidden, x));
-        std::vector<int32_t> ids(tokens * top_k);
-        std::vector<ov::float16> routes(tokens * top_k);
-        for (size_t t = 0; t < tokens; ++t) {
-            ids[t * top_k] = first_expert;
-            ids[t * top_k + 1] = first_expert + 1;
-            routes[t * top_k] = ov::float16(0.25f);
-            routes[t * top_k + 1] = ov::float16(0.75f);
-        }
-        set_values(indices, ids);
-        set_values(routing, routes);
-        stream.finish();
-        const auto outputs = net.execute();
-        auto output = outputs.at("moe").get_memory();
-        mem_lock<ov::float16, mem_lock_type::read> result(output, stream);
-        auto expert_output = [&](float gate_weight, float up_weight, float down_weight) {
-            const float gate = hidden * static_cast<float>(x) * gate_weight * scale;
-            const float up = hidden * static_cast<float>(x) * up_weight * scale;
-            return hidden * (gate / (1.0f + std::exp(-gate))) * up * down_weight * scale;
-        };
-        const float e = static_cast<float>(first_expert);
-        float expected = 0.25f * expert_output(e + 1, e + 2, e + 3) +
-                         0.75f * expert_output(e + 2, e + 3, e + 4);
-        if (shared) {
-            expected += 0.5f * expert_output(2, 2, 2);
-        }
-        ASSERT_EQ(output->get_layout().count(), tokens * hidden);
-        for (size_t i = 0; i < tokens * hidden; ++i) {
-            ASSERT_NEAR(static_cast<float>(result[i]), expected, std::abs(expected) * 0.01f + 0.002f) << i;
-        }
-        mem_lock<ov::float16, mem_lock_type::read> routing_result(routing, stream);
-        for (size_t i = 0; i < routes.size(); ++i) {
-            EXPECT_EQ(routing_result[i], routes[i]);
-        }
+    for (size_t i = 3; i < moe_inst->dependencies().size(); ++i) {
+        EXPECT_EQ(moe_inst->input_memory_ptr(i), constant_inputs[i - 3]) << "input " << i << " was replaced";
     }
+}
+
+class moe_3gemm_offload_streams : public moe_3gemm_offload_fallback {};
+
+// The expert slots are bound to the first network that executes; another network of the program fails explicitly
+TEST_F(moe_3gemm_offload_streams, second_network_is_rejected) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "No immad support";
+    }
+    constexpr size_t tokens = 1;
+    auto prog = program::build_program(engine, build_topology(tokens, false, false, 2), get_config());
+    network first(prog, 0);
+    network second(prog, 1);
+    run_and_check(first, tokens, false, 2);
+    OV_EXPECT_THROW(run_and_check(second, tokens, false, 1), ov::Exception, ::testing::HasSubstr("supports a single stream only"));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_offload_fallback,
                          ::testing::Combine(::testing::Values(size_t{1}, size_t{2}, size_t{16}, size_t{33}),
                                             ::testing::Bool(),
-                                            ::testing::Bool()));
+                                            ::testing::Bool(),
+                                            ::testing::Values(size_t{0}, size_t{1}, size_t{2})));
 
 struct Moe3GemmConfig {
     size_t batch_size;
@@ -298,8 +357,10 @@ struct Moe3GemmReference {
                 for (size_t r = 0; r < rows; ++r) {
                     size_t g = r / group_size;
                     float s = static_cast<float>(scales[e * num_groups + g * cols + c]);
-                    float z = static_cast<float>(zps[e * num_groups + g * cols + c]);
-                    out[offset + r * cols + c] = (static_cast<float>(q_data[offset + c * rows + r]) - z) * s;
+                    const auto raw = q_data[offset + c * rows + r];
+                    const float q = config.is_signed ? static_cast<float>(static_cast<int8_t>(raw)) : static_cast<float>(raw);
+                    const float z = zps.empty() ? 0.0f : static_cast<float>(zps[e * num_groups + g * cols + c]);
+                    out[offset + r * cols + c] = (q - z) * s;
                 }
             }
         }
@@ -401,7 +462,8 @@ struct Moe3GemmReference {
                                   expert_weights.begin() + top_k,
                                   expert_weights.end(),
                                   [](const std::pair<float, size_t>& a, const std::pair<float, size_t>& b) {
-                                      return a.first > b.first;
+                                      // Ties go to the lower expert index, as in moe_router_fused
+                                      return a.first > b.first || (a.first == b.first && a.second < b.second);
                                   });
 
                 // Normalize top-k weights
@@ -493,7 +555,8 @@ struct Moe3GemmReference {
                                   expert_weights.begin() + top_k,
                                   expert_weights.end(),
                                   [](const std::pair<float, size_t>& a, const std::pair<float, size_t>& b) {
-                                      return a.first > b.first;
+                                      // Ties go to the lower expert index, as in moe_router_fused
+                                      return a.first > b.first || (a.first == b.first && a.second < b.second);
                                   });
 
                 // Gather sigmoid scores at top-k indices and normalize
@@ -573,6 +636,20 @@ private:
     }
 };
 
+// Whether the expert GEMMs run on dynamically quantized activations for these DYNAMIC_QUANTIZATION_GROUP_SIZE(_MAX)
+// values: the activation groups are 128 or 64 values that divide the weight groups
+static bool expects_moe_dyn_quan(uint64_t dq_group_size, uint64_t dq_group_size_max, size_t weight_group_size) {
+    if (dq_group_size == 0 || dq_group_size > dq_group_size_max) {
+        return false;
+    }
+    for (uint64_t act_group_size : {128, 64}) {
+        if (act_group_size <= dq_group_size && weight_group_size % act_group_size == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct Moe3GemmTestParams {
     size_t seq_len;
     bool is_u4;
@@ -582,10 +659,11 @@ struct Moe3GemmTestParams {
     size_t top_k;
     size_t group_size;
     bool is_signed = false;
-    size_t lru_expert_num = 0;        // > 0: expert weights are offloaded to disk (OFFLOAD_RATIO path)
-    bool micro_gemm_prefill = false;  // true: prefill uses the micro-GEMM path (grouped GEMM off)
-    size_t routed_experts = 0;        // > 0: tokens are routed only to the first routed_experts experts
-    size_t executions = 1;            // > 1: execute() again on new inputs of the same shape
+    size_t lru_expert_num = 0;  // > 0: expert weights are offloaded to disk (OFFLOAD_RATIO path)
+    size_t executions = 1;      // > 1: execute() again on new inputs of the same shape
+    uint64_t dq_group_size = UINT64_MAX;
+    uint64_t dq_group_size_max = UINT64_MAX;
+    size_t dq_threshold = 32;  // GPU_MOE_DYNAMIC_QUANTIZATION_THRESHOLD
 };
 
 class moe_3gemm_compressed_gpu_random : public ::testing::TestWithParam<std::tuple<cldnn::MoERouterFused::RoutingType, Moe3GemmTestParams>> {};
@@ -595,9 +673,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "No immad support";
-    }
-    if (param.micro_gemm_prefill && engine.get_device_info().arch < gpu_arch::xe2) {
-        GTEST_SKIP() << "Micro-GEMM prefill needs Xe2 or newer";
     }
 
     tests::random_generator rg(GET_SUITE_NAME);
@@ -616,19 +691,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     // Generate random data
     auto hidden_states = rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.hidden_size, -1.0f, 1.0f, 1000);
     auto routing_weights = rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.num_experts, 0.0f, 1.0f, 1000);
-    // Experts after the first routed_experts get a logit below every random one, so top-k never selects them.
-    const size_t routed_experts = param.routed_experts;
-    auto restrict_routing = [&](std::vector<ov::float16>& logits) {
-        if (routed_experts == 0) {
-            return;
-        }
-        for (size_t t = 0; t < config.batch_size * config.seq_len; ++t) {
-            for (size_t e = routed_experts; e < config.num_experts; ++e) {
-                logits[t * config.num_experts + e] = ov::float16(-1.0f);
-            }
-        }
-    };
-    restrict_routing(routing_weights);
 
     auto w0_data = rg.generate_random_1d<float>(config.num_experts * config.hidden_size * config.inter_size, -1.0f, 0.0f, 1000);
     auto w1_data = rg.generate_random_1d<float>(config.num_experts * config.hidden_size * config.inter_size, -1.0f, 0.0f, 1000);
@@ -771,9 +833,9 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
                                        input_info("w2_scale"),
                                        input_info("w2_zp")};
 
-    // Offload: resident slots are refilled from a weights file holding the same tensors in plugin order
-    // (weights, scales, zero points for gate/up/down). One quantization group per row keeps the file
-    // layout identical to the device layout.
+    // Offload: resident slots are refilled from a weights file holding the routed weights (gate/up/down) in plugin order.
+    // Scales and zero points are not streamed: they stay resident and the slot copies are made from them.
+    // One quantization group per row keeps the file layout identical to the device layout.
     std::vector<size_t> weight_bin_offsets;
     // One file per test process: parallel test runners execute these cases at the same time.
     auto weights_path = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_moe_3gemm_otd_weights.bin");
@@ -796,12 +858,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         append(w0_q_packed.data(), w0_q_packed.size());
         append(w1_q_packed.data(), w1_q_packed.size());
         append(w2_q_packed.data(), w2_q_packed.size());
-        append(w0_scale.data(), w0_scale.size() * sizeof(ov::float16));
-        append(w1_scale.data(), w1_scale.size() * sizeof(ov::float16));
-        append(w2_scale.data(), w2_scale.size() * sizeof(ov::float16));
-        append(w0_zp_packed.data(), w0_zp_packed.size());
-        append(w1_zp_packed.data(), w1_zp_packed.size());
-        append(w2_zp_packed.data(), w2_zp_packed.size());
     }
 
     topology.add(moe_3gemm_fused_compressed("moe_3gemm_fused_compressed",
@@ -813,21 +869,19 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    if (param.micro_gemm_prefill) {
-        net_config.set_property(ov::intel_gpu::moe_use_micro_gemm_prefill(true));
-        net_config.set_property(ov::intel_gpu::moe_use_grouped_gemm_prefill(false));
-    }
+    net_config.set_user_property(ov::hint::dynamic_quantization_group_size(param.dq_group_size));
+    net_config.set_user_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max(param.dq_group_size_max));
+    net_config.set_property(ov::intel_gpu::moe_dynamic_quantization_threshold(param.dq_threshold));
     network network(engine, topology, net_config);
     network.set_input_data("hidden_states", hidden_states_mem);
     network.set_input_data("routing_weights", routing_weights_mem);
 
-    // When all routed experts fit in the resident slots, the batched GEMV kernels (seq_len <= 32) and the
-    // micro-GEMM prefill kernels read remapped slot ids from a host buffer. They may still be running when
+    // When all routed experts fit in the resident slots, the batched GEMV kernels (seq_len <= 32)
+    // read remapped slot ids from a host buffer. They may still be running when
     // execute() returns, so the buffer must stay alive. A later call of the same size reuses it.
     const size_t slot_id_bytes = config.seq_len * config.top_k * sizeof(uint32_t);
-    const bool fits_resident_slots =
-        config.seq_len * config.top_k <= param.lru_expert_num || (param.routed_experts > 0 && param.routed_experts <= param.lru_expert_num);
-    const bool reads_slot_ids = config.seq_len <= 32 || param.micro_gemm_prefill;
+    const bool fits_resident_slots = config.seq_len * config.top_k <= param.lru_expert_num;
+    const bool reads_slot_ids = config.seq_len <= 32;
     const bool checks_slot_ids = param.lru_expert_num > 0 && fits_resident_slots && reads_slot_ids;
     // SigmoidBias routing performs all routing math (sigmoid, bias, normalization) in f16 on the kernel side,
     // while the reference uses f32, leading to slightly larger numerical divergence than Softmax.
@@ -841,7 +895,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     for (size_t run = 1; run < param.executions; ++run) {
         run_hidden.push_back(rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.hidden_size, -1.0f, 1.0f, 1000));
         run_routing.push_back(rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.num_experts, 0.0f, 1.0f, 1000));
-        restrict_routing(run_routing.back());
         run_inputs.push_back(create_f16_tensor_3d(run_hidden.back(), config.batch_size, config.seq_len, config.hidden_size));
         run_inputs.push_back(create_f16_tensor_3d(run_routing.back(), config.batch_size, config.seq_len, config.num_experts));
     }
@@ -875,6 +928,16 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
             ASSERT_NEAR(static_cast<float>(output_ptr[i]), static_cast<float>(ref_output[i]), tolerance) << "execute() #" << run + 1;
         }
     }
+
+    // Resident prefill on the OneDNN grouped GEMM quantizes the activations for u4 weights; u8 ones have a zero point
+    const bool dyn_quan = param.lru_expert_num == 0 && config.seq_len > 32 && config.seq_len > param.dq_threshold &&
+                          engine.get_device_info().arch >= gpu_arch::xe2 && param.is_u4 &&
+                          expects_moe_dyn_quan(param.dq_group_size, param.dq_group_size_max, config.group_size);
+    const auto moe_inst = network.get_primitive("moe_3gemm_fused_compressed");
+    const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+    for (const char* kernel_name : {"moe_3gemm_dyn_quan_quantize_gate_up", "moe_3gemm_dyn_quan_quantize_down", "moe_gather_ref_prefill_gather_i8"}) {
+        ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, dyn_quan) << kernel_name << ", executed kernels: " << executed_kernels;
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
@@ -892,7 +955,9 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                                               Moe3GemmTestParams{33, true, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{33, false, 128, 256, 4, 2, 128},
                                                               Moe3GemmTestParams{48, true, 128, 256, 4, 2, 128},
-                                                              Moe3GemmTestParams{48, false, 128, 256, 4, 2, 128})));
+                                                              Moe3GemmTestParams{48, false, 128, 256, 4, 2, 128},
+                                                              // u4 prefill on f16 activations
+                                                              Moe3GemmTestParams{48, true, 128, 256, 4, 2, 128, false, 0, 1, 0})));
 
 // Sub-128 weight quantization group size (e.g. trinity-mini afmoe uses group_size=64
 // with SIGMOID_BIAS routing). Limited to SIGMOID_BIAS to mirror real model usage and
@@ -904,7 +969,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
                                                               Moe3GemmTestParams{16, true, 128, 256, 4, 2, 64},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 64},
                                                               Moe3GemmTestParams{1, true, 256, 512, 4, 2, 64},
-                                                              Moe3GemmTestParams{1, false, 256, 512, 4, 2, 64})));
+                                                              Moe3GemmTestParams{1, false, 256, 512, 4, 2, 64},
+                                                              // GGUF 32-weight groups: inside one GEMV iteration on 32-wide subgroups.
+                                                              // An inter_size of 192 is no multiple of 4 * 32: 2 elements per lane there.
+                                                              Moe3GemmTestParams{1, true, 128, 192, 4, 2, 32},
+                                                              Moe3GemmTestParams{1, false, 128, 192, 4, 2, 32},
+                                                              Moe3GemmTestParams{1, true, 128, 256, 4, 2, 32},
+                                                              Moe3GemmTestParams{1, false, 128, 256, 4, 2, 32},
+                                                              Moe3GemmTestParams{48, true, 128, 256, 4, 2, 32})));
 
 // Batched GEMV: MTP/speculative decoding scenarios where token_num is 2-16.
 // These small batch sizes exercise the batched GEMV path (exec_batched_gemv)
@@ -946,18 +1018,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                                             ::testing::Values(Moe3GemmTestParams{2, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
-                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, false, 0, 2})));
-
-// Offloaded expert weights on the micro-GEMM prefill path: 40 tokens is above the batched GEMV threshold (32), and
-// micro-GEMM needs Xe2 and 4-bit weights. Routing restricted to 4 experts fits the 4 resident slots, so the prefill
-// kernels run on remapped slot ids; unrestricted routing can exceed them and fall back to the per-expert loop.
-// The third case calls execute() twice with new inputs of the same size, so the second call reuses the slot-id buffer.
-INSTANTIATE_TEST_SUITE_P(smoke_prefill_micro_gemm_offload,
-                         moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX),
-                                            ::testing::Values(Moe3GemmTestParams{40, true, 256, 256, 8, 2, 256, false, 4, true, 4},
-                                                              Moe3GemmTestParams{40, true, 256, 256, 8, 2, 256, false, 4, true, 0},
-                                                              Moe3GemmTestParams{40, true, 256, 256, 8, 2, 256, false, 4, true, 4, 2})));
+                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2})));
 
 class moe_3gemm_compressed_gpu_u4 : public ::testing::TestWithParam<cldnn::MoERouterFused::RoutingType> {};
 
@@ -1570,6 +1631,9 @@ TEST_P(moe_3gemm_compressed_gpu_symmetric_random, moe_accuracy_test_symmetric) {
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    net_config.set_user_property(ov::hint::dynamic_quantization_group_size(param.dq_group_size));
+    net_config.set_user_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max(param.dq_group_size_max));
+    net_config.set_property(ov::intel_gpu::moe_dynamic_quantization_threshold(param.dq_threshold));
     network network(engine, topology, net_config);
     network.set_input_data("hidden_states", hidden_states_mem);
     network.set_input_data("routing_weights", routing_weights_mem);
@@ -1579,21 +1643,34 @@ TEST_P(moe_3gemm_compressed_gpu_symmetric_random, moe_accuracy_test_symmetric) {
     get_test_stream().flush();
     cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_prim, get_test_stream());
 
+    // Prefill (above the batched GEMV threshold, 32) runs the OneDNN grouped GEMM, on quantized activations above
+    // dq_threshold tokens
+    const bool prefill = config.seq_len > 32;
+    const bool dyn_quan = prefill && config.seq_len > param.dq_threshold && engine.get_device_info().arch >= gpu_arch::xe2 &&
+                          expects_moe_dyn_quan(param.dq_group_size, param.dq_group_size_max, config.group_size);
+    const auto moe_inst = network.get_primitive("moe_3gemm_fused_compressed");
+    const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+    for (const char* kernel_name : {"moe_3gemm_dyn_quan_quantize_gate_up", "moe_3gemm_dyn_quan_quantize_down", "moe_gather_ref_prefill_gather_i8"}) {
+        ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, dyn_quan) << kernel_name << ", executed kernels: " << executed_kernels;
+    }
+
     auto ref_output = routing_type == cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS
                           ? ref.run_reference_sigmoid(hidden_states, routing_weights, routing_bias_data, routing_eps_val, w0_data, w1_data, w2_data)
                           : ref.run_reference_softmax(hidden_states, routing_weights, w0_data, w1_data, w2_data);
 
     const float base_tolerance = routing_type == cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS ? 0.25f : 0.15f;
     const float tolerance = base_tolerance * std::max(1, static_cast<int>(config.hidden_size / 128));
+    // The prefill cases reach outputs of tens, where the f16 grouped GEMM alone is ~1% off the f32 reference
+    const float rel_tolerance = prefill ? 0.02f : 0.0f;
     for (size_t i = 0; i < ref_output.size(); ++i) {
-        ASSERT_NEAR(static_cast<float>(output_ptr[i]), static_cast<float>(ref_output[i]), tolerance);
+        const float ref_value = static_cast<float>(ref_output[i]);
+        ASSERT_NEAR(static_cast<float>(output_ptr[i]), ref_value, tolerance + rel_tolerance * std::abs(ref_value));
     }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_compressed_gpu_symmetric_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
-                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{1, true, 128, 256, 4, 2, 128, true},
                                                               Moe3GemmTestParams{16, true, 128, 256, 4, 2, 128, true},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 128, true},
@@ -1604,7 +1681,21 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                                               Moe3GemmTestParams{1, false, 512, 512, 4, 2, 512, true},
                                                               // Sub-128 group_size for symmetric quantization.
                                                               Moe3GemmTestParams{1, true, 128, 256, 4, 2, 64, true},
-                                                              Moe3GemmTestParams{1, false, 128, 256, 4, 2, 64, true})));
+                                                              Moe3GemmTestParams{1, false, 128, 256, 4, 2, 64, true},
+                                                              // Prefill (grouped GEMM) on dynamically quantized activations: per token,
+                                                              // 256-, 128- and 64-value groups; and on f16 ones: 32-value groups (none
+                                                              // supported), turned off, above the max, at most dq_threshold tokens
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true},
+                                                              Moe3GemmTestParams{40, false, 128, 256, 4, 2, 128, true, 0, 1, 128},
+                                                              Moe3GemmTestParams{200, true, 256, 512, 4, 2, 128, true, 0, 1, 256},
+                                                              Moe3GemmTestParams{200, false, 256, 512, 4, 2, 128, true, 0, 1, 128},
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 64, true, 0, 1, 64},
+                                                              Moe3GemmTestParams{40, true, 512, 512, 4, 2, 512, true, 0, 1, 128},
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 32},
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 0},
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, 128, 64},
+                                                              Moe3GemmTestParams{40, true, 128, 256, 4, 2, 128, true, 0, 1, UINT64_MAX, UINT64_MAX,
+                                                                                 40})));
 
 // Symmetric quantization test with shared expert
 class moe_3gemm_compressed_gpu_shared_symmetric_random : public ::testing::TestWithParam<Moe3GemmTestParams> {};
@@ -1925,14 +2016,17 @@ struct MoeMixedDtypeParams {
     size_t seq_len;
     bool gate_up_u4;
     bool down_u4;
+    // Down symmetric (signed weights, no zero point) next to asymmetric gate/up, as GGUF Q8_0 / Q6_K down with Q4_K gate/up
+    bool down_symmetric = false;
+    size_t group_size = 128;
 };
 
 class moe_3gemm_compressed_gpu_mixed_dtype : public ::testing::TestWithParam<MoeMixedDtypeParams> {
 public:
     static std::string GetTestCaseName(const testing::TestParamInfo<MoeMixedDtypeParams>& obj) {
         const auto& p = obj.param;
-        return std::string(p.gate_up_u4 ? "gate_up_u4" : "gate_up_u8") + (p.down_u4 ? "_down_u4" : "_down_u8") + "_seq" +
-               std::to_string(p.seq_len);
+        return std::string(p.gate_up_u4 ? "gate_up_u4" : "gate_up_u8") + (p.down_u4 ? "_down_u4" : "_down_u8") + (p.down_symmetric ? "_sym" : "") + "_g" +
+               std::to_string(p.group_size) + "_seq" + std::to_string(p.seq_len);
     }
 };
 
@@ -1951,7 +2045,7 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     config.inter_size = 256;
     config.num_experts = 4;
     config.top_k = 2;
-    config.group_size = 128;
+    config.group_size = param.group_size;
     // quantize(), pack() and dequantize() all key on config.is_u4, so each dtype gets its own reference.
     config.is_u4 = param.gate_up_u4;
     Moe3GemmReference gate_up_ref(config, rg);
@@ -1971,17 +2065,25 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     }
     auto [w0_q, w0_scale, w0_zp] = gate_up_ref.quantize(w0_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
     auto [w1_q, w1_scale, w1_zp] = gate_up_ref.quantize(w1_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
-    auto [w2_q, w2_scale, w2_zp] = down_ref.quantize(w2_data, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    std::vector<uint8_t> w2_q, w2_zp;
+    std::vector<ov::float16> w2_scale;
+    down_ref.config.is_signed = param.down_symmetric;
+    if (param.down_symmetric) {
+        std::tie(w2_q, w2_scale) = down_ref.quantize_symmetric(w2_data, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    } else {
+        std::tie(w2_q, w2_scale, w2_zp) = down_ref.quantize(w2_data, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    }
+    auto w2_qdq = down_ref.dequantize(w2_q, w2_scale, w2_zp, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
     auto w0_qdq = gate_up_ref.dequantize(w0_q, w0_scale, w0_zp, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
     auto w1_qdq = gate_up_ref.dequantize(w1_q, w1_scale, w1_zp, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
-    auto w2_qdq = down_ref.dequantize(w2_q, w2_scale, w2_zp, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
 
     const int64_t E = static_cast<int64_t>(config.num_experts);
     const int64_t group_num = static_cast<int64_t>(config.hidden_size / config.group_size);
     const int64_t group_num2 = static_cast<int64_t>(config.inter_size / config.group_size);
 
     auto make_weight = [&](Moe3GemmReference& r, const std::vector<uint8_t>& q, int64_t ofm, int64_t G) {
-        auto dt = r.config.is_u4 ? data_types::u4 : data_types::u8;
+        const bool is_signed = r.config.is_signed;
+        auto dt = r.config.is_u4 ? (is_signed ? data_types::i4 : data_types::u4) : (is_signed ? data_types::i8 : data_types::u8);
         auto mem = engine.allocate_memory({dt, format::bfyx, {E, ofm, static_cast<int64_t>(config.group_size), G}});
         set_values(mem, r.pack(q));
         get_test_stream().finish();
@@ -2029,7 +2131,12 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     topology.add(data("w1_zp", make_zp(gate_up_ref, w1_zp, inter, group_num)));
     topology.add(data("w2_weight", make_weight(down_ref, w2_q, hidden, group_num2)));
     topology.add(data("w2_scale", make_scale(w2_scale, hidden, group_num2)));
-    topology.add(data("w2_zp", make_zp(down_ref, w2_zp, hidden, group_num2)));
+    if (param.down_symmetric) {
+        auto one_byte_mem = engine.allocate_memory(layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
+        topology.add(data("w2_zp", engine.reinterpret_buffer(*one_byte_mem, layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx))));
+    } else {
+        topology.add(data("w2_zp", make_zp(down_ref, w2_zp, hidden, group_num2)));
+    }
 
     MoERouterFused::Config router_config;
     router_config.num_expert = config.num_experts;
@@ -2093,10 +2200,14 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{16, true, false},
                              // Just above the 32-token batched-GEMV threshold: the prefill GEMM path.
                              MoeMixedDtypeParams{33, false, true},
-                             MoeMixedDtypeParams{33, true, false}),
+                             MoeMixedDtypeParams{33, true, false},
+                             // GGUF Q4_K gate/up next to a Q8_0 (symmetric i8) down, 32-weight groups: decode and prefill.
+                             MoeMixedDtypeParams{1, true, false, true, 32},
+                             MoeMixedDtypeParams{33, true, false, true, 32}),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
-// u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on OneDNN grouped GEMM
+// u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
+// quantization applies, on OneDNN grouped GEMM otherwise
 struct Moe3GemmU3TestParams {
     size_t seq_len;
     size_t hidden_size;
@@ -2108,6 +2219,25 @@ struct Moe3GemmU3TestParams {
     bool has_zp = true;
     bool is_caching_test = false;
     bool has_shared_expert = false;
+    uint64_t dq_group_size = UINT64_MAX;
+    uint64_t dq_group_size_max = UINT64_MAX;
+    size_t dq_threshold = 0;  // GPU_MOE_DYNAMIC_QUANTIZATION_THRESHOLD, 0: quantize at every token count
+    bool gpu_mask_gen_prefill = false;
+    data_types zp_type = data_types::u8;
+    bool zp_scalar = false;                 // one zero point for all the experts, channels and groups
+    bool misaligned_hidden_states = false;  // hidden states in a USM view 2 bytes into its allocation
+
+    Moe3GemmU3TestParams with_zp(data_types type, bool scalar) const {
+        auto p = *this;
+        p.zp_type = type;
+        p.zp_scalar = scalar;
+        return p;
+    }
+    Moe3GemmU3TestParams with_misaligned_hidden_states() const {
+        auto p = *this;
+        p.misaligned_hidden_states = true;
+        return p;
+    }
 };
 
 class moe_3gemm_compressed_gpu_u3 : public ::testing::TestWithParam<Moe3GemmU3TestParams> {};
@@ -2173,8 +2303,10 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
                 auto one_byte_mem = engine.allocate_memory(cldnn::layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
                 return engine.reinterpret_buffer(*one_byte_mem, cldnn::layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx));
             }
-            auto mem = engine.allocate_memory(layout{ov::PartialShape{E, n, groups, 1}, data_types::u8, format::byfx});
-            set_values(mem, v);
+            const auto shape = param.zp_scalar ? ov::PartialShape{1} : ov::PartialShape{E, n, groups, 1};
+            auto mem = engine.allocate_memory(layout{shape, param.zp_type, param.zp_scalar ? format::bfyx : format::byfx});
+            // Zero points are in [0, 7], so their u8 and i8 bytes are the same
+            set_values(mem, param.zp_scalar ? std::vector<uint8_t>{v[0]} : v);
             return mem;
         };
         std::array<std::vector<float>, 3> qdq;
@@ -2191,6 +2323,8 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
             // Without a zero point the weights dequantize as q * scale
             if (!param.has_zp) {
                 std::fill(zp.begin(), zp.end(), uint8_t{0});
+            } else if (param.zp_scalar) {
+                std::fill(zp.begin(), zp.end(), uint8_t{4});
             }
             qdq[i] = ref.dequantize(q, scale, zp, experts, k, n, config.group_size);
             const std::string name = prefix + std::to_string(i);
@@ -2214,7 +2348,20 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
         moe_inputs.push_back(input_info("s_gate_scalar"));
     }
 
-    auto hidden_states_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(config.seq_len), hidden}, data_types::f16, format::bfyx});
+    const layout hidden_states_layout{ov::PartialShape{1, static_cast<int64_t>(config.seq_len), hidden}, data_types::f16, format::bfyx};
+    memory::ptr hidden_states_mem;
+    memory::ptr hidden_states_parent;  // keeps the misaligned view's allocation alive
+    if (param.misaligned_hidden_states) {
+        if (!engine.supports_allocation(allocation_type::usm_device)) {
+            GTEST_SKIP() << "No USM support";
+        }
+        const size_t offset = sizeof(ov::float16);
+        hidden_states_parent = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(hidden_states.size() + 1)}, data_types::f16, format::bfyx});
+        hidden_states_mem = engine.create_subbuffer(*hidden_states_parent, hidden_states_layout, offset);
+        ASSERT_NE(reinterpret_cast<uintptr_t>(hidden_states_mem->buffer_ptr()) % 16, 0u);
+    } else {
+        hidden_states_mem = engine.allocate_memory(hidden_states_layout);
+    }
     set_values(hidden_states_mem, hidden_states);
     auto routing_weights_mem = engine.allocate_memory(
         layout{ov::PartialShape{1, static_cast<int64_t>(config.seq_len), static_cast<int64_t>(config.num_experts)}, data_types::f16, format::bfyx});
@@ -2243,6 +2390,10 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     net_config.set_property(ov::intel_gpu::moe_batched_gemv_threshold(param.batched_gemv_threshold));
+    net_config.set_user_property(ov::hint::dynamic_quantization_group_size(param.dq_group_size));
+    net_config.set_user_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max(param.dq_group_size_max));
+    net_config.set_property(ov::intel_gpu::moe_dynamic_quantization_threshold(param.dq_threshold));
+    net_config.set_property(ov::intel_gpu::moe_use_gpu_mask_gen_prefill(param.gpu_mask_gen_prefill));
     auto network = get_network(engine, topology, net_config, get_test_stream_ptr(), param.is_caching_test);
     network->set_input_data("hidden_states", hidden_states_mem);
     network->set_input_data("routing_weights", routing_weights_mem);
@@ -2253,20 +2404,31 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
     const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
     // Threshold 0 selects the per-device default, which is at least 2 tokens
     const size_t threshold = param.batched_gemv_threshold != 0 ? param.batched_gemv_threshold : 2;
-    const bool expect_gemv = param.seq_len <= threshold;
+    // The batched GEMV takes K of a multiple of 512 values; otherwise decode runs the prefill kernels
+    const bool expect_gemv = param.seq_len <= threshold && param.hidden_size % 512 == 0 && param.inter_size % 512 == 0;
     for (const char* kernel_name : {"moe_3gemm_int3_gemv_gate_up", "moe_3gemm_int3_gemv_down"}) {
         ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, expect_gemv) << kernel_name << ", executed kernels: " << executed_kernels;
     }
+    // The int8 GEMMs need Xe2+, a zero point and dynamic quantization, and more than dq_threshold tokens
+    const bool int8_gemm = !expect_gemv && engine.get_device_info().arch >= gpu_arch::xe2 && param.has_zp && param.seq_len > param.dq_threshold &&
+                           expects_moe_dyn_quan(param.dq_group_size, param.dq_group_size_max, param.group_size);
+    for (const char* kernel_name : {"moe_3gemm_dyn_quan_quantize_gate_up", "moe_3gemm_dyn_quan_quantize_down", "moe_gather_ref_prefill_gather_i8", "moe_3gemm_int3_gemm_gate"}) {
+        ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, int8_gemm) << kernel_name << ", executed kernels: " << executed_kernels;
+    }
+    // Single-token decode on the grouped GEMM path builds the routing masks, and the row tiles of the int8 GEMMs, on the GPU
+    const bool gpu_mask_gen = !expect_gemv && (param.seq_len == 1 || param.gpu_mask_gen_prefill);
+    ASSERT_EQ(executed_kernels.find("moe_mask_gen_grouped_mask_gen") != std::string::npos, gpu_mask_gen) << "executed kernels: " << executed_kernels;
 
     auto ref_output = ref.run_reference_softmax(hidden_states, routing_weights, w_qdq[0], w_qdq[1], w_qdq[2], s_qdq[0], s_qdq[1], s_qdq[2], s_gate_scalar);
     cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
     ASSERT_EQ(output_ptr.size(), ref_output.size());
-    // The batched GEMV and OneDNN compute on f16 activations and stay within ~0.2% of the output range
+    // The int8 activations of the prefill GEMMs add an error of up to ~1.5% of the output range; the batched GEMV
+    // and OneDNN compute on f16 activations and stay within ~0.2%.
     float ref_max = 0.0f;
     for (const auto& v : ref_output) {
         ref_max = std::max(ref_max, std::abs(static_cast<float>(v)));
     }
-    const float tolerance = 0.005f * ref_max + 0.01f;
+    const float tolerance = (int8_gemm ? 0.03f : 0.005f) * ref_max + 0.01f;
     for (size_t i = 0; i < ref_output.size(); ++i) {
         ASSERT_NEAR(static_cast<float>(output_ptr[i]), static_cast<float>(ref_output[i]), tolerance) << "i = " << i;
     }
@@ -2278,23 +2440,58 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              // decode: batched GEMV, one and several tokens
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 128},
-                             // prefill past the threshold: OneDNN grouped GEMM
+                             // a few rows per expert, and single-token decode on the int8 GEMMs (K = 576: no batched GEMV)
                              Moe3GemmU3TestParams{4, 512, 512, 8, 2, 128, 1},
+                             Moe3GemmU3TestParams{1, 576, 512, 8, 2, 64},
+                             // prefill: tiled int8 GEMM with one partial tile per expert, and with several tiles
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128},
-                             // 64- and 32-value weight groups, and per-channel scales and zero points
+                             Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128},
+                             // 64- and 32-value weight groups (OneDNN prefill for 32), and per-channel scales and zero points
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 64},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 64},
                              Moe3GemmU3TestParams{4, 512, 512, 8, 2, 32},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 32},
                              Moe3GemmU3TestParams{2, 512, 512, 8, 2, 512},
-                             // no zero point
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 512},
+                             // 256-, 128- and 64-value activation groups; 32-value ones (none supported), turned off and
+                             // above the max run OneDNN prefill
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 256},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 128},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 64},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 32},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 0},
+                             Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, true, false, false, 0},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 128, 64},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, true, false, 0},
+                             // at most dq_threshold tokens: OneDNN on f16 activations, for prefill and single-token decode
+                             // (K = 576), and just above it
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 40},
+                             Moe3GemmU3TestParams{1, 576, 512, 8, 2, 64, 32, true, false, false, UINT64_MAX, UINT64_MAX, 1},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 39},
+                             // prefill with the routing masks and the row tiles built on the GPU: several tiles per expert
+                             // and a padded tile list
+                             Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 0, true},
+                             // prefill with a scalar zero point (ZP_SCALAR) and with an i8 zero point (ZP_TYPE char),
+                             // per group and scalar
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_zp(data_types::u8, true),
+                             Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128}.with_zp(data_types::i8, false),
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 64}.with_zp(data_types::i8, false),
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_zp(data_types::i8, true),
+                             // hidden states not aligned to the vector size: the f16 gather (dynamic quantization off)
+                             // and the quantization read them with element alignment
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 0}.with_misaligned_hidden_states(),
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_misaligned_hidden_states(),
+                             // no zero point (OneDNN prefill)
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, false},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 64, 32, false},
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, false},
                              // default threshold (per device)
                              Moe3GemmU3TestParams{2, 512, 512, 8, 2, 128, 0},
                              // model cache; the threshold must survive the import
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, true, true},
                              Moe3GemmU3TestParams{4, 512, 512, 8, 2, 128, 1, true, true},
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, true},
-                             // u3 shared expert: an extra GEMV slot per token (decode), OneDNN (prefill)
+                             // u3 shared expert: an extra GEMV slot per token (decode), OneDNN next to the routed int8 GEMMs (prefill)
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, true, false, true},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 128, 32, true, false, true},
                              Moe3GemmU3TestParams{4, 512, 512, 8, 2, 64, 32, false, false, true},
