@@ -44,10 +44,6 @@ namespace ov {
 namespace test {
 namespace intel_gpu {
 
-namespace {
-
-enum class CacheCase { Path, Precision, Axis, If, Loop, LoopInvariant, LoopTripProducer, Extension };
-
 class CacheConcat : public ov::op::Op {
 public:
     OPENVINO_OP("CacheConcat", "cache_test_extension");
@@ -93,25 +89,6 @@ public:
     }
 };
 
-class CustomCacheFiles : public ::testing::Test {
-protected:
-    void SetUp() override {
-        auto path = ov::test::utils::generateTestFilePrefix() + "_dynamic_custom_cache";
-        ASSERT_TRUE(std::filesystem::create_directory(path));
-        directory = std::move(path);
-    }
-
-    void TearDown() override {
-        if (!directory.empty()) {
-            std::error_code error;
-            std::filesystem::remove_all(directory, error);
-            EXPECT_FALSE(error);
-        }
-    }
-
-    std::filesystem::path directory;
-};
-
 class CacheBoundary : public ov::op::Op {
 public:
     OPENVINO_OP("CacheBoundary", "cache_test_extension");
@@ -139,6 +116,29 @@ public:
 
 private:
     bool m_two_outputs = false;
+};
+
+namespace {
+
+enum class CacheCase { Path, Precision, Axis, If, Loop, LoopInvariant, LoopTripProducer, Extension };
+
+class CustomCacheFiles : public ::testing::Test {
+protected:
+    void SetUp() override {
+        auto path = ov::test::utils::generateTestFilePrefix() + "_dynamic_custom_cache";
+        ASSERT_TRUE(std::filesystem::create_directory(path));
+        directory = std::move(path);
+    }
+
+    void TearDown() override {
+        if (!directory.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+            EXPECT_FALSE(error);
+        }
+    }
+
+    std::filesystem::path directory;
 };
 
 class CustomCacheBoundary : public CustomCacheFiles {
