@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "compiled_model.hpp"
 #include "intel_npu/npuw_private_properties.hpp"
 #include "llm_test_helpers.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -31,6 +32,8 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
+#include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
 namespace {
 
@@ -439,4 +442,75 @@ TEST(VisionMergerAttentionMaskTest, IgnoresAnInputThatOnlyFeedsTheQuery) {
     const auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
                                                    ov::ParameterVector{q, mask});
     EXPECT_EQ(ov::npuw::find_attention_mask_inputs(model), (std::vector<bool>{false, true}));
+}
+
+// The regular dispatch asks each submodel for its execution devices.
+class CpuSubCompiledModel final : public MockSubCompiledModel {
+public:
+    using MockSubCompiledModel::MockSubCompiledModel;
+
+    ov::Any get_property(const std::string& name) const override {
+        return name == ov::execution_devices.name() ? ov::Any(std::vector<std::string>{"CPU"})
+                                                    : MockSubCompiledModel::get_property(name);
+    }
+};
+
+// The wrapper options must be consumed before the regular dispatch builds the plain CompiledModel.
+TEST(VisionMergerDispatchTest, DisabledOptionsDoNotReachTheRegularCompiledModel) {
+    const std::vector<ov::AnyMap> extra_options = {
+        {{"NPUW_VISION_MERGER", "NO"}},
+        {{"NPUW_VISION_MERGER_MAX_LEN", "512"}},
+        {{"NPUW_VISION_MERGER", "NO"}, {"NPUW_VISION_MERGER_MAX_LEN", "512"}}};
+    for (const auto& extra : extra_options) {
+        auto plugin = std::make_shared<NullPlugin>();
+        auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+        plugin->set_core(core);
+        ON_CALL(*core, get_supported_property(testing::_, testing::_, testing::_))
+            .WillByDefault([](const std::string&, const ov::AnyMap& properties, const bool) {
+                return properties;
+            });
+        ON_CALL(*core, get_property(testing::_, testing::_, testing::_))
+            .WillByDefault([](const std::string&, const std::string& name, const ov::AnyMap&) -> ov::Any {
+                if (name == ov::available_devices.name()) {
+                    return std::vector<std::string>{};
+                }
+                if (name == ov::intel_npu::compiler_version.name()) {
+                    return int64_t{0};
+                }
+                if (name == ov::device::architecture.name()) {
+                    return std::string{};
+                }
+                if (name == ov::supported_properties.name() || name == ov::internal::supported_properties.name()) {
+                    return std::vector<ov::PropertyName>{};
+                }
+                return {};
+            });
+        ON_CALL(*core,
+                compile_model(testing::Matcher<const std::shared_ptr<const ov::Model>&>(testing::_),
+                              testing::Matcher<const std::string&>(testing::StrEq("CPU")),
+                              testing::Matcher<const ov::AnyMap&>(testing::_)))
+            .WillByDefault([plugin](const std::shared_ptr<const ov::Model>& submodel,
+                                    const std::string&,
+                                    const ov::AnyMap& props) {
+                return ov::SoPtr<ov::ICompiledModel>{
+                    std::make_shared<CpuSubCompiledModel>(std::const_pointer_cast<ov::Model>(submodel), plugin, props)};
+            });
+
+        ov::AnyMap props = {{"NPU_USE_NPUW", "YES"},
+                            {"NPUW_DEVICES", "CPU"},
+                            {"NPUW_UNFOLD_IREQS", "NO"},
+                            {"NPUW_ATTN", "DYNAMIC"},
+                            {"NPUW_FOLD", "YES"},
+                            {"NPUW_ONLINE_PIPELINE", "REP"},
+                            {"NPUW_ONLINE_ISOLATE", "ATTN"},
+                            {"NPUW_ONLINE_KEEP_BLOCKS", "2"},
+                            {"NPUW_ONLINE_KEEP_BLOCK_SIZE", "1"}};
+        props.insert(extra.begin(), extra.end());
+        std::shared_ptr<ov::npuw::ICompiledModel> compiled;
+        ASSERT_NO_THROW(
+            compiled =
+                ov::npuw::ICompiledModel::create(ov::test::npuw::build_dynamic_attention_llm_model(), plugin, props));
+        ASSERT_NE(compiled, nullptr);
+        EXPECT_EQ(std::dynamic_pointer_cast<ov::npuw::VisionMergerCompiledModel>(compiled), nullptr);
+    }
 }
