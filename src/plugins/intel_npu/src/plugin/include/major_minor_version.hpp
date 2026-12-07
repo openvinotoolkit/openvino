@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <string_view>
 #include <vector>
 
 namespace intel_npu {
@@ -15,7 +16,7 @@ namespace intel_npu {
  */
 class MajorMinorVersion {
 public:
-    MajorMinorVersion(const uint16_t major, const uint16_t minor);
+    constexpr MajorMinorVersion(const uint16_t major, const uint16_t minor) : m_major(major), m_minor(minor) {}
 
     uint16_t get_major() const;
 
@@ -42,7 +43,7 @@ private:
     uint16_t m_minor;
 };
 
-const MajorMinorVersion CURRENT_RUNTIME_REQUIREMENTS_VERSION(3, 0);
+inline constexpr MajorMinorVersion CURRENT_RUNTIME_REQUIREMENTS_VERSION(3, 0);
 
 std::ostream& operator<<(std::ostream& out, const MajorMinorVersion& version);
 

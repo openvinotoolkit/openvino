@@ -4,8 +4,6 @@
 
 #include "major_minor_version.hpp"
 
-#include <algorithm>
-
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/core/except.hpp"
 
@@ -19,8 +17,6 @@ constexpr size_t MINOR_VERSION_INDEX = 1;
 }  // namespace
 
 namespace intel_npu {
-
-MajorMinorVersion::MajorMinorVersion(const uint16_t major, const uint16_t minor) : m_major(major), m_minor(minor) {}
 
 uint16_t MajorMinorVersion::get_major() const {
     return m_major;

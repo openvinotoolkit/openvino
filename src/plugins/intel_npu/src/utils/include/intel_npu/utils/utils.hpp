@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <iostream>
+#include <string_view>
 
 #include "openvino/runtime/allocator.hpp"
 #include "openvino/runtime/tensor.hpp"
