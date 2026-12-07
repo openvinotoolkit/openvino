@@ -22,12 +22,14 @@
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset2_decl.hpp"
 #include "openvino/pass/manager.hpp"
+#include "ov_ops/type_relaxed.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
@@ -38,6 +40,106 @@ using namespace std;
 using namespace ov::opset10;
 
 namespace v0 = ov::op::v0;
+
+class SquarePrecisionTests : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        // The runtime-key comparator does not detect unexpected keys.
+        ASSERT_EQ(is_conversion_disabled(checked_node, element::f16), expected_disabled);
+    }
+
+    shared_ptr<Node> checked_node;
+    bool expected_disabled = false;
+};
+
+TEST_F(SquarePrecisionTests, MarkSquareForMixedPrecision) {
+    auto input = make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto square = make_shared<Multiply>(input, input);
+    checked_node = square;
+    expected_disabled = true;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+    model_ref = model->clone();
+    disable_conversion(model_ref->get_results().at(0)->input_value(0).get_node_shared_ptr(), element::f16);
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkSquareOnQuantizedPath) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto low = Constant::create(element::f32, Shape{}, {-1000.0f});
+    auto high = Constant::create(element::f32, Shape{}, {1000.0f});
+    auto fq = make_shared<FakeQuantize>(input, low, high, low, high, 256);
+    auto square = make_shared<Multiply>(fq, fq);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+    model_ref = model->clone();
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkSquareAfterReshapeOnQuantizedPath) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto low = Constant::create(element::f32, Shape{}, {-1000.0f});
+    auto high = Constant::create(element::f32, Shape{}, {1000.0f});
+    auto fq = make_shared<FakeQuantize>(input, low, high, low, high, 256);
+    auto shape = Constant::create(element::i64, Shape{2}, {2, 8});
+    auto reshape = make_shared<Reshape>(fq, shape, false);
+    auto quantized_square = make_shared<Multiply>(reshape, reshape);
+    auto square = make_shared<Multiply>(input, input);
+    checked_node = quantized_square;
+    model = make_shared<Model>(OutputVector{quantized_square, square}, ParameterVector{input});
+    model_ref = model->clone();
+    disable_conversion(model_ref->get_results().at(1)->input_value(0).get_node_shared_ptr(), element::f16);
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkMultiplyOfDifferentInputs) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto other = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto multiply = make_shared<Multiply>(input, other);
+    checked_node = multiply;
+    model = make_shared<Model>(OutputVector{multiply}, ParameterVector{input, other});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkMultiplyOfDifferentOutputs) {
+    auto input = make_shared<Parameter>(element::f32, Shape{2, 16});
+    auto axis = Constant::create(element::i64, Shape{}, {0});
+    auto split = make_shared<ov::op::v1::Split>(input, axis, 2);
+    auto multiply = make_shared<Multiply>(split->output(0), split->output(1));
+    checked_node = multiply;
+    model = make_shared<Model>(OutputVector{multiply}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkNonF32Square) {
+    auto input = make_shared<Parameter>(element::i32, Shape{1, 16});
+    auto square = make_shared<Multiply>(input, input);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkF16SquareWithF32Output) {
+    auto input = make_shared<Parameter>(element::f16, Shape{1, 16});
+    auto square =
+        make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(element::TypeVector{element::f16, element::f16},
+                                                               element::TypeVector{element::f32},
+                                                               input,
+                                                               input);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
+TEST_F(SquarePrecisionTests, DoNotMarkF32SquareWithF16Output) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1, 16});
+    auto square =
+        make_shared<ov::op::TypeRelaxed<ov::op::v1::Multiply>>(element::TypeVector{element::f32, element::f32},
+                                                               element::TypeVector{element::f16},
+                                                               input,
+                                                               input);
+    checked_node = square;
+    model = make_shared<Model>(OutputVector{square}, ParameterVector{input});
+}
+
 TEST(TransformationTests, keep_precission_sensitive_fp32_1) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;

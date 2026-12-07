@@ -270,6 +270,24 @@ public:
     }
 };
 
+class MarkSquare : public MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("MarkSquare");
+    MarkSquare() {
+        MATCHER_SCOPE(MarkSquare);
+
+        auto input = pattern::any_input(pattern::type_matches(element::f32));
+        auto square = pattern::wrap_type<v1::Multiply>({input, input}, pattern::type_matches(element::f32));
+
+        matcher_pass_callback callback = [](pattern::Matcher& m) {
+            disable_conversion(m.get_match_root(), element::f16);
+            return true;
+        };
+        auto m = make_shared<pattern::Matcher>(square, matcher_name);
+        register_matcher(m, callback);
+    }
+};
+
 class MarkRandomUniform : public MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("MarkRandomUniform");
@@ -469,6 +487,7 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     REGISTER_PASS(manager, MarkFloatingPointRange)
     REGISTER_PASS(manager, MarkDivWithEps)
     REGISTER_PASS(manager, MarkExpInReduceOpPath)
+    REGISTER_PASS(manager, MarkSquare)
     REGISTER_PASS(manager, MarkRandomUniform)
     REGISTER_PASS(manager, PropagateDownDisableSensitivityForQuantized)
 
