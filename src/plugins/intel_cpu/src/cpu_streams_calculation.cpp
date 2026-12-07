@@ -53,10 +53,6 @@ namespace ThreadPreferenceConstants {
 [[maybe_unused]] constexpr int INT8_EFFICIENCY_THRESHOLD = 4;
 [[maybe_unused]] constexpr int FP32_EFFICIENCY_THRESHOLD = 2;
 
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_VNNI = 2.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AMX = 4.0F;
-
 [[maybe_unused]] constexpr float MEM_TOLERANCE_VERY_HIGH = 50.0F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_HIGH = 4.5F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_MEDIUM_HIGH = 2.5F;
