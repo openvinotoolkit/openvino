@@ -685,8 +685,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.emplace_back(std::regex(R"(.*smoke_GroupedMatMul_Compressed.*)"));
             patterns.emplace_back(std::regex(R"(.*Conv1x1WeightCompressedToMatmul.*)"));
         }
-        // Accuracy issue in case of odd K
-        patterns.emplace_back(std::regex(R"(.*smoke_GroupedMatMul_Compressed_CornerCases.*WET=i4.*)"));
         if (!ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
             // Skip fp16 tests for paltforms that don't support fp16 precision
             patterns.emplace_back(std::regex(R"(.*INFERENCE_PRECISION_HINT=(F|f)16.*)"));
