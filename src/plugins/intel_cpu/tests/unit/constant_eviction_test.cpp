@@ -427,7 +427,9 @@ TEST(ConstantEvictionTest, GraphEvictsConvolutionWeightsAfterTheirRepack) {
     EXPECT_EQ(weights.evictions(), (Evictions{{0, size}}));
 }
 
+#    ifndef SNIPPETS_LIBXSMM_TPP
 // The Subgraph repacks into a memory of its own; the eviction must still find the memory the Input node bound.
+// With LIBXSMM, an f32 MatMul is lowered to BrgemmTPP, which reads the plain weights and never repacks them.
 TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnlyAfterARealRepack) {
     constexpr size_t dim = 512;
     constexpr size_t size = dim * dim * sizeof(float);
@@ -454,6 +456,7 @@ TEST(ConstantEvictionTest, GraphEvictsSnippetsMatMulWeightsOnlyAfterARealRepack)
     const auto reusing = compile();
     EXPECT_EQ(weights.evictions(), (Evictions{{0, size}}));
 }
+#    endif
 #endif
 
 }  // namespace

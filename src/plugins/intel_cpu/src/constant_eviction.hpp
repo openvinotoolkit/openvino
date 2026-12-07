@@ -51,7 +51,8 @@ class ConstantEvictionPlan {
     // Bytes of a weights source no constant views were replaced by transformations and are not read again.
     static void evictUnreferenced(const Sources& sources, AddressRanges& live) {
         std::sort(live.begin(), live.end());
-        for (const auto& [id, source] : sources) {
+        for (const auto& entry : sources) {
+            const auto& source = entry.second;
             const auto sourceEnd = source.begin + source.size;
             auto cursor = source.begin;
             const auto evictUpTo = [&](uintptr_t end) {
