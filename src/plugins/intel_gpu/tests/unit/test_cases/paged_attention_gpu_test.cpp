@@ -1261,6 +1261,25 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{12, 900}, {9, 3000}}, 32, 8, 128), dflash_token_types({{4, 8}, {1, 8}})),
                         250),
 
+    // sliding window over several partitions with KV group sizes 3, 5 and 6 (masked rows) on pa_small_q_opt.cl, every
+    // quantized cache format per group size
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 3000}}, 12, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1000),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 2500}}, 6, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 600),
+    with_sliding_window(make_gqa_multi_tokens_params({{5, 6000}}, 24, 8, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 2500),
+    with_sliding_window(make_gqa_multi_tokens_params({{11, 1800}, {16, 700}, {9, 4000}}, 12, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN),
+                        777),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 4100}}, 10, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1500),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 1000}}, 20, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 513),
+    with_sliding_window(make_gqa_multi_tokens_params({{6, 5000}}, 10, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN), 3000),
+    with_sliding_window(make_gqa_multi_tokens_params({{13, 2200}, {4, 300}}, 20, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 640),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 9000}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 4096),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 3000}}, 12, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1000),
+    with_sliding_window(make_gqa_multi_tokens_params({{7, 2600}}, 24, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 800),
+    with_sliding_window(make_gqa_multi_tokens_params({{10, 1500}, {16, 3500}}, 12, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN), 1100),
+    with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{16, 2000}}, 24, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+                                            dflash_token_types({{8, 8}})),
+                        700),
+
     // GQA ratios 2/4/8, single and double-buffered K/V SLM (cut-off at 4 subgroups)
     make_gqa_multi_tokens_params({{4, 32}}, 8, 2, 64),
     make_gqa_multi_tokens_params({{16, 40}}, 4, 2, 64),
