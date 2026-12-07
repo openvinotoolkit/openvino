@@ -165,6 +165,8 @@ component disables is not requested there.
 
 - Prefer comments that state the non-obvious why and stay short; avoid restating code and long explanatory or doxygen
   blocks on internal code. Public headers keep concise doxygen. Components may require more detail in their own docs.
+- Comments describe the current code, not the development history (what was changed, fixed or tried): that belongs
+  to the PR description.
 
 ## See also
  * [OpenVINO™ README](../../README.md)
