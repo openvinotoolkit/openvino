@@ -2,21 +2,23 @@
   "schema_version": "1.0",
   "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
   "signature_hash": "0c33a04c2cbe783c",
-  "title": "NPU Models Tests artifact upload fails with FinalizeArtifact ECONNREFUSED",
+  "title": "Build artifact upload fails with FinalizeArtifact ECONNREFUSED on self-hosted ARM64 runner",
   "category": "Network",
-  "count": 2,
+  "count": 3,
   "first_seen": "2026-07-16T13:00:12Z",
-  "last_seen": "2026-09-21T23:05:27Z",
+  "last_seen": "2026-12-07T19:01:57Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47892184410",
     "https://github.com/openvinotoolkit/openvino/actions/runs/35655862348",
     "https://github.com/openvinotoolkit/openvino/actions/runs/29495320592"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40749",
     "https://github.com/openvinotoolkit/openvino/pull/38168",
     "https://github.com/openvinotoolkit/openvino/pull/36902"
   ],
   "recent_timestamps": [
-    "2026-09-21T23:05:27Z"
+    "2026-12-07T19:01:57Z"
   ],
   "rerun_search_string": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED"
 }

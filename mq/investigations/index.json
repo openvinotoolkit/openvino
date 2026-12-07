@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 534,
+  "total": 535,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5775,6 +5775,17 @@
       "category": "Network",
       "signature_hash": "e5ebbfed98dceb61",
       "pr_number": "40701"
+    },
+    {
+      "investigation_id": "2026-12-07-19-01-57-611-47892184410",
+      "run_id": "47892184410",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47892184410",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-07T19:01:57Z",
+      "title": "Build artifact upload fails with FinalizeArtifact ECONNREFUSED on self-hosted ARM64 runner",
+      "category": "Network",
+      "signature_hash": "0c33a04c2cbe783c",
+      "pr_number": "40749"
     }
   ]
 }

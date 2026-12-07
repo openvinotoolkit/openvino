@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-07-19-01-57-611-47892184410",
+  "timestamp": "2026-12-07T19:01:57Z",
+  "run_id": "47892184410",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47892184410",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40749",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40749",
+  "author": "mvafin",
+  "category": "Network",
+  "title": "Build artifact upload fails with FinalizeArtifact ECONNREFUSED on self-hosted ARM64 runner",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "0c33a04c2cbe783c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload OpenVINO developer package' fails: FinalizeArtifact returns ECONNREFUSED after the blob upload completed"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the Build / Build job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-07T18:57:18.8709517Z Finished uploading artifact content to blob storage!",
+    "2026-12-07T18:57:18.8710694Z SHA256 digest of uploaded artifact is f6f5c22df34ed1f98ba6fe383f9ff26172bd84ca60960925aa082e549d920c5f",
+    "2026-12-07T18:57:18.8712314Z Finalizing artifact upload",
+    "2026-12-07T18:57:18.8868582Z ##[error]Failed to FinalizeArtifact: Unable to make request: ECONNREFUSED",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints: https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/about-self-hosted-runners#communication-between-self-hosted-runners-and-github",
+    "2026-12-07T18:57:39.6596227Z ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The ababushk/upload-artifact step uploaded openvino_developer_package.zip (29.6 MB, developer_package.tar.gz) to blob storage successfully (SHA256 digest printed, 'Finished uploading artifact content to blob storage!'). The follow-up FinalizeArtifact call to the GitHub Actions artifact service was refused at connection level (ECONNREFUSED) from the self-hosted AKS ARM64 runner at 18:57:18Z. The action failed the step, which failed Build / Build; the overall status job then failed as a consequence. The build and packaging themselves succeeded, so the failure sits in the runner-to-GitHub network path, not in the OpenVINO code under test. The same signature has recurred across unrelated PRs and runners in the stored pattern database.",
+  "reproduction_steps": "N/A - transient runner-to-GitHub artifact service connectivity failure during FinalizeArtifact; not reproducible outside CI.",
+  "recommended_actions": [
+    "No code change required; the build and packaging steps succeeded. Rerun failed jobs (attempt 2 was already in progress at investigation time, started 2026-12-07T19:00:24Z).",
+    "If ECONNREFUSED on FinalizeArtifact recurs within 12 hours on ARM64 AKS runners, ask infrastructure to check runner egress, DNS and proxy path to the GitHub Actions artifact service.",
+    "Keep 'Unable to make request' in .github/scripts/workflow_rerun/errors_to_look_for.json (already present, ticket 135715); no new rerun pattern proposal is needed."
+  ],
+  "prevention_strategies": "Add a bounded retry around the artifact upload finalize step (or a retry wrapper around the upload action) so a single refused connection does not fail the whole Build job. Track recurrence of this signature per runner pool to separate a runner-pool egress problem from random flakiness.",
+  "historical_context": "Pattern 0c33a04c2cbe783c (NPU Models Tests FinalizeArtifact ECONNREFUSED; previously 2 occurrences, last seen 2026-09-21). Related Network/Infrastructure patterns: 1808e665f1f70825 (ListArtifacts ECONNREFUSED, 5 occurrences), c903843ea6da862b (ECONNREFUSED artifact download, 2), ea6d2a0367089b27 (FinalizeArtifact ENOTFOUND on Windows, 2), 602c52a223d7ebfe (FinalizeArtifact 403 Forbidden, 3). All are stored as transient; none has a recorded code fix."
+}
