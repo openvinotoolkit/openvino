@@ -454,11 +454,14 @@ public:
  * read from ShapeOf), which is not marked: the integer shape path keeps its type.
  *
  * The weight W read by both the product and a divisor sum through copies (Convert, shape operations, Broadcast, Tile;
- * e.g. w in sum(x * w) / sum(w)) is kept as well, with these copies, when the mark propagation goes through it (not a
- * Parameter, a Convert or a MatMul), and so are the operations computing W whose floating-point consumers are all
- * kept: in fp16 a computed weight can overflow (w = a * b) or round (integer positions above 2048 are not exact in
- * fp16) before both sums. In a mean the pooled tensor X does not reach the divisor, and an operation that also feeds
- * the rest of the network keeps fp16.
+ * e.g. w in sum(x * w) / sum(w), or the a * b of Transpose(a * b)) is kept as well, with these copies, when the mark
+ * propagation goes through it (not a Parameter or a MatMul) and no other pattern keeps it, and so are the operations
+ * computing W up to the first one that also feeds unmarked nodes, which is kept too (they read it through a Convert:
+ * the same fp16 values for +, -, *, / and sqrt of fp16 inputs and for copies, the fp16 rounding of an fp32 result
+ * otherwise): in fp16 a computed weight can overflow
+ * (w = a * b) or round (integer positions above 2048 are not exact in fp16) before both sums. The paths are compared by
+ * output, so two outputs of one Split are not a shared weight. In a mean the pooled tensor X does not reach the
+ * divisor.
  *
  * The floating-point Constants read by the marked nodes (1 / L, a static divisor, clamp bounds, constant weights), and
  * their decompression Convert, are kept by MarkSumDivCountTopLevel, which applies this pass after the mark propagation
@@ -587,10 +590,10 @@ public:
                 mark_weight_paths(product, divisor_sums, is_copy, marked, m_weights);
             }
             // the floating-point Constants read by these nodes (e.g. 1 / L, a static divisor, clamp bounds, constant
-            // weights), with their
-            // decompression Convert in an fp16-compressed model: they are kept in f32 too, as the mark propagation,
-            // which ran before this pass, would have kept them (in f16, 1 / L is subnormal from L = 16385 and a divisor
-            // above 65504 is clamped to 65504); MarkSumDivCountTopLevel decides once per Constant, after all the means
+            // weights), with their decompression Convert in an fp16-compressed model: they are kept in f32 too, as the
+            // mark propagation, which ran before this pass, would have kept them (in f16, 1 / L is subnormal from
+            // L = 16385 and a divisor above 65504 is clamped to 65504); MarkSumDivCountTopLevel decides once per
+            // Constant, after all the means
             collect_constant_inputs(marked, m_constant_inputs);
             // only rt_info is updated here
             return false;
@@ -624,56 +627,65 @@ public:
         }
     }
 
-    // Keeps the operations computing the weights in fp32 when all their floating-point consumers are kept, going up
-    // from the weights as the mark propagation goes: an operation that also feeds the rest of the network keeps fp16.
-    // Run once all the means are marked, so the result does not depend on their order; a node is checked again each
-    // time one of its consumers is marked. Returns the nodes marked.
-    static NodeVector mark_above_weights(const NodeVector& weights) {
+    // Keeps the operations computing the weights in fp32: the operations the mark propagation goes through that feed a
+    // weight or a kept operation that feeds kept nodes only. An operation that also feeds unmarked nodes is kept, but
+    // not the operations computing it, so the marks do not spread to the rest of the network; its unmarked consumers
+    // read it through a Convert. On fp16 inputs this gives the fp16 values for +, -, *, /, sqrt (a result rounded to
+    // fp32 then to fp16 is its fp16 rounding, as 24 >= 2 * 11 + 2 bits) and for copies, Concat, Split, Slice,
+    // Maximum, Minimum; otherwise the fp16 rounding of an fp32 result (e.g. a ReduceSum accumulated in fp32). One
+    // pass in reverse topological order, once all the means are marked: every consumer of a node is decided before
+    // it. Returns the nodes marked.
+    static NodeVector mark_above_weights(const NodeVector& ordered_ops, const NodeVector& weights) {
         NodeVector marked;
-        std::vector<shared_ptr<Node>> to_visit = weights;
-        while (!to_visit.empty()) {
-            const auto node = to_visit.back();
-            to_visit.pop_back();
-            for (const auto& input : node->input_values()) {
-                const auto producer = input.get_node_shared_ptr();
-                if (!input.get_element_type().is_real() || is_conversion_disabled(producer, element::f16) ||
-                    !can_keep_with_weights(producer))
-                    continue;
-                bool feeds_marked_only = true;
-                for (const auto& output : producer->outputs()) {
-                    for (const auto& consumer : output.get_target_inputs()) {
-                        if (consumer.get_element_type().is_real() &&
-                            !is_conversion_disabled(consumer.get_node()->shared_from_this(), element::f16)) {
-                            feeds_marked_only = false;
-                            break;
-                        }
-                    }
+        // the nodes whose producers are considered: the weights, and the kept nodes that feed kept nodes only
+        std::unordered_set<Node*> expanded;
+        for (const auto& weight : weights) {
+            expanded.insert(weight.get());
+        }
+        for (auto it = ordered_ops.rbegin(); it != ordered_ops.rend(); ++it) {
+            const auto& node = *it;
+            if (expanded.count(node.get()) || !can_keep_with_weights(node))
+                continue;
+            bool feeds_expanded = false;
+            bool feeds_kept_only = true;
+            for (const auto& output : node->outputs()) {
+                for (const auto& consumer : output.get_target_inputs()) {
+                    if (!consumer.get_element_type().is_real())
+                        continue;
+                    feeds_expanded = feeds_expanded || expanded.count(consumer.get_node());
+                    feeds_kept_only = feeds_kept_only &&
+                                      is_conversion_disabled(consumer.get_node()->shared_from_this(), element::f16);
                 }
-                if (!feeds_marked_only)
-                    continue;
-                disable_conversion(producer, element::f16);
-                marked.push_back(producer);
-                to_visit.push_back(producer);
+            }
+            // a node kept by another pattern is left as is
+            if (!feeds_expanded || is_conversion_disabled(node, element::f16))
+                continue;
+            disable_conversion(node, element::f16);
+            marked.push_back(node);
+            if (feeds_kept_only) {
+                expanded.insert(node.get());
             }
         }
         return marked;
     }
 
 private:
-    // Marks the copies from the weight W read by both the summed product and a divisor sum to them, and W itself when
-    // the mark propagation goes through it (not a MatMul, a Parameter or a Convert); such W are added to weights. In a
-    // mean the pooled tensor does not reach a divisor sum.
+    // Marks the copies from the summed product and from a divisor sum to the weight W they both read, and W itself
+    // when the mark propagation goes through it (not a MatMul or a Parameter) and no other pattern keeps it;
+    // such W are added to weights. W is the producer at the end of the copies the two paths share (e.g. a * b in
+    // Transpose(a * b)); the paths are compared by output (node and port): two outputs of a Split are two tensors. In
+    // a mean the pooled tensor does not reach a divisor sum.
     template <typename IsCopy>
     static void mark_weight_paths(const shared_ptr<Node>& product,
                                   const NodeVector& divisor_sums,
                                   const IsCopy& is_copy,
                                   NodeVector& marked,
                                   NodeVector& weights) {
-        // the nodes reached from an input through copies, the input itself first
-        const auto copies_from = [&](const shared_ptr<Node>& start) {
-            NodeVector path{start};
-            while (is_copy(path.back())) {
-                path.push_back(path.back()->get_input_node_shared_ptr(0));
+        // the outputs reached from an input through copies, the input itself first
+        const auto copies_from = [&](const Output<Node>& start) {
+            std::vector<Output<Node>> path{start};
+            while (is_copy(path.back().get_node_shared_ptr())) {
+                path.push_back(path.back().get_node()->input_value(0));
             }
             return path;
         };
@@ -687,25 +699,22 @@ private:
             }
         };
         for (const auto& sum : divisor_sums) {
-            const auto divisor_path = copies_from(sum->get_input_node_shared_ptr(0));
+            const auto divisor_path = copies_from(sum->input_value(0));
             for (const auto& factor : product->input_values()) {
-                const auto product_path = copies_from(factor.get_node_shared_ptr());
-                // W: the first node of the product path also on the divisor path
-                for (size_t i = 0; i < product_path.size(); ++i) {
-                    const auto w = find(divisor_path.begin(), divisor_path.end(), product_path[i]);
-                    if (w == divisor_path.end())
-                        continue;
-                    for (size_t j = 0; j < i; ++j) {
-                        mark(product_path[j]);
+                const auto product_path = copies_from(factor);
+                // the copies follow their data input, so the paths share an output exactly when they end at the same
+                if (product_path.back() != divisor_path.back())
+                    continue;
+                for (const auto& path : {product_path, divisor_path}) {
+                    for (size_t i = 0; i + 1 < path.size(); ++i) {
+                        mark(path[i].get_node_shared_ptr());
                     }
-                    for (auto it = divisor_path.begin(); it != w; ++it) {
-                        mark(*it);
-                    }
-                    if (can_keep_with_weights(product_path[i])) {
-                        mark(product_path[i]);
-                        weights.push_back(product_path[i]);
-                    }
-                    break;
+                }
+                const auto weight = product_path.back().get_node_shared_ptr();
+                // a weight kept by another pattern is left as is
+                if (can_keep_with_weights(weight) && !is_conversion_disabled(weight, element::f16)) {
+                    mark(weight);
+                    weights.push_back(weight);
                 }
             }
         }
@@ -729,7 +738,8 @@ private:
  * each body after the parent model: the propagation of that run would spread masked-mean marks set in the body by the
  * parent run, and the body run marks its masked means itself, after its own propagation.
  *
- * Then it keeps in fp32 the floating-point Constants the means read. A Constant read by unmarked nodes too is cloned
+ * Then it keeps in fp32 the operations computing the weights of the means (mark_above_weights, once all the means
+ * are marked) and the floating-point Constants all these nodes read. A Constant read by unmarked nodes too is cloned
  * for the means: ConvertPrecision clamps a Constant it compresses to the fp16 range, while the runtime Convert that
  * AlignMixedFP32FP16Types would put on the unmarked edges of a kept Constant does not (e.g. 1e5 becomes inf, and
  * 0 * 1e5 NaN). The clone shares the data of the Constant.
@@ -741,14 +751,16 @@ public:
         RUN_ON_MODEL_SCOPE(MarkSumDivCountTopLevel);
         MarkSumDivCount mark_sum_div_count;
         mark_sum_div_count.set_pass_config(get_pass_config());
-        for (const auto& node : m->get_ordered_ops()) {
+        const auto ordered_ops = m->get_ordered_ops();
+        for (const auto& node : ordered_ops) {
             if (is_type_any_of<v1::Divide, v1::Multiply>(node)) {
                 mark_sum_div_count.apply(node);
             }
         }
         // the operations computing the weights, once all the means are marked
-        MarkSumDivCount::collect_constant_inputs(MarkSumDivCount::mark_above_weights(mark_sum_div_count.m_weights),
-                                                 mark_sum_div_count.m_constant_inputs);
+        MarkSumDivCount::collect_constant_inputs(
+            MarkSumDivCount::mark_above_weights(ordered_ops, mark_sum_div_count.m_weights),
+            mark_sum_div_count.m_constant_inputs);
         // the inputs of the means for each Constant or decompression Convert, in matching order (an input listed
         // twice is rewired twice to the same copy)
         NodeVector sources;
