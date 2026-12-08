@@ -61,7 +61,7 @@ protected:
                                              const ov::Output<ov::Node>& total_rows,
                                              bool single_batch);
 
-    // Writes key rows at [past_rows[b], past_rows[b] + S), padding the cache to max(total, L) rows first.
+    // Writes key rows at [past_rows[b], past_rows[b] + S), growing the cache to max(total, L) rows first.
     ov::Output<ov::Node> write_kvcache(const ov::Output<ov::Node>& past,
                                        const ov::Output<ov::Node>& key,
                                        const ov::Output<ov::Node>& past_rows,
