@@ -48,24 +48,24 @@ uint64_t next_communicator_id() {
     return next.fetch_add(1, std::memory_order_relaxed);
 }
 
-ov::mp::Blob make_payload(const std::string& backend, const PayloadBody& body) {
+ov::mp::Payload make_payload(const std::string& backend, const PayloadBody& body) {
     ov::mp::PayloadHeader header;
     std::strncpy(header.backend, backend.c_str(), sizeof(header.backend) - 1);
     header.version = payload_version;
 
-    ov::mp::Blob blob(sizeof(header) + sizeof(body));
-    std::memcpy(blob.data(), &header, sizeof(header));
-    std::memcpy(blob.data() + sizeof(header), &body, sizeof(body));
-    return blob;
+    ov::mp::Payload payload(sizeof(header) + sizeof(body));
+    std::memcpy(payload.data(), &header, sizeof(header));
+    std::memcpy(payload.data() + sizeof(header), &body, sizeof(body));
+    return payload;
 }
 
-PayloadBody parse_payload(const ov::mp::Blob& blob, uint32_t from_rank, const std::string& own_backend) {
-    OPENVINO_ASSERT(blob.size() == sizeof(ov::mp::PayloadHeader) + sizeof(PayloadBody),
-                    "[GPU][MP] rank ", from_rank, " published a payload of ", blob.size(), " bytes, expected ",
+PayloadBody parse_payload(const ov::mp::Payload& payload, uint32_t from_rank, const std::string& own_backend) {
+    OPENVINO_ASSERT(payload.size() == sizeof(ov::mp::PayloadHeader) + sizeof(PayloadBody),
+                    "[GPU][MP] rank ", from_rank, " published a payload of ", payload.size(), " bytes, expected ",
                     sizeof(ov::mp::PayloadHeader) + sizeof(PayloadBody));
 
     ov::mp::PayloadHeader header;
-    std::memcpy(&header, blob.data(), sizeof(header));
+    std::memcpy(&header, payload.data(), sizeof(header));
     const ov::mp::PayloadHeader expected;
     OPENVINO_ASSERT(header.magic == expected.magic, "[GPU][MP] rank ", from_rank, " published a foreign payload");
     const std::string backend(header.backend, strnlen(header.backend, sizeof(header.backend)));
@@ -77,7 +77,7 @@ PayloadBody parse_payload(const ov::mp::Blob& blob, uint32_t from_rank, const st
                     payload_version);
 
     PayloadBody body;
-    std::memcpy(&body, blob.data() + sizeof(header), sizeof(body));
+    std::memcpy(&body, payload.data() + sizeof(header), sizeof(body));
     return body;
 }
 
@@ -135,14 +135,14 @@ RankCommunicator::RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
 
 void RankCommunicator::connect(std::size_t num_collectives) {
     OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "mp_communicator_connect");
-    const auto blobs = m_exchange->collect();
-    OPENVINO_ASSERT(blobs.size() == m_world_size,
-                    "[GPU][MP] collected ", blobs.size(), " payloads for ", m_world_size, " ranks");
+    const auto payloads = m_exchange->collect();
+    OPENVINO_ASSERT(payloads.size() == m_world_size,
+                    "[GPU][MP] collected ", payloads.size(), " payloads for ", m_world_size, " ranks");
 
     const auto pid = current_pid();
     std::vector<PayloadBody> bodies;
     for (uint32_t r = 0; r < m_world_size; ++r) {
-        const auto body = parse_payload(blobs[r], r, m_backend);
+        const auto body = parse_payload(payloads[r], r, m_backend);
         OPENVINO_ASSERT(body.rank == r && body.world_size == m_world_size,
                         "[GPU][MP] payload ", r, " claims rank ", body.rank, " of ", body.world_size);
         OPENVINO_ASSERT(body.pid == pid,

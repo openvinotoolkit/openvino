@@ -7,6 +7,7 @@
 #include "tp_gather_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
+#include "tp_gather_shape_inference.hpp"
 
 #include <string>
 
@@ -14,38 +15,27 @@ namespace cldnn {
 
 GPU_DEFINE_PRIMITIVE_TYPE_ID(tp_gather)
 
-namespace {
-
-/// Output layout of a gather: the gathered axis grows by world_size on the
-/// root, and stays as it is everywhere else -- only the root is written.
-layout gathered_layout(const layout& input_layout, const tp_gather& desc) {
-    if (desc.rank != 0) {
-        return input_layout;
-    }
-    auto pshape = input_layout.get_partial_shape();
-    if (pshape.rank().is_dynamic()) {
-        return input_layout;
-    }
-    const auto rank_len = pshape.rank().get_length();
-    OPENVINO_ASSERT(desc.axis >= 0 && desc.axis < rank_len,
-                    "[GPU][TP] tp_gather axis ", desc.axis, " is out of range for a rank-", rank_len, " input");
-    pshape[desc.axis] *= static_cast<int64_t>(desc.world_size);
-    return layout(pshape, input_layout.data_type, input_layout.format);
-}
-
-}  // namespace
-
-layout tp_gather_inst::calc_output_layout(const tp_gather_node& node, const kernel_impl_params& impl_param) {
-    return gathered_layout(impl_param.get_input_layout(), *impl_param.typed_desc<tp_gather>());
-}
-
 template <typename ShapeType>
 std::vector<layout> tp_gather_inst::calc_output_layouts(const tp_gather_node& node, const kernel_impl_params& impl_param) {
-    return {gathered_layout(impl_param.get_input_layout(), *impl_param.typed_desc<tp_gather>())};
+    auto desc = impl_param.typed_desc<tp_gather>();
+    auto input_layout = impl_param.get_input_layout();
+
+    ov::op::internal::TPGather op;
+    op.set_friendly_name(desc->id);
+    op.set_group_rank(desc->rank);
+    op.set_group_size(desc->world_size);
+    op.set_axis(desc->axis);
+    std::vector<ShapeType> input_shapes = {input_layout.get<ShapeType>()};
+    std::vector<ShapeType> output_shapes = ov::op::internal::shape_infer(&op, input_shapes);
+    return {layout{output_shapes[0], input_layout.data_type, input_layout.format}};
 }
 
 template std::vector<layout>
 tp_gather_inst::calc_output_layouts<ov::PartialShape>(const tp_gather_node& node, const kernel_impl_params& impl_param);
+
+layout tp_gather_inst::calc_output_layout(const tp_gather_node& node, const kernel_impl_params& impl_param) {
+    return calc_output_layouts<ov::PartialShape>(node, impl_param)[0];
+}
 
 std::string tp_gather_inst::to_string(const tp_gather_node& node) {
     auto desc = node.get_primitive();

@@ -276,6 +276,8 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_LIST_DIR}/op/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/topk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/tp_all_reduce.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op/tp_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/transpose.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/type_relaxed.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op/unique.cpp
