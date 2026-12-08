@@ -7,8 +7,9 @@
 #include "openvino/op/swish.hpp"
 #include "openvino/op/variadic_split.hpp"
 
-#include <string>
+#include <limits>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -72,6 +73,15 @@ TEST(ExperimentalMixedSwiGLUTransformation, respects_shape_dispatch_boundaries) 
         auto product = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
         EXPECT_EQ(is_experimental_mixed_swiglu(matmul), expected);
     }
+}
+
+TEST(ExperimentalMixedSwiGLUTransformation, rejects_weight_indices_outside_uint32) {
+    EXPECT_TRUE(experimental_mixed_swiglu_shape_supported(65536, 32767));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(65536, 32768));
+    EXPECT_TRUE(experimental_mixed_swiglu_shape_supported(32, 67108863));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(32, 67108864));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(std::numeric_limits<size_t>::max(), 2));
+    EXPECT_FALSE(experimental_mixed_swiglu_shape_supported(32, std::numeric_limits<size_t>::max()));
 }
 
 TEST(ExperimentalMixedSwiGLUTransformation, requires_option_marker_and_supported_consumers) {

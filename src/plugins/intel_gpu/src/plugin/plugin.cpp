@@ -566,6 +566,10 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     config_properties.erase(ov::hint::compiled_blob.name());
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
+    // The blob's setting takes precedence over a GPU-wide default, but not an explicit import override.
+    if (config_properties.count(ov::intel_gpu::enable_experimental_mixed_swiglu.name()) == 0) {
+        config.remove_user_property(ov::intel_gpu::enable_experimental_mixed_swiglu.name());
+    }
     set_gpu_user_properties(config, std::move(config_properties));
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();

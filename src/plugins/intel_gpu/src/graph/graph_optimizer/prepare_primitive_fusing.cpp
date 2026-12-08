@@ -1,8 +1,9 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
+#include <cstdint>
 #include <deque>
-#include "intel_gpu/runtime/experimental_mixed_swiglu.hpp"
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -28,6 +29,7 @@
 #include "gemm_inst.h"
 #include "group_normalization_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/experimental_mixed_swiglu.hpp"
 #include "lora_inst.h"
 #include "lrn_inst.h"
 #include "mvn_inst.h"
@@ -39,6 +41,7 @@
 #include "proposal_inst.h"
 #include "quantize_inst.h"
 #include "reduce_inst.h"
+#include "registry/registry.hpp"
 #include "resample_inst.h"
 #include "reshape_inst.h"
 #include "reverse_sequence_inst.h"
@@ -53,7 +56,6 @@
 #include "space_to_depth_inst.h"
 #include "strided_slice_inst.h"
 #include "swiglu_inst.h"
-#include "registry/registry.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <impls/onednn/utils.hpp>
 #endif
@@ -274,9 +276,12 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
                 output_shape[3] == 1 &&
                 ov::intel_gpu::experimental_mixed_swiglu_shape_supported(static_cast<size_t>(input_shape[2].get_length()),
                                                                          static_cast<size_t>(output_shape[2].get_length())) &&
-                weight_shape[0].get_length() == 2 * output_shape[2].get_length() && swiglu_prim->glu_stride == output_shape[2].get_length() &&
-                swiglu_prim->gate_idx <= 1 && swiglu_prim->swish_beta == 1.0F && swiglu_prim->up_add_val == 0.0F && swiglu_prim->scale_factor == -1.0F &&
-                swiglu_prim->clamp_min == std::numeric_limits<float>::lowest() && swiglu_prim->clamp_max == std::numeric_limits<float>::max()) {
+                input_layout.get_linear_size() <= std::numeric_limits<uint32_t>::max() &&
+                weight_layout.get_linear_size() <= std::numeric_limits<uint32_t>::max() &&
+                output_layout.get_linear_size() <= std::numeric_limits<uint32_t>::max() && weight_shape[0].get_length() == 2 * output_shape[2].get_length() &&
+                swiglu_prim->glu_stride == output_shape[2].get_length() && swiglu_prim->gate_idx <= 1 && swiglu_prim->swish_beta == 1.0F &&
+                swiglu_prim->up_add_val == 0.0F && swiglu_prim->scale_factor == -1.0F && swiglu_prim->clamp_min == std::numeric_limits<float>::lowest() &&
+                swiglu_prim->clamp_max == std::numeric_limits<float>::max()) {
                 p.fuse_nodes(dep_node, *node, &fusing_history);
                 continue;
             }

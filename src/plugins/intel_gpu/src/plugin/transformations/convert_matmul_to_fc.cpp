@@ -3,7 +3,6 @@
 //
 
 #include <map>
-#include "experimental_mixed_swiglu.hpp"
 #include <memory>
 #include <utility>
 
@@ -24,6 +23,7 @@
 #include "openvino/op/multiply.hpp"
 
 #include "compressed_weights_pattern.hpp"
+#include "experimental_mixed_swiglu.hpp"
 
 namespace ov::intel_gpu {
 

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 
 #include "intel_gpu/runtime/device_info.hpp"
 
@@ -14,8 +16,13 @@ namespace ov::intel_gpu {
 inline constexpr const char* experimental_mixed_swiglu_marker = "experimental_gpu_mixed_swiglu";
 
 inline bool experimental_mixed_swiglu_shape_supported(size_t reduction_width, size_t outputs) {
+    // The kernel uses 32-bit element indices for both halves of the weights.
+    const auto max_index = std::numeric_limits<uint32_t>::max();
+    if (reduction_width == 0 || outputs == 0 || outputs > max_index / 2 || reduction_width > max_index / 2 / outputs) {
+        return false;
+    }
     // Long reductions need enough output workgroups to amortize their serial FMA loop.
-    return reduction_width > 0 && reduction_width % 32 == 0 && outputs > 0 && (reduction_width <= 512 || outputs >= 128);
+    return reduction_width % 32 == 0 && (reduction_width <= 512 || outputs >= 128);
 }
 
 inline bool experimental_mixed_swiglu_supported(const cldnn::device_info& info) {

@@ -12,6 +12,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -176,6 +177,46 @@ TEST(MixedSwiGLUFusion, per_model_option_preserves_results) {
     for (const auto& output : outputs) {
         for (size_t i = 0; i < outputs[0].size(); ++i) {
             EXPECT_NEAR(outputs[0][i], output[i], 2e-4F);
+        }
+    }
+}
+
+TEST(MixedSwiGLUFusion, import_uses_blob_option_instead_of_gpu_wide_default) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
+    auto relu = std::make_shared<ov::op::v0::Relu>(input);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{input});
+    for (bool enabled : {false, true}) {
+        for (bool hsm : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "enabled=" << enabled << " hsm=" << hsm);
+            ov::Core core;
+            auto compiled = core.compile_model(model,
+                                               ov::test::utils::DEVICE_GPU,
+                                               ov::intel_gpu::enable_experimental_mixed_swiglu(enabled),
+                                               ov::intel_gpu::export_hsm_format(hsm));
+            std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+            compiled.export_model(blob);
+            core.set_property(ov::test::utils::DEVICE_GPU, ov::intel_gpu::enable_experimental_mixed_swiglu(!enabled));
+
+            blob.seekg(0);
+            auto imported = core.import_model(blob, ov::test::utils::DEVICE_GPU);
+            EXPECT_EQ(imported.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu), enabled);
+            auto request = imported.create_infer_request();
+            auto input_tensor = request.get_input_tensor();
+            std::fill_n(input_tensor.data<float>(), input_tensor.get_size(), 0.5F);
+            request.infer();
+            const auto result = request.get_output_tensor();
+            ASSERT_EQ(result.get_size(), size_t{16});
+            for (size_t i = 0; i < result.get_size(); ++i) {
+                EXPECT_FLOAT_EQ(result.data<const float>()[i], 0.5F);
+            }
+
+            blob.clear();
+            blob.seekg(0);
+            EXPECT_THROW(core.import_model(blob, ov::test::utils::DEVICE_GPU, ov::intel_gpu::enable_experimental_mixed_swiglu(!enabled)), ov::Exception);
+            blob.clear();
+            blob.seekg(0);
+            auto explicitly_matching = core.import_model(blob, ov::test::utils::DEVICE_GPU, ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+            EXPECT_EQ(explicitly_matching.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu), enabled);
         }
     }
 }

@@ -3,7 +3,6 @@
 //
 
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
-#include "plugin/transformations/experimental_mixed_swiglu.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -108,6 +107,7 @@
 #include "plugin/transformations/decompose_reduce_scalar_output.hpp"
 #include "plugin/transformations/dynamic_quantize_fully_connected.hpp"
 #include "plugin/transformations/dynamic_same_padding_fusion.hpp"
+#include "plugin/transformations/experimental_mixed_swiglu.hpp"
 #include "plugin/transformations/fc_convert_fusion.hpp"
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include "plugin/transformations/fold_activation_transpose.hpp"
