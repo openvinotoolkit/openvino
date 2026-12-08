@@ -5,6 +5,7 @@
 #pragma once
 
 #include "openvino/core/node.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/runtime/profiling_info.hpp"
 #include "openvino/op/parameter.hpp"
 
@@ -152,8 +153,8 @@ public:
     std::shared_ptr<ov::Model> get_model() const { return m_model; }
 
     ov::internal::WeightSharingCtxPtr get_weight_sharing_ctx() const { return m_weight_sharing_ctx; }
-    void register_weight_sharing_source_buffer(std::shared_ptr<ov::AlignedBuffer> source);
-    std::set<std::shared_ptr<ov::AlignedBuffer>> get_weight_sharing_source_buffers() const {
+    void register_weight_sharing_source_buffer(wsh::WeightBuffer source);
+    std::set<wsh::WeightBuffer> get_weight_sharing_source_buffers() const {
         return m_weight_sharing_source_buffers;
     }
 
@@ -177,7 +178,7 @@ private:
 
     bool m_is_inner_program = false;
     ov::internal::WeightSharingCtxPtr m_weight_sharing_ctx;
-    std::set<std::shared_ptr<ov::AlignedBuffer>> m_weight_sharing_source_buffers;
+    std::set<wsh::WeightBuffer> m_weight_sharing_source_buffers;
     cldnn::memory::ptr m_constant_staging;
 
     void EnableQueryMode() { queryMode = true; }

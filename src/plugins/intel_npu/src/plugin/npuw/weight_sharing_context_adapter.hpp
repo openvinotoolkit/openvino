@@ -31,7 +31,7 @@ namespace weights {
 ov::Tensor tensor_factory(std::shared_ptr<ov::IRemoteContext> remote_ctx,
                           const ov::element::Type& type,
                           const ov::Shape& shape,
-                          std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr = {});
+                          std::shared_ptr<ov::util::IMutableBuffer> staging_buffer_ptr = {});
 
 // Maps NPUW transformation UIDs to the OpenVINO weight-sharing context IDs that are represented by the pair of source
 // and constant IDs. The direct mapping is needed to associate transformation UIDs with their corresponding sources of
@@ -118,7 +118,7 @@ private:
 
     void register_shared_weight_source_for_weight(ov::weight_sharing::WeightBuffer source_buffer,
                                                   const std::string& device);
-    void register_transformed_constant(std::shared_ptr<ov::AlignedBuffer> transformation_buffer,
+    void register_transformed_constant(ov::weight_sharing::WeightBuffer transformation_buffer,
                                        UID_Type transformation_uid,
                                        const std::string& device,
                                        const element::Type& type,
