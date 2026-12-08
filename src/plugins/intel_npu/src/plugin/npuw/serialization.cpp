@@ -476,14 +476,14 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
             ov::Tensor t(type, shape);
 
             OPENVINO_ASSERT(byte_size == t.get_byte_size(), "[NPU] ORC weight byte_size does not match tensor shape");
+            OPENVINO_ASSERT(
+                type != ov::element::f16 || ctx.bf16_consts.find({offset, byte_size}) == ctx.bf16_consts.end(),
+                "Legacy weightless host tensor does not record its original type; re-export the cache");
 
             if (ctx.weights) {
                 const auto wsz = ctx.weights->size();
                 OPENVINO_ASSERT(offset <= wsz && byte_size <= wsz - offset,
                                 "[NPU] ORC weight offset/size out of range");
-                OPENVINO_ASSERT(
-                    type != ov::element::f16 || ctx.bf16_consts.find({offset, byte_size}) == ctx.bf16_consts.end(),
-                    "Legacy weightless host tensor does not record its original type; re-export the cache");
                 if (byte_size != 0) {
                     std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
                 }

@@ -1741,6 +1741,15 @@ TEST(SerializationTest, OVTypes_Tensor_legacy_weightless_bf16_requires_reexport)
     } catch (const ov::Exception& ex) {
         EXPECT_NE(std::string(ex.what()).find("re-export"), std::string::npos) << ex.what();
     }
+
+    auto converted = make_weightless_constant_from_bytes(ov::element::f16, {1}, {0x00, 0x3c}, 0);
+    converted->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(2, 0, ov::element::bf16);
+    WeightsContext::ConstsCache cache;
+    cache[{0, 2}] = {converted};
+    WeightsContext model_ctx(nullptr, "", cache, {{0, 2}});
+    std::stringstream model_stream(serialized.str());
+    EXPECT_THROW(read_weightless(model_stream, restored, model_ctx), ov::Exception);
 }
 
 // The weightless-import mmap path in serialize_weightless() reads `byte_size` and `offset`
@@ -3221,6 +3230,11 @@ TEST(SerializationTest, OVTypes_LazyTensor_legacy_const_bf16_requires_full_cache
     ov::npuw::weights::LazyTensor restored;
     read(serialized, restored);
     EXPECT_THROW(restored.read_weight(ctx), ov::Exception);
+
+    WeightsContext::ConstsCache cache;
+    cache[{0, 2}] = {source};
+    WeightsContext model_ctx(nullptr, "", cache, BF16Cache{{0, 2}});
+    EXPECT_THROW(restored.read_weight(model_ctx), ov::Exception);
 }
 
 TEST(SerializationTest, WeightlessSubmodelRejectsUnversionedBf16SourceBeforeExport) {

@@ -189,16 +189,15 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
         // already deserialized, see the comment in serialize() for more details
         return;
     }
+    const bool legacy_bf16 = !m_original_type.is_static() && m_cached_type == ov::element::f16 &&
+                             ctx.bf16_consts.find({m_offset, m_byte_size}) != ctx.bf16_consts.end();
+    OPENVINO_ASSERT(!legacy_bf16,
+                    "Legacy weightless f16 Const does not record its original type; use a full cache or re-export");
     if (ctx.weights) {
         // ctx.weights maps the very same file eval() maps lazily later on, so a malformed
         // weight description is rejected already at import time - for both branches below.
         validate_weight_range(ctx.weights->size());
-        const bool legacy_bf16 = !m_original_type.is_static() && m_cached_type == ov::element::f16 &&
-                                 ctx.bf16_consts.find({m_offset, m_byte_size}) != ctx.bf16_consts.end();
-        OPENVINO_ASSERT(!legacy_bf16,
-                        "Legacy weightless f16 Const does not record its original type; use a full cache or re-export");
-        const bool convert_bf16 =
-            legacy_bf16 || (m_original_type == ov::element::bf16 && m_cached_type == ov::element::f16);
+        const bool convert_bf16 = m_original_type == ov::element::bf16 && m_cached_type == ov::element::f16;
         OPENVINO_ASSERT(!m_original_type.is_static() || m_original_type == m_cached_type || convert_bf16,
                         "Unsupported original weight type conversion in cache");
         if (!m_original_type.is_static()) {
