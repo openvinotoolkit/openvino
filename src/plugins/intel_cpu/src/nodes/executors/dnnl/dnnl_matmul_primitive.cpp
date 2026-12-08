@@ -73,6 +73,9 @@ size_t DnnlMatMulPrimitive::Key::hash() const {
 
     seed = hash_combine(seed, get_attr_hash(*attr.get()));
     seed = hash_combine(seed, implType);
+    for (const auto type : implPriorities) {
+        seed = hash_combine(seed, type);
+    }
     seed = hash_combine(seed, transposeA);
     seed = hash_combine(seed, transposeB);
     seed = hash_combine(seed, fcSemantic);
@@ -97,8 +100,9 @@ bool DnnlMatMulPrimitive::Key::operator==(const Key& rhs) const {
         result = result && dst && rhs.dst && dst->getDnnlDesc() == rhs.dst->getDnnlDesc();
     }
 
-    result = result && *attr.get() == *rhs.attr.get() && implType == rhs.implType && fcSemantic == rhs.fcSemantic &&
-             transposeA == rhs.transposeA && transposeB == rhs.transposeB && colMajorSrc == rhs.colMajorSrc;
+    result = result && *attr.get() == *rhs.attr.get() && implType == rhs.implType &&
+             implPriorities == rhs.implPriorities && fcSemantic == rhs.fcSemantic && transposeA == rhs.transposeA &&
+             transposeB == rhs.transposeB && colMajorSrc == rhs.colMajorSrc;
 
     return result;
 }
@@ -216,20 +220,23 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
     }
     // The implementation type was chosen in createShapeAgnosticData, on dummy shapes when they are dynamic. When the
     // fold decision here differs, it was chosen for another problem, so it is chosen again for this one. No packed
-    // weights depend on it: the fold never applies to constant weights.
+    // weights depend on it: the fold never applies to constant weights. Undef leaves the choice to the node's
+    // priorities, so they join the key of the runtime cache, which nodes share.
     const auto defaultImplType =
         fold.has_value() == shapeAgnosticData->m_batchFolded ? shapeAgnosticData->m_implType : impl_desc_type::undef;
 
-    Key dnnlMatMulKey{srcDesc,
-                      weiDesc,
-                      biaDesc,
-                      dstDesc,
-                      primAttr,
-                      defaultImplType,
-                      attrs.transposeA,
-                      attrs.transposeB,
-                      attrs.fcSemantic,
-                      colMajorSrc};
+    Key dnnlMatMulKey{
+        srcDesc,
+        weiDesc,
+        biaDesc,
+        dstDesc,
+        primAttr,
+        defaultImplType,
+        defaultImplType == impl_desc_type::undef ? context->getImplPriorities() : std::vector<impl_desc_type>{},
+        attrs.transposeA,
+        attrs.transposeB,
+        attrs.fcSemantic,
+        colMajorSrc};
 
     auto builder = [&context, defaultImplType](const Key& dnnlKey) {
         return std::make_shared<DnnlMatMulPrimitive>(dnnlKey,
