@@ -22,6 +22,7 @@
 #include "intel_gpu/runtime/kernel_args.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
 
+
 namespace cldnn {
 
 class kernels_cache {
@@ -53,7 +54,6 @@ public:
         int32_t batch_id;
         size_t hash_value;
         uint32_t kernels_counter;
-        // Headers first, then one entry per kernel: the last kernels_counter entries are the kernels.
         source_code source;
         source_code micro_headers;
         std::string options;
