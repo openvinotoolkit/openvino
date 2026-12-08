@@ -70,17 +70,12 @@ static void scatter_update_exact(const char* input_data,
 static void scatter_update(const char* input_data,
                            const int64_t* indices,
                            const char* updates,
-                           const int64_t axis_in,
+                           const int64_t axis,
                            char* out_buf,
                            const size_t elem_size,
                            const Shape& data_shape,
                            const Shape& indices_shape,
                            const Shape& updates_shape) {
-    // Normalize axis to [0, rank) once, so that all the iterator arithmetic and indexing below is valid.
-    const auto rank = static_cast<int64_t>(data_shape.size());
-    OPENVINO_ASSERT(rank > 0, "ScatterUpdate data rank must be > 0");
-    const int64_t axis = axis_in < 0 ? axis_in + rank : axis_in;
-    OPENVINO_ASSERT(axis >= 0 && axis < rank, "ScatterUpdate axis ", axis_in, " is out of bounds for data rank ", rank);
     const auto axis_pos = static_cast<size_t>(axis);
 
     const auto is_exact_updates_shape = [&]() {

@@ -162,10 +162,11 @@ ov::OutputVector tensor_scatter(const ov::frontend::onnx::Node& node) {
                     const auto wraps = std::make_shared<v1::GreaterEqual>(sum, safe_len);
                     positions = std::make_shared<v1::Select>(wraps, std::make_shared<v1::Subtract>(sum, safe_len), sum);
                 } else {
-                    ov::Output<ov::Node> offset = std::make_shared<v8::Gather>(write_indices, zero, zero);  // scalar
-                    // A negative offset indexes from the end of the cache (as in the ONNX reference). It is
-                    // normalized on the scalar offset, before the Add, so the ScatterUpdate index stays a plain
-                    // Add(Range, offset). A constant non-negative `write_indices` needs no normalization at all.
+                    const auto offset = std::make_shared<v8::Gather>(write_indices, zero, zero);  // scalar
+                    positions = std::make_shared<v1::Add>(positions, offset);
+                    // Negative positions index from the end of the cache (as in the ONNX reference). Normalize each
+                    // final position, since an update starting at a negative offset can cross zero. Skipped for
+                    // constant non-negative `write_indices`.
                     const auto write_indices_const = ov::as_type_ptr<v0::Constant>(inputs[2].get_node_shared_ptr());
                     bool needs_normalization = true;
                     if (write_indices_const) {
@@ -179,12 +180,11 @@ ov::OutputVector tensor_scatter(const ov::frontend::onnx::Node& node) {
                             std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(past_cache, i64),
                                                          axis_scalar,
                                                          zero);
-                        const auto is_negative = std::make_shared<v1::Less>(offset, zero);
-                        offset = std::make_shared<v1::Select>(is_negative,
-                                                              std::make_shared<v1::Add>(offset, max_len),
-                                                              offset);
+                        const auto is_negative = std::make_shared<v1::Less>(positions, zero);
+                        positions = std::make_shared<v1::Select>(is_negative,
+                                                                 std::make_shared<v1::Add>(positions, max_len),
+                                                                 positions);
                     }
-                    positions = std::make_shared<v1::Add>(positions, offset);
                 }
             }
             return {std::make_shared<v3::ScatterUpdate>(past_cache, positions, update, axis_const)};

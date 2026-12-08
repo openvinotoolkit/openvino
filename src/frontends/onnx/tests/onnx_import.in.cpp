@@ -8534,15 +8534,16 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_write_indices) {
 }
 
 // TensorScatter (ONNX opset-24) single-sample `linear` mode with a negative write index: -1 addresses
-// the last cache entry, as in the ONNX reference implementation.
+// the last cache entry, as in the ONNX reference implementation. A two-row update starting at -1 crosses
+// zero and writes slots [3, 0].
 OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_negative_write_index) {
     const auto model = convert_model("tensor_scatter_negative_write_index.onnx");
     auto test_case = test::TestCase(model, s_device);
 
     test_case.add_input<float>(Shape{1, 4, 1}, {10.f, 11.f, 12.f, 13.f});
-    test_case.add_input<float>(Shape{1, 1, 1}, {100.f});
+    test_case.add_input<float>(Shape{1, 2, 1}, {100.f, 101.f});
     test_case.add_input<int64_t>(Shape{1}, {-1});
-    test_case.add_expected_output<float>(Shape{1, 4, 1}, {10.f, 11.f, 12.f, 100.f});
+    test_case.add_expected_output<float>(Shape{1, 4, 1}, {101.f, 11.f, 12.f, 100.f});
     test_case.run_with_tolerance_as_fp(1e-5f);
 }
 
