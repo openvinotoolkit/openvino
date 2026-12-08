@@ -568,6 +568,30 @@ TEST_F(GGUFParser, Q4KRawIsOptInAndRejectsLegacyWeightGraph) {
                     testing::HasSubstr("raw GGUF weights require a supported graph boundary"));
 }
 
+TEST_F(GGUFParser, Q4KExternalWeightIrRoundTrip) {
+    const std::string name = "blk.0.attn_q.weight";
+    const auto bytes = load_npy<uint8_t>("q4_k_qbytes");
+    ASSERT_NO_FATAL_FAILURE(write_tensor(name, GGUF_TYPE_Q4_K, 256, 4, bytes));
+    const auto loaded = get_gguf_data(m_path, GGUFLoadOptions{true});
+    const auto weight = make_weight_node(std::get<1>(loaded).at(name));
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{weight}, ov::ParameterVector{});
+    const auto xml_path = m_path + ".xml";
+    ASSERT_NO_THROW(serialize_ir(model, xml_path, m_path + ".bin"));
+
+    const auto restored = ov::Core().read_model(xml_path);
+    const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(
+        restored->get_results().at(0)->get_input_node_shared_ptr(0));
+    ASSERT_TRUE(constant);
+    const auto& info = constant->get_rt_info();
+    const auto source = info.find("gguf_ext_source");
+    ASSERT_NE(source, info.end());
+    EXPECT_EQ(source->second.as<std::string>(), ov::util::path_to_string(std::filesystem::path(m_path).filename()));
+    EXPECT_EQ(constant->get_element_type(), ov::element::gguf_q4_k);
+    EXPECT_EQ(constant->get_shape(), (ov::Shape{4, 256}));
+    ASSERT_EQ(constant->get_byte_size(), bytes.size());
+    EXPECT_EQ(std::memcmp(constant->get_data_ptr(), bytes.data(), bytes.size()), 0);
+}
+
 TEST_F(GGUFParser, InternalCompressedOpsPublicIrRoundTrip) {
     const auto activation = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 256});
     const auto weights = ov::op::v0::Constant::create(ov::element::u8, {1, 256}, {0});

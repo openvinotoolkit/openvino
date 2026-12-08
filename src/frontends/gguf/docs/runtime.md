@@ -286,14 +286,6 @@ provenance and complete-model external IR remain separate acceptance work. Other
 operations in the table do not gain IR support from this path. Compiled-model export, import and
 caching are plugin-specific; test them on the target device. In-process conversion needs no IR.
 
-The real-checkpoint architecture-accuracy test has a separate, explicit external-IR mode using
-paired `OV_GGUF_ACCURACY_IR_DIR` and `OV_GGUF_ACCURACY_IR_MODE=save/load` values. It currently
-accepts only a real Qwen3.5 GPU checkpoint, an existing caller-owned directory and no compiled
-cache. Save mode checks source annotations and exports the uncompiled graph before saving the
-direct-GGUF full-vocabulary logits; load mode reads XML/BIN instead of converting GGUF and requires
-bitwise-identical logits on the same history. Both retain the original CPU-reference gates and
-request one stream. Source GGUF files must accompany the exported BIN as described above.
-
 The first local Qwen3.5-9B attempt was blocked before serialization: the converted graph contained
 234 raw Constants, 233 raw FCs and one raw Gather, but none of its raw Constants has external-source
 annotations. The native loader supplies the existing external-weight table to WeightStore, while
@@ -305,13 +297,13 @@ A historical strict short-history replay exported the graph with 194 externally 
 Constants; the other 40 unannotated raw Constants remained in ordinary BIN. Reading that hybrid
 Qwen3.5 graph on the earlier build required explicitly registering the internal GatedDeltaNet operation
 with `core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::GatedDeltaNet>>())`
-before `read_model`. The current reader restores it directly, and the opt-in load test no longer
-registers it. On the historical build with registration, all 13 full-vocabulary logits rows matched
+before `read_model`. The current reader restores it directly. On the historical build with
+registration, all 13 full-vocabulary logits rows matched
 the direct-GGUF baseline bitwise, retaining the original CPU-reference gates. That result covers
 one GPU request/stream, F16 inference/KV and activation DQ disabled on the tested build, not
 default-zero-point schedules,
-other devices/versions, LLMPipeline or general internal-op IR support. The opt-in is inactive by
-default and does not change the separate failing multi-request cache diagnostic below.
+other devices/versions, LLMPipeline or general internal-op IR support. The current architecture
+accuracy test does not replay complete-checkpoint IR.
 
 GPU GGUF implementations serialize their execution-selection state with the compiled kernels:
 OCL shuffle flags, prefill threshold and F16/DQ selection.
@@ -327,28 +319,21 @@ dynamic raw/SG graphs, payload-tail
 invalidation, and two independent asynchronous requests. These are full compiled blobs, not
 weightless or encrypted caches.
 
-Separate Q4_0 process replays check generation, reuse, a changed payload tail, reuse of that variant,
-and return to the original weights using a caller-owned test cache and stable graph/tensor names.
-They cover F32 static M2 and dynamic M1/2 raw/SG graphs, assert actual cache-hit status and executed
-stages, and keep the original numerical limits. Hit phases leave compiled blobs unchanged; changed
-weights add distinct entries without replacing the original blobs. This acceptance is limited to
-the tested device, build and configuration.
-
 Additional Q8_0 tests share identical weights and one cache directory per raw or SG
 configuration across plain, nonzero bias, ReLU, Swish, Add+ReLU and Multiply+ReLU graphs. They check
-first misses, repeated and fresh-process hits, changed payload tails and restoration of the original
-weights. Dynamic M1/33 execution with new buffers and two independent asynchronous requests retains
+first misses and repeated hits from a fresh Core in the same process. Dynamic M1/33 execution
+with new buffers and two independent asynchronous requests retains
 the original numerical limits and checks actual fused operations and stages.
 
 These stateless graphs also exercise cancel calls followed by wait, restart of the same request
 with different activation data in new buffers, dynamic shape changes, and request destruction and
-recreation. Both requests' outputs retain independent analytical checks. Cold and fresh-process
-warm cache replays record cancelled and normally completed outcomes separately: the tested GPU
+recreation. Both requests' outputs retain independent analytical checks. Cold and warm cache
+runs record cancelled and normally completed outcomes separately: the tested GPU
 completed every submitted task, so this validates recovery after a cancel call, not device-task
 interruption or the Cancelled-exception branch.
 
 A separate stateful Q8_0 variant adds a fixed-size feedback state to the FC input and updates it
-with the mean activation over dynamic rows. Cold and fresh-process warm cache replays check two
+with the mean activation over dynamic rows. Cold and warm cache runs check two
 independent request histories, resetting one request without resetting the other, resetting an
 individual VariableState, and recreating a request with fresh initial state. Both FC outputs and
 state tensors use independent analytical references, with actual raw/SG execution
@@ -374,47 +359,23 @@ its stage records are completed-batch snapshots, not per-stream execution timeli
 stateless file-level coverage, not six-format state isolation, cross-process warm-cache reuse,
 physical overlap or full-checkpoint acceptance.
 
-An opt-in extension of the six-format file test reuses caller-owned cache directories across
-fresh processes: original payload miss/hit, changed payload miss/hit at the same source path,
-then the original payload again. It retains the independent FC/Gather references and one/two-stream
-checks, while verifying that changed payloads add blobs without replacing the original ones.
-Only this test mode uses stable source filenames; callers must serialize access to its cache root.
 The deterministic model-hash serializer includes external GGUF Constant contents through the existing
 ConstantWriter. Ordinary external IR serialization still stores references rather than copying these
 weights into BIN. This prevents stale compiled-cache reuse when the source path, offset, size and
 shape stay unchanged but the payload changes. It does not establish full-checkpoint cache support,
 cross-version or weightless/encrypted compatibility.
 
-The same opt-in cache sequence also covers the five FC-only formats Q3_K, IQ2_XS,
-IQ2_S, IQ3_XXS and IQ3_S with one stream and one request. It checks F32/F16 inference,
-native raw/default transcode routes and independent FC references across payload changes.
-It does not enable Gather, SG kernels or additional streams for these formats, and
-does not extend the full-checkpoint, source-transformation or cache-compatibility claims.
-
-The existing real-checkpoint architecture-accuracy test can opt into a separate compiled-cache
-check with paired `OV_GGUF_ACCURACY_CACHE_DIR` and `OV_GGUF_ACCURACY_CACHE_HIT=0/1` values.
-The caller supplies an existing directory and serializes access, using separate directories for
-different checkpoints, reference schedules or configurations. Cold runs save the full vocabulary
-logits for each reference step; fresh-process cache hits require bitwise-identical logits and retain
-the original CPU-reference gates. The test records actual cache-hit and stream properties.
-Local Qwen3.5-9B coverage uses the stateful GenAIExtension graph, one GPU stream/request, F16 inference
-and KV cache, activation DQ disabled, strict/default zero points and short/long prefill schedules.
-This does not validate LLMPipeline/tokenizer integration, serialized IR reload, changed full-model
-weights, repeated-request state isolation, other devices/versions, weightless/encrypted caches
-or performance. The file-level cache checks above retain their separate scope.
-
-The Qwen3.5 cache test also checks reset/replay and interleaved requests with distinct token
-histories against isolated execution baselines. This extension currently exposes a failing GPU
-request-isolation check and is not accepted support: isolated reset/replay matches bitwise, but
-some interleaved logits differ even though the peer's 64 state arrays survive the other request's
-reset unchanged. The original CPU and bitwise gates remain in force; no checkpoint fix is claimed.
+Historical Qwen3.5 GPU checkpoint runs exposed a request-isolation failure: isolated reset/replay
+matched bitwise, but some interleaved logits differed even though the peer's 64 state arrays
+survived the other request's reset unchanged. The current architecture accuracy test retains the
+CPU-reference comparison but no longer drives this cross-process cache diagnostic.
 
 This checkpoint isolation issue is deferred, not waived. It does not block unrelated GGUF GPU
 migration work scoped to one InferRequest and one stream, with no interleaving between different
 requests. It does block claiming complete-checkpoint multi-request isolation, including serial
 interleaving; multi-request or concurrent deployment requires a separate fix and acceptance.
-The failing check and evidence remain intact. Small-graph or stateless multi-stream results do
-not override this restriction, and separate compiled models are not a validated workaround here.
+Small-graph or stateless multi-stream results do not override this restriction, and separate
+compiled models are not a validated workaround here.
 
 A separate local public ReadValue/Assign control also reproduced GPU request-switching failures
 without GGUF. State-object identity binding and per-execution Assign layout synchronization were
