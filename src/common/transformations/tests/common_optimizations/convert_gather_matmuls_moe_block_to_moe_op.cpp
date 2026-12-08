@@ -334,9 +334,9 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU,
     bool has_batch_dim = true,
     bool restore_output_shape = false,
-    const std::optional<MoeCompression>& compression = std::nullopt,
-    const std::optional<MoeCompression>& down_compression = std::nullopt,
+    const std::optional<MoeCompression>& gate_compression = std::nullopt,
     const std::optional<MoeCompression>& up_compression = std::nullopt,
+    const std::optional<MoeCompression>& down_compression = std::nullopt,
     float situ_gate_inv_cap = 1.0f / situ_gate_cap) {
     using namespace ov;
 
@@ -373,10 +373,9 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     auto topk_indices = router_topk->output(1);    // [batch*seq, topk]
     auto chosen_experts = router_topk->output(0);  // [batch*seq, topk] (values used as routing weights)
 
-    auto make_bgm = [&](const Output<Node>& a, size_t n, size_t k, const std::optional<MoeCompression>& own) {
-        const auto& gemm_compression = own ? own : compression;
-        const auto w = make_expert_weights(number_of_experts, n, k, gemm_compression);
-        if (!gemm_compression) {
+    auto make_bgm = [&](const Output<Node>& a, size_t n, size_t k, const std::optional<MoeCompression>& compression) {
+        const auto w = make_expert_weights(number_of_experts, n, k, compression);
+        if (!compression) {
             return std::static_pointer_cast<Node>(std::make_shared<GatherMatmul>(a, w[0], topk_indices));
         }
         auto bias = std::make_shared<op::v0::Constant>(element::dynamic, Shape{0});
@@ -385,7 +384,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     };
 
     // 3 BGMs
-    auto bgm_gate = make_bgm(unsqueeze, intermediate_size, hidden_size, std::nullopt);
+    auto bgm_gate = make_bgm(unsqueeze, intermediate_size, hidden_size, gate_compression);
     std::shared_ptr<ov::Node> gate_act;
     if (activation_type == ov::op::internal::MOE::Activation_type::GEGLU_TANH) {
         gate_act = std::make_shared<op::v7::Gelu>(bgm_gate, ov::op::GeluApproximationMode::TANH);
@@ -913,7 +912,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_situ_compressed
     using AT = ov::op::internal::MOE::Activation_type;
     using ov::test::utils::DecompressionType;
     const MoeCompression i8{ov::element::i8, DecompressionType::empty};
-    model = build_3gemm_bgm_model(AT::SITU, true, false, i8);
+    model = build_3gemm_bgm_model(AT::SITU, true, false, i8, i8, i8);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SITU, true, false, i8);
 }
@@ -961,8 +960,8 @@ TEST_F(TransformationTestsF, Convert2GatherMatmulMoeBlockToMoeOp_restores_output
 TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_zp_to_u8) {
     using AT = ov::op::internal::MOE::Activation_type;
     using ov::test::utils::DecompressionType;
-    model =
-        build_3gemm_bgm_model(AT::SWIGLU, true, false, {{ov::element::u3, DecompressionType::full, ov::element::u3}});
+    const MoeCompression compression{ov::element::u3, DecompressionType::full, ov::element::u3};
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU,
                                                        true,
@@ -975,7 +974,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_z
 TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_no_zp) {
     using AT = ov::op::internal::MOE::Activation_type;
     const MoeCompression compression{ov::element::u3, ov::test::utils::DecompressionType::empty};
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression);
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression);
 }
@@ -984,7 +983,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_n
 TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u4_zp_unchanged) {
     using AT = ov::op::internal::MOE::Activation_type;
     const MoeCompression compression{ov::element::u4, ov::test::utils::DecompressionType::full, ov::element::u4};
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression);
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
@@ -1009,7 +1008,12 @@ protected:
         const auto& [precision, zp_shape, expect_fusion] = GetParam();
         const MoeCompression input_compression{precision, zp_shape, precision};
 
-        model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU, true, false, input_compression);
+        model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU,
+                                      true,
+                                      false,
+                                      input_compression,
+                                      input_compression,
+                                      input_compression);
         manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
         if (expect_fusion) {
             const auto output_zp_type = precision == ov::element::u3 ? ov::element::u8 : precision;
@@ -1049,8 +1053,8 @@ INSTANTIATE_TEST_SUITE_P(PerGroupZp,
 TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_weights_i8_scalar_zp) {
     using AT = ov::op::internal::MOE::Activation_type;
     using ov::test::utils::DecompressionType;
-    model =
-        build_3gemm_bgm_model(AT::SWIGLU, true, false, {{ov::element::u3, DecompressionType::scalar, ov::element::i8}});
+    const MoeCompression compression{ov::element::u3, DecompressionType::scalar, ov::element::i8};
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU,
                                                        true,
@@ -1066,7 +1070,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_symmetric_down_
     using ov::test::utils::DecompressionType;
     const MoeCompression gate_up{ov::element::u4, DecompressionType::full, ov::element::u8};
     const MoeCompression down{ov::element::i8, DecompressionType::empty};
-    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, gate_up, down);
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, gate_up, gate_up, down);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, gate_up, down);
 }
@@ -1077,7 +1081,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_different_group
     const MoeCompression gate_up{ov::element::u4, DecompressionType::full, ov::element::u8};
     MoeCompression down = gate_up;
     down.group_size = 64;
-    model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU, true, false, gate_up, down);
+    model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU, true, false, gate_up, gate_up, down);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }
 
@@ -1087,8 +1091,8 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_gate_up_signedn
                                   true,
                                   false,
                                   MoeCompression{ov::element::u8, DecompressionType::empty},
-                                  std::nullopt,
-                                  MoeCompression{ov::element::i8, DecompressionType::empty});
+                                  MoeCompression{ov::element::i8, DecompressionType::empty},
+                                  MoeCompression{ov::element::u8, DecompressionType::empty});
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }
 
@@ -1098,8 +1102,8 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_gate_up_zero_po
                                   true,
                                   false,
                                   MoeCompression{ov::element::u4, DecompressionType::full, ov::element::u8},
-                                  std::nullopt,
-                                  MoeCompression{ov::element::u4, DecompressionType::empty});
+                                  MoeCompression{ov::element::u4, DecompressionType::empty},
+                                  MoeCompression{ov::element::u4, DecompressionType::full, ov::element::u8});
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }
 
@@ -1110,6 +1114,7 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_u3_next_to_symm
                                   true,
                                   false,
                                   MoeCompression{ov::element::u3, DecompressionType::full, ov::element::u3},
+                                  MoeCompression{ov::element::u3, DecompressionType::full, ov::element::u3},
                                   MoeCompression{ov::element::i8, DecompressionType::empty});
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }
@@ -1118,6 +1123,11 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_unaligned_group
     using ov::test::utils::DecompressionType;
     MoeCompression compression{ov::element::u4, DecompressionType::full, ov::element::u8};
     compression.group_size = 16;
-    model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU, true, false, compression);
-    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(32);
+    model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU,
+                                  true,
+                                  false,
+                                  compression,
+                                  compression,
+                                  compression);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
 }

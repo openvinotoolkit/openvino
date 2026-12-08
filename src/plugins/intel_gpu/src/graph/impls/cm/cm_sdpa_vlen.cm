@@ -27,17 +27,10 @@ namespace KERNEL_NAME {
 
 // extern "C" _GENX_MAIN_ void cm_sdpa_vlen(
 _GENX_MAIN_ void KERNEL_NAME(
-#if USE_LSC == 1
     half* query [[type("svmptr_t")]],
     half* key [[type("svmptr_t")]],
     half* value [[type("svmptr_t")]],
     half* output [[type("svmptr_t")]],
-#else
-    SurfaceIndex query [[type("buffer_t")]],
-    SurfaceIndex key [[type("buffer_t")]],
-    SurfaceIndex value [[type("buffer_t")]],
-    SurfaceIndex output [[type("buffer_t")]],
-#endif
     int* cu_seqlens [[type("svmptr_t")]],
     int  need_wg_mapping,
     // Memory-layout contract for Q/K/V inputs (must be preserved by upstream passes):
@@ -179,18 +172,13 @@ _GENX_MAIN_ void KERNEL_NAME(
                                 kv_seq_len, //kv_stop,
                                 q_len, //q_len,
                                 kv_seq_len, //kv_len,
-                                query,
-                                key,
-                                value,
-                                output,
                                 q_token_pitch * sizeof(half),
                                 k_token_pitch * sizeof(half),
                                 v_token_pitch * sizeof(half),
-                                (token_offset_q + q_in_offset) * sizeof(half),
-                                (token_offset_k + k_in_offset) * sizeof(half),
-                                (token_offset_v + v_in_offset) * sizeof(half),
-                                o_offset * sizeof(half)
-                                );
+                                reinterpret_cast<svmptr_t>((query + token_offset_q) + q_in_offset),
+                                reinterpret_cast<svmptr_t>((key + token_offset_k) + k_in_offset),
+                                reinterpret_cast<svmptr_t>((value + token_offset_v) + v_in_offset),
+                                reinterpret_cast<svmptr_t>(output + o_offset));
 #endif
 }
 

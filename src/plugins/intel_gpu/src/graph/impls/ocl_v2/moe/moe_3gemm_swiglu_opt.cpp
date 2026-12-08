@@ -428,6 +428,23 @@ protected:
 #    define N_BLOCK      4
 #    define SUBGROUP_NUM 8
 
+size_t get_gemv_subgroup_size(const RuntimeParams& params) {
+    return params.get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
+}
+
+// FAKE_GROUP_SIZE of moe_3gemm_swiglu_mlp.cl, the K-elements of one GEMV iteration. Groups smaller than 2 lanes' worth are
+// split inside an iteration of 4 elements per lane, which keeps the weight block reads a full cache line wide, or 2 for
+// sizes that are not multiples of that.
+size_t get_gemv_iteration_size(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+    const size_t sg = get_gemv_subgroup_size(params);
+    const size_t group_size = std::min(get_group_size(config, config.hidden_size), get_group_size(config, config.inter_size));
+    if (group_size >= 2 * sg) {
+        return std::min(group_size, size_t{128});
+    }
+    return config.hidden_size % (4 * sg) == 0 && config.inter_size % (4 * sg) == 0 ? 4 * sg : 2 * sg;
+}
+
 // Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). The constraints come from the kernels,
 // and they also keep the dispatch uniform (no non-uniform work-group).
 void check_gemv_shape(const RuntimeParams& params) {
@@ -436,20 +453,11 @@ void check_gemv_shape(const RuntimeParams& params) {
     const size_t inter_size = config.inter_size;
     const size_t gate_up_group_size = get_group_size(config, hidden_size);
     const size_t down_group_size = get_group_size(config, inter_size);
-    const size_t sg = (params.get_device_info().arch >= gpu_arch::xe2) ? 32U : 16U;
-    // Mirrors FAKE_GROUP_SIZE in moe_3gemm_swiglu_mlp.cl: groups below 2 * SUBGROUP_SIZE are split inside an iteration of
-    // 4 (or, when the sizes are not multiples of that, 2) elements per lane.
-    const size_t min_gs = std::min(gate_up_group_size, down_group_size);
-    const bool wide_split = min_gs < 2 * sg && hidden_size % (4 * sg) == 0 && inter_size % (4 * sg) == 0;
-    size_t fake_gs = std::min(min_gs, size_t{128});
-    if (wide_split) {
-        fake_gs = 4 * sg;
-    } else if (min_gs < 2 * sg) {
-        fake_gs = 2 * sg;
-    }
-    // A split iteration loads one group per lane
+    const size_t sg = get_gemv_subgroup_size(params);
+    const size_t fake_gs = get_gemv_iteration_size(params);
+    // A split iteration takes one group per SUBGROUP_SIZE K-elements
     const auto fits = [&](size_t group_size) {
-        return group_size < fake_gs ? fake_gs % group_size == 0 && group_size % 2 == 0 && fake_gs / group_size <= sg : group_size % fake_gs == 0;
+        return group_size < fake_gs ? group_size == sg : group_size % fake_gs == 0;
     };
 
     // The kernels have block-read branches for ELEMS_PER_LANE 2, 4 and 8 only.
@@ -475,7 +483,9 @@ void check_gemv_shape(const RuntimeParams& params) {
                     down_group_size,
                     ": the sizes must be multiples of the iteration size ",
                     fake_gs,
-                    " (groups may also divide it).");
+                    ", and smaller groups must be SUBGROUP_SIZE=",
+                    sg,
+                    ".");
     // Implied by the checks above (fake_gs >= 2 * SUBGROUP_SIZE >= 32). The batched GEMV dispatch
     // {.., SG, N / N_BLOCK} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of N_BLOCK * SUBGROUP_NUM.
     constexpr size_t n_align = N_BLOCK * SUBGROUP_NUM;
@@ -491,8 +501,6 @@ void check_gemv_shape(const RuntimeParams& params) {
 
 void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down = false) {
     auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
-    auto& engine = params.prog->get_engine();
-    const auto& info = engine.get_device_info();
     const auto gate_up_group_size = get_group_size(desc->_config, desc->_config.hidden_size);
     const auto down_group_size = get_group_size(desc->_config, desc->_config.inter_size);
 
@@ -504,7 +512,8 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("HIDDEN_SIZE", desc->_config.hidden_size);
     jit.make("INTERMEDIATE_SIZE", desc->_config.inter_size);
     jit.make("N_BLOCK", N_BLOCK);
-    jit.make("SUBGROUP_SIZE", info.arch >= gpu_arch::xe2 ? 32 : 16);
+    jit.make("SUBGROUP_SIZE", get_gemv_subgroup_size(params));
+    jit.make("FAKE_GROUP_SIZE", get_gemv_iteration_size(params));
     jit.make("SUBGROUP_NUM", SUBGROUP_NUM);
     jit.make("GATE_UP_GROUP_SIZE", gate_up_group_size);
     jit.make("DOWN_GROUP_SIZE", down_group_size);
@@ -1961,7 +1970,7 @@ public:
         _hidden_size = static_cast<int>(cur_moe->_config.hidden_size);
         _intermediate_size = static_cast<int>(cur_moe->_config.inter_size);
 
-        const size_t subgroup_size = instance.get_impl_params()->get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
+        const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
 
         auto batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
         if (!batch_mem_ptr) {
@@ -2102,7 +2111,7 @@ public:
                                                scratch_buffers& scratch,
                                                size_t token_num) const {
         const auto& info = instance.get_impl_params()->get_device_info();
-        const size_t subgroup_size = info.arch >= gpu_arch::xe2 ? 32 : 16;
+        const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
         // The local size must divide hidden_size: drivers may reject non-uniform work-groups (-54).
         const size_t hidden_size = static_cast<size_t>(_hidden_size);
         size_t reduce_lws = std::min(static_cast<size_t>(info.max_work_group_size), size_t{1024}) / subgroup_size * subgroup_size;
