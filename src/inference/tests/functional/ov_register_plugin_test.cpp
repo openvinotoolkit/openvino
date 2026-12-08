@@ -120,7 +120,7 @@ TEST(RegisterPluginTests, getVersionSkipsUnloadableAutoCandidate) {
     OV_ASSERT_NO_THROW(core.register_plugin("not_existing_plugin_library", broken_plugin_name));
 
     // a device requested directly still reports that its library cannot be loaded
-    ASSERT_THROW(core.get_versions(broken_plugin_name), std::runtime_error);
+    ASSERT_THROW(core.get_versions(broken_plugin_name), ov::Exception);
 
     // AUTO falls back from a candidate it cannot load, so the candidate is skipped
     std::map<std::string, ov::Version> versions;
@@ -145,7 +145,7 @@ TEST(RegisterPluginTests, getVersionSkipsUnloadableAutoCandidate) {
     ASSERT_EQ(versions.count(mock_plugin_name), 1u);
 
     // other virtual devices keep reporting the error
-    ASSERT_THROW(core.get_versions("HETERO:" + broken_plugin_name), std::runtime_error);
+    ASSERT_THROW(core.get_versions("HETERO:" + broken_plugin_name), ov::Exception);
 }
 
 namespace {
