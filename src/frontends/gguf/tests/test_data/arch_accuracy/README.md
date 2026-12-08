@@ -141,14 +141,12 @@ Set `OV_GGUF_ACCURACY_DATA` to that directory and filter the test to that archit
 This performs prefill plus twelve reference-token decode steps, requires the same first
 prediction and at least 90% matching greedy choices, and records per-step normalized MSE.
 It does not claim exact logit agreement for the frontend's lossy quantized-weight path.
-Use `OV_GGUF_Q4_K_ZP_F16=1` for Q4_K accuracy comparisons. A real checkpoint runs on CPU with
-F32 inference by default; `OV_GGUF_ACCURACY_DEVICE=GPU` compiles it on that device with the
-device's default inference precision and records the device in the XML report.
+Use `OV_GGUF_Q4_K_ZP_F16=1` for Q4_K accuracy comparisons. The replay requests F32 inference
+on CPU by default, or F16 inference with `OV_GGUF_ACCURACY_DEVICE=GPU`. The XML report records
+the device and requested inference precision.
 
-`OV_GGUF_ACCURACY_DEVICE=GPU` runs this replay with GPU F16 inference; the default
-remains CPU F32. File loading preserves quantized blocks; the device chooses the execution
-representation on its private compile model. The original
-first-prediction/90%-agreement gates remain unchanged. XML properties record raw Constant
+File loading preserves quantized blocks; the device chooses the execution representation on its
+private copy of the model. XML properties record raw Constant
 bytes, consumer counts, and executed GGUF FC/Gather implementations by weight type.
 These implementation counts do not distinguish native decode from transcode prefill;
 stage-level dispatch is covered separately by the GPU unit tests.
