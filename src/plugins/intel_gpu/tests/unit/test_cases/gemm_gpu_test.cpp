@@ -23,6 +23,10 @@
 #include "permute_inst.h"
 #include "layout_optimizer.h"
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include "graph/impls/onednn/gemm_onednn.hpp"
+#endif
+
 #include <cstddef>
 #include <algorithm>
 #include <vector>
@@ -791,15 +795,13 @@ public:
         }
     }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
     template <typename T>
     void test_dynamic_multi_inference_different_shape_onednn(bool is_caching_test, data_types data_type) {
         auto& engine = get_test_engine();
 
-#ifndef ENABLE_ONEDNN_FOR_GPU
-        GTEST_SKIP() << "oneDNN support is disabled in this build";
- #endif
         if (!engine.get_device_info().supports_immad)
-            return;
+            GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
 
         auto in1_dyn_layout = layout{ov::PartialShape{1, 1, ov::Dimension(1, 10), 4}, data_type, format::bfyx};
         auto in1_actual_layout1 = layout{ov::PartialShape{1, 1, 3, 4}, data_type, format::bfyx};
@@ -858,9 +860,6 @@ public:
     void test_dynamic_multi_inference_different_shape_onednn_bias(bool is_caching_test, size_t weight_rank) {
         auto& engine = get_test_engine();
 
-#ifndef ENABLE_ONEDNN_FOR_GPU
-        GTEST_SKIP() << "oneDNN support is disabled in this build";
-#endif
         if (!engine.get_device_info().supports_immad)
             GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
 
@@ -926,6 +925,7 @@ public:
         execute_and_check(input1_1, bias1, {0.f, 7.f, 8.f, 3.f, -2.f, 1.f});
         execute_and_check(input1_2, bias2, {-3.f, 4.f, 2.f, 3.f});
     }
+#endif
 
     void test_dynamic_multi_inference_different_shape(bool is_caching_test) {
         auto& engine = get_test_engine();
@@ -2081,6 +2081,67 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape) {
 }
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
+TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_static_params) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const layout dynamic_matrix{ov::PartialShape{1, 1, ov::Dimension(1, 10), 2}, data_types::f16, format::bfyx};
+    const layout matrix{ov::PartialShape{1, 1, 2, 2}, data_types::f16, format::bfyx};
+    topology topology(input_layout("input0", dynamic_matrix),
+                      input_layout("input1", matrix),
+                      gemm("gemm", {input_info("input0"), input_info("input1")},
+                           data_types::f16, false, false, 1.f, 0.f, 4, 4));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+    auto params = *node.get_kernel_impl_params();
+    ASSERT_TRUE(params.is_dynamic());
+    params.input_layouts[0] = matrix;
+    params.output_layouts[0] = matrix;
+    ASSERT_FALSE(params.is_dynamic());
+    ASSERT_TRUE(node.get_fused_primitives().empty());
+
+    const onednn::GemmImplementationManager manager(shape_types::dynamic_shape);
+    EXPECT_EQ(manager.create_impl(node, params), nullptr);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_onednn_rejects_dynamic_input_padding) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const ov::PartialShape shape{1, 1, ov::Dimension(1, 10), 4};
+    const padding dynamic_padding{{0, 0, 0, 0}, {0, 0, 0, 0}, padding::DynamicDimsMask("1000")};
+    const onednn::GemmImplementationManager manager(shape_types::dynamic_shape);
+
+    for (int padded_input = -1; padded_input < 2; ++padded_input) {
+        SCOPED_TRACE(padded_input);
+        const layout input0{shape, data_types::f16, format::bfyx, padded_input == 0 ? dynamic_padding : padding{}};
+        const layout input1{shape, data_types::f16, format::bfyx, padded_input == 1 ? dynamic_padding : padding{}};
+        topology topology(input_layout("input0", input0),
+                          input_layout("input1", input1),
+                          gemm("gemm", {input_info("input0"), input_info("input1")},
+                               data_types::f16, false, true, 1.f, 0.f, 4, 4));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        auto prog = program::build_program(engine, topology, config, false, true);
+        const auto& node = prog->get_node("gemm");
+
+        if (padded_input >= 0) {
+            const auto& input_padding = node.get_input_layout(padded_input).data_padding;
+            ASSERT_FALSE(static_cast<bool>(input_padding));
+            ASSERT_TRUE(input_padding.is_dynamic());
+        }
+        EXPECT_EQ(manager.validate_impl(node), padded_input == -1);
+    }
+}
+
 TEST_F(gemm_gpu_tests, dynamic_onednn_implementation_vendor_selection) {
     auto& engine = get_test_engine();
     const auto& info = engine.get_device_info();
@@ -2106,9 +2167,8 @@ TEST_F(gemm_gpu_tests, dynamic_onednn_implementation_vendor_selection) {
     EXPECT_TRUE(has_impl(impl_types::onednn, shape_types::static_shape));
     EXPECT_EQ(has_impl(impl_types::onednn, shape_types::dynamic_shape), info.vendor_id != INTEL_VENDOR_ID);
     EXPECT_TRUE(has_impl(impl_types::ocl, shape_types::static_shape));
-    EXPECT_TRUE(has_impl(impl_types::ocl, shape_types::dynamic_shape));
+    EXPECT_EQ(has_impl(impl_types::ocl, shape_types::dynamic_shape), !node.can_use(impl_types::onednn));
 }
-#endif
 
 TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn) {
     this->test_dynamic_multi_inference_different_shape_onednn<ov::float16>(false, data_types::f16);
@@ -2116,6 +2176,60 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn) {
 
 TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_bf16_onednn) {
     this->test_dynamic_multi_inference_different_shape_onednn<ov::bfloat16>(false, data_types::bf16);
+}
+
+TEST_F(gemm_gpu_tests, dynamic_multi_inference_mixed_batch_dims_f16_onednn) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+
+    const auto data_type = data_types::f16;
+    auto src_dynamic_layout =
+        layout{ov::PartialShape{ov::Dimension(1, 4), 1, ov::Dimension(1, 4), 2}, data_type, format::bfyx};
+    auto src_layout1 = layout{ov::PartialShape{2, 1, 2, 2}, data_type, format::bfyx};
+    auto src_layout2 = layout{ov::PartialShape{3, 1, 1, 2}, data_type, format::bfyx};
+    auto weights_layout = layout{ov::PartialShape{2, 2}, data_type, format::bfyx};
+
+    auto src1 = engine.allocate_memory(src_layout1);
+    auto src2 = engine.allocate_memory(src_layout2);
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(src1, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f});
+    set_values(src2, std::vector<ov::float16>{3.f, 2.f, 1.f, 0.f, 4.f, 5.f});
+    set_values(weights, std::vector<ov::float16>{1.f, 2.f, 3.f, 4.f});
+
+    topology topology;
+    topology.add(input_layout("src", src_dynamic_layout),
+                 input_layout("weights", weights_layout),
+                 gemm("gemm", {input_info("src"), input_info("weights")}, data_type, false, false, 1.f, 0.f, 4, 2));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"gemm", {format::bfyx, "", impl_types::onednn}}}));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+    const auto execute_and_check = [&](const memory::ptr& src, const std::vector<float>& expected) {
+        network->set_input_data("src", src);
+        network->set_input_data("weights", weights);
+        auto outputs = network->execute();
+
+        auto impl = network->get_primitive("gemm")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+        ASSERT_TRUE(impl->is_dynamic());
+
+        auto output_mem = outputs.at("gemm").get_memory();
+        mem_lock<ov::float16, mem_lock_type::read> output(output_mem, get_test_stream());
+        ASSERT_EQ(output.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i)
+            ASSERT_NEAR(static_cast<float>(output[i]), expected[i], 0.01f);
+    };
+
+    execute_and_check(src1, {7.f, 10.f, 15.f, 22.f, 23.f, 34.f, 31.f, 46.f});
+    execute_and_check(src2, {9.f, 14.f, 1.f, 2.f, 19.f, 28.f});
 }
 
 TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_cached) {
@@ -2126,7 +2240,6 @@ TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_bf16_onednn_cache
     this->test_dynamic_multi_inference_different_shape_onednn<ov::bfloat16>(true, data_types::bf16);
 }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
 TEST_F(gemm_gpu_tests, dynamic_multi_inference_different_shape_f16_onednn_bias) {
     this->test_dynamic_multi_inference_different_shape_onednn_bias(false, 2);
 }
@@ -3867,6 +3980,29 @@ TEST_F(gemm_onednn, static_upper_spatial_padding_uses_onednn) {
     for (size_t i = 0; i < expected.size(); ++i) {
         ASSERT_FLOAT_EQ(static_cast<float>(output_ptr[i]), expected[i]) << "Output index " << i;
     }
+}
+
+TEST_F(gemm_onednn, static_lower_feature_and_upper_spatial_padding_uses_ocl) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (!info.supports_immad || info.arch == gpu_arch::unknown) {
+        GTEST_SKIP() << "oneDNN GEMM is not supported on this device";
+    }
+
+    const ov::PartialShape matrix_shape{1, 1, 2, 2};
+    const padding mixed_padding{{0, 1, 0, 0}, {0, 0, 0, 1}};
+    topology topology(
+        input_layout("input", layout{matrix_shape, data_types::bf16, format::bfyx}),
+        input_layout("weights", layout{matrix_shape, data_types::bf16, format::bfyx, mixed_padding}),
+        gemm("gemm", {input_info("input"), input_info("weights")}, data_types::bf16, false, false, 1.f, 0.f, 4, 4));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    const auto& node = prog->get_node("gemm");
+
+    EXPECT_FALSE(node.can_use(impl_types::onednn));
+    EXPECT_TRUE(node.can_use(impl_types::ocl));
 }
 
 template <typename gemm_params, typename input0_type, typename input1_type, typename input2_type, typename output_type, typename accumulator_type>

@@ -28,7 +28,7 @@ protected:
     std::unordered_map<int, dnnl::memory> get_arguments(gemm_inst& instance) const override {
         std::unordered_map<int, dnnl::memory> args;
 
-        const bool is_dynamic = instance.get_node().is_dynamic();
+        const bool is_dynamic = this->is_dynamic();
         const bool gemm_with_bias = instance.inputs_memory_count() == 3;
 
         dnnl::memory::desc in0_md = _pd.src_desc();
@@ -307,6 +307,24 @@ protected:
             }
         }
 
+        const auto batch_dims = out_dims.size() - 2;
+        const bool has_runtime_batch_dim =
+            std::any_of(in0_dims.begin(), in0_dims.begin() + batch_dims, [](int64_t dim) {
+                return dim == DNNL_RUNTIME_DIM_VAL;
+            }) ||
+            std::any_of(in1_dims.begin(), in1_dims.begin() + batch_dims, [](int64_t dim) {
+                return dim == DNNL_RUNTIME_DIM_VAL;
+            }) ||
+            std::any_of(out_dims.begin(), out_dims.begin() + batch_dims, [](int64_t dim) {
+                return dim == DNNL_RUNTIME_DIM_VAL;
+            });
+        if (has_runtime_batch_dim) {
+            // oneDNN requires runtime batch dimensions to be consistent across matmul operands.
+            std::fill_n(in0_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
+            std::fill_n(in1_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
+            std::fill_n(out_dims.begin(), batch_dims, DNNL_RUNTIME_DIM_VAL);
+        }
+
         if (gemm_with_bias) {
             auto bias_l = impl_params.get_input_layout(2);
             const auto bias_shape_rank = bias_l.get_partial_shape().rank();
@@ -378,12 +396,7 @@ protected:
                 out_md,
                 attr);
         }
-        return std::make_shared<dnnl::matmul::primitive_desc>(
-            engine.get_onednn_engine(),
-            in0_md,
-            in1_md,
-            out_md,
-            attr);
+        return std::make_shared<dnnl::matmul::primitive_desc>(engine.get_onednn_engine(), in0_md, in1_md, out_md, attr);
     }
 
 public:
@@ -521,11 +534,7 @@ public:
 
         _scratchpad_md = _pd.scratchpad_desc();
 
-        if (prim_cache.empty()) {
-            _prim = dnnl::primitive(_pd);
-        } else {
-            _prim = dnnl::primitive(_pd, prim_cache);
-        }
+        _prim = make_primitive_from_blob(prim_cache);
 #endif
     }
 
@@ -562,6 +571,9 @@ public:
 
 std::unique_ptr<primitive_impl> GemmImplementationManager::create_impl(const program_node& node, const kernel_impl_params& params) const  {
     assert(node.is_type<gemm>());
+    if (get_shape_type() == shape_types::dynamic_shape && (!params.is_dynamic() || !node.get_fused_primitives().empty())) {
+        return nullptr;
+    }
     return onednn::gemm_onednn::create(static_cast<const gemm_node&>(node), params);
 }
 

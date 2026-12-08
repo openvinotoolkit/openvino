@@ -65,7 +65,8 @@ struct GemmImplementationManager : public ImplementationManager {
         }
 
         const bool is_dynamic = get_shape_type() == shape_types::dynamic_shape;
-        if (is_dynamic && (in0_layout.data_padding || in1_layout.data_padding)) {
+        if (is_dynamic && (in0_layout.data_padding || in1_layout.data_padding ||
+                           in0_layout.data_padding.is_dynamic() || in1_layout.data_padding.is_dynamic())) {
             return false;
         }
 
@@ -77,11 +78,18 @@ struct GemmImplementationManager : public ImplementationManager {
             auto input_layout_without_upper_spatial_padding = input_layout;
             auto& input_padding = input_layout_without_upper_spatial_padding.data_padding;
             // Static oneDNN descriptors can represent upper-only spatial padding through their strides.
+            bool has_upper_spatial_padding = false;
             for (size_t i = 0; i < input_layout.get_spatial_rank(); ++i) {
                 if (input_padding._lower_size[2 + i] != 0) {
                     return false;
                 }
+                has_upper_spatial_padding |= input_padding._upper_size[2 + i] != 0;
                 input_padding._upper_size[2 + i] = 0;
+            }
+
+            // onednn::get_offset() calculates feature offsets using unpadded spatial sizes.
+            if (has_upper_spatial_padding && input_padding._lower_size[1] != 0) {
+                return false;
             }
 
             return is_supported_pad(input_layout_without_upper_spatial_padding);
