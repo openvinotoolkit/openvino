@@ -1,13 +1,13 @@
 {
   "models": {
     "embeds/language": {
-      "graph_sha256": "ee4d3e600e1c2c270287e76e166153151c82e4fdb935aa345a14c06daf5f4f66",
+      "graph_sha256": "ea8394dff1146d9f910a5c4bf8b24606cc553cc3976ff7667030f6e489576750",
       "ops": [
         ["Add","opset1",209],
         ["Assign","opset6",64],
         ["Broadcast","opset3",80],
         ["Concat","opset1",196],
-        ["Constant","opset1",1923],
+        ["Constant","opset1",1924],
         ["Convert","opset1",52],
         ["Cos","opset1",16],
         ["CumSum","opset3",1],
@@ -24,7 +24,7 @@
         ["Power","opset1",210],
         ["ReadValue","opset6",64],
         ["ReduceMean","opset1",105],
-        ["Reshape","opset1",680],
+        ["Reshape","opset1",681],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",8],
         ["Select","opset1",1],
@@ -47,12 +47,12 @@
         ["MatMul","4","f32","constant:f32",129]
       ],
       "totals": {
-        "edges": 7269,
+        "edges": 7271,
         "inputs": 4,
-        "nodes": 5889,
+        "nodes": 5891,
         "outputs": 1,
         "states": 64,
-        "top_level_nodes": 5889
+        "top_level_nodes": 5891
       }
     },
     "embeds/text_embeddings": {

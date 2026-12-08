@@ -1,12 +1,12 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "b568796eda1e8ac0ea650ec79e7c5977887c5c358b2c40dd87281d47a7a23529",
+      "graph_sha256": "498aea96248b4f611a10adfe375b6a0a2363d79d55068aefc6e36a707481e0bb",
       "ops": [
         ["Add","opset1",30],
         ["Assign","opset6",4],
         ["Concat","opset1",14],
-        ["Constant","opset1",171],
+        ["Constant","opset1",169],
         ["Convert","opset1",20],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
@@ -18,7 +18,7 @@
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",15],
-        ["Multiply","opset1",56],
+        ["Multiply","opset1",54],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",18],
@@ -48,12 +48,12 @@
         ["MatMul","4","f32","ggml:0/group:1/weight:f32",10]
       ],
       "totals": {
-        "edges": 662,
+        "edges": 658,
         "inputs": 4,
-        "nodes": 548,
+        "nodes": 544,
         "outputs": 1,
         "states": 4,
-        "top_level_nodes": 548
+        "top_level_nodes": 544
       }
     }
   },
