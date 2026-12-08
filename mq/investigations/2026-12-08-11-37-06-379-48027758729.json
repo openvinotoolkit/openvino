@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-08-11-37-06-379-48027758729",
+  "timestamp": "2026-12-08T11:37:06Z",
+  "run_id": "48027758729",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48027758729",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39843",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39843",
+  "author": "mvafin",
+  "category": "Network",
+  "title": "Python API tests fail downloading OpenVINO wheels artifact with ECONNREFUSED on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "OpenVINO Python API Tests (3.12)",
+      "conclusion": "failure",
+      "symptom": "Step Download OpenVINO artifacts (wheels) failed with ListArtifacts ECONNREFUSED before any test ran; Upload Test Results then found no TEST*.xml or TEST*.html files."
+    },
+    {
+      "name": "OpenVINO Python API Tests (3.15)",
+      "conclusion": "failure",
+      "symptom": "Step Download OpenVINO artifacts (wheels) failed with ListArtifacts ECONNRESET before any test ran; Upload Test Results then found no test result files."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check (exit 1) propagated the two failed Python API test jobs; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "2026-12-08T10:42:51.9041001Z ##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "2026-12-08T10:42:42.8845645Z ##[error]Download failed for artifact 'openvino_wheels': Failed to ListArtifacts: Unable to make request: ECONNRESET",
+    "2026-12-08T10:42:52.4132053Z ##[error]No files were found with the provided path: C:\\actions-runner\\_work\\openvino\\openvino\\install\\tests/TEST*.html C:\\actions-runner\\_work\\openvino\\openvino\\install\\tests/TEST*.xml. No artifacts will be uploaded."
+  ],
+  "root_cause": "Both Windows Python API test jobs (3.12 and 3.15) ran on self-hosted runners (aks-win-8-cores-16gb-test) and failed in the artifact-download step before any test code executed. The download-artifact action could not reach the GitHub Actions artifact service: ListArtifacts returned ECONNREFUSED on 3.12 (job-147392220528.log lines 1739-1741) and ECONNRESET on 3.15 (job-147392220532.log lines 1759-1765). Because no wheels were downloaded, the Upload Test Results step found no TEST*.xml or TEST*.html files and failed with if-no-files-found: error, which is a secondary failure. The visible changed-file list (capped at 100 of 300 files, all in src/frontends/gguf and CI or docs) does not touch the artifact actions or job_python_api_tests.yml, so the cause is runner-to-GitHub connectivity rather than the change. This is the same signature as pattern 1808e665f1f70825, which was seen on earlier merge-queue runs.",
+  "reproduction_steps": "N/A - runner-to-GitHub artifact service network failure, not reproducible outside CI.",
+  "recommended_actions": [
+    "Remediation requested through remediate_transient_failure; the job re-runs the failed jobs if the PR is still queued, or re-adds it if it was dropped. Note that the live run already shows attempt 2 in progress, so the job may refuse the request.",
+    "If this recurs on the aks-win-8-cores-16gb-test pool, check network health of those runners toward the GitHub artifact service (ECONNREFUSED and ECONNRESET on ListArtifacts).",
+    "Consider adding connection-level retries around the akashchi/download-artifact steps in job_python_api_tests.yml."
+  ],
+  "prevention_strategies": "Monitor runner-pool connectivity to GitHub Actions endpoints and add connection-level retries for artifact download steps. Treat ListArtifacts ECONNREFUSED or ECONNRESET as transient, not as a code failure.",
+  "historical_context": "Pattern 1808e665f1f70825 (same signature) was previously seen 6 times, most recently on 2026-12-08 at 11:24 UTC (run 48021884641, Linux merge queue) and earlier on runs 41662992699, 33124736389, 29522352360, 29426291440 and 28532884711. Related patterns: 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED) and b889d24cd154d2dd (ListArtifacts ECONNREFUSED on a TensorFlow Models job)."
+}

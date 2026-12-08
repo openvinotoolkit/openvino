@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 539,
+  "total": 540,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5830,6 +5830,17 @@
       "category": "Network",
       "signature_hash": "1808e665f1f70825",
       "pr_number": "39483"
+    },
+    {
+      "investigation_id": "2026-12-08-11-37-06-379-48027758729",
+      "run_id": "48027758729",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48027758729",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-08T11:37:06Z",
+      "title": "Python API tests fail downloading OpenVINO wheels artifact with ECONNREFUSED on self-hosted runner",
+      "category": "Network",
+      "signature_hash": "1808e665f1f70825",
+      "pr_number": "39843"
     }
   ]
 }
