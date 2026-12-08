@@ -3215,6 +3215,33 @@ TEST(resample_gpu, pillow_output_size_not_multiple_of_max_work_group_size) {
     }
 }
 
+// On downscale the filter gets wider with the scale factor, so that every input pixel contributes to the output
+// (antialiasing).
+TEST(resample_gpu, pillow_downscale) {
+    using mode = resample::InterpolateOp::InterpolateMode;
+    auto& engine = get_test_engine();
+
+    struct test_case {
+        int32_t in_y, in_x, out_y, out_x;
+    };
+    const std::vector<test_case> cases = {
+        {32, 32, 16, 16},
+        {32, 32, 8, 8},
+        {45, 61, 13, 7},
+        {32, 32, 32, 8},  // horizontal pass only
+        {32, 32, 8, 32},  // vertical pass only
+        {16, 32, 32, 8},  // upscale on Y, downscale on X
+    };
+
+    for (const auto resample_mode : {mode::BILINEAR_PILLOW, mode::BICUBIC_PILLOW}) {
+        for (const auto& c : cases) {
+            EXPECT_LE(pillow_resample_max_error(engine, resample_mode, c.in_y, c.in_x, c.out_y, c.out_x), 0.01f)
+                << "mode " << static_cast<int>(resample_mode) << ", " << c.in_y << "x" << c.in_x << " -> " << c.out_y
+                << "x" << c.out_x;
+        }
+    }
+}
+
 TEST(resample_gpu, basic_in2x3x2x2_nearest_cached) {
     test_basic_in2x3x2x2_nearest<float>(true);
 }
