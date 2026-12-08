@@ -152,34 +152,6 @@ std::shared_ptr<ov::Node> sampled_rows_gather(const std::shared_ptr<ov::Model>& 
     return readers.begin()->get_node()->shared_from_this();
 }
 
-// GPU workaround. A GPU builds a PA op with its settings (scale, sliding
-// window, alibi, sinks) taken from Constants, and the PA blocks of a variant
-// fold into one body, which keeps a Constant only if its value is the same in
-// every layer. A model whose settings differ between layers runs 1:1 on a GPU.
-bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
-    std::shared_ptr<ov::Node> first;
-    for (const auto& node : model->get_ops()) {
-        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
-            continue;
-        }
-        if (!first) {
-            first = node;
-            continue;
-        }
-        for (std::size_t i = ov::npuw::util::PAInput::Scale; i < node->get_input_size(); ++i) {
-            const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(i));
-            const auto first_setting = ov::as_type_ptr<ov::op::v0::Constant>(first->get_input_node_shared_ptr(i));
-            if ((setting || first_setting) &&
-                !(setting && first_setting && setting->get_element_type() == first_setting->get_element_type() &&
-                  setting->get_shape() == first_setting->get_shape() &&
-                  std::memcmp(setting->get_data_ptr(), first_setting->get_data_ptr(), setting->get_byte_size()) == 0)) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov::Model>& base_model,
                                                        std::size_t chunk_size) {
     auto derived = base_model->clone();
@@ -267,10 +239,6 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     }
 
     const auto prepared = ov::npuw::PACompiledModel::prepare_variant_model(base_model);
-    if (is_gpu(pa_device) && !pa_settings_alike(prepared)) {
-        LOG_WARN("PA: the PA settings differ between layers, which a GPU cannot fold; every dispatch runs 1:1");
-        return {};
-    }
     std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
     for (const auto chunk_size : kChunkSizes) {
         derived.emplace(chunk_size, derive_pa_semi_static_model(prepared, chunk_size));
@@ -372,6 +340,11 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
         // f16 input and adds a residual in place into the input buffer, which
         // crashes. With f32 links there is no such input.
         config[std::string(::intel_npu::NPUW_F16IC::key())] = std::string("NO");
+        // A GPU builds a PA op only with its settings (scale, sliding window,
+        // ALiBi slopes) as Constants. A folded PA block would take the ones
+        // that differ between layers, or are not tiny, as inputs, so every PA
+        // block is compiled as it is.
+        config[std::string(::intel_npu::NPUW_ONLINE_NO_FOLD::key())] = std::string("pa");
     }
     config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("REP");
     config[std::string(::intel_npu::NPUW_ONLINE_ISOLATE::key())] = std::string("Op:PagedAttentionExtension/pa");

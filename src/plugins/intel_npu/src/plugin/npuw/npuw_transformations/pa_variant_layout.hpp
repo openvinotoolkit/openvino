@@ -34,8 +34,9 @@ namespace ov::npuw {
 // Outside the PA ops a layer works on each token on its own, so it gives the
 // same rows for a batch as for a sequence. The pass asserts this layout.
 //
-// The PA blocks of a variant fold into one body only when they are alike, so
-// the settings a PA op computes from Constants become Constants.
+// The Transposes on the two sides of a PA op share one order Constant. They
+// end up in different blocks of a variant, which NPUW does not fold with a
+// Constant shared between them, so the one behind the op takes its own.
 class PAVariantLayout : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("ov::npuw::PAVariantLayout");

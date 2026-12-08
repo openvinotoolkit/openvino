@@ -11,7 +11,6 @@
 
 #include "../llm_compiled_model_utils.hpp"
 #include "../util.hpp"
-#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -60,14 +59,6 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         // Queries, keys and values: [tokens, heads * head_size].
         for (const auto i : {util::PAInput::Query, util::PAInput::Key, util::PAInput::Value}) {
             token_first.emplace_back(node->input(i), node->get_input_partial_shape(i));
-        }
-        // The settings a PA op computes from Constants become Constants. A
-        // model with sliding window attention has such a window in some layers
-        // and a Constant in the others, and the PA blocks must be alike to fold.
-        for (std::size_t i = util::PAInput::Scale; i < node->get_input_size(); ++i) {
-            if (const auto value = ov::util::get_constant_from_source(node->input_value(i))) {
-                node->input(i).replace_source_output(value);
-            }
         }
         // The result returns to the layers through a Reshape. Its target was
         // [tokens, 1, heads, head_size] and becomes [1, tokens, heads, head_size].

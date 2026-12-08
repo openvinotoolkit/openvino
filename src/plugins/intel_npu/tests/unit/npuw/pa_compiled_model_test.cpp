@@ -58,17 +58,20 @@ TEST(PAVariantConfig, PartitionsThePAOpsOffNPU) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), "pa");
     EXPECT_EQ(str(config, "NPUW_FOLD"), "YES");
+    EXPECT_EQ(config.count("NPUW_ONLINE_NO_FOLD"), 0u);
     EXPECT_EQ(str(config, "NPUW_WEIGHTS_BANK"), "bank0");
     EXPECT_EQ(str(config, "NPU_COMPILATION_MODE_PARAMS"),
               "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
 }
 
-TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32Links) {
+// A GPU takes f32 links, and every PA block as it is, with its settings as Constants.
+TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32LinksUnfolded) {
     const auto config = PACompiledModel::make_variant_config({}, "GPU", "bank0", std::nullopt);
 
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,GPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_F16IC"), "NO");
+    EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
 }
 
 TEST(PAVariantConfig, TreatsAnIndexedGPUAsAGPU) {
@@ -244,30 +247,16 @@ TEST(PALMHeadModel, TakesOneSampledRowAndReturnsItsLogits) {
     }
 }
 
-// NPUW folds the PA blocks and the layers between them only when they are
-// alike: a setting some layers compute from Constants, such as a sliding
-// window, becomes a Constant, and the Transposes on the two sides of a PA op
-// do not share their order.
-TEST(PAVariantModel, MakesThePABlocksAlike) {
-    const auto pa_model = make_pipeline_pa_model();
-    constexpr std::size_t kSlidingWindow = 10;
-    for (const auto& node : pa_model->get_ordered_ops()) {
-        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
-            auto window =
-                std::make_shared<ov::op::v1::Multiply>(ov::op::v0::Constant::create(ov::element::i32, {}, {4}),
-                                                       ov::op::v0::Constant::create(ov::element::i32, {}, {8}));
-            node->input(kSlidingWindow).replace_source_output(window);
-            break;
-        }
-    }
-    const auto model = PACompiledModel::prepare_variant_model(pa_model);
+// NPUW does not fold the layers between two PA ops with a Constant shared
+// between them, so the Transposes on the two sides of a PA op do not share
+// their order.
+TEST(PAVariantModel, GivesTheTransposesAroundAPAOpTheirOwnOrders) {
+    const auto model = PACompiledModel::prepare_variant_model(make_pipeline_pa_model());
 
     for (const auto& node : model->get_ordered_ops()) {
         if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
             continue;
         }
-        EXPECT_TRUE(ov::op::util::is_constant(node->get_input_node_ptr(kSlidingWindow)));
-
         // The Transposes before the PA op and the one after its Reshape.
         std::vector<ov::Node*> transposes = {node->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_ptr(0)};
         for (const auto& reader : node->output(0).get_target_inputs()) {
