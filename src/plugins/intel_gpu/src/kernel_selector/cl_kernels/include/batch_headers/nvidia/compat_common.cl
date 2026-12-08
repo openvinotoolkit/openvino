@@ -8,13 +8,13 @@
 //
 // kernels_cache.cpp puts the prelude ahead of the batch headers, in the order of nvidia_prelude_names:
 //     nvidia/compat_common.cl   this file
-//     nvidia/compat_half.cl     half limits, math, conversions, reinterprets, vload/vstore, relational, atomics
+//     nvidia/compat_half.cl     half limits, math, conversions, reinterprets, vload/vstore, relational
 //     nvidia/compat_wg.cl       work-group collectives
 // Each file relies only on the ones before it, and lists them instead of #including them: primitive_db_gen.py strips
 // #include from batch headers, and its dependency sort fails on include graphs that reach a header along two paths.
 //
-// Minimum compute capability: sm_70. The prelude emits fma.rn.f16 (sm_53+, PTX ISA "Half Precision Floating Point
-// Instructions: fma"), atom.cas.b16 and fence.sc.gpu (sm_70+, PTX ISA "atom" and "membar / fence").
+// Minimum compute capability: sm_53. The prelude emits fma.rn.f16 (sm_53+, PTX ISA "Half Precision Floating Point
+// Instructions: fma"); everything else it emits (shfl.sync, bar.sync, %laneid) is older.
 //
 // Driver workarounds: the half8 -> float8 conversion and pow (compat_half.cl), half fma (compat_half.cl) and
 // work_group_reduce_max / min (compat_wg.cl) work around behaviour seen on A100 (sm_80) with driver 590.48.01. No public

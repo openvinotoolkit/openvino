@@ -4,8 +4,9 @@
 // Copyright (C) 2026 FUJITSU LIMITED
 //
 // half support for the native NVIDIA OpenCL compiler, which enables cl_khr_fp16 but leaves most of the half built-ins
-// out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets, vloadN / vstoreN, prefetch, the
-// relational built-ins and the half atomics of cl_ext_float_atomics.
+// out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets, vloadN / vstoreN, prefetch and the
+// relational built-ins. The half atomics of cl_ext_float_atomics are not provided, as no kernel uses them: a kernel
+// that does fails to compile.
 //
 // Depends on:
 //     nvidia/compat_common.cl   cl_khr_fp16
@@ -406,52 +407,5 @@ static inline int __attribute__((overloadable)) isnan(half x) {
 static inline short##w __attribute__((overloadable)) isnan(half##w x){return convert_short##w(isnan(convert_float##w(x)));}
 OV_NV_H_ISNAN(2) OV_NV_H_ISNAN(3) OV_NV_H_ISNAN(4) OV_NV_H_ISNAN(8) OV_NV_H_ISNAN(16)
 #undef OV_NV_H_ISNAN
-
-// --------------------------------------------------------------------------------------------------------------------
-// Atomics on half (cl_ext_float_atomics, __opencl_c_ext_fp16_global_atomic_load_store)
-// --------------------------------------------------------------------------------------------------------------------
-// The NVIDIA compiler has no atomic_half nor the fp16 atomic_load / store / exchange, which istft_ref.cl needs to build
-// at all. PTX has no 16-bit atom.exch, so the exchange loops on atom.cas.b16 (sm_70 and later). Only the default-order
-// forms exist, sequentially consistent through fence.sc.gpu around a relaxed access; the _explicit forms are left out
-// so that a caller fails to compile rather than get other semantics. atomic_half is a plain typedef of half, so it does
-// not stop non-atomic accesses.
-typedef half atomic_half;
-#ifndef __opencl_c_ext_fp16_global_atomic_load_store
-#define __opencl_c_ext_fp16_global_atomic_load_store 1
-#endif
-
-static inline ushort ov_nv_atomic_cas_u16(volatile atomic_half* p, ushort expected, ushort desired) {
-    ushort prev;
-    __asm__ volatile("atom.relaxed.gpu.cas.b16 %0, [%1], %2, %3;"
-                     : "=h"(prev) : "l"(p), "h"(expected), "h"(desired) : "memory");
-    return prev;
-}
-
-static inline void ov_nv_fence_sc_gpu(void) {
-    __asm__ volatile("fence.sc.gpu;" ::: "memory");
-}
-
-static inline half __attribute__((overloadable)) atomic_exchange(volatile atomic_half* p, half desired) {
-    const ushort d = as_ushort(desired);
-    ov_nv_fence_sc_gpu();
-    ushort expected = *(volatile ushort*)p;
-    ushort prev;
-    while ((prev = ov_nv_atomic_cas_u16(p, expected, d)) != expected)
-        expected = prev;
-    ov_nv_fence_sc_gpu();
-    return as_half(prev);
-}
-
-static inline half __attribute__((overloadable)) atomic_load(volatile atomic_half* p) {
-    ushort v;
-    ov_nv_fence_sc_gpu();
-    __asm__ volatile("ld.relaxed.gpu.b16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
-    ov_nv_fence_sc_gpu();
-    return as_half(v);
-}
-
-static inline void __attribute__((overloadable)) atomic_store(volatile atomic_half* p, half desired) {
-    (void)atomic_exchange(p, desired);
-}
 
 #endif // __NV_CL_C_VERSION
