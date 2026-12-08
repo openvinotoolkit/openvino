@@ -226,13 +226,14 @@ TEST_F(TransformationTestsF, StatelessKVFusion_Update) {
     });
 }
 
-// Full static ScatterUpdate whose offset is normalized for negative values (ONNX TensorScatter with runtime
-// write_indices: offset = Select(offset < 0, offset + max_len, offset)). The index stays Add(Range, offset), so the
-// fusion must still apply.
-TEST_F(TransformationTestsF, StatelessKVFusion_Update_NormalizedNegativeOffset) {
+// Full static ScatterUpdate at an opaque write offset (not derived from a known sequence length). The rows
+// after offset + update_len are still valid cache content, so the fusion must keep both the full-shape output(0) and
+// the full mask for SDPA instead of trimming them to the present length.
+TEST_F(TransformationTestsF, StatelessKVFusion_Update_OpaqueOffsetKeepsFullKV) {
     static constexpr int64_t current_seqlen = 2;
     static constexpr int64_t max_len = 8;
-    auto make_normalized_offset_and_position_ids = [](const ov::Output<ov::Node>& seqlens_k) {
+    // The Select only hides the offset from the seqlen pattern matching, so the fusion cannot tell the present length.
+    auto make_opaque_offset_and_position_ids = [](const ov::Output<ov::Node>& seqlens_k) {
         const auto present_seqlen = make_sequence_lengths(seqlens_k).second;
         auto neg_cur = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-current_seqlen});
         ov::Output<ov::Node> offset = std::make_shared<ov::op::v1::Add>(present_seqlen, neg_cur);
@@ -247,18 +248,27 @@ TEST_F(TransformationTestsF, StatelessKVFusion_Update_NormalizedNegativeOffset) 
     };
     build_stateless_kv_fusion_test<1>(this, current_seqlen, false, [&](bool is_ref, const auto& parameters) {
         const auto& [seqlens_k, query, key, value, past_key, past_value] = parameters;
-        const auto [past_seqlen, position_ids] = make_normalized_offset_and_position_ids(seqlens_k);
+        const auto [past_seqlen, position_ids] = make_opaque_offset_and_position_ids(seqlens_k);
+        const auto order = ov::intel_gpu::op::SDPA::default_order(4);
+        auto mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, current_seqlen, max_len}, {0.f});
         if (!is_ref) {
-            const auto order = ov::intel_gpu::op::SDPA::default_order(4);
             auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
             auto present_key = std::make_shared<ov::op::v3::ScatterUpdate>(past_key, position_ids, key, axis);
             auto present_value = std::make_shared<ov::op::v3::ScatterUpdate>(past_value, position_ids, value, axis);
-            auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{query, present_key, present_value}, true, order, order, order, order);
+            auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{query, present_key, present_value, mask}, false, order, order, order, order);
             return ov::OutputVector{sdpa, present_key, present_value};
         }
-        // The offset is not a recognized seqlen pattern, so it is consumed as the past length (is_seq_len_present_len=false).
-        const auto [sdpa, present_key, present_value] = build_stateless_kv_sdpa(query, past_key, past_value, key, value, past_seqlen, position_ids, 2, false);
-        return ov::OutputVector{sdpa, present_key, present_value};
+        // The offset is consumed as the past length (is_seq_len_present_len=false). SDPA reads the full-shape output(0)
+        // and the untrimmed mask.
+        auto key_cache = std::make_shared<ov::intel_gpu::op::StatelessKV>(past_key, key, past_seqlen, position_ids, 2, false);
+        auto value_cache = std::make_shared<ov::intel_gpu::op::StatelessKV>(past_value, value, past_seqlen, position_ids, 2, false);
+        auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{query, key_cache->output(0), value_cache->output(0), mask},
+                                                              false,
+                                                              order,
+                                                              order,
+                                                              order,
+                                                              order);
+        return ov::OutputVector{sdpa, key_cache->output(0), value_cache->output(0)};
     });
 }
 

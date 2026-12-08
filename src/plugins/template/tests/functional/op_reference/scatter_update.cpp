@@ -304,7 +304,13 @@ std::vector<ScatterUpdate3Params> generateScatterUpdate3Params(const ov::element
             .axis({{1}, integer_type, std::vector<I>{2}})
             .expected({{5, 2, 2, 2}, numeric_type, std::vector<N>{1,  2,  3, 4, 9, 10, 11, 12, 17, 18, 19, 20, 25, 26,
                                                                   27, 28, 0, 0, 0, 0,  0,  0,  0,  0,  0,  0,  0,  0,
-                                                                  0,  0,  0, 0, 0, 0,  0,  0,  0,  0,  0,  0}})};
+                                                                  0,  0,  0, 0, 0, 0,  0,  0,  0,  0,  0,  0}}),
+        Builder{}
+            .data({{1, 3, 2, 1}, numeric_type, std::vector<N>{0, 1, 2, 3, 4, 5}})
+            .indices({{2}, integer_type, std::vector<I>{0, 1}})
+            .updates({{1, 2, 2, 1}, numeric_type, std::vector<N>{10, 11, 20, 21}})
+            .axis({{1}, integer_type, std::vector<I>{1}})
+            .expected({{1, 3, 2, 1}, numeric_type, std::vector<N>{10, 11, 20, 21, 4, 5}})};
     return ScatterUpdateParams;
 }
 

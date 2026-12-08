@@ -2503,28 +2503,6 @@ TEST(eval, evaluate_static_scatter_update_basic_axes_indices_i32) {
     ASSERT_EQ(cval, out);
 }
 
-// Trailing singleton dimensions must not shift the dimension the indices run over.
-TEST(eval, evaluate_static_scatter_update_trailing_singleton_dim) {
-    const Shape data_shape{1, 3, 2, 1};
-    const Shape indices_shape{2};
-    const Shape updates_shape{1, 2, 2, 1};
-
-    auto arg1 = make_shared<ov::op::v0::Parameter>(element::f32, data_shape);
-    auto arg2 = make_shared<ov::op::v0::Parameter>(element::i64, indices_shape);
-    auto arg3 = make_shared<ov::op::v0::Parameter>(element::f32, updates_shape);
-    auto arg4 = make_shared<ov::op::v0::Parameter>(element::i64, Shape{1});
-    auto scatter_update = make_shared<op::v3::ScatterUpdate>(arg1, arg2, arg3, arg4);
-    auto model = make_shared<Model>(OutputVector{scatter_update}, ParameterVector{arg1, arg2, arg3, arg4});
-    auto out_vector = ov::TensorVector{ov::Tensor()};
-    auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f32>(data_shape, {0.f, 1.f, 2.f, 3.f, 4.f, 5.f}),
-                                      make_tensor<element::Type_t::i64>(indices_shape, {0, 1}),
-                                      make_tensor<element::Type_t::f32>(updates_shape, {100.f, 101.f, 200.f, 201.f}),
-                                      make_tensor<element::Type_t::i64>(Shape{1}, {1})};
-    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
-    EXPECT_EQ(out_vector.at(0).get_shape(), data_shape);
-    EXPECT_EQ(read_vector<float>(out_vector.at(0)), (vector<float>{100.f, 101.f, 200.f, 201.f, 4.f, 5.f}));
-}
-
 TEST(eval, evaluate_static_scatter_update_basic_axes_indices_i64) {
     const Shape data_shape{3, 3};
     const Shape indices_shape{1, 2};

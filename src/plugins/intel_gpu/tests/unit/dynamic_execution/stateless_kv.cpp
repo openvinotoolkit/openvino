@@ -6,7 +6,9 @@
 
 #include "intel_gpu/op/stateless_kv.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
@@ -1466,3 +1468,73 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          [](const testing::TestParamInfo<data_types>& info) {
                              return ov::element::Type(info.param).get_type_name();
                          });
+
+// A partial in-place update (rows [offset, offset + len) of a longer cache, e.g. ONNX TensorScatter) leaves the rows after
+// offset + len valid. SDPA must still attend to them: the KV and the mask are trimmed to the present length only when
+// that length is a known total sequence length.
+TEST(stateless_kv_runtime, partial_update_sdpa_keeps_cache_suffix) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
+        GTEST_SKIP() << "GPU is not available";
+    }
+
+    constexpr size_t cache_len = 4;
+    constexpr size_t update_len = 2;
+    constexpr size_t head_size = 64;
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, 1, head_size});
+    auto past_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, cache_len, head_size});
+    auto past_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, cache_len, head_size});
+    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, update_len, head_size});
+    auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, update_len, head_size});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, 1, cache_len});
+    auto write_index = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1});
+
+    // StatelessKVFusion names the fused node after the past tensor.
+    past_key->output(0).set_names({"past_key"});
+    past_value->output(0).set_names({"past_value"});
+
+    auto zero = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+    auto offset = std::make_shared<ov::op::v8::Gather>(write_index, zero, zero);
+    auto range = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{update_len}, {0, 1});
+    auto positions = std::make_shared<ov::op::v1::Add>(range, offset);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+    auto present_key = std::make_shared<ov::op::v3::ScatterUpdate>(past_key, positions, key, axis);
+    auto present_value = std::make_shared<ov::op::v3::ScatterUpdate>(past_value, positions, value, axis);
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, present_key, present_value, mask, false);
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{sdpa, present_key, present_value},
+                                             ov::ParameterVector{query, past_key, past_value, key, value, mask, write_index});
+    auto compiled_model = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16));
+    auto request = compiled_model.create_infer_request();
+
+    // Every element of a row holds the same value.
+    auto set_rows = [&](size_t idx, const std::vector<float>& rows) {
+        ov::Tensor tensor(ov::element::f16, ov::Shape{1, 1, rows.size(), head_size});
+        for (size_t row = 0; row < rows.size(); ++row)
+            std::fill_n(tensor.data<ov::float16>() + row * head_size, head_size, ov::float16(rows[row]));
+        request.set_input_tensor(idx, tensor);
+    };
+    // Q and K are zero, so the attention is the mean of the V rows selected by the (all-zero) mask.
+    set_rows(0, {0.f});
+    set_rows(1, {0.f, 0.f, 0.f, 0.f});
+    set_rows(2, {1.f, 0.f, 0.f, 100.f});
+    set_rows(3, {0.f, 0.f});
+    set_rows(4, {2.f, 3.f});
+    ov::Tensor mask_tensor(ov::element::f16, ov::Shape{1, 1, 1, cache_len});
+    std::fill_n(mask_tensor.data<ov::float16>(), cache_len, ov::float16(0.f));
+    request.set_input_tensor(5, mask_tensor);
+    ov::Tensor write_index_tensor(ov::element::i64, {1});
+    write_index_tensor.data<int64_t>()[0] = 1;
+    request.set_input_tensor(6, write_index_tensor);
+
+    OV_ASSERT_NO_THROW(request.infer());
+
+    // V = [1, 2, 3, 100] after the update: the row after the updated range must not be dropped.
+    const auto attention = request.get_output_tensor(0).data<const ov::float16>();
+    for (size_t i = 0; i < head_size; ++i)
+        ASSERT_NEAR(static_cast<float>(attention[i]), 26.5f, 0.05f) << "index=" << i;
+    const auto present_value_data = request.get_output_tensor(2).data<const ov::float16>();
+    for (size_t row = 0; row < cache_len; ++row)
+        EXPECT_FLOAT_EQ(static_cast<float>(present_value_data[row * head_size]), (std::vector<float>{1.f, 2.f, 3.f, 100.f})[row]) << "row=" << row;
+}
