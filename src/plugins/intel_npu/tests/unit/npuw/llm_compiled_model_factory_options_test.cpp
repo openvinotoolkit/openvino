@@ -1540,9 +1540,10 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithoutSha
     }
 }
 
+// The LM head is still a weights-as-inputs closure, only the embedding is not shared.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfOneStageHasNoFunctions) {
     const auto shifts = compile_llm({{"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
-    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
 }
@@ -1570,15 +1571,15 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsUsedWithNewCompil
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithOldCompiler) {
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiIsUsedWithOldCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+    const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "YES"}});
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
 // NPU37XX (MTL) lowers the asymmetric weights-as-inputs LM head to SHAVE-only DynamicDequantize even with a
-// new compiler, so the shared vocabulary is off there by default. An explicit YES is kept.
+// new compiler, so the LM head weights-as-inputs is off there by default. An explicit YES is kept.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxEvenWithNewCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
@@ -1588,10 +1589,10 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxE
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedOnNpu37xx) {
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiIsUsedOnNpu37xx) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+    const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "YES"}});
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
@@ -1677,8 +1678,8 @@ public:
 // The vocabulary is shared only with a separate LM head model (NPUW_LLM_SHARED_HEAD) and only if it is a
 // closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
 // LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
-// of every stage, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. Otherwise all three stages are
-// shifted: the LM head alone would keep the u8 embedding table next to the i8 one and save no memory.
+// of the prefill and generate models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. The LM head is
+// shifted (weights-as-inputs) whenever its own config allows it.
 TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
     const auto opts = options(GetParam());
     const auto yes_no = [](bool value) {
@@ -1712,12 +1713,14 @@ TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
 
     ASSERT_EQ(shifts.lm_head_models, opts.shared_head ? 1u : 0u);
     ASSERT_GE(shifts.generate_models, 1u);
-    if (opts.shared_head && opts.fold && opts.funcall_for_all && opts.host_gather) {
-        EXPECT_EQ(shifts.lm_head, 2u);
+    const bool closure = opts.fold && opts.funcall_for_all && opts.host_gather;
+    const bool head_closure =
+        closure || opts.scope == VocabOptionScope::Prefill || opts.scope == VocabOptionScope::Generate;
+    EXPECT_EQ(shifts.lm_head, opts.shared_head && head_closure ? 2u : 0u);
+    if (opts.shared_head && closure) {
         EXPECT_EQ(shifts.prefill, 2u);
         EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
     } else {
-        EXPECT_EQ(shifts.lm_head, 0u);
         EXPECT_EQ(shifts.prefill, 0u);
         EXPECT_EQ(shifts.generate, 0u);
     }
@@ -1741,7 +1744,7 @@ protected:
     Sub128Shifts compile_untied(const ov::AnyMap& extra_props, float scale = 0.01f) {
         auto model = build_llm_model();
         make_untied_u8_asym_head(model, "lm_head", scale);
-        ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", "YES"}, {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"}};
+        ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", "YES"}};
         for (const auto& [key, value] : extra_props) {
             props[key] = value;
         }
@@ -1759,10 +1762,6 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, OnlyLmHeadIsShifted) {
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfTurnedOff) {
     EXPECT_EQ(compile_untied({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "NO"}}).lm_head, 0u);
-}
-
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutDynamicQuantization) {
-    EXPECT_EQ(compile_untied({{"NPU_COMPILER_DYNAMIC_QUANTIZATION", "NO"}}).lm_head, 0u);
 }
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
@@ -1787,8 +1786,7 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
 
 // A tied vocabulary that is not shared: only the LM head is shifted, the embedding stays u8.
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfSharingIsOff) {
-    const auto shifts =
-        compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}, {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"}});
+    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
     EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
@@ -1796,7 +1794,7 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfShar
 
 // A shared vocabulary is shifted once, in every stage.
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, SharedVocabularyIsShiftedOnce) {
-    const auto shifts = compile_llm({{"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"}});
+    const auto shifts = compile_llm({});
     EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 2u);
     EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
