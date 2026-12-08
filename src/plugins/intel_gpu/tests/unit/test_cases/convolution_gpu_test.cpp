@@ -1551,6 +1551,9 @@ TEST(convolution_f32_fw_gpu, three_convolutions_same_weights) {
 
     ov::intel_gpu::ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc conv_impl = {format::any, "", impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{ {"conv1", conv_impl}, {"conv2", conv_impl}, {"conv3", conv_impl} }));
     network network(engine, topology, config);
     network.set_input_data("input", input);
 
@@ -1734,6 +1737,8 @@ TEST(convolution_f32_fw_gpu, convolution_big_size_weights) {
 
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::optimize_data(true));
+        ov::intel_gpu::ImplementationDesc conv_impl = {format::bfyx, "", impl_types::ocl};
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ {"conv", conv_impl} }));
 
         network network(engine, topology, config);
 
@@ -1852,6 +1857,9 @@ TEST(convolution_f32_fw_gpu, basic_convolution_bfyx_weights_as_input_layout) {
         convolution("conv", input_info("input"), "weights", "biases", 1, { 2, 1 }, { 1, 1 }, {0, 0}, {0, 0}, false));
     ov::intel_gpu::ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc conv_impl = {format::any, "", impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ {"conv", conv_impl} }));
+
     network network(engine, topology, config);
     network.set_input_data("input", input);
     network.set_input_data("weights", weights);
@@ -1925,6 +1933,183 @@ TEST(convolution_f32_fw_gpu, basic_convolution_bfyx_weights_as_input_layout_non_
     for (int y = 0; y < y_size; ++y) {
         for (int x = 0; x < x_size; ++x) {
             ASSERT_EQ(output_vec[y][x], output_ptr[y * x_size + x]);
+        }
+    }
+}
+
+// Weights are a dynamic-shape network input, e.g. filters built from another input at runtime. Output channels and the
+// kernel size are known only at execution time, and the weights get new values with the same shape.
+// With computed_weights a GPU primitive produces the weights (2 * the weights input), so with an out-of-order queue the
+// weights reorder of the convolution has to wait for it. Profiling makes the out-of-order queue synchronize with events
+// instead of barriers.
+static void test_convolution_dynamic_runtime_weights(bool use_onednn, QueueTypes queue_type, bool computed_weights = false, bool enable_profiling = false) {
+    auto& engine = get_test_engine();
+    if (use_onednn && !engine.get_device_info().supports_immad) {
+        GTEST_SKIP();
+    }
+#ifndef ENABLE_ONEDNN_FOR_GPU
+    if (use_onednn) {
+        GTEST_SKIP();
+    }
+#endif
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t in_f = 3;
+    auto input_dyn_layout = layout{ov::PartialShape{1, in_f, -1, -1}, data_types::f32, format::bfyx};
+    auto weights_dyn_layout = layout{ov::PartialShape{-1, in_f, -1, -1}, data_types::f32, format::bfyx};
+    const primitive_id weights_input_id = computed_weights ? "weights_input" : "weights";
+    const float weights_factor = computed_weights ? 2.f : 1.f;
+
+    topology topology(input_layout("input", input_dyn_layout), input_layout(weights_input_id, weights_dyn_layout));
+    if (computed_weights) {
+        topology.add(eltwise("weights", {input_info(weights_input_id), input_info(weights_input_id)}, eltwise_mode::sum));
+    }
+    topology.add(convolution("conv", input_info("input"), "weights", no_bias, 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::queue_type(queue_type));
+    config.set_property(ov::enable_profiling(enable_profiling));
+    if (use_onednn) {
+        ov::intel_gpu::ImplementationDesc conv_impl = {format::bfyx, "", impl_types::onednn};
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    } else {
+        // Not forced, so that the impl validation (no shape agnostic kernel for dynamic weights) is applied
+        config.set_user_property(ov::intel_gpu::use_onednn(false));
+    }
+    network network(engine, topology, config);
+
+    struct run_shapes {
+        int64_t in_y, in_x, out_f, k_y, k_x;
+    };
+    // The second and third runs keep the shapes of the first one with new values, the last one changes all shapes
+    const std::vector<run_shapes> runs = {{6, 7, 4, 3, 3}, {6, 7, 4, 3, 3}, {6, 7, 4, 3, 3}, {5, 4, 2, 1, 2}};
+    for (size_t run = 0; run < runs.size(); ++run) {
+        const auto& s = runs[run];
+        auto input_data = rg.generate_random_4d<float>(1, in_f, s.in_y, s.in_x, -1, 1);
+        auto weights_data = rg.generate_random_4d<float>(s.out_f, in_f, s.k_y, s.k_x, -1, 1);
+        auto input_mem = engine.allocate_memory({ov::PartialShape{1, in_f, s.in_y, s.in_x}, data_types::f32, format::bfyx});
+        auto weights_mem = engine.allocate_memory({ov::PartialShape{s.out_f, in_f, s.k_y, s.k_x}, data_types::f32, format::bfyx});
+        set_values(input_mem, flatten_4d(format::bfyx, input_data));
+        set_values(weights_mem, flatten_4d(format::bfyx, weights_data));
+
+        network.set_input_data("input", input_mem);
+        network.set_input_data(weights_input_id, weights_mem);
+        auto outputs = network.execute();
+
+        auto conv_impl = network.get_primitive("conv")->get_impl();
+        ASSERT_NE(conv_impl, nullptr);
+        ASSERT_EQ(conv_impl->is_onednn(), use_onednn) << "run " << run;
+
+        auto output_memory = outputs.at("conv").get_memory();
+        const auto out_y = s.in_y - s.k_y + 1;
+        const auto out_x = s.in_x - s.k_x + 1;
+        ASSERT_EQ(output_memory->get_layout().get_partial_shape(), ov::PartialShape({1, s.out_f, out_y, out_x})) << "run " << run;
+
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_memory, get_test_stream());
+        for (int64_t f = 0; f < s.out_f; ++f) {
+            for (int64_t y = 0; y < out_y; ++y) {
+                for (int64_t x = 0; x < out_x; ++x) {
+                    float expected = 0.f;
+                    for (int64_t i = 0; i < in_f; ++i) {
+                        for (int64_t ky = 0; ky < s.k_y; ++ky) {
+                            for (int64_t kx = 0; kx < s.k_x; ++kx) {
+                                expected += input_data[0][i][y + ky][x + kx] * weights_factor * weights_data[f][i][ky][kx];
+                            }
+                        }
+                    }
+                    ASSERT_NEAR(expected, output_ptr[(f * out_y + y) * out_x + x], 1e-4f)
+                        << "run " << run << " at f=" << f << " y=" << y << " x=" << x;
+                }
+            }
+        }
+    }
+}
+
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_ocl_in_order) {
+    test_convolution_dynamic_runtime_weights(false, QueueTypes::in_order);
+}
+
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_ocl_out_of_order) {
+    test_convolution_dynamic_runtime_weights(false, QueueTypes::out_of_order);
+}
+
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_onednn) {
+    test_convolution_dynamic_runtime_weights(true, QueueTypes::in_order);
+}
+
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_ocl_out_of_order_computed_weights) {
+    test_convolution_dynamic_runtime_weights(false, QueueTypes::out_of_order, true, false);
+}
+
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_ocl_out_of_order_computed_weights_profiling) {
+    test_convolution_dynamic_runtime_weights(false, QueueTypes::out_of_order, true, true);
+}
+
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_onednn_computed_weights) {
+    test_convolution_dynamic_runtime_weights(true, QueueTypes::in_order, true, false);
+}
+
+// 1D convolution (rank-3 data) with runtime weights of dynamic shape. The static OCL impl reorders the weights into the
+// layout of its kernel, so the weights reorder has to be built for the actual rank-3 weights shape.
+TEST(convolution_f32_fw_gpu, dynamic_runtime_weights_1d_ocl) {
+    auto& engine = get_test_engine();
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t in_f = 3;
+    auto input_dyn_layout = layout{ov::PartialShape{1, in_f, -1}, data_types::f32, format::bfyx};
+    auto weights_dyn_layout = layout{ov::PartialShape{-1, in_f, -1}, data_types::f32, format::bfyx};
+
+    topology topology(input_layout("input", input_dyn_layout), input_layout("weights", weights_dyn_layout));
+    topology.add(convolution("conv", input_info("input"), "weights", no_bias, 1, {1}, {1}, {0}, {0}, false));
+    // The convolution output format depends on the device (e.g. b_fs_yx_fsv16), the check reads planar data
+    topology.add(reorder("output", input_info("conv"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::intel_gpu::use_onednn(false));
+    network network(engine, topology, config);
+
+    struct run_shapes {
+        int64_t in_x, out_f, k_x;
+    };
+    // The second run keeps the shapes of the first one with new values, the last one changes all shapes
+    const std::vector<run_shapes> runs = {{8, 4, 3}, {8, 4, 3}, {5, 2, 2}};
+    for (size_t run = 0; run < runs.size(); ++run) {
+        const auto& s = runs[run];
+        auto input_data = rg.generate_random_1d<float>(in_f * s.in_x, -1, 1);
+        auto weights_data = rg.generate_random_1d<float>(s.out_f * in_f * s.k_x, -1, 1);
+        auto input_mem = engine.allocate_memory({ov::PartialShape{1, in_f, s.in_x}, data_types::f32, format::bfyx});
+        auto weights_mem = engine.allocate_memory({ov::PartialShape{s.out_f, in_f, s.k_x}, data_types::f32, format::bfyx});
+        set_values(input_mem, input_data);
+        set_values(weights_mem, weights_data);
+
+        network.set_input_data("input", input_mem);
+        network.set_input_data("weights", weights_mem);
+        auto outputs = network.execute();
+
+        auto conv_impl = network.get_primitive("conv")->get_impl();
+        ASSERT_NE(conv_impl, nullptr);
+        // The weights reorder is the path under test
+        ASSERT_TRUE(conv_impl->need_weights_reorder()) << "run " << run << ", kernel " << conv_impl->get_kernel_name();
+
+        auto output_memory = outputs.at("output").get_memory();
+        const auto out_x = s.in_x - s.k_x + 1;
+        ASSERT_EQ(output_memory->get_layout().get_partial_shape(), ov::PartialShape({1, s.out_f, out_x})) << "run " << run;
+
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_memory, get_test_stream());
+        for (int64_t f = 0; f < s.out_f; ++f) {
+            for (int64_t x = 0; x < out_x; ++x) {
+                float expected = 0.f;
+                for (int64_t i = 0; i < in_f; ++i) {
+                    for (int64_t kx = 0; kx < s.k_x; ++kx) {
+                        expected += input_data[i * s.in_x + x + kx] * weights_data[(f * in_f + i) * s.k_x + kx];
+                    }
+                }
+                ASSERT_NEAR(expected, output_ptr[f * out_x + x], 1e-4f) << "run " << run << " at f=" << f << " x=" << x;
+            }
         }
     }
 }
@@ -5281,6 +5466,144 @@ TEST(convolution_gpu, basic_yxfb_4_4_yxfb_2_2_b16_if2_of16_st2_2_p0_sp1_fp16)
     }
 }
 
+struct convolution_yxfb_yxio_b16_params {
+    data_types data_type;
+    int batch;
+    int input_features;
+    int output_features;
+    bool with_bias;
+};
+
+class convolution_yxfb_yxio_b16_accuracy : public ::testing::TestWithParam<convolution_yxfb_yxio_b16_params> {
+public:
+    static std::string get_test_name(const ::testing::TestParamInfo<convolution_yxfb_yxio_b16_params>& info) {
+        const auto& p = info.param;
+        return ov::element::Type(p.data_type).get_type_name() + "_b" + std::to_string(p.batch) + "_ifm" +
+               std::to_string(p.input_features) + "_ofm" + std::to_string(p.output_features) +
+               (p.with_bias ? "_bias" : "_nobias");
+    }
+
+protected:
+    template <typename T>
+    void run(const convolution_yxfb_yxio_b16_params& p) {
+        auto& engine = get_test_engine();
+
+        constexpr int in_xy = 5;
+        constexpr int k = 3;
+        constexpr int pad = 1;
+
+        tests::random_generator rg(GET_SUITE_NAME);
+        auto input_rnd = rg.generate_random_4d<T>(p.batch, p.input_features, in_xy, in_xy, -0.5, 0.5);
+        auto weights_rnd = rg.generate_random_4d<T>(p.output_features, p.input_features, k, k, -0.5, 0.5);
+        auto bias_rnd = rg.generate_random_1d<T>(p.output_features, -0.5, 0.5);
+
+        const layout in_layout{ov::PartialShape{p.batch, p.input_features, in_xy, in_xy}, p.data_type, format::bfyx};
+        const layout w_layout{ov::PartialShape{p.output_features, p.input_features, k, k}, p.data_type, format::bfyx};
+        const layout b_layout{ov::PartialShape{1, p.output_features, 1, 1}, p.data_type, format::bfyx};
+
+        auto input = engine.allocate_memory(in_layout);
+        auto weights = engine.allocate_memory(w_layout);
+        set_values(input, flatten_4d(format::bfyx, input_rnd));
+        set_values(weights, flatten_4d(format::bfyx, weights_rnd));
+
+        topology topology;
+        topology.add(input_layout("input", in_layout));
+        topology.add(data("weights", weights));
+        topology.add(reorder("input_yxfb", input_info("input"), format::yxfb, p.data_type));
+        std::string bias_id = no_bias;
+        if (p.with_bias) {
+            auto bias = engine.allocate_memory(b_layout);
+            set_values(bias, bias_rnd);
+            topology.add(data("bias", bias));
+            bias_id = "bias";
+        }
+        topology.add(convolution("conv", input_info("input_yxfb"), "weights", bias_id, 1, {1, 1}, {1, 1}, {pad, pad}, {pad, pad}, false));
+        topology.add(reorder("output", input_info("conv"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        ov::intel_gpu::ImplementationDesc conv_impl = {format::yxfb, "convolution_gpu_yxfb_yxio_b16", impl_types::ocl};
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+
+        network network(engine, topology, config);
+        ASSERT_NE(network.get_implementation_info("conv").find("convolution_gpu_yxfb_yxio_b16"), std::string::npos)
+            << network.get_implementation_info("conv");
+
+        network.set_input_data("input", input);
+        auto outputs = network.execute();
+        auto output_memory = outputs.at("output").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_memory, get_test_stream());
+
+        const float tolerance = p.data_type == data_types::f16 ? 1e-2f : 1e-4f;
+        for (int b = 0; b < p.batch; ++b) {
+            for (int of = 0; of < p.output_features; ++of) {
+                const float bias_val = p.with_bias ? static_cast<float>(bias_rnd[of]) : 0.f;
+                auto expected = reference_convolve<T, float, T, float>(input_rnd[b], weights_rnd[of], 1, 1, bias_val, 1, 1, pad, pad);
+                const size_t out_y = expected.size();
+                const size_t out_x = expected[0].size();
+                for (size_t y = 0; y < out_y; ++y) {
+                    for (size_t x = 0; x < out_x; ++x) {
+                        const size_t out_idx = (static_cast<size_t>(b * p.output_features + of) * out_y + y) * out_x + x;
+                        ASSERT_NEAR(expected[y][x], output_ptr[out_idx], tolerance)
+                            << "b=" << b << " f=" << of << " y=" << y << " x=" << x;
+                    }
+                }
+            }
+        }
+    }
+};
+
+TEST_P(convolution_yxfb_yxio_b16_accuracy, basic) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_intel_subgroups) {
+        GTEST_SKIP() << "cl_intel_subgroups is not supported";
+    }
+    if (p.data_type == data_types::f16) {
+        if (!engine.get_device_info().supports_fp16) {
+            GTEST_SKIP() << "cl_khr_fp16 is not supported";
+        }
+        run<ov::float16>(p);
+    } else {
+        run<float>(p);
+    }
+}
+
+// OFM is a multiple of OFM_PER_WORK_ITEM so the last OFM block ends exactly at the end of the filter/bias buffers.
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         convolution_yxfb_yxio_b16_accuracy,
+                         ::testing::Values(
+                             convolution_yxfb_yxio_b16_params{data_types::f16, 16, 3, 16, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f16, 16, 8, 32, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f16, 32, 8, 32, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f16, 64, 8, 48, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f16, 64, 8, 32, false},
+                             convolution_yxfb_yxio_b16_params{data_types::f32, 32, 3, 16, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f32, 32, 4, 24, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f32, 64, 4, 32, false},
+                             convolution_yxfb_yxio_b16_params{data_types::f32, 32, 8, 24, true},
+                             convolution_yxfb_yxio_b16_params{data_types::f32, 64, 8, 32, false}),
+                         convolution_yxfb_yxio_b16_accuracy::get_test_name);
+
+TEST(convolution_yxfb_yxio_b16, f32_ofm_not_multiple_of_ofm_per_work_item_is_rejected) {
+    auto& engine = get_test_engine();
+
+    const layout in_layout{ov::PartialShape{64, 8, 5, 5}, data_types::f32, format::bfyx};
+    auto weights = engine.allocate_memory({ov::PartialShape{4, 8, 3, 3}, data_types::f32, format::bfyx});
+
+    topology topology(input_layout("input", in_layout),
+                      data("weights", weights),
+                      reorder("input_yxfb", input_info("input"), format::yxfb, data_types::f32),
+                      convolution("conv", input_info("input_yxfb"), "weights", no_bias, 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    ov::intel_gpu::ImplementationDesc conv_impl = {format::yxfb, "convolution_gpu_yxfb_yxio_b16", impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+
+    ASSERT_ANY_THROW(network net(engine, topology, config));
+}
+
 using TestParamType_convolution_gpu = ::testing::tuple<int,   // 0 - Filter size
                                                        int,   // 1 - Input features
                                                        int,   // 2 - Stride
@@ -6916,6 +7239,8 @@ TEST_P(convolution_gpu_block_layout3D, bfzyx_bsv16_fsv16_fp32_fused_ops)
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{ "conv_bsv16_fsv16", "reorder_bfzyx" }));
+    ov::intel_gpu::ImplementationDesc conv_impl = {input_format, "", impl_types::ocl};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{ "conv_bsv16_fsv16", conv_impl }}));
     network network(engine, topology, config);
 
     network.set_input_data("input", input_mem);
@@ -10022,7 +10347,8 @@ using TestParamType_convolution_gpu_onednn = ::testing::tuple<  int,    // 0 - I
         std::string,    // 12 - Implementation name
         bool,           // 13 - With bias
         format,         // 14 - Expected convolution format
-        bool>;          // 15 - Is dynamic
+        bool,           // 15 - Is dynamic
+        data_types>;    // 16 - Input/weights data type
 
 struct convolution_gpu_onednn : public ::testing::TestWithParam<TestParamType_convolution_gpu_onednn> {
     static std::string PrintToStringParamName(
@@ -10042,7 +10368,8 @@ struct convolution_gpu_onednn : public ::testing::TestWithParam<TestParamType_co
                           std::to_string(testing::get<11>(param_info.param)) + "_with_bias_" +
                           std::to_string(testing::get<13>(param_info.param)) + "_conv_format_" +
                           std::to_string(testing::get<14>(param_info.param)) + "_is_dynamic_" +
-                          std::to_string(testing::get<15>(param_info.param));
+                          std::to_string(testing::get<15>(param_info.param)) + "_dt_" +
+                          ov::element::Type(testing::get<16>(param_info.param)).get_type_name();
 
         if (testing::get<12>(param_info.param) != "") {
             res += "_kernel_" + testing::get<12>(param_info.param);
@@ -10057,40 +10384,29 @@ INSTANTIATE_TEST_SUITE_P(conv_onednn_cases,
                         ::testing::Values(
                             // Input X size, Input Y size, Input Z size, Input features, Output features,
                             // Kernel size X, Kernel size Y, Kernel size Z, Groups number, Stride, Batch,
-                            // Input data format, Implementation name, WithBias, Expected Conv format, Is-dynamic
-                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", true, format::bs_fs_yx_bsv32_fsv16, false),
-                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", true, format::byxf, true),
-                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", false, format::bs_fs_yx_bsv32_fsv16, false),
-                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", false, format::byxf, true)
+                            // Input data format, Implementation name, WithBias, Expected Conv format, Is-dynamic, Data type
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", true, format::bs_fs_yx_bsv32_fsv16, false, data_types::f16),
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", true, format::byxf, true, data_types::f16),
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", false, format::bs_fs_yx_bsv32_fsv16, false, data_types::f16),
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", false, format::byxf, true, data_types::f16),
+                            // Cases for fp32
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", true, format::bs_fs_yx_bsv16_fsv16, false, data_types::f32),
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", true, format::bfyx, true, data_types::f32),
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", false, format::bs_fs_yx_bsv16_fsv16, false, data_types::f32),
+                            TestParamType_convolution_gpu_onednn(8, 8, 1, 32, 32, 3, 3, 1, 1, 1, 32, format::bfyx, "", false, format::bfyx, true, data_types::f32)
                         ),
                         convolution_gpu_onednn::PrintToStringParamName);
 
-
-TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
+template <typename T>
+void run_convolution_gpu_onednn_test(data_types data_type,
+                                     int input_x, int input_y, int input_f, int output_f,
+                                     int filter_x, int filter_y, int groups,
+                                     uint64_t stride, int batch_num,
+                                     format input_data_format, bool with_bias,
+                                     format expected_conv_format, bool is_dynamic,
+                                     float tolerance) {
     tests::random_generator rg(GET_SUITE_NAME);
     auto& engine = get_test_engine();
-    if (!engine.get_device_info().supports_immad)
-        return;
-
-    if (!engine.get_device_info().supports_fp16)
-    {
-        GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
-    }
-
-    const int input_x = testing::get<0>(GetParam()),
-              input_y = testing::get<1>(GetParam()),
-              input_f = testing::get<3>(GetParam()),
-              output_f = testing::get<4>(GetParam()),
-              filter_x = testing::get<5>(GetParam()),
-              filter_y = testing::get<6>(GetParam()),
-              groups = testing::get<8>(GetParam()),
-              batch_num = testing::get<10>(GetParam());
-    const uint64_t stride = testing::get<9>(GetParam());
-    auto input_data_format = testing::get<11>(GetParam());
-    auto impl_name = testing::get<12>(GetParam());
-    auto with_bias = testing::get<13>(GetParam());
-    auto expected_conv_format = testing::get<14>(GetParam());
-    auto is_dynamic = testing::get<15>(GetParam());
 
     ov::PartialShape target_pshape = {batch_num, input_f, input_x, input_y};
     ov::PartialShape input_pshape;
@@ -10103,28 +10419,28 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
     } else {
         input_pshape = target_pshape;
     }
-    layout in_layout{input_pshape, data_types::f16, format::bfyx};
+    layout in_layout{input_pshape, data_type, format::bfyx};
 
-    auto input_data = rg.generate_random_4d<ov::float16>(batch_num, input_f, input_y, input_x, -1, 1);
+    auto input_data = rg.generate_random_4d<T>(batch_num, input_f, input_y, input_x, -1, 1);
     auto input_data_bfyx = flatten_4d(format::bfyx, input_data);
-    auto input_mem = engine.allocate_memory({ target_pshape, data_types::f16, format::bfyx });
+    auto input_mem = engine.allocate_memory({ target_pshape, data_type, format::bfyx });
     set_values(input_mem, input_data_bfyx);
 
     auto weights_size = tensor(output_f, input_f, filter_y, filter_x, 1);
-    auto weights_data = rg.generate_random_4d<ov::float16>(output_f, input_f, filter_y, filter_x, -1, 1);
+    auto weights_data = rg.generate_random_4d<T>(output_f, input_f, filter_y, filter_x, -1, 1);
     auto weights_data_bfyx = flatten_4d(format::bfyx, weights_data);
-    auto weights_mem = engine.allocate_memory({ data_types::f16, format::bfyx, weights_size });
+    auto weights_mem = engine.allocate_memory({ data_type, format::bfyx, weights_size });
     set_values(weights_mem, weights_data_bfyx);
 
     // Will be used to store reference values calculated in branches depending on bias
-    auto expected_result = VVVVF<ov::float16>(batch_num, VVVF<ov::float16>(output_f));
+    auto expected_result = VVVVF<T>(batch_num, VVVF<T>(output_f));
     topology topology;
 
     // Calculate reference values
     if (with_bias) {
         auto biases_size = tensor(1, output_f, 1, 1);
-        auto biases_data = rg.generate_random_1d<ov::float16>(output_f, -1, 1);
-        auto biases_mem = engine.allocate_memory({ data_types::f16, format::bfyx, biases_size });
+        auto biases_data = rg.generate_random_1d<T>(output_f, -1, 1);
+        auto biases_mem = engine.allocate_memory({ data_type, format::bfyx, biases_size });
         set_values(biases_mem, biases_data);
 
         for (auto bi = 0; bi < batch_num; ++bi) {
@@ -10142,7 +10458,7 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
         topology.add(input_layout("input", in_layout),
                      data("weights_fsv", weights_mem),
                      data("bias", biases_mem),
-                     reorder("input_fsv", input_info("input"), input_data_format, data_types::f16));
+                     reorder("input_fsv", input_info("input"), input_data_format, data_type));
 
         auto conv_fsv = convolution("conv_fsv",
                                     input_info("input_fsv"),
@@ -10155,7 +10471,6 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
                                     { 0, 0 },
                                     false);
         conv_fsv.output_paddings = {padding({ 0, 0, 0, 0 }, 0.f)};
-
         topology.add(conv_fsv);
     } else {
         for (auto bi = 0; bi < batch_num; ++bi) {
@@ -10172,7 +10487,7 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
 
         topology.add(input_layout("input", in_layout),
                      data("weights_fsv", weights_mem),
-                     reorder("input_fsv", input_info("input"), input_data_format, data_types::f16));
+                     reorder("input_fsv", input_info("input"), input_data_format, data_type));
 
         auto conv_fsv = convolution("conv_fsv",
                                     input_info("input_fsv"),
@@ -10200,9 +10515,6 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
     ASSERT_EQ(outputs.size(), size_t(2));
     ASSERT_TRUE(outputs.find("conv_fsv") != outputs.end());
 
-    for (auto& p : network.get_primitives_info())
-        std::cerr << p.original_id << " " << p.kernel_id << std::endl;
-
     auto out_ptr = get_output_values_to_float<float>(network, outputs.find("reorder_bfyx")->second);
     auto output_memory = outputs.at("reorder_bfyx").get_memory();
     auto out_lay = output_memory->get_layout();
@@ -10220,7 +10532,7 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
                     auto offset = out_lay.get_linear_offset(coords);
                     auto val = out_ptr[offset];
                     auto val_ref = expected_result[bi][ofi][yi][xi];
-                    auto equal = are_equal(val_ref, val, 1);
+                    auto equal = are_equal(val_ref, val, tolerance);
                     if (!equal) {
                         std::cout << "Value at batch: " << bi << ", output_f: " << ofi
                                     << ", y: " << yi << ", x: " << xi << " = " << static_cast<float>(val) << std::endl;
@@ -10229,9 +10541,49 @@ TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
                     }
                     ASSERT_TRUE(equal);
                 }
-
-    out_lay = network.get_primitive("conv_fsv")->get_node_output_layout();
+    auto prim = network.get_primitive("conv_fsv");
+    ASSERT_TRUE(prim->get_impl()->is_onednn());
+    out_lay = prim->get_node_output_layout();
     ASSERT_EQ(out_lay.get_format(), expected_conv_format);
+}
+
+
+TEST_P(convolution_gpu_onednn, conv_onednn_cases) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "The test is skipped (device does not support immad)";
+
+    const int input_x = testing::get<0>(GetParam()),
+              input_y = testing::get<1>(GetParam()),
+              input_f = testing::get<3>(GetParam()),
+              output_f = testing::get<4>(GetParam()),
+              filter_x = testing::get<5>(GetParam()),
+              filter_y = testing::get<6>(GetParam()),
+              groups = testing::get<8>(GetParam()),
+              batch_num = testing::get<10>(GetParam());
+    const uint64_t stride = testing::get<9>(GetParam());
+    auto input_data_format = testing::get<11>(GetParam());
+    auto with_bias = testing::get<13>(GetParam());
+    auto expected_conv_format = testing::get<14>(GetParam());
+    auto is_dynamic = testing::get<15>(GetParam());
+    auto data_type = testing::get<16>(GetParam());
+
+    if (data_type == data_types::f16) {
+        if (!engine.get_device_info().supports_fp16) {
+            GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
+        }
+        run_convolution_gpu_onednn_test<ov::float16>(data_type, input_x, input_y, input_f, output_f,
+                                                     filter_x, filter_y, groups, stride, batch_num,
+                                                     input_data_format, with_bias, expected_conv_format,
+                                                     is_dynamic, /* tolerance */ 1.f);
+    } else if (data_type == data_types::f32) {
+        run_convolution_gpu_onednn_test<float>(data_type, input_x, input_y, input_f, output_f,
+                                               filter_x, filter_y, groups, stride, batch_num,
+                                               input_data_format, with_bias, expected_conv_format,
+                                               is_dynamic, /* tolerance */ 1e-2f);
+    } else {
+        GTEST_FAIL() << "Test does not support " << data_type;
+    }
 }
 
 TEST(convolution_gpu_onednn, padding_for_cldnn_kernel_after_onednn) {
@@ -10532,6 +10884,65 @@ TEST(convolution_gpu_onednn, spatial_1d_dynamic) {
 
     for (size_t i = 0; i < output_memory_ref->count(); i++) {
         ASSERT_EQ(output_ptr_ref.data()[i] , output_ptr_test_dynamic.data()[i]);
+    }
+}
+
+TEST(convolution_gpu_onednn, spatial_1d_depthwise_fused_eltwise_blocked_input) {
+    // Depthwise 1D conv on oneDNN with a planar output and a fused eltwise whose other input is blocked
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        return;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t channels = 32;
+    const int64_t in_len = 10;
+    const int64_t kernel = 3;
+    const int64_t out_len = in_len - kernel + 1;
+    layout in_layout{ ov::PartialShape{1, channels, in_len}, data_types::f16, format::bfyx };
+    layout weights_layout{ ov::PartialShape{channels, 1, 1, kernel}, data_types::f16, format::bfyx };
+    layout mul_layout{ ov::PartialShape{1, channels, out_len}, data_types::f16, format::b_fs_yx_fsv16 };
+    auto input_data = rg.generate_random_1d<ov::float16>(in_layout.count(), -1, 1);
+    auto weights_data = rg.generate_random_1d<ov::float16>(weights_layout.count(), -1, 1);
+    auto mul_data = rg.generate_random_1d<ov::float16>(mul_layout.count(), -1, 1);
+    auto input_mem = engine.allocate_memory(in_layout);
+    auto weights_mem = engine.allocate_memory(weights_layout);
+    auto mul_mem = engine.allocate_memory(mul_layout);
+    set_values(input_mem, input_data);
+    set_values(weights_mem, weights_data);
+    set_values(mul_mem, mul_data);
+
+    topology t(input_layout("input", in_layout),
+               input_layout("mul_in", mul_layout),
+               data("weights", weights_mem),
+               convolution("conv", input_info("input"), "weights", no_bias, static_cast<uint32_t>(channels),
+                           ov::Strides{1}, ov::Strides{1}, ov::CoordinateDiff{0}, ov::CoordinateDiff{0}, true),
+               eltwise("mul", input_info("conv"), input_info("mul_in"), eltwise_mode::prod),
+               reorder("reorder", input_info("mul"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    ov::intel_gpu::ImplementationDesc conv_impl = { format::bfyx, "", impl_types::onednn };
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ { "conv", conv_impl } }));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network network(engine, t, config);
+    network.set_input_data("input", input_mem);
+    network.set_input_data("mul_in", mul_mem);
+    auto outputs = network.execute();
+    auto output_memory = outputs.at("reorder").get_memory();
+    ASSERT_EQ(output_memory->get_layout().get_partial_shape(), ov::PartialShape({1, channels, out_len}));
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_memory, get_test_stream());
+
+    // mul_in is b_fs_yx_fsv16: 16 channels innermost, then the spatial axis, then the channel blocks
+    for (int64_t c = 0; c < channels; ++c) {
+        for (int64_t x = 0; x < out_len; ++x) {
+            float acc = 0.f;
+            for (int64_t k = 0; k < kernel; ++k) {
+                acc += static_cast<float>(input_data[c * in_len + x + k]) * static_cast<float>(weights_data[c * kernel + k]);
+            }
+            const float mul = static_cast<float>(mul_data[(c / 16) * out_len * 16 + x * 16 + c % 16]);
+            ASSERT_NEAR(acc * mul, output_ptr[c * out_len + x], 1e-2f) << "c = " << c << ", x = " << x;
+        }
     }
 }
 
@@ -13707,4 +14118,90 @@ TEST(convolution_1d_small_ic_gemm_gate, rejects_input_features_above_max) {
     // kernel_selector throws when the forced kernel rejects the params.
     ASSERT_ANY_THROW(run_conv_1d(c, c.dt, "convolution_gpu_1d_small_ic_gemm"))
         << "kernel accepted IC = " << c.in_features;
+}
+
+namespace {
+// Two dynamic oneDNN convolutions with equal shapes: the second one reuses the impl created for the first one
+void test_onednn_conv_dynamic_azp_impl_reuse(bool per_channel0, bool per_channel1, bool set_per_tensor_flag = true) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    const int64_t ic = 16, oc = 16, h = 6, w = 6, k = 3, oh = h - k + 1, ow = w - k + 1;
+    tests::random_generator rg(GET_SUITE_NAME);
+    std::vector<uint8_t> input_data(ic * h * w);
+    for (auto& v : input_data)
+        v = static_cast<uint8_t>(rg.generate_random_val<int>(0, 40, 1));
+
+    std::array<std::vector<int>, 2> wv, zp;
+    for (size_t i = 0; i < 2; ++i) {
+        wv[i].resize(oc * ic * k * k);
+        for (auto& v : wv[i])
+            v = rg.generate_random_val<int>(-10, 10, 1);
+        zp[i].resize(ic);
+        for (int64_t c = 0; c < ic; ++c)
+            zp[i][c] = (i == 0 ? per_channel0 : per_channel1) ? static_cast<int>(3 + 7 * i + c) : static_cast<int>(3 + 14 * i);
+    }
+
+    auto input_mem = engine.allocate_memory({ov::PartialShape{1, ic, h, w}, data_types::u8, format::bfyx});
+    set_values(input_mem, input_data);
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, ic, -1, -1}, data_types::u8, format::bfyx}));
+    for (size_t i = 0; i < 2; ++i) {
+        const auto idx = std::to_string(i);
+        auto weights_mem = engine.allocate_memory({ov::PartialShape{oc, ic, k, k}, data_types::i8, format::bfyx});
+        set_values(weights_mem, std::vector<int8_t>(wv[i].begin(), wv[i].end()));
+        auto azp_mem = engine.allocate_memory({ov::PartialShape{1, ic, 1, 1}, data_types::u8, format::bfyx});
+        set_values(azp_mem, std::vector<uint8_t>(zp[i].begin(), zp[i].end()));
+        topology.add(data("weights" + idx, weights_mem), data("azp" + idx, azp_mem));
+        auto conv_prim =
+            convolution("conv" + idx, input_info("input"), "weights" + idx, "", "", "azp" + idx, "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false, data_types::f32);
+        // Set by the plugin (ops/convolution.cpp) when the OV Constant is converted to the primitive
+        if (set_per_tensor_flag)
+            conv_prim.activations_zero_point_per_tensor = !(i == 0 ? per_channel0 : per_channel1);
+        topology.add(conv_prim);
+        topology.add(reorder("out" + idx, input_info("conv" + idx), format::bfyx, data_types::f32));
+    }
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    for (size_t i = 0; i < 2; ++i) {
+        mem_lock<float, mem_lock_type::read> out(outputs.at("out" + std::to_string(i)).get_memory(), get_test_stream());
+        ASSERT_EQ(out.size(), static_cast<size_t>(oc * oh * ow));
+        for (int64_t o = 0; o < oc; ++o)
+            for (int64_t y = 0; y < oh; ++y)
+                for (int64_t x = 0; x < ow; ++x) {
+                    int32_t acc = 0;
+                    for (int64_t c = 0; c < ic; ++c)
+                        for (int64_t ky = 0; ky < k; ++ky)
+                            for (int64_t kx = 0; kx < k; ++kx)
+                                acc += (static_cast<int32_t>(input_data[(c * h + y + ky) * w + x + kx]) - zp[i][c]) *
+                                       wv[i][((o * ic + c) * k + ky) * k + kx];
+                    ASSERT_EQ(static_cast<float>(acc), out[(o * oh + y) * ow + x]) << "conv" << i << " o=" << o << " y=" << y << " x=" << x;
+                }
+    }
+}
+}  // namespace
+
+TEST(convolution_onednn_dynamic_azp, impl_reuse_per_tensor) {
+    test_onednn_conv_dynamic_azp_impl_reuse(false, false);
+}
+TEST(convolution_onednn_dynamic_azp, impl_reuse_per_channel) {
+    test_onednn_conv_dynamic_azp_impl_reuse(true, true);
+}
+// Same shapes, different zero-point kinds: the impl must not be shared between a per-tensor and a per-channel conv.
+// conv1 is executed before conv0 and creates the impl that conv0 reuses
+TEST(convolution_onednn_dynamic_azp, impl_reuse_mixed_conv0_tensor_conv1_channel) {
+    test_onednn_conv_dynamic_azp_impl_reuse(false, true);
+}
+TEST(convolution_onednn_dynamic_azp, impl_reuse_mixed_conv0_channel_conv1_tensor) {
+    test_onednn_conv_dynamic_azp_impl_reuse(true, false);
+}
+// The per-tensor flag is not set (e.g. the zero-point is not a Constant): uniform data must not make the impl per-tensor
+TEST(convolution_onednn_dynamic_azp, impl_reuse_no_flag_conv0_channel_conv1_uniform) {
+    test_onednn_conv_dynamic_azp_impl_reuse(true, false, false);
 }
