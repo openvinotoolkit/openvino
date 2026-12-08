@@ -241,3 +241,73 @@ TEST(attributes, constant_op_from_shared_buffer_range) {
     EXPECT_EQ(g_data, (vector<int32_t>{5, 4, 3, 2, 1, 0}));
     EXPECT_EQ(k->get_data_ptr(), buffer->data() + range_offset);
 }
+
+namespace {
+// Neither an AlignedBuffer nor a MappedMemory, so the Constant exposes it to the visitors as a view.
+class ViewBuffer final : public ov::util::IMutableBuffer {
+public:
+    explicit ViewBuffer(std::vector<float> values) : m_values{std::move(values)} {}
+
+    const std::byte* data() const noexcept override {
+        return reinterpret_cast<const std::byte*>(m_values.data());
+    }
+    std::byte* data() noexcept override {
+        return reinterpret_cast<std::byte*>(m_values.data());
+    }
+    size_t size() const noexcept override {
+        return m_values.size() * sizeof(float);
+    }
+    const ov::util::MemoryProperties& get_properties() const noexcept override {
+        return m_properties;
+    }
+    void hint_evict() noexcept override {}
+    ov::util::PrefetchToken hint_prefetch() noexcept override {
+        return {};
+    }
+
+private:
+    std::vector<float> m_values;
+    ov::util::MemoryProperties m_properties;
+};
+
+// Replaces the value attribute with the given buffer.
+class SetValueVisitor final : public ov::AttributeVisitor {
+public:
+    explicit SetValueVisitor(std::shared_ptr<ov::AlignedBuffer> value) : m_value{std::move(value)} {}
+
+    void on_adapter(const std::string&, ov::ValueAccessor<void>& adapter) override {
+        if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+            a->set(m_value);
+        }
+    }
+
+private:
+    std::shared_ptr<ov::AlignedBuffer> m_value;
+};
+}  // namespace
+
+TEST(attributes, constant_op_visitor_keeps_non_aligned_buffer_storage) {
+    const vector<float> data{1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    auto view = make_shared<ViewBuffer>(vector<float>(data.size(), 0.f));
+    auto k = make_shared<op::v0::Constant>(element::f32, Shape{2, 3}, view);
+    NodeBuilder builder(make_shared<op::v0::Constant>(element::f32, Shape{2, 3}, data));
+
+    k->visit_attributes(builder);
+
+    EXPECT_EQ(k->get_data_ptr(), view->data());
+    EXPECT_EQ(k->get_vector<float>(), data);
+}
+
+TEST(attributes, constant_op_visitor_replaces_non_aligned_buffer_storage) {
+    auto view = make_shared<ViewBuffer>(vector<float>{1.f, 2.f, 3.f, 4.f, 5.f, 6.f});
+    auto k = make_shared<op::v0::Constant>(element::f32, Shape{2, 3}, view);
+    const vector<float> replacement_data{6.f, 5.f, 4.f, 3.f, 2.f, 1.f};
+    auto replacement = make_shared<ov::AlignedBuffer>(replacement_data.size() * sizeof(float));
+    std::memcpy(replacement->data(), replacement_data.data(), replacement->size());
+    SetValueVisitor visitor{replacement};
+
+    k->visit_attributes(visitor);
+
+    EXPECT_EQ(k->get_data_ptr(), replacement->data());
+    EXPECT_EQ(k->get_vector<float>(), replacement_data);
+}
