@@ -44,7 +44,19 @@ using namespace ov::opset10;
 
 namespace v0 = ov::op::v0;
 
-TEST_F(TransformationTestsF, KeepCumulativeTrigPhaseInFP32) {
+class CumulativeTrigPhaseTest : public TransformationTestsF {
+protected:
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        for (const auto& node : expected_unmarked) {
+            EXPECT_FALSE(is_conversion_disabled(node, element::f32, element::f16)) << node->get_friendly_name();
+        }
+    }
+
+    NodeVector expected_unmarked;
+};
+
+TEST_F(CumulativeTrigPhaseTest, KeepCumulativeTrigPhaseInFP32) {
     const auto input = std::make_shared<Parameter>(element::f32, PartialShape{1, -1, 2});
     const auto axis = Constant::create(element::i64, Shape{}, {1});
     const auto accumulated = std::make_shared<CumSum>(input, axis);
@@ -60,16 +72,23 @@ TEST_F(TransformationTestsF, KeepCumulativeTrigPhaseInFP32) {
     const auto resized = std::make_shared<op::v11::Interpolate>(transposed, sizes, axes, attrs);
     const auto sin = std::make_shared<Sin>(resized);
     const auto cos = std::make_shared<Cos>(resized);
+    const auto output_scale = Constant::create(element::f32, Shape{}, {0.5f});
+    const auto scaled_sin = std::make_shared<Multiply>(sin, output_scale);
     const auto unrelated_scale = Constant::create(element::f32, Shape{}, {2.0f});
     const auto unrelated_phase = std::make_shared<Multiply>(input, unrelated_scale);
     const auto unrelated_sin = std::make_shared<Sin>(unrelated_phase);
-    model = std::make_shared<Model>(OutputVector{sin, cos, unrelated_sin}, ParameterVector{input});
-
-    model_ref = model;
+    model_ref = std::make_shared<Model>(OutputVector{scaled_sin, cos, unrelated_sin}, ParameterVector{input});
     model = model_ref->clone();
+    const auto actual_scaled_sin = model->get_results().at(0)->get_input_node_shared_ptr(0);
+    const auto actual_unrelated_sin = model->get_results().at(2)->get_input_node_shared_ptr(0);
+    expected_unmarked = {actual_scaled_sin,
+                         actual_scaled_sin->get_input_node_shared_ptr(1),
+                         actual_unrelated_sin->get_input_node_shared_ptr(0),
+                         actual_unrelated_sin};
     for (const auto& node : NodeVector{accumulated, scale, phase, transposed, resized, sin, cos}) {
-        disable_conversion(node, element::f16);
+        disable_conversion(node, element::f32, element::f16);
     }
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
     manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
 }
 

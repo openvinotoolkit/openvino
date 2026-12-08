@@ -329,6 +329,12 @@ public:
             return is_type<v0::Constant>(node) ||
                    (is_type<v0::Convert>(node) && is_type<v0::Constant>(node->get_input_node_ptr(0)));
         };
+        const auto add_scale_to_path = [](NodeVector& path, const Output<Node>& scale) {
+            path.push_back(scale.get_node_shared_ptr());
+            if (is_type<v0::Convert>(scale.get_node()) && scale.get_node()->get_input_element_type(0) == element::f32) {
+                path.push_back(scale.get_node()->get_input_node_shared_ptr(0));
+            }
+        };
 
         for (const auto& trig : model->get_ordered_ops()) {
             if (!is_type_any_of<v0::Sin, v0::Cos>(trig) || trig->get_output_element_type(0) != element::f32) {
@@ -341,17 +347,19 @@ public:
                 const auto& node = input.get_node_shared_ptr();
                 path.push_back(node);
                 if (is_type<v0::CumSum>(node)) {
-                    // Accumulated phases may exceed the finite FP16 range before sin/cos bounds them.
+                    // Use an FP32-specific mark so the phase is protected without seeding generic propagation.
                     for (const auto& phase_node : path) {
-                        disable_conversion(phase_node, element::f16);
+                        disable_conversion(phase_node, element::f32, element::f16);
                     }
                     break;
                 }
                 if (is_type_any_of<v0::Interpolate, op::util::InterpolateBase, v1::Transpose, v1::Reshape>(node)) {
                     input = node->input_value(0);
                 } else if (is_type<v1::Multiply>(node) && is_scale(node->input_value(1))) {
+                    add_scale_to_path(path, node->input_value(1));
                     input = node->input_value(0);
                 } else if (is_type<v1::Multiply>(node) && is_scale(node->input_value(0))) {
+                    add_scale_to_path(path, node->input_value(0));
                     input = node->input_value(1);
                 } else {
                     break;
@@ -522,10 +530,10 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
     // both Up and Down propagations are needed.
     // Why both of them are needed is explained in comments in passes declarations.
     REGISTER_PASS(manager, PropagateDownMarkToKeepInMixedPrecision)
-    REGISTER_PASS(manager, MarkCumulativeTrig)
 
     auto propagate_up = manager.register_pass<BackwardGraphRewrite>();
     ADD_MATCHER(propagate_up, PropagateUpMarkToKeepInMixedPrecision)
+    REGISTER_PASS(manager, MarkCumulativeTrig)
 
     // Mark nodes in ShapeOf subgraphs to keep in FP32
     REGISTER_PASS(manager, MarkPrecisionSensitiveShapeOfSubgraphs)
