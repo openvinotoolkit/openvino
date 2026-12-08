@@ -1,7 +1,7 @@
 {
   "models": {
     "embeds/language": {
-      "graph_sha256": "a2976700308e1dbd70732b8e9e0681adae2d4b069c2949c8cdc062effd9f40e2",
+      "graph_sha256": "829cbdbefe6f83805e2c0636c298faa87a5bbd32276ed58f634b84bc511de62d",
       "ops": [
         ["Add","opset1",209],
         ["Assign","opset6",64],
@@ -43,7 +43,7 @@
       ],
       "projections": [
         ["MatMul","3","f32","ggml:12/group:32/weight:u32",64],
-        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","3","f32","ggml:14/group:4096/weight:i8",1],
         ["MatMul","4","f32","ggml:12/group:32/weight:u32",67],
         ["MatMul","4","f32","ggml:13/group:32/weight:i8",48],
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",21],
@@ -81,7 +81,7 @@
       }
     },
     "ids/language": {
-      "graph_sha256": "cf8af03b865d8687a2380658b7e9554e9aa6f56887438005efc9d8c178918aea",
+      "graph_sha256": "08937c9eec8d6712e8220dc552077bc9104307786f7ed896bb5ee5887f933fa2",
       "ops": [
         ["Add","opset1",210],
         ["Assign","opset6",64],
@@ -123,7 +123,7 @@
       ],
       "projections": [
         ["MatMul","3","f32","ggml:12/group:32/weight:u32",64],
-        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","3","f32","ggml:14/group:4096/weight:i8",1],
         ["MatMul","4","f32","ggml:12/group:32/weight:u32",67],
         ["MatMul","4","f32","ggml:13/group:32/weight:i8",48],
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",21],
