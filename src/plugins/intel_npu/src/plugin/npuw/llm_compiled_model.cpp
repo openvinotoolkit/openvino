@@ -902,9 +902,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     // Sharing is detected on the whole model, before the LM head is cut off. The Sub128 shifts are
     // inserted later, when the stage configs are known.
-    bool shared_vocab = false;
+    bool embedding_shares_lm_head_vocab = false;
     if (m_cfg.get<::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED>()) {
-        ov::npuw::DetectVocabSharing(shared_vocab).run_on_model(kvcache_model);
+        ov::npuw::DetectVocabSharing(embedding_shares_lm_head_vocab).run_on_model(kvcache_model);
     }
 
     auto use_text_embed_key = pop_option(other_props, std::string("NPUW_TEXT_EMBED"));
@@ -1639,9 +1639,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     const bool lm_head_wai = lm_head_model && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>() &&
                              vocab_is_closure(lm_head_config) &&
                              (lm_head_wai_by_user || lm_head_supports_asym_wai(plugin, npudesc, lm_head_config));
-    const bool share_vocab =
-        lm_head_wai && shared_vocab && vocab_is_closure(prefill_config) && vocab_is_closure(generate_config);
-    if (shared_vocab && !share_vocab) {
+    // The embedding Gather in the prefill and generate models is shifted only if it reads the LM head vocabulary.
+    const bool shift_embeddings = lm_head_wai && embedding_shares_lm_head_vocab && vocab_is_closure(prefill_config) &&
+                                  vocab_is_closure(generate_config);
+    if (embedding_shares_lm_head_vocab && !shift_embeddings) {
         LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs the LM head weights-as-inputs, and NPUW_FOLD, "
                  "NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in every stage.");
         m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
@@ -1652,7 +1653,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         ov::npuw::InsertVocabSub128(lm_head_vocabs, [](const ov::npuw::Vocab& vocab) {
             return !ov::npuw::has_f16_subnormal_scale(vocab);
         }).run_on_model(lm_head_model);
-        if (share_vocab) {
+        if (shift_embeddings) {
             // InsertEmbeddingSub128 shifts only a Gather that reads one of the shifted LM head vocabularies.
             for (const auto& embedding_model : generate_model_variants) {
                 ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(embedding_model);
