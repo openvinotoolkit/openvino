@@ -136,13 +136,21 @@ KERNEL(gather_gguf)(
     const uint row = gid / (uint)BLOCKS_PER_ROW;
     const uint b = gid - row * (uint)BLOCKS_PER_ROW;
 
-    const uint token = (uint)token_indices[row];
+    long token = (long)token_indices[row];
+    const long vocab_size = (long)VOCAB_SIZE;
+    if (token < 0)
+        token += vocab_size;
+    const uint out_base = row * (uint)HIDDEN_SIZE + b * (uint)GGUF_BLOCK_ELEM;
+    if (token < 0 || token >= vocab_size) {
+        for (uint e = 0; e < (uint)GGUF_BLOCK_ELEM; ++e)
+            output[out_base + e] = 0;
+        return;
+    }
     const __global uchar* blk = weight + (ulong)token * (ulong)ROW_BYTES + (ulong)b * (ulong)GGUF_BLOCK_BYTES;
 
     half vals[GGUF_BLOCK_ELEM];
     FUNC_CALL(gguf_decode_block)(blk, vals);
 
-    const uint out_base = row * (uint)HIDDEN_SIZE + b * (uint)GGUF_BLOCK_ELEM;
     for (uint e = 0; e < (uint)GGUF_BLOCK_ELEM; ++e) {
         output[out_base + e] = vals[e];
     }

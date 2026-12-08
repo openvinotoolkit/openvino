@@ -211,7 +211,9 @@ TEST(fully_connected_gpu, gguf_gpu_shuffle_shared_gather_export) {
             input, weight, bias, scale, ov::element::f32));
         parameters.push_back(input);
     }
-    const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{2});
+    const std::vector<int32_t> token_ids{0, 31, -1, -32, -33, 32};
+    const std::vector<float> expected_rows{1.f, 32.f, 32.f, 1.f, 0.f, 0.f};
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{token_ids.size()});
     const auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
     outputs.push_back(std::make_shared<ov::op::internal::GatherCompressed>(weight, indices, axis, 0, scale));
     parameters.push_back(indices);
@@ -224,9 +226,8 @@ TEST(fully_connected_gpu, gguf_gpu_shuffle_shared_gather_export) {
     auto imported = core.import_model(binary, "GPU", ov::hint::inference_precision(ov::element::f32));
     for (auto execution : {compiled, imported}) {
         auto request = execution.create_infer_request();
-        ov::Tensor selected(ov::element::i32, {2});
-        selected.data<int32_t>()[0] = 0;
-        selected.data<int32_t>()[1] = 31;
+        ov::Tensor selected(ov::element::i32, {token_ids.size()});
+        std::copy(token_ids.begin(), token_ids.end(), selected.data<int32_t>());
         request.set_input_tensor(2, selected);
         for (const size_t rows : {size_t{1}, size_t{33}, size_t{1}}) {
             for (size_t input = 0; input < 2; ++input) {
@@ -243,9 +244,11 @@ TEST(fully_connected_gpu, gguf_gpu_shuffle_shared_gather_export) {
                                     256.f * (channel + 1) * (output + 1), 0.1f);
             }
             const auto gathered = request.get_output_tensor(2);
-            for (size_t column = 0; column < 256; ++column) {
-                EXPECT_EQ(gathered.data<const float>()[column], 1.f);
-                EXPECT_EQ(gathered.data<const float>()[256 + column], 32.f);
+            ASSERT_EQ(gathered.get_shape(), (ov::Shape{token_ids.size(), 256}));
+            for (size_t row = 0; row < expected_rows.size(); ++row) {
+                for (size_t column = 0; column < 256; ++column) {
+                    EXPECT_EQ(gathered.data<const float>()[row * 256 + column], expected_rows[row]);
+                }
             }
         }
     }
