@@ -43,7 +43,7 @@ CompiledModelPropertyManager::CompiledModelPropertyManager(const Config& config,
                                                            const ov::AnyMap& properties,
                                                            const std::shared_ptr<IDevice>& device,
                                                            const std::shared_ptr<IGraph>& graph,
-                                                           const HSMSectionsRegistry& hsmSectionsRegistry,
+                                                           HSMSectionsRegistry& hsmSectionsRegistry,
                                                            Logger& logger)
     : _config(config),
       _device(device),

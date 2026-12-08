@@ -27,7 +27,7 @@ public:
                                  const ov::AnyMap& properties,
                                  const std::shared_ptr<IDevice>& device,
                                  const std::shared_ptr<IGraph>& graph,
-                                 const HSMSectionsRegistry& hsmSectionsRegistry,
+                                 HSMSectionsRegistry& hsmSectionsRegistry,
                                  Logger& logger);
 
     void setProperty(const ov::AnyMap& properties);

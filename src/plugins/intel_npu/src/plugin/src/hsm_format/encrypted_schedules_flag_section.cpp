@@ -4,8 +4,6 @@
 
 #include "hsm_format/encrypted_schedules_flag_section.hpp"
 
-#include <inttypes.h>
-
 namespace {
 
 constexpr uint8_t FLAG_TRUE_VALUE = 1;

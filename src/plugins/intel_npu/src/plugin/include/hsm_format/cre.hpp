@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <unordered_set>
-
 #include "hsm_format/cre_token.hpp"
 #include "hsm_format/isection_type_evaluator.hpp"
 #include "hsm_format/section_id.hpp"

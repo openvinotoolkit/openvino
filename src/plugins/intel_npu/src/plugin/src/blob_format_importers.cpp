@@ -25,7 +25,6 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/allocator.hpp"
-#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/util/variant_visitor.hpp"
 
 namespace {

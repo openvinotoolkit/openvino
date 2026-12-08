@@ -6,11 +6,9 @@
 
 #include <cinttypes>
 #include <memory>
-#include <queue>
 #include <unordered_map>
 
 #include "hsm_format/isection.hpp"
-#include "hsm_format/runtime_requirements.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 
 namespace intel_npu {

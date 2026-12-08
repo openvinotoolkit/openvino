@@ -4,6 +4,8 @@
 
 #include "hsm_format/hsm_sections_registry.hpp"
 
+#include "hsm_format/runtime_requirements.hpp"
+
 namespace {
 
 constexpr uint16_t FIRST_AVAILABLE_SECTION_ID = 0;
