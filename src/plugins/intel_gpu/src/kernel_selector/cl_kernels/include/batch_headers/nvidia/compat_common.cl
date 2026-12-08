@@ -38,6 +38,6 @@
 // work-group count above CUDA's 65535 along y or z makes sycl_ptx_kernel.cpp move that dimension to x, it renames
 // %ctaid / %nctaid in the PTX, which the built-ins follow. OpenVINO always launches with a zero global offset. NVVM forms
 // get_global_size() and get_global_linear_id() in 32 bits, so they are wrong for a dimension of 2^31 work-items or
-// more.
+// more; sycl_ptx_kernel.cpp refuses such launches.
 
 #endif // __NV_CL_C_VERSION

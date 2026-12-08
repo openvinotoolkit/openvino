@@ -624,6 +624,13 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
     for (size_t d = 0; d < 3; ++d) {
         global_extent[d] = d < gws.size() ? gws[d] : 1;
         block_extent[d] = (d < lws.size() && lws[d] > 0) ? lws[d] : 1;
+        // NVVM forms get_global_size() and get_global_linear_id() in 32 bits (see nvidia/compat_common.cl), so a kernel
+        // using them would see a wrapped value for a dimension of 2^31 work-items or more. Which kernels use them cannot
+        // be told from the patched PTX, so every such launch is refused rather than left to compute wrong results.
+        if (global_extent[d] >= (uint64_t{1} << 31)) {
+            OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its global size ", global_extent[d],
+                           " in dimension ", d, " exceeds the NVIDIA OpenCL work-item built-ins' supported range");
+        }
     }
     if (lws.empty()) {
         default_local_size(global_extent, block_extent);
