@@ -67,7 +67,7 @@ public:
  *    MOE alive and compute the experts twice, or would receive the shared expert contribution);
  *  - the routed experts are SwiGLU, which the kernels also apply to the shared expert, without a shared expert;
  *  - each shared GEMM has the shape, group size, weight / scale types and zero point form of the routed GEMM;
- *  - the shared expert is scaled by the sigmoid gate, which the kernels always apply.
+ *  - the shared expert is scaled by the sigmoid gate, one value per token, which the kernels always apply.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {
 public:

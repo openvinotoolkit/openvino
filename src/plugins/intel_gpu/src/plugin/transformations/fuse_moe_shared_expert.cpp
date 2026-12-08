@@ -170,8 +170,10 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     auto shared_mul_m = wrap_type<ov::op::v1::Multiply>({shared_swish_m, shared_up_m});
     auto shared_down_m = wrap_type<ov::op::v0::MatMul>({shared_mul_m, shared_down_block}, {{"transpose_a", false}, {"transpose_b", true}});
     // The kernels always scale the shared expert by this gate, so it is required.
+    // One gate value per token: [..., H] x [H, 1], or [1, H] with transpose_b (the weight shape implies transpose_b).
     auto gate_gate_wei_m = any_input(shape_matches("H, 1") || shape_matches("1, H"));
-    auto gate_sigmoid_m = wrap_type<ov::op::v0::Sigmoid>({wrap_type<ov::op::v0::MatMul>({shared_input_m, gate_gate_wei_m})});
+    auto gate_gate_m = wrap_type<ov::op::v0::MatMul>({shared_input_m, gate_gate_wei_m}, {{"transpose_a", false}});
+    auto gate_sigmoid_m = wrap_type<ov::op::v0::Sigmoid>({gate_gate_m});
     auto shared_gated_m = wrap_type<ov::op::v1::Multiply>({gate_sigmoid_m, shared_down_m});
     auto shared_reshaped_m = optional<ov::op::v1::Reshape>({shared_gated_m, any_input()});
     auto root = wrap_type<ov::op::v1::Add>({moe_reshaped_m, shared_reshaped_m});
@@ -228,15 +230,19 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             ov::NodeVector result_nodes;
             const auto [weights, scale, zp] =
                 ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, false, false, true, true, result_nodes);
+            // The kernels run the shared GEMM with the routed GEMM's group size, element types and zero point form.
             const auto& w_shape = weights->get_output_shape(0);
             const auto& s_shape = scale->get_output_shape(0);
+            const bool same_layout = w_shape.size() == 3 && w_shape[0] == shared.out_features && w_shape[1] * w_shape[2] == shared.in_features &&
+                                     w_shape[2] == config.group_size && s_shape == ov::Shape{w_shape[0], w_shape[1], 1};
+            const bool same_types = weights->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx) &&
+                                    scale->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx + 1);
+            // A symmetric GEMM has a dynamic-typed placeholder instead of the zero point.
+            const auto& routed_zp_type = moe->get_input_element_type(shared.routed_idx + 2);
             const bool has_zp = zp->get_output_element_type(0) != ov::element::dynamic;
-            const bool routed_has_zp = moe->get_input_element_type(shared.routed_idx + 2) != ov::element::dynamic;
-            if (w_shape.size() != 3 || s_shape != ov::Shape{w_shape[0], w_shape[1], 1} || w_shape[0] != shared.out_features ||
-                w_shape[1] * w_shape[2] != shared.in_features || w_shape[2] != config.group_size ||
-                weights->get_output_element_type(0) != moe->get_input_element_type(shared.routed_idx) ||
-                scale->get_output_element_type(0) != moe->get_input_element_type(shared.routed_idx + 1) || has_zp != routed_has_zp ||
-                (has_zp && (zp->get_output_shape(0) != s_shape || zp->get_output_element_type(0) != moe->get_input_element_type(shared.routed_idx + 2)))) {
+            const bool same_zp = has_zp == (routed_zp_type != ov::element::dynamic) &&
+                                 (!has_zp || (zp->get_output_shape(0) == s_shape && zp->get_output_element_type(0) == routed_zp_type));
+            if (!same_layout || !same_types || !same_zp) {
                 return false;
             }
             new_inputs.push_back(view(weights, w_shape));

@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "plugin/transformations/fuse_moe_shared_expert.hpp"
+
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <string>
+#include <utility>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
@@ -16,7 +23,6 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "ov_ops/moe_compressed.hpp"
-#include "plugin/transformations/fuse_moe_shared_expert.hpp"
 
 using namespace testing;
 using namespace ov::intel_gpu;
@@ -329,37 +335,41 @@ TEST_F(TransformationTestsF, FuseMOESharedExpertSymmetricWithGating) {
 }
 
 // Compressed MOE tests use small shapes: 8 tokens, hidden 512, group size 128, 4 experts, top-2.
+// Compression of one GEMM: symmetric weights have no zero point.
+struct GemmCompression {
+    ov::element::Type type = element::u4;
+    bool zp = true;
+    size_t group_size = 128;
+};
+using ExpertCompression = std::array<GemmCompression, 3>;  // gate, up, down
+
+static const ExpertCompression symmetric{GemmCompression{element::i4, false}, GemmCompression{element::i4, false}, GemmCompression{element::i4, false}};
+
 struct SharedExpertConfig {
     size_t inter = 256;
-    bool sym = false;              // no zero points
-    bool sym_down = false;         // no zero points in the down projection only
+    ExpertCompression routed{};
+    ExpertCompression shared{};
     bool gated = true;             // sigmoid(dot(x, gate_gate)) * down
-    bool quantized_gate = true;    // gate_gate is a compressed weight, otherwise an f32 constant
+    bool quantized_gate = true;    // gate_gate is a compressed weight like the shared gate, otherwise an f32 constant
     bool gate_transpose_b = true;  // MatMul of the shared gate projection
-
-    // gemm: 0 gate, 1 up, 2 down
-    bool is_sym(size_t gemm) const {
-        return sym || (gemm == 2 && sym_down);
-    }
 };
 
-static ov::element::Type weight_type(bool sym) {
-    return sym ? element::i4 : element::u4;
-}
-
-static ov::Output<ov::Node> make_chain(bool sym, const ov::Shape& wei_shape, const ov::Shape& scale_shape, const ov::Shape& reshape_target) {
-    if (sym) {
-        return create_sym_decompression_chain(weight_type(sym), wei_shape, scale_shape, reshape_target, 2.0F, 0.02F);
+// [n, k] weight as a decompression chain of 2 * 0.02, minus the zero point 1 if any.
+static ov::Output<ov::Node> make_chain(const GemmCompression& c, size_t n, size_t k) {
+    const ov::Shape wei_shape{n, k / c.group_size, c.group_size};
+    const ov::Shape scale_shape{n, k / c.group_size, 1};
+    if (!c.zp) {
+        return create_sym_decompression_chain(c.type, wei_shape, scale_shape, {n, k}, 2.0F, 0.02F);
     }
-    return create_decompression_chain(weight_type(sym), wei_shape, scale_shape, scale_shape, reshape_target, 2.0F, 1.0F, 0.02F);
+    return create_decompression_chain(c.type, wei_shape, scale_shape, scale_shape, {n, k}, 2.0F, 1.0F, 0.02F);
 }
 
-// Shared expert on a [8, 512] input; the weights are decompression chains matching the routed experts' layout.
+// Shared expert on a [tokens, 512] input with cfg.shared compressed weights.
 static ov::Output<ov::Node> make_shared_expert(const ov::Output<ov::Node>& hidden, const SharedExpertConfig& cfg) {
-    const size_t inter = cfg.inter;
-    const auto gate_w = make_chain(cfg.is_sym(0), {inter, 4, 128}, {inter, 4, 1}, {inter, 512});
-    const auto up_w = make_chain(cfg.is_sym(1), {inter, 4, 128}, {inter, 4, 1}, {inter, 512});
-    const auto down_w = make_chain(cfg.is_sym(2), {512, inter / 128, 128}, {512, inter / 128, 1}, {512, inter});
+    const auto& c = cfg.shared;
+    const auto gate_w = make_chain(c[0], cfg.inter, 512);
+    const auto up_w = make_chain(c[1], cfg.inter, 512);
+    const auto down_w = make_chain(c[2], 512, cfg.inter);
 
     auto gate = std::make_shared<ov::op::v0::MatMul>(hidden, gate_w, false, cfg.gate_transpose_b);
     auto swish = std::make_shared<ov::op::v4::Swish>(gate);
@@ -371,7 +381,7 @@ static ov::Output<ov::Node> make_shared_expert(const ov::Output<ov::Node>& hidde
     }
     std::shared_ptr<ov::Node> gate_gate;
     if (cfg.quantized_gate) {
-        gate_gate = std::make_shared<ov::op::v0::MatMul>(hidden, make_chain(cfg.is_sym(0), {1, 4, 128}, {1, 4, 1}, {1, 512}), false, true);
+        gate_gate = std::make_shared<ov::op::v0::MatMul>(hidden, make_chain(c[0], 1, 512), false, true);
     } else {
         auto wei = op::v0::Constant::create(element::f32, Shape{512, 1}, std::vector<float>(512, 1.0F));
         gate_gate = std::make_shared<ov::op::v0::MatMul>(hidden, wei);
@@ -388,54 +398,40 @@ static std::shared_ptr<ov::op::internal::MOECompressed> make_moe_compressed(cons
                                                                             const SharedExpertConfig& cfg,
                                                                             bool fused_shared) {
     const size_t inter = cfg.inter;
-    const auto zp_or_placeholder = [&](size_t gemm, const ov::Shape& shape, float value) -> ov::Output<ov::Node> {
-        if (cfg.is_sym(gemm)) {
-            return std::make_shared<op::v0::Constant>(element::dynamic, Shape{0})->output(0);
+    ov::OutputVector inputs{hidden, routing, routing_idx};
+    // Weights, scale and zero point (or the symmetric placeholder) of each GEMM of the experts.
+    const auto add_gemms = [&](const ExpertCompression& gemms, size_t experts, float wei, float scale, float zp) {
+        const std::array<std::pair<size_t, size_t>, 3> n_k{{{inter, 512}, {inter, 512}, {512, inter}}};
+        for (size_t i = 0; i < gemms.size(); ++i) {
+            const auto& c = gemms[i];
+            const auto [n, k] = n_k[i];
+            const ov::Shape scale_shape{experts, n, k / c.group_size, 1};
+            inputs.push_back(op::v0::Constant::create(c.type, Shape{experts, n, k / c.group_size, c.group_size}, {wei}));
+            inputs.push_back(op::v0::Constant::create(element::f16, scale_shape, {scale}));
+            if (c.zp) {
+                inputs.push_back(op::v0::Constant::create(c.type, scale_shape, {zp}));
+            } else {
+                inputs.push_back(std::make_shared<op::v0::Constant>(element::dynamic, Shape{0}));
+            }
         }
-        return op::v0::Constant::create(weight_type(false), shape, {value})->output(0);
     };
-    const auto wei = [&](size_t gemm, const ov::Shape& shape, float value) {
-        return op::v0::Constant::create(weight_type(cfg.is_sym(gemm)), shape, {value})->output(0);
-    };
-    const auto scale = [&](const ov::Shape& shape, float value) {
-        return op::v0::Constant::create(element::f16, shape, {value})->output(0);
-    };
-
-    ov::OutputVector inputs{hidden,
-                            routing,
-                            routing_idx,
-                            wei(0, {4, inter, 4, 128}, 1),
-                            scale({4, inter, 4, 1}, 0.01F),
-                            zp_or_placeholder(0, {4, inter, 4, 1}, 0),
-                            wei(1, {4, inter, 4, 128}, 1),
-                            scale({4, inter, 4, 1}, 0.01F),
-                            zp_or_placeholder(1, {4, inter, 4, 1}, 0),
-                            wei(2, {4, 512, inter / 128, 128}, 1),
-                            scale({4, 512, inter / 128, 1}, 0.01F),
-                            zp_or_placeholder(2, {4, 512, inter / 128, 1}, 0)};
+    add_gemms(cfg.routed, 4, 1.0F, 0.01F, 0.0F);
     if (fused_shared) {
         // Shared weights are views of the decompression chain constants: 2 / 0.02 / 1.
-        inputs.insert(inputs.end(),
-                      {wei(0, {1, inter, 4, 128}, 2),
-                       scale({1, inter, 4, 1}, 0.02F),
-                       zp_or_placeholder(0, {1, inter, 4, 1}, 1),
-                       wei(1, {1, inter, 4, 128}, 2),
-                       scale({1, inter, 4, 1}, 0.02F),
-                       zp_or_placeholder(1, {1, inter, 4, 1}, 1),
-                       wei(2, {1, 512, inter / 128, 128}, 2),
-                       scale({1, 512, inter / 128, 1}, 0.02F),
-                       zp_or_placeholder(2, {1, 512, inter / 128, 1}, 1)});
+        add_gemms(cfg.shared, 1, 2.0F, 0.02F, 1.0F);
         // The plain weight, or the dequantized one: (2 - 1) * 0.02, or 2 * 0.02 without zero points
         float gate_value = 1.0F;
         if (cfg.quantized_gate) {
-            gate_value = cfg.is_sym(0) ? 0.04F : 0.02F;
+            gate_value = cfg.shared[0].zp ? 0.02F : 0.04F;
         }
         inputs.push_back(op::v0::Constant::create(element::f16, Shape{512}, {gate_value}));
     }
 
     ov::op::internal::MOECompressed::Config config;
     config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
-    config.has_zp = !cfg.is_sym(0) || !cfg.is_sym(1) || !cfg.is_sym(2);
+    config.has_zp = std::any_of(cfg.routed.begin(), cfg.routed.end(), [](const GemmCompression& c) {
+        return c.zp;
+    });
     config.hidden_size = 512;
     config.inter_size = inter;
     config.num_expert = 4;
@@ -455,7 +451,7 @@ struct MoeParams {
     std::shared_ptr<ov::op::v0::Parameter> routing = std::make_shared<ov::op::v0::Parameter>(element::f16, Shape{8, 2});
     std::shared_ptr<ov::op::v0::Parameter> routing_idx = std::make_shared<ov::op::v0::Parameter>(element::i32, Shape{8, 2});
 
-    explicit MoeParams(ov::element::Type type, const ov::Shape& shape) : hidden(std::make_shared<ov::op::v0::Parameter>(type, shape)) {}
+    explicit MoeParams(ov::element::Type type, const ov::PartialShape& shape) : hidden(std::make_shared<ov::op::v0::Parameter>(type, shape)) {}
 
     ov::ParameterVector all() const {
         return {hidden, routing, routing_idx};
@@ -485,90 +481,127 @@ TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithSigmoidGating) {
 TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertThroughConvertReshape) {
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     const SharedExpertConfig cfg;
-    const auto build = [&](bool fuse) {
+    {
         MoeParams p(element::f32, Shape{1, 8, 512});
-        auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f16, cfg, fuse);
+        auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f16, cfg, false);
         auto moe_reshaped = reshape_to(std::make_shared<ov::op::v0::Convert>(moe, element::f32), {-1, 512});
-        ov::Output<ov::Node> out = moe_reshaped;
-        if (!fuse) {
-            out = std::make_shared<ov::op::v1::Add>(moe_reshaped, make_shared_expert(reshape_to(p.hidden, {8, 512}), cfg));
-        }
-        return std::make_shared<ov::Model>(ov::OutputVector{out}, p.all());
-    };
-    model = build(false);
-    model_ref = build(true);
-    manager.register_pass<FuseMOESharedExpert>();
+        auto add = std::make_shared<ov::op::v1::Add>(moe_reshaped, make_shared_expert(reshape_to(p.hidden, {8, 512}), cfg));
+        model = std::make_shared<ov::Model>(add, p.all());
+        manager.register_pass<FuseMOESharedExpert>();
+    }
+    {
+        MoeParams p(element::f32, Shape{1, 8, 512});
+        auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f16, cfg, true);
+        model_ref = std::make_shared<ov::Model>(reshape_to(std::make_shared<ov::op::v0::Convert>(moe, element::f32), {-1, 512}), p.all());
+    }
 }
 
-// Without zero points the shared expert gets a symmetric placeholder like the routed experts
-// (no CONST_VALUES: the comparator cannot compare the dynamic-typed placeholders)
-TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertSymmetric) {
-    SharedExpertConfig cfg;
-    cfg.sym = true;
-    const auto build = [&](bool fuse) {
-        MoeParams p(element::f32, Shape{8, 512});
-        auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f32, cfg, fuse);
-        ov::Output<ov::Node> out = moe;
-        if (!fuse) {
-            out = std::make_shared<ov::op::v1::Add>(moe, make_shared_expert(p.hidden, cfg));
-        }
-        return std::make_shared<ov::Model>(ov::OutputVector{out}, p.all());
-    };
-    model = build(false);
-    model_ref = build(true);
-    manager.register_pass<FuseMOESharedExpert>();
-}
-
-// Zero points are per GEMM: asymmetric gate / up with a symmetric (signed) down projection
-// (no CONST_VALUES: the comparator cannot compare the dynamic-typed placeholders)
-TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertMixedZeroPoints) {
-    SharedExpertConfig cfg;
-    cfg.sym_down = true;
-    const auto build = [&](bool fuse) {
-        MoeParams p(element::f32, Shape{8, 512});
-        auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f32, cfg, fuse);
-        ov::Output<ov::Node> out = moe;
-        if (!fuse) {
-            out = std::make_shared<ov::op::v1::Add>(moe, make_shared_expert(p.hidden, cfg));
-        }
-        return std::make_shared<ov::Model>(ov::OutputVector{out}, p.all());
-    };
-    model = build(false);
-    model_ref = build(true);
-    manager.register_pass<FuseMOESharedExpert>();
-}
-
-// Builds Add(MOECompressed, shared expert) on a shared f32 input; negative tests leave the graph unchanged.
-static void build_unfused_model(TransformationTestsF& test, const SharedExpertConfig& cfg, bool moe_has_second_consumer = false) {
-    MoeParams p(element::f32, Shape{8, 512});
+// Add(MOECompressed, shared expert) on one f32 input
+static std::shared_ptr<ov::Model> get_model(const SharedExpertConfig& cfg, const ov::PartialShape& hidden_shape, bool moe_has_second_consumer = false) {
+    MoeParams p(element::f32, hidden_shape);
     auto moe = make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f32, cfg, false);
     ov::OutputVector outputs{std::make_shared<ov::op::v1::Add>(moe, make_shared_expert(p.hidden, cfg))};
     if (moe_has_second_consumer) {
         outputs.push_back(moe);
     }
-    test.model = std::make_shared<ov::Model>(outputs, p.all());
-    test.manager.register_pass<FuseMOESharedExpert>();
+    return std::make_shared<ov::Model>(outputs, p.all());
 }
 
-// The kernels cannot run a shared expert without the sigmoid gate: it must not be fused.
-TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithoutGatingNotFused) {
+static std::shared_ptr<ov::Model> get_model_ref(const SharedExpertConfig& cfg, const ov::PartialShape& hidden_shape) {
+    MoeParams p(element::f32, hidden_shape);
+    return std::make_shared<ov::Model>(make_moe_compressed(p.hidden, p.routing, p.routing_idx, element::f32, cfg, true), p.all());
+}
+
+struct SharedExpertCase {
+    std::string name;
+    SharedExpertConfig cfg;
+    ov::PartialShape hidden_shape{8, 512};
+};
+
+static SharedExpertConfig with_compression(const ExpertCompression& routed, const ExpertCompression& shared) {
+    SharedExpertConfig cfg;
+    cfg.routed = routed;
+    cfg.shared = shared;
+    return cfg;
+}
+
+static std::string case_name(const testing::TestParamInfo<SharedExpertCase>& info) {
+    return info.param.name;
+}
+
+class FuseMOECompressedSharedExpertTest : public testing::WithParamInterface<SharedExpertCase>, public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& [name, cfg, hidden_shape] = GetParam();
+        model = get_model(cfg, hidden_shape);
+        model_ref = get_model_ref(cfg, hidden_shape);
+        manager.register_pass<FuseMOESharedExpert>();
+        // The comparator cannot compare the dynamic-typed placeholders of symmetric GEMMs.
+        const auto has_zp = [](const GemmCompression& c) {
+            return c.zp;
+        };
+        if (std::all_of(cfg.routed.begin(), cfg.routed.end(), has_zp)) {
+            comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+        }
+    }
+};
+
+TEST_P(FuseMOECompressedSharedExpertTest, Fused) {}
+
+// Zero points are per GEMM: a symmetric GEMM gets the placeholder in both the routed and the shared experts.
+INSTANTIATE_TEST_SUITE_P(FuseMOECompressedSharedExpert,
+                         FuseMOECompressedSharedExpertTest,
+                         testing::Values(SharedExpertCase{"Symmetric", with_compression(symmetric, symmetric)},
+                                         SharedExpertCase{"MixedZeroPoints",
+                                                          with_compression({GemmCompression{}, GemmCompression{}, symmetric[2]},
+                                                                           {GemmCompression{}, GemmCompression{}, symmetric[2]})},
+                                         SharedExpertCase{"DynamicTokens", SharedExpertConfig{}, ov::PartialShape{-1, 512}}),
+                         case_name);
+
+class FuseMOECompressedSharedExpertNotFusedTest : public testing::WithParamInterface<SharedExpertCase>, public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto& [name, cfg, hidden_shape] = GetParam();
+        model = get_model(cfg, hidden_shape);
+        manager.register_pass<FuseMOESharedExpert>();
+    }
+};
+
+TEST_P(FuseMOECompressedSharedExpertNotFusedTest, NotFused) {}
+
+static SharedExpertConfig without_gating() {
     SharedExpertConfig cfg;
     cfg.gated = false;
-    build_unfused_model(*this, cfg);
+    return cfg;
 }
 
-// The shared MatMuls must have transposed weights ([N, K]) like the routed experts. With inter == hidden the weight
-// shapes still fit, so only the transpose_b check rejects it.
-TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithoutTransposeBNotFused) {
+// With inter == hidden the weight shapes still fit, so only the transpose_b check rejects it.
+static SharedExpertConfig without_transpose_b() {
     SharedExpertConfig cfg;
     cfg.inter = 512;
     cfg.gate_transpose_b = false;
-    build_unfused_model(*this, cfg);
+    return cfg;
 }
+
+// Each case breaks one condition only. The kernels need the sigmoid gate, and run each shared GEMM with the
+// compression of the routed one.
+INSTANTIATE_TEST_SUITE_P(
+    FuseMOECompressedSharedExpert,
+    FuseMOECompressedSharedExpertNotFusedTest,
+    testing::Values(SharedExpertCase{"WithoutGating", without_gating()},
+                    SharedExpertCase{"WithoutTransposeB", without_transpose_b()},
+                    SharedExpertCase{"SharedWithoutZeroPoint",
+                                     with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u4, false}})},
+                    SharedExpertCase{"SharedGroupSize", with_compression({}, {GemmCompression{element::u4, true, 64}, GemmCompression{}, GemmCompression{}})},
+                    SharedExpertCase{"SharedWeightType", with_compression(symmetric, {symmetric[0], GemmCompression{element::i8, false}, symmetric[2]})}),
+    case_name);
 
 // Another consumer of the MOE would keep it alive next to the fused node, computing the experts twice.
 TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertMoeWithSecondConsumerNotFused) {
-    build_unfused_model(*this, SharedExpertConfig{}, true);
+    model = get_model(SharedExpertConfig{}, ov::PartialShape{8, 512}, true);
+    manager.register_pass<FuseMOESharedExpert>();
 }
 
 // The shared expert reads a different tensor than the routed experts: it must not be fused.
