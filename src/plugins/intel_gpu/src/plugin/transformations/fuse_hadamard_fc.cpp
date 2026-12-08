@@ -123,8 +123,8 @@ bool FuseHadamardIntoFC::run_on_model(const std::shared_ptr<ov::Model>& model) {
     std::unordered_map<const ov::Node*, size_t> blocks;
     for (const auto& node : model->get_ordered_ops()) {
         auto fc = ov::as_type_ptr<op::FullyConnectedCompressed>(node);
-        // K = wshape[1] below only holds for NK weights.
-        if (!fc || fc->get_weights_layout() != op::FcWeightsLayout::NK) {
+        // K = wshape[1] below only holds for NK weights. Only the TernOCL impl (u2 weights) applies a fused rotation.
+        if (!fc || fc->get_weights_layout() != op::FcWeightsLayout::NK || fc->get_input_element_type(1) != ov::element::u2) {
             continue;
         }
         const auto& wshape = fc->get_input_partial_shape(1);

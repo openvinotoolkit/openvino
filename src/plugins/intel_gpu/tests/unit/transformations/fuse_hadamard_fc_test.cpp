@@ -48,8 +48,8 @@ std::vector<int8_t> make_signs(size_t k) {
     return s;
 }
 
-std::shared_ptr<op::FullyConnectedCompressed> make_fc(const ov::Output<ov::Node>& x, size_t k) {
-    auto weights = ov::op::v0::Constant::create(ov::element::u2, ov::Shape{N, k}, {1});
+std::shared_ptr<op::FullyConnectedCompressed> make_fc(const ov::Output<ov::Node>& x, size_t k, ov::element::Type wtype = ov::element::u2) {
+    auto weights = ov::op::v0::Constant::create(wtype, ov::Shape{N, k}, {1});
     auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{N, k / 128}, {1});
     auto zp = ov::op::v0::Constant::create(ov::element::u8, ov::Shape{1}, {1});
     return std::make_shared<op::FullyConnectedCompressed>(x, weights, std::make_shared<op::Placeholder>(), scale, zp);
@@ -234,6 +234,23 @@ TEST_F(TransformationTestsF, FuseHadamardIntoFC_ShapeChangingReshapeNotFused) {
     auto mm = std::make_shared<ov::op::v0::MatMul>(split, hadamard(256));
     auto merge = std::make_shared<ov::op::v1::Reshape>(mm, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, 1024}), false);
     model = std::make_shared<ov::Model>(ov::OutputVector{make_fc(merge, 1024)}, ov::ParameterVector{input});
+    manager.register_pass<FuseHadamardIntoFC>();
+}
+
+// Only the TernOCL impl applies a fused rotation and it takes u2 weights only, so a u4 FC keeps its H512 in the graph.
+TEST_F(TransformationTestsF, FuseHadamardIntoFC_NonU2WeightsNotFused) {
+    constexpr size_t k = 2048, b = 512;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, static_cast<int64_t>(k)});
+    auto split = std::make_shared<ov::op::v1::Reshape>(
+        input,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, static_cast<int64_t>(k / b), static_cast<int64_t>(b)}),
+        false);
+    auto mm = std::make_shared<ov::op::v0::MatMul>(split, hadamard(b));
+    auto merge =
+        std::make_shared<ov::op::v1::Reshape>(mm,
+                                              ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, static_cast<int64_t>(k)}),
+                                              false);
+    model = std::make_shared<ov::Model>(ov::OutputVector{make_fc(merge, k, ov::element::u4)}, ov::ParameterVector{input});
     manager.register_pass<FuseHadamardIntoFC>();
 }
 
