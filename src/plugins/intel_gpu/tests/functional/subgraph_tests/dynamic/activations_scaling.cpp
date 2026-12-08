@@ -228,18 +228,18 @@ protected:
 };
 
 TEST_P(ActivationsScaling, Inference) {
-    ScaleFactorGuard scale_guard(core, targetDevice, 4.3f);
+    configuration.insert(ov::hint::activations_scale_factor(4.3f));
     run();
 }
 
 TEST_P(ActivationsScaling, Inference_cached) {
     std::string cacheDirName = ov::test::utils::generateTestFilePrefix() + "_gpu_model_cache";
-    std::unique_ptr<CacheDirGuard> cache_guard;
+    configuration.insert(ov::hint::activations_scale_factor(4.3f));
     {
         ov::test::utils::removeFilesWithExt(cacheDirName, "blob");
         ov::test::utils::removeFilesWithExt(cacheDirName, "cl_cache");
         ov::test::utils::removeDir(cacheDirName);
-        cache_guard = std::make_unique<CacheDirGuard>(core, cacheDirName);
+        configuration.insert(ov::cache_dir(cacheDirName));
         compile_model();
     }
     {
@@ -310,7 +310,7 @@ protected:
 };
 
 TEST_F(ActivationsScalingFeatureAxisRMS, Inference) {
-    ScaleFactorGuard scale_guard(core, targetDevice, 8.f);
+    configuration.insert(ov::hint::activations_scale_factor(8.f));
     run();
 }
 
@@ -480,7 +480,7 @@ protected:
 };
 
 TEST_F(ActivationsScalingFakeQuantizeSDPA, smoke_Inference) {
-    ScaleFactorGuard scale_guard(core, targetDevice, 8.f);
+    configuration.insert(ov::hint::activations_scale_factor(8.f));
     run();
 }
 } // namespace
