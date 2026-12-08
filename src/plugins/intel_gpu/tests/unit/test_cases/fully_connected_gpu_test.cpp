@@ -659,9 +659,7 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
     gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", GetParam().shuffle ? "1" : "0");
     gguf_scoped_env_var prefill_f16("OV_GPU_GGUF_PREFILL_F16", GetParam().low_bit_prefill ? "0" : nullptr);
     gguf_scoped_env_var dq_act("OV_GPU_GGUF_PREFILL_DQ_ACT", GetParam().low_bit_prefill ? "0" : nullptr);
-    gguf_scoped_env_var dq_group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", nullptr);
     gguf_scoped_env_var dq_asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", nullptr);
-    gguf_scoped_env_var requant_group("OV_GPU_GGUF_REQUANT_GROUP", nullptr);
     std::array<float, 32> reference = {
         47592.5f, -49073.5f, 51735.f, -21023.f, 21752.5f, -15406.f, 11638.f, -308.5f,
         3469.5f, 41631.f, -34432.f, 39985.5f, -18508.5f, 49953.f, -14508.f, 23126.5f,

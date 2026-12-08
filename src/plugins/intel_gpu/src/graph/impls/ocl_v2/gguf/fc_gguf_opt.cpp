@@ -156,17 +156,8 @@ int gguf_opt_nrow(size_t N, size_t K) {
 // --------------------------------------------------------------------------------------------------
 constexpr int GGUF_REQUANT_GROUP = 32;  // fallback for block_elem=32 non-shuffle path
 
-// Compute requant_group from block_elem.
-// Default: 32, preserving the finest granularity for max precision.
-// Override: OV_GPU_GGUF_REQUANT_GROUP can select another valid divisor of block_elem.
-//   Must divide block_elem; values that don't divide are silently ignored (default used instead).
 inline int gguf_requant_group(int block_elem) {
-    if (const char* env = std::getenv("OV_GPU_GGUF_REQUANT_GROUP")) {
-        const int v = std::atoi(env);
-        if (v > 0 && block_elem % v == 0)
-            return v;
-    }
-    return (block_elem >= 32) ? GGUF_REQUANT_GROUP : block_elem;
+    return std::min(block_elem, GGUF_REQUANT_GROUP);
 }
 
 struct GgufTranscodeTarget {
@@ -238,15 +229,6 @@ bool gguf_prefill_dq_act_enabled() {
     return true;  // ON by default
 }
 
-size_t gguf_act_dq_group_size(size_t K) {
-    if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE")) {
-        const long v = std::atol(env);
-        if (v >= 32 && static_cast<size_t>(v) <= K && K % static_cast<size_t>(v) == 0)
-            return static_cast<size_t>(v);
-    }
-    return K;  // DynamicQuantize's UINT64_MAX/per-token layout: one group per row.
-}
-
 bool gguf_prefill_dq_act_asymmetric() {
     if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC"))
         return std::atol(env) != 0;
@@ -259,39 +241,6 @@ void validate_gguf_act_dq_config(size_t K, size_t group, bool asymmetric) {
     // per-token (group=K): the fc_gguf_act_dq kernel emits one f16 scale + u8 ZP per
     // [token, group] and the matmul binds them as grouped DNNL_ARG_SRC scales/zero-points.
     (void)asymmetric;
-}
-
-// Returns the effective activation DQ group size for the W4A8 prefill path.
-//
-// Problem: when activation DQ is grouped (group < K) AND the weight is asymmetric (u4+ZP),
-// oneDNN's fast jit gemm_t requires precomputed B-group-sums — i.e.
-//
-//   gs[k_g, n] = sum_{k in group_k_g} W_q[k, n]   (per K-group, per N column)
-//
-// — to evaluate the ZP-weight cross term in the W4A8 expansion without a second pass.
-// We don't supply these sums, so gemm_t returns `unimplemented` and oneDNN silently falls
-// back to the sequential ref_t kernel, which is ~100x slower and appears as a hang.
-//
-// Root cause (gemmstone, pd.cpp):
-//   needsBGroupSums = aOffset(=Calc, weight has ZP) && quantized2DA(bScale2D=true)
-//   pd.cpp: if (needsBGroupSums && !hasGroupSumsB) return unimplemented;
-//
-// Fix: if the requested group < K would trigger this rejection, silently downgrade to
-// per-token (group = K). Per-token activation: bScale2D() is false (bqGroupK=K covers
-// the full K range), quantized2DA()=false, needsBGroupSums()=false → fast path accepted.
-// The per-token kernel variant is always compiled (it's the default when DQ_GROUP_SIZE
-// env is unset), so no extra compilation cost.
-size_t gguf_act_dq_safe_group_size(size_t K, element::Type_t et, size_t N) {
-    const size_t group = gguf_act_dq_group_size(K);
-    if (group < K && transcode_target(et, N).asymmetric) {
-        // Would trigger needsBGroupSums → auto-downgrade to per-token (group=K).
-        GPU_DEBUG_LOG << "[FCGGUFOpt] act_dq group=" << group
-                      << " + asymmetric weight would trigger oneDNN needsBGroupSums "
-                         "(ref_t fallback). Auto-downgrading to per-token (group="
-                      << K << ").\n";
-        return K;
-    }
-    return group;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -593,29 +542,21 @@ public:
 protected:
     [[nodiscard]] std::string get_entry_point(const RuntimeParams& params) const override {
         const size_t K = params.input_layouts[1].get_shape()[1];
-        const size_t N = params.input_layouts[1].get_shape()[0];
-        const auto et = static_cast<element::Type_t>(params.input_layouts[1].data_type);
-        // Use the safe group size: downgraded to K when asymmetric weight would needsBGroupSums.
-        const size_t group = gguf_act_dq_safe_group_size(K, et, N);
         // group size + sym/asym change the JIT body, so they must be part of the cache key.
-        return get_kernel_name() + "_K" + std::to_string(K) + "_G" + std::to_string(group) + (gguf_prefill_dq_act_asymmetric() ? "_asym" : "_sym");
+        return get_kernel_name() + "_K" + std::to_string(K) + "_G" + std::to_string(K) + (gguf_prefill_dq_act_asymmetric() ? "_asym" : "_sym");
     }
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_base_jit_constants(params);
         const size_t K = params.input_layouts[1].get_shape()[1];
-        const size_t N = params.input_layouts[1].get_shape()[0];
-        const auto et = static_cast<element::Type_t>(params.input_layouts[1].data_type);
-        // Use the safe group size: downgraded to K when asymmetric weight would needsBGroupSums.
-        const size_t group = gguf_act_dq_safe_group_size(K, et, N);
-        validate_gguf_act_dq_config(K, group, gguf_prefill_dq_act_asymmetric());
+        validate_gguf_act_dq_config(K, K, gguf_prefill_dq_act_asymmetric());
         jit.add({
             make_jit_constant("K_SIZE", static_cast<int>(K)),
             make_jit_constant("ACT_DQ_WG_SIZE", GGUF_ACT_DQ_WG_SIZE),
             make_jit_constant("ACT_DQ_OUTPUT_VAL_MAX", 127.0f),
             make_jit_constant("ACT_DQ_MIN_VAL", 0.003f),
-            make_jit_constant("ACT_DQ_GROUP_SIZE", static_cast<int>(group)),
-            make_jit_constant("ACT_DQ_NUM_GROUPS", static_cast<int>(K / group)),
+            make_jit_constant("ACT_DQ_GROUP_SIZE", static_cast<int>(K)),
+            make_jit_constant("ACT_DQ_NUM_GROUPS", 1),
             make_jit_constant("ACT_DQ_ASYMMETRIC", gguf_prefill_dq_act_asymmetric() ? 1 : 0),
         });
         return jit;
@@ -984,7 +925,7 @@ public:
     #ifdef ENABLE_ONEDNN_FOR_GPU
         const auto& weight_shape = params.input_layouts[1].get_shape();
         const auto weight_type = static_cast<element::Type_t>(wet);
-        m_act_dq_group = gguf_act_dq_safe_group_size(weight_shape[1], weight_type, weight_shape[0]);
+        m_act_dq_group = weight_shape[1];
         m_act_dq_asymmetric = gguf_prefill_dq_act_asymmetric();
         const int block_elem = shuffle_applicable && gguf_is_small_shuffle_format(weight_type)
                                    ? 256 : static_cast<int>(element::Type(weight_type).block_elem_count());
@@ -1538,10 +1479,6 @@ private:
         const bool run_dq = !use_f16 && m_use_dq_act && !is_lm_head &&
                     params.get_input_layout(0).data_type == data_types::f16;
         const bool act_asym = m_act_dq_asymmetric;
-        // Use the safe group size: if the user-requested group < K AND the weight is
-        // asymmetric, the fast gemm_t would require precomputed B-group-sums (needsBGroupSums)
-        // that we don't supply, causing a silent ref_t fallback (~100x slower).
-        // gguf_act_dq_safe_group_size() detects this and returns K (per-token) instead.
         const size_t act_group = m_act_dq_group;
         validate_gguf_act_dq_config(static_cast<size_t>(K), act_group, act_asym);
         const size_t act_groups = static_cast<size_t>(K) / act_group;

@@ -698,7 +698,6 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
     GgufScopedEnvironment dq("OV_GPU_GGUF_PREFILL_DQ_ACT", "1");
-    GgufScopedEnvironment group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", "0");
     GgufScopedEnvironment asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", "0");
     constexpr size_t rows = 33;
     constexpr size_t columns = 512;
@@ -740,26 +739,21 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
         if (precision == ov::element::f16) {
             for (const bool compile_asymmetric : {true, false}) {
                 SCOPED_TRACE(compile_asymmetric);
-                GgufScopedEnvironment compile_group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", "128");
                 GgufScopedEnvironment compile_asym("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC",
                                                   compile_asymmetric ? "1" : "0");
-                GgufScopedEnvironment compile_requant("OV_GPU_GGUF_REQUANT_GROUP", "64");
                 auto cached = core.compile_model(model, "GPU", ov::hint::inference_precision(precision),
                                                  ov::num_streams(1));
                 std::stringstream blob;
                 cached.export_model(blob);
-                GgufScopedEnvironment import_group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", "512");
                 GgufScopedEnvironment import_asym("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC",
                                                  compile_asymmetric ? "0" : "1");
-                GgufScopedEnvironment import_requant("OV_GPU_GGUF_REQUANT_GROUP", "32");
                 ov::Core import_core;
                 auto imported = import_core.import_model(blob, "GPU", ov::hint::inference_precision(precision),
                                                           ov::num_streams(1));
                 for (auto* compiled_model : {&cached, &imported}) {
                     auto restored_request = compiled_model->create_infer_request();
                     for (size_t index = 0; index < input.get_size(); ++index)
-                        input.data<ov::float16>()[index] = ov::float16(0.015625f *
-                            static_cast<float>(1 << ((index % columns) / 128)));
+                        input.data<ov::float16>()[index] = ov::float16(index % 2 == 0 ? 0.f : 0.125f);
                     restored_request.set_input_tensor(input);
                     restored_request.infer();
                     const auto restored_output = restored_request.get_output_tensor();
@@ -768,7 +762,7 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
                         const float actual = restored_output.get_element_type() == ov::element::f32
                             ? restored_output.data<const float>()[index]
                             : static_cast<float>(restored_output.data<const ov::float16>()[index]);
-                        ASSERT_NEAR(actual, 0.9375f, 0.001f) << index;
+                        ASSERT_NEAR(actual, 1.f, 0.001f) << index;
                     }
                 }
             }
@@ -790,9 +784,7 @@ TEST_F(GGUFParser, FileQ40FallbackPreservesSingleSignGroups) {
     }
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
-    GgufScopedEnvironment group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", "0");
     GgufScopedEnvironment asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", "0");
-    GgufScopedEnvironment requant_group("OV_GPU_GGUF_REQUANT_GROUP", "32");
     constexpr size_t rows = 33;
     constexpr size_t columns = 512;
     constexpr size_t channels = 64;
