@@ -481,7 +481,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadDisabledBuildsPrefillAndGen
     EXPECT_EQ(recorder.find_suffix("_lm_head"), nullptr);
 }
 
-TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsKeepPublicPortsF32) {
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsKeepPublicAndGeneratePortsF32) {
     auto cfg = ov::test::npuw::make_test_model_config();
     cfg.use_inputs_embeds = true;
     for (const bool with_ple : {false, true}) {
@@ -489,42 +489,36 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsKeepPublicPortsF32) {
         auto model = with_ple ? ov::test::npuw::build_per_layer_inputs_probe_model(cfg)
                               : ov::test::npuw::build_llm_test_model(cfg);
         RecordingFactory recorder;
-        auto compiled = create_compiled_model(model,
-                                              {{"NPUW_LLM_GENERATE_PYRAMID", "YES"},
-                                               {"NPUW_LLM_MAX_PROMPT_LEN", "2048"},
-                                               {"NPUW_LLM_MIN_RESPONSE_LEN", "128"}},
-                                              recorder);
+        auto compiled = create_compiled_model(model, {}, recorder);
         const auto& prefill = require_call(recorder, "_prefill");
-        ASSERT_EQ(recorder.count_contains("_kv"), 2u);
         for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
             if (!with_ple && std::string(name) == "per_layer_inputs") {
                 continue;
             }
             SCOPED_TRACE(name);
+            const auto input = prefill.model->input(name);
+            EXPECT_EQ(input.get_element_type(), ov::element::f16);
+            ASSERT_FALSE(input.get_target_inputs().empty());
+            for (const auto& target : input.get_target_inputs()) {
+                const auto* convert = ov::as_type<ov::op::v0::Convert>(target.get_node());
+                ASSERT_NE(convert, nullptr);
+                EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+            }
             const auto public_input = ov::npuw::util::find_port_by_name(compiled->inputs(), name);
             ASSERT_TRUE(public_input.has_value());
             EXPECT_EQ(public_input->get_element_type(), ov::element::f32);
             EXPECT_EQ(model->input(name).get_element_type(), ov::element::f32);
+            ASSERT_GT(recorder.count_contains("_kv"), 0u);
             for (const auto& call : recorder.calls()) {
-                if (call.friendly_name != prefill.friendly_name &&
-                    call.friendly_name.find("_kv") == std::string::npos) {
-                    continue;
-                }
-                SCOPED_TRACE(call.friendly_name);
-                const auto input = call.model->input(name);
-                EXPECT_EQ(input.get_element_type(), ov::element::f16);
-                ASSERT_FALSE(input.get_target_inputs().empty());
-                for (const auto& target : input.get_target_inputs()) {
-                    const auto* convert = ov::as_type<ov::op::v0::Convert>(target.get_node());
-                    ASSERT_NE(convert, nullptr);
-                    EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+                if (call.friendly_name.find("_kv") != std::string::npos) {
+                    EXPECT_EQ(call.model->input(name).get_element_type(), ov::element::f32);
                 }
             }
         }
     }
 }
 
-TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsConvertNamesAreStableAcrossCompiles) {
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsConvertNamesAreStableAcrossCompiles) {
     auto cfg = ov::test::npuw::make_test_model_config();
     cfg.use_inputs_embeds = true;
     const auto model = ov::test::npuw::build_per_layer_inputs_probe_model(cfg);
@@ -533,114 +527,68 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsConvertNamesAreStableAcrossC
         RecordingFactory recorder;
         auto compiled =
             create_compiled_model(model, {{"NPUW_F16IC", "YES"}, {"NPUW_ONLINE_PIPELINE", "REP"}}, recorder);
-        for (const auto* call : {&require_call(recorder, "_prefill"), &require_call_containing(recorder, "_kv")}) {
-            SCOPED_TRACE(call->friendly_name);
-            for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
-                SCOPED_TRACE(name);
-                const auto input = call->model->input(name);
-                ASSERT_EQ(input.get_element_type(), ov::element::f16);
-                const auto targets = input.get_target_inputs();
-                ASSERT_EQ(targets.size(), 1u);
-                const auto* convert = ov::as_type<ov::op::v0::Convert>(targets.begin()->get_node());
-                ASSERT_NE(convert, nullptr);
-                EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
-                const std::string expected_name = std::string(name) + "/f16_to_f32";
-                EXPECT_EQ(convert->get_friendly_name(), expected_name);
-                const auto ops = call->model->get_ops();
-                EXPECT_EQ(std::count_if(ops.begin(),
-                                        ops.end(),
-                                        [&](const auto& op) {
-                                            return op->get_friendly_name() == expected_name;
-                                        }),
-                          1);
-                names.push_back(convert->get_friendly_name());
-            }
+        const auto& prefill = require_call(recorder, "_prefill");
+        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
+            SCOPED_TRACE(name);
+            const auto input = prefill.model->input(name);
+            ASSERT_EQ(input.get_element_type(), ov::element::f16);
+            const auto targets = input.get_target_inputs();
+            ASSERT_EQ(targets.size(), 1u);
+            const auto* convert = ov::as_type<ov::op::v0::Convert>(targets.begin()->get_node());
+            ASSERT_NE(convert, nullptr);
+            EXPECT_EQ(convert->get_destination_type(), ov::element::f32);
+            const std::string expected_name = std::string(name) + "/f16_to_f32";
+            EXPECT_EQ(convert->get_friendly_name(), expected_name);
+            const auto ops = prefill.model->get_ops();
+            EXPECT_EQ(std::count_if(ops.begin(),
+                                    ops.end(),
+                                    [&](const auto& op) {
+                                        return op->get_friendly_name() == expected_name;
+                                    }),
+                      1);
+            names.push_back(convert->get_friendly_name());
         }
     }
     EXPECT_EQ(names_by_compile[0], names_by_compile[1]);
 }
 
-TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsRespectDisabledF16ICAndPipelineNone) {
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsRespectDisabledF16ICAndPipelineNone) {
     auto cfg = ov::test::npuw::make_test_model_config();
     cfg.use_inputs_embeds = true;
-    struct Case {
-        ov::AnyMap props;
-        ov::element::Type prefill_type;
-        ov::element::Type generate_type;
-    };
-    const std::vector<Case> configs{
-        {{{"NPUW_F16IC", false}}, ov::element::f32, ov::element::f32},
-        {{{"NPUW_F16IC", "NO"}}, ov::element::f32, ov::element::f32},
-        {{{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", false}}}},
-         ov::element::f32,
-         ov::element::f16},
-        {{{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", "NO"}}}},
-         ov::element::f32,
-         ov::element::f16},
-        {{{"NPUW_ONLINE_PIPELINE", "REP"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}},
-         ov::element::f32,
-         ov::element::f16},
-        {{{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_F16IC", false}}}},
-         ov::element::f16,
-         ov::element::f32},
-        {{{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_F16IC", "NO"}}}},
-         ov::element::f16,
-         ov::element::f32},
-        {{{"NPUW_ONLINE_PIPELINE", "REP"},
-          {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}},
-         ov::element::f16,
-         ov::element::f32},
-        {{{"NPUW_ONLINE_PIPELINE", "REP"},
-          {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", "NO"}}},
-          {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}},
-         ov::element::f32,
-         ov::element::f32}};
+    const std::vector<ov::AnyMap> configs{
+        {{"NPUW_F16IC", false}},
+        {{"NPUW_F16IC", "NO"}},
+        {{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", false}}}},
+        {{"NPUW_F16IC", "YES"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", "NO"}}}},
+        {{"NPUW_ONLINE_PIPELINE", "REP"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_ONLINE_PIPELINE", "NONE"}}}}};
     for (size_t i = 0; i < configs.size(); ++i) {
         SCOPED_TRACE(i);
         RecordingFactory recorder;
         auto compiled =
-            create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg), configs[i].props, recorder);
+            create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg), configs[i], recorder);
         const auto& prefill = require_call(recorder, "_prefill");
-        ASSERT_GT(recorder.count_contains("_kv"), 0u);
-        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
-            SCOPED_TRACE(name);
-            EXPECT_EQ(prefill.model->input(name).get_element_type(), configs[i].prefill_type);
-            for (const auto& call : recorder.calls()) {
-                if (call.friendly_name.find("_kv") != std::string::npos) {
-                    SCOPED_TRACE(call.friendly_name);
-                    EXPECT_EQ(call.model->input(name).get_element_type(), configs[i].generate_type);
-                }
-            }
-        }
+        EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f32);
+        EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
     }
 }
 
-TEST_F(LLMCompiledModelFactoryOptionsTest, F16InputsUseFinalStageOverride) {
+TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsUseFinalStageOverride) {
     auto cfg = ov::test::npuw::make_test_model_config();
     cfg.use_inputs_embeds = true;
-    for (const std::string stage : {"++NPUW_LLM_PREFILL_CONFIG", "++NPUW_LLM_GENERATE_CONFIG"}) {
-        SCOPED_TRACE(stage);
-        RecordingFactory recorder;
-        auto compiled = create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg),
-                                              {{"NPUW_F16IC", "NO"}, {stage, ov::AnyMap{{"NPUW_F16IC", true}}}},
-                                              recorder);
-        const auto prefill_type = stage == "++NPUW_LLM_PREFILL_CONFIG" ? ov::element::f16 : ov::element::f32;
-        const auto generate_type = stage == "++NPUW_LLM_GENERATE_CONFIG" ? ov::element::f16 : ov::element::f32;
-        const auto& prefill = require_call(recorder, "_prefill");
-        const auto& generate = require_call_containing(recorder, "_kv");
-        for (const auto* name : {"inputs_embeds", "per_layer_inputs"}) {
-            SCOPED_TRACE(name);
-            EXPECT_EQ(prefill.model->input(name).get_element_type(), prefill_type);
-            EXPECT_EQ(generate.model->input(name).get_element_type(), generate_type);
-        }
-    }
+    RecordingFactory recorder;
+    auto compiled =
+        create_compiled_model(ov::test::npuw::build_per_layer_inputs_probe_model(cfg),
+                              {{"NPUW_F16IC", "NO"}, {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", true}}}},
+                              recorder);
+    const auto& prefill = require_call(recorder, "_prefill");
+    EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
+    EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f16);
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsLeaveInputIdsUnchanged) {
     RecordingFactory recorder;
     auto compiled = create_compiled_model(build_llm_model(), {}, recorder);
     EXPECT_EQ(require_call(recorder, "_prefill").model->input("input_ids").get_element_type(), ov::element::i64);
-    EXPECT_EQ(require_call_containing(recorder, "_kv").model->input("input_ids").get_element_type(), ov::element::i64);
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsSkipDanglingPerLayerInputs) {
@@ -655,9 +603,6 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, PrefillF16InputsSkipDanglingPerLayerI
     const auto& prefill = require_call(recorder, "_prefill");
     EXPECT_EQ(prefill.model->input("inputs_embeds").get_element_type(), ov::element::f16);
     EXPECT_EQ(prefill.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
-    const auto& generate = require_call_containing(recorder, "_kv");
-    EXPECT_EQ(generate.model->input("inputs_embeds").get_element_type(), ov::element::f16);
-    EXPECT_EQ(generate.model->input("per_layer_inputs").get_element_type(), ov::element::f32);
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, SharedHeadEnabledBuildsPrefillGenerateAndHeadStages) {

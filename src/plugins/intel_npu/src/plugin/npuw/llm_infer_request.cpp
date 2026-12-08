@@ -1983,14 +1983,16 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
         // leaving the cache rotated with coefficients this step no longer uses.
         sync_longrope_mode(m_kvcache_request, m_kvcache_in_ports, position_ids, kvcache_desc.num_stored_tokens);
         // FIXME: these tensors should be shared between the parent & child models
-        // The caller provides f32 embeddings (VLM) or i64 IDs (LLM).
-        // Internal generate embeddings use f16 when generate F16IC is on.
+        // NB: input_ids can be either fp32(VLM) or i64(LLM)
         auto kv_input_ids = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(m_input_ids_name));
         // NOTE: As `input_tokens_len` can be less than the value of `max_generation_token_len`, which
         //       input layers of generation model are resized to, then we need to put
         //       `input_tokens_len` prompt to the right of `max_generation_token_len`-sized tensors.
         //       Attention mask should rule out all left unusable space.
-        ov::npuw::util::copy_to_right(input_ids, kv_input_ids);
+        std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()),
+                    input_ids->get_byte_size(),
+                    reinterpret_cast<uint8_t*>(kv_input_ids->data()) + kv_input_ids->get_byte_size() -
+                        input_ids->get_byte_size());
 
         // NOTE: Attention mask pattern for generate model requires the set of "1"
         //       units of length of the current prompt on the right (for present
