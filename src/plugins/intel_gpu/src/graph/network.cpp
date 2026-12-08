@@ -33,6 +33,9 @@
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
+#include "intel_gpu/primitives/scatter_nd_update.hpp"
+#include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/engine.hpp"
@@ -65,6 +68,14 @@
 
 namespace cldnn {
 namespace {
+
+// A runtime-skippable permute or scatter update may still execute once its concrete shape is known (a scatter update does
+// whenever it has updates). It then reads its input while writing its output, so a remote output is bound to the node,
+// not through it to its input producer.
+bool stops_remote_output_chain(const program_node& node) {
+    return node.is_runtime_skippable() && (node.is_type<permute>() || node.is_type<scatter_update>() ||
+                                           node.is_type<scatter_elements_update>() || node.is_type<scatter_nd_update>());
+}
 
 // Check if layouts are the same after expanding the lower-rank shape with ones
 bool compare_expanded_layout(layout left, layout right) {
@@ -134,13 +145,14 @@ void dump_perf_data_raw(std::string dump_path, bool per_iter_mode, const std::li
                     return a_info.memalloc_info.length() < b_info.memalloc_info.length();
                 }
 
+                // count() throws for dynamic layouts, which the entries of dynamic loop bodies can have
                 size_t total_out_size_a = 0;
                 size_t total_out_size_b = 0;
                 for (const auto& ol : a_info.output_layouts) {
-                    total_out_size_a += ol.count();
+                    total_out_size_a += ol.is_static() ? ol.count() : 0;
                 }
                 for (const auto& ol : b_info.output_layouts) {
-                    total_out_size_b += ol.count();
+                    total_out_size_b += ol.is_static() ? ol.count() : 0;
                 }
                 return total_out_size_a < total_out_size_b;
             });
@@ -295,13 +307,6 @@ network::network(engine& engine,
                  std::shared_ptr<ov::threading::IStreamsExecutor> task_executor)
     : network(program::build_program(engine, topo, config, task_executor, is_internal), is_internal, true) {}
 
-network::network(engine& engine,
-                 const std::set<std::shared_ptr<program_node>>& nodes,
-                 const ExecutionConfig& config,
-                 std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                 bool is_internal)
-    : network(program::build_program(engine, nodes, config, task_executor, is_internal), is_internal, true) {}
-
 network::network(program::ptr program, uint16_t stream_id)
     : network(program, program->get_engine().create_stream(program->get_config()), false, stream_id == 0) {}
 
@@ -344,14 +349,6 @@ network::ptr network::build_network(engine& engine,
                                     std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                     bool is_internal) {
     return std::make_shared<network>(engine, topology, config, is_internal, task_executor);
-}
-
-network::ptr network::build_network(engine& engine,
-                                    const std::set<std::shared_ptr<program_node>>& nodes,
-                                    const ExecutionConfig& config,
-                                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                                    bool is_internal) {
-    return std::make_shared<network>(engine, nodes, config, task_executor, is_internal);
 }
 
 void network::validate_primitives() {
@@ -592,9 +589,7 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
             add_mdata_chain(nc_cand);
         }
 
-        // A runtime-skippable permute may need to execute after its concrete shape is known.
-        // Keep a remote output bound to the permute without aliasing its input producer.
-        if (is_remote && cand->get_node().is_type<permute>() && cand->get_node().is_runtime_skippable()) {
+        if (is_remote && stops_remote_output_chain(cand->get_node())) {
             continue;
         }
 
@@ -640,7 +635,7 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     auto& eng = get_engine();
     // Remote outputs need a conservative chain because a runtime-skippable
-    // permute may become executable after shape inference.
+    // permute or scatter update may become executable after shape inference.
     // Build before invalidation: the chain is filtered by the output's current buffer.
     auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
     auto o_iter = output_chains.find(id);
@@ -1359,6 +1354,36 @@ std::vector<std::pair<primitive_inst*, int>> network::get_primitives(const std::
         return std::make_pair(get_primitive(node.first->id()).get(), node.second);
     });
     return result;
+}
+
+std::shared_ptr<primitive_inst> network::add_detached_instance(const program_node& node) {
+    // Not allocate_primitive_instance: the instance is temporary, so it is neither an input or output of the network nor
+    // transferred to the device
+    auto inst = node.type()->create_instance(*this, node);
+    if (!node.is_type<data>()) {
+        inst->set_flag(ExecutionFlags::IMPL_CHANGED);
+        inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+        inst->set_flag(ExecutionFlags::MEMORY_CHANGED);
+    }
+    OPENVINO_ASSERT(_primitives.emplace(node.id(), inst).second, "[GPU] Primitive instance ", node.id(), " already exists");
+    inst->build_deps();
+    inst->configure_shape_of_dependencies();
+    return inst;
+}
+
+void network::remove_detached_instance(const primitive_id& id) {
+    auto it = _primitives.find(id);
+    OPENVINO_ASSERT(it != _primitives.end(), "[GPU] No primitive instance ", id, " to remove");
+    // The memory pool holds every internal buffer until its record is released, which a network does for all of its
+    // instances only when it is destroyed (clear_pool_for_network). Release those of a detached instance with it, so
+    // they do not accumulate over the batches of propagate_constants.
+    const auto& inst = it->second;
+    for (const auto& memory : inst->get_intermediates_memories()) {
+        if (memory) {
+            get_memory_pool().release_memory(memory.get(), inst->get_node().get_unique_id(), id, get_id());
+        }
+    }
+    _primitives.erase(it);
 }
 
 void network::allocate_primitive_instance(const program_node& node) {
