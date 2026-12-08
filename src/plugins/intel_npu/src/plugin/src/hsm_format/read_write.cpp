@@ -68,7 +68,7 @@ parse_and_evaluate_runtime_requirements(
     OPENVINO_ASSERT(runtime_requirements_section);
 
     RuntimeRequirements runtime_requirements = runtime_requirements_section->get_runtime_requirements();
-    const RuntimeRequirementsEvaluationResult evaluation_result =
+    RuntimeRequirementsEvaluationResult evaluation_result =
         runtime_requirements.check_compatibility(type_evaluators, instance_evaluators);
     OPENVINO_ASSERT(evaluation_result.final_result != ov::CompatibilityCheck::UNSUPPORTED,
                     "The imported model is not compatible");

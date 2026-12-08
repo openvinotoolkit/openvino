@@ -107,6 +107,45 @@ Config CompiledModelPropertyManager::getConfig() const {
     return _config;
 }
 
+Config CompiledModelPropertyManager::getConfigForExport() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_config.get<EXPORT_RAW_BLOB>()) {
+        checkRawBlobExportSupported();
+    }
+    return _config;
+}
+
+void CompiledModelPropertyManager::checkRawBlobExportSupported() const {
+    OPENVINO_ASSERT(_graph != nullptr, "Missing graph");
+    OPENVINO_ASSERT(_graph->get_blob_type() == BlobType::ELF,
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the compiled model does not contain an ELF blob.");
+    OPENVINO_ASSERT(_graph->get_kind() == GraphKind::Weightful,
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the compiled model is a ",
+                    to_string(_graph->get_kind()),
+                    " one and requires an HSM container to be exported.");
+    OPENVINO_ASSERT(!_hsmSectionsRegistry.get().has_section_of_type(SectionTypeCode::BATCH_SIZE),
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the compiled model holds batch information that requires an HSM container to be exported.");
+
+    OPENVINO_ASSERT(_hsmSectionsRegistry.get().count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) == 1,
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the HSM sections registry contains more than one ELF main schedule.");
+    OPENVINO_ASSERT(!_hsmSectionsRegistry.get().has_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES),
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the HSM sections registry contains some ELF init schedules.");
+    OPENVINO_ASSERT(!_hsmSectionsRegistry.get().has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE),
+                    "Cannot export a raw blob (",
+                    ov::intel_npu::export_raw_blob.name(),
+                    "): the HSM sections registry contains a dynamic schedule.");
+}
+
 void CompiledModelPropertyManager::registerProperties() {
     _properties.clear();
 
@@ -162,7 +201,6 @@ void CompiledModelPropertyManager::registerProperties() {
     registerConfigProperty(DYNAMIC_SHAPE_TO_STATIC{}, false, true);
     registerConfigProperty(ENABLE_STRIDES_FOR{}, true, true);
     registerConfigProperty(ENABLE_WEIGHTLESS{}, true, true);
-    registerConfigProperty(EXPORT_RAW_BLOB{}, true, true);
     registerConfigProperty(IMPORT_RAW_BLOB{}, true, true);
     registerConfigProperty(PERF_COUNT{}, true, true);
     registerConfigProperty(PLATFORM{}, true, true);
@@ -238,11 +276,24 @@ void CompiledModelPropertyManager::registerProperties() {
             if (_graph != nullptr) {
                 _graph->set_workload_type(value.as<ov::WorkloadType>());
             }
-        });
-    register_property(
-        ov::cache_encryption_callbacks.name(),
-        true,
-        ov::PropertyMutability::WO,
+        }
+    );
+    register_property(ov::intel_npu::export_raw_blob.name(), false, ov::PropertyMutability::RW,
+        [this](const ov::AnyMap&) {
+            return _config.hasOpt(ov::intel_npu::export_raw_blob.name());
+        },
+        [this](const ov::AnyMap&) {
+            return _config.get<EXPORT_RAW_BLOB>();
+        },
+        [this](const ov::Any& value) {
+            const bool enableRawBlobExport = value.as<bool>();
+            if (enableRawBlobExport) {
+                checkRawBlobExportSupported();
+            }
+            _config.update(ov::intel_npu::export_raw_blob.name(), enableRawBlobExport);
+        }
+    );
+    register_property(ov::cache_encryption_callbacks.name(), true, ov::PropertyMutability::WO,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::cache_encryption_callbacks.name());
         },

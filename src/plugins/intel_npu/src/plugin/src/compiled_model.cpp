@@ -23,18 +23,6 @@
 #include "openvino/pass/constant_folding.hpp"
 #include "transformations/utils/utils.hpp"
 
-namespace {
-
-using namespace intel_npu;
-
-bool blob_contains_only_main_schedule(const HSMSectionsRegistry& hsmSectionsRegistry) {
-    return (hsmSectionsRegistry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) == 1) &&
-           !hsmSectionsRegistry.has_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES) &&
-           !hsmSectionsRegistry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
-}
-
-}  // namespace
-
 namespace intel_npu {
 
 CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
@@ -147,18 +135,13 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 void CompiledModel::export_model(std::ostream& stream) const {
     _logger.debug("CompiledModel::export_model");
 
-    const Config config = _propertiesManager->getConfig();
+    const Config config = _propertiesManager->getConfigForExport();
     if (!config.get<EXPORT_RAW_BLOB>()) {
         // set_property(ov::cache_encryption_callbacks) and export_model() called on multiple simultaneous threads leads
         // to a data race. Thus the need to borrow the mutex.
         std::lock_guard<std::mutex> lock(_propertiesManager->getMutex());
         hsm::write_to(stream, _hsmSectionsRegistry);
         return;
-    }
-
-    if (!blob_contains_only_main_schedule(_hsmSectionsRegistry)) {
-        OPENVINO_THROW("Received a request to export the compiled model using the raw format, but multiple compiler "
-                       "schedules have been found. The raw format supports only a single compiler schedule.");
     }
 
     if (!(config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&

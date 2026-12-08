@@ -73,7 +73,7 @@ inline bool has_only_digits(const std::string_view sv) {
     return !sv.empty() && std::all_of(sv.begin(), sv.end(), [](unsigned char c) {
         return std::isdigit(c);
     });
-};
+}
 
 }  // namespace utils
 
