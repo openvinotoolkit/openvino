@@ -62,15 +62,6 @@ public:
             ov::test::utils::register_template_plugin(core);
         #endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
 
-        std::vector<std::string> deviceNames =
-            core.get_property("NPU", ov::available_devices.name()).as<std::vector<std::string>>();
-        for (const auto& name : deviceNames) {
-            if (target_device.find(name) != std::string::npos) {
-                isTargetDevice = true;
-                break;
-            }
-        }
-
         APIBaseTest::SetUp();
     }
 
@@ -267,14 +258,10 @@ protected:
     ov::AnyMap configuration;
     std::string selectedModelName;
     std::string target_device;
-    bool isTargetDevice = false;
 };
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileCreateInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kThreadCount = 4;
     auto referenceModel = createModelByName(selectedModelName);
@@ -317,9 +304,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileCreateInfer) {
 // reference is rejected. This guards the concurrency checks against silently accepting cross-request swaps.
 TEST_P(InferWithHostCompileMultithreadTests, MT_CrossRequestOutputMismatchIsRejected) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shape = makeInputShape(referenceModel, 1, false);
@@ -373,9 +357,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CrossRequestOutputMismatchIsReje
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelCreateRequestAndInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kThreadCount = 8;
     auto referenceModel = createModelByName(selectedModelName);
@@ -418,9 +399,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelCreateReque
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_ConcurrentInferThenSetPriorityAndInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kThreadCount = 8;
     auto referenceModel = createModelByName(selectedModelName);
@@ -510,9 +488,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_ConcurrentInferThenSetPriorityAn
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequestsMultiInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kThreadCount = 4;
     constexpr size_t kModelCount = 3;
@@ -610,9 +585,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequests
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOutputTensorInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kThreadCount = 4;
     constexpr size_t kInferLoops = 3;
@@ -682,9 +654,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOu
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileZeroInputOutputTensorInfer) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kThreadCount = 4;
     constexpr size_t kInferLoops = 3;
@@ -757,9 +726,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileZeroInputOutputT
 
 TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     constexpr size_t kModelCount = 4;
     constexpr size_t kThreadCount = 4;
@@ -879,8 +845,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
     }
 }
 
-const std::vector<std::string> mtDevices = {"NPU.4000", "NPU.5010", "NPU.6010"};
-
 const std::vector<ov::AnyMap> mtConfigs = {
     {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
@@ -893,11 +857,11 @@ const std::vector<ov::AnyMap> mtConfigs = {
     },
 };
 
-const std::vector<std::string> mtModelNames = {"ESPCN_x2_DynHW_H1080xW960"};
+const std::vector<std::string> mtModelNames = {"ESPCN_x2_DynHW_H504xW672"};
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileMultithreadTests,
-                         ::testing::Combine(::testing::ValuesIn(mtDevices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(mtConfigs),
                                             ::testing::ValuesIn(mtModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileMultithreadTests>);
