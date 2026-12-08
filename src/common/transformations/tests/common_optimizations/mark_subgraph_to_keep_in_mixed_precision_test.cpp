@@ -8,10 +8,13 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/greater.hpp"
+#include "openvino/op/interpolate.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/maximum.hpp"
@@ -22,8 +25,10 @@
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/sin.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/tile.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
 #include "openvino/opsets/opset2_decl.hpp"
@@ -38,6 +43,36 @@ using namespace std;
 using namespace ov::opset10;
 
 namespace v0 = ov::op::v0;
+
+TEST_F(TransformationTestsF, KeepCumulativeTrigPhaseInFP32) {
+    const auto input = std::make_shared<Parameter>(element::f32, PartialShape{1, -1, 2});
+    const auto axis = Constant::create(element::i64, Shape{}, {1});
+    const auto accumulated = std::make_shared<CumSum>(input, axis);
+    const auto scale = Constant::create(element::f32, Shape{}, {300.0f});
+    const auto phase = std::make_shared<Multiply>(scale, accumulated);
+    const auto order = Constant::create(element::i64, Shape{3}, {0, 2, 1});
+    const auto transposed = std::make_shared<Transpose>(phase, order);
+    op::v11::Interpolate::InterpolateAttrs attrs;
+    attrs.mode = op::v11::Interpolate::InterpolateMode::LINEAR;
+    attrs.shape_calculation_mode = op::v11::Interpolate::ShapeCalcMode::SIZES;
+    const auto sizes = Constant::create(element::i64, Shape{1}, {600});
+    const auto axes = Constant::create(element::i64, Shape{1}, {2});
+    const auto resized = std::make_shared<op::v11::Interpolate>(transposed, sizes, axes, attrs);
+    const auto sin = std::make_shared<Sin>(resized);
+    const auto cos = std::make_shared<Cos>(resized);
+    const auto unrelated_scale = Constant::create(element::f32, Shape{}, {2.0f});
+    const auto unrelated_phase = std::make_shared<Multiply>(input, unrelated_scale);
+    const auto unrelated_sin = std::make_shared<Sin>(unrelated_phase);
+    model = std::make_shared<Model>(OutputVector{sin, cos, unrelated_sin}, ParameterVector{input});
+
+    model_ref = model;
+    model = model_ref->clone();
+    for (const auto& node : NodeVector{accumulated, scale, phase, transposed, resized, sin, cos}) {
+        disable_conversion(node, element::f16);
+    }
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+}
+
 TEST(TransformationTests, keep_precission_sensitive_fp32_1) {
     shared_ptr<Model> model, model_ref;
     pass::Manager manager;

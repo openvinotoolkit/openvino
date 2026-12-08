@@ -3,11 +3,14 @@
 //
 
 #include "activation.hpp"
+
+#include <cmath>
+
+#include "common_test_utils/node_builders/activation.hpp"
 #include "gtest/gtest.h"
 #include "internal_properties.hpp"
-#include "utils/cpu_test_utils.hpp"
-#include "common_test_utils/node_builders/activation.hpp"
 #include "shared_test_classes/single_op/activation.hpp"
+#include "utils/cpu_test_utils.hpp"
 #if defined(OPENVINO_ARCH_RISCV64)
 #   include "nodes/kernels/riscv64/cpu_isa_traits.hpp"
 #endif
@@ -98,8 +101,15 @@ void ActivationLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targe
             in_data.range = range;
             in_data.resolution = resolution;
             tensor = ov::test::utils::create_and_fill_tensor(funcInput.get_element_type(), targetInputStaticShapes[i], in_data);
-            // cover Sign NAN test case
-            if ((activationType == utils::ActivationTypes::Sign) && funcInput.get_element_type() == ov::element::f32) {
+            if (activationType == utils::ActivationTypes::Log && funcInput.get_element_type() == ov::element::f32 &&
+                tensor.get_size() >= 4) {
+                auto* data = tensor.data<float>();
+                data[0] = 1.0f - 0x1p-21f;
+                data[1] = std::nextafter(1.0f, 0.0f);
+                data[2] = 1.0f;
+                data[3] = std::nextafter(1.0f, 2.0f);
+            } else if ((activationType == utils::ActivationTypes::Sign) &&
+                       funcInput.get_element_type() == ov::element::f32) {
                 static_cast<float*>(tensor.data())[0] = std::numeric_limits<float>::quiet_NaN();
             } else if ((activationType == utils::ActivationTypes::Floor ||
                         activationType == utils::ActivationTypes::Ceiling) &&
@@ -176,10 +186,10 @@ void ActivationLayerCPUTest::SetUp() {
 #endif
         inputShapes.front().first.rank().get_length() > 5))    // @todo tmp fallback to ref, remove after 6D+ ranks are properly supported
         selectedType = std::string("ref_") + netPrecision.to_string();
-#else
-    if (activationType == utils::ActivationTypes::Log)  // @todo tmp fallback to ref, remove after Log is supported in emitters
-        selectedType = std::string("ref_") + netPrecision.to_string();
 #endif
+    if (activationType == utils::ActivationTypes::Log) {
+        selectedType = std::string("ref_") + netPrecision.to_string();
+    }
 
     init_input_shapes(inputShapes);
 
@@ -200,6 +210,9 @@ void ActivationLayerCPUTest::SetUp() {
 #endif
     if (netPrecision == ov::element::bf16 && outPrecision == ov::element::f32) {
         abs_threshold = 6e-2;
+    }
+    if (activationType == utils::ActivationTypes::Log) {
+        abs_threshold = 0.0;
     }
 }
 
