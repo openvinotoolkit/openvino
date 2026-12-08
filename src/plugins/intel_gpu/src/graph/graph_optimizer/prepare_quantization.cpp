@@ -737,6 +737,20 @@ static void optimize_moe_3gemm_fused_decompression_parameters(moe_node& node, pr
     using ov::intel_gpu::ocl::MOE3GemmInputIndex;
     auto prim = node.get_primitive();
     const auto& cfg = prim->_config;
+    if (prim->_is_gemm2_bias_swiglu_clamp) {
+        // Slot 7 (SCALE_1) holds GEMM2_BIAS_DOWN [E, 1, H] — only reorder SCALE_0 (+ZP_0) and SCALE_2 (+ZP_2).
+        constexpr std::array<size_t, 2> gemm2_scale_indices{
+            static_cast<size_t>(MOE3GemmInputIndex::SCALE_0),
+            static_cast<size_t>(MOE3GemmInputIndex::SCALE_2),
+        };
+        for (size_t idx : gemm2_scale_indices) {
+            reorder_decompression_param_to_byfx(node, idx, p);
+            if (cfg.has_zp) {
+                reorder_decompression_param_to_byfx(node, idx + 1, p);
+            }
+        }
+        return;
+    }
     // Routed-expert scales (gate/up/down); zp at +1 when has_zp.
     constexpr std::array<size_t, 3> routed_scale_indices{
         static_cast<size_t>(MOE3GemmInputIndex::SCALE_0),

@@ -312,16 +312,21 @@ inline void FUNC(d_on_lanes_token)(float state[V_BLOCK_SIZE][K_LANE_ELEMS],
                                 float b_g,
                                 float b_beta,
                                 float* o_val) {
-    float update[V_BLOCK_SIZE];
+    float hk_part[V_BLOCK_SIZE];
     unroll_for(int p = 0; p < V_BLOCK_SIZE; ++p) {
         float acc[WAYS_D];
         unroll_for(int a = 0; a < WAYS_D; ++a) acc[a] = state[p][a] * kv[a];
         unroll_for(int c = WAYS_D; c < K_LANE_ELEMS; ++c) acc[c % WAYS_D] += state[p][c] * kv[c];
         float part = 0.0f;
         unroll_for(int a = 0; a < WAYS_D; ++a) part += acc[a];
-        const float h_k = sub_group_reduce_add(part) * b_g;
+        hk_part[p] = part;
+    }
+    float update[V_BLOCK_SIZE];
+    unroll_for(int p = 0; p < V_BLOCK_SIZE; ++p) {
+        const float h_k = sub_group_reduce_add(hk_part[p]) * b_g;
         update[p] = (v_val[p] - h_k) * b_beta;
     }
+    float out_part[V_BLOCK_SIZE];
     unroll_for(int p = 0; p < V_BLOCK_SIZE; ++p) {
         float acc[WAYS_D];
         unroll_for(int a = 0; a < WAYS_D; ++a) {
@@ -334,7 +339,10 @@ inline void FUNC(d_on_lanes_token)(float state[V_BLOCK_SIZE][K_LANE_ELEMS],
         }
         float part = 0.0f;
         unroll_for(int a = 0; a < WAYS_D; ++a) part += acc[a];
-        o_val[p] = sub_group_reduce_add(part);
+        out_part[p] = part;
+    }
+    unroll_for(int p = 0; p < V_BLOCK_SIZE; ++p) {
+        o_val[p] = sub_group_reduce_add(out_part[p]);
     }
 }
 
@@ -346,8 +354,7 @@ inline void FUNC(d_on_lanes_snapshot)(__global INPUT3_TYPE* sp, float state[V_BL
 #endif
 
 // reqd_work_group_size lets the compiler prove the launch shape and therefore
-// prove gate, beta and the prefetch addresses uniform. The host sets it under
-// d-on-lanes.
+// prove gate, beta and the prefetch addresses uniform.
 #if OCL_REQD_WG
 __attribute__((reqd_work_group_size(SUBGROUP_SIZE, 1, 1)))
 #endif
@@ -374,7 +381,15 @@ KERNEL(paged_gated_delta_net_opt)
  int k_token_stride,
  int k_head_stride,
  int v_token_stride,
- int v_head_stride) {
+ int v_head_stride,
+ int scalar_meta_mask,
+ int seq0_token_begin,
+ int seq0_token_end,
+ int seq0_block_begin,
+ int seq0_past_len,
+ int seq0_interval,
+ int seq0_init_block,
+ int seq0_next_block) {
     const int v_tile = (int)get_group_id(0);
     const int h = (int)get_global_id(1);
     const int seq = (int)get_global_id(2);
@@ -383,17 +398,18 @@ KERNEL(paged_gated_delta_net_opt)
 
     const float scale_factor = SCALE_FACTOR;
 
-    const int token_begin = subsequence_begins[seq];
-    const int token_end = subsequence_begins[seq + 1];
-    const int block_begin = block_indices_begins[seq];
-    const int past_len = past_lens[seq];
-    const int interval = cache_interval[seq];
+    const int seq0_mask = (seq == 0) ? scalar_meta_mask : 0;
+    const int token_begin = (seq0_mask & 1) ? seq0_token_begin : subsequence_begins[seq];
+    const int token_end = (seq0_mask & 1) ? seq0_token_end : subsequence_begins[seq + 1];
     // An empty subsequence has nothing to update, and the reads below would go
     // past its end in query, key, value, gate and beta and take a snapshot block
     // it need not have. Uniform across the work group.
     if (token_begin >= token_end) {
         return;
     }
+    const int block_begin = (seq0_mask & 2) ? seq0_block_begin : block_indices_begins[seq];
+    const int past_len = (seq0_mask & 8) ? seq0_past_len : past_lens[seq];
+    const int interval = (seq0_mask & 16) ? seq0_interval : cache_interval[seq];
     const int prev_nums = interval > 0 ? past_len % interval : 0;
 
     const int group_size = V_HEAD_NUM / K_HEAD_NUM;
@@ -403,11 +419,11 @@ KERNEL(paged_gated_delta_net_opt)
     const int v_head_base = (h + value_head_offset) * v_head_stride;
     const int state_stride = K_HEAD_DIM * V_HEAD_DIM;
 
-    const int initial_block_id = block_indices[block_begin];
+    const int initial_block_id = (seq0_mask & 4) ? seq0_init_block : block_indices[block_begin];
     // The first snapshot's block, which a non-empty subsequence always writes,
     // read ahead so that the snapshot does not wait for it behind the output
     // stores.
-    int next_block_id = block_indices[block_begin + 1];
+    int next_block_id = (seq0_mask & 4) ? seq0_next_block : block_indices[block_begin + 1];
     const long initial_base =
         (long)(initial_block_id * V_HEAD_NUM + h) * state_stride + (long)start_iv * K_HEAD_DIM;
 
@@ -540,16 +556,16 @@ KERNEL(paged_gated_delta_net_opt)
                 }
 
 #if PF_AHEAD > 0
-                // PF_BYTES is the size of each prefetch request; it is not meant
-                // to cover the row. The prefetch issues one request each for q,
-                // k and v per token, at the start of each one's row.
+                // Prefetch the full q, k and v tile slice PF_AHEAD tokens ahead
+                // (crucial when q, k, v are strided Crop views with 16 KiB/token
+                // stride and K_HEAD_DIM = 128 spans two 128-byte cache lines).
                 {
                     pfq += pq;
                     pfk += pk;
                     pfv += pv;
-                    prefetch(pfq, PF_BYTES / sizeof(INPUT0_TYPE));
-                    prefetch(pfk, PF_BYTES / sizeof(INPUT1_TYPE));
-                    prefetch(pfv, PF_BYTES / sizeof(INPUT2_TYPE));
+                    prefetch(pfq, K_HEAD_DIM);
+                    prefetch(pfk, K_HEAD_DIM);
+                    prefetch(pfv, V_BLOCK_SIZE);
                 }
 #endif
 

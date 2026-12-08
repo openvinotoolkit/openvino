@@ -143,6 +143,10 @@ TEST(moe_unit, moe_gather_test_cached) {
     test_moe_gather<float>(true, 64);
 }
 
+TEST(moe_unit, moe_gather_test_gemma4_2816) {
+    test_moe_gather<float>(false, 2816);
+}
+
 // Rank-3 hidden states whose token axis disagrees with has_batch_dim (e.g. PagedAttention [T,1,H] with has_batch_dim=true).
 // Runs prefill -> decode -> prefill on one network to also cover output buffer reuse across shape changes.
 static void test_moe_gather_rank3(bool has_batch_dim, bool tokens_first) {

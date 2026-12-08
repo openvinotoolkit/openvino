@@ -13,6 +13,7 @@ TEST(moe_offload_primitive_test, default_offload_fields) {
     ASSERT_TRUE(prim._otd.weight_bin_offsets.empty());
     ASSERT_TRUE(prim._otd.weights_path.empty());
     ASSERT_EQ(prim._otd.lru_expert_num, 0U);
+    ASSERT_FALSE(prim._is_gemm2_bias_swiglu_clamp);
 }
 
 TEST(moe_offload_primitive_test, construct_with_offload_params) {
@@ -88,4 +89,16 @@ TEST(moe_offload_primitive_test, equality_with_offload_fields) {
         "/path/a.bin",
         16);
     ASSERT_FALSE(prim1 == prim5);
+
+    // Different _is_gemm2_bias_swiglu_clamp -> not equal
+    cldnn::moe_3gemm_fused_compressed prim6(
+        "test_moe",
+        {cldnn::input_info("input0")},
+        config,
+        offsets,
+        "/path/a.bin",
+        16,
+        true);
+    ASSERT_TRUE(prim6._is_gemm2_bias_swiglu_clamp);
+    ASSERT_FALSE(prim1 == prim6);
 }

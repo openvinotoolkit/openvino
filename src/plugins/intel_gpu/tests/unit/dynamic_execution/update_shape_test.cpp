@@ -6,6 +6,7 @@
 #include "random_generator.hpp"
 
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/shape_of.hpp>
 #include <intel_gpu/primitives/broadcast.hpp>
@@ -921,6 +922,138 @@ TEST(update_shape_test, fc_fused_eltwise_input_from_optimized_reshape) {
             }
         }
     }
+}
+
+TEST(update_shape_test, steady_state_in_place_crop_reshape_rebinds_buffer_and_preserves_values) {
+    auto& engine = get_test_engine();
+
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto split_lengths_mem = engine.allocate_memory({{3}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {2});
+    set_values<int64_t>(split_lengths_mem, {4, 4, 4});
+
+    topology topo(
+        input_layout("input", layout{ov::PartialShape{-1, 1, 12}, data_types::f32, format::bfyx}),
+        data("axis", axis_mem),
+        data("split_lengths", split_lengths_mem),
+        crop("split0", {input_info("input"), input_info("axis"), input_info("split_lengths")},
+             tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 0, 2),
+        crop("split1", {input_info("input"), input_info("axis"), input_info("split_lengths")},
+             tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 1, 2),
+        crop("split2", {input_info("input"), input_info("axis"), input_info("split_lengths")},
+             tensor(1), tensor(0), crop_ngraph_op_mode::variadic_split, 2, 2),
+        reshape("r0", input_info("split0"), false, {-1, 2, 2}, ov::PartialShape{-1, 2, 2}, reshape::reshape_mode::base),
+        reshape("r1", input_info("split1"), false, {-1, 2, 2}, ov::PartialShape{-1, 2, 2}, reshape::reshape_mode::base),
+        reshape("r2", input_info("split2"), false, {-1, 2, 2}, ov::PartialShape{-1, 2, 2}, reshape::reshape_mode::base),
+        eltwise("sum01", {input_info("r0"), input_info("r1")}, eltwise_mode::sum),
+        eltwise("sum012", {input_info("sum01"), input_info("r2")}, eltwise_mode::sum),
+        reorder("output", input_info("sum012"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topo, config);
+
+    auto run_step = [&](int64_t seq_len, float base_val, cldnn::memory::ptr reuse_mem = nullptr) {
+        auto mem = reuse_mem ? reuse_mem : engine.allocate_memory(layout{ov::PartialShape{seq_len, 1, 12}, data_types::f32, format::bfyx});
+        std::vector<float> vals(static_cast<size_t>(seq_len * 12));
+        for (size_t i = 0; i < vals.size(); ++i) {
+            vals[i] = base_val + static_cast<float>(i);
+        }
+        set_values(mem, vals);
+        net.set_input_data("input", mem);
+        auto outputs = net.execute();
+        auto out_mem = outputs.at("output").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        EXPECT_EQ(out_ptr.size(), static_cast<size_t>(seq_len * 4));
+        for (int64_t t = 0; t < seq_len; ++t) {
+            for (int64_t c = 0; c < 4; ++c) {
+                const float expected = vals[t * 12 + c] + vals[t * 12 + 4 + c] + vals[t * 12 + 8 + c];
+                EXPECT_NEAR(out_ptr[t * 4 + c], expected, 1e-4f) << "seq_len=" << seq_len << " t=" << t << " c=" << c;
+            }
+        }
+        return mem;
+    };
+
+    // Prefill (T=4) -> Decode 1 (T=1) -> Decode 2 (T=1, same buffer) -> Decode 3 (T=1, newly allocated buffer)
+    run_step(4, 1.0f);
+    auto decode_buf_a = run_step(1, 10.0f);
+    EXPECT_TRUE(net.get_primitive("split1")->can_be_optimized());
+    EXPECT_TRUE(net.get_primitive("split2")->can_be_optimized());
+    run_step(1, 25.0f, decode_buf_a);
+    run_step(1, -7.5f, nullptr);
+}
+
+TEST(update_shape_test, paged_attention_shape_infer_deps_only_when_scores_enabled) {
+    auto& engine = get_test_engine();
+    auto dyn_f16 = layout{ov::PartialShape{-1, 128}, data_types::f16, format::bfyx};
+    auto cache_f16 = layout{ov::PartialShape{-1, 2, 64, 16}, data_types::f16, format::bfyx};
+    auto dyn_i32 = layout{ov::PartialShape::dynamic(1), data_types::i32, format::bfyx};
+    auto scalar_f16 = layout{ov::PartialShape{1}, data_types::f16, format::bfyx};
+    auto scalar_i32 = layout{ov::PartialShape{1}, data_types::i32, format::bfyx};
+    auto empty_f16 = layout{ov::PartialShape{0}, data_types::f16, format::bfyx};
+    auto empty_i32 = layout{ov::PartialShape{0}, data_types::i32, format::bfyx};
+
+    auto make_pa_topo = [&](size_t num_outputs) {
+        std::vector<input_info> pa_inputs = {
+            input_info("query"), input_info("key"), input_info("value"),
+            input_info("key_cache"), input_info("value_cache"),
+            input_info("past_lens"), input_info("subsequence_begins"),
+            input_info("block_indices"), input_info("block_indices_begins"),
+            input_info("scale"), input_info("sliding_window"), input_info("alibi"),
+            input_info("max_context_len"), input_info("score_aggregation_window"),
+            input_info("rotated_block_indices"), input_info("rotation_deltas"), input_info("rotation_trig_lut"),
+            input_info("xattention_threshold"), input_info("xattention_block_size"), input_info("xattention_stride"),
+            input_info("sinks"), input_info("adaptive_rkv_start_size"), input_info("adaptive_rkv_evictable_sizes"),
+            input_info("adaptive_rkv_diversity_block_set_indices"), input_info("adaptive_rkv_diversity_block_set_indices_begins"),
+            input_info("token_type_ids"), input_info("qq_bias"), input_info("qq_bias_begins")
+        };
+        auto pa_prim = paged_attention("paged_attention", pa_inputs);
+        pa_prim.k_head_size = 64;
+        pa_prim.v_head_size = 64;
+        pa_prim.kv_heads_num = 2;
+        pa_prim.heads_num = 2;
+        pa_prim.scale_val = 1.f;
+        pa_prim.num_outputs = num_outputs;
+        pa_prim.is_key_by_channel = true;
+
+        topology topo;
+        topo.add(input_layout("query", dyn_f16), input_layout("key", dyn_f16), input_layout("value", dyn_f16));
+        topo.add(input_layout("key_cache", cache_f16), input_layout("value_cache", layout{ov::PartialShape{-1, 2, 16, 64}, data_types::f16, format::bfyx}));
+        topo.add(input_layout("past_lens", dyn_i32), input_layout("subsequence_begins", dyn_i32));
+        topo.add(input_layout("block_indices", dyn_i32), input_layout("block_indices_begins", dyn_i32));
+        topo.add(input_layout("scale", scalar_f16), input_layout("sliding_window", scalar_i32), input_layout("alibi", empty_f16));
+        topo.add(input_layout("max_context_len", scalar_i32), input_layout("score_aggregation_window", empty_i32));
+        topo.add(input_layout("rotated_block_indices", scalar_i32),
+                 input_layout("rotation_deltas", layout{ov::PartialShape{1, 1}, data_types::i32, format::bfyx}),
+                 input_layout("rotation_trig_lut", layout{ov::PartialShape{1, 1}, data_types::f32, format::bfyx}));
+        topo.add(input_layout("xattention_threshold", layout{ov::PartialShape{1}, data_types::f32, format::bfyx}),
+                 input_layout("xattention_block_size", layout{ov::PartialShape{}, data_types::i32, format::bfyx}),
+                 input_layout("xattention_stride", layout{ov::PartialShape{}, data_types::i32, format::bfyx}));
+        topo.add(input_layout("sinks", layout{ov::PartialShape{0, 0, 0, 0}, data_types::f32, format::bfyx}));
+        topo.add(input_layout("adaptive_rkv_start_size", layout{ov::PartialShape{}, data_types::i32, format::bfyx}),
+                 input_layout("adaptive_rkv_evictable_sizes", scalar_i32),
+                 input_layout("adaptive_rkv_diversity_block_set_indices", scalar_i32),
+                 input_layout("adaptive_rkv_diversity_block_set_indices_begins", scalar_i32));
+        topo.add(input_layout("token_type_ids", scalar_i32),
+                 input_layout("qq_bias", layout{ov::PartialShape{16}, data_types::u8, format::bfyx}),
+                 input_layout("qq_bias_begins", layout{ov::PartialShape{2}, data_types::i32, format::bfyx}));
+        topo.add(pa_prim);
+        return topo;
+    };
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network net_no_scores(engine, make_pa_topo(1), cfg);
+    const auto& pa_no_scores = net_no_scores.get_primitive("paged_attention")->get_node();
+    EXPECT_TRUE(pa_no_scores.get_shape_infer_dependencies().empty());
+    EXPECT_FALSE(pa_no_scores.get_lockable_input_ids().empty());
+
+    network net_with_scores(engine, make_pa_topo(2), cfg);
+    const auto& pa_with_scores = net_with_scores.get_primitive("paged_attention")->get_node();
+    ASSERT_EQ(pa_with_scores.get_shape_infer_dependencies(),
+              std::vector<size_t>{static_cast<size_t>(cldnn::paged_attention::PagedAttentionInputIdx::PAST_LENS)});
 }
 
 }  // update_shape_test

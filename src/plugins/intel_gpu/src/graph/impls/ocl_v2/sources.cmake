@@ -165,6 +165,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_short.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_type_utils.cl
+    ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net_wy.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_selective_ssm_jit_precompute.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_selective_ssm_large_state.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_selective_ssm_opt.cl

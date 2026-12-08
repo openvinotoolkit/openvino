@@ -39,8 +39,14 @@ public:
     }
 
     std::vector<size_t> get_shape_infer_dependencies() const override {
-        const auto lockable_input_ids = get_lockable_input_ids();
-        std::vector<size_t> input_ports(lockable_input_ids.begin(), lockable_input_ids.end());
+        if (!typed_desc()->has_scores_output()) {
+            return {};
+        }
+
+        std::vector<size_t> input_ports = { PagedAttentionInputIdx::PAST_LENS };
+        if (typed_desc()->has_adaptive_rkv) {
+            input_ports.push_back(PagedAttentionInputIdx::ADAPTIVE_RKV_EVICTABLE_SIZES);
+        }
 
         return input_ports;
     }

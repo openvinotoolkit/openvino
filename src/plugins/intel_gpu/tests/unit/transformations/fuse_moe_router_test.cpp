@@ -17,7 +17,9 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/sigmoid.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -160,6 +162,90 @@ TEST_F(TransformationTestsF, FuseMoERouter_unsupported_activation_type) {
     model = std::make_shared<ov::Model>(ov::OutputVector{weights_out, indices_out}, ov::ParameterVector{hidden_states});
     manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{ov::element::f16});
 }
+
+using TopKSoftmaxParams = std::tuple<ov::element::Type, bool, bool, bool>;  // precision, with_bias_add, with_identity_slice, with_convert_on_indices
+
+class FuseMoETopKSoftmaxRouterTest : public TransformationTestsF, public ::testing::WithParamInterface<TopKSoftmaxParams> {
+public:
+    static std::string get_test_case_name(const ::testing::TestParamInfo<TopKSoftmaxParams>& info) {
+        const auto& [dt, with_bias, with_slice, with_conv] = info.param;
+        return std::string("TopKSoftmax_") + dt.get_type_name() + (with_bias ? "_Bias" : "_NoBias") +
+               (with_slice ? "_Slice" : "_NoSlice") + (with_conv ? "_ConvertI64" : "_DirectI32");
+    }
+};
+
+TEST_P(FuseMoETopKSoftmaxRouterTest, CompareFunctions) {
+    const auto [data_precision, with_bias_add, with_identity_slice, with_convert_on_indices] = GetParam();
+    constexpr size_t num_expert = 32;
+    constexpr size_t top_k = 4;
+    {
+        auto hidden_states = std::make_shared<ov::op::v0::Parameter>(data_precision, PartialShape{-1, 2880});
+        auto router_w = op::v0::Constant::create(data_precision, Shape{num_expert, 2880}, {0.1f});
+        ov::Output<ov::Node> logits = std::make_shared<ov::op::v0::MatMul>(hidden_states, router_w, false, true);
+        if (with_bias_add) {
+            auto router_b = op::v0::Constant::create(data_precision, Shape{1, num_expert}, {0.05f});
+            logits = std::make_shared<ov::op::v1::Add>(logits, router_b);
+        }
+
+        const auto idx_type = with_convert_on_indices ? ov::element::i64 : ov::element::i32;
+        auto k_const = op::v0::Constant::create(element::i32, Shape{}, {static_cast<int32_t>(top_k)});
+        auto topk = std::make_shared<ov::op::v11::TopK>(logits,
+                                                        k_const,
+                                                        -1,
+                                                        ov::op::v11::TopK::Mode::MAX,
+                                                        ov::op::v11::TopK::SortType::SORT_VALUES,
+                                                        idx_type);
+
+        ov::Output<ov::Node> weights;
+        if (with_identity_slice) {
+            auto sm = std::make_shared<ov::op::v1::Softmax>(topk->output(0), 1);
+            auto stop = std::make_shared<ov::op::v3::ShapeOf>(topk->output(1), element::i64);
+            auto start = op::v0::Constant::create(element::i64, Shape{2}, {0, 0});
+            auto step = op::v0::Constant::create(element::i64, Shape{2}, {1, 1});
+            auto axes = op::v0::Constant::create(element::i64, Shape{2}, {0, 1});
+            weights = std::make_shared<ov::op::v8::Slice>(sm, start, stop, step, axes);
+        } else {
+            weights = std::make_shared<ov::op::v8::Softmax>(topk->output(0), -1);
+        }
+
+        ov::Output<ov::Node> indices = topk->output(1);
+        if (with_convert_on_indices) {
+            indices = std::make_shared<ov::op::v0::Convert>(indices, ov::element::i32);
+        }
+
+        auto weights_out = std::make_shared<ov::op::v0::Unsqueeze>(weights, op::v0::Constant::create(element::i32, Shape{1}, {0}));
+        auto indices_out = std::make_shared<ov::op::v0::Unsqueeze>(indices, op::v0::Constant::create(element::i32, Shape{1}, {0}));
+        model = std::make_shared<ov::Model>(ov::OutputVector{weights_out, indices_out}, ov::ParameterVector{hidden_states});
+    }
+    manager.register_pass<FuseMoERouter>(std::vector<ov::element::Type>{data_precision});
+    {
+        auto hidden_states = std::make_shared<ov::op::v0::Parameter>(data_precision, PartialShape{-1, 2880});
+        auto router_w = op::v0::Constant::create(data_precision, Shape{num_expert, 2880}, {0.1f});
+        ov::Output<ov::Node> logits = std::make_shared<ov::op::v0::MatMul>(hidden_states, router_w, false, true);
+        if (with_bias_add) {
+            auto router_b = op::v0::Constant::create(data_precision, Shape{1, num_expert}, {0.05f});
+            logits = std::make_shared<ov::op::v1::Add>(logits, router_b);
+        }
+
+        ov::intel_gpu::op::MoERouterFused::Config router_config{
+            num_expert,
+            top_k,
+            ov::intel_gpu::op::MoERouterFused::RoutingType::SOFTMAX};
+        auto router_node = std::make_shared<ov::intel_gpu::op::MoERouterFused>(ov::OutputVector{logits}, router_config);
+
+        auto weights_out = std::make_shared<ov::op::v0::Unsqueeze>(router_node->output(0), op::v0::Constant::create(element::i32, Shape{1}, {0}));
+        auto indices_out = std::make_shared<ov::op::v0::Unsqueeze>(router_node->output(1), op::v0::Constant::create(element::i32, Shape{1}, {0}));
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{weights_out, indices_out}, ov::ParameterVector{hidden_states});
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         FuseMoETopKSoftmaxRouterTest,
+                         ::testing::Combine(::testing::Values(element::f16, element::f32),
+                                            ::testing::Values(true, false),
+                                            ::testing::Values(true, false),
+                                            ::testing::Values(true, false)),
+                         FuseMoETopKSoftmaxRouterTest::get_test_case_name);
 
 }  // namespace intel_gpu
 }  // namespace test

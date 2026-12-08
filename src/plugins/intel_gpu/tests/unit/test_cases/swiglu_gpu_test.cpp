@@ -529,3 +529,89 @@ TEST_P(swiglu_2dtype_test, dynamic) {
             << " gpu=" << gpu_val << " ref=" << ref_val << " diff=" << diff;
     }
 }
+
+// GPT-OSS-20B dynamic interleaved SwiGLU ([?, 4, 5760] -> [?, 4, 2880], glu_stride == 2,
+// clamp = [-7.0f, 7.0f], swish_beta = 1.702f, up_add_val = 1.0f, gate_idx = 0 & 1) forcing swiglu_gpu_opt.
+TEST(swiglu_gpu_test, swiglu_dyn_fp16_interleaved_stride2_clamp_gpt_oss) {
+    auto& engine = get_test_engine();
+    constexpr int32_t top_k = 4;
+    constexpr int32_t out_width = 2880;
+    constexpr int32_t in_width = 2 * out_width;
+    constexpr int32_t glu_stride = 2;
+    constexpr float clamp_min = -7.0f;
+    constexpr float clamp_max = 7.0f;
+    constexpr float swish_beta = 1.702f;
+    constexpr float up_add_val = 1.0f;
+
+    for (int32_t gate_idx : {0, 1}) {
+        SCOPED_TRACE("gate_idx=" + std::to_string(gate_idx));
+        auto input_layout_dyn = layout{ov::PartialShape{ov::Dimension::dynamic(), top_k, in_width}, data_types::f16, format::bfyx};
+
+        topology topo;
+        topo.add(input_layout("input", input_layout_dyn));
+        topo.add(swiglu("swiglu",
+                        input_info("input"),
+                        -1,
+                        glu_stride,
+                        ov::op::internal::GLU::GluType::Swish,
+                        gate_idx,
+                        clamp_min,
+                        clamp_max,
+                        swish_beta,
+                        up_add_val,
+                        tensor()));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        ov::intel_gpu::ImplForcingMap forced{
+            {"swiglu", ov::intel_gpu::ImplementationDesc{format::bfyx, "swiglu_gpu_opt"}},
+        };
+        config.set_property(ov::intel_gpu::force_implementations(forced));
+
+        network net(engine, topo, config);
+        ASSERT_NE(net.get_primitive("swiglu")->get_impl(), nullptr);
+        ASSERT_TRUE(net.get_primitive("swiglu")->get_impl()->is_dynamic());
+
+        for (int32_t seq_len : {1, 5}) {
+            SCOPED_TRACE("seq_len=" + std::to_string(seq_len));
+            const int32_t C = seq_len * top_k;
+            auto input_mem = engine.allocate_memory({ov::PartialShape{seq_len, top_k, in_width}, data_types::f16, format::bfyx});
+            auto output_ref = engine.allocate_memory({ov::PartialShape{1, C, out_width}, data_types::f32, format::bfyx});
+
+            // Include values beyond [-7, 7] so clamping on both gate and up is actively exercised.
+            std::vector<ov::float16> in_vals(static_cast<size_t>(C) * in_width);
+            for (size_t i = 0; i < in_vals.size(); ++i) {
+                const float v = static_cast<float>(static_cast<int>(i % 41) - 20) * 0.55f;
+                in_vals[i] = ov::float16(v);
+            }
+            set_values(input_mem, in_vals);
+
+            swiglu_ref_typed(data_types::f16,
+                             input_mem,
+                             output_ref,
+                             C,
+                             out_width,
+                             glu_stride,
+                             gate_idx,
+                             ov::op::internal::GLU::GluType::Swish,
+                             clamp_min,
+                             clamp_max,
+                             swish_beta,
+                             up_add_val);
+
+            net.set_input_data("input", input_mem);
+            auto outputs = net.execute();
+            auto output = outputs.at("swiglu").get_memory();
+            ASSERT_EQ(output->count(), output_ref->count());
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> gpu_ptr(output, get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> ref_ptr(output_ref, get_test_stream());
+            for (size_t i = 0; i < output_ref->count(); ++i) {
+                const float got = static_cast<float>(gpu_ptr[i]);
+                const float ref = ref_ptr[i];
+                const float tol = std::max(0.05f, std::abs(ref) * 0.015f);
+                ASSERT_NEAR(got, ref, tol) << "i=" << i;
+            }
+        }
+    }
+}

@@ -137,13 +137,22 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
                                const MOECompressed::Config& config,
                                const std::vector<size_t>& weight_bin_offsets = {},
                                const std::filesystem::path& weights_path = {},
-                               size_t lru_expert_num = 0)
+                               size_t lru_expert_num = 0,
+                               bool is_gemm2_bias_swiglu_clamp = false)
         : primitive_base(id, inputs, 1, {optional_data_type()}),
           _config(config),
-          _otd{weight_bin_offsets, weights_path, lru_expert_num} {}
+          _otd{weight_bin_offsets, weights_path, lru_expert_num},
+          _is_gemm2_bias_swiglu_clamp(is_gemm2_bias_swiglu_clamp) {}
 
     MOECompressed::Config _config;
     moe_otd_descriptor _otd;
+    bool _is_gemm2_bias_swiglu_clamp = false;
+
+    size_t hash() const override {
+        size_t seed = primitive::hash();
+        seed = hash_combine(seed, _is_gemm2_bias_swiglu_clamp);
+        return seed;
+    }
 
     bool operator==(const primitive& rhs) const override {
         if (!compare_common_params(rhs)) {
@@ -152,19 +161,22 @@ struct moe_3gemm_fused_compressed : public primitive_base<moe_3gemm_fused_compre
 
         auto rhs_casted = downcast<const moe_3gemm_fused_compressed>(rhs);
 
-        return std::memcmp(&_config, &rhs_casted._config, sizeof(_config)) == 0 && _otd == rhs_casted._otd;
+        return std::memcmp(&_config, &rhs_casted._config, sizeof(_config)) == 0 && _otd == rhs_casted._otd &&
+               _is_gemm2_bias_swiglu_clamp == rhs_casted._is_gemm2_bias_swiglu_clamp;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
         primitive_base<moe_3gemm_fused_compressed>::save(ob);
         ob << make_data(&_config, sizeof(_config));
         _otd.save(ob);
+        ob << _is_gemm2_bias_swiglu_clamp;
     }
 
     void load(BinaryInputBuffer& ib) override {
         primitive_base<moe_3gemm_fused_compressed>::load(ib);
         ib >> make_data(&_config, sizeof(_config));
         _otd.load(ib);
+        ib >> _is_gemm2_bias_swiglu_clamp;
     }
 };
 

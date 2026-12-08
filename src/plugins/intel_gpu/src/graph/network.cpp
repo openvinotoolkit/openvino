@@ -1156,9 +1156,11 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
 
         // This extra flush command is needed for dynamic models in both cases of out_of_order / in_order operating mode
         // since it reduces `bubbles` number in pipeline and GPU's idle time by timely flushing new kernels to device.
-        // The freqency of flushing (16) is selected empirically, see details in tickets 116365, 116287, 139931.
+        // Flush early after the first 16 executed primitives to avoid GPU startup bubbles, then coalesce subsequent
+        // flushes every 96 executed primitives (ignoring optimized-out / skipped no-ops) to minimize KMD overhead.
         const bool needs_flushing = _is_dynamic;
-        const size_t flush_frequency = needs_flushing ? 16 : 0;
+        constexpr size_t initial_flush_threshold = 16;
+        constexpr size_t steady_flush_interval = 96;
         size_t executed_prims = 0;
 
         for (auto& inst : _exec_order) {
@@ -1177,9 +1179,13 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
             inst->prepare_primitive();
             inst->execute();
 
-            executed_prims++;
-            if (needs_flushing && executed_prims % flush_frequency == 0) {
-                get_stream().flush();
+            if (!inst->can_be_optimized() && !inst->get_flag(ExecutionFlags::SKIP)) {
+                executed_prims++;
+                if (needs_flushing &&
+                    (executed_prims == initial_flush_threshold ||
+                     (executed_prims > initial_flush_threshold && (executed_prims - initial_flush_threshold) % steady_flush_interval == 0))) {
+                    get_stream().flush();
+                }
             }
         }
     } catch (...) {

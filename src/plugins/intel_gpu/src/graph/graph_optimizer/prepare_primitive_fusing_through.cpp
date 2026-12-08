@@ -5,9 +5,11 @@
 #include <memory>
 #include <vector>
 
+#include "activation_inst.h"
 #include "data_inst.h"
 #include "eltwise_inst.h"
 #include "mutable_data_inst.h"
+#include "paged_causal_conv1d_inst.h"
 #include "pass_manager.h"
 #include "program_helpers.h"
 #include "reduce_inst.h"
@@ -20,7 +22,7 @@ void prepare_primitive_fusing_through::run(program& p) {
     GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0)
     return;
 
-    auto try_fuse_through = [&](program_node& node) -> std::vector<program_node*> {
+    auto try_fuse_through = [&](program_node& node, bool allow_rank_change_for_conv1d) -> std::vector<program_node*> {
         // This function tries to fuse peer_node to first non reorder or reshape previous primitive.
         // It returns chain of primitives (reshapes and reorders) including potential fused_node (e.g. Conv, FC, etc)
         // at the end of vector.
@@ -31,7 +33,8 @@ void prepare_primitive_fusing_through::run(program& p) {
         //    - Eltwise with single scale value in constant buffer
         //    - Activation w/o additional buffers
         // 3. Paddings are not allowed for fused node
-        auto can_raise_up_through = [](program_node* node) {
+        bool changed_rank = false;
+        auto can_raise_up_through = [&](program_node* node) {
             if (!node->is_type<reshape>() && !node->is_type<reorder>()) {
                 return false;
             }
@@ -54,9 +57,14 @@ void prepare_primitive_fusing_through::run(program& p) {
                 return false;
             }
 
-            // Not to raise up target node through reshape or reorder where the
-            // size of dimension is changed (e.g. Unsqueeze or Squeeze)
-            return (!node->is_type<reshape>() && !node->is_type<reorder>()) || node->get_output_pshape().size() == node->get_input_pshape(0).size();
+            if (node->get_output_pshape().size() != node->get_input_pshape(0).size()) {
+                if (allow_rank_change_for_conv1d && node->is_type<reshape>()) {
+                    changed_rank = true;
+                    return true;
+                }
+                return false;
+            }
+            return true;
         };
 
         std::vector<program_node*> pass_through;
@@ -68,6 +76,14 @@ void prepare_primitive_fusing_through::run(program& p) {
             fuse_through = &fuse_through->get_dependency(0);
             can_raise_up = can_raise_up_through(fuse_through);
             pass_through.push_back(fuse_through);
+        }
+
+        if (changed_rank) {
+            auto* target = pass_through.back();
+            if (!target->is_type<paged_causal_conv1d>() || target->as<paged_causal_conv1d>().get_primitive()->dilation != 1 ||
+                target->has_fused_primitives()) {
+                return {&node};
+            }
         }
 
         return pass_through;
@@ -82,12 +98,16 @@ void prepare_primitive_fusing_through::run(program& p) {
             continue;
         }
 
+        bool allow_rank_change_for_conv1d = false;
         if (node->is_type<activation>()) {
             if (node->get_dependencies().size() > 1) {
                 continue;
             }
 
             input_node = &node->get_dependency(0);
+            allow_rank_change_for_conv1d = !node->as<activation>().get_primitive()->additional_params_input.is_valid() &&
+                                           !node->has_fused_primitives() &&
+                                           node->get_output_layout().data_type == input_node->get_output_layout().data_type;
         } else if (node->is_type<quantize>()) {
             auto& quantize_node = node->as<quantize>();
 
@@ -122,11 +142,14 @@ void prepare_primitive_fusing_through::run(program& p) {
             continue;
         }
 
-        auto fuse_through_order = try_fuse_through(*input_node);
+        auto fuse_through_order = try_fuse_through(*input_node, allow_rank_change_for_conv1d);
         bool use_fuse_through = fuse_through_order.size() > 1;
-        bool fused_node_has_multiple_users = fuse_through_order.back()->get_users().size() > 1;
+        if (!use_fuse_through) {
+            continue;
+        }
 
-        if (!use_fuse_through || fused_node_has_multiple_users) {
+        bool fused_node_has_multiple_users = fuse_through_order.back()->get_users().size() > 1;
+        if (fused_node_has_multiple_users) {
             continue;
         }
 

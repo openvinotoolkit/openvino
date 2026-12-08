@@ -105,18 +105,30 @@ KERNEL(paged_gated_delta_net_short)
  int k_token_stride,
  int k_head_stride,
  int v_token_stride,
- int v_head_stride) {
+ int v_head_stride,
+ int scalar_meta_mask,
+ int seq0_token_begin,
+ int seq0_token_end,
+ int seq0_block_begin,
+ int seq0_past_len,
+ int seq0_interval,
+ int seq0_init_block,
+ int seq0_next_block) {
     const int seq = get_global_id(0);
     const int h = get_global_id(1);
     const int v_block = get_group_id(2);
     const int lid = get_sub_group_local_id();
     const int start_iv = v_block * V_BLOCK_SIZE;
 
-    const int token_begin = subsequence_begins[seq];
-    const int token_end = subsequence_begins[seq + 1];
-    const int block_begin = block_indices_begins[seq];
-    const int past_len = past_lens[seq];
-    const int interval = cache_interval[seq];
+    const int seq0_mask = (seq == 0) ? scalar_meta_mask : 0;
+    const int token_begin = (seq0_mask & 1) ? seq0_token_begin : subsequence_begins[seq];
+    const int token_end = (seq0_mask & 1) ? seq0_token_end : subsequence_begins[seq + 1];
+    if (token_begin >= token_end) {
+        return;
+    }
+    const int block_begin = (seq0_mask & 2) ? seq0_block_begin : block_indices_begins[seq];
+    const int past_len = (seq0_mask & 8) ? seq0_past_len : past_lens[seq];
+    const int interval = (seq0_mask & 16) ? seq0_interval : cache_interval[seq];
     const int prev_nums = interval > 0 ? past_len % interval : 0;
 
     const int group_size = V_HEAD_NUM / K_HEAD_NUM;
@@ -130,7 +142,7 @@ KERNEL(paged_gated_delta_net_short)
     K_VEC_TYPE q_norm[K_VEC_COUNT];
     K_VEC_TYPE k_norm[K_VEC_COUNT];
 
-    const int initial_block_id = block_indices[block_begin];
+    const int initial_block_id = (seq0_mask & 4) ? seq0_init_block : block_indices[block_begin];
     const int initial_block_base = (initial_block_id * V_HEAD_NUM + h) * state_stride;
 
 #pragma unroll
@@ -257,7 +269,7 @@ KERNEL(paged_gated_delta_net_short)
             }
         }
 
-        const int block_id = block_indices[block_begin + slot];
+        const int block_id = ((seq0_mask & 4) != 0 && slot == 1) ? seq0_next_block : block_indices[block_begin + slot];
         slot++;
         const int block_base = (block_id * V_HEAD_NUM + h) * state_stride;
 #pragma unroll

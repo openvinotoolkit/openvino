@@ -8,6 +8,7 @@
 #include <intel_gpu/primitives/moe_scatter_reduction.hpp>
 #include <intel_gpu/primitives/swiglu.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -67,6 +68,84 @@ static bool prepare_moe_otd_params(ProgramBuilder& p,
     return true;
 }
 
+static bool can_fuse_gemm2_to_3gemm(const ProgramBuilder& p,
+                                    const std::shared_ptr<ov::op::internal::MOECompressed>& op,
+                                    const std::vector<cldnn::input_info>& input_infos) {
+    const auto& config = op->get_config();
+    if (config.expert_type != ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP) {
+        return false;
+    }
+    const size_t expected_inputs = config.has_zp ? 11u : 9u;
+    if (input_infos.size() != expected_inputs || p.get_config().get_offload_ratio() != 0 || config.num_shared_expert != 0) {
+        return false;
+    }
+    const auto& dev_info = p.get_engine().get_device_info();
+    if (!dev_info.supports_immad || config.num_expert == 0 || config.num_expert > 256 || config.num_expert > dev_info.max_work_group_size) {
+        return false;
+    }
+    if (op->get_input_element_type(0) != ov::element::f16 || op->get_output_element_type(0) != ov::element::f16) {
+        return false;
+    }
+    if (config.inter_size < 2 || (config.inter_size % 2) != 0) {
+        return false;
+    }
+    const size_t single_inter = config.inter_size / 2;
+    const size_t hidden = config.hidden_size;
+    const size_t gu_gs = config.group_size == std::numeric_limits<size_t>::max() ? hidden : config.group_size;
+    const size_t dn_gs = config.group_size == std::numeric_limits<size_t>::max() ? single_inter : config.group_size;
+    const size_t sg = dev_info.arch >= cldnn::gpu_arch::xe2 ? 32u : 16u;
+    const size_t fake_gs = std::min({gu_gs, dn_gs, size_t{128}});
+    if (fake_gs == 0 || (fake_gs % sg) != 0) {
+        return false;
+    }
+    const size_t epl = fake_gs / sg;
+    if (epl != 1 && epl != 2 && epl != 4 && epl != 8) {
+        return false;
+    }
+    if ((gu_gs % fake_gs) != 0 || (dn_gs % fake_gs) != 0 || (hidden % fake_gs) != 0 || (single_inter % fake_gs) != 0) {
+        return false;
+    }
+    const size_t gu_align = (dev_info.arch >= cldnn::gpu_arch::xe2 && (single_inter % 8) == 0) ? 8u : 32u;
+    const size_t dn_align = (dev_info.arch >= cldnn::gpu_arch::xe2 && (hidden % 8) == 0) ? 8u : 32u;
+    if ((single_inter % gu_align) != 0 || (hidden % dn_align) != 0) {
+        return false;
+    }
+
+    auto is_supported_wei = [](ov::element::Type dt) {
+        return dt == ov::element::u4 || dt == ov::element::i4 || dt == ov::element::u8 || dt == ov::element::i8;
+    };
+    auto is_signed_dt = [](ov::element::Type dt) {
+        return dt == ov::element::i4 || dt == ov::element::i8;
+    };
+    auto is_supported_zp = [](ov::element::Type zp_dt, ov::element::Type wei_dt) {
+        const bool valid_type = zp_dt == ov::element::u4 || zp_dt == ov::element::i4 || zp_dt == ov::element::u8 || zp_dt == ov::element::i8;
+        const bool width_ok = zp_dt.bitwidth() == wei_dt.bitwidth() || (wei_dt.bitwidth() == 4 && zp_dt == ov::element::u8);
+        return valid_type && width_ok;
+    };
+
+    const size_t bias_up_idx = config.has_zp ? 6u : 5u;
+    const size_t down_w_idx = config.has_zp ? 7u : 6u;
+    const size_t down_s_idx = config.has_zp ? 8u : 7u;
+    const size_t bias_dn_idx = config.has_zp ? 10u : 8u;
+
+    const auto gu_w_dt = op->get_input_element_type(3);
+    const auto dn_w_dt = op->get_input_element_type(down_w_idx);
+    if (!is_supported_wei(gu_w_dt) || !is_supported_wei(dn_w_dt) || is_signed_dt(gu_w_dt) != is_signed_dt(dn_w_dt)) {
+        return false;
+    }
+    if (op->get_input_element_type(4) != ov::element::f16 || op->get_input_element_type(down_s_idx) != ov::element::f16 ||
+        op->get_input_element_type(bias_up_idx) != ov::element::f16 || op->get_input_element_type(bias_dn_idx) != ov::element::f16) {
+        return false;
+    }
+    if (config.has_zp) {
+        if (!is_supported_zp(op->get_input_element_type(5), gu_w_dt) ||
+            !is_supported_zp(op->get_input_element_type(9), dn_w_dt)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void CreateMOECompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::MOECompressed>& op) {
     auto inputs = p.GetInputInfo(op);
     const auto& config = op->get_config();
@@ -88,6 +167,34 @@ static void CreateMOECompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::o
 
         const std::string layerName = layer_type_name_ID(op);
         const cldnn::moe_3gemm_fused_compressed moe(layerName, input_infos, config, weight_bin_offsets, weights_path, lru_expert_num);
+        p.add_primitive(*op, moe);
+    } else if (can_fuse_gemm2_to_3gemm(p, op, input_infos)) {
+        const auto& bias_up_info = config.has_zp ? input_infos[6] : input_infos[5];
+        const auto& down_w_info = config.has_zp ? input_infos[7] : input_infos[6];
+        const auto& down_s_info = config.has_zp ? input_infos[8] : input_infos[7];
+        const auto& bias_dn_info = config.has_zp ? input_infos[10] : input_infos[8];
+        const auto& zp0_info = config.has_zp ? input_infos[5] : bias_up_info;
+        const auto& zp2_info = config.has_zp ? input_infos[9] : bias_dn_info;
+
+        std::vector<cldnn::input_info> fused_inputs = {
+            input_infos[0],  // 0: HIDDEN_STATES
+            input_infos[1],  // 1: TOPK_WEIGHTS
+            input_infos[2],  // 2: TOPK_INDICES
+            input_infos[3],  // 3: WEIGHT_0 (interleaved gate_up_weight [E, 2*I, G_gu, gs])
+            input_infos[4],  // 4: SCALE_0  (gate_up_scale [E, 2*I, G_gu, 1])
+            zp0_info,        // 5: ZP_0     (gate_up_zp or bias_up placeholder)
+            bias_up_info,    // 6: WEIGHT_1 -> GEMM2_BIAS_UP [E, 1, 2*I]
+            bias_dn_info,    // 7: SCALE_1  -> GEMM2_BIAS_DOWN [E, 1, H]
+            bias_dn_info,    // 8: ZP_1     (unused placeholder)
+            down_w_info,     // 9: WEIGHT_2 (down_weight [E, H, G_d, gs])
+            down_s_info,     // 10: SCALE_2 (down_scale [E, H, G_d, 1])
+            zp2_info,        // 11: ZP_2    (down_zp or bias_dn placeholder)
+        };
+        auto fused_config = config;
+        fused_config.inter_size = config.inter_size / 2;
+        const std::string layerName = layer_type_name_ID(op);
+        cldnn::moe_3gemm_fused_compressed moe(layerName, fused_inputs, fused_config);
+        moe._is_gemm2_bias_swiglu_clamp = true;
         p.add_primitive(*op, moe);
     } else {
         // Create GEMM2_BIAS_SWIGLU_CLAMP specific primitives

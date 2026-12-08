@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -15,6 +16,7 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/compiled_model.hpp"
@@ -23,8 +25,17 @@
 #include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/plugin/usm_host_tensor.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
+#include "intel_gpu/primitives/assign.hpp"
+#include "intel_gpu/primitives/condition.hpp"
+#include "intel_gpu/primitives/custom_gpu_primitive.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/kv_cache.hpp"
+#include "intel_gpu/primitives/loop.hpp"
+#include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
+#include "intel_gpu/primitives/scatter_nd_update.hpp"
+#include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
@@ -35,6 +46,8 @@
 #include "openvino/core/preprocess/input_tensor_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/runtime/make_tensor.hpp"
+#include "primitive_inst.h"
+#include "program_node.h"
 
 namespace {
 
@@ -160,6 +173,77 @@ cldnn::data_types data_type_for_remote_tensor(ov::element::Type t) {
     default:
         return t;
     }
+}
+
+bool is_verified_readonly_input_node(const cldnn::network& network, const std::string& internal_name) {
+    auto prim_inst = network.get_primitive(internal_name);
+    if (!prim_inst) {
+        return false;
+    }
+
+    const auto is_disallowed_type = [](cldnn::primitive_type_id t) {
+        return t == cldnn::assign::type_id() ||
+               t == cldnn::mutable_data::type_id() ||
+               t == cldnn::kv_cache::type_id() ||
+               t == cldnn::scatter_update::type_id() ||
+               t == cldnn::scatter_nd_update::type_id() ||
+               t == cldnn::scatter_elements_update::type_id() ||
+               t == cldnn::loop::type_id() ||
+               t == cldnn::condition::type_id() ||
+               t == cldnn::custom_gpu_primitive::type_id();
+    };
+
+    if (prim_inst->has_node()) {
+        const auto& input_node = prim_inst->get_node();
+        if (!input_node.is_type<cldnn::input_layout>() || input_node.can_be_optimized() || input_node.is_output() ||
+            input_node.can_share_buffer()) {
+            return false;
+        }
+        std::unordered_set<const cldnn::program_node*> visited;
+        std::vector<const cldnn::program_node*> stack{&input_node};
+        while (!stack.empty()) {
+            const auto* curr = stack.back();
+            stack.pop_back();
+            for (const auto* user : curr->get_users()) {
+                if (!user || !visited.insert(user).second) {
+                    continue;
+                }
+                if (user->is_output() || is_disallowed_type(user->type())) {
+                    return false;
+                }
+                if (auto u_inst = network.get_primitive(user->id()); u_inst && u_inst->has_mutable_input()) {
+                    return false;
+                }
+                if (user->can_be_optimized()) {
+                    stack.push_back(user);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (prim_inst->type() != cldnn::input_layout::type_id() || prim_inst->can_be_optimized() || prim_inst->is_output() ||
+        prim_inst->can_share_buffer()) {
+        return false;
+    }
+    std::unordered_set<const cldnn::primitive_inst*> visited_insts;
+    std::vector<const cldnn::primitive_inst*> inst_stack{prim_inst.get()};
+    while (!inst_stack.empty()) {
+        const auto* curr = inst_stack.back();
+        inst_stack.pop_back();
+        for (const auto* user : curr->get_user_insts()) {
+            if (!user || !visited_insts.insert(user).second) {
+                continue;
+            }
+            if (user->is_output() || user->has_mutable_input() || is_disallowed_type(user->type())) {
+                return false;
+            }
+            if (user->can_be_optimized()) {
+                inst_stack.push_back(user);
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -300,6 +384,11 @@ void SyncInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
     if (is_input) {
         auto inputs = m_user_inputs.write();
         update_tensors_maps(port_index, *inputs, m_plugin_inputs, tensor);
+        if (auto cache_it = m_input_upload_caches.find(port_index); cache_it != m_input_upload_caches.end()) {
+            cache_it->second.last_queried_tensor = nullptr;
+            cache_it->second.last_queried_host_ptr = nullptr;
+            cache_it->second.dst_buffer_ptr = nullptr;
+        }
     } else {
         auto outputs = m_user_outputs.write();
         update_tensors_maps(port_index, *outputs, m_plugin_outputs, tensor);
@@ -324,6 +413,11 @@ void SyncInferRequest::set_tensors_impl(const ov::Output<const ov::Node> port, c
 
     size_t port_index = port_info.idx;
     OPENVINO_ASSERT(m_input_ports_map.count(port_index) != 0, "[GPU] Cannot find input tensors for port ", port, " with index ", port_index);
+    if (auto cache_it = m_input_upload_caches.find(port_index); cache_it != m_input_upload_caches.end()) {
+        cache_it->second.last_queried_tensor = nullptr;
+        cache_it->second.last_queried_host_ptr = nullptr;
+        cache_it->second.dst_buffer_ptr = nullptr;
+    }
     const auto& tensor = m_input_ports_map.at(port_index).get_tensor_ptr();
     m_batched_tensors[tensor] = tensors;
 }
@@ -765,11 +859,17 @@ void SyncInferRequest::setup_stream_graph() {
     auto new_graph = stream_graphs[stream_id];
     // When switching to a different graph, clear the old graph's non-owning pointers
     // to our OutputMemoryBlocks to prevent dangling pointers and stale associations.
-    if (new_graph != m_graph && !m_output_memory_blocks.empty()) {
-        std::lock_guard<std::mutex> lk(m_graph->get_mutex());
-        auto network = m_graph->get_network();
-        if (network) {
-            network->clear_output_memory_blocks();
+    if (new_graph != m_graph) {
+        if (!m_output_memory_blocks.empty()) {
+            std::lock_guard<std::mutex> lk(m_graph->get_mutex());
+            auto network = m_graph->get_network();
+            if (network) {
+                network->clear_output_memory_blocks();
+            }
+        }
+        for (auto& kv : m_input_upload_caches) {
+            kv.second.readonly_checked = false;
+            kv.second.verified_readonly_input = false;
         }
     }
     m_graph = new_graph;
@@ -944,6 +1044,7 @@ void SyncInferRequest::allocate_inputs() {
     auto inputs = m_user_inputs.write();
     // Reserve up-front to avoid rehashing while the lazy path holds the lock.
     inputs->reserve(m_input_ports_map.size());
+    m_input_upload_caches.reserve(m_input_ports_map.size());
 
     for (const auto& it : m_input_ports_map) {
         size_t input_idx = it.first;
@@ -1160,14 +1261,22 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     auto device_tensor_et = convert_to_supported_device_type(element_type);
     bool convert_needed = is_convert_required(element_type, device_tensor_et);
+    auto& upload_cache = m_input_upload_caches[input_idx];
+    if (!upload_cache.readonly_checked || upload_cache.internal_name != internal_name) {
+        upload_cache.internal_name = internal_name;
+        upload_cache.verified_readonly_input = is_verified_readonly_input_node(*network, internal_name);
+        upload_cache.readonly_checked = true;
+    }
 
     if (is_remote_tensor_impl) {
+        upload_cache.dst_buffer_ptr = nullptr;
         if (convert_needed) {
             m_plugin_inputs[input_idx] = {create_device_tensor(pshape, ::data_type_for_remote_tensor(element_type), false), TensorOwner::PLUGIN};
         } else {
             m_plugin_inputs[input_idx] = user_tensor_wrapper;
         }
     } else if (is_usm_host_tensor && !convert_needed) {
+        upload_cache.dst_buffer_ptr = nullptr;
         if (element_type != ::data_type_for_remote_tensor(element_type)) {
             m_plugin_inputs[input_idx] = {std::make_shared<RemoteTensorImpl>(m_context,
                                                                              user_tensor->get_shape(),
@@ -1183,7 +1292,23 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     auto user_tensor_mem_type = cldnn::allocation_type::unknown;
     if (!is_remote_tensor_impl && !is_generic_remote) {
-        user_tensor_mem_type = engine.detect_usm_allocation_type(user_tensor->data());
+        if (is_usm_host_tensor) {
+            user_tensor_mem_type = cldnn::allocation_type::usm_host;
+        } else {
+            const void* host_ptr = user_tensor->data();
+            if (!is_temporary_repacked_input && host_ptr != nullptr) {
+                if (upload_cache.last_queried_tensor == user_tensor.get() && upload_cache.last_queried_host_ptr == host_ptr) {
+                    user_tensor_mem_type = upload_cache.cached_usm_type;
+                } else {
+                    user_tensor_mem_type = engine.detect_usm_allocation_type(host_ptr);
+                    upload_cache.last_queried_tensor = user_tensor.get();
+                    upload_cache.last_queried_host_ptr = host_ptr;
+                    upload_cache.cached_usm_type = user_tensor_mem_type;
+                }
+            } else if (host_ptr != nullptr) {
+                user_tensor_mem_type = engine.detect_usm_allocation_type(host_ptr);
+            }
+        }
     }
 
     auto plugin_tensor_mem_type = cldnn::allocation_type::unknown;
@@ -1198,6 +1323,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
     bool update_device_tensor = ((m_plugin_inputs.count(input_idx) == 0) || (m_plugin_inputs[input_idx].owner == TensorOwner::USER && !is_remote_tensor_impl) ||
                                  (plugin_tensor_mem_type != cldnn::allocation_type::usm_host && usm_host_raw_ptr));
     if (update_device_tensor) {
+        upload_cache.dst_buffer_ptr = nullptr;
         // If device input hasn't been created, then try to use user memory if it's usm_host, or allocate new device buffer
         m_plugin_inputs[input_idx] =
             create_or_share_device_tensor(user_tensor_wrapper, internal_name, pshape, device_tensor_et, convert_needed || need_lockable_mem);
@@ -1207,6 +1333,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         auto device_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(device_tensor_wrapper.ptr);
         if (is_dynamic) {
             if (device_tensor->get_original_memory()->size() < user_tensor->get_byte_size()) {
+                upload_cache.dst_buffer_ptr = nullptr;
                 auto actual_shape =
                     predict_shape(internal_name,
                                   cldnn::layout(user_tensor->get_shape(), element_type, cldnn::format::get_default_format(user_tensor->get_shape().size())),
@@ -1251,6 +1378,7 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
 
     cldnn::event::ptr ret_event = nullptr;
     if (convert_needed) {
+        upload_cache.dst_buffer_ptr = nullptr;
         if (is_remote_tensor_impl) {
             convert_and_copy(remote_tensor_impl_ptr->get_memory(), device_tensor->get_memory(), stream);
         } else {
@@ -1260,15 +1388,49 @@ std::vector<cldnn::event::ptr> SyncInferRequest::prepare_input(const std::string
         if (!is_remote_tensor_impl && !is_generic_remote) {
             const auto* src_ptr = static_cast<const uint8_t*>(user_tensor->data());
             if (!same_host_mem(memory, src_ptr)) {
-                // WA: Set need_lockable_mem as a blocking argument
-                // The current input_layout (wait_for_events) does not provide proper synchronization for subsequent CPU implementations
-                // For IOQ, it creates an already set user event, leading to accessing memory that hasn't completed copying
-                // For OOOQ, it enqueues a barrier that is ignored by the memory_lock functions, also causing access to not ready memory
-                // temporary repacked input from enqueue() is freed afterwards, so the upload needs to finish first
-                ret_event = memory->copy_from(stream, src_ptr, need_lockable_mem || is_temporary_repacked_input);
+                const size_t byte_size = user_tensor->get_byte_size();
+                const void* dst_ptr = memory->buffer_ptr();
+                const bool can_dedup_upload = upload_cache.verified_readonly_input &&
+                                              (element_type == ov::element::i32 || element_type == ov::element::i64) &&
+                                              !need_lockable_mem &&
+                                              !is_temporary_repacked_input &&
+                                              !update_device_tensor &&
+                                              !is_batched_input(port) &&
+                                              m_plugin_inputs.at(input_idx).owner == TensorOwner::PLUGIN &&
+                                              dst_ptr != nullptr &&
+                                              src_ptr != nullptr &&
+                                              byte_size > 0 &&
+                                              byte_size <= 256;
+                if (can_dedup_upload) {
+                    const auto& cur_shape = user_tensor->get_shape();
+                    if (upload_cache.dst_buffer_ptr == dst_ptr &&
+                        upload_cache.last_shape == cur_shape &&
+                        upload_cache.last_bytes.size() == byte_size &&
+                        std::memcmp(upload_cache.last_bytes.data(), src_ptr, byte_size) == 0) {
+                        // Device buffer already holds identical metadata bytes; skip redundant HtoD DMA.
+                    } else {
+                        upload_cache.dst_buffer_ptr = dst_ptr;
+                        upload_cache.last_shape = cur_shape;
+                        upload_cache.last_bytes.assign(src_ptr, src_ptr + byte_size);
+                        ret_event = memory->copy_from(stream, src_ptr, false);
+                    }
+                } else {
+                    upload_cache.dst_buffer_ptr = nullptr;
+                    // WA: Set need_lockable_mem as a blocking argument
+                    // The current input_layout (wait_for_events) does not provide proper synchronization for subsequent CPU implementations
+                    // For IOQ, it creates an already set user event, leading to accessing memory that hasn't completed copying
+                    // For OOOQ, it enqueues a barrier that is ignored by the memory_lock functions, also causing access to not ready memory
+                    // temporary repacked input from enqueue() is freed afterwards, so the upload needs to finish first
+                    ret_event = memory->copy_from(stream, src_ptr, need_lockable_mem || is_temporary_repacked_input);
+                }
+            } else {
+                upload_cache.dst_buffer_ptr = nullptr;
             }
         } else if (is_generic_remote) {
+            upload_cache.dst_buffer_ptr = nullptr;
             user_tensor->copy_to(device_tensor);
+        } else {
+            upload_cache.dst_buffer_ptr = nullptr;
         }
     }
 

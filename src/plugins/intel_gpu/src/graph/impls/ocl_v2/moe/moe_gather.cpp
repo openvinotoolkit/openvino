@@ -65,6 +65,29 @@ protected:
         return std::tuple{local_threads_needed, batches_per_thread, unaligned_elements};
     }
 
+    static size_t calc_coalesced_u2_lws(size_t max_wgs, size_t hidden_size) {
+        const size_t vec4_elems = hidden_size / 4;
+        size_t lws = std::min({vec4_elems, size_t{256}, max_wgs});
+        if (lws >= 32) {
+            lws = (lws / 32) * 32;
+        }
+        return std::max<size_t>(1, lws);
+    }
+
+    static bool use_block128_gather(const RuntimeParams& params, size_t hidden_size) {
+        const auto& dev_info = params.get_program().get_engine().get_device_info();
+        const auto& in_l = params.get_input_layout(0);
+        const auto& out_l = params.get_output_layout(0);
+        return dev_info.arch >= gpu_arch::xe2 && in_l.data_type == ov::element::f16 && out_l.data_type == ov::element::f16 &&
+               (hidden_size % 128 == 0) && dev_info.max_work_group_size >= 32;
+    }
+
+    static bool use_coalesced_u2_gather(const RuntimeParams& params, size_t hidden_size) {
+        const auto& in_l = params.get_input_layout(0);
+        const auto& out_l = params.get_output_layout(0);
+        return in_l.data_type == ov::element::f16 && out_l.data_type == ov::element::f16 && (hidden_size % 4 == 0);
+    }
+
     static size_t get_hidden_size(const RuntimeParams& params) {
         const auto& input_layout = params.get_input_layout(0);
         size_t input_rank = input_layout.get_partial_shape().size();
@@ -73,7 +96,6 @@ protected:
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
-        auto in_l = params.input_layouts[0];
         auto hidden_size = get_hidden_size(params);
         auto block_size = GetBlockSize(params);
         auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
@@ -82,6 +104,25 @@ protected:
         jit.make("VEC_BLK_SIZE", block_size);
         jit.make("BATCHES_PER_THREAD", batches_per_thread);
         jit.make("UNALIGNED_ELEMENTS", unaligned_elements);
+
+        if (use_block128_gather(params, hidden_size)) {
+            const auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
+            const size_t gather_lws = calc_coalesced_u2_lws(max_wgs, hidden_size);
+            const size_t num_sgs = gather_lws / 32;
+            const size_t gather_steps = (hidden_size / 128 + num_sgs - 1) / num_sgs;
+            jit.make("GATHER_BLOCK_U2", 1);
+            jit.make("GATHER_SG_SIZE", 32);
+            jit.make("GATHER_LWS", gather_lws);
+            jit.make("GATHER_NUM_SGS", num_sgs);
+            jit.make("GATHER_STEPS", gather_steps);
+        } else if (use_coalesced_u2_gather(params, hidden_size)) {
+            const auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
+            const size_t gather_lws = calc_coalesced_u2_lws(max_wgs, hidden_size);
+            const size_t gather_steps = (hidden_size / 4 + gather_lws - 1) / gather_lws;
+            jit.make("GATHER_COALESCED_U2", 1);
+            jit.make("GATHER_LWS", gather_lws);
+            jit.make("GATHER_STEPS", gather_steps);
+        }
 
         return jit;
     }
@@ -107,9 +148,15 @@ protected:
             auto& wgs = kd.params.workGroups;
             if (!params.is_dynamic()) {
                 auto hidden_size = get_hidden_size(params);
-                auto block_size = GetBlockSize(params);
-                auto [local_threads_count, batches_per_thread, unaligned_elements] =
-                    calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
+                size_t local_threads_count = 0;
+                if (use_coalesced_u2_gather(params, hidden_size)) {
+                    const auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
+                    local_threads_count = calc_coalesced_u2_lws(max_wgs, hidden_size);
+                } else {
+                    auto block_size = GetBlockSize(params);
+                    std::tie(local_threads_count, std::ignore, std::ignore) =
+                        calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
+                }
                 auto token_per_expert = extract_channel(ChannelName::BATCH, params.input_layouts[1]);
 
                 wgs.global = {token_per_expert * local_threads_count, 1, 1};

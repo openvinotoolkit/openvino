@@ -3,6 +3,8 @@
 //
 #include "moe_mask_gen.hpp"
 
+#include <algorithm>
+
 #include "../common_utils/dispatch_utils.hpp"
 #include "../common_utils/jitter.hpp"
 #include "../primitive_ocl_base.hpp"
@@ -11,6 +13,12 @@
 
 namespace ov::intel_gpu::ocl {
 namespace {
+
+bool can_use_parallel_mask_gen(size_t num_total_experts, const cldnn::device_info& info) {
+    const bool has_simd32 =
+        std::find(info.supported_simd_sizes.begin(), info.supported_simd_sizes.end(), size_t{32}) != info.supported_simd_sizes.end();
+    return num_total_experts > 0 && num_total_experts <= 256 && info.max_work_group_size >= 256 && has_simd32;
+}
 
 class MoeMaskGenRefGenerator : public KernelGenerator {
 public:
@@ -21,8 +29,16 @@ protected:
         auto jit = KernelGenerator::get_jit_constants(params);
 
         auto prim = params.typed_desc<moe_mask_gen>();
+        const auto num_total_experts = static_cast<size_t>(prim->num_total_experts);
+        jit.make("NUM_TOTAL_EXPERTS", prim->num_total_experts);
         jit.make("NUM_EXPERTS_PER_TOKEN", prim->num_experts_per_token);
         jit.make("ONEDNN_GROUPED_GEMM_USED", prim->onednn_grouped_gemm_used);
+        if (can_use_parallel_mask_gen(num_total_experts, params.get_device_info())) {
+            jit.make("MASK_GEN_PARALLEL", 1);
+            jit.make("MASK_GEN_WG_SIZE", 256);
+            jit.make("MASK_GEN_NUM_SGS", 8);
+            jit.make("MASK_GEN_MAX_EXPERTS", 256);
+        }
 
         return jit;
     }
@@ -48,8 +64,9 @@ protected:
             auto& wgs = kd.params.workGroups;
             if (!params.is_dynamic()) {
                 auto num_total_experts = static_cast<size_t>(params.typed_desc<moe_mask_gen>()->num_total_experts);
-                wgs.global = {num_total_experts, 1, 1};
-                wgs.local = {num_total_experts, 1, 1};
+                const size_t wg_size = can_use_parallel_mask_gen(num_total_experts, params.get_device_info()) ? size_t{256} : num_total_experts;
+                wgs.global = {wg_size, 1, 1};
+                wgs.local = {wg_size, 1, 1};
             }
         }};
     }

@@ -552,6 +552,7 @@ protected:
     std::unordered_map<size_t, instrumentation::perf_counter_key> _profiling_info;
 
 private:
+    bool can_skip_runtime_in_place_crop_update(const primitive_inst& crop_inst) const;
     void update_paddings();
     void do_runtime_skip_reorder();
     void do_runtime_skip_gather();

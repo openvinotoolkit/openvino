@@ -438,9 +438,9 @@ void primitive_inst::update_shape() {
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
-    auto memory_deps = get_node().get_const_memory_deps();
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
-        if (memory_deps.count(i) > 0) {
+    const auto shape_infer_deps = get_node().get_shape_infer_dependencies();
+    for (auto& i : shape_infer_deps) {
+        if (i < get_node().get_dependencies().size() && !get_node().is_fused_dep(i) && get_node().get_dependency(i).is_type<data>()) {
             continue;
         }
         if (i >= _deps.size()) {
@@ -472,11 +472,12 @@ void primitive_inst::update_shape() {
         return;
     }
 
+    auto memory_deps = get_node().get_const_memory_deps();
     std::vector<event::ptr> dependencies_events;
     auto queue_type = get_network().get_stream().get_queue_type();
     bool has_runtime_deps = false;
     bool need_queue_finish = false;
-    for (auto& i : get_node().get_shape_infer_dependencies()) {
+    for (auto& i : shape_infer_deps) {
         // Some primitives may have flexible count of deps (e.g. reshape), thus allow skipping some deps
         if (memory_deps.count(i) > 0 || i >= get_node().get_dependencies().size()) {
             continue;
@@ -1819,6 +1820,94 @@ void primitive_inst::update_impl(bool use_async_compilation) {
     set_flag(ExecutionFlags::IMPL_CHANGED);
 }
 
+bool primitive_inst::can_skip_runtime_in_place_crop_update(const primitive_inst& crop_inst) const {
+    GPU_DEBUG_IF(get_config().get_disable_runtime_buffer_fusing()) {
+        return false;
+    }
+    if (get_flag(ExecutionFlags::SHAPE_CHANGED) || get_flag(ExecutionFlags::IMPL_CHANGED)) {
+        return false;
+    }
+    if (get_node().is_type<kv_cache>() || get_node().is_type<read_value>()) {
+        return false;
+    }
+    if (crop_inst._deps.empty() || crop_inst._deps[0].first != this) {
+        return false;
+    }
+
+    auto has_unchanged_shape_infer_deps = [](const primitive_inst& inst) {
+        const auto& node = inst.get_node();
+        for (auto dep_id : node.get_shape_infer_dependencies()) {
+            if (dep_id < node.get_dependencies().size() && !node.is_fused_dep(dep_id) && node.get_dependency(dep_id).is_type<data>()) {
+                continue;
+            }
+            if (dep_id >= inst._deps.size()) {
+                continue;
+            }
+            const auto* dep_inst = inst._deps[dep_id].first;
+            const auto& dep_node = dep_inst->get_node();
+            const bool dep_is_cpu = dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu()
+                                                                 : dep_node.get_preferred_impl_type() == impl_types::cpu;
+            if (dep_node.is_in_shape_of_subgraph() && dep_is_cpu && !dep_inst->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
+                bool can_skip = true;
+                for (const auto* so_inst : dep_inst->_dependant_shape_of_insts) {
+                    if (so_inst->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
+                        can_skip = false;
+                        break;
+                    }
+                }
+                if (can_skip) {
+                    continue;
+                }
+            }
+            return false;
+        }
+        return true;
+    };
+
+    if (!crop_inst._impl_params->get_output_layout().is_static() ||
+        crop_inst.get_node().is_in_shape_of_subgraph() ||
+        crop_inst.get_node().get_primitive()->is_shape_of_subgraph_root) {
+        return false;
+    }
+    for (size_t i = 0; i < crop_inst._deps.size(); ++i) {
+        const auto* dep_inst = crop_inst._deps[i].first;
+        const auto dep_port = static_cast<size_t>(crop_inst._deps[i].second);
+        if (dep_inst->get_flag(ExecutionFlags::SHAPE_CHANGED) ||
+            crop_inst._impl_params->get_input_layout(i) != dep_inst->_impl_params->get_output_layout(dep_port)) {
+            return false;
+        }
+    }
+    if (!has_unchanged_shape_infer_deps(crop_inst)) {
+        return false;
+    }
+
+    const auto& crop_users = crop_inst.get_user_insts();
+    if (crop_users.size() == 1 && crop_users.front()->get_node().is_type<reshape>()) {
+        const auto* r = crop_users.front();
+        if (!r->_impl_params->get_output_layout().is_static() ||
+            r->get_node().is_in_shape_of_subgraph() ||
+            r->get_node().get_primitive()->is_shape_of_subgraph_root) {
+            return false;
+        }
+        if (r->_deps.empty() || r->_deps[0].first != &crop_inst) {
+            return false;
+        }
+        for (size_t i = 1; i < r->_deps.size(); ++i) {
+            const auto* dep_inst = r->_deps[i].first;
+            const auto dep_port = static_cast<size_t>(r->_deps[i].second);
+            if (dep_inst->get_flag(ExecutionFlags::SHAPE_CHANGED) ||
+                r->_impl_params->get_input_layout(i) != dep_inst->_impl_params->get_output_layout(dep_port)) {
+                return false;
+            }
+        }
+        if (!has_unchanged_shape_infer_deps(*r)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void primitive_inst::update_paddings() {
     auto reset_pad = [](kernel_impl_params& params, const program_node* node, size_t idx = 0) {
         params.output_layouts[idx].data_padding = node->get_output_layout(idx).data_padding;
@@ -1864,7 +1953,7 @@ void primitive_inst::update_paddings() {
     // Reset paddings used in the previous iteration for crop before executing do_runtime_in_place_crop
     for (auto* u : get_user_insts()) {
         if (u->get_node().is_type<crop>() && u->_impl_params->output_layouts[0].data_padding.is_dynamic()) {
-            if (u->get_node().can_be_optimized()) {
+            if (u->get_node().can_be_optimized() && !can_skip_runtime_in_place_crop_update(*u)) {
                 reset_pad(*u->_impl_params, u->_node);
             }
         }
@@ -2363,16 +2452,32 @@ void primitive_inst::do_runtime_in_place_crop() {
     for (auto* u : get_user_insts()) {
         if (u->get_node().is_type<crop>()) {
             if (u->get_node().can_be_optimized()) {
+                const auto& crop_users = u->get_user_insts();
+                primitive_inst* reshape_inst = (crop_users.size() == 1 && crop_users.front()->get_node().is_type<reshape>())
+                                                   ? crop_users.front()
+                                                   : nullptr;
+                if (can_skip_runtime_in_place_crop_update(*u)) {
+                    u->_update_shape_done_by_other = true;
+                    u->unset_flag(ExecutionFlags::SHAPE_CHANGED);
+                    if (u->can_be_optimized() && reshape_inst != nullptr) {
+                        reshape_inst->_update_shape_done_by_other = true;
+                        reshape_inst->unset_flag(ExecutionFlags::SHAPE_CHANGED);
+                    }
+                    continue;
+                }
+
+                if (u->_impl_params->output_layouts[0].data_padding.is_dynamic()) {
+                    u->_impl_params->output_layouts[0].data_padding = u->_node->get_output_layout(0).data_padding;
+                }
+
                 GPU_DEBUG_TRACE_DETAIL << "[In place crop] update shape for " << u->id() << std::endl;
                 u->update_shape();
                 u->_update_shape_done_by_other = true;
 
-                const auto& crop_users = u->get_user_insts();
                 std::pair<const program_node*, layout> user_info;
-                primitive_inst* reshape_inst = nullptr;
-                if (crop_users.size() == 1 && crop_users.front()->get_node().is_type<reshape>()) {
-                    OPENVINO_ASSERT(crop_users.size() == 1, "[GPU] Expected number of reshape users is 1, but it is ", crop_users.size());
-                    reshape_inst = crop_users.front();
+                layout prev_reshape_layout;
+                if (reshape_inst != nullptr) {
+                    prev_reshape_layout = reshape_inst->_impl_params->get_output_layout();
                     if (!reshape_inst->_update_shape_done_by_other) {
                         GPU_DEBUG_TRACE_DETAIL << "[In place crop] update shape for " << reshape_inst->id() << std::endl;
                         reshape_inst->update_shape();
@@ -2441,9 +2546,10 @@ void primitive_inst::do_runtime_in_place_crop() {
                     // to empty for reshape_mode::base.
                     u->_impl_params->output_layouts[0] = crop_layout;
                     if (user_info.first) {
-                        auto* reshape_inst = crop_users.front();
                         reshape_inst->_impl_params->output_layouts[0] = user_info.second;
-                        reshape_inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+                        if (user_info.second != prev_reshape_layout) {
+                            reshape_inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+                        }
                     }
                     GPU_DEBUG_TRACE_DETAIL << "[In place crop] " << u->id() << " update_in_place_crop_padding_along_feature " << offsets << ", " << crop_axis
                                            << std::endl;
@@ -2459,9 +2565,10 @@ void primitive_inst::do_runtime_in_place_crop() {
                         continue;
                     }
                     if (user_info.first) {
-                        auto* reshape_inst = crop_users.front();
                         reshape_inst->_impl_params->output_layouts[0] = user_info.second;
-                        reshape_inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+                        if (user_info.second != prev_reshape_layout) {
+                            reshape_inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+                        }
                     }
                     GPU_DEBUG_TRACE_DETAIL << "[In place crop] " << u->id() << " update_in_place_crop_padding_simple_data_format " << offsets << ", "
                                            << crop_axis << std::endl;
@@ -2566,6 +2673,19 @@ void primitive_inst::reset_flags() {
 static bool has_non_constant_weights(const program_node& node) {
     const bool weightable = node.is_type<fully_connected>() || node.is_type<convolution>() || node.is_type<deconvolution>();
     return weightable && !node.get_dependency(node.get_primitive()->input.size()).is_constant();
+}
+
+static bool has_dynamic_dependencies_insts(const cldnn::primitive_inst* prim_inst) {
+    for (const auto& dep : prim_inst->dependencies()) {
+        const cldnn::primitive_inst* dep_inst = dep.first;
+        if (dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
+            return true;
+        }
+        if (dep_inst->can_be_optimized() && has_dynamic_dependencies_insts(dep_inst)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void primitive_inst::prepare_primitive() {
@@ -2675,11 +2795,45 @@ void primitive_inst::prepare_primitive() {
             set_flag(ExecutionFlags::SHAPE_CHANGED);
         }
 
+        auto refresh_paged_attention_memory_deps = [&]() {
+            std::vector<event::ptr> dependencies_events;
+            bool has_runtime_deps = false;
+            bool need_queue_finish = false;
+            for (auto i : get_node().get_lockable_input_ids()) {
+                if (i >= _deps.size() || get_node().is_fused_dep(i)) {
+                    continue;
+                }
+                auto& dep = _deps[i].first;
+                auto& dep_port = _deps[i].second;
+                _impl_params->memory_deps[i] = dep->output_memory_ptr(dep_port);
+                if (!dep->get_node().is_type<input_layout>() && !dep->get_node().is_type<data>() &&
+                    !(dep->get_node().get_selected_impl() ? dep->get_node().get_selected_impl()->is_cpu()
+                                                          : dep->get_node().get_preferred_impl_type() == impl_types::cpu)) {
+                    has_runtime_deps = true;
+                    if (dep->get_impl_params()->out_event) {
+                        dependencies_events.push_back(dep->get_impl_params()->out_event);
+                    } else {
+                        need_queue_finish = true;
+                    }
+                }
+            }
+            if (has_runtime_deps) {
+                if (!need_queue_finish) {
+                    get_network().get_stream().wait_for_events(dependencies_events);
+                } else {
+                    get_network().get_stream().finish();
+                }
+            }
+        };
+
         // Try update impl if current impl is dynamic because opt kernel may be added to impl cache through async compilation.
         // Only try update weight and realloc when impl is updated.
         const bool can_use_async_compilation = use_async_compilation();
         const bool shape_changed = get_flag(ExecutionFlags::SHAPE_CHANGED);
         if (shape_changed || !_impl || (!shape_changed && _impl->is_dynamic() && can_use_async_compilation)) {
+            if (get_node().is_type<paged_attention>()) {
+                refresh_paged_attention_memory_deps();
+            }
             update_impl(can_use_async_compilation);
             if (get_flag(ExecutionFlags::IMPL_CHANGED)) {
                 update_weights();
@@ -2701,12 +2855,21 @@ void primitive_inst::prepare_primitive() {
 
         // Paged Attention may require dispatch data update and internal buffers reallocation
         // even if the input shapes haven't been changed
-        if (get_node().is_type<paged_attention>() && !get_flag(ExecutionFlags::IMPL_CHANGED) && _impl->requires_update(*this, *_impl_params)) {
-            _impl->update(*this, *_impl_params);
-            set_flag(ExecutionFlags::SHAPE_CHANGED);
+        if (get_node().is_type<paged_attention>() && !get_flag(ExecutionFlags::IMPL_CHANGED)) {
+            const auto pa_desc = _impl_params->typed_desc<paged_attention>();
+            const auto& q_ps = _impl_params->get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::QUERY).get_partial_shape();
+            const auto& past_ps = _impl_params->get_input_layout(cldnn::paged_attention::PagedAttentionInputIdx::PAST_LENS).get_partial_shape();
+            if (!q_ps.is_static() || !past_ps.is_static() || q_ps[0].get_length() != past_ps[0].get_length() ||
+                pa_desc->has_adaptive_rkv || pa_desc->has_xattention) {
+                refresh_paged_attention_memory_deps();
+            }
+            if (_impl->requires_update(*this, *_impl_params)) {
+                _impl->update(*this, *_impl_params);
+                set_flag(ExecutionFlags::SHAPE_CHANGED);
 
-            realloc_if_needed(prev_execution_skipped);
-            outputs_reallocated = true;
+                realloc_if_needed(prev_execution_skipped);
+                outputs_reallocated = true;
+            }
         }
 
         OPENVINO_ASSERT(_impl_params->get_output_layout().is_static(),
@@ -2723,22 +2886,6 @@ void primitive_inst::prepare_primitive() {
         realloc_if_needed(prev_execution_skipped);
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
-
-    std::function<bool(const cldnn::primitive_inst*)> has_dynamic_dependencies_insts =
-        [&has_dynamic_dependencies_insts](const cldnn::primitive_inst* prim_inst) {
-            return std::any_of(prim_inst->_deps.begin(), prim_inst->_deps.end(), [&has_dynamic_dependencies_insts](const auto& dep) {
-                const cldnn::primitive_inst* dep_inst = dep.first;
-                if (dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
-                    return true;
-                }
-                if (dep_inst->can_be_optimized()) {
-                    if (has_dynamic_dependencies_insts(dep_inst)) {
-                        return true;
-                    }
-                }
-                return false;
-            });
-        };
 
     bool need_args_update = get_flag(ExecutionFlags::IMPL_CHANGED) || get_flag(ExecutionFlags::MEMORY_CHANGED);
 
@@ -3027,15 +3174,18 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
         return nullptr;
     }
 
+    auto is_device_alloc = [](allocation_type type) {
+        return type == allocation_type::usm_device || type == allocation_type::cl_mem;
+    };
+
     auto device_mem_acc = [&](size_t a, std::pair<primitive_inst*, int32_t> b) {
         if (!b.first->mem_allocated()) {
             return a;
         }
         auto res = a;
         for (size_t i = 0; i < b.first->outputs_memory_count(); ++i) {
-            if (b.first->output_memory(i).get_allocation_type() == allocation_type::usm_device ||
-                b.first->output_memory(i).get_allocation_type() == allocation_type::cl_mem) {
-                return a + b.first->output_memory().size();
+            if (is_device_alloc(b.first->output_memory(i).get_allocation_type())) {
+                res += b.first->output_memory(i).size();
             }
         }
         return res;
@@ -3050,19 +3200,29 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
 
     auto total_device_mem_size = std::accumulate(inst_deps.begin(), inst_deps.end(), size_t(0), device_mem_acc);
     for (const auto& output : _outputs) {
-        if (output->get_allocation_type() == allocation_type::usm_device) {
+        if (is_device_alloc(output->get_allocation_type())) {
             total_device_mem_size += output->size();
         }
     }
 
     int64_t available_device_mem_size = engine.get_device_info().max_global_mem_size - total_device_mem_size;
     // TODO: check if this logic is needed
-    // check if there is any device mem input
+    // check if there is any device mem input or output
     if (engine.supports_allocation(allocation_type::usm_device)) {
         for (const auto& dep : inst_deps) {
-            if (dep.first->output_memory_ptr() && dep.first->output_memory_ptr()->get_allocation_type() == allocation_type::usm_device) {
+            const auto dep_port = static_cast<size_t>(std::max<int32_t>(0, dep.second));
+            if (dep.first->outputs_memory_count() > dep_port && dep.first->output_memory_ptr(dep_port) &&
+                is_device_alloc(dep.first->output_memory_ptr(dep_port)->get_allocation_type())) {
                 input_device_mem = true;
                 break;
+            }
+        }
+        if (!input_device_mem) {
+            for (const auto& output : _outputs) {
+                if (output && is_device_alloc(output->get_allocation_type())) {
+                    input_device_mem = true;
+                    break;
+                }
             }
         }
     }

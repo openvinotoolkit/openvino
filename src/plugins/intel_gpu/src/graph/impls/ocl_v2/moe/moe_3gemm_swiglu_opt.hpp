@@ -69,7 +69,43 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             ov::element::u8,  // asym-quant type
             ov::element::i8,  // sym-quant type
         };
-        const auto& config = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive())->_config;
+        const auto desc = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive());
+        const auto& config = desc->_config;
+        if (desc->_is_gemm2_bias_swiglu_clamp) {
+            if (desc->_otd.lru_expert_num > 0 || config.num_shared_expert > 0 || config.num_expert == 0 || config.num_expert > 256) {
+                return false;
+            }
+            static constexpr std::array gemm2_wei_types = {
+                ov::element::u4,
+                ov::element::i4,
+                ov::element::u8,
+                ov::element::i8,
+            };
+            // Slot 6 (WEIGHT_1) holds GEMM2_BIAS_UP; Slot 7 (SCALE_1) holds GEMM2_BIAS_DOWN.
+            if (!one_of(dt_of(Idx::WEIGHT_1), supported_scale_type) || !one_of(dt_of(Idx::SCALE_1), supported_scale_type)) {
+                return false;
+            }
+            static constexpr std::array gemm2_weights = {Idx::WEIGHT_0, Idx::WEIGHT_2};
+            static constexpr std::array gemm2_scales = {Idx::SCALE_0, Idx::SCALE_2};
+            static constexpr std::array gemm2_zps = {Idx::ZP_0, Idx::ZP_2};
+            for (size_t i = 0; i < gemm2_weights.size(); ++i) {
+                const auto wei_dt = dt_of(gemm2_weights[i]);
+                if (!one_of(wei_dt, gemm2_wei_types) || !one_of(dt_of(gemm2_scales[i]), supported_scale_type)) {
+                    return false;
+                }
+                if (is_signed(wei_dt) != is_signed(dt_of(gemm2_weights[0]))) {
+                    return false;
+                }
+                if (config.has_zp) {
+                    const auto zp_dt = dt_of(gemm2_zps[i]);
+                    const bool zp_width_ok = zp_dt.bitwidth() == wei_dt.bitwidth() || (wei_dt.bitwidth() == 4 && zp_dt == ov::element::u8);
+                    if (!one_of(zp_dt, supported_zp_type) || !zp_width_ok) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
 
         static constexpr std::array weights = {Idx::WEIGHT_0, Idx::WEIGHT_1, Idx::WEIGHT_2};
         static constexpr std::array scales = {Idx::SCALE_0, Idx::SCALE_1, Idx::SCALE_2};

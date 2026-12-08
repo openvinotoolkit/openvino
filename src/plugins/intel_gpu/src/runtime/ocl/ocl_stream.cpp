@@ -5,6 +5,8 @@
 #include "ocl_stream.hpp"
 
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <cstdio>
@@ -50,152 +52,226 @@ inline cl::NDRange toNDRange(const std::vector<size_t>& v) {
     }
 }
 
-cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, uint32_t size) {
+cl_int set_kernel_arg(ocl_kernel_type& kernel,
+                      uint32_t idx,
+                      uint32_t size,
+                      ocl_kernel::BoundArg& bound,
+                      bool allow_shadow) {
+    using BoundArg = ocl_kernel::BoundArg;
     if (size == 0) {
+        bound.kind = BoundArg::Kind::NONE;
         return CL_INVALID_ARG_VALUE;
     }
 
+    if (allow_shadow && bound.kind == BoundArg::Kind::LOCAL_SIZE && bound.bits == static_cast<uint64_t>(size)) {
+        return CL_SUCCESS;
+    }
+
+    bound.kind = BoundArg::Kind::NONE;
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg " << idx << " local memory size : " << size << std::endl;
-    return kernel.setArg(idx, size, nullptr);
+    cl_int status = kernel.setArg(idx, size, nullptr);
+    if (status == CL_SUCCESS) {
+        bound.kind = BoundArg::Kind::LOCAL_SIZE;
+        bound.size = sizeof(uint32_t);
+        bound.alloc_id = 0;
+        bound.bits = static_cast<uint64_t>(size);
+    }
+    return status;
 }
 
-cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, cldnn::memory::cptr mem) {
+cl_int set_kernel_arg(ocl_kernel_type& kernel,
+                      uint32_t idx,
+                      cldnn::memory::cptr mem,
+                      ocl_kernel::BoundArg& bound,
+                      bool allow_shadow) {
+    using BoundArg = ocl_kernel::BoundArg;
     if (!mem) {
+        bound.kind = BoundArg::Kind::NONE;
         return CL_INVALID_ARG_VALUE;
     }
 
     if (mem->get_layout().format.is_image_2d()) {
+        bound.kind = BoundArg::Kind::NONE;
         auto buf = std::dynamic_pointer_cast<const ocl::gpu_image2d>(mem)->get_buffer();
         GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (image) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
         return kernel.setArg(idx, buf);
     }
     if (memory_capabilities::is_usm_type(mem->get_allocation_type())) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_buffer();
-        auto mem_type = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_allocation_type();
-        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << mem_type << ") " << idx << " mem: " << buf.get() << " size: " << mem->size()
-                               << std::endl;
-        return kernel.setArgUsm(idx, buf);
+        const auto* usm_mem = downcast<const ocl::gpu_usm>(mem.get());
+        const auto& buf = usm_mem->get_buffer();
+        const uint64_t ptr_bits = reinterpret_cast<uint64_t>(buf.get());
+        const uint32_t alloc_id = buf.alloc_id();
+        if (allow_shadow && bound.kind == BoundArg::Kind::USM_PTR && bound.alloc_id == alloc_id && bound.bits == ptr_bits) {
+            return CL_SUCCESS;
+        }
+        bound.kind = BoundArg::Kind::NONE;
+        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem->get_allocation_type() << ") " << idx << " mem: " << buf.get()
+                               << " size: " << mem->size() << std::endl;
+        cl_int status = kernel.setArgUsm(idx, buf);
+        if (status == CL_SUCCESS) {
+            bound.kind = BoundArg::Kind::USM_PTR;
+            bound.size = static_cast<uint8_t>(sizeof(void*));
+            bound.alloc_id = alloc_id;
+            bound.bits = ptr_bits;
+        }
+        return status;
     }
+    bound.kind = BoundArg::Kind::NONE;
     auto buf = std::dynamic_pointer_cast<const ocl::gpu_buffer>(mem)->get_buffer();
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (buffer) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
     return kernel.setArg(idx, buf);
-
-    return CL_INVALID_ARG_VALUE;
 }
 
-void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, const kernel_arguments_data& data) {
+template <typename T>
+cl_int set_scalar_arg(ocl_kernel_type& kernel,
+                      uint32_t idx,
+                      const T& val,
+                      ocl_kernel::BoundArg& bound,
+                      bool allow_shadow) {
+    using BoundArg = ocl_kernel::BoundArg;
+    static_assert(sizeof(T) <= sizeof(uint64_t), "Scalar argument must fit in 64 bits");
+    uint64_t raw = 0;
+    std::memcpy(&raw, &val, sizeof(T));
+    if (allow_shadow && bound.kind == BoundArg::Kind::SCALAR && bound.size == static_cast<uint8_t>(sizeof(T)) && bound.bits == raw) {
+        return CL_SUCCESS;
+    }
+    bound.kind = BoundArg::Kind::NONE;
+    cl_int status = kernel.setArg(idx, val);
+    if (status == CL_SUCCESS) {
+        bound.kind = BoundArg::Kind::SCALAR;
+        bound.size = static_cast<uint8_t>(sizeof(T));
+        bound.alloc_id = 0;
+        bound.bits = raw;
+    }
+    return status;
+}
+
+void set_arguments_impl(ocl_kernel_type& kernel,
+                        const arguments_desc& args,
+                        const kernel_arguments_data& data,
+                        std::vector<ocl_kernel::BoundArg>& bound_args,
+                        bool allow_shadow) {
     using args_t = argument_desc::Types;
     using scalar_t = scalar_desc::Types;
+    using BoundArg = ocl_kernel::BoundArg;
+    if (bound_args.size() < args.size()) {
+        bound_args.resize(args.size());
+    }
     for (uint32_t i = 0; i < static_cast<uint32_t>(args.size()); i++) {
         cl_int status = CL_INVALID_ARG_VALUE;
+        auto& bound = bound_args[i];
         switch (args[i].t) {
         case args_t::INPUT:
             OPENVINO_ASSERT(args[i].index < data.inputs.size() && data.inputs[args[i].index],
                             "The allocated input memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.inputs[args[i].index]);
+            status = set_kernel_arg(kernel, i, data.inputs[args[i].index], bound, allow_shadow);
             break;
         case args_t::INPUT_OF_FUSED_PRIMITIVE:
             OPENVINO_ASSERT(args[i].index < data.fused_op_inputs.size() && data.fused_op_inputs[args[i].index],
                             "The allocated fused_op_input memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index]);
+            status = set_kernel_arg(kernel, i, data.fused_op_inputs[args[i].index], bound, allow_shadow);
             break;
         case args_t::INTERNAL_BUFFER:
             OPENVINO_ASSERT(args[i].index < data.intermediates.size() && data.intermediates[args[i].index],
                             "The allocated intermediate memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.intermediates[args[i].index]);
+            status = set_kernel_arg(kernel, i, data.intermediates[args[i].index], bound, allow_shadow);
             break;
         case args_t::OUTPUT:
             OPENVINO_ASSERT(args[i].index < data.outputs.size() && data.outputs[args[i].index],
                             "The allocated output memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, data.outputs[args[i].index]);
+            status = set_kernel_arg(kernel, i, data.outputs[args[i].index], bound, allow_shadow);
             break;
         case args_t::WEIGHTS:
-            status = set_kernel_arg(kernel, i, data.weights);
+            status = set_kernel_arg(kernel, i, data.weights, bound, allow_shadow);
             break;
         case args_t::BIAS:
-            status = set_kernel_arg(kernel, i, data.bias);
+            status = set_kernel_arg(kernel, i, data.bias, bound, allow_shadow);
             break;
         case args_t::WEIGHTS_ZERO_POINTS:
-            status = set_kernel_arg(kernel, i, data.weights_zero_points);
+            status = set_kernel_arg(kernel, i, data.weights_zero_points, bound, allow_shadow);
             break;
         case args_t::ACTIVATIONS_ZERO_POINTS:
-            status = set_kernel_arg(kernel, i, data.activations_zero_points);
+            status = set_kernel_arg(kernel, i, data.activations_zero_points, bound, allow_shadow);
             break;
         case args_t::COMPENSATION:
-            status = set_kernel_arg(kernel, i, data.compensation);
+            status = set_kernel_arg(kernel, i, data.compensation, bound, allow_shadow);
             break;
         case args_t::SCALE_TABLE:
-            status = set_kernel_arg(kernel, i, data.scale_table);
+            status = set_kernel_arg(kernel, i, data.scale_table, bound, allow_shadow);
             break;
         case args_t::SLOPE:
-            status = set_kernel_arg(kernel, i, data.slope);
+            status = set_kernel_arg(kernel, i, data.slope, bound, allow_shadow);
             break;
         case args_t::SCALAR:
             if (data.scalars && args[i].index < data.scalars->size()) {
                 const auto& scalar = (*data.scalars)[args[i].index];
                 switch (scalar.t) {
                 case scalar_t::UINT8:
-                    status = kernel.setArg(i, scalar.v.u8);
+                    status = set_scalar_arg(kernel, i, scalar.v.u8, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (u8): " << static_cast<int>(scalar.v.u8) << "\n";
                     break;
                 case scalar_t::UINT16:
-                    status = kernel.setArg(i, scalar.v.u16);
+                    status = set_scalar_arg(kernel, i, scalar.v.u16, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (u16): " << scalar.v.u16 << "\n";
                     break;
                 case scalar_t::UINT32:
-                    status = kernel.setArg(i, scalar.v.u32);
+                    status = set_scalar_arg(kernel, i, scalar.v.u32, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (u32): " << scalar.v.u32 << "\n";
                     break;
                 case scalar_t::UINT64:
-                    status = kernel.setArg(i, scalar.v.u64);
+                    status = set_scalar_arg(kernel, i, scalar.v.u64, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (u64): " << scalar.v.u64 << "\n";
                     break;
                 case scalar_t::INT8:
-                    status = kernel.setArg(i, scalar.v.s8);
+                    status = set_scalar_arg(kernel, i, scalar.v.s8, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (s8): " << static_cast<int>(scalar.v.s8) << "\n";
                     break;
                 case scalar_t::INT16:
-                    status = kernel.setArg(i, scalar.v.s16);
+                    status = set_scalar_arg(kernel, i, scalar.v.s16, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (s16): " << scalar.v.s16 << "\n";
                     break;
                 case scalar_t::INT32:
-                    status = kernel.setArg(i, scalar.v.s32);
+                    status = set_scalar_arg(kernel, i, scalar.v.s32, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (s32): " << scalar.v.s32 << "\n";
                     break;
                 case scalar_t::INT64:
-                    status = kernel.setArg(i, scalar.v.s64);
+                    status = set_scalar_arg(kernel, i, scalar.v.s64, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (s64): " << scalar.v.s64 << "\n";
                     break;
                 case scalar_t::FLOAT32:
-                    status = kernel.setArg(i, scalar.v.f32);
+                    status = set_scalar_arg(kernel, i, scalar.v.f32, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (f32): " << scalar.v.f32 << "\n";
                     break;
                 case scalar_t::FLOAT64:
-                    status = kernel.setArg(i, scalar.v.f64);
+                    status = set_scalar_arg(kernel, i, scalar.v.f64, bound, allow_shadow);
                     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set scalar " << i << " (f64): " << scalar.v.f64 << "\n";
                     break;
                 default:
+                    bound.kind = BoundArg::Kind::NONE;
                     break;
                 }
+            } else {
+                bound.kind = BoundArg::Kind::NONE;
             }
             break;
         case args_t::CELL:
-            status = set_kernel_arg(kernel, i, data.cell);
+            status = set_kernel_arg(kernel, i, data.cell, bound, allow_shadow);
             break;
         case args_t::SHAPE_INFO:
-            status = set_kernel_arg(kernel, i, data.shape_info);
+            status = set_kernel_arg(kernel, i, data.shape_info, bound, allow_shadow);
             break;
         case args_t::LOCAL_MEMORY_SIZE:
-            OPENVINO_ASSERT(args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),
+            OPENVINO_ASSERT(data.local_memory_args && args[i].index < data.local_memory_args->size() && data.local_memory_args->at(args[i].index),
                             "The allocated local memory is necessary to set kernel arguments.");
-            status = set_kernel_arg(kernel, i, static_cast<uint32_t>(data.local_memory_args->at(args[i].index)));
-            break;
+            status = set_kernel_arg(kernel, i, static_cast<uint32_t>(data.local_memory_args->at(args[i].index)), bound, allow_shadow);
             break;
         default:
+            bound.kind = BoundArg::Kind::NONE;
             break;
         }
 
         if (status != CL_SUCCESS) {
+            bound.kind = BoundArg::Kind::NONE;
             throw std::runtime_error("Error set arg " + std::to_string(i) + ", kernel: " + kernel.getInfo<CL_KERNEL_FUNCTION_NAME>() +
                                      ", error code: " + std::to_string(status) + "\n");
         }
@@ -280,10 +356,12 @@ void ocl_stream::set_arguments(kernel& kernel, const kernel_arguments_desc& args
     auto& ocl_kernel = downcast<ocl::ocl_kernel>(kernel);
 
     auto& kern = ocl_kernel.get_handle();
+    auto& bound_args = ocl_kernel.get_bound_args();
+    const bool allow_shadow = (get_recorder() == nullptr);
 
     try {
         GPU_DEBUG_TRACE_DETAIL << "Set arguments for primitive: " << args_desc.layerID << " (" << kernel.get_id() << " = " << kern.get() << ")\n";
-        set_arguments_impl(kern, args_desc.arguments, args);
+        set_arguments_impl(kern, args_desc.arguments, args, bound_args, allow_shadow);
     } catch (const cl::Error& err) {
         OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
     }

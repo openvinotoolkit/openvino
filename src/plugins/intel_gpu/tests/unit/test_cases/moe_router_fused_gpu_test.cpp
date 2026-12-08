@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/moe_router_fused.hpp>
@@ -135,7 +136,7 @@ TEST_P(moe_router_fused_softmax_gpu, router_accuracy_test) {
                           expert_weights.begin() + top_k,
                           expert_weights.end(),
                           [](const std::pair<float, size_t>& a, const std::pair<float, size_t>& b) {
-                              return a.first > b.first;
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
                           });
 
         // Normalize top-k weights
@@ -243,7 +244,7 @@ TEST_P(moe_router_fused_sigmoid_bias_gpu, router_accuracy_test) {
                           expert_weights.begin() + top_k,
                           expert_weights.end(),
                           [](const std::pair<float, size_t>& a, const std::pair<float, size_t>& b) {
-                              return a.first > b.first;
+                              return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
                           });
 
         // Normalize using raw sigmoid values at top-k indices + eps
@@ -295,3 +296,223 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            MoeRouterTestParams{6, 8, 2, true, true, 2},
                                            MoeRouterTestParams{6, 8, 2, false, false, 2},
                                            MoeRouterTestParams{6, 8, 2, false, true, 2}));
+
+// E=128 (gemma-4) and E=256 (qwen3.6) with top_k=8, including T=1 and non-multiples of TOKENS_PER_WG (T=5, T=67).
+INSTANTIATE_TEST_SUITE_P(smoke_large_experts,
+                         moe_router_fused_softmax_gpu,
+                         ::testing::Values(MoeRouterTestParams{1, 128, 8},
+                                           MoeRouterTestParams{5, 128, 8},
+                                           MoeRouterTestParams{67, 128, 8, true, true},
+                                           MoeRouterTestParams{1, 256, 8},
+                                           MoeRouterTestParams{5, 256, 8},
+                                           MoeRouterTestParams{67, 256, 8, true, true}));
+
+INSTANTIATE_TEST_SUITE_P(smoke_large_experts,
+                         moe_router_fused_sigmoid_bias_gpu,
+                         ::testing::Values(MoeRouterTestParams{1, 128, 8},
+                                           MoeRouterTestParams{5, 128, 8},
+                                           MoeRouterTestParams{67, 128, 8, true, true},
+                                           MoeRouterTestParams{1, 256, 8},
+                                           MoeRouterTestParams{5, 256, 8},
+                                           MoeRouterTestParams{67, 256, 8, true, true}));
+
+TEST(moe_router_fused_tie_break_gpu, exact_tie_breaking_softmax_and_sigmoid_bias) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "No immad support";
+    }
+
+    for (size_t num_experts : {size_t{128}, size_t{256}}) {
+        constexpr size_t num_tokens = 5;  // non-multiple of TOKENS_PER_WG
+        constexpr size_t top_k = 8;
+
+        // Construct logits with intentional exact ties across different subgroup lanes and m-slots:
+        // Three experts tied at 2.0f, four experts tied at 1.5f, three experts tied at 1.0f, rest -1.0f.
+        std::vector<ov::float16> logits_data(num_tokens * num_experts, ov::float16(-1.0f));
+        std::vector<std::array<int32_t, top_k>> expected_indices(num_tokens);
+        for (size_t t = 0; t < num_tokens; ++t) {
+            const size_t base = t * 3;
+            const std::array<size_t, 3> tier1 = {base + 3, base + 35, base + 99};             // tied @ 2.0
+            const std::array<size_t, 4> tier2 = {base + 7, base + 39, base + 71, base + 103}; // tied @ 1.5
+            const std::array<size_t, 3> tier3 = {base + 11, base + 43, base + 107};           // tied @ 1.0
+            for (size_t idx : tier1)
+                logits_data[t * num_experts + idx] = ov::float16(2.0f);
+            for (size_t idx : tier2)
+                logits_data[t * num_experts + idx] = ov::float16(1.5f);
+            for (size_t idx : tier3)
+                logits_data[t * num_experts + idx] = ov::float16(1.0f);
+            // Smallest expert index must win within each tied tier; only the smallest of tier3 fits in top-8.
+            expected_indices[t] = {static_cast<int32_t>(tier1[0]),
+                                   static_cast<int32_t>(tier1[1]),
+                                   static_cast<int32_t>(tier1[2]),
+                                   static_cast<int32_t>(tier2[0]),
+                                   static_cast<int32_t>(tier2[1]),
+                                   static_cast<int32_t>(tier2[2]),
+                                   static_cast<int32_t>(tier2[3]),
+                                   static_cast<int32_t>(tier3[0])};
+        }
+
+        MoeRouterTestParams param{num_tokens, num_experts, top_k};
+        auto logits_mem = make_router_logits(engine, param, logits_data);
+        get_test_stream().finish();
+
+        // 1. Softmax Top-K tie-breaking check
+        {
+            topology topo;
+            topo.add(input_layout("logits", logits_mem->get_layout()));
+            MoERouterFused::Config cfg;
+            cfg.num_expert = num_experts;
+            cfg.top_k = top_k;
+            cfg.routing_type = MoERouterFused::RoutingType::SOFTMAX;
+            topo.add(moe_router_fused("router", {input_info("logits")}, cfg));
+            topo.add(reorder("topk_weights", input_info("router", 0), format::bfyx, data_types::f16));
+            topo.add(reorder("topk_indices", input_info("router", 1), format::bfyx, data_types::i32));
+
+            auto net_cfg = get_test_default_config(engine);
+            net_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            network net(engine, topo, net_cfg);
+            net.set_input_data("logits", logits_mem);
+            auto outputs = net.execute();
+            get_test_stream().flush();
+
+            auto weights_mem = outputs.at("topk_weights").get_memory();
+            auto indices_mem = outputs.at("topk_indices").get_memory();
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> w_ptr(weights_mem, get_test_stream());
+            cldnn::mem_lock<int32_t, mem_lock_type::read> idx_ptr(indices_mem, get_test_stream());
+
+            const float e0 = 1.0f;
+            const float e1 = std::exp(1.5f - 2.0f);
+            const float e2 = std::exp(1.0f - 2.0f);
+            const float sum_e = 3.0f * e0 + 4.0f * e1 + 1.0f * e2;
+            const std::array<float, top_k> ref_w = {e0 / sum_e, e0 / sum_e, e0 / sum_e, e1 / sum_e, e1 / sum_e, e1 / sum_e, e1 / sum_e, e2 / sum_e};
+
+            for (size_t t = 0; t < num_tokens; ++t) {
+                for (size_t k = 0; k < top_k; ++k) {
+                    ASSERT_EQ(idx_ptr[t * top_k + k], expected_indices[t][k]) << "SOFTMAX E=" << num_experts << " t=" << t << " k=" << k;
+                    ASSERT_NEAR(static_cast<float>(w_ptr[t * top_k + k]), ref_w[k], 2e-3f) << "SOFTMAX E=" << num_experts << " t=" << t << " k=" << k;
+                }
+            }
+        }
+
+        // 2. Sigmoid + Bias Top-K tie-breaking check (uniform zero bias keeps exact ties)
+        {
+            auto bias_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(num_experts)}, data_types::f16, format::bfyx});
+            set_values(bias_mem, std::vector<ov::float16>(num_experts, ov::float16(0.0f)));
+            auto eps_mem = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+            set_values(eps_mem, {ov::float16(1e-6f)});
+            get_test_stream().finish();
+
+            topology topo;
+            topo.add(input_layout("logits", logits_mem->get_layout()));
+            topo.add(data("bias", bias_mem));
+            topo.add(data("eps", eps_mem));
+            MoERouterFused::Config cfg;
+            cfg.num_expert = num_experts;
+            cfg.top_k = top_k;
+            cfg.routing_type = MoERouterFused::RoutingType::SIGMOID_BIAS;
+            topo.add(moe_router_fused("router", {input_info("logits"), input_info("bias"), input_info("eps")}, cfg));
+            topo.add(reorder("topk_weights", input_info("router", 0), format::bfyx, data_types::f16));
+            topo.add(reorder("topk_indices", input_info("router", 1), format::bfyx, data_types::i32));
+
+            auto net_cfg = get_test_default_config(engine);
+            net_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            network net(engine, topo, net_cfg);
+            net.set_input_data("logits", logits_mem);
+            auto outputs = net.execute();
+            get_test_stream().flush();
+
+            auto indices_mem = outputs.at("topk_indices").get_memory();
+            cldnn::mem_lock<int32_t, mem_lock_type::read> idx_ptr(indices_mem, get_test_stream());
+
+            for (size_t t = 0; t < num_tokens; ++t) {
+                for (size_t k = 0; k < top_k; ++k) {
+                    ASSERT_EQ(idx_ptr[t * top_k + k], expected_indices[t][k]) << "SIGMOID_BIAS E=" << num_experts << " t=" << t << " k=" << k;
+                }
+            }
+        }
+    }
+}
+
+TEST(moe_router_fused_tie_break_gpu, sigmoid_bias_sub_f16_ulp_separation_and_arg_cache) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "No immad support";
+    }
+
+    constexpr size_t num_experts = 256;
+    constexpr size_t num_tokens = 5;
+    constexpr size_t top_k = 8;
+
+    // Expert 29 has logit=0.0, bias=0.5 -> score = 0.5 + 0.5 = 1.000000f.
+    // Expert 183 has logit=0.0005, bias=0.5 -> FP32 sigmoid ~ 0.500125f, score ~ 1.000125f > 1.0f,
+    // which would round to 1.0h in FP16 and wrongly lose the tie-break to smaller index 29.
+    std::vector<ov::float16> logits_data(num_tokens * num_experts, ov::float16(-4.0f));
+    std::vector<ov::float16> bias_data(num_experts, ov::float16(0.0f));
+    bias_data[29] = ov::float16(0.5f);
+    bias_data[183] = ov::float16(0.5f);
+    for (size_t k = 0; k < 6; ++k) {
+        bias_data[10 + k] = ov::float16(0.75f);
+    }
+
+    for (size_t t = 0; t < num_tokens; ++t) {
+        for (size_t k = 0; k < 6; ++k) {
+            logits_data[t * num_experts + 10 + k] = ov::float16(2.0f - 0.1f * static_cast<float>(k));
+        }
+        logits_data[t * num_experts + 29] = ov::float16(0.0f);
+        logits_data[t * num_experts + 183] = ov::float16(0.0005f);
+    }
+
+    MoeRouterTestParams param{num_tokens, num_experts, top_k};
+    auto logits_mem = make_router_logits(engine, param, logits_data);
+    auto bias_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(num_experts)}, data_types::f16, format::bfyx});
+    set_values(bias_mem, bias_data);
+    auto eps_mem = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+    set_values(eps_mem, {ov::float16(1e-6f)});
+    get_test_stream().finish();
+
+    topology topo;
+    topo.add(input_layout("logits", logits_mem->get_layout()));
+    topo.add(data("bias", bias_mem));
+    topo.add(data("eps", eps_mem));
+    MoERouterFused::Config cfg;
+    cfg.num_expert = num_experts;
+    cfg.top_k = top_k;
+    cfg.routing_type = MoERouterFused::RoutingType::SIGMOID_BIAS;
+    topo.add(moe_router_fused("router", {input_info("logits"), input_info("bias"), input_info("eps")}, cfg));
+    topo.add(reorder("topk_weights", input_info("router", 0), format::bfyx, data_types::f16));
+    topo.add(reorder("topk_indices", input_info("router", 1), format::bfyx, data_types::i32));
+
+    auto net_cfg = get_test_default_config(engine);
+    net_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topo, net_cfg);
+    net.set_input_data("logits", logits_mem);
+
+    // Execute twice on unchanged pointers (exercising RouterArgCache hit) and verify expert 183 beats 29.
+    for (int iter = 0; iter < 2; ++iter) {
+        auto outputs = net.execute();
+        get_test_stream().flush();
+        auto indices_mem = outputs.at("topk_indices").get_memory();
+        cldnn::mem_lock<int32_t, mem_lock_type::read> idx_ptr(indices_mem, get_test_stream());
+        for (size_t t = 0; t < num_tokens; ++t) {
+            ASSERT_EQ(idx_ptr[t * top_k + 6], 183) << "iter=" << iter << " t=" << t;
+            ASSERT_EQ(idx_ptr[t * top_k + 7], 29) << "iter=" << iter << " t=" << t;
+        }
+    }
+
+    // Mutate logits in-place (same USM pointer, cached args) so expert 29 now exceeds expert 183.
+    for (size_t t = 0; t < num_tokens; ++t) {
+        logits_data[t * num_experts + 29] = ov::float16(0.01f);
+    }
+    set_values(logits_mem, logits_data);
+    get_test_stream().finish();
+    {
+        auto outputs = net.execute();
+        get_test_stream().flush();
+        auto indices_mem = outputs.at("topk_indices").get_memory();
+        cldnn::mem_lock<int32_t, mem_lock_type::read> idx_ptr(indices_mem, get_test_stream());
+        for (size_t t = 0; t < num_tokens; ++t) {
+            ASSERT_EQ(idx_ptr[t * top_k + 6], 29) << "t=" << t;
+            ASSERT_EQ(idx_ptr[t * top_k + 7], 183) << "t=" << t;
+        }
+    }
+}

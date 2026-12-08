@@ -205,6 +205,19 @@ private:
     std::vector<InputAliasRange> m_input_alias_ranges;
     bool m_input_alias_ranges_valid = false;
 
+    struct InputUploadCache {
+        const ov::ITensor* last_queried_tensor = nullptr;
+        const void* last_queried_host_ptr = nullptr;
+        cldnn::allocation_type cached_usm_type = cldnn::allocation_type::unknown;
+        const void* dst_buffer_ptr = nullptr;
+        ov::Shape last_shape;
+        std::vector<uint8_t> last_bytes;
+        std::string internal_name;
+        bool verified_readonly_input = false;
+        bool readonly_checked = false;
+    };
+    std::unordered_map<size_t, InputUploadCache> m_input_upload_caches;
+
     uint64_t total_output_bytes = 0;
 
     // Per-output-port OutputMemoryBlock for zero-copy dynamic output.

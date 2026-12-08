@@ -102,3 +102,113 @@ TEST(moe_unit, moe_mask_gen_test) {
         ASSERT_EQ(static_cast<int32_t>(output_tokens_lens_per_expert_ptr[i]), tokens_lens_per_expert_ref[i]);
     }
 }
+
+TEST(moe_unit, moe_mask_gen_parallel_multi_sg_test) {
+    auto& engine = get_test_engine();
+    constexpr int64_t num_tokens = 1025;
+    constexpr int64_t num_total_experts = 32;
+    constexpr int64_t top_k = 4;
+
+    // Deterministic routing across 29 of 32 experts (leaving experts 3, 17, 29 unused) to exercise
+    // all 8 subgroups of the 256-thread parallel WG, tail chunks, and sparse expert compaction.
+    std::vector<int32_t> active_pool;
+    for (int32_t e = 0; e < num_total_experts; ++e) {
+        if (e != 3 && e != 17 && e != 29) {
+            active_pool.push_back(e);
+        }
+    }
+    std::vector<int32_t> topk_idx(static_cast<size_t>(num_tokens * top_k));
+    for (int64_t t = 0; t < num_tokens; ++t) {
+        for (int64_t k = 0; k < top_k; ++k) {
+            const size_t pool_idx = static_cast<size_t>((t * 7 + k * 5) % static_cast<int64_t>(active_pool.size()));
+            topk_idx[static_cast<size_t>(t * top_k + k)] = active_pool[pool_idx];
+        }
+    }
+
+    // Build exact serial CPU reference (grouped_gemm inclusive end-offsets + ascending token order per expert).
+    std::vector<std::vector<int32_t>> expert_tokens(static_cast<size_t>(num_total_experts));
+    for (int64_t t = 0; t < num_tokens; ++t) {
+        for (int64_t k = 0; k < top_k; ++k) {
+            const int32_t e = topk_idx[static_cast<size_t>(t * top_k + k)];
+            expert_tokens[static_cast<size_t>(e)].push_back(static_cast<int32_t>(t));
+        }
+    }
+    std::vector<int32_t> tokens_per_expert_ref;
+    tokens_per_expert_ref.reserve(static_cast<size_t>(num_tokens * top_k));
+    std::vector<int32_t> experts_end_idx_ref(static_cast<size_t>(num_total_experts), 0);
+    std::vector<int32_t> expert_ids_ref;
+    std::vector<int32_t> tokens_lens_ref;
+    int32_t running = 0;
+    for (int32_t e = 0; e < num_total_experts; ++e) {
+        const auto& vec = expert_tokens[static_cast<size_t>(e)];
+        running += static_cast<int32_t>(vec.size());
+        experts_end_idx_ref[static_cast<size_t>(e)] = running;
+        if (!vec.empty()) {
+            expert_ids_ref.push_back(e);
+            tokens_lens_ref.push_back(static_cast<int32_t>(vec.size()));
+            tokens_per_expert_ref.insert(tokens_per_expert_ref.end(), vec.begin(), vec.end());
+        }
+    }
+
+    auto topk_shape = ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension(top_k)};
+    auto topk_layout = layout{topk_shape, data_types::i32, format::bfyx};
+    topology topo(
+        input_layout("input_topk", topk_layout),
+        moe_mask_gen("moe_mask_gen", input_info("input_topk"), static_cast<int32_t>(num_total_experts), static_cast<int32_t>(top_k), true),
+        moe_mask_gen_reshape("moe_mask_gen_reshape",
+                             input_info("moe_mask_gen", 0),
+                             input_info("moe_mask_gen", 1),
+                             input_info("moe_mask_gen", 2),
+                             input_info("moe_mask_gen", 3),
+                             input_info("moe_mask_gen", 4)),
+        reorder("num_actual_used_experts",
+                input_info("moe_mask_gen", moe_mask_gen::MoEMaskGenOutputIdx::NUM_ACTUALLY_USED_EXPERTS),
+                format::bfyx,
+                data_types::i32),
+        reorder("tokens_per_experts",
+                input_info("moe_mask_gen_reshape", moe_mask_gen_reshape::MoEMaskGenReshapeOutputIdx::TOKENS_PER_EXPERT),
+                format::bfyx,
+                data_types::i32),
+        reorder("experts_info_start_idx",
+                input_info("moe_mask_gen_reshape", moe_mask_gen_reshape::MoEMaskGenReshapeOutputIdx::EXPERTS_INFO_START_IDX),
+                format::bfyx,
+                data_types::i32),
+        reorder("experts_ids",
+                input_info("moe_mask_gen_reshape", moe_mask_gen_reshape::MoEMaskGenReshapeOutputIdx::EXPERTS_ID),
+                format::bfyx,
+                data_types::i32),
+        reorder("tokens_lens_per_expert",
+                input_info("moe_mask_gen_reshape", moe_mask_gen_reshape::MoEMaskGenReshapeOutputIdx::TOKENS_LENS_PER_EXPERT),
+                format::bfyx,
+                data_types::i32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+
+    auto topk_mem = engine.allocate_memory(layout{ov::PartialShape{num_tokens, top_k}, data_types::i32, format::bfyx});
+    set_values(topk_mem, topk_idx);
+    net->set_input_data("input_topk", topk_mem);
+
+    auto outputs = net->execute();
+
+    cldnn::mem_lock<int32_t, mem_lock_type::read> used_ptr(outputs.at("num_actual_used_experts").get_memory(), get_test_stream());
+    ASSERT_EQ(used_ptr[0], static_cast<int32_t>(expert_ids_ref.size()));
+
+    cldnn::mem_lock<int32_t, mem_lock_type::read> ids_ptr(outputs.at("experts_ids").get_memory(), get_test_stream());
+    cldnn::mem_lock<int32_t, mem_lock_type::read> lens_ptr(outputs.at("tokens_lens_per_expert").get_memory(), get_test_stream());
+    for (size_t i = 0; i < expert_ids_ref.size(); ++i) {
+        ASSERT_EQ(ids_ptr[i], expert_ids_ref[i]) << "i=" << i;
+        ASSERT_EQ(lens_ptr[i], tokens_lens_ref[i]) << "i=" << i;
+    }
+
+    cldnn::mem_lock<int32_t, mem_lock_type::read> end_ptr(outputs.at("experts_info_start_idx").get_memory(), get_test_stream());
+    for (size_t e = 0; e < experts_end_idx_ref.size(); ++e) {
+        ASSERT_EQ(end_ptr[e], experts_end_idx_ref[e]) << "e=" << e;
+    }
+
+    cldnn::mem_lock<int32_t, mem_lock_type::read> tok_ptr(outputs.at("tokens_per_experts").get_memory(), get_test_stream());
+    for (size_t i = 0; i < tokens_per_expert_ref.size(); ++i) {
+        ASSERT_EQ(tok_ptr[i], tokens_per_expert_ref[i]) << "i=" << i;
+    }
+}

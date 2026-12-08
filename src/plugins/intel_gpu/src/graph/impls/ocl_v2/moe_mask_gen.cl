@@ -4,6 +4,10 @@
 
 #include "include/batch_headers/common.cl"
 
+#ifdef MASK_GEN_PARALLEL
+__attribute__((reqd_work_group_size(MASK_GEN_WG_SIZE, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(32)))
+#endif
 KERNEL(moe_mask_gen)(
     OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* topk_idx,
@@ -20,13 +24,114 @@ KERNEL(moe_mask_gen)(
 #endif
 )
 {
-    const size_t expert_id = get_local_id(0);
-
 #if SET_TOKEN_LEN
     int num_tokens = token_len;
 #else
     int num_tokens = INPUT0_BATCH_NUM;
 #endif
+
+#ifdef MASK_GEN_PARALLEL
+    const uint tid = (uint)get_local_id(0);
+    const uint sg = sub_group_broadcast((uint)get_sub_group_id(), 0);
+    const uint lid = get_sub_group_local_id();
+
+    const int total_items = num_tokens * NUM_EXPERTS_PER_TOKEN;
+    const int chunk_len = (((total_items + MASK_GEN_NUM_SGS - 1) / MASK_GEN_NUM_SGS) + 31) & ~31;
+    const int sg_start = min(total_items, (int)sg * chunk_len);
+    const int sg_end   = min(total_items, sg_start + chunk_len);
+
+    __local int sg_counts[MASK_GEN_NUM_SGS][MASK_GEN_MAX_EXPERTS];
+    __local int slm_step_base[MASK_GEN_NUM_SGS][MASK_GEN_MAX_EXPERTS];
+
+    #pragma unroll
+    for (int s = 0; s < MASK_GEN_NUM_SGS; ++s) {
+        sg_counts[s][tid] = 0;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Pass 1: Coalesced per-subgroup SLM histogram (zero cross-subgroup atomic contention).
+    for (int base = sg_start; base < sg_end; base += 32) {
+        const int i = base + (int)lid;
+        if (i < sg_end) {
+            const int e = (int)topk_idx[i];
+            if (e >= 0 && e < NUM_TOTAL_EXPERTS) {
+                atomic_inc(&sg_counts[sg][e]);
+            }
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Exclusive scan across all 256 threads in the workgroup.
+    int total_e = 0;
+    if (tid < (uint)NUM_TOTAL_EXPERTS) {
+        #pragma unroll
+        for (int s = 0; s < MASK_GEN_NUM_SGS; ++s) {
+            total_e += sg_counts[s][tid];
+        }
+    }
+    const int expert_base = work_group_scan_exclusive_add(total_e);
+    const int is_used = (tid < (uint)NUM_TOTAL_EXPERTS && total_e > 0) ? 1 : 0;
+    const int used_offset = work_group_scan_exclusive_add(is_used);
+
+    if (tid < (uint)NUM_TOTAL_EXPERTS) {
+    #if ONEDNN_GROUPED_GEMM_USED
+        experts_info_start_idx[tid] = (OUTPUT1_TYPE)(expert_base + total_e);
+    #endif
+        if (total_e > 0) {
+    #if !ONEDNN_GROUPED_GEMM_USED
+            experts_info_start_idx[used_offset] = (OUTPUT1_TYPE)expert_base;
+    #endif
+            experts_id[used_offset] = (OUTPUT2_TYPE)tid;
+            tokens_lens_per_expert[used_offset] = (OUTPUT3_TYPE)total_e;
+        }
+        int run = expert_base;
+        #pragma unroll
+        for (int s = 0; s < MASK_GEN_NUM_SGS; ++s) {
+            const int c = sg_counts[s][tid];
+            sg_counts[s][tid] = run;
+            run += c;
+        }
+    }
+    if (tid == (uint)(MASK_GEN_WG_SIZE - 1)) {
+        num_actual_used_experts[0] = (OUTPUT4_TYPE)(used_offset + is_used);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // Pass 2: Deterministic ascending scatter — preserves exact serial token order 0, 1, 2, ...
+    for (int base = sg_start; base < sg_end; base += 32) {
+        const int i = base + (int)lid;
+        const int e = (i < sg_end) ? (int)topk_idx[i] : -1;
+
+        int rank = 0;
+        int total_same = 0;
+        #pragma unroll
+        for (uint m = 0; m < 32; ++m) {
+            const int em = sub_group_broadcast(e, m);
+            if (em == e) {
+                if (m < lid) {
+                    rank++;
+                }
+                total_same++;
+            }
+        }
+        if (e >= 0 && e < NUM_TOTAL_EXPERTS && rank == 0) {
+            const int b = sg_counts[sg][e];
+            slm_step_base[sg][e] = b;
+            sg_counts[sg][e] = b + total_same;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (e >= 0 && e < NUM_TOTAL_EXPERTS) {
+            const int out_pos = slm_step_base[sg][e] + rank;
+            tokens_per_expert[out_pos] = (OUTPUT_TYPE)(i / NUM_EXPERTS_PER_TOKEN);
+        #if ROW_LUT_ENABLE
+            row_lut[i] = (OUTPUT5_TYPE)out_pos;
+        #endif
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#else
+    const size_t expert_id = get_local_id(0);
 
     int num_tokens_per_curr_expert = 0;
     for (int i = 0; i < num_tokens * NUM_EXPERTS_PER_TOKEN; ++i) {
@@ -71,4 +176,5 @@ KERNEL(moe_mask_gen)(
             token_idx += 1;
         }
     }
+#endif
 }
