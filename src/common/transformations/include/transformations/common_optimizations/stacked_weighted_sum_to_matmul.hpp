@@ -34,22 +34,30 @@ class TRANSFORMATIONS_API StackedWeightedSumToMatMul;
  *   │Multiply      ├──── (constant)                      │Reshape       │ [n, D]
  *   └────┬─────────┘                                     └────┬─────────┘
  *   ┌────┴─────────┐                         W [K, n] ── ┌────┴─────────┐
- *   │ReduceSum(0)  │ [d...]                  (rows W_k)  │MatMul        │ [K, D]
- *   └──────────────┘                                     └────┬─────────┘
+ *   │ReduceSum(0)  │ [d...] or [1, d...]     (rows W_k)  │MatMul        │ [K, D]
+ *   └──────────────┘ (keep_dims)                         └────┬─────────┘
  *                                                        ┌────┴─────────┐
  *                                                        │Split(0)      │ K x [1, D] (if K > 1)
  *                                                        └────┬─────────┘
  *                                                        ┌────┴─────────┐
- *                                                        │Reshape       │ K x [d...]
+ *                                                        │Reshape       │ K x [d...] or [1, d...]
  *                                                        └──────────────┘
  *
  * A weighted sum is rewritten when:
- *  - the stack is a floating-point Concat on axis 0 of tensors unsqueezed on axis 0,
- *    so it is a contiguous [n, D] matrix;
- *  - W_k is constant and has one value per part (it varies along axis 0 only), so it is one row of W;
+ *  - the stack is a Concat on axis 0 of at least two tensors unsqueezed on axis 0, so it is a contiguous [n, D]
+ *    matrix and the reduced axis is the stacking axis;
+ *  - the stack is floating-point: for integer types a plugin MatMul may accumulate and saturate differently from
+ *    Multiply + ReduceSum, so results could change on overflow;
+ *  - the stack has a static rank and W_k a static shape, so it is known that W_k broadcasts to [n, 1, ..., 1]
+ *    (one value per part, no new dimensions) and is one row of W;
+ *  - W_k depends only on constants, so W can be folded at compile time and cannot depend on another sum of the same
+ *    stack, which would make the MatMul depend on its own output;
  *  - the Multiply only feeds the ReduceSum, otherwise the broadcast product would still be computed;
- *  - ReduceSum reduces axis 0 with keep_dims = false.
- * The part shape may be dynamic. The stack stays for its other consumers.
+ *  - ReduceSum reduces axis 0 (keep_dims may be either).
+ * The part shape may be dynamic. The stack stays for its other consumers. W is folded when its value can be computed
+ * (also for dequantization subgraphs marked by MarkDequantization); otherwise the weight subgraph is kept.
+ *
+ * It is a ModelPass because all the weighted sums of a stack are collected before one MatMul replaces them.
  */
 class ov::pass::StackedWeightedSumToMatMul : public ov::pass::ModelPass {
 public:

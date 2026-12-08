@@ -1,0 +1,93 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "shared_test_classes/subgraph/stacked_weighted_sum.hpp"
+
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/exp.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/unsqueeze.hpp"
+
+namespace ov {
+namespace test {
+
+std::string StackedWeightedSum::getTestCaseName(const testing::TestParamInfo<StackedWeightedSumParams>& obj) {
+    const auto& [exp_parts, precision, device] = obj.param;
+    return std::string("exp_parts=") + (exp_parts ? "true" : "false") + "_precision=" + precision.get_type_name() +
+           "_device=" + device;
+}
+
+void StackedWeightedSum::SetUp() {
+    ov::element::Type precision;
+    std::tie(m_exp_parts, precision, targetDevice) = GetParam();
+    configuration[ov::hint::inference_precision.name()] = precision;
+
+    constexpr size_t parts_count = 4;
+    const ov::Shape part_shape{1, 64, 32};
+    init_input_shapes(static_shapes_to_test_representation(std::vector<ov::Shape>(parts_count, part_shape)));
+
+    ov::ParameterVector params;
+    ov::OutputVector unsqueezed;
+    for (size_t i = 0; i < parts_count; ++i) {
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, part_shape));
+        ov::Output<ov::Node> part = params.back();
+        if (m_exp_parts) {
+            part = std::make_shared<ov::op::v0::Exp>(part);
+        }
+        unsqueezed.push_back(
+            std::make_shared<ov::op::v0::Unsqueeze>(part, ov::op::v0::Constant::create(ov::element::i64, {1}, {0})));
+    }
+    const auto stack = std::make_shared<ov::op::v0::Concat>(unsqueezed, 0);
+
+    // Exp parts reach ~2.7e5 (above the f16 maximum), so their weights keep the sums in the f16 range
+    const float scale = m_exp_parts ? 1e-3f : 1.f;
+    const std::vector<std::vector<float>> weights{{1.f, 2.f, 3.f, 4.f},
+                                                  {-1.f, 0.5f, 2.f, -0.5f},
+                                                  {0.25f, 0.25f, 0.25f, 0.25f}};
+    ov::OutputVector sums;
+    for (const auto& row : weights) {
+        std::vector<float> values;
+        for (const auto w : row) {
+            values.push_back(w * scale);
+        }
+        const auto w = ov::op::v0::Constant::create(ov::element::f32, {parts_count, 1, 1, 1}, values);
+        sums.push_back(std::make_shared<ov::op::v1::ReduceSum>(std::make_shared<ov::op::v1::Multiply>(stack, w),
+                                                               ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                                                               false));
+    }
+    function = std::make_shared<ov::Model>(sums, params, "StackedWeightedSum");
+
+    abs_threshold = 0.1f;
+    rel_threshold = 0.01f;
+}
+
+void StackedWeightedSum::generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) {
+    inputs.clear();
+    // Exp(11.5 .. 12.5) is above the f16 maximum (65504)
+    const auto data = m_exp_parts ? ov::test::utils::InputGenerateData(11.5, 1, 1000, 1)
+                                  : ov::test::utils::InputGenerateData(-1, 2, 1000, 1);
+    const auto& params = function->get_parameters();
+    for (size_t i = 0; i < params.size(); ++i) {
+        inputs.insert({params[i],
+                       ov::test::utils::create_and_fill_tensor(params[i]->get_element_type(),
+                                                               target_input_static_shapes[i],
+                                                               data)});
+    }
+}
+
+void StackedWeightedSum::check_weighted_sums_fused() const {
+    for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        const auto layer_type = rt_info.find("layerType");
+        ASSERT_NE(layer_type, rt_info.end());
+        EXPECT_NE(layer_type->second.as<std::string>(), "Reduce");
+    }
+}
+
+}  // namespace test
+}  // namespace ov

@@ -27,7 +27,6 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/node_registry.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
-#include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
@@ -39,79 +38,18 @@ using ov::pass::pattern::op::Predicate;
 
 namespace {
 
-// A single constant axis that is 0 for the given rank
-bool is_axis_0(const ov::Output<ov::Node>& axes, int64_t rank) {
-    const auto axes_const = ov::util::get_constant_from_source(axes);
-    if (!axes_const || ov::shape_size(axes_const->get_shape()) != 1) {
-        return false;
-    }
-    return ov::util::normalize(axes_const->cast_vector<int64_t>()[0], rank) == 0;
-}
-
-// Concat on axis 0 of tensors unsqueezed on axis 0: the stack is a contiguous [n, D] matrix
-Predicate stacks_on_axis_0() {
-    return Predicate(
-        [](const ov::Output<ov::Node>& out) {
-            const auto* const concat = ov::as_type<const v0::Concat>(out.get_node());
-            const auto rank = out.get_partial_shape().rank();
-            if (!concat || rank.is_dynamic() || concat->get_input_size() < 2 ||
-                ov::util::normalize(concat->get_axis(), rank.get_length()) != 0) {
-                return false;
-            }
-            for (const auto& part : concat->input_values()) {
-                const auto* const unsqueeze = ov::as_type<const v0::Unsqueeze>(part.get_node());
-                if (!unsqueeze || !is_axis_0(unsqueeze->input_value(1), rank.get_length())) {
-                    return false;
-                }
-            }
-            return true;
-        },
-        "stacks_on_axis_0");
-}
-
-// Multiply by weights with one value per stacked part: they broadcast to [n, 1, ..., 1] and keep the stack shape
-Predicate scales_each_part() {
-    return Predicate(
-        [](const ov::Output<ov::Node>& out) {
-            const auto* const mul = out.get_node();
-            for (size_t i = 0; i < 2; ++i) {
-                if (!ov::is_type<v0::Concat>(mul->get_input_node_ptr(i))) {
-                    continue;
-                }
-                const auto& stack_shape = mul->get_input_partial_shape(i);
-                const auto& weights_shape = mul->get_input_partial_shape(1 - i);
-                if (stack_shape.rank().is_dynamic() || weights_shape.is_dynamic() ||
-                    weights_shape.size() > stack_shape.size()) {
-                    return false;
-                }
-                const auto offset = stack_shape.size() - weights_shape.size();
-                for (size_t d = 0; d < weights_shape.size(); ++d) {
-                    const auto dim = weights_shape[d].get_length();
-                    if (dim != 1 && (d + offset != 0 || stack_shape[0] != dim)) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            return false;
-        },
-        "scales_each_part");
-}
-
-Predicate reduces_axis_0() {
-    return Predicate(
-        [](const ov::Output<ov::Node>& out) {
-            const auto rank = out.get_node()->get_input_partial_shape(0).rank();
-            return rank.is_static() && is_axis_0(out.get_node()->input_value(1), rank.get_length());
-        },
-        "reduces_axis_0");
-}
-
 struct WeightedSum {
     std::shared_ptr<ov::Node> mul;
-    std::shared_ptr<ov::Node> reduce;
-    ov::Output<ov::Node> weights_row;  // [1, n]
+    std::shared_ptr<v1::ReduceSum> reduce;
+    ov::Output<ov::Node> weights;
 };
+
+// [n, 1, ..., 1]: one value per stacked part, of the stack rank
+ov::PartialShape per_part_shape(const ov::op::v0::Concat& stack) {
+    ov::Shape shape(stack.get_output_partial_shape(0).size(), 1);
+    shape[0] = stack.get_input_size();
+    return shape;
+}
 
 }  // namespace
 
@@ -121,11 +59,24 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
     RUN_ON_MODEL_SCOPE(StackedWeightedSumToMatMul);
     using namespace ov::pass::pattern;
 
-    auto stack_m =
-        wrap_type<v0::Concat>(stacks_on_axis_0() && type_matches_any({element::f32, element::f16, element::bf16}));
-    auto weights_m = any_input(has_static_shape());
-    auto mul_m = wrap_type<v1::Multiply>({stack_m, weights_m}, consumers_count(1) && scales_each_part());
-    auto reduce_m = wrap_type<v1::ReduceSum>({mul_m, wrap_const()}, reduces_axis_0(), {{"keep_dims", false}});
+    // Every input of the stack is a part unsqueezed on axis 0
+    const auto part_matcher =
+        std::make_shared<Matcher>(wrap_type<v0::Unsqueeze>({any_input(), wrap_type<v0::Constant>(value_matches("0"))}));
+    const auto unsqueezed_parts = [part_matcher](const Output<Node>& out) {
+        const auto& parts = out.get_node()->input_values();
+        return parts.size() > 1 && std::all_of(parts.begin(), parts.end(), [&](const Output<Node>& part) {
+                   return part_matcher->match(part);
+               });
+    };
+    const auto on_constant_path = [](const Output<Node>& out) {
+        return ov::op::util::is_on_path<v0::Constant>(out);
+    };
+    auto stack_m = wrap_type<v0::Concat>(type_matches_any({element::f32, element::f16, element::bf16}) &&
+                                             has_static_rank() && Predicate(unsqueezed_parts, "unsqueezed_parts"),
+                                         {{"axis", 0}});
+    auto weights_m = any_input(has_static_shape() && Predicate(on_constant_path, "on_constant_path"));
+    auto mul_m = wrap_type<v1::Multiply>({stack_m, weights_m}, consumers_count(1));
+    auto reduce_m = wrap_type<v1::ReduceSum>({mul_m, wrap_type<v0::Constant>(value_matches("0"))});
     const auto matcher = std::make_shared<Matcher>(reduce_m, "StackedWeightedSumToMatMul");
 
     // Weighted sums grouped by stack, in topological order
@@ -136,43 +87,53 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
             continue;
         }
         const auto& pattern_map = matcher->get_pattern_value_map();
+        const auto reduce = ov::as_type_ptr<v1::ReduceSum>(op);
+        OPENVINO_ASSERT(reduce, "StackedWeightedSumToMatMul: matched sum is expected to be v1::ReduceSum");
         const auto concat = ov::as_type_ptr<v0::Concat>(pattern_map.at(stack_m).get_node_shared_ptr());
         OPENVINO_ASSERT(concat, "StackedWeightedSumToMatMul: matched stack is expected to be v0::Concat");
 
-        // Row of W: weights broadcast to [n, 1, ..., 1] and flattened to [1, n]; folding fails for non-constant weights
-        const auto parts = concat->get_input_size();
-        ov::Shape per_part(concat->get_output_partial_shape(0).size(), 1);
-        per_part[0] = parts;
-        const auto broadcast =
-            ov::op::util::make_try_fold<v3::Broadcast>(pattern_map.at(weights_m),
-                                                       v0::Constant::create(element::i64, {per_part.size()}, per_part));
-        const auto row = ov::util::get_constant_from_source(ov::op::util::make_try_fold<v1::Reshape>(
-            broadcast,
-            v0::Constant::create(element::i64, {2}, std::vector<int64_t>{1, static_cast<int64_t>(parts)}),
-            false));
-        if (!row) {
+        // The weights must broadcast to [n, 1, ..., 1] of the stack rank. This depends on the matched stack (the
+        // Multiply inputs come in either order), so it is checked here rather than in a predicate.
+        const auto& weights = pattern_map.at(weights_m);
+        auto broadcast_shape = per_part_shape(*concat);
+        if (!ov::PartialShape::broadcast_merge_into(broadcast_shape,
+                                                    weights.get_partial_shape(),
+                                                    ov::op::AutoBroadcastType::NUMPY) ||
+            broadcast_shape != per_part_shape(*concat)) {
             continue;
         }
         const auto [it, inserted] = stack_index.emplace(concat.get(), stacks.size());
         if (inserted) {
             stacks.emplace_back(concat, std::vector<WeightedSum>{});
         }
-        stacks[it->second].second.push_back({pattern_map.at(mul_m).get_node_shared_ptr(), op, row});
+        stacks[it->second].second.push_back({pattern_map.at(mul_m).get_node_shared_ptr(), reduce, weights});
     }
 
-    for (auto& [concat, sums] : stacks) {
-        // Rows in the order the weighted sums were created, independent of the topological sort
-        std::sort(sums.begin(), sums.end(), [](const WeightedSum& a, const WeightedSum& b) {
-            return a.reduce->get_instance_id() < b.reduce->get_instance_id();
-        });
+    for (const auto& [concat, sums] : stacks) {
         const auto parts = static_cast<int64_t>(concat->get_input_size());
+        const auto per_part = per_part_shape(*concat).to_shape();
         ov::pass::NodeRegistry rg;
+        // Rows of W: the weights broadcast to [n, 1, ..., 1] and flattened to [1, n]. Folded when the value can be
+        // computed, otherwise the weight subgraph is kept.
         ov::OutputVector rows;
         for (const auto& sum : sums) {
-            rows.push_back(sum.weights_row);
+            ov::Output<ov::Node> row = sum.weights;
+            if (row.get_shape() != per_part) {
+                row = rg.add(ov::op::util::make_try_fold<v3::Broadcast>(
+                    row,
+                    rg.make<v0::Constant>(element::i64, Shape{per_part.size()}, per_part)));
+            }
+            row = rg.add(ov::op::util::make_try_fold<v1::Reshape>(
+                row,
+                rg.make<v0::Constant>(element::i64, Shape{2}, std::vector<int64_t>{1, parts}),
+                false));
+            if (const auto folded = ov::util::get_constant_from_source(row)) {
+                row = rg.add(folded);
+            }
+            rows.push_back(row);
         }
         const auto weights =
-            rg.add(rows.size() == 1 ? rows[0].get_node_shared_ptr() : ov::op::util::make_try_fold<v0::Concat>(rows, 0));
+            rows.size() == 1 ? rows[0] : rg.add(ov::op::util::make_try_fold<v0::Concat>(rows, 0))->output(0);
         const auto flat =
             rg.make<v1::Reshape>(concat,
                                  rg.make<v0::Constant>(element::i64, Shape{2}, std::vector<int64_t>{parts, -1}),
@@ -185,14 +146,22 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
                                          sums.size())
                           ->outputs();
         }
-        // All parts have the same shape: the one of the first part before it was unsqueezed
-        const auto part_shape =
-            rg.add(ov::op::util::make_try_fold<v3::ShapeOf>(concat->get_input_node_shared_ptr(0)->input_value(0),
-                                                            element::i64));
+        // All parts have the same shape. A sum has the shape of the first part: [d...] before it was unsqueezed, or
+        // [1, d...] after it with keep_dims = true.
+        std::shared_ptr<ov::Node> sum_shapes[2];  // indexed by keep_dims
+        const auto sum_shape = [&](bool keep_dims) {
+            auto& shape = sum_shapes[keep_dims];
+            if (!shape) {
+                const auto unsqueezed_part = concat->input_value(0);
+                const auto part = keep_dims ? unsqueezed_part : unsqueezed_part.get_node()->input_value(0);
+                shape = rg.add(ov::op::util::make_try_fold<v3::ShapeOf>(part, element::i64));
+            }
+            return shape;
+        };
 
         ov::NodeVector sources;
         for (size_t k = 0; k < sums.size(); ++k) {
-            const auto result = rg.make<v1::Reshape>(outputs[k], part_shape, false);
+            const auto result = rg.make<v1::Reshape>(outputs[k], sum_shape(sums[k].reduce->get_keep_dims()), false);
             result->set_friendly_name(sums[k].reduce->get_friendly_name());
             sources.insert(sources.end(), {sums[k].mul, sums[k].reduce});
             ov::replace_node(sums[k].reduce, result);
