@@ -11,6 +11,7 @@
 #include <oneapi/dnnl/dnnl.hpp>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "config.h"
@@ -70,12 +71,13 @@ void expectLayout(const memory::desc& actual, const memory::dims& dims, const me
     }
 }
 
-// oneDNN's matmul implementations on ARM. No leading "unknown": createPrimitiveDesc would then take the first
-// implementation oneDNN offers (brg:sve_512 on SVE512 hosts) instead of ranking them by this list.
-std::shared_ptr<ExecutorContext> makeContext(const GraphContext::CPtr& graphContext) {
-    return std::make_shared<ExecutorContext>(
-        graphContext,
-        std::vector<impl_desc_type>{impl_desc_type::gemm_acl, impl_desc_type::jit_gemm, impl_desc_type::ref});
+// By default, oneDNN's matmul implementations on ARM. No leading "unknown": createPrimitiveDesc would then take the
+// first implementation oneDNN offers (brg:sve_512 on SVE512 hosts) instead of ranking them by this list.
+std::shared_ptr<ExecutorContext> makeContext(const GraphContext::CPtr& graphContext,
+                                             std::vector<impl_desc_type> priorities = {impl_desc_type::gemm_acl,
+                                                                                       impl_desc_type::jit_gemm,
+                                                                                       impl_desc_type::ref}) {
+    return std::make_shared<ExecutorContext>(graphContext, std::move(priorities));
 }
 
 MemoryArgs makeMemoryArgs(const GraphContext::CPtr& graphContext,
@@ -168,6 +170,39 @@ TEST(smoke_DnnlMatMulPrimitive, ImplementationFollowsRuntimeFold) {
     const auto primitive = DnnlMatMulPrimitive::create(memory, attrs, context, shapeAgnosticData);
 
     EXPECT_EQ(primitive->implType(), impl_desc_type::gemm_acl);
+}
+
+// Both runtime problems fold while their dummies did not, so both implementations are chosen by the node's
+// priorities. The runtime cache both nodes share must not hand the second one the primitive built for the first.
+TEST(smoke_DnnlMatMulPrimitive, RuntimeCacheKeepsPriorities) {
+    Config config;
+    config.rtCacheCapacity = 16;  // 0 by default with ACL, which disables the cache
+    const auto graphContext = std::make_shared<GraphContext>(config, std::make_shared<WeightsSharing>(), false);
+    const auto precision = ov::element::f32;
+    const Shape wei(VectorDims{1, 2, 1, 4, 16});
+    MatMulAttrs attrs;
+    attrs.transposeB = true;
+    const auto dynamicMemory = makeMemoryArgs(graphContext,
+                                              precision,
+                                              Shape(ov::PartialShape{1, 2, {4, 8}, 1, 16}),
+                                              wei,
+                                              Shape(ov::PartialShape{1, 2, {4, 8}, 1, 4}));
+    const auto memory = makeMemoryArgs(graphContext,
+                                       precision,
+                                       Shape(VectorDims{1, 2, 8, 1, 16}),
+                                       wei,
+                                       Shape(VectorDims{1, 2, 8, 1, 4}));
+    const auto implTypeFor = [&](std::vector<impl_desc_type> priorities) {
+        const auto context = makeContext(graphContext, std::move(priorities));
+        const auto shapeAgnosticData =
+            DnnlMatMulPrimitive::createShapeAgnosticData(attrs, dynamicMemory, context, false);
+        EXPECT_FALSE(shapeAgnosticData->m_batchFolded);  // so the runtime fold re-chooses by priorities
+        return DnnlMatMulPrimitive::create(memory, attrs, context, shapeAgnosticData)->implType();
+    };
+
+    EXPECT_EQ(implTypeFor({impl_desc_type::gemm_acl, impl_desc_type::jit_gemm, impl_desc_type::ref}),
+              impl_desc_type::gemm_acl);
+    EXPECT_EQ(implTypeFor({impl_desc_type::jit_gemm, impl_desc_type::ref}), impl_desc_type::jit_gemm);
 }
 
 }  // namespace

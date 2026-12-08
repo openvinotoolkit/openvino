@@ -31,6 +31,8 @@ class DnnlMatMulPrimitive {
         DnnlMemoryDescCPtr dst;
         dnnl::primitive_attr attr;
         impl_desc_type implType;
+        // priorities that choose the implementation when implType is undef, empty otherwise
+        std::vector<impl_desc_type> implPriorities;
         bool transposeA = false;
         bool transposeB = false;
         bool fcSemantic = false;
