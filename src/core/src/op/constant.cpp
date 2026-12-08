@@ -267,9 +267,9 @@ void Constant::allocate_buffer(bool memset_allocation) {
 
         // AlignedBuffer allocates 1 byte for empty constants, and we set it to zero
         if (memset_allocation || *byte_size == 0) {
-            std::memset(m_data->get_ptr(), init_value, m_data->size());
+            std::memset(m_data->data(), init_value, m_data->size());
         } else {
-            set_unused_bits(m_data->get_ptr());
+            set_unused_bits(m_data->data());
         }
     }
 }
@@ -406,11 +406,11 @@ size_t Constant::get_byte_size() const {
 }
 
 const void* Constant::get_data_ptr() const {
-    return (m_data ? m_data->get_ptr() : nullptr);
+    return (m_data ? m_data->data() : nullptr);
 }
 
 void* Constant::get_data_ptr_nc() {
-    return (m_data ? m_data->get_ptr() : nullptr);
+    return (m_data ? m_data->data() : nullptr);
 }
 
 struct ValuesToString : ov::element::NotSupported<void> {
@@ -575,7 +575,7 @@ bool Constant::visit_attributes(AttributeVisitor& visitor) {
             visitor.on_attribute("value", string_aligned_buffer);
         } else if (auto shared_string_tensor = std::dynamic_pointer_cast<ov::SharedBuffer<ov::Tensor>>(m_data)) {
             auto shared_string_buffer =
-                std::make_shared<ov::SharedStringAlignedBuffer>(shared_string_tensor->get_ptr<char>(),
+                std::make_shared<ov::SharedStringAlignedBuffer>(shared_string_tensor->data_as<char>(),
                                                                 shared_string_tensor->size());
             visitor.on_attribute("value", shared_string_buffer);
         } else {
@@ -646,7 +646,7 @@ bool Constant::can_constant_fold(const OutputVector& input_values) const {
 }
 
 const Tensor Constant::get_tensor_view() const {
-    return get_data_ptr() ? Tensor{m_element_type, m_shape, m_data->get_ptr(), m_byte_strides} : Tensor{};
+    return get_data_ptr() ? Tensor{m_element_type, m_shape, m_data->data(), m_byte_strides} : Tensor{};
 }
 
 const Strides& Constant::get_strides() const {

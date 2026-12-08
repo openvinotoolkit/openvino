@@ -14,6 +14,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "openvino/util/file_util.hpp"
@@ -29,11 +30,6 @@ int64_t get_system_page_size();
  */
 size_t get_system_alloc_granularity();
 }  // namespace util
-
-/**
- * @brief Generic constant to indicate automatic size calculation is required.
- */
-inline constexpr auto auto_size = std::numeric_limits<size_t>::max();
 
 /**
  * @brief Access mode of a memory mapping.
@@ -58,20 +54,7 @@ public:
     virtual size_t size() const noexcept override = 0;
     const util::MemoryProperties& get_properties() const noexcept override final;
 
-    virtual void hint_evict(size_t offset, size_t size) noexcept = 0;
-    void hint_evict() noexcept override final;
-
-    /**
-     * @brief Hint that the given region of the mapping will be accessed soon.
-     *
-     * @param offset Offset within the mapping where prefetching starts.
-     * @param size   Number of bytes to prefetch. Defaults to the rest of the
-     *               mapping when set to auto_size.
-     */
-    virtual void hint_prefetch(size_t offset, size_t size) noexcept = 0;
-
-    /** @brief Starts asynchronous prefetching of the entire mapping and returns its completion handle. */
-    util::PrefetchToken hint_prefetch() noexcept override final;
+    virtual void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override = 0;
 
     /**
      * @brief Asynchronous variant of @ref hint_prefetch: starts populating the region in the
@@ -80,11 +63,12 @@ public:
      *
      * @param offset Offset within the mapping where prefetching starts.
      * @param size   Number of bytes to prefetch. Defaults to the rest of the
-     *               mapping when set to auto_size.
+     *               mapping when set to std::dynamic_extent.
      * @return A handle that can be waited on to know when the region is actually resident; an
      *         invalid handle means there is nothing to wait for.
      */
-    virtual util::PrefetchToken hint_prefetch_async(size_t offset = 0, size_t size = auto_size) noexcept = 0;
+    virtual util::PrefetchToken hint_prefetch(size_t offset = 0,
+                                              size_t size = std::dynamic_extent) noexcept override = 0;
 };
 
 /**
@@ -94,14 +78,14 @@ public:
  *
  * @param path Path to a file which memory will be mmaped.
  * @param offset Offset in the file where the mapping starts.
- * @param size Size of the mapping. If size is std::numeric_limits<size_t>::max(), maps from offset to EOF.
+ * @param size Size of the mapping. If size is std::dynamic_extent, maps from offset to EOF.
  * @param mode Access mode of the mapping. A read_write mapping requires the file to be writable and reports
  *             no_mapping_id, because get_id() marks an immutable data source that consumers may share.
  * @return MappedMemory shared ptr object which keep mmaped memory and control the lifetime.
  */
 std::shared_ptr<ov::MappedMemory> load_mmap_object(const std::filesystem::path& path,
                                                    size_t offset = 0,
-                                                   size_t size = auto_size,
+                                                   size_t size = std::dynamic_extent,
                                                    MmapMode mode = MmapMode::READ);
 
 /**
@@ -109,10 +93,13 @@ std::shared_ptr<ov::MappedMemory> load_mmap_object(const std::filesystem::path& 
  * Uses mmap on Linux/Unix (with file descriptor) or MapViewOfFile on Windows (with HANDLE).
  * This allows external control of file access through a callback function.
  *
- * @param handle Platform-specific file handle (int fd on Linux, HANDLE on Windows).
+ * @param handle Platform-specific file handle (int fd on Linux, HANDLE on Windows). Ownership is transferred:
+ *               the handle is closed by this function or the returned object, also when mapping fails.
  * @param offset Offset in the file where the mapping starts.
- * @param size Size of the mapping. If size is std::numeric_limits<size_t>::max(), maps from offset to EOF.
+ * @param size Size of the mapping. If size is std::dynamic_extent, maps from offset to EOF.
  * @return MappedMemory shared ptr object which keep mmaped memory and control the lifetime.
  */
-std::shared_ptr<ov::MappedMemory> load_mmap_object(FileHandle handle, size_t offset = 0, size_t size = auto_size);
+std::shared_ptr<ov::MappedMemory> load_mmap_object(FileHandle handle,
+                                                   size_t offset = 0,
+                                                   size_t size = std::dynamic_extent);
 }  // namespace ov

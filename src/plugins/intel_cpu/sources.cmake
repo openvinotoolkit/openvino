@@ -625,6 +625,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/decompose_rms_norm.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/disable_bf16_comp_sin_cos_embedding.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/disable_bf16_comp_sin_cos_embedding.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/fc_bias_fusion.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/fc_bias_fusion.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/insert_convert_after_extension.cpp
@@ -984,8 +986,8 @@ set(CPU_PLUGIN_ARM_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/deconv_1d_decomposition.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp
-    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.cpp
-    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fc_mul_add_fq_block.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/fc_mul_add_fq_block.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/arm/pass/grid_sample_decomposition.cpp

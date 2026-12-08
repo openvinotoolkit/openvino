@@ -4,16 +4,18 @@
 
 #pragma once
 
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 
 /*
  * Description:
- *     FallbackUnsupportedLPConvToFP16 detects quantized Convolution patterns with
+ *     FallbackUnsupportedLPConv detects quantized Convolution patterns with
  *     Convolution -> Multiply -> Add -> FakeQuantize that cannot execute as int8.
+ *     The fallback uses FP16 on CPUs that support it and FP32 otherwise.
  *
  *     The pass fires when either:
  *       1. The Convolution activation comes from a Subtract (zero-point dequantization),
- *          indicating the int8 path is broken for this Conv (unconditional fallback).
+ *          and its zero point cannot be fused into the int8 convolution.
  *       2. The FakeQuantize output precision differs from Conv activation precision
  *          (original type-mismatch case).
  *
@@ -87,7 +89,7 @@
  *             |   Result    |
  *             +-------------+
  *
- * After:
+ * After (FP16 shown; FP32 uses the same rewrite):
  *
  * +--------------+      +----------------+                             +--------------+
  * | Input (u8/i8)| ---> | Convert (f16)  | --------------------------> |              |
@@ -114,15 +116,15 @@
  *                                                                      +-------------+
  *
  * Note:
- *     Convert(f16) nodes are inserted only when the corresponding input is not f16.
+ *     Converts are inserted only when the corresponding input is not already in the fallback precision.
  */
 
 namespace ov::intel_cpu {
 
-class FallbackUnsupportedLPConvToFP16 : public ov::pass::MatcherPass {
+class FallbackUnsupportedLPConv : public ov::pass::MatcherPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("FallbackUnsupportedLPConvToFP16");
-    FallbackUnsupportedLPConvToFP16();
+    OPENVINO_MATCHER_PASS_RTTI("FallbackUnsupportedLPConv");
+    explicit FallbackUnsupportedLPConv(ov::element::Type fallback_precision);
 };
 
 }  // namespace ov::intel_cpu

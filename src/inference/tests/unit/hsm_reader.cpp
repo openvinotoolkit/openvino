@@ -312,6 +312,7 @@ TEST(HsmReaderTest, common_sections_absent_when_manifest_is_empty) {
     EXPECT_FALSE(reader->section(hsm::model_id).has_value());
     EXPECT_FALSE(reader->section(hsm::model).has_value());
     EXPECT_FALSE(reader->section(hsm::runtime_requirements).has_value());
+    EXPECT_FALSE(reader->section(hsm::weights).has_value());
 }
 
 TEST(HsmReaderTest, runtime_requirements_section_reads_opaque_payload) {

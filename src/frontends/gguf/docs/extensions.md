@@ -81,6 +81,10 @@ convenience helper's built-in architecture defaults; see [complete parameters](a
 A custom whole-model factory can replace topology using generic graph operations or the shared
 blocks through `configure_decoder(parameters)`.
 
+Custom builders or decoders can opt a `GGML_OP_FLASH_ATTN_EXT` with a soft cap into the GenAI
+uncapped-SDPA rewrite by setting its boolean `gguf.allow_attention_soft_cap_removal` attribute.
+The opt-in survives IR serialization. Without it, adaptation retains the exact cap.
+
 ### Matching and replacement
 
 A handler matches on `general.architecture`, then its optional predicate. Handlers with different

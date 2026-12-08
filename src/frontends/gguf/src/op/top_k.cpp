@@ -7,12 +7,12 @@
 #include "node_context.hpp"
 #include "op_table.hpp"
 #include "openvino/core/node_output.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
-#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/topk.hpp"
@@ -46,14 +46,15 @@ OutputVector translate_top_k(const NodeContext& context) {
         auto scores = std::make_shared<v1::ReduceSum>(best->output(0), axis, false);
         auto selected =
             make_topk_indices(scores, v0::Constant::create(ov::element::i64, {}, {used}), -1, v11::TopK::Mode::MAX);
-        auto zero = v0::Constant::create(ov::element::boolean, {}, {false});
-        auto one = v0::Constant::create(ov::element::boolean, {}, {true});
-        auto mask = std::make_shared<v3::Broadcast>(zero, std::make_shared<v3::ShapeOf>(scores));
-        auto updates = std::make_shared<v3::Broadcast>(one, std::make_shared<v3::ShapeOf>(selected));
+        // An additive -inf/0 mask: GPU has no boolean (u8) ScatterElementsUpdate.
+        const auto type = input.get_element_type();
+        auto negative = v0::Constant::create(type, {}, {-std::numeric_limits<float>::infinity()});
+        auto zero = v0::Constant::create(type, {}, {0.0f});
+        auto mask = std::make_shared<v3::Broadcast>(negative, std::make_shared<v3::ShapeOf>(scores));
+        auto updates = std::make_shared<v3::Broadcast>(zero, std::make_shared<v3::ShapeOf>(selected));
         auto selected_mask = std::make_shared<v3::ScatterElementsUpdate>(mask, selected, updates, axis);
         auto expanded = std::make_shared<v0::Unsqueeze>(selected_mask, axis);
-        auto negative = v0::Constant::create(input.get_element_type(), {}, {-std::numeric_limits<float>::infinity()});
-        auto filtered = std::make_shared<v1::Select>(expanded, grouped, negative);
+        auto filtered = std::make_shared<v1::Add>(grouped, expanded);
         input = std::make_shared<v1::Reshape>(filtered, std::make_shared<v3::ShapeOf>(input), false);
     }
 

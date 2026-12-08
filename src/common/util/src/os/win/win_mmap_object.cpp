@@ -9,7 +9,6 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 #include "memory_prefetch.hpp"
@@ -116,14 +115,12 @@ public:
 
     void hint_evict(size_t offset, size_t size) noexcept override;
 
-    void hint_prefetch(size_t offset, size_t size) noexcept override;
-
-    util::PrefetchToken hint_prefetch_async(size_t offset, size_t size) noexcept override;
+    util::PrefetchToken hint_prefetch(size_t offset, size_t size) noexcept override;
 
 private:
     /**
      * @brief Adopts the handle returned by util::vm_prefetch_async(), reaping already-finished ones
-     * so the pending list doesn't grow unbounded across repeated hint_prefetch_async() calls.
+     * so the pending list doesn't grow unbounded across repeated hint_prefetch() calls.
      */
     void adopt_pending_prefetch(util::PrefetchToken task) noexcept;
 
@@ -144,7 +141,7 @@ private:
     HandleHolder m_file_handle{};  //!< file HANDLE kept open to block DeleteFile (set-by-path only)
     char* m_view_base{};           //!< MapViewOfFile base address; nullptr when unmapped
 
-    // Handles shared with hint_prefetch_async()'s caller; joined before unmapping (see ~MapHolder).
+    // Handles shared with hint_prefetch()'s caller; joined before unmapping (see ~MapHolder).
     std::mutex m_pending_prefetch_mutex;
     std::vector<util::PrefetchToken> m_pending_prefetch;
 };
@@ -183,7 +180,7 @@ void MapHolder::setup(HANDLE file_handle, size_t offset, size_t size, MmapMode m
     }
     const auto file_size = static_cast<size_t>(file_size_li.QuadPart);
 
-    m_size = (size == auto_size) ? file_size - offset : size;
+    m_size = (size == std::dynamic_extent) ? file_size - offset : size;
     if (offset + m_size > file_size || offset + m_size < offset) {
         throw std::runtime_error{"Requested mapping range exceeds file size"};
     }
@@ -245,25 +242,13 @@ void MapHolder::set(const std::filesystem::path& path, size_t offset, size_t siz
 }
 
 void MapHolder::set_from_handle(FileHandle handle, size_t offset, size_t size) {
-    if (!HandleHolder::valid(static_cast<HANDLE>(handle))) {
+    // Ownership is transferred: the handle is closed here, also when mapping fails.
+    HandleHolder owned{static_cast<HANDLE>(handle)};
+    if (!owned.valid()) {
         throw std::runtime_error{"Invalid handle provided to load_mmap_object"};
     }
-    // Duplicate the caller's handle so MapHolder independently owns its lifetime.
-    // The original handle remains valid for the caller to reuse.
-    HANDLE dup = INVALID_HANDLE_VALUE;
-    if (!::DuplicateHandle(::GetCurrentProcess(),
-                           static_cast<HANDLE>(handle),
-                           ::GetCurrentProcess(),
-                           &dup,
-                           0,
-                           FALSE,
-                           DUPLICATE_SAME_ACCESS)) {
-        throw std::runtime_error{"DuplicateHandle failed: " + std::to_string(::GetLastError())};
-    }
-    HandleHolder owned{dup};
+    // m_handle keeps the file data accessible after the file handle is closed.
     setup(owned.get(), offset, size, MmapMode::READ);
-    // owned goes out of scope here: file handle closed.
-    // m_handle (section object) keeps the file data accessible independently.
 }
 
 namespace {
@@ -277,7 +262,7 @@ util::AlignedRegion clamp_align_region(const void* data, size_t mapping_size, si
         return {};
     }
     const auto available = mapping_size - offset;
-    const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+    const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
     return util::align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
 }
 
@@ -288,7 +273,7 @@ void MapHolder::adopt_pending_prefetch(util::PrefetchToken task) noexcept {
         try {
             std::lock_guard<std::mutex> lock(m_pending_prefetch_mutex);
             // Reap already-finished handles so the vector doesn't grow without bound across repeated
-            // hint_prefetch_async() calls over this mapping's lifetime.
+            // hint_prefetch() calls over this mapping's lifetime.
             m_pending_prefetch.erase(std::remove_if(m_pending_prefetch.begin(),
                                                     m_pending_prefetch.end(),
                                                     [](util::PrefetchToken& pending) {
@@ -317,17 +302,7 @@ void MapHolder::wait_for_pending_prefetch() noexcept {
     m_pending_prefetch.clear();
 }
 
-void MapHolder::hint_prefetch(size_t offset, size_t size) noexcept {
-    // Below 4 MiB the overhead of spawning threads exceeds the benefit; skip.
-    if (const auto region = clamp_align_region(m_data, m_size, offset, size); region.m_length > 4 * util::one_mib) {
-        const auto num_threads = std::min<size_t>(10, std::thread::hardware_concurrency());
-        const auto aligned_size =
-            util::align_size_up(region.m_length, static_cast<size_t>(util::get_system_page_size()));
-        util::vm_prefetch(reinterpret_cast<void*>(region.m_address), aligned_size, num_threads);
-    }
-}
-
-util::PrefetchToken MapHolder::hint_prefetch_async(size_t offset, size_t size) noexcept {
+util::PrefetchToken MapHolder::hint_prefetch(size_t offset, size_t size) noexcept {
     if (const auto region = util::clamp_align_region(m_data, m_size, offset, size);
         region.m_length > util::default_parallel_io_threshold) {
         auto future = util::vm_prefetch_async(reinterpret_cast<void*>(region.m_address),

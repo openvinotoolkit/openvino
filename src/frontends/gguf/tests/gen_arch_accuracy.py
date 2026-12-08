@@ -62,6 +62,9 @@ CASES = {
     # Real checkpoints quantize attn_gate apart from ssm_beta/ssm_alpha: F16 here selects the
     # frontend's beta+alpha-only merge, and an F16 beta in layer 2 selects separate projections.
     "qwen35-mixed": {"architecture": "qwen35", "f16": ("attn_gate", "blk.2.ssm_beta")},
+    # MiniCPM-OCR-Jev: cls.output replaces the LM head, scores read at the last token (pooling LAST).
+    "qwen35-cls": {"architecture": "qwen35", "classifier": ("inconsistent", "consistent")},
+    "qwen35-cls-bias": {"architecture": "qwen35", "classifier": ("inconsistent", "consistent"), "classifier_bias": True},
     "bonsai2-hadamard": {"architecture": "qwen35", "hadamard": True},
     "nemotron_h": {},
     "mamba2": {}, "mamba2-tied": {"architecture": "mamba2", "tied": True},
@@ -102,6 +105,19 @@ CASES = {
     "spark2_5": {"fused": True, "tied": True, "layers": 4, "head_gate": True, "rope_dims": 4,
                  "swa_layers": [True, True, True, False], "rope_dims_swa": 8},
     "mellum": {"qk": True, "moe": True},
+    "mellum-yarn": {"architecture": "mellum", "qk": True, "moe": True, "layers": 4,
+                    "swa_layers": [True, True, True, False], "yarn": 16.0, "yarn_log_mul": 0.0,
+                    "original_context": 2},
+    "mellum-yarn-logmul": {"architecture": "mellum", "qk": True, "moe": True, "layers": 4,
+                           "swa_layers": [True, True, True, False], "yarn": 16.0, "yarn_log_mul": 1.0,
+                           "original_context": 2},
+    "flint": {"qk": True, "moe": True, "shared": True, "lead": 1, "sigmoid": True, "selection_bias": True,
+              "expert_scale": 1.0, "sinks": True, "layers": 4, "swa_layers": [False, True, True, False],
+              "rope_layers": [False, True, True, False], "rope_freq_base_swa": 50.0},
+    "flint-rescale": {"architecture": "flint", "qk": True, "moe": True, "shared": True, "lead": 1, "sigmoid": True,
+                      "selection_bias": True, "expert_scale": 1.0, "sinks": True, "layers": 4,
+                      "swa_layers": [False, True, True, False], "rope_layers": [False, True, True, False],
+                      "gains": {"ffn_gate_exps.weight": 300.0, "ffn_up_exps.weight": 300.0}},
     "muse-glimmer": {"qk": True, "post": True, "swa": True, "gate": True},
     "deepseek2-ocr": {"moe": True, "lead": 1, "shared": True},
     "devstral-small": {"architecture": "llama", "embedding": 40},
@@ -112,14 +128,16 @@ CASES = {
 }
 
 
-def tensor_writer(writer, rng, f16=(), quantized=None, exact_q4_1=False):
+def tensor_writer(writer, rng, f16=(), quantized=None, exact_q4_1=False, gains=None):
     """Uniform random F32 tensors; norm weights are centered at 1. Names containing an `f16`
     entry are stored as F16."""
     quantized = quantized or {}
+    gains = gains or {}
 
     def tensor(name, shape, norm=False):
         values = rng.uniform(-1, 1, shape).astype(np.float32)
         values = 1 + values * .3 if norm else values * .2
+        values *= next((gain for suffix, gain in gains.items() if name.endswith(suffix)), 1.0)
         if exact_q4_1 and name == "fc.weight":
             codes = (np.arange(shape[0])[:, None] * 5 + np.arange(shape[1])[None, :] * 7) % 16
             values = -1.0 + codes.astype(np.float32) * np.float32(0.125)
@@ -274,14 +292,17 @@ def write_mamba2_model(path, opts, arch="mamba2"):
     finish(w)
 
 
-def write_qwen35_model(path, arch, fused_experts=False, f16=(), hadamard=False, legacy=False, zero_scales=False):
+def write_qwen35_model(path, arch, fused_experts=False, f16=(), hadamard=False, legacy=False, zero_scales=False,
+                       classifier=(), classifier_bias=False, nextn=False):
     w = gguf.GGUFWriter(path, arch)
     d, head, heads, kv, ff, vocab = 32, 16, 4, 2, 48, 32
     state, groups, vheads, kernel = 8, 2, 4, 4
     inner, conv = state * vheads, state * (2 * groups + vheads)
     w.add_context_length(128)
     w.add_embedding_length(d)
-    w.add_block_count(4)
+    w.add_block_count(5 if nextn else 4)
+    if nextn:
+        w.add_nextn_predict_layers(1)
     w.add_feed_forward_length(ff)
     w.add_head_count(heads)
     w.add_head_count_kv(kv)
@@ -298,12 +319,16 @@ def write_qwen35_model(path, arch, fused_experts=False, f16=(), hadamard=False, 
                        "state_size": state, "conv_kernel": kernel}.items():
         w.add_uint32(arch + ".ssm." + key, value)
     w.add_uint32(arch + ".full_attention_interval", 4)
+    if classifier:
+        w.add_pooling_type(gguf.PoolingType.LAST)
+        w.add_embedding_length_out(len(classifier))
+        w.add_classifier_output_labels(list(classifier))
     if zero_scales:
         w.add_embedding_scale(0.0)
         w.add_residual_scale(0.0)
     if hadamard:
         names = ["output.weight"]
-        for layer in range(4):
+        for layer in range(5 if nextn else 4):
             p = f"blk.{layer}."
             kinds = ("attn_qkv", "attn_gate", "ssm_out") if layer < 3 else ("attn_q", "attn_k", "attn_v", "attn_output")
             names.extend(p + kind + ".weight" for kind in (*kinds, "ffn_gate", "ffn_up", "ffn_down"))
@@ -328,8 +353,13 @@ def write_qwen35_model(path, arch, fused_experts=False, f16=(), hadamard=False, 
 
     tensor("token_embd.weight", (vocab, d))
     tensor("output_norm.weight", (d,), True)
-    tensor("output.weight", (vocab, d))
-    for layer in range(4):
+    if classifier:
+        tensor("cls.output.weight", (len(classifier), d))
+        if classifier_bias:
+            tensor("cls.output.bias", (len(classifier),))
+    else:
+        tensor("output.weight", (vocab, d))
+    for layer in range(5 if nextn else 4):
         p = f"blk.{layer}."
         tensor(p + "attn_norm.weight", (d,), True)
         tensor(p + "post_attention_norm.weight", (d,), True)
@@ -366,6 +396,11 @@ def write_qwen35_model(path, arch, fused_experts=False, f16=(), hadamard=False, 
             tensor(p + "ffn_gate_inp_shexp.weight", (d,))
         for name, shape in (("gate", (ff, d)), ("up", (ff, d)), ("down", (d, ff))):
             tensor(p + f"ffn_{name}" + ("_shexp" if moe else "") + ".weight", shape)
+        if nextn and layer == 4:
+            tensor(p + "nextn.eh_proj.weight", (d, 2 * d))
+            for name in ("enorm", "hnorm", "shared_head_norm"):
+                tensor(p + "nextn." + name + ".weight", (d,), True)
+            tensor(p + "nextn.shared_head_head.weight", (vocab, d))
     finish(w)
 
 
@@ -583,7 +618,8 @@ def write_model(path, arch, opts):
     if arch == "gemma4":
         return write_gemma4_model(path, opts)
     if arch in ("qwen35", "qwen35moe", "qwen3next"):
-        return write_qwen35_model(path, arch, opts.get("fused_experts", False), opts.get("f16", ()), opts.get("hadamard", False), legacy=opts.get("legacy", False), zero_scales=opts.get("zero_scales", False))
+        return write_qwen35_model(path, arch, opts.get("fused_experts", False), opts.get("f16", ()), opts.get("hadamard", False), legacy=opts.get("legacy", False), zero_scales=opts.get("zero_scales", False), classifier=opts.get("classifier", ()),
+                                   classifier_bias=opts.get("classifier_bias", False))
     if arch in ("mamba2", "nemotron_h"):
         return write_mamba2_model(path, opts, arch)
     w = gguf.GGUFWriter(path, arch)
@@ -645,8 +681,13 @@ def write_model(path, arch, opts):
     if opts.get("swa_layers"):
         w.add_sliding_window(2)
         w.add_sliding_window_pattern(opts["swa_layers"])
-        w.add_rope_dimension_count_swa(opts["rope_dims_swa"])
-        w.add_rope_freq_base_swa(10000.0)
+        if opts.get("rope_dims_swa"):
+            w.add_rope_dimension_count_swa(opts["rope_dims_swa"])
+            w.add_rope_freq_base_swa(10000.0)
+    if opts.get("rope_layers"):
+        w.add_rope_pattern(opts["rope_layers"])
+    if opts.get("rope_freq_base_swa"):
+        w.add_rope_freq_base_swa(opts["rope_freq_base_swa"])
     if opts.get("softcap"):
         w.add_attn_logit_softcapping(2.0)
         w.add_final_logit_softcapping(3.0)
@@ -676,7 +717,7 @@ def write_model(path, arch, opts):
             w.add_interleave_moe_layer_step(2)
     rng = np.random.default_rng(20260907)
     tensor = tensor_writer(w, rng, quantized=opts.get("quantized"),
-                           exact_q4_1=opts.get("q4_1_fc_exact", False))
+                           exact_q4_1=opts.get("q4_1_fc_exact", False), gains=opts.get("gains"))
 
     tensor("token_embd.weight", (vocab, d))
     tensor("output_norm.weight", (d,), True)
@@ -726,6 +767,8 @@ def write_model(path, arch, opts):
                 tensor(p + f"attn_{name}_norm.weight", (width if opts.get("full_qk") else head,), True)
         if opts.get("gate") or opts.get("head_gate"):
             tensor(p + "attn_gate.weight", (heads if opts.get("head_gate") else heads * head, d))
+        if opts.get("sinks"):
+            tensor(p + "attn_sinks.weight", (heads,))
         if opts.get("moe") and layer >= opts.get("lead", 0):
             tensor(p + "ffn_gate_inp.weight", (4, d))
             for name, shape in (("gate", (4, ff, d)), ("up", (4, ff, d)), ("down", (4, d, ff))):
@@ -768,7 +811,8 @@ def main():
     parser.add_argument("--architectures", nargs="+", default=list(CASES))
     parser.add_argument("--header-dir", type=Path, help="also write header-only conversion fixtures")
     args = parser.parse_args()
-    if not args.embedding_oracle and any(CASES[arch].get("embedding_output") for arch in args.architectures):
+    if not args.embedding_oracle and any(CASES[arch].get("embedding_output") or CASES[arch].get("classifier")
+                                         for arch in args.architectures):
         parser.error("--embedding-oracle is required to generate embedding fixtures")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -776,9 +820,12 @@ def main():
             model = Path(tmp) / f"{arch}.gguf"
             reference = model.with_suffix(".bin")
             write_model(model, arch, CASES[arch])
-            oracle = args.embedding_oracle if CASES[arch].get("embedding_output") else args.oracle
+            classifier = CASES[arch].get("classifier")
+            oracle = args.embedding_oracle if CASES[arch].get("embedding_output") or classifier else args.oracle
             extra = {}
             command = [oracle, str(model), str(reference)]
+            if classifier:
+                command += ["--count", "6"]
             if CASES[arch].get("architecture", arch) in ("eagle3", "dflash"):
                 feature_shape = (6, 96)
                 if CASES[arch].get("q8_hidden_exact"):
@@ -807,6 +854,13 @@ def main():
             result = subprocess.run(command, capture_output=True)
             if result.returncode:
                 raise RuntimeError(f"{arch}: oracle failed\n{result.stderr.decode()}")
+            if classifier:
+                dim, count = np.fromfile(reference, dtype="<i4", count=2)
+                assert dim == len(classifier)
+                scores = np.fromfile(reference, dtype="<f4", offset=8 + 4 * count).reshape(count, dim)
+                save_npz(args.out_dir / f"{arch}.npz", {"model": np.fromfile(model, dtype=np.uint8), "scores": scores})
+                print(f"{arch}: per-token class scores {scores.shape}", flush=True)
+                continue
             if CASES[arch].get("embedding_output"):
                 dim, count = np.fromfile(reference, dtype="<i4", count=2)
                 values = np.fromfile(reference, dtype="<f4", offset=8 + 4 * count).reshape(count, dim)

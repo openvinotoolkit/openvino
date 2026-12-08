@@ -904,6 +904,12 @@ TEST_F(SubgraphBehaviorInferTest, DynAttnPrologueRejectsMaskIdxInClosureGap) {
     plugin->set_core(core);
 
     auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+    // The constructor finalizes the weights bank on a background thread that walks the compiled
+    // submodels and their closures. The test below rewrites both (closure vectors, compiled_model),
+    // so wait for that thread first - otherwise a closure reallocation races with it and may crash.
+    if (compiled->m_eval_future.valid()) {
+        compiled->m_eval_future.wait();
+    }
 
     ov::npuw::compiled::Attention* dynamic = nullptr;
     std::size_t body_idx = 0;

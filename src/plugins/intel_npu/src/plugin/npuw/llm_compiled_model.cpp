@@ -1169,6 +1169,24 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     const bool prefill_attn_hfa = prefill_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
     const bool generate_attn_hfa = generate_attn_hint == ::intel_npu::npuw::llm::AttentionHint::HFA;
 
+    // Integer KV-cache compression finds the K/V concats through the decomposed SDPA
+    // (Softmax <- Add <- MatMul). With a DYNAMIC attention hint OptimizeValueTensors, the pass that
+    // decomposes SDPA, is skipped, so the compression would find no pattern and leave the past KV
+    // inputs as raw integers without dequantization. Reject the combination explicitly.
+    // Without chunking the prefill model has no past KV inputs (RemoveEmptyKVInputs) and only quantizes the
+    // present KV, which needs no SDPA pattern; its attention hint is not applied then either.
+    // TODO: lift this once the compression pass handles a non-decomposed SDPA.
+    const bool kv_cache_integer_storage =
+        kv_kache_storage_type == ov::element::i8 || kv_kache_storage_type == ov::element::u8;
+    const bool prefill_reads_past_kv_dyn = prefill_attn_dyn && m_use_chunk_prefill;
+    OPENVINO_ASSERT(!kv_cache_integer_storage || !(prefill_reads_past_kv_dyn || generate_attn_dyn),
+                    "KV-cache precision ",
+                    kv_kache_storage_type,
+                    " is not supported with a DYNAMIC attention hint (",
+                    prefill_reads_past_kv_dyn ? "NPUW_LLM_PREFILL_ATTENTION_HINT" : "NPUW_LLM_GENERATE_ATTENTION_HINT",
+                    "=DYNAMIC): integer KV-cache compression needs the unrolled (decomposed) SDPA. "
+                    "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
+
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
     if (optimize_v_tensors) {
         LOG_DEBUG("Check and apply opt layout");
@@ -1223,12 +1241,17 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         }
     }
     LOG_DEBUG("Converting KV-cache in generate model to" << kv_kache_storage_type);
+    const auto kv_cache_compression_config = m_cfg.get<::intel_npu::NPUW_LLM_KV_CACHE_COMPRESSION>();
     for (size_t i = 0; i < generate_model_variants.size(); ++i) {
-        ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type, m_kvcache_desc.v_tensors_transposed_gen)
+        ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type,
+                                            m_kvcache_desc.v_tensors_transposed_gen,
+                                            kv_cache_compression_config)
             .run_on_model(generate_model_variants[i]);
     }
     LOG_DEBUG("Converting KV-cache in prefill model to" << kv_kache_storage_type);
-    ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type, m_kvcache_desc.v_tensors_transposed_pre)
+    ov::npuw::ConvertKVCacheToPrecision(kv_kache_storage_type,
+                                        m_kvcache_desc.v_tensors_transposed_pre,
+                                        kv_cache_compression_config)
         .run_on_model(prefill_model);
 
     std::optional<std::string> user_compilation_mode_params = std::nullopt;
@@ -1460,6 +1483,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         };
         const auto device_routed_platform =
             npudesc && (npudesc->arch == ov::intel_npu::Platform::NPU5010 ||
+                        ov::intel_npu::Platform::standardize(npudesc->arch) == ov::intel_npu::Platform::NPU4000 ||
                         ov::intel_npu::Platform::standardize(npudesc->arch) == ov::intel_npu::Platform::NPU6010);
         if (npuw_llm_props.count("NPUW_LLM_GENERATE_MOE_HINT") == 0 && device_routed_platform &&
             npudesc->compiler_ver >= ONEAPI_MAKE_VERSION(7, 29) &&
@@ -2301,6 +2325,7 @@ void ov::npuw::LLMCompiledModel::implement_properties() {
                           BIND(npuw::llm::generate_attn_hint, NPUW_LLM_GENERATE_ATTENTION_HINT, getString),
                           BIND(npuw::llm::shared_lm_head, NPUW_LLM_SHARED_HEAD, get),
                           BIND(npuw::llm::propagate_slice_up, NPUW_LLM_PROPAGATE_SLICE_UP, get),
+                          BIND(npuw::llm::kv_cache_compression, NPUW_LLM_KV_CACHE_COMPRESSION, get),
                           BIND(npuw::whisper::enabled, NPUW_WHISPER, get),
                           BIND(npuw::whisper::whisper_eos_token, NPUW_WHISPER_EOS_TOKEN, get),
                           BIND(npuw::whisper::whisper_decompose_sdpa, NPUW_WHISPER_DECOMPOSE_SDPA, get),

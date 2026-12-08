@@ -204,7 +204,8 @@ private:
 
     // API for easily create and manage NPUW infer-requests (promoted to ICompiledModel_v0)
 
-    bool is_gather_closure(const std::size_t idx, const std::size_t cidx) const;
+    bool is_read_by_host(const std::size_t idx, const std::size_t cidx) const;
+    bool is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const;
     bool unpack_required(const std::size_t idx) const;
     bool unpack_required(const std::size_t idx, const std::size_t cidx) const;
 
@@ -289,6 +290,9 @@ private:
 
         Subgraph::Gather host_gather;
         Subgraph::QuantUnpackGather quant_unpack_gather;
+
+        bool is_host_read_gather_closure(int64_t closure_id) const;
+        bool is_host_read_quantized_gather_closure(int64_t closure_id) const;
         std::optional<ov::npuw::compiled::Spatial> spatial;
         ov::npuw::v1::subgraphs::CompiledPipeline pipeline;
 
@@ -299,6 +303,10 @@ private:
         // FIXME: This is a 1:1 copy of the ov::npuw::Subgraph structure
         // w.r.t. function calls
         std::size_t param_base = 0;
+
+        std::size_t get_closure_param_id(std::size_t closure_id) const {
+            return param_base + closure_id;
+        }
 
         struct Closure {
             std::vector<ov::Tensor> closure;

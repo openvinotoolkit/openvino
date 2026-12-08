@@ -12,6 +12,10 @@
 #include "openvino/runtime/performance_heuristics.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    include <oneapi/dnnl/dnnl.hpp>
+#endif
+
 using namespace testing;
 using namespace ov;
 using namespace ov::intel_cpu;
@@ -512,6 +516,61 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_ht_adjustment) {
     configure_x86_throughput_threads(config, proc_type_table, tolerance, 1.0f);
     EXPECT_GE(config.modelPreferThreadsThroughput, 1);
 }
+
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_baseline_mappings) {
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::sse41), ThreadPreferenceConstants::ISA_THRESHOLD_SSE41);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2), ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_vnni),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni), ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx2_vnni_2),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_VNNI);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_AMX);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx_fp16),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_AMX);
+    EXPECT_FLOAT_EQ(get_isa_threshold_multiplier(dnnl::cpu_isa::isa_default),
+                    ThreadPreferenceConstants::ISA_THRESHOLD_AVX2);
+}
+#endif
+
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_boundaries) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
+    const auto configure = [&](float max_mem_tolerance, float mem_threshold) {
+        Config config;
+        const auto tolerance = MemBandwidthPressureBuilder{}.max_mem_tolerance(max_mem_tolerance).build();
+        configure_x86_throughput_threads(config, proc_type_table, tolerance, mem_threshold);
+        return config.modelPreferThreadsThroughput;
+    };
+    const float avx512_threshold =
+        ov::MemBandwidthPressure::LIMITED / get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core);
+    const float amx_threshold =
+        ov::MemBandwidthPressure::LIMITED / get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx);
+    const float amx_fp16_threshold =
+        ov::MemBandwidthPressure::LIMITED / get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx_fp16);
+
+    EXPECT_EQ(configure(0.3f, amx_threshold), 1);
+    EXPECT_EQ(configure(0.3f, amx_fp16_threshold), 1);
+    EXPECT_EQ(configure(0.3f, avx512_threshold), 0);
+    EXPECT_EQ(configure(0.125f, amx_threshold), 0);
+    EXPECT_EQ(configure(0.5f, amx_threshold), 1);
+
+    const auto unknown_tolerance = MemBandwidthPressureBuilder{}
+                                       .max_mem_tolerance(ov::MemBandwidthPressure::UNKNOWN)
+                                       .ratio_compute_convs(ov::MemBandwidthPressure::ALL)
+                                       .build();
+    Config unknown_avx512_config;
+    configure_x86_throughput_threads(unknown_avx512_config, proc_type_table, unknown_tolerance, avx512_threshold);
+    Config unknown_amx_config;
+    configure_x86_throughput_threads(unknown_amx_config, proc_type_table, unknown_tolerance, amx_threshold);
+    EXPECT_EQ(unknown_avx512_config.modelPreferThreadsThroughput, 1);
+    EXPECT_EQ(unknown_amx_config.modelPreferThreadsThroughput, 1);
+}
+#endif
 
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_lp_auto_case) {
     Config config;

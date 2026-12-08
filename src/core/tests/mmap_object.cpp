@@ -13,7 +13,9 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <span>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -83,6 +85,42 @@ TEST(MappedMemory, get_id_same_for_same_file) {
     std::filesystem::remove(file_path);
 }
 
+TEST(MappedMemory, load_from_handle_takes_handle_ownership) {
+    const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_handle_ownership";
+    std::string_view test_data = "Test data for handle ownership";
+    {
+        std::ofstream os(file_path, std::ios::binary);
+        os.write(test_data.data(), test_data.size());
+    }
+
+    const auto handle = utils::open_ro_file(file_path);
+    ASSERT_TRUE(utils::is_file_handle_open(handle));
+    {
+        auto mapped = load_mmap_object(handle);
+        ASSERT_NE(mapped, nullptr);
+        EXPECT_EQ(std::string_view(mapped->data_as<char>(), mapped->size()), test_data);
+    }
+    EXPECT_FALSE(utils::is_file_handle_open(handle));
+
+    std::filesystem::remove(file_path);
+}
+
+TEST(MappedMemory, load_from_handle_closes_handle_on_failure) {
+    const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_handle_ownership_failure";
+    std::string_view test_data = "Test data for handle ownership";
+    {
+        std::ofstream os(file_path, std::ios::binary);
+        os.write(test_data.data(), test_data.size());
+    }
+
+    const auto handle = utils::open_ro_file(file_path);
+    ASSERT_TRUE(utils::is_file_handle_open(handle));
+    EXPECT_ANY_THROW(std::ignore = load_mmap_object(handle, 0, test_data.size() + 1));
+    EXPECT_FALSE(utils::is_file_handle_open(handle));
+
+    std::filesystem::remove(file_path);
+}
+
 struct RangedMappingTestRegions {
     size_t offset_1;
     size_t size_1;
@@ -95,7 +133,7 @@ using RangedMappingTestParams = std::tuple<RangedMappingTestRegions, bool>;
 
 namespace {
 size_t calc_sector_actual_size(size_t offset, size_t size, size_t file_actual_size) {
-    return size == auto_size ? file_actual_size - offset : size;
+    return size == std::dynamic_extent ? file_actual_size - offset : size;
 }
 }  // namespace
 
@@ -200,14 +238,11 @@ TEST_P(RangedMappingTest, compare_id) {
             other_mm_2 = load_mmap_object(other_file_path, offset_2, size_2);
             mm_1_ = load_mmap_object(m_file_path, offset_1, size_1);
         } else {
-            const auto handle = utils::open_ro_file(m_file_path);
-            mm_1 = load_mmap_object(handle, offset_1, size_1);
-            mm_2 = load_mmap_object(handle, offset_2, size_2);
-            const auto other_handle = utils::open_ro_file(other_file_path);
-            other_mm_1 = load_mmap_object(other_handle, offset_1, size_1);
-            other_mm_2 = load_mmap_object(other_handle, offset_2, size_2);
-            const auto handle_ = utils::open_ro_file(m_file_path);
-            mm_1_ = load_mmap_object(handle_, offset_1, size_1);
+            mm_1 = load_mmap_object(utils::open_ro_file(m_file_path), offset_1, size_1);
+            mm_2 = load_mmap_object(utils::open_ro_file(m_file_path), offset_2, size_2);
+            other_mm_1 = load_mmap_object(utils::open_ro_file(other_file_path), offset_1, size_1);
+            other_mm_2 = load_mmap_object(utils::open_ro_file(other_file_path), offset_2, size_2);
+            mm_1_ = load_mmap_object(utils::open_ro_file(m_file_path), offset_1, size_1);
         }
 
         ASSERT_NE(mm_1, nullptr);
@@ -236,10 +271,10 @@ INSTANTIATE_TEST_SUITE_P(MappedMemory,
                                                 {0, 3 * pg_sz, 7 * pg_sz, 1024, (7 * pg_sz + 1024)},
                                                 {0, pg_sz, pg_sz, pg_sz, (2 * pg_sz)},
                                                 {100, 50, 150, 30, 180},
-                                                {1, auto_size, 0, auto_size, pg_sz},
+                                                {1, std::dynamic_extent, 0, std::dynamic_extent, pg_sz},
                                                 {0, 40, 0, 41, 42},
-                                                {11, auto_size, 17, 80, 101},
-                                                {10, auto_size, 0, 90, 100}}),
+                                                {11, std::dynamic_extent, 17, 80, 101},
+                                                {10, std::dynamic_extent, 0, 90, 100}}),
                                             ::testing::ValuesIn(std::vector<bool>{true, false})),
                          RangedMappingTest::test_name);
 
@@ -284,7 +319,7 @@ TEST_F(ReadWriteMappingTest, writes_at_offset_leave_other_bytes_intact) {
 }
 
 TEST_F(ReadWriteMappingTest, read_write_mappings_report_no_mapping_id) {
-    auto rw_whole = load_mmap_object(m_file_path, 0, auto_size, MmapMode::READ_WRITE);
+    auto rw_whole = load_mmap_object(m_file_path, 0, std::dynamic_extent, MmapMode::READ_WRITE);
     auto rw_part = load_mmap_object(m_file_path, 128, 256, MmapMode::READ_WRITE);
 
     ASSERT_NE(rw_whole, nullptr);
@@ -321,7 +356,7 @@ TEST_F(HintEvictTest, full_evict_then_read_matches_original) {
     ASSERT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 
     // Evict all mapped pages.
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     // All bytes must be transparently restored and unchanged.
     EXPECT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
@@ -341,14 +376,14 @@ TEST_F(HintEvictTest, partial_evict_then_read_matches_original) {
 TEST_F(HintEvictTest, multiple_evict_cycles_are_idempotent) {
     // Use a page-aligned but not granularity-aligned offset to exercise head_pad on each cycle.
     constexpr size_t k_offset = 4096;
-    auto mm = load_mmap_object(m_file_path, k_offset, auto_size);
+    auto mm = load_mmap_object(m_file_path, k_offset, std::dynamic_extent);
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), k_hint_evict_file_size - k_offset);
 
     const std::vector<uint8_t> expected_slice(m_expected.begin() + k_offset, m_expected.end());
 
     for (int cycle = 0; cycle < 3; ++cycle) {
-        mm->hint_evict(0, auto_size);
+        mm->hint_evict();
         EXPECT_THAT(expected_slice, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()))
             << "Data mismatch after evict cycle " << cycle;
     }
@@ -356,11 +391,11 @@ TEST_F(HintEvictTest, multiple_evict_cycles_are_idempotent) {
 
 TEST_F(HintEvictTest, evict_then_read_via_file_handle_matches_original) {
     const auto handle = utils::open_ro_file(m_file_path);
-    auto mm = load_mmap_object(handle, 0, auto_size);
+    auto mm = load_mmap_object(handle, 0, std::dynamic_extent);
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), k_hint_evict_file_size);
 
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     EXPECT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 }
@@ -375,7 +410,7 @@ TEST_F(HintEvictTest, evict_with_anonymous_tail_matches_original) {
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), m_expected.size());
 
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     EXPECT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 }
@@ -385,13 +420,13 @@ TEST_F(HintEvictTest, evict_with_nonzero_offset_matches_original) {
     constexpr size_t k_offset = 4096;
     ASSERT_LT(k_offset, k_hint_evict_file_size);
 
-    auto mm = load_mmap_object(m_file_path, k_offset, auto_size);
+    auto mm = load_mmap_object(m_file_path, k_offset, std::dynamic_extent);
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), k_hint_evict_file_size - k_offset);
 
     const std::vector<uint8_t> expected_slice(m_expected.begin() + k_offset, m_expected.end());
 
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     EXPECT_THAT(expected_slice, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 }
@@ -526,7 +561,9 @@ TEST_F(HintPrefetchTest, hint_prefetch_sequential_eviction_check) {
     ASSERT_EQ(pages_before, total_prefix_pages)
         << "Expected all " << total_prefix_pages << " prefix pages resident after warmup, but found " << pages_before;
 
-    mapped->hint_prefetch(prefetch_offset, prefetch_size);
+    if (const auto token = mapped->hint_prefetch(prefetch_offset, prefetch_size); token.valid()) {
+        token.wait();
+    }
     const size_t pages_after = utils::count_resident_pages(mapped->data(), prefix_size);
     EXPECT_EQ(pages_after, pages_before) << "hint_prefetch evicted pages.";
 }
@@ -557,9 +594,7 @@ protected:
         f.write(reinterpret_cast<const char*>(data.data()), data.size());
     }
 
-    // hint_prefetch_async() no longer returns a token to wait on: completion is tracked and
-    // joined internally by the MappedMemory implementation. To observe residency in tests we
-    // simply poll until the background population catches up (or a generous timeout elapses).
+    // Polls until the background population catches up (or a generous timeout elapses).
     static size_t wait_for_resident_pages(const char* addr,
                                           size_t size,
                                           size_t expected_pages,
@@ -591,14 +626,14 @@ TEST_F(HintPrefetchAsyncTest, pages_resident_eventually) {
     const size_t page = static_cast<size_t>(util::get_system_page_size());
     const size_t total_pages = (file_size + page - 1) / page;
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
 
     const size_t pages_resident = wait_for_resident_pages(mapped->data_as<char>(), file_size, total_pages);
-    EXPECT_EQ(pages_resident, total_pages) << "Expected all pages resident after hint_prefetch_async().";
+    EXPECT_EQ(pages_resident, total_pages) << "Expected all pages resident after hint_prefetch().";
 }
 
 TEST_F(HintPrefetchAsyncTest, prefetch_then_immediate_destruction_is_safe) {
-    // Regression test: hint_prefetch_async() must never leave background page-touching tasks
+    // Regression test: hint_prefetch() must never leave background page-touching tasks
     // racing with this object's destruction. Dropping the last reference to the mapping right
     // after kicking off the prefetch (with zero waiting) must not crash / use-after-free, since
     // the implementation is required to join any in-flight tasks before unmapping.
@@ -610,7 +645,7 @@ TEST_F(HintPrefetchAsyncTest, prefetch_then_immediate_destruction_is_safe) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
     mapped.reset();  // must not crash, regardless of whether the background tasks finished yet
 }
 
@@ -631,7 +666,7 @@ TEST_F(HintPrefetchAsyncTest, partial_region_populated_and_correct) {
     const size_t page = static_cast<size_t>(util::get_system_page_size());
     const size_t region_pages = (prefetch_size + page - 1) / page;
 
-    mapped->hint_prefetch_async(prefetch_offset, prefetch_size);
+    mapped->hint_prefetch(prefetch_offset, prefetch_size);
 
     const size_t pages_resident =
         wait_for_resident_pages(mapped->data_as<char>() + prefetch_offset, prefetch_size, region_pages);
@@ -649,7 +684,7 @@ TEST_F(HintPrefetchAsyncTest, below_threshold_is_safe_noop) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    EXPECT_NO_THROW(mapped->hint_prefetch_async());
+    EXPECT_NO_THROW(mapped->hint_prefetch());
     EXPECT_EQ(read_mapped(*mapped), data);
 }
 
@@ -662,7 +697,7 @@ TEST_F(HintPrefetchAsyncTest, data_correct_immediately_after_call) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
     // The mapping is always readable/correct regardless of prefetch completion; background
     // threads only accelerate residency.
     EXPECT_EQ(read_mapped(*mapped), data);
@@ -679,7 +714,7 @@ TEST_F(HintPrefetchAsyncTest, random_access_after_async_is_correct) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
 
     const size_t page = static_cast<size_t>(util::get_system_page_size());
     const size_t total_pages = (file_size + page - 1) / page;
@@ -708,7 +743,7 @@ TEST_F(HintPrefetchAsyncTest, backward_access_after_async_is_correct) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
 
     const auto* base = reinterpret_cast<const uint8_t*>(mapped->data());
     for (size_t i = file_size; i-- > 0;) {
