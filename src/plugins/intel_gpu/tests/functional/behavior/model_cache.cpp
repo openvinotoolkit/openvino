@@ -405,18 +405,25 @@ TEST_F(CheckModelCacheOnednnConvAZP, RecordReplayDynamicNotRestoredFromCache) {
 
     // Compile with the dynamic bypass enabled: the blob must be cached under a key
     // that includes the replay configuration.
-    auto cached = core->compile_model(make_model(),
-                                      ov::test::utils::DEVICE_GPU,
-                                      ov::AnyMap{ov::cache_dir(cache_dir), {"GPU_RECORD_REPLAY_DYNAMIC", true}});
-    ASSERT_TRUE(cached->get_property("GPU_RECORD_REPLAY_DYNAMIC").as<bool>());
+    ov::CompiledModel cached;
+    try {
+        cached = core->compile_model(make_model(),
+                                     ov::test::utils::DEVICE_GPU,
+                                     ov::AnyMap{ov::cache_dir(cache_dir), {"GPU_RECORD_REPLAY_DYNAMIC", true}});
+    } catch (const std::exception& e) {
+        if (std::string(e.what()).find("Stream recording is not supported") != std::string::npos)
+            GTEST_SKIP() << "stream does not support recording (out-of-order queue)";
+        throw;
+    }
+    ASSERT_TRUE(cached.get_property("GPU_RECORD_REPLAY_DYNAMIC").as<bool>());
 
-    // A compile without the replay options must miss that cache entry and produce a
-    // fresh graph without the unsafe model-check bypass restored.
+    // A compile without the replay options must miss that cache entry (the cache key
+    // includes the replay settings) and produce a fresh graph without the unsafe
+    // model-check bypass restored.
     auto plain = core->compile_model(make_model(),
                                      ov::test::utils::DEVICE_GPU,
                                      ov::AnyMap{ov::cache_dir(cache_dir)});
-    ASSERT_FALSE(plain->get_property("GPU_RECORD_REPLAY_DYNAMIC").as<bool>());
-    ASSERT_FALSE(plain->get_property("GPU_RECORD_REPLAY").as<bool>());
+    ASSERT_FALSE(plain.get_property(ov::loaded_from_cache));
 }
 
 TEST_P(CheckWeightlessCacheAccuracyLowPrecision, MatmulWeightsDecompression) {

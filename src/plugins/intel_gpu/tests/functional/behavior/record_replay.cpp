@@ -10,6 +10,7 @@
 
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
@@ -22,11 +23,14 @@ ov::Core make_core() {
 
 // record/replay drives the Level Zero command-list recorder, so the whole feature
 // is exercised only when the plugin runs on the Level Zero stream.
-void skip_if_not_level_zero(const ov::Core& core) {
-    const auto runtime = core.get_property(ov::test::utils::DEVICE_GPU, "GPU_RUNTIME_TYPE").as<std::string>();
-    if (runtime != "ZE") {
-        GTEST_SKIP() << "record/replay requires the Level Zero stream, current GPU runtime: " << runtime;
-    }
+bool is_level_zero(const ov::Core& core) {
+    return core.get_property(ov::test::utils::DEVICE_GPU, "GPU_RUNTIME_TYPE").as<std::string>() == "ZE";
+}
+
+// With ENABLE_ONEDNN_FOR_GPU=OFF the default stream is out-of-order and cannot record;
+// such a valid configuration must be skipped instead of failing the assertion.
+bool stream_recording_unsupported(const std::exception& e) {
+    return std::string(e.what()).find("Stream recording is not supported") != std::string::npos;
 }
 
 bool contains(const std::vector<ov::PropertyName>& properties, const std::string& name) {
@@ -69,23 +73,35 @@ TEST_F(TestRecordReplayGPU, PropertiesAreVisibleAndReadable) {
 
 TEST_F(TestRecordReplayGPU, CompileStaticModelWithRecordReplay) {
     ov::Core core = make_core();
-    skip_if_not_level_zero(core);
-    OV_ASSERT_NO_THROW(
-        core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::AnyMap{{"GPU_RECORD_REPLAY", true}}));
+    if (!is_level_zero(core))
+        GTEST_SKIP() << "record/replay requires the Level Zero stream";
+    try {
+        core.compile_model(model, ov::test::utils::DEVICE_GPU, ov::AnyMap{{"GPU_RECORD_REPLAY", true}});
+    } catch (const std::exception& e) {
+        if (stream_recording_unsupported(e))
+            GTEST_SKIP() << "stream does not support recording (out-of-order queue)";
+        throw;
+    }
 }
 
 TEST_F(TestRecordReplayGPU, DynamicModelRejectedWithoutDynamicFlag) {
     ov::Core core = make_core();
-    skip_if_not_level_zero(core);
+    if (!is_level_zero(core))
+        GTEST_SKIP() << "record/replay requires the Level Zero stream";
     const auto dynamic_model = make_dynamic_model();
     // A dynamic model is rejected by the static-only record/replay gate.
     EXPECT_ANY_THROW(
         core.compile_model(dynamic_model, ov::test::utils::DEVICE_GPU, ov::AnyMap{{"GPU_RECORD_REPLAY", true}}));
     // The dynamic bypass lets the same model through the gate.
-    OV_ASSERT_NO_THROW(core.compile_model(dynamic_model,
-                                          ov::test::utils::DEVICE_GPU,
-                                          ov::AnyMap{{"GPU_RECORD_REPLAY", true},
-                                                     {"GPU_RECORD_REPLAY_DYNAMIC", true}}));
+    try {
+        core.compile_model(dynamic_model,
+                           ov::test::utils::DEVICE_GPU,
+                           ov::AnyMap{{"GPU_RECORD_REPLAY", true}, {"GPU_RECORD_REPLAY_DYNAMIC", true}});
+    } catch (const std::exception& e) {
+        if (stream_recording_unsupported(e))
+            GTEST_SKIP() << "stream does not support recording (out-of-order queue)";
+        throw;
+    }
 }
 
 }  // namespace

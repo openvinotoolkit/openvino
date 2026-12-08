@@ -2,19 +2,29 @@
 
 Sometimes, preparing and submitting a GPU kernel can take more time than actually executing it. Running an AI model consisting of many such kernels can result in GPU underutilization as the CPU is not able to submit work fast enough and becomes the bottleneck. Record and replay feature based on Level Zero command list can improve average performance of such models by recording GPU commands during first iteration and then replaying them on subsequent iterations.
 
-Please note that this is an internal option currently, and support in the future is not guaranteed.
+Please note that this is an experimental feature: the options are exposed as experimental public properties, the API may change in future releases, and the dynamic variant may produce incorrect results.
 
 ## How to enable Level Zero command list record and replay
 
-By default GPU record and replay is disabled and user must set `OV_GPU_RECORD_REPLAY=1` environment variable to enable it for supported static models. Additional debug option `OV_GPU_RECORD_REPLAY_DYNAMIC=1` enables the feature on all models but may produce incorrect results and requires OpenVINO build with `ENABLE_DEBUG_CAPS=ON`.
+By default GPU record and replay is disabled. It can be enabled through the public API as compile-model properties:
 
-Learn how to set OpenVINO options here `src/plugins/intel_gpu/docs/gpu_debug_utils.md`.
+```python
+compiled = core.compile_model(model, "GPU", {"GPU_RECORD_REPLAY": True})
+```
+
+```cpp
+auto compiled = core.compile_model(model, "GPU", ov::AnyMap{{"GPU_RECORD_REPLAY", true}});
+```
+
+`GPU_RECORD_REPLAY` enables the feature for supported static models. Setting `GPU_RECORD_REPLAY_DYNAMIC=true` additionally enables it on all models, bypassing the static-model support check - this variant is a work in progress, may produce incorrect results, and is intended for experiments only.
+
+The options can also be set with environment variables `OV_GPU_RECORD_REPLAY=1` and `OV_GPU_RECORD_REPLAY_DYNAMIC=1` as described in `src/plugins/intel_gpu/docs/gpu_debug_utils.md`. The dynamic option no longer requires an OpenVINO build with `ENABLE_DEBUG_CAPS=ON`.
 
 ## What models are supported
 
 Currently record and replay feature supports only some static models and in-order streams with `SyncMethods::none`. When network created for the model contains primitives that does not support replay then exception is thrown. Please check `supports_replay()` in the primitives.
 
-Support check can be skipped by setting `OV_GPU_RECORD_REPLAY_DYNAMIC=1` option. This option is added to understand performance status with command list.
+Support check can be skipped by setting the `GPU_RECORD_REPLAY_DYNAMIC=true` compile property (or the `OV_GPU_RECORD_REPLAY_DYNAMIC=1` environment variable). This option is added to understand performance status with command list.
 
 ## How recording works
 
