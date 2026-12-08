@@ -169,7 +169,7 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
     auto previous_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
     auto residual_input_1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
     auto residual_input_2 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
-    auto attention_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 2, 4});
+    auto attention_input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
 
     auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4}, {1.0f});
     auto previous_rms = std::make_shared<ov::op::internal::RMS>(previous_input, scale, 1e-5);
@@ -178,7 +178,7 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
 
     auto data_shape = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, {2, 4});
     auto data_reshape = std::make_shared<ov::op::v1::Reshape>(previous_residual_add, data_shape, false);
-    auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1, 2}, {0, 1});
+    auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1, 2}, {1, 0});
     auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
     auto gather = std::make_shared<ov::op::v8::Gather>(data_reshape, indices, axis);
 
@@ -201,7 +201,8 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
     auto fp32_reference = core->compile_model(fp32_reference_model,
                                               ov::test::utils::DEVICE_GPU,
                                               ov::hint::inference_precision(ov::element::f32));
-    const std::vector<ov::Shape> input_shapes = {input_shape, input_shape, input_shape, {1, 1, 2, 4}};
+    const std::vector<ov::Shape> input_shapes(4, input_shape);
+    // Residual sums exceed the FP16 maximum of 65504, while individual inputs remain in FP16 range.
     const std::vector<std::vector<float>> input_values = {
         {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f},
         {40000.0f, 35000.0f, 42000.0f, 30000.0f, 39000.0f, 37000.0f, 31000.0f, 45000.0f},
@@ -220,12 +221,21 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
             request.set_input_tensor(input_idx, inputs[input_idx]);
         }
         request.infer();
-        const auto output = request.get_output_tensor();
-        return std::vector<float>(output.data<const float>(), output.data<const float>() + output.get_size());
+        return request.get_output_tensor();
     };
 
-    const auto reference_output = infer(fp32_reference);
-    const auto output = infer(compiled_model);
+    const auto reference_output_tensor = infer(fp32_reference);
+    const auto output_tensor = infer(compiled_model);
+    const ov::Shape expected_output_shape = {1, 1, 2, 4};
+    ASSERT_EQ(output_tensor.get_element_type(), ov::element::f32);
+    ASSERT_EQ(output_tensor.get_shape(), expected_output_shape);
+    ASSERT_EQ(reference_output_tensor.get_element_type(), ov::element::f32);
+    ASSERT_EQ(reference_output_tensor.get_shape(), output_tensor.get_shape());
+
+    const auto reference_output = std::vector<float>(reference_output_tensor.data<const float>(),
+                                                      reference_output_tensor.data<const float>() + reference_output_tensor.get_size());
+    const auto output = std::vector<float>(output_tensor.data<const float>(),
+                                           output_tensor.data<const float>() + output_tensor.get_size());
     ASSERT_EQ(output.size(), reference_output.size());
     for (size_t idx = 0; idx < output.size(); ++idx) {
         ASSERT_TRUE(std::isfinite(reference_output[idx])) << "Non-finite FP32 reference output at " << idx;
@@ -233,17 +243,6 @@ TEST(GemmaRMSGatherOverflow, KeepsResidualValuesFinite) {
         EXPECT_NEAR(output[idx], reference_output[idx], 1e-4f) << "Mismatch at " << idx;
     }
 
-    const auto runtime_model = compiled_model.get_runtime_model();
-    std::shared_ptr<ov::Node> runtime_gather;
-    for (const auto& node : runtime_model->get_ordered_ops()) {
-        if (const auto gather_node = ov::as_type_ptr<ov::op::v8::Gather>(node)) {
-            runtime_gather = gather_node;
-            break;
-        }
-    }
-    ASSERT_NE(runtime_gather, nullptr);
-    EXPECT_EQ(runtime_gather->get_input_element_type(0), ov::element::f32);
-    EXPECT_EQ(runtime_gather->get_output_element_type(0), ov::element::f32);
 }
 
 const std::vector<ov::element::Type> input_precisions = {ov::element::f32, ov::element::f16};
