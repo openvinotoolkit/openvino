@@ -3301,3 +3301,101 @@ TEST_P(paged_attention_comp_tm_repeat_test, bit_exact_across_runs) {
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_comp_tm_repeat, paged_attention_comp_tm_repeat_test, ::testing::ValuesIn(comp_repeat_cases()));
+
+// Regression test for sdpa_opt ALiBi FP32 promotion:
+// 1. At seq_len=4096 with FP16 slopes, casting alibi_val (-4095, -4094) to half before
+//    multiplying rounds both offsets to -4096.0h, collapsing head 0 output from ~0.731 to 0.500.
+// 2. At seq_len=65552 (>65504 FP16 max) with a zero FP16 slope, half(-65551) overflows to -inf
+//    and 0.0h * (-inf) produces NaN without the QK_ACC_TYPE (FP32) cast.
+class paged_attention_alibi_fp32_test : public PagedAttentionTest<paged_attention_test_params> {};
+TEST_P(paged_attention_alibi_fp32_test, sdpa_opt_alibi_precision_and_zero_slope_overflow) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam_ref = *this->pam;
+
+    const int seq_len = p.subsequences[0].num_tokens;
+    const int head_size = p.k_head_size;
+    const double scale = static_cast<double>(pam_ref.get_default_scale());
+    const bool is_overflow_case = (seq_len > 65504);
+
+    if (is_overflow_case) {
+        pam_ref.alibi_slopes = {ov::float16(0.0F)};
+    } else {
+        pam_ref.alibi_slopes = {ov::float16(1.0F), ov::float16(0.0F)};
+    }
+
+    std::fill(pam_ref.query_data[0].begin(), pam_ref.query_data[0].end(), ov::float16(0.0F));
+    std::fill(pam_ref.key_data[0].begin(), pam_ref.key_data[0].end(), ov::float16(0.0F));
+    std::fill(pam_ref.value_data[0].begin(), pam_ref.value_data[0].end(), ov::float16(0.0F));
+
+    const int last_q = seq_len - 1;
+    for (int h = 0; h < p.num_heads; ++h) {
+        pam_ref.query_data[0][static_cast<size_t>(last_q) * p.num_heads * head_size + h * head_size] = ov::float16(1.0F);
+    }
+
+    if (is_overflow_case) {
+        // Key 0 has alibi_val = 1 - seq_len = -65551 (overflows FP16 to -inf).
+        // With slope=0.0h, exact logit for k=0 is 0.0 and for k>=1 is -100.0 -> output = V[0] = 1.0.
+        pam_ref.key_data[0][0] = ov::float16(0.0F);
+        pam_ref.value_data[0][0] = ov::float16(1.0F);
+        const ov::float16 k_suppress = ov::float16(-100.0F / static_cast<float>(scale));
+        for (int k = 1; k < seq_len; ++k) {
+            pam_ref.key_data[0][static_cast<size_t>(k) * p.num_kv_heads * head_size] = k_suppress;
+        }
+    } else {
+        // Keys 0 and 1 have alibi_val = -4095 and -4094 (both round to -4096 in FP16).
+        // Q*K*scale = +4095 for k=0,1 and -100 for k>=2; V[0]=0, V[1]=1.
+        // Head 0 (slope=1.0): logits (0.0, +1.0) -> FP64 ref = exp(1)/(1+exp(1)) ~= 0.7311 (vs 0.500 pre-fix).
+        // Head 1 (slope=0.0): logits (4095, 4095) -> FP64 ref = 0.5000.
+        const ov::float16 k_cancel = ov::float16(static_cast<float>(seq_len - 1) / static_cast<float>(scale));
+        const ov::float16 k_suppress = ov::float16(-100.0F / static_cast<float>(scale));
+        pam_ref.key_data[0][0] = k_cancel;
+        pam_ref.key_data[0][static_cast<size_t>(1) * p.num_kv_heads * head_size] = k_cancel;
+        for (int k = 2; k < seq_len; ++k) {
+            pam_ref.key_data[0][static_cast<size_t>(k) * p.num_kv_heads * head_size] = k_suppress;
+        }
+        pam_ref.value_data[0][static_cast<size_t>(1) * p.num_kv_heads * head_size] = ov::float16(1.0F);
+    }
+
+    auto result = run_gpu_inference(pam_ref, p);
+
+    // Verify the OCL paged_attention_opt (sdpa_opt prefill stage) implementation executed.
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    ASSERT_NE(pa_inst->get_impl(), nullptr);
+    EXPECT_NE(pa_inst->get_impl()->get_kernel_name().find("ocl::paged_attention::opt"), std::string::npos)
+        << "Unexpected kernel impl: " << pa_inst->get_impl()->get_kernel_name();
+
+    cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> out_lock(result.outputs.at("output_data").get_memory(), tests::get_test_stream());
+
+    for (int h = 0; h < p.num_heads; ++h) {
+        const double slope = static_cast<double>(pam_ref.alibi_slopes[h]);
+        double max_logit = -std::numeric_limits<double>::infinity();
+        std::vector<double> logits(seq_len);
+        for (int k = 0; k < seq_len; ++k) {
+            const double qk = static_cast<double>(pam_ref.query_data[0][static_cast<size_t>(last_q) * p.num_heads * head_size + h * head_size]) *
+                              static_cast<double>(pam_ref.key_data[0][static_cast<size_t>(k) * p.num_kv_heads * head_size]) * scale;
+            const double alibi = slope * static_cast<double>((1 - seq_len) + k);
+            logits[k] = qk + alibi;
+            max_logit = std::max(max_logit, logits[k]);
+        }
+        double denom = 0.0;
+        double numer = 0.0;
+        for (int k = 0; k < seq_len; ++k) {
+            const double w = std::exp(logits[k] - max_logit);
+            denom += w;
+            numer += w * static_cast<double>(pam_ref.value_data[0][static_cast<size_t>(k) * p.num_kv_heads * head_size]);
+        }
+        const double expected = numer / denom;
+        const float actual = static_cast<float>(out_lock[static_cast<size_t>(last_q) * p.num_heads * head_size + h * head_size]);
+        ASSERT_FALSE(std::isnan(actual)) << "NaN output for seq_len=" << seq_len << ", head=" << h;
+        ASSERT_NEAR(actual, static_cast<float>(expected), 1e-2F) << "seq_len=" << seq_len << ", head=" << h;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_alibi_fp32, paged_attention_alibi_fp32_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // seq_len=4096: FP16 precision loss on alibi_val (-4095 vs -4094)
+    paged_attention_test_params{ {{4096, 0}}, 2, 1, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2 },
+    // seq_len=65552 (>65504): zero slope with FP16 overflow on alibi_val=-65551
+    paged_attention_test_params{ {{65552, 0}}, 1, 1, 16, 16, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2 },
+}));

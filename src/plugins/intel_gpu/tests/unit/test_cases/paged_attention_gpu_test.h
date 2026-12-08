@@ -750,9 +750,10 @@ struct PagedAttentionManager {
         return get_memory_from_vec(sliding_window);
     }
 
+    std::vector<ov::float16> alibi_slopes;
+
     cldnn::memory::ptr get_alibi_memory() {
-        std::vector<ov::float16> alibi;
-        return get_memory_from_vec(alibi);
+        return get_memory_from_vec(alibi_slopes);
     }
 
     cldnn::memory::ptr get_max_context_len_memory() {
@@ -2366,7 +2367,7 @@ public:
         } else {
             pa_prim.scale_val = pam.get_default_scale();
         }
-        pa_prim.has_alibi = false;
+        pa_prim.has_alibi = !pam.alibi_slopes.empty();
         // The FA_V2 sink cases (PREFILL only) also declare has_token_type_ids, with all-zero ids; plain sink cases do not.
         pa_prim.has_token_type_ids =
             p.token_type_ids.has_value() || p.empty_token_type_ids || (p.has_sink_input && p.force_flashattn_v2);
