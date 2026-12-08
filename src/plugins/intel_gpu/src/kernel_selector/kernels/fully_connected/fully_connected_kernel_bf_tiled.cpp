@@ -1067,8 +1067,9 @@ void FullyConnected_bf_tiled::SetDispatchDataFunc(KernelData& kd, const Dispatch
                 // Quantize only the valid input tokens (`output_batch * input_f`) so unaligned batches
                 // never read past the end of the input buffer, while internalBuffers stay 64-batch aligned.
                 const size_t actual_input_size = input_f * output_batch;
-                kd.kernels[0].params.workGroups.global = {(std::max((actual_input_size / quantize_grp_size), (size_t)1)), 1, 1};
-                kd.kernels[0].params.workGroups.local = {1, 1, 1};
+                const size_t quan_gws = std::max((actual_input_size / quantize_grp_size), (size_t)1);
+                kd.kernels[0].params.workGroups.global = {quan_gws, 1, 1};
+                kd.kernels[0].params.workGroups.local = {(quan_gws % simd == 0) ? simd : 1, 1, 1};
             } else {
                 kd.kernels[idx.quantize].skip_execution = true;
             }
@@ -1312,8 +1313,9 @@ std::pair<KernelsData, FullyConnected_bf_tiled::DispatchIndices> FullyConnected_
             input_size = std::max(input_size, Align(get_input_bf_size(fc_params).first, lws_batches) * get_input_bf_size(fc_params).second);
         }
 
-        dyn_quan_dispatch.gws = {(input_size / quantize_grp_size), 1, 1};
-        dyn_quan_dispatch.lws = {1, 1, 1};
+        const size_t quan_gws = std::max((input_size / quantize_grp_size), (size_t)1);
+        dyn_quan_dispatch.gws = {quan_gws, 1, 1};
+        dyn_quan_dispatch.lws = {(quan_gws % simd == 0) ? simd : 1, 1, 1};
 
         quan_kernel.params.workGroups.global = dyn_quan_dispatch.gws;
         quan_kernel.params.workGroups.local = dyn_quan_dispatch.lws;
