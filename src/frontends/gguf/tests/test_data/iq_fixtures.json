@@ -1,0 +1,38 @@
+{
+  "llama_cpp_commit": "03fa73cb27f5c251b9528489b18d303b1366aca4",
+  "ggml_quants_c_sha256": "07143d7068936ae46b3c528b2f3d4bbb666e74d88992165716174d243573965d",
+  "ggml_common_h_sha256": "0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c",
+  "shape": [4, 256],
+  "numpy_version": "2.5.4",
+  "seed": 42,
+  "input": "(numpy.random.default_rng(42).standard_normal((4, 256)) * 0.05).astype(numpy.float32)",
+  "imatrix": "numpy.ones(256, dtype=numpy.float32)",
+  "quantizer": "ggml_quantize_chunk(type, input, qbytes, 0, 4, 256, imatrix)",
+  "block_elements": 256,
+  "formats": {
+    "iq2_s": {
+      "type": "GGML_TYPE_IQ2_S",
+      "gguf_type": 22,
+      "block_bytes": 82,
+      "qbytes_npy_sha256": "3c6b84c1fbc42caf4824477cbc0679012dd78559f531666d0f1977a5d139e9c0"
+    },
+    "iq2_xs": {
+      "type": "GGML_TYPE_IQ2_XS",
+      "gguf_type": 17,
+      "block_bytes": 74,
+      "qbytes_npy_sha256": "59967e4619b4303885b8077211c811bef82f00467af47a6dc02680ebba8c65b5"
+    },
+    "iq3_s": {
+      "type": "GGML_TYPE_IQ3_S",
+      "gguf_type": 21,
+      "block_bytes": 110,
+      "qbytes_npy_sha256": "25f206993551c61110488f14d4bd4494262aabb398216ca5ccc656cce8b83da0"
+    },
+    "iq3_xxs": {
+      "type": "GGML_TYPE_IQ3_XXS",
+      "gguf_type": 18,
+      "block_bytes": 98,
+      "qbytes_npy_sha256": "c62d163e4222d5d774c3a00c352ffb5226b3e89f4731507e142608f4ab49518c"
+    }
+  }
+}
