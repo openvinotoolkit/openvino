@@ -137,7 +137,7 @@ TEST(SharedWeightsAssignerTest, MutateModelWithConstantSharingReturnsExpectedBuf
 
     // All returned constants should point inside their partition buffer ranges.
     for (const auto& [source, shared_constants] : shared_sources_with_constants) {
-        const auto source_begin = reinterpret_cast<uintptr_t>(source->get_ptr<char>());
+        const auto source_begin = reinterpret_cast<uintptr_t>(source->data_as<char>());
         const auto source_end = source_begin + source->size();
         for (const auto& shared_constant : shared_constants) {
             const auto data_begin = reinterpret_cast<uintptr_t>(shared_constant->get_data_ptr());

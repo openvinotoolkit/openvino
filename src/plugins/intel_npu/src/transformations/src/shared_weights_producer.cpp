@@ -45,7 +45,7 @@ SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_
         logger.info("SHARED_WEIGHTS: allocated shared source buffer: source_id: %llu, ptr: %p, size: %zu, "
                     "holds shared weight count: %zu",
                     static_cast<unsigned long long>(shared_source->get_descriptor()->get_id()),
-                    static_cast<void*>(shared_source->get_ptr<char>()),
+                    static_cast<void*>(shared_source->data_as<char>()),
                     shared_source->size(),
                     constants.size());
         shared_weight_sources.push_back(shared_source);

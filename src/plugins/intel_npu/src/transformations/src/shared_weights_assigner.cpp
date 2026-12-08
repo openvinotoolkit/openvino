@@ -142,7 +142,7 @@ SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sha
             auto const_descriptor =
                 ::ov::create_base_descriptor(shared_source->get_descriptor()->get_id(), constant_id, shared_source);
             auto constant_shared_buffer = std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-                shared_source->get_ptr<char>() + constant_id,
+                shared_source->data_as<char>() + constant_id,
                 constant->get_byte_size(),
                 shared_source,
                 const_descriptor);
@@ -152,7 +152,7 @@ SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sha
                                                                           constant_shared_buffer);
             shared_constant->set_friendly_name(constant->get_friendly_name());
             ov::copy_runtime_info(constant, shared_constant);
-            std::memcpy(constant_shared_buffer->get_ptr(), constant->get_data_ptr(), constant->get_byte_size());
+            std::memcpy(constant_shared_buffer->data(), constant->get_data_ptr(), constant->get_byte_size());
 
             // Preserve the weightless-cache attribute: copy_runtime_info drops it (is_copyable()==false).
             if (m_options.preserve_weightless_cache_attr) {
@@ -223,8 +223,7 @@ std::tuple<std::vector<SharedConstant>, size_t> SharedWeightsAssigner::collect_w
     return {constants_to_share, constant_cannot_be_shared_count};
 }
 
-PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(
-    std::vector<SharedConstant>&& constants) const {
+PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(std::vector<SharedConstant>&& constants) const {
     PartitionedConstants partitioned_constants;
     std::vector<SharedConstant> current_partition;
     size_t current_partition_size = 0;
@@ -265,7 +264,7 @@ std::shared_ptr<ov::AlignedBuffer> SharedWeightsAssigner::make_shared_source(
     auto raw = std::make_shared<ov::AlignedBuffer>(total_partition_size, m_min_relocate_bytes);
 
     return std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        raw->get_ptr<char>(),
+        raw->data_as<char>(),
         raw->size(),
         raw,
         ::ov::create_base_descriptor(source_id, 0, raw));
