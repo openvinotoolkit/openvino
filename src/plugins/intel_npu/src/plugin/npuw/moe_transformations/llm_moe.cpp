@@ -22,17 +22,16 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
-#include "openvino/op/minimum.hpp"
 #include "openvino/op/moe.hpp"
-#include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
-#include "openvino/op/swish.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/validate.hpp"
 #include "openvino/util/common_util.hpp"
@@ -87,19 +86,6 @@ void restore_weightless_attrs(const std::shared_ptr<ov::Model>& model,
             rt_info[ov::WeightlessCacheAttribute::get_type_info_static()] = it->second.attr;
         }
     }
-}
-
-template <typename T>
-std::shared_ptr<T> find_input(const std::shared_ptr<const ov::Node>& node) {
-    if (node == nullptr) {
-        return nullptr;
-    }
-    for (const auto& input : node->input_values()) {
-        if (auto match = ov::as_type_ptr<T>(input.get_node_shared_ptr())) {
-            return match;
-        }
-    }
-    return nullptr;
 }
 
 std::optional<double> uniform_finite_constant(const std::shared_ptr<ov::op::v0::Constant>& constant) {
@@ -174,43 +160,132 @@ std::optional<size_t> interleaved_lane(const std::shared_ptr<ov::op::v8::Slice>&
     return lane;
 }
 
-bool has_supported_2gemm_activation(const std::shared_ptr<const ov::Node>& root) {
-    const auto reduce = find_input<ov::op::v1::ReduceSum>(root);
-    const auto weighted = find_input<ov::op::v1::Multiply>(reduce);
-    std::shared_ptr<ov::Node> down = find_input<ov::op::internal::GatherMatmulCompressed>(weighted);
-    if (down == nullptr) {
-        down = find_input<ov::op::internal::GatherMatmul>(weighted);
-    }
-    const auto activation = find_input<ov::op::v1::Multiply>(down);
-    const auto add = find_input<ov::op::v1::Add>(activation);
-    const auto swish = find_input<ov::op::v4::Swish>(activation);
-    const auto clamp = find_input<ov::op::v0::Clamp>(add);
-    const auto minimum = find_input<ov::op::v1::Minimum>(swish);
-    const auto clamped_slice = find_input<ov::op::v8::Slice>(clamp);
-    const auto swish_slice = find_input<ov::op::v8::Slice>(minimum);
-    if (clamp == nullptr || swish == nullptr || swish->get_input_size() != 2 || clamped_slice == nullptr ||
-        swish_slice == nullptr || clamped_slice->input_value(0) != swish_slice->input_value(0)) {
+bool is_single_axis(const ov::Output<ov::Node>& value, int64_t rank, int64_t expected) {
+    const auto constant = ov::util::get_constant_from_source(value);
+    if (constant == nullptr || !constant->get_element_type().is_integral_number()) {
         return false;
     }
+    const auto axes = constant->cast_vector<int64_t>();
+    return axes.size() == 1 && axes[0] >= -rank && axes[0] < rank &&
+           ov::util::normalize_axis(axes[0], rank) == expected;
+}
 
-    const auto clamp_min = clamp->get_min();
-    const auto clamp_max = clamp->get_max();
-    const auto minimum_value = uniform_finite_constant(find_input<ov::op::v0::Constant>(minimum));
-    const auto offset = uniform_finite_constant(find_input<ov::op::v0::Constant>(add));
-    const auto beta =
-        uniform_finite_constant(ov::as_type_ptr<ov::op::v0::Constant>(swish->get_input_node_shared_ptr(1)));
-    const float expert_alpha = static_cast<float>(clamp_max);
-    const float expert_beta = beta ? static_cast<float>(*beta) : 0.0f;
-    if (!std::isfinite(clamp_min) || !std::isfinite(clamp_max) || clamp_max < 0.0 || clamp_min != -clamp_max ||
-        !std::isfinite(expert_alpha) || static_cast<double>(expert_alpha) != clamp_max || !minimum_value ||
-        *minimum_value != clamp_max || !offset || *offset != 1.0 || !beta || !std::isfinite(expert_beta) ||
-        static_cast<double>(expert_beta) != *beta) {
+bool is_routing_unsqueeze(const ov::Output<ov::Node>& value) {
+    const auto op = ov::as_type_ptr<ov::op::v0::Unsqueeze>(value.get_node_shared_ptr());
+    return op != nullptr && op->get_input_partial_shape(0).rank() == ov::Rank(2) &&
+           is_single_axis(op->input_value(1), 3, 2);
+}
+
+bool is_expert_reduction(const ov::Output<ov::Node>& value) {
+    const auto op = ov::as_type_ptr<ov::op::v1::ReduceSum>(value.get_node_shared_ptr());
+    return op != nullptr && op->get_input_partial_shape(0).rank() == ov::Rank(3) &&
+           is_single_axis(op->input_value(1), 3, 0);
+}
+
+bool is_identity_routing_reshape(const ov::Output<ov::Node>& value) {
+    const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(value.get_node_shared_ptr());
+    if (reshape == nullptr) {
         return false;
     }
+    const auto& input_shape = reshape->get_input_partial_shape(0);
+    const auto& output_shape = reshape->get_output_partial_shape(0);
+    if (input_shape.is_static() && output_shape.is_static() && input_shape == output_shape) {
+        return true;
+    }
+    const auto shape = reshape->get_input_node_shared_ptr(1);
+    if (const auto shape_of = ov::as_type_ptr<ov::op::v3::ShapeOf>(shape)) {
+        return shape_of->input_value(0) == reshape->input_value(0);
+    }
+    if (const auto shape_of = ov::as_type_ptr<ov::op::v0::ShapeOf>(shape)) {
+        return shape_of->input_value(0) == reshape->input_value(0);
+    }
+    return false;
+}
 
-    const auto clamped_lane = interleaved_lane(clamped_slice);
-    const auto swish_lane = interleaved_lane(swish_slice);
-    return clamped_lane.has_value() && swish_lane.has_value() && *clamped_lane != *swish_lane;
+std::shared_ptr<const ov::pass::Moe2GemmFusionPredicates> npuw_moe2_predicates() {
+    auto predicates = std::make_shared<ov::pass::Moe2GemmFusionPredicates>();
+    predicates->slice = [](const ov::Output<ov::Node>& value) {
+        return interleaved_lane(ov::as_type_ptr<ov::op::v8::Slice>(value.get_node_shared_ptr())).has_value();
+    };
+    predicates->clamp = [](const ov::Output<ov::Node>& value) {
+        const auto clamp = ov::as_type_ptr<ov::op::v0::Clamp>(value.get_node_shared_ptr());
+        const auto min = clamp->get_min();
+        const auto max = clamp->get_max();
+        const float alpha = static_cast<float>(max);
+        return std::isfinite(min) && std::isfinite(max) && max >= 0.0 && min == -max && std::isfinite(alpha) &&
+               static_cast<double>(alpha) == max;
+    };
+    predicates->offset = [](const ov::Output<ov::Node>& value) {
+        const auto offset = uniform_finite_constant(ov::as_type_ptr<ov::op::v0::Constant>(value.get_node_shared_ptr()));
+        return offset && *offset == 1.0;
+    };
+    predicates->minimum = [](const ov::Output<ov::Node>& value) {
+        return uniform_finite_constant(ov::as_type_ptr<ov::op::v0::Constant>(value.get_node_shared_ptr())).has_value();
+    };
+    predicates->beta = [](const ov::Output<ov::Node>& value) {
+        const auto beta = uniform_finite_constant(ov::as_type_ptr<ov::op::v0::Constant>(value.get_node_shared_ptr()));
+        if (!beta) {
+            return false;
+        }
+        const float converted = static_cast<float>(*beta);
+        return std::isfinite(converted) && static_cast<double>(converted) == *beta;
+    };
+    predicates->routing_reshape = is_identity_routing_reshape;
+    predicates->routing_unsqueeze = is_routing_unsqueeze;
+    predicates->reduction = is_expert_reduction;
+    predicates->matched = [](const ov::pass::Moe2GemmFusionMatch& match) {
+        const auto clamped_lane =
+            interleaved_lane(ov::as_type_ptr<ov::op::v8::Slice>(match.clamped_slice.get_node_shared_ptr()));
+        const auto swish_lane =
+            interleaved_lane(ov::as_type_ptr<ov::op::v8::Slice>(match.swish_slice.get_node_shared_ptr()));
+        const auto clamp = ov::as_type_ptr<ov::op::v0::Clamp>(match.clamp.get_node_shared_ptr());
+        const auto minimum =
+            uniform_finite_constant(ov::as_type_ptr<ov::op::v0::Constant>(match.minimum.get_node_shared_ptr()));
+        if (!clamped_lane || !swish_lane || *clamped_lane == *swish_lane || !minimum || *minimum != clamp->get_max()) {
+            return false;
+        }
+        if (match.compressed) {
+            const bool gate_has_zp = match.gate_up_zero_point.get_element_type() != ov::element::dynamic;
+            const bool down_has_zp = match.down_zero_point.get_element_type() != ov::element::dynamic;
+            if (gate_has_zp != down_has_zp) {
+                LOG_DEBUG("Skipping two-GEMM MoE fusion: inconsistent zero-point presence");
+                return false;
+            }
+        }
+        return true;
+    };
+    return predicates;
+}
+
+std::shared_ptr<const ov::pass::Moe3GemmFusionPredicates> npuw_moe3_predicates() {
+    auto predicates = std::make_shared<ov::pass::Moe3GemmFusionPredicates>();
+    predicates->preserve_routing_slice = true;
+    predicates->routing_transpose = [](const ov::Output<ov::Node>& value) {
+        const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(value.get_node_shared_ptr());
+        if (transpose == nullptr || transpose->get_input_partial_shape(0).rank() != ov::Rank(2)) {
+            return false;
+        }
+        const auto order = ov::util::get_constant_from_source(transpose->input_value(1));
+        return order != nullptr && order->get_element_type().is_integral_number() &&
+               order->cast_vector<int64_t>() == std::vector<int64_t>{1, 0};
+    };
+    predicates->routing_unsqueeze = is_routing_unsqueeze;
+    predicates->reduction = is_expert_reduction;
+    predicates->bias = [](const ov::Output<ov::Node>& value) {
+        if (value.get_element_type() == ov::element::dynamic) {
+            const auto& shape = value.get_partial_shape();
+            return shape.is_static() && shape.to_shape() == ov::Shape{0};
+        }
+        const auto constant = ov::util::get_constant_from_source(value);
+        if (constant == nullptr) {
+            return false;
+        }
+        const auto values = constant->cast_vector<double>();
+        return !values.empty() && std::all_of(values.begin(), values.end(), [](double value) {
+            return value == 0.0;
+        });
+    };
+    return predicates;
 }
 
 bool is_moe_output_reshape(const std::shared_ptr<const ov::Node>& root) {
@@ -252,14 +327,24 @@ namespace ov::npuw::moe {
 
 using ::intel_npu::npuw::llm::MoEHint;
 
-// Prefer structural detection. Keep names as a legacy hint for older exports
-// that still need normalization before their batched experts can be matched.
-bool is_moe_model(const std::shared_ptr<ov::Model>& model) {
+bool is_moe_model(const std::shared_ptr<ov::Model>& model, bool allow_legacy_names) {
     const BatchedMoEPattern pattern;
     for (const auto& op : model->get_ops()) {
         if (pattern.match(op)) {
             LOG_INFO("Detected MoE model: supported batched expert topology");
             return true;
+        }
+        if (!allow_legacy_names && pattern.has_expert_candidate(op)) {
+            LOG_INFO("Detected MoE model: routed batched expert candidate");
+            return true;
+        }
+        if (!allow_legacy_names &&
+            (ov::is_type<ov::op::internal::MOE>(op) || ov::is_type<ov::op::internal::GatherMatmul>(op))) {
+            LOG_INFO("Detected MoE model: explicit expert operation");
+            return true;
+        }
+        if (!allow_legacy_names) {
+            continue;
         }
         const std::string& node_name = op->get_friendly_name();
         // Check for MoE-specific patterns:
@@ -394,19 +479,15 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     // expert forms, precisions, dimensions, and group sizes during compilation.
     manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
                                                                                  supported_weights_types);
-    manager.get_pass_config()->set_callback<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>(
-        [](const std::shared_ptr<const ov::Node>& root) {
-            if (has_supported_2gemm_activation(root)) {
-                return false;
-            }
-            LOG_DEBUG("Skipping two-GEMM MoE fusion: unsupported activation semantics");
-            return true;
-        });
     manager.get_pass_config()->set_callback<ov::pass::ReshapeSequenceFusion>(
         [](const std::shared_ptr<const ov::Node>& root) {
             return !is_moe_output_reshape(root);
         });
-    manager.register_pass<ov::pass::MoeOpFusion>();
+    auto moe_fusion = manager.register_pass<ov::pass::GraphRewrite>();
+    moe_fusion->set_name("NPUW::MoeOpFusion");
+    moe_fusion->add_matcher<ov::pass::Convert2GatherMatmulMoeBlockToMoeOp>(npuw_moe2_predicates());
+    // Let the selected backend decide which group sizes are supported.
+    moe_fusion->add_matcher<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>(1, npuw_moe3_predicates());
     manager.register_pass<ov::pass::ReshapeSequenceFusion>(false, true);
     manager.register_pass<ov::pass::Validate>();
     manager.run_passes(model);

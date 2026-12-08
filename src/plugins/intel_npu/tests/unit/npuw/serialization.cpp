@@ -609,6 +609,7 @@ ov::npuw::s11n::WeightsContext::ConstsCache make_consts_cache(
 std::shared_ptr<ov::Model> make_grouped_moe_model_with_weight_offsets() {
     using namespace ov::test::npuw;
     auto cfg = make_test_model_config();
+    cfg.hidden_size = 128;
     cfg.num_experts = 8;
     cfg.num_experts_per_tok = 2;
     cfg.moe_factory = [](size_t hs, size_t is, size_t ne, size_t k, ov::element::Type precision) -> FFNFn {

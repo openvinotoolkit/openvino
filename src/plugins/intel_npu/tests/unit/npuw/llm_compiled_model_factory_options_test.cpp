@@ -26,6 +26,7 @@
 #include "moe_transformations/moe_topology.hpp"
 #include "npuw_transformations/insert_vocab_sub128.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
@@ -36,6 +37,7 @@
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
@@ -44,11 +46,17 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tile.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
+#include "openvino/pass/validate.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "ov_ops/moe_compressed.hpp"
 #include "serialization.hpp"
+#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "whisper/prepare_whisper_model.hpp"
@@ -101,6 +109,20 @@ size_t count_moe_nodes(const std::shared_ptr<ov::Model>& model) {
         }
     }
     return count;
+}
+
+void lower_experts_to_compressed_gather_matmuls(const std::shared_ptr<ov::Model>& model) {
+    const std::vector<ov::element::Type> weights{ov::element::u4,
+                                                 ov::element::i4,
+                                                 ov::element::nf4,
+                                                 ov::element::u8,
+                                                 ov::element::i8};
+    const std::vector<ov::element::Type> activations{ov::element::f32, ov::element::f16};
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(weights);
+    manager.register_pass<ov::pass::Validate>();
+    manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(activations, weights);
+    manager.run_passes(model);
 }
 
 void expect_gptoss_fused_attributes(const std::shared_ptr<ov::Model>& model, size_t gate_idx) {
@@ -546,6 +568,64 @@ protected:
 
     std::shared_ptr<ov::Model> build_moe_llm_model() const {
         return ov::test::npuw::build_moe_llm_test_model();
+    }
+
+    std::shared_ptr<ov::Model> build_gptoss_model_with_zero_points(bool gate_has_zp, bool down_has_zp) const {
+        using namespace ov::test::npuw;
+        auto cfg = make_test_model_config();
+        cfg.num_experts = 8;
+        cfg.num_experts_per_tok = 2;
+        cfg.moe_factory = [gate_has_zp, down_has_zp](size_t hidden,
+                                                     size_t intermediate,
+                                                     size_t experts,
+                                                     size_t topk,
+                                                     ov::element::Type precision) -> FFNFn {
+            const WeightFn weights =
+                [gate_has_zp, down_has_zp](const std::string& name, const ov::Shape& shape, ov::element::Type type) {
+                    const bool down = name.find(".expert.down_proj.weight") != std::string::npos;
+                    const auto pattern =
+                        (down ? down_has_zp : gate_has_zp) ? DCOffPattern::SYMM_ZP : DCOffPattern::SYMM_NO_ZP;
+                    return CompressedWeight{ov::element::u4, 0, pattern}(name, shape, type);
+                };
+            return GPTOSSMoEFFN(hidden, intermediate, experts, topk, precision, weights);
+        };
+        ModelBuilder builder;
+        auto model = builder.build_llm(cfg);
+        for (const auto& node : model->get_ops()) {
+            const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            if (constant == nullptr) {
+                continue;
+            }
+            const auto& name = constant->get_friendly_name();
+            if (name.find(".expert.gate_up_proj.weight_zp") != std::string::npos) {
+                auto shape = constant->get_shape();
+                shape.insert(shape.begin(), cfg.num_experts);
+                auto replacement = ov::op::v0::Constant::create(constant->get_element_type(),
+                                                                shape,
+                                                                {constant->cast_vector<int64_t>().front()});
+                replacement->set_friendly_name(name);
+                ov::replace_node(constant, replacement);
+                continue;
+            }
+            const auto base = name.find(".expert.down_proj.weight");
+            if (base == std::string::npos) {
+                continue;
+            }
+            const auto suffix = name.substr(base + std::string(".expert.down_proj.weight").size());
+            if (!suffix.empty() && suffix != "_zp" && suffix != "_scale") {
+                continue;
+            }
+            auto shape = constant->get_shape();
+            if (suffix == "_zp") {
+                shape.insert(shape.begin(), cfg.num_experts);
+            }
+            auto replacement =
+                ov::op::v0::Constant::create(constant->get_element_type(), shape, {suffix.empty() ? 3 : 1});
+            replacement->set_friendly_name(name);
+            ov::replace_node(constant, replacement);
+        }
+        model->validate_nodes_and_infer_types();
+        return model;
     }
 
     std::shared_ptr<ov::Model> build_qwen3_moe_llm_model() const {
@@ -1323,6 +1403,125 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintCollapsesExpertsIntoMoeCo
     }
 }
 
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedPreservesReversedRoutingScores) {
+    auto model = build_qwen3_moe_llm_model();
+    std::vector<std::shared_ptr<ov::op::v8::Slice>> reversed_scores;
+    for (const auto& node : model->get_ops()) {
+        if (node->get_friendly_name().find(".expert.router.scatter") == std::string::npos ||
+            !(ov::is_type<ov::op::v3::ScatterElementsUpdate>(node) ||
+              ov::is_type<ov::op::v12::ScatterElementsUpdate>(node))) {
+            continue;
+        }
+        auto reverse = std::make_shared<ov::op::v8::Slice>(
+            node->input_value(2),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {std::numeric_limits<int64_t>::min()}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+        node->input(2).replace_source_output(reverse);
+        reversed_scores.push_back(reverse);
+    }
+    ASSERT_FALSE(reversed_scores.empty());
+    model->validate_nodes_and_infer_types();
+
+    ov::npuw::moe::apply_moe_fusion(model);
+    size_t matched = 0;
+    for (const auto& node : model->get_ops()) {
+        const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
+        if (moe == nullptr) {
+            continue;
+        }
+        const auto routing = moe->input_value(1).get_node_shared_ptr();
+        ASSERT_NE(std::find(reversed_scores.begin(), reversed_scores.end(), routing), reversed_scores.end());
+        ++matched;
+    }
+    EXPECT_EQ(matched, reversed_scores.size());
+
+    const auto& slice = reversed_scores.front();
+    auto scores = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2});
+    auto evaluate_slice = slice->clone_with_new_inputs(
+        {scores, slice->input_value(1), slice->input_value(2), slice->input_value(3), slice->input_value(4)});
+    ov::Model evaluator(ov::OutputVector{evaluate_slice}, ov::ParameterVector{scores});
+    ov::Tensor input(ov::element::f32, ov::Shape{1, 2});
+    input.data<float>()[0] = 0.2f;
+    input.data<float>()[1] = 0.8f;
+    ov::TensorVector outputs{ov::Tensor(ov::element::f32, ov::Shape{1, 2})};
+    ASSERT_TRUE(evaluator.evaluate(outputs, {input}));
+    EXPECT_FLOAT_EQ(outputs[0].data<float>()[0], 0.8f);
+    EXPECT_FLOAT_EQ(outputs[0].data<float>()[1], 0.2f);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsNonzeroThreeGemmBias) {
+    for (const float bias : {0.0f, 1.0f}) {
+        SCOPED_TRACE(bias);
+        auto model = build_qwen3_moe_llm_model();
+        lower_experts_to_compressed_gather_matmuls(model);
+        size_t updated = 0;
+        for (const auto& node : model->get_ops()) {
+            const auto gather = ov::as_type_ptr<ov::op::internal::GatherMatmulCompressed>(node);
+            if (gather == nullptr || gather->get_friendly_name().find(".expert.gate_matmul") == std::string::npos) {
+                continue;
+            }
+            gather->input(3).replace_source_output(
+                ov::op::v0::Constant::create(gather->get_output_element_type(0), ov::Shape{1}, {bias}));
+            ++updated;
+        }
+        ASSERT_GT(updated, 0u);
+        model->validate_nodes_and_infer_types();
+        if (bias == 0.0f) {
+            ASSERT_NO_THROW(ov::npuw::moe::apply_moe_fusion(model));
+            EXPECT_GT(count_nodes<ov::op::internal::MOECompressed>(model), 0u);
+        } else {
+            OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model), ov::Exception, "MoE hint FUSED");
+            EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsUnexpectedThreeGemmRoutingLayout) {
+    enum class Variant { Transpose, Unsqueeze, Reduction };
+    for (const auto variant : {Variant::Transpose, Variant::Unsqueeze, Variant::Reduction}) {
+        SCOPED_TRACE(static_cast<int>(variant));
+        auto model = build_qwen3_moe_llm_model();
+        lower_experts_to_compressed_gather_matmuls(model);
+        size_t updated = 0;
+        for (const auto& node : model->get_ops()) {
+            if (variant == Variant::Reduction) {
+                const auto reduce = ov::as_type_ptr<ov::op::v1::ReduceSum>(node);
+                if (reduce != nullptr && reduce->get_friendly_name().find(".expert.reduced") != std::string::npos) {
+                    reduce->input(1).replace_source_output(
+                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+                    ++updated;
+                }
+                continue;
+            }
+            const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(node);
+            if (transpose == nullptr ||
+                transpose->get_friendly_name().find(".expert.router.transpose") == std::string::npos) {
+                continue;
+            }
+            if (variant == Variant::Transpose) {
+                transpose->input(1).replace_source_output(
+                    ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 1}));
+                ++updated;
+            } else {
+                for (const auto& input : transpose->output(0).get_target_inputs()) {
+                    const auto unsqueeze = ov::as_type_ptr<ov::op::v0::Unsqueeze>(input.get_node()->shared_from_this());
+                    if (unsqueeze != nullptr) {
+                        unsqueeze->input(1).replace_source_output(
+                            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
+                        ++updated;
+                    }
+                }
+            }
+        }
+        ASSERT_GT(updated, 0u);
+        model->validate_nodes_and_infer_types();
+        OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model), ov::Exception, "MoE hint FUSED");
+        EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+    }
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedReshapeCleanupOnlyTouchesMoeOutputs) {
     auto model = build_qwen3_moe_llm_model();
     ov::npuw::moe::apply_moe_fusion(model);
@@ -1399,6 +1598,75 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintFusesGptOssExpertsWithInt
         EXPECT_GE(count_moe_nodes(call->model), 1u) << "Expected at least one fused MOE(Compressed) op";
         expect_gptoss_fused_attributes(call->model, 0);
         expect_missing_prop(call->props, "NPUW_ONLINE_ISOLATE");
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedRejectsMixedGptOssZeroPoints) {
+    for (const auto& presence : {std::pair{false, true}, std::pair{true, false}}) {
+        SCOPED_TRACE(std::string("gate=") + (presence.first ? "present" : "absent") +
+                     ", down=" + (presence.second ? "present" : "absent"));
+        auto model = build_gptoss_model_with_zero_points(presence.first, presence.second);
+        OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::moe::apply_moe_fusion(model), ov::Exception, "MoE hint FUSED");
+        EXPECT_EQ(count_nodes<ov::op::internal::MOECompressed>(model), 0u);
+        EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+        if (presence.second) {
+            size_t checked = 0;
+            for (const auto& node : model->get_ops()) {
+                const auto down = ov::as_type_ptr<ov::op::internal::GatherMatmulCompressed>(node);
+                if (down == nullptr || down->get_friendly_name().find(".expert.down_matmul") == std::string::npos) {
+                    continue;
+                }
+                const auto zp = ov::util::get_constant_from_source(down->input_value(5));
+                const auto weight = ov::util::get_constant_from_source(down->input_value(1));
+                const auto scale = ov::util::get_constant_from_source(down->input_value(4));
+                ASSERT_NE(zp, nullptr);
+                ASSERT_NE(weight, nullptr);
+                ASSERT_NE(scale, nullptr);
+                const auto zero_points = zp->cast_vector<int64_t>();
+                const auto weights = weight->cast_vector<int64_t>();
+                const auto scales = scale->cast_vector<float>();
+                ASSERT_FALSE(zero_points.empty());
+                ASSERT_FALSE(weights.empty());
+                ASSERT_FALSE(scales.empty());
+                EXPECT_TRUE(std::all_of(zero_points.begin(), zero_points.end(), [](int64_t value) {
+                    return value == 1;
+                }));
+                EXPECT_EQ(weights.front(), 3);
+                EXPECT_FLOAT_EQ(scales.front(), 1.0f);
+                EXPECT_FLOAT_EQ(static_cast<float>(weights.front() - zero_points.front()) * scales.front(), 2.0f);
+                ++checked;
+            }
+            EXPECT_GT(checked, 0u);
+        }
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedKeepsMatchingGptOssZeroPoints) {
+    for (const bool has_zp : {false, true}) {
+        SCOPED_TRACE(has_zp);
+        auto model = build_gptoss_model_with_zero_points(has_zp, has_zp);
+        ASSERT_NO_THROW(ov::npuw::moe::apply_moe_fusion(model));
+        size_t count = 0;
+        for (const auto& node : model->get_ops()) {
+            const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
+            if (moe == nullptr) {
+                continue;
+            }
+            EXPECT_EQ(moe->get_config().has_zp, has_zp);
+            if (has_zp) {
+                ASSERT_EQ(moe->get_input_size(), 11u);
+                EXPECT_NE(moe->get_input_element_type(9), ov::element::dynamic);
+                const auto down_zp = ov::util::get_constant_from_source(moe->input_value(9));
+                ASSERT_NE(down_zp, nullptr);
+                const auto values = down_zp->cast_vector<int64_t>();
+                ASSERT_FALSE(values.empty());
+                EXPECT_TRUE(std::all_of(values.begin(), values.end(), [](int64_t value) {
+                    return value == 1;
+                }));
+            }
+            ++count;
+        }
+        EXPECT_GT(count, 0u);
     }
 }
 
@@ -1637,6 +1905,30 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, FusedHintDoesNotRelabelNonMoeBackendF
     }
 }
 
+TEST_F(LLMCompiledModelFactoryOptionsTest, FusedHintIgnoresLegacyNamesOnDenseModels) {
+    for (const char* name : {"dense.router", "dense.expert"}) {
+        for (const char* stage_hint : {"NPUW_LLM_PREFILL_MOE_HINT", "NPUW_LLM_GENERATE_MOE_HINT"}) {
+            SCOPED_TRACE(std::string(name) + " / " + stage_hint);
+            auto model = build_llm_model();
+            model->get_parameters()[0]->set_friendly_name(name);
+            RecordingFactory recorder;
+            ASSERT_NO_THROW(
+                create_compiled_model(model, {{"NPUW_LLM_SHARED_HEAD", "NO"}, {stage_hint, "FUSED"}}, recorder));
+            const auto& prefill = require_call(recorder, "_prefill");
+            const auto& generate = require_call_containing(recorder, "_kv");
+            EXPECT_EQ(count_moe_nodes(prefill.model), 0u);
+            EXPECT_EQ(count_moe_nodes(generate.model), 0u);
+            RecordingFactory baseline;
+            ASSERT_NO_THROW(create_compiled_model(build_llm_model(),
+                                                  {{"NPUW_LLM_SHARED_HEAD", "NO"}, {stage_hint, "FUSED"}},
+                                                  baseline));
+            const auto& baseline_generate = require_call_containing(baseline, "_kv");
+            EXPECT_EQ(prop_string(generate.props, "NPUW_UNFOLD_IREQS"),
+                      prop_string(baseline_generate.props, "NPUW_UNFOLD_IREQS"));
+        }
+    }
+}
+
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintRejectsAccuracyCheck) {
     for (const auto& acc_check :
          {ov::Any("YES"), ov::Any("ON"), ov::Any("TRUE"), ov::Any("yes"), ov::Any("1"), ov::Any(true)}) {
@@ -1755,6 +2047,17 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintRejectsPartiallyLoweredBl
     EXPECT_NE(error.find("residual GatherMatmulCompressed"), std::string::npos) << error;
     EXPECT_GE(count_nodes<ov::op::internal::MOECompressed>(model), 1u);
     EXPECT_GT(count_nodes<ov::op::internal::GatherMatmulCompressed>(model), 0u);
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, FusedHintStillRejectsUnsupportedExpertGraphs) {
+    RecordingFactory recorder;
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        create_compiled_model(build_qwen3_moe_llm_model_with_scalar_i4_zero_point(),
+                              {{"NPUW_LLM_SHARED_HEAD", "NO"}, {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                              recorder),
+        ov::Exception,
+        "MoE hint FUSED");
+    EXPECT_TRUE(recorder.calls().empty());
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, CacheRopeEnabledRoundsTripThroughCompiledModel) {

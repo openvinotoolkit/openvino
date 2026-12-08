@@ -15,8 +15,8 @@
 
 namespace ov::npuw::moe {
 
-// Structural detection first; legacy router/expert node names cover older exports.
-bool is_moe_model(const std::shared_ptr<ov::Model>& model);
+// Legacy router/expert node names are optional hints for older exports.
+bool is_moe_model(const std::shared_ptr<ov::Model>& model, bool allow_legacy_names = true);
 
 enum class Stage { PREFILL, GENERATE };
 

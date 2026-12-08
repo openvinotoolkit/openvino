@@ -986,7 +986,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // Must run on the still-dynamic models, before ReshapeToStatic below: the GatherMatmul-based
     // fusion pattern relies on dynamic per-token routing shapes and leaves stale shape-compute
     // chains if applied after the model is forced static.
-    const bool is_moe = ov::npuw::moe::is_moe_model(model);
+    const bool fused_requested =
+        m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() == ::intel_npu::npuw::llm::MoEHint::FUSED ||
+        m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() == ::intel_npu::npuw::llm::MoEHint::FUSED;
+    const bool is_moe = ov::npuw::moe::is_moe_model(model, /*allow_legacy_names=*/!fused_requested);
     if (is_moe) {
         ov::npuw::moe::fuse_requested_stages(m_cfg, prefill_model, kvcache_model);
     }

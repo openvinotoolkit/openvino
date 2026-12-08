@@ -50,6 +50,8 @@ public:
 
     std::optional<BatchedMoE> extract(ov::pass::pattern::Matcher& matcher) const;
     std::optional<BatchedMoE> match(const std::shared_ptr<ov::Node>& reduction) const;
+    // Detect unsupported expert bodies so mandatory FUSED lowering does not silently skip them.
+    bool has_expert_candidate(const std::shared_ptr<ov::Node>& reduction) const;
 
 private:
     std::shared_ptr<ov::Node> m_topk;

@@ -317,6 +317,53 @@ std::optional<BatchedMoE> BatchedMoEPattern::match(const std::shared_ptr<ov::Nod
     return matcher.match(reduction) ? extract(matcher) : std::nullopt;
 }
 
+bool BatchedMoEPattern::has_expert_candidate(const std::shared_ptr<ov::Node>& reduction) const {
+    if (!ov::is_type<ov::op::v1::ReduceSum>(reduction))
+        return false;
+    ov::pass::pattern::Matcher matcher(m_reduction, "BatchedMoECandidate");
+    if (!matcher.match(reduction))
+        return false;
+    const auto& matched = matcher.get_pattern_value_map();
+    const auto scatter = matched.at(m_scatter).get_node_shared_ptr();
+    auto indices = scatter->input_value(1);
+    while (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(indices.get_node_shared_ptr()))
+        indices = convert->input_value(0);
+    if (!ov::is_type<ov::op::v11::TopK>(indices.get_node_shared_ptr()) || indices.get_index() != 1)
+        return false;
+    const auto data_shape = scatter->input_value(0).get_partial_shape();
+    if (data_shape.rank() != ov::Rank(2) || !data_shape[1].is_static() || data_shape[1].get_length() <= 0)
+        return false;
+    const auto experts = static_cast<size_t>(data_shape[1].get_length());
+
+    std::unordered_set<std::shared_ptr<ov::Node>> seen;
+    std::vector<std::shared_ptr<ov::Node>> pending{matched.at(m_expert_output).get_node_shared_ptr()};
+    size_t expert_matmuls = 0;
+    bool tiled = false;
+    while (!pending.empty()) {
+        const auto node = pending.back();
+        pending.pop_back();
+        if (!seen.insert(node).second || ov::is_type<ov::op::v0::Constant>(node) ||
+            ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::ShapeOf>(node) ||
+            ov::is_type<ov::op::v3::ShapeOf>(node))
+            continue;
+        if (const auto tile = ov::as_type_ptr<ov::op::v0::Tile>(node)) {
+            const auto repeats = integers(tile->input_value(1));
+            tiled |= repeats && *repeats == std::vector<int64_t>{static_cast<int64_t>(experts), 1};
+            continue;
+        }
+        if (const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(node)) {
+            if (has_expert_axis(matmul->input_value(1).get_partial_shape(), experts)) {
+                ++expert_matmuls;
+                pending.push_back(matmul->get_input_node_shared_ptr(0));
+            }
+            continue;
+        }
+        for (const auto& input : node->input_values())
+            pending.push_back(input.get_node_shared_ptr());
+    }
+    return tiled && expert_matmuls >= 2;
+}
+
 std::optional<BatchedMoE> match_batched_moe(const std::shared_ptr<ov::Node>& scatter) {
     if (!scatter) {
         return std::nullopt;

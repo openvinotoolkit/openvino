@@ -85,7 +85,9 @@ prefill, and explicit device decode must satisfy the core lowering requirements.
 `NPUW_LLM_PREFILL_MOE_HINT=FUSED` and `NPUW_LLM_GENERATE_MOE_HINT=FUSED` are
 independent, explicit opt-ins. They replace supported expert graphs with
 `MOECompressed`; they do not supply a device kernel or guarantee that the
-selected backend can compile or execute it. The transformation can represent
+selected backend can compile or execute it. FUSED is applied only when the
+model contains structural MoE evidence; router or expert names alone are not
+sufficient. The transformation can represent
 both `GEMM2_BIAS_SWIGLU_CLAMP` and `GEMM3_SWIGLU` experts, with f16/f32
 activations and u4/i4/nf4/u8/i8 compressed weights. These are graph-matching
 types, not a backend support matrix. The GEMM2 activation must use complementary
@@ -94,6 +96,10 @@ striding other dimensions. It also requires symmetric clamp bounds, the same
 upper bound for the swish lane, and an up-lane offset of one; otherwise it is
 not fused. Clamp bounds and swish beta must be finite and representable by
 the fused operation's float attributes.
+
+FUSED preserves routing-score slices. Two-GEMM fusion rejects mixed zero-point
+presence between gate/up and down weights. Three-GEMM fusion rejects nonzero
+or runtime expert biases, because `MOECompressed` cannot represent them.
 
 The selected backend and compiler determine the supported expert form, stage,
 activation, weight type, dimensions and quantization group sizes. NPUW has no
