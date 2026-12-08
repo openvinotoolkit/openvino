@@ -44,11 +44,11 @@ endif()
 
 ov_dependent_option (ENABLE_ONEDNN_FOR_GPU "Enable oneDNN with GPU support" ${ENABLE_ONEDNN_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU" OFF)
 
-# Set default GPU runtime to OCL. COMBINED (build ZE and OCL plugins side by side) is
+# Set default GPU runtime to ZE. COMBINED (build ZE and OCL plugins side by side) is
 # opt-in only; the default is never flipped.
-set(OV_GPU_DEFAULT_RT "OCL")
+set(OV_GPU_DEFAULT_RT "ZE")
 if (ENABLE_INTEL_GPU)
-    ov_option_enum (GPU_RT_TYPE "Type of GPU runtime. Supported values: OCL (default), SYCL, ZE (L0 alias), and COMBINED (ZE+OCL, shared builds only)" ${OV_GPU_DEFAULT_RT} ALLOWED_VALUES ZE OCL L0 SYCL COMBINED)
+    ov_option_enum (GPU_RT_TYPE "Type of GPU runtime. Supported values: OCL, SYCL, ZE (L0 alias), and COMBINED (ZE+OCL, shared builds only)" ${OV_GPU_DEFAULT_RT} ALLOWED_VALUES ZE OCL L0 SYCL COMBINED)
     if(GPU_RT_TYPE STREQUAL "L0")
         set(GPU_RT_TYPE "ZE" CACHE STRING "Type of GPU runtime" FORCE)
     endif()
