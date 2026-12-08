@@ -150,7 +150,13 @@ void ov::npuw::BagelInferRequest::infer() {
 void ov::npuw::BagelInferRequest::infer_per_shape() {
     BagelCompiledModel::ShapeKey key;
     for (const auto& port : m_compiled_model->inputs()) {
-        key.push_back(ov::ISyncInferRequest::get_tensor(port)->get_shape());
+        const auto tensor = ov::ISyncInferRequest::get_tensor(port);
+        OPENVINO_ASSERT(port.get_partial_shape().compatible(ov::PartialShape(tensor->get_shape())),
+                        "NPUW_BAGEL: input ",
+                        port.get_any_name(),
+                        " has incompatible shape ",
+                        tensor->get_shape());
+        key.push_back(tensor->get_shape());
     }
     auto& variant = variant_for(m_compiled_model->shape_variant(key));
     const auto& inputs = m_compiled_model->inputs();

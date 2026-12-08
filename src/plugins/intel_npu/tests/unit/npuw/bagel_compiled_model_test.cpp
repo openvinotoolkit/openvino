@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -16,6 +17,9 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace {
 
@@ -60,6 +64,47 @@ std::shared_ptr<ov::Model> make_lm_model() {
         ov::ResultVector{std::make_shared<ov::op::v0::Result>(logits), std::make_shared<ov::op::v0::Result>(params[4])},
         params,
         "bagel_language_model");
+}
+
+// Language model whose only computation is one attention with the mask input, so the folded and unfolded
+// variants can be compared numerically
+std::shared_ptr<ov::Model> make_attention_model() {
+    const auto dyn = ov::Dimension::dynamic();
+    ov::ParameterVector params{make_param("und_index", ov::element::i64, {dyn}),
+                               make_param("gen_index", ov::element::i64, {dyn}),
+                               make_param("attention_mask", ov::element::f32, {1, 1, dyn, dyn}),
+                               make_param("q", ov::element::f32, {1, 2, 4, 4}),
+                               make_param("k", ov::element::f32, {1, 2, 8, 4}),
+                               make_param("v", ov::element::f32, {1, 2, 8, 4})};
+    auto sdpa =
+        std::make_shared<ov::op::v13::ScaledDotProductAttention>(params[3], params[4], params[5], params[2], false);
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                       params,
+                                       "bagel_attention");
+}
+
+// Runs a static variant on the CPU plugin with fixed q, k, v and a mask whose rows all equal `mask_row`
+std::vector<float> run_attention(const std::shared_ptr<ov::Model>& model, const std::vector<float>& mask_row) {
+    ov::Core core;
+    auto request =
+        core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    for (const auto& input : request.get_compiled_model().inputs()) {
+        auto tensor = request.get_tensor(input);
+        std::memset(tensor.data(), 0, tensor.get_byte_size());
+        const auto name = input.get_any_name();
+        if (name == "attention_mask") {
+            for (std::size_t i = 0; i < tensor.get_size(); ++i) {
+                tensor.data<float>()[i] = mask_row[i % mask_row.size()];
+            }
+        } else if (name == "q" || name == "k" || name == "v") {
+            for (std::size_t i = 0; i < tensor.get_size(); ++i) {
+                tensor.data<float>()[i] = std::sin(0.37f * static_cast<float>(i) + (name == "v" ? 1.f : 0.f));
+            }
+        }
+    }
+    request.infer();
+    const auto out = request.get_output_tensor();
+    return std::vector<float>(out.data<float>(), out.data<float>() + out.get_size());
 }
 
 // Without und_index and gen_index the model is compiled once per input shape
@@ -140,6 +185,17 @@ TEST_F(BagelCompiledModelTest, ModelWithoutIndexInputsRunsPerShape) {
     EXPECT_TRUE(recorder.calls().empty());
 }
 
+TEST_F(BagelCompiledModelTest, ReportsOptimalNumberOfInferRequestsWithoutCompilingAVariant) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_lm_model(), {}, recorder);
+
+    // AsyncInferQueue reads the value after checking that the property is listed
+    const auto supported = compiled->get_property(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>();
+    EXPECT_NE(std::find(supported.begin(), supported.end(), ov::optimal_number_of_infer_requests), supported.end());
+    EXPECT_EQ(compiled->get_property(ov::optimal_number_of_infer_requests.name()).as<uint32_t>(), 1u);
+    EXPECT_TRUE(recorder.calls().empty());
+}
+
 // --- Language-model variants ------------------------------------------------
 
 TEST_F(BagelCompiledModelTest, LanguageModelVariantGetsSharedBankAndFoldedLayersByDefault) {
@@ -193,7 +249,8 @@ TEST_F(BagelCompiledModelTest, LogitsAreKeptOnlyInTheSmallestSequenceBucket) {
 
     ASSERT_EQ(recorder.calls().size(), 2u);
     const auto has_logits = [](const std::shared_ptr<ov::Model>& model) {
-        return std::any_of(model->outputs().begin(), model->outputs().end(), [](const auto& output) {
+        const auto outputs = model->outputs();
+        return std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
             return output.get_names().count("logits") > 0;
         });
     };
@@ -235,6 +292,39 @@ TEST_F(BagelCompiledModelTest, MaskFoldingNeedsSeveralGenerationTokens) {
 
     const auto disabled = create_compiled_model(make_lm_model(), {{"NPUW_BAGEL_FOLD_MASK", "NO"}}, recorder);
     EXPECT_FALSE(disabled->folds_mask(2));
+}
+
+TEST_F(BagelCompiledModelTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
+    const auto devices = ov::Core().get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+        GTEST_SKIP() << "the CPU plugin is needed to evaluate the variants";
+    }
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_attention_model(), {}, recorder);
+
+    compiled->lm_variant({4, 1, 4});  // one generation token: the mask stays an SDPA input
+    compiled->lm_variant({4, 2, 4});  // several generation tokens: the mask is folded into Q.K^T
+    ASSERT_EQ(recorder.calls().size(), 2u);
+    const auto count_sdpa_inputs = [](const std::shared_ptr<ov::Model>& model) {
+        for (const auto& op : model->get_ordered_ops()) {
+            if (const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+                return sdpa->get_input_size();
+            }
+        }
+        return std::size_t{0};
+    };
+    ASSERT_EQ(count_sdpa_inputs(recorder.calls()[0].model), 4u);
+    ASSERT_EQ(count_sdpa_inputs(recorder.calls()[1].model), 3u);
+
+    // Finite non-zero values must act as additive biases, not only 0 and "masked out"
+    const std::vector<float> mask_row{0.f, -1.5f, 2.f, 0.5f, -3.f, 0.f, -65504.f, 0.f};
+    const auto expected = run_attention(recorder.calls()[0].model, mask_row);
+    const auto folded = run_attention(recorder.calls()[1].model, mask_row);
+
+    ASSERT_EQ(folded.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(folded[i], expected[i], 1e-4f) << "element " << i;
+    }
 }
 
 // --- Per-shape variants -----------------------------------------------------

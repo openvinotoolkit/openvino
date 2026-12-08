@@ -16,6 +16,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -81,6 +82,11 @@ std::size_t convert_index_copy_to_scatter_update(const std::shared_ptr<ov::Model
             data_shape.rank().is_dynamic() || data_shape.size() < 2) {
             continue;
         }
+        const auto& updates_shape = seu->get_input_partial_shape(2);
+        if (updates_shape.rank() != data_shape.rank() ||
+            !std::equal(data_shape.begin() + 1, data_shape.end(), updates_shape.begin() + 1)) {
+            continue;
+        }
 
         // Rows are flattened to 2D so every rank maps to the same [N, M] row scatter
         std::vector<int64_t> row_shape{0};
@@ -109,15 +115,21 @@ std::size_t convert_index_copy_to_scatter_update(const std::shared_ptr<ov::Model
                                                                          zero);
         const auto result = flat(scatter, full_shape).get_node_shared_ptr();
         result->set_friendly_name(seu->get_friendly_name());
-        ov::copy_runtime_info(seu, {scatter, result});
+        ov::copy_runtime_info(
+            seu,
+            {scatter->get_input_node_shared_ptr(0), scatter->get_input_node_shared_ptr(2), scatter, result});
         ov::replace_node(seu, result);
         ++count;
     }
     return count;
 }
 
-// Exact only when all mask rows are equal: Q' = [Q * sqrt((E+1)/E) | 1], K' = [K | mask row] adds the mask
-// inside Q.K^T
+// Half of the fp16 maximum: the largest magnitude of the mask term added to Q.K^T inside the folded attention
+constexpr double kMaxMaskTerm = 32752.0;
+
+// Exact only when all mask rows are equal: Q' = [Q * sqrt((E+1)/E) | 1], K' = [K | mask row * sqrt(E+1)] adds the
+// mask inside Q.K^T. SDPA without a scale input divides by sqrt(E+1), which turns the Q scale into the original
+// 1 / sqrt(E) and the mask column into the original additive mask
 std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
     std::size_t count = 0;
     for (const auto& node : model->get_ordered_ops()) {
@@ -150,11 +162,10 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
         const auto q_type = q.get_element_type();
         const auto k_type = k.get_element_type();
 
-        // SDPA without a scale input divides by sqrt(E + 1) now; real scores keep 1 / sqrt(E)
-        const auto q_scale = ov::op::v0::Constant::create(q_type, {}, {std::sqrt(double(E + 1) / double(E))});
+        const auto sdpa_scale = std::sqrt(double(E + 1));
+        const auto q_scale = ov::op::v0::Constant::create(q_type, {}, {sdpa_scale / std::sqrt(double(E))});
         const auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, q_scale);
-        const auto ones = std::make_shared<ov::op::v3::Broadcast>(ov::op::v0::Constant::create(q_type, {}, {1}),
-                                                                  i64_const({qs[0], qs[1], qs[2], 1}));
+        const auto ones = ov::op::v0::Constant::create(q_type, {qs[0], qs[1], qs[2], 1}, {1});
         const auto q_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{q_scaled, ones}, 3);
 
         const auto row = std::make_shared<ov::op::v8::Slice>(mask,
@@ -162,16 +173,27 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
                                                              i64_const({1, 1, 1, S}),
                                                              i64_const({1, 1, 1, 1}));
         ov::Output<ov::Node> column = std::make_shared<ov::op::v1::Reshape>(row, i64_const({1, 1, S, 1}), false);
+        ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
         if (mask.get_element_type() != k_type) {
             column = std::make_shared<ov::op::v0::Convert>(column, k_type);
+            ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
         }
+        // The column is multiplied by sqrt(E + 1) to undo SDPA's scale. It is clamped first so that the product
+        // stays within kMaxMaskTerm: a masked-out value (down to the fp16 lowest) would overflow fp16 otherwise,
+        // and the headroom keeps the sum with the Q.K part finite. Larger magnitudes only lose precision where
+        // the softmax weight is already zero
+        const auto limit = kMaxMaskTerm / sdpa_scale;
+        column = std::make_shared<ov::op::v0::Clamp>(column, -limit, limit);
+        ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
+        column = std::make_shared<ov::op::v1::Multiply>(column, ov::op::v0::Constant::create(k_type, {}, {sdpa_scale}));
         const auto column_b = std::make_shared<ov::op::v3::Broadcast>(column, i64_const({ks[0], ks[1], S, 1}));
         const auto k_new = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{k, column_b}, 3);
 
         const auto folded =
             std::make_shared<ov::op::v13::ScaledDotProductAttention>(q_new, k_new, sdpa->input_value(2), false);
         folded->set_friendly_name(sdpa->get_friendly_name());
-        ov::copy_runtime_info(sdpa, {q_scaled, ones, q_new, row, column_b, k_new, folded});
+        ov::copy_runtime_info(sdpa,
+                              {q_scaled, ones, q_new, row, column.get_node_shared_ptr(), column_b, k_new, folded});
         ov::replace_node(sdpa, folded);
         ++count;
     }
@@ -391,8 +413,14 @@ ov::Any ov::npuw::BagelCompiledModel::get_property(const std::string& name) cons
     if (name == ov::model_name.name()) {
         return m_model->get_friendly_name();
     }
+    if (name == ov::optimal_number_of_infer_requests.name()) {
+        // Same as the NPUW compiled model; variants are compiled on first use, so nothing is queried from them
+        return 1u;
+    }
     if (name == ov::supported_properties.name()) {
-        return std::vector<ov::PropertyName>{ov::model_name, ov::supported_properties};
+        return std::vector<ov::PropertyName>{ov::model_name,
+                                             ov::optimal_number_of_infer_requests,
+                                             ov::supported_properties};
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     if (auto it = m_inner_props.find(name); it != m_inner_props.end()) {
