@@ -15,9 +15,9 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/tp_all_reduce.hpp"
+#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
-#include "ov_ops/tp_all_reduce.hpp"
-#include "ov_ops/tp_gather.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 

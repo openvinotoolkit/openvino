@@ -16,10 +16,10 @@
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/read_value.hpp"
+#include "openvino/op/tp_all_reduce.hpp"
+#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
-#include "ov_ops/tp_all_reduce.hpp"
-#include "ov_ops/tp_gather.hpp"
 
 namespace ov {
 namespace mp {

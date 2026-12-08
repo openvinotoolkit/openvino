@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-# The MP transformations. Depends on OpenVINO core and the collective ops (ov_ops/tp_all_reduce.hpp, ov_ops/tp_gather.hpp) only.
+# The MP transformations. Depend on OpenVINO core only, the collective ops included.
 set(TARGET_NAME openvino_mp_transformations)
 
 ov_add_target(

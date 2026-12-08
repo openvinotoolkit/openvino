@@ -25,9 +25,9 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
+#include "openvino/op/tp_all_reduce.hpp"
+#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "ov_ops/tp_all_reduce.hpp"
-#include "ov_ops/tp_gather.hpp"
 #include "ov_ops/type_relaxed.hpp"
 
 using namespace ov;

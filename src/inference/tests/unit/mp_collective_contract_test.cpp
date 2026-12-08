@@ -9,12 +9,12 @@
 #include "openvino/core/any.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 
-using ov::mp::Blob;
 using ov::mp::InProcessExchange;
+using ov::mp::Payload;
 
 namespace {
-Blob blob_of(uint32_t rank, uint32_t round) {
-    return Blob{static_cast<uint8_t>(rank), static_cast<uint8_t>(round)};
+Payload payload_of(uint32_t rank, uint32_t round) {
+    return Payload{static_cast<uint8_t>(rank), static_cast<uint8_t>(round)};
 }
 }  // namespace
 
@@ -31,13 +31,13 @@ TEST(MPCollectiveContractTest, EndpointsKnowTheirRank) {
 TEST(MPCollectiveContractTest, PublishAllThenCollectOnOneThread) {
     const auto group = InProcessExchange::create_group(4, std::chrono::milliseconds{1000});
     for (uint32_t rank = 0; rank < 4; ++rank) {
-        group[rank]->publish(blob_of(rank, 0));
+        group[rank]->publish(payload_of(rank, 0));
     }
     for (uint32_t rank = 0; rank < 4; ++rank) {
-        const auto blobs = group[rank]->collect();
-        ASSERT_EQ(blobs.size(), 4u);
+        const auto payloads = group[rank]->collect();
+        ASSERT_EQ(payloads.size(), 4u);
         for (uint32_t peer = 0; peer < 4; ++peer) {
-            EXPECT_EQ(blobs[peer], blob_of(peer, 0)) << "rank " << rank << " peer " << peer;
+            EXPECT_EQ(payloads[peer], payload_of(peer, 0)) << "rank " << rank << " peer " << peer;
         }
     }
 }
@@ -45,14 +45,14 @@ TEST(MPCollectiveContractTest, PublishAllThenCollectOnOneThread) {
 // A rank may run a round ahead of a peer that has not collected yet.
 TEST(MPCollectiveContractTest, RoundsStaySeparateWhenRanksRunAhead) {
     const auto group = InProcessExchange::create_group(2, std::chrono::milliseconds{1000});
-    group[0]->publish(blob_of(0, 0));
-    group[1]->publish(blob_of(1, 0));
-    EXPECT_EQ(group[0]->collect(), (std::vector<Blob>{blob_of(0, 0), blob_of(1, 0)}));
-    group[0]->publish(blob_of(0, 1));
-    EXPECT_EQ(group[1]->collect(), (std::vector<Blob>{blob_of(0, 0), blob_of(1, 0)}));
-    group[1]->publish(blob_of(1, 1));
-    EXPECT_EQ(group[0]->collect(), (std::vector<Blob>{blob_of(0, 1), blob_of(1, 1)}));
-    EXPECT_EQ(group[1]->collect(), (std::vector<Blob>{blob_of(0, 1), blob_of(1, 1)}));
+    group[0]->publish(payload_of(0, 0));
+    group[1]->publish(payload_of(1, 0));
+    EXPECT_EQ(group[0]->collect(), (std::vector<Payload>{payload_of(0, 0), payload_of(1, 0)}));
+    group[0]->publish(payload_of(0, 1));
+    EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 0), payload_of(1, 0)}));
+    group[1]->publish(payload_of(1, 1));
+    EXPECT_EQ(group[0]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
+    EXPECT_EQ(group[1]->collect(), (std::vector<Payload>{payload_of(0, 1), payload_of(1, 1)}));
 }
 
 TEST(MPCollectiveContractTest, ConcurrentRanksExchangeManyRounds) {
@@ -64,10 +64,10 @@ TEST(MPCollectiveContractTest, ConcurrentRanksExchangeManyRounds) {
     for (uint32_t rank = 0; rank < world_size; ++rank) {
         threads.emplace_back([&, rank] {
             for (uint32_t round = 0; round < rounds; ++round) {
-                group[rank]->publish(blob_of(rank, round));
-                const auto blobs = group[rank]->collect();
+                group[rank]->publish(payload_of(rank, round));
+                const auto payloads = group[rank]->collect();
                 for (uint32_t peer = 0; peer < world_size; ++peer) {
-                    mismatches[rank] += blobs[peer] != blob_of(peer, round) ? 1 : 0;
+                    mismatches[rank] += payloads[peer] != payload_of(peer, round) ? 1 : 0;
                 }
             }
         });

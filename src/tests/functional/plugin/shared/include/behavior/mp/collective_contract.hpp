@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/runtime/core.hpp"
-#include "ov_ops/tp_all_reduce.hpp"
 
 namespace ov {
 namespace mp {

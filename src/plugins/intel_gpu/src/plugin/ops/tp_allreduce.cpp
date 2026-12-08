@@ -8,7 +8,7 @@
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 
-#include "ov_ops/tp_all_reduce.hpp"
+#include "openvino/op/tp_all_reduce.hpp"
 
 namespace ov::intel_gpu {
 
@@ -25,8 +25,8 @@ static void CreateTPAllReduceOp(ProgramBuilder& p,
     auto prim = cldnn::tp_allreduce(layerName,
                                     inputs[0],
                                     op->get_collective_id(),
-                                    op->get_rank(),
-                                    op->get_world_size());
+                                    op->get_group_rank(),
+                                    op->get_group_size());
 
     p.add_primitive(*op, prim);
 }

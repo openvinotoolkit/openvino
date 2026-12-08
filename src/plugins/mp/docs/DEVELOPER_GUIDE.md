@@ -44,7 +44,8 @@ cmake --build . --target openvino_mp_plugin openvino_intel_gpu_plugin -j$(nproc)
 src/inference/include/openvino/runtime/mp/properties.hpp    ← public properties (ov::mp; Python: openvino.properties.mp)
 src/inference/dev_api/openvino/runtime/mp/collective_contract.hpp  ← the private collective contract
 src/core/dev_api/openvino/op/util/mp_collective_base.hpp    ← MPCollectiveBase, the base of the collective ops
-src/common/transformations/{include,src}/ov_ops/tp_{all_reduce,gather}.*  ← TPAllReduce, TPGather
+src/core/dev_api/openvino/op/tp_{all_reduce,gather}.hpp     ← TPAllReduce, TPGather (sources in src/core/src/op/,
+                                                              shape inference in src/core/shape_inference/include/)
 
 src/plugins/mp/
 ├── include/mp/
@@ -571,14 +572,17 @@ To support a new pattern:
 The plugin defines exactly two ops, `TPAllReduce` and `TPGather`, and
 both are inserted by `TPInsertCollectives`. To add a third:
 
-1. Declare it in a file of its own, `src/common/transformations/include/ov_ops/tp_my_op.hpp`
-   (source in `src/common/transformations/src/ov_ops/tp_my_op.cpp`), and list
-   both in the `sources.cmake` next to them.
+1. Declare it in a file of its own, `src/core/dev_api/openvino/op/tp_my_op.hpp`, with its source in
+   `src/core/src/op/tp_my_op.cpp` and its `shape_infer` in
+   `src/core/shape_inference/include/tp_my_op_shape_inference.hpp`; list them in
+   `src/core/dev_api/dev_headers.cmake`, `src/core/src/sources.cmake` and
+   `src/core/shape_inference/CMakeLists.txt`.
 2. Inherit `ov::op::util::MPCollectiveBase`, declare with
-   `OPENVINO_OP("TPMyOp", "ie_internal_opset", ov::op::util::MPCollectiveBase)`.
-3. Implement constructors, `validate_and_infer_types`,
-   `clone_with_new_inputs`, `visit_attributes`, each method under
-   `INTERNAL_OP_SCOPE`. The two existing ops are good templates. Test it in
+   `OPENVINO_OP("TPMyOp", "ie_internal_opset", ov::op::util::MPCollectiveBase)` and export with
+   `OPENVINO_API`.
+3. Implement constructors, `validate_and_infer_types` (the base's, then `shape_infer`),
+   `clone_with_new_inputs`, `visit_attributes` (the base's, then the op's own), each method under
+   `OV_OP_SCOPE`. The two existing ops are good templates. Test it in
    `src/core/tests/type_prop/` and `src/core/tests/visitors/op/`, listing the tests
    in `type_prop/sources.cmake` and `visitors/sources.cmake`.
 4. In intel_gpu: a primitive descriptor in `include/intel_gpu/primitives/`, its instance in
@@ -586,8 +590,9 @@ both are inserted by `TPInsertCollectives`. To add a third:
    the op → primitive translation in `src/plugin/ops/` with its `REGISTER_FACTORY` in
    `primitives_list.hpp`; list the new sources in intel_gpu's `sources.cmake`,
    `src/graph/sources.cmake` and `src/graph/impls/ocl_v2/sources.cmake`.
-   Keep the primitive POD: carry the op's `collective_id`, `rank` and `world_size` as
-   attributes and call the collective through `instance.get_network().get_mp_channel()`.
+   Keep the primitive POD: carry the op's `collective_id`, `group_rank` and `group_size` as
+   attributes, compute the output layout with the op's `shape_infer` as `tp_gather` does, and
+   call the collective through `instance.get_network().get_mp_channel()`.
    Teach `Graph::bind_collectives` (`src/plugin/graph.cpp`) about the new primitive, so
    its rank is checked and it is counted when the model is bound.
 5. Register the impl from `src/graph/registry/tp_*_impls.cpp` and with `REGISTER_IMPLS`
@@ -608,7 +613,7 @@ both are inserted by `TPInsertCollectives`. To add a third:
 - The two plugins meet only in OpenVINO's own libraries, so each can be rebuilt on its own: at the
   private collective contract in
   `src/inference/dev_api/openvino/runtime/mp/collective_contract.hpp` and the
-  ops in `ov_ops/tp_all_reduce.hpp` and `ov_ops/tp_gather.hpp`. The communicator, the group state and
+  ops in `openvino/op/tp_all_reduce.hpp` and `openvino/op/tp_gather.hpp`. The communicator, the group state and
   the shared L0 context are internal to intel_gpu; its impls reach them
   through the network's `Channel`.
 

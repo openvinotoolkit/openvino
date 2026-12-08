@@ -31,25 +31,26 @@
 namespace ov {
 namespace mp {
 
-/// Opaque, implementation-defined payload.
-using Blob = std::vector<uint8_t>;
+/// What one rank publishes at setup: a PayloadHeader followed by a backend-specific body. Owned bytes, because the
+/// exchange copies them to every rank and may carry them between processes; they hold no pointers or handles.
+using Payload = std::vector<uint8_t>;
 
 /// The only backend name the contract defines; the device plugin resolves it to one of its own names.
 inline constexpr const char* auto_backend = "AUTO";
 
 /**
- * @brief One rank's endpoint of a collective group: a two-phase all-gather of opaque blobs, used at setup only.
+ * @brief One rank's endpoint of a collective group: a two-phase all-gather of payloads, used at setup only.
  *
  * Every rank calls publish() and collect() alternately, the same number of times and in the same order.
- * publish() never blocks; collect() returns the blobs of all ranks for the round this rank published last,
+ * publish() never blocks; collect() returns the payloads of all ranks for the round this rank published last,
  * indexed by rank, once every rank has published it, and throws on timeout. publish({}) followed by collect()
  * acts as a barrier.
  */
 struct IExchange {
     virtual uint32_t rank() const = 0;
     virtual uint32_t world_size() const = 0;
-    virtual void publish(const Blob& local) = 0;
-    virtual std::vector<Blob> collect() = 0;
+    virtual void publish(const Payload& local) = 0;
+    virtual std::vector<Payload> collect() = 0;
     virtual ~IExchange() = default;
 };
 
@@ -61,7 +62,7 @@ struct InProcessGroupState {
     uint32_t world_size = 0;
     std::chrono::milliseconds timeout{0};
     struct Round {
-        std::vector<Blob> blobs;  // indexed by rank
+        std::vector<Payload> payloads;  // indexed by rank
         uint32_t published = 0;
         uint32_t collected = 0;
     };
@@ -82,22 +83,22 @@ public:
         return m_state->world_size;
     }
 
-    void publish(const Blob& local) override {
+    void publish(const Payload& local) override {
         OPENVINO_ASSERT(!m_published, "[MP] exchange: rank ", m_rank, " published twice without collecting");
         auto& s = *m_state;
         std::lock_guard<std::mutex> lock(s.mutex);
         auto& round = s.rounds[m_round];
-        if (round.blobs.empty()) {
-            round.blobs.resize(s.world_size);
+        if (round.payloads.empty()) {
+            round.payloads.resize(s.world_size);
         }
-        round.blobs[m_rank] = local;
+        round.payloads[m_rank] = local;
         if (++round.published == s.world_size) {
             s.cv.notify_all();
         }
         m_published = true;
     }
 
-    std::vector<Blob> collect() override {
+    std::vector<Payload> collect() override {
         OPENVINO_ASSERT(m_published, "[MP] exchange: rank ", m_rank, " collects without having published");
         auto& s = *m_state;
         std::unique_lock<std::mutex> lock(s.mutex);
@@ -118,7 +119,7 @@ public:
                             s.world_size,
                             " ranks published");
         }
-        std::vector<Blob> result = round.blobs;
+        std::vector<Payload> result = round.payloads;
         if (++round.collected == s.world_size) {
             s.rounds.erase(m_round);
         }

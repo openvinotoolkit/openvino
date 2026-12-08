@@ -9,7 +9,7 @@
 #include "intel_gpu/primitives/tp_gather.hpp"
 
 #include "openvino/core/validation_util.hpp"
-#include "ov_ops/tp_gather.hpp"
+#include "openvino/op/tp_gather.hpp"
 
 namespace ov::intel_gpu {
 
@@ -29,8 +29,8 @@ static void CreateTPGatherOp(ProgramBuilder& p,
     auto prim = cldnn::tp_gather(layerName,
                                  inputs[0],
                                  op->get_collective_id(),
-                                 op->get_rank(),
-                                 op->get_world_size(),
+                                 op->get_group_rank(),
+                                 op->get_group_size(),
                                  axis);
 
     p.add_primitive(*op, prim);
