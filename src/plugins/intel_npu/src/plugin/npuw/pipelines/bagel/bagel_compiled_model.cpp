@@ -140,6 +140,10 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
         const auto q = sdpa->input_value(0);
         const auto k = sdpa->input_value(1);
         const auto mask = sdpa->input_value(3);
+        // Runtime checks apply only to the external attention mask.
+        if (mask != model->input("attention_mask")) {
+            continue;
+        }
         const auto& qps = q.get_partial_shape();
         const auto& kps = k.get_partial_shape();
         const auto& mps = mask.get_partial_shape();
@@ -408,6 +412,9 @@ void ov::npuw::BagelCompiledModel::set_property(const ov::AnyMap& properties) {
                         "NPUW_BAGEL: '",
                         item.first,
                         "' cannot be changed after the model is compiled");
+        if (item.first == ov::hint::model_priority.name()) {
+            static_cast<void>(item.second.as<ov::hint::Priority>());
+        }
     }
     std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& item : m_lm_variants) {

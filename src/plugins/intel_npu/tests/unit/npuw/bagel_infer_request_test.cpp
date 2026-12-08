@@ -413,6 +413,20 @@ TEST_F(BagelInferRequestTest, OutputTensorsHeldByTheCallerAreFilledInPlace) {
     EXPECT_EQ(read<float>(m_request->get_tensor(find_port(m_model->outputs(), "logits"))), ramp<float>(9, 1000));
 }
 
+TEST_F(BagelInferRequestTest, StridedOutputTensorIsFilledRespectingItsStrides) {
+    ov::Tensor backing(ov::element::f32, ov::Shape{2, 5});  // rows of 5 elements, the view takes 3 of them
+    std::fill_n(backing.data<float>(), 10, -1.0f);
+    ov::Tensor view(backing, ov::Coordinate{0, 0}, ov::Coordinate{2, 3});
+    ASSERT_FALSE(view.is_continuous());
+    m_request->set_tensor(find_port(m_compiled->outputs(), "logits"), ov::get_tensor_impl(view));
+
+    run(make_lm_inputs(2, 3, 0));
+
+    // Raw copies would write the two rows back to back; the two columns outside of the view stay untouched
+    const std::vector<float> expected{0.f, 1.f, 2.f, -1.f, -1.f, 3.f, 4.f, 5.f, -1.f, -1.f};
+    EXPECT_EQ(std::vector<float>(backing.data<float>(), backing.data<float>() + 10), expected);
+}
+
 // --- Variants ---------------------------------------------------------------
 
 TEST_F(BagelInferRequestTest, VariantsAreCachedPerBucket) {

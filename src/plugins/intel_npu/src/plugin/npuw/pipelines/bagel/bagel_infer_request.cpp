@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 
 namespace {
@@ -49,6 +50,11 @@ void copy_seq_block(const ov::SoPtr<ov::ITensor>& src,
                     bytes(src) + (h * ss[2] + src_off) * row_bytes,
                     len * row_bytes);
     }
+}
+
+// The raw copies above need host memory laid out contiguously
+bool is_plain_host_tensor(const ov::SoPtr<ov::ITensor>& tensor) {
+    return !std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) && tensor->is_continuous();
 }
 
 }  // namespace
@@ -276,7 +282,7 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     auto in_pos = inner_input(variant, "position_ids");
     copy_rows(input("position_ids"), in_pos, S);
 
-    copy_rows(input("timestep"), inner_input(variant, "timestep"), 1);
+    input("timestep")->copy_to(inner_input(variant, "timestep")._ptr);
 
     // Padded KV slots are masked out for every row and real rows never see padded rows. Padded rows
     // repeat the last real row (same position and context) plus themselves: a row that only sees
@@ -388,14 +394,25 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
         OPENVINO_THROW("NPUW_BAGEL: no crop rule for output ", name);
     }
 
-    auto dst = ov::make_tensor(src->get_element_type(), shape);
+    // An exposed output that is plain host memory is resized and cropped into directly, which saves a temporary
+    // of the whole output and a second copy; strided or remote storage gets a temporary that copy_to() transfers
+    const auto outer = ov::ISyncInferRequest::get_tensor(port);
+    const bool in_place = m_exposed[idx] && is_plain_host_tensor(outer);
+    ov::SoPtr<ov::ITensor> dst = outer;
+    if (in_place) {
+        dst->set_shape(shape);
+    } else {
+        dst = ov::make_tensor(src->get_element_type(), shape);
+    }
     if (is_present) {
         copy_seq_block(src, 0, dst, 0, c.kv);
         copy_seq_block(src, c.kv_padded, dst, c.kv, c.seq);
     } else {
         copy_rows(src, dst, shape[0]);
     }
-    publish(dst);
+    if (!in_place) {
+        publish(dst);
+    }
 }
 
 void ov::npuw::BagelInferRequest::set_tensor(const ov::Output<const ov::Node>& port,
