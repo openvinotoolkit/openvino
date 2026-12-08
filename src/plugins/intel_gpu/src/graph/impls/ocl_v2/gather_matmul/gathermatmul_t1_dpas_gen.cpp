@@ -143,9 +143,9 @@ Arguments GatherMatmulT1DpasGenerator::get_arguments_desc(const RuntimeParams& p
         ib(T1D_XS);
         ib(T1D_XSUM);
         ib(T1D_META);  // [2] = rows populated by this pass
-        scalar(0);  // rows
-        scalar(1);  // n_tokens
-        scalar(2);  // n_act
+        scalar(0);     // rows
+        scalar(1);     // n_tokens
+        scalar(2);     // n_act
         break;
     case 6:  // quant_dpas
         in(gather_matmul::BGMInputIdx::INPUT);

@@ -16,6 +16,8 @@
 
 #include <array>
 
+#include "../moe/lru_cache.hpp"
+#include "../moe/moe_otd_runtime.hpp"
 #include "../primitive_ocl_base.hpp"
 #include "../utils/jitter.hpp"
 #include "../utils/kernel_generator.hpp"
@@ -25,8 +27,6 @@
 #include "gather_matmul_inst.h"
 #include "gathermatmul_t1_dpas_gen.hpp"
 #include "gathermatmul_t1_gen.hpp"
-#include "../moe/lru_cache.hpp"
-#include "../moe/moe_otd_runtime.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "ocl_v2/utils/fused_ops_jitter.hpp"
 
@@ -124,7 +124,7 @@ public:
         std::unique_ptr<moe_otd::ParallelWeightReader> reader;
         // per input index: the slot copy (BIAS, WEIGHT_SCALE, WEIGHT_ZP) or the remapped INDICES, null where unused
         std::array<memory::ptr, 6> substitutes{};
-        const void* weight_handle = nullptr;  // the WEIGHT allocation the LRU describes
+        const void* weight_handle = nullptr;         // the WEIGHT allocation the LRU describes
         std::vector<std::vector<uint8_t>> host_ids;  // remapped INDICES per pass, kept until the upload has run
     };
     std::shared_ptr<ExpertOffload> m_offload;

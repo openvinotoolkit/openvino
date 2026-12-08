@@ -6,19 +6,17 @@
 
 #include <algorithm>
 #include <array>
-#include <optional>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <unordered_set>
-#include <vector>
-
-#include "ov_ops/gather_matmul_compressed.hpp"
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
+#include "ov_ops/gather_matmul_compressed.hpp"
 
 namespace ov::intel_gpu {
 
@@ -131,12 +129,12 @@ std::optional<ExpertLayer> get_expert_layer(const ov::Node* node) {
     }
     if (const auto* gm = ov::as_type<const ov::op::internal::GatherMatmulCompressed>(node)) {
         // Base-3 ternary experts are repacked when the program is built, so the device bytes are not the file's
-        if (gm->get_rt_info().count("gpu_gathermatmul_t1")) {
+        if (gm->get_rt_info().count("gpu_gathermatmul_t1") != 0) {
             return std::nullopt;
         }
         const auto& weights = gm->get_input_partial_shape(GATHER_MATMUL_WEIGHT_INPUT);
-        if (gm->get_input_size() <= gather_matmul_param_inputs.back() || weights.rank().is_dynamic() || weights.size() == 0 ||
-            weights[0].is_dynamic() || weights[0].get_length() == 0) {
+        if (gm->get_input_size() <= gather_matmul_param_inputs.back() || weights.rank().is_dynamic() || weights.size() == 0 || weights[0].is_dynamic() ||
+            weights[0].get_length() == 0) {
             return std::nullopt;
         }
         return ExpertLayer{static_cast<size_t>(weights[0].get_length()),
