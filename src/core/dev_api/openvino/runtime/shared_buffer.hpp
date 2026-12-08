@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <optional>
+#include <span>
 #include <type_traits>
+#include <utility>
 
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/util/math_util.hpp"
@@ -26,72 +30,85 @@ public:
         return m_descriptor;
     }
 
+    const util::MemoryProperties& get_properties() const noexcept override {
+        return m_properties;
+    }
+
+    std::optional<uint64_t> get_id() const noexcept override {
+        return m_id;
+    }
+
     virtual ~SharedBufferBase() {
         m_aligned_buffer = nullptr;
         m_byte_size = 0;
     }
 
-    virtual void hint_evict() noexcept override {
-        if constexpr (std::is_same_v<std::shared_ptr<ov::MappedMemory>, T>) {
+    void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
+        if constexpr (is_buffer_ptr_v<T>) {
             if (m_shared_object) {
-                m_shared_object->hint_evict(get_offset(), m_byte_size);
-            }
-        } else if constexpr (std::is_same_v<std::shared_ptr<ov::AlignedBuffer>, T>) {
-            if (m_shared_object) {
-                invoke_evict(*m_shared_object, get_offset(), m_byte_size);
-            }
-        } else {
-        }
-    }
-
-    util::PrefetchToken hint_prefetch_async() const noexcept override {
-        return hint_prefetch_async(get_offset(), m_byte_size);
-    }
-
-protected:
-    template <typename U>
-    struct is_aligned_buffer_ptr : std::false_type {};
-    template <typename U>
-    struct is_aligned_buffer_ptr<std::shared_ptr<U>> : std::is_base_of<ov::AlignedBuffer, U> {};
-    template <typename U>
-    static constexpr bool is_aligned_buffer_ptr_v = is_aligned_buffer_ptr<U>::value;
-
-    virtual void hint_evict(size_t offset, size_t size) noexcept override {
-        if constexpr (std::is_same_v<std::shared_ptr<ov::MappedMemory>, T>) {
-            if (m_shared_object) {
-                m_shared_object->hint_evict(offset, size);
-            }
-        } else if constexpr (is_aligned_buffer_ptr_v<T>) {
-            if (m_shared_object) {
-                invoke_evict(*m_shared_object, offset, size);
+                const auto& [region_offset, region_size] = source_region(offset, size);
+                m_shared_object->hint_evict(region_offset, region_size);
             }
         }
     }
 
-    // The offset is relative to the root source buffer, so it is forwarded to the parents unchanged.
-    util::PrefetchToken hint_prefetch_async(size_t offset, size_t size) const noexcept override {
-        if constexpr (std::is_same_v<std::shared_ptr<ov::MappedMemory>, T>) {
+    util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
+        if constexpr (is_buffer_ptr_v<T>) {
             if (m_shared_object) {
-                return m_shared_object->hint_prefetch_async(offset, size);
-            }
-        } else if constexpr (is_aligned_buffer_ptr_v<T>) {
-            if (m_shared_object) {
-                return invoke_hint_prefetch_async(*m_shared_object, offset, size);
+                const auto& [region_offset, region_size] = source_region(offset, size);
+                return m_shared_object->hint_prefetch(region_offset, region_size);
             }
         }
         return {};
     }
 
-    void hint_prefetch() const override {
-        if constexpr (is_aligned_buffer_ptr_v<T>) {
-            if (this->m_shared_object) {
-                AlignedBuffer::invoke_hint_prefetch(*this->m_shared_object);
+protected:
+    // Shared object implementing the common util::IBuffer interface (MappedMemory, AlignedBuffer, ...).
+    template <typename U>
+    struct is_buffer_ptr : std::false_type {};
+    template <typename U>
+    struct is_buffer_ptr<std::shared_ptr<U>> : std::is_base_of<util::IBuffer, U> {};
+    template <typename U>
+    static constexpr bool is_buffer_ptr_v = is_buffer_ptr<U>::value;
+
+    // Source ID when not given by a descriptor.
+    static std::optional<uint64_t> source_id(const T& object) noexcept {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (object) {
+                return object->get_id();
             }
         }
+        return std::nullopt;
+    }
+
+    // Region of this buffer clamped to its bounds, as {offset, size} in the shared object.
+    std::pair<size_t, size_t> source_region(size_t offset, size_t size) const noexcept {
+        const auto first = std::min(offset, m_byte_size);
+        return {source_offset(m_shared_object, m_aligned_buffer) + first, std::min(size, m_byte_size - first)};
+    }
+
+    // Offset of data in the shared object.
+    static size_t source_offset(const T& object, const std::byte* data) noexcept {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (object && data >= object->data()) {
+                return static_cast<size_t>(data - object->data());
+            }
+        }
+        return 0;
+    }
+
+    // Offset of data in the allocation identified by the ID of the shared object.
+    static size_t allocation_offset(const T& object, const std::byte* data) noexcept {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (object && data >= object->data() && data <= object->data() + object->size()) {
+                return object->get_properties().offset + static_cast<size_t>(data - object->data());
+            }
+        }
+        return 0;
     }
 
     // protected to not create SharedBufferBase directly
-    SharedBufferBase(char* data,
+    SharedBufferBase(std::byte* data,
                      size_t size,
                      const T& shared_object,
                      const std::shared_ptr<IBufferDescriptor>& descriptor)
@@ -101,7 +118,7 @@ protected:
               if (descriptor) {
                   uintptr_t offset{};
                   if (m_source_buffer) {
-                      const auto src_start = reinterpret_cast<uintptr_t>(m_source_buffer->get_ptr());
+                      const auto src_start = reinterpret_cast<uintptr_t>(m_source_buffer->data());
                       const auto src_end = src_start + static_cast<uintptr_t>(m_source_buffer->size());
                       const auto current = reinterpret_cast<uintptr_t>(data);
                       const auto data_in_src_range = (current >= src_start) &&
@@ -114,25 +131,21 @@ protected:
               } else {
                   return std::shared_ptr<IBufferDescriptor>{};
               }
-          }()} {
+          }()},
+          m_properties{m_descriptor ? m_descriptor->get_offset() : allocation_offset(shared_object, data)},
+          m_id{descriptor ? std::optional<uint64_t>{descriptor->get_id()} : std::nullopt} {
         m_aligned_buffer = data;
         m_byte_size = size;
     }
 
-    SharedBufferBase(char* data, size_t size, const T& shared_object)
+    SharedBufferBase(std::byte* data, size_t size, const T& shared_object)
         : m_shared_object{shared_object},
           m_source_buffer{},
-          m_descriptor{} {
+          m_descriptor{},
+          m_properties{allocation_offset(shared_object, data)},
+          m_id{source_id(shared_object)} {
         m_aligned_buffer = data;
         m_byte_size = size;
-    }
-
-    size_t get_offset() const {
-        if (m_source_buffer) {
-            return reinterpret_cast<uintptr_t>(m_aligned_buffer) -
-                   reinterpret_cast<uintptr_t>(m_source_buffer->get_ptr());
-        }
-        return 0;
     }
 
     // Owns the underlying data and keeps it alive for the lifetime of this buffer
@@ -142,6 +155,8 @@ protected:
     // may or may not reference the same data as m_shared_object
     std::shared_ptr<ov::AlignedBuffer> m_source_buffer;
     std::shared_ptr<IBufferDescriptor> m_descriptor;
+    util::MemoryProperties m_properties;
+    std::optional<uint64_t> m_id;
 };
 
 template <typename T>
@@ -149,29 +164,36 @@ class SharedBuffer : public SharedBufferBase<T> {
     static std::shared_ptr<IBufferDescriptor> get_or_make_descriptor(const T& shared_object) {
         if constexpr (std::is_same_v<T, std::shared_ptr<ov::MappedMemory>>) {
             return detail::create_mmap_descriptor(shared_object);
-        } else if constexpr (SharedBufferBase<T>::template is_aligned_buffer_ptr_v<T>) {
-            return shared_object ? shared_object->get_descriptor() : nullptr;
+        } else if constexpr (SharedBufferBase<T>::template is_buffer_ptr_v<T>) {
+            if (auto mapped = std::dynamic_pointer_cast<ov::MappedMemory>(shared_object)) {
+                return detail::create_mmap_descriptor(mapped);
+            } else if (auto aligned = std::dynamic_pointer_cast<ov::AlignedBuffer>(shared_object)) {
+                return aligned->get_descriptor();
+            } else {
+                return nullptr;
+            }
         } else {
             return nullptr;
         }
     }
 
 public:
-    SharedBuffer(char* data, size_t size, const T& shared_object, const std::shared_ptr<IBufferDescriptor>& descriptor)
-        : SharedBufferBase<T>(data, size, shared_object, descriptor) {}
-
-    SharedBuffer(char* data, size_t size, const T& shared_object)
-        : SharedBuffer(data, size, shared_object, get_or_make_descriptor(shared_object)) {}
-
-    // std::byte* overloads so callers holding an IBuffer::data()-style pointer don't need to cast.
     SharedBuffer(std::byte* data,
                  size_t size,
                  const T& shared_object,
                  const std::shared_ptr<IBufferDescriptor>& descriptor)
-        : SharedBuffer(reinterpret_cast<char*>(data), size, shared_object, descriptor) {}
+        : SharedBufferBase<T>(data, size, shared_object, descriptor) {}
 
     SharedBuffer(std::byte* data, size_t size, const T& shared_object)
-        : SharedBuffer(reinterpret_cast<char*>(data), size, shared_object) {}
+        : SharedBuffer(data, size, shared_object, get_or_make_descriptor(shared_object)) {
+        this->m_id = SharedBufferBase<T>::source_id(shared_object);
+    }
+
+    SharedBuffer(char* data, size_t size, const T& shared_object, const std::shared_ptr<IBufferDescriptor>& descriptor)
+        : SharedBuffer(reinterpret_cast<std::byte*>(data), size, shared_object, descriptor) {}
+
+    SharedBuffer(char* data, size_t size, const T& shared_object)
+        : SharedBuffer(reinterpret_cast<std::byte*>(data), size, shared_object) {}
 };
 
 /// \brief SharedStreamBuffer class to store pointer to pre-allocated buffer and provide streambuf interface.
