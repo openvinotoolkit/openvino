@@ -663,10 +663,7 @@ bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
-bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors) {
-    if (!enabled || !optimize_v_tensors) {
-        return false;
-    }
+bool ReplaceHFAHostMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
     std::shared_ptr<ov::op::v0::Parameter> row;
     for (const auto& param : model->get_parameters()) {
         if (param->output(0).get_names().count("attention_mask") || param->get_friendly_name() == "attention_mask") {

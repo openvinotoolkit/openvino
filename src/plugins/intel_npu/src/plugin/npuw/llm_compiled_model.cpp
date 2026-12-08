@@ -1209,7 +1209,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         if (prefill_config_addition) {
             read_host_mask(prefill_config_addition->as<ov::AnyMap>());
         }
-        prefill_host_mask = ov::npuw::replace_hfa_host_mask(prefill_model, host_mask, optimize_v_tensors);
+        if (host_mask && optimize_v_tensors) {
+            prefill_host_mask = ov::npuw::ReplaceHFAHostMask().run_on_model(prefill_model);
+        }
     }
 
     if (optimize_v_tensors) {

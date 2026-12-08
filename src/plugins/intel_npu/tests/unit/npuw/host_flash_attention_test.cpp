@@ -2356,6 +2356,13 @@ TEST_F(HFAHostMaskBindingTest, OptionOffIgnoresUnrelatedHostMaskAlias) {
     compare(request, m_off_request, 2 * chunk_size + 3);
 }
 
+TEST_F(HFAHostMaskBindingTest, OptimizeVTensorsOffKeepsGraphMask) {
+    auto model = compile_llm(true, {{"NPUW_LLM_OPTIMIZE_V_TENSORS", "NO"}});
+    const auto host_name = ov::npuw::hfa_host_mask_input_name(ov::element::f32, chunk_size);
+    ASSERT_TRUE(ov::npuw::util::find_port_by_name(m_on->prefill()->inputs(), host_name).has_value());
+    EXPECT_FALSE(ov::npuw::util::find_port_by_name(model->prefill()->inputs(), host_name).has_value());
+}
+
 TEST_F(HFAHostMaskBindingTest, BindingSecondConversationAfterResetMatchesOff) {
     ASSERT_NO_FATAL_FAILURE(compare(2 * chunk_size + 3));
     reset();
@@ -2805,8 +2812,7 @@ std::shared_ptr<ov::op::v13::ScaledDotProductAttention> make_detected_host_pass_
 }
 
 void expect_host_mask_rejected(const std::shared_ptr<ov::Model>& model,
-                               const std::shared_ptr<ov::op::v13::ScaledDotProductAttention>& sdpa,
-                               bool optimize_v_tensors = true) {
+                               const std::shared_ptr<ov::op::v13::ScaledDotProductAttention>& sdpa) {
     const auto reference = model->clone();
     const auto parameters = model->get_parameters();
     const auto original = sdpa->input_values();
@@ -2814,7 +2820,7 @@ void expect_host_mask_rejected(const std::shared_ptr<ov::Model>& model,
     const auto annotation = sdpa->get_rt_info().find(ov::npuw::NPUW_SDPA_MASK_RT_KEY);
     const bool annotated = annotation != sdpa->get_rt_info().end();
     const auto encoded = annotated ? annotation->second.as<int64_t>() : 0;
-    EXPECT_FALSE(ov::npuw::replace_hfa_host_mask(model, true, optimize_v_tensors));
+    EXPECT_FALSE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
     EXPECT_EQ(model->get_parameters(), parameters);
     EXPECT_EQ(sdpa->input_values(), original);
     EXPECT_EQ(sdpa->get_causal(), causal);
@@ -2896,7 +2902,7 @@ void expect_catalogue_mask_replaced(catalogue::Family family,
     EXPECT_EQ(sdpa->input_value(3).get_shape(),
               (ov::Shape{1, 1, layout == catalogue::Layout::QuerySuffix ? 1u : 8u, 24}));
     const auto reference = host_mask_reference(model);
-    EXPECT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+    EXPECT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
     expect_host_mask_graph(model, reference);
     EXPECT_TRUE(ov::npuw::has_hfa_host_mask(model));
     EXPECT_FALSE(sdpa->get_causal());
@@ -2912,7 +2918,7 @@ TEST(HFAHostMaskTest, PassRejectsSixInputSDPAWithSinks) {
     using namespace ov;
     std::shared_ptr<Model> model;
     auto original = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     auto inputs = original->input_values();
     inputs.push_back(op::v0::Constant::create(element::f32, Shape{}, {0.5f}));
     inputs.push_back(op::v0::Constant::create(element::f32, Shape{1, 1, 1, 1}, {0.25f}));
@@ -2922,24 +2928,6 @@ TEST(HFAHostMaskTest, PassRejectsSixInputSDPAWithSinks) {
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
     ASSERT_EQ(sinks->get_input_size(), 6u);
     expect_host_mask_rejected(model, sinks);
-}
-
-TEST(HFAHostMaskTest, PassOptimizeVTensorsDisabledLeavesModelUnchanged) {
-    for (auto family : {catalogue::Family::F1,
-                        catalogue::Family::F2,
-                        catalogue::Family::F3,
-                        catalogue::Family::F4a,
-                        catalogue::Family::F4b,
-                        catalogue::Family::F5}) {
-        SCOPED_TRACE(static_cast<int>(family));
-        std::shared_ptr<ov::Model> model;
-        const auto annotation = family == catalogue::Family::F2 ? 25 : ov::npuw::NPUW_SDPA_MASK_CAUSAL;
-        auto sdpa = make_host_pass_model(model, annotation, family);
-        ASSERT_TRUE(ov::npuw::replace_hfa_host_mask(model->clone(), true));
-        const auto nodes = model->get_ordered_ops();
-        expect_host_mask_rejected(model, sdpa, false);
-        EXPECT_EQ(model->get_ordered_ops(), nodes);
-    }
 }
 
 TEST(HFAHostMaskTest, PassRejectsInvalidMaskGeometryWithoutChangingModel) {
@@ -2992,7 +2980,7 @@ TEST(HFAHostMaskTest, PassSharesParametersByDtypeAndShapeAndReusesThem) {
     second->get_rt_info() = first->get_rt_info();
     model->add_results({std::make_shared<op::v0::Result>(second)});
     const auto reference = host_mask_reference(model);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     expect_host_mask_graph(model, reference);
     EXPECT_EQ(first->input_value(3).get_shape(), (Shape{1, 1, 8, 24}));
     EXPECT_EQ(second->input_value(3).get_shape(), (Shape{1, 1, 1, 24}));
@@ -3002,7 +2990,7 @@ TEST(HFAHostMaskTest, PassSharesParametersByDtypeAndShapeAndReusesThem) {
     const auto second_parameter = second->input_value(3);
     first->input(3).replace_source_output(original_mask);
     second->input(3).replace_source_output(suffix);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     EXPECT_EQ(model->get_parameters(), parameters);
     EXPECT_EQ(first->input_value(3), first_parameter);
     EXPECT_EQ(second->input_value(3), second_parameter);
@@ -3030,7 +3018,7 @@ TEST(HFAHostMaskTest, SlicedQueryFinalTileLengthMatchesTokenChunkLength) {
     model->validate_nodes_and_infer_types();
     npuw::PropagateSliceUp().run_on_model(model);
     const auto reference = host_mask_reference(model);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     expect_host_mask_graph(model, reference);
     npuw::util::OptimizeValueTensors(true).run_on_model(model);
     ASSERT_TRUE(npuw::util::find_sdpa_pattern_nodes(model).is_valid());
@@ -3105,7 +3093,7 @@ TEST(HFAHostMaskTest, CatalogueReplacementMatchesCompleteReferenceGraph) {
             params.push_back(ov::test::utils::make_param(element::i64, Shape{1, 8}, "position_ids"));
         params.push_back(mask);
         auto reference = std::make_shared<Model>(OutputVector{sdpa}, params);
-        ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
         auto comparator = FunctionsComparator::with_default();
         comparator.enable(FunctionsComparator::CONST_VALUES)
             .enable(FunctionsComparator::ATTRIBUTES)
@@ -3132,20 +3120,11 @@ TEST(HFAHostMaskTest, RegularMaskedTileFromHistory) {
     }
 }
 
-TEST(HFAHostMaskTest, PassOffLeavesOriginalProducer) {
-    std::shared_ptr<ov::Model> model;
-    auto sdpa = make_host_pass_model(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
-    auto original = sdpa->input_value(3);
-    EXPECT_FALSE(ov::npuw::replace_hfa_host_mask(model, false));
-    EXPECT_EQ(sdpa->input_value(3), original);
-    EXPECT_FALSE(ov::npuw::has_hfa_host_mask(model));
-}
-
 TEST(HFAHostMaskTest, PassOnReplacesCausalAndCloneKeepsAnnotation) {
     std::shared_ptr<ov::Model> original;
     make_host_pass_model(original, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
     auto model = original->clone();
-    EXPECT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+    EXPECT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
     EXPECT_TRUE(ov::npuw::has_hfa_host_mask(model));
     for (const auto& node : model->get_ops()) {
         EXPECT_NE(node->get_friendly_name(), "old_full_mask");
@@ -3207,7 +3186,7 @@ TEST(HFAHostMaskTest, CatalogueF1CompressedFp16ConstantsAreReplaced) {
     }
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
     const auto reference = host_mask_reference(model);
-    EXPECT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    EXPECT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     expect_host_mask_graph(model, reference);
     EXPECT_TRUE(npuw::has_hfa_host_mask(model));
     EXPECT_TRUE(sdpa->get_rt_info().at(npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
@@ -3229,7 +3208,7 @@ TEST(HFAHostMaskTest, CatalogueF1SameWidthFiniteConvertKeepsGraphMask) {
                                      catalogue::Layout::Direct,
                                      false,
                                      &cone);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     ASSERT_NE(cone.select, nullptr);
     auto hidden = as_type_ptr<op::v0::Constant>(cone.select->get_input_node_shared_ptr(2));
     ASSERT_NE(hidden, nullptr);
@@ -3286,9 +3265,7 @@ TEST(HFAHostMaskTest, PropagatedQuerySuffixPreservesMaskEligibility) {
         ASSERT_TRUE(sliced->get_rt_info().count(npuw::NPUW_SDPA_MASK_RT_KEY));
         EXPECT_EQ(sliced->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), kind);
         const auto mask = sliced->input_value(3);
-        EXPECT_FALSE(npuw::replace_hfa_host_mask(model, false));
-        EXPECT_EQ(sliced->input_value(3), mask);
-        EXPECT_EQ(npuw::replace_hfa_host_mask(model, true), kind != 8);
+        EXPECT_EQ(npuw::ReplaceHFAHostMask().run_on_model(model), kind != 8);
         EXPECT_EQ(npuw::has_hfa_host_mask(model), kind != 8);
         if (kind == 8) {
             EXPECT_EQ(sliced->input_value(3), mask);
@@ -3301,7 +3278,7 @@ TEST(HFAHostMaskTest, HostMaskParameterSurvivesQuerySlicePropagation) {
     std::shared_ptr<Model> model;
     auto sdpa = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL);
     auto reference = host_mask_reference(model);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     const auto mask = sdpa->input_value(3);
     for (const auto& graph : {model, reference}) {
         const auto result = graph->get_results().front();
@@ -3336,7 +3313,7 @@ TEST(HFAHostMaskTest, DetectedF1NestedMatrixGatherKeepsGraphMask) {
                                          catalogue::Layout::Gemma3n,
                                          false,
                                          &cone);
-        ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
         auto row_add = as_type_ptr<op::v1::Add>(cone.rows.get_node_shared_ptr()
                                                     ->get_input_node_shared_ptr(0)
                                                     ->get_input_node_shared_ptr(0)
@@ -3374,7 +3351,7 @@ TEST(HFAHostMaskTest, DetectedMatchingF1WithCausalAttributeKeepsGraphMask) {
     using namespace ov;
     std::shared_ptr<Model> model;
     auto sdpa = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     sdpa->set_causal(true);
     sdpa->get_rt_info().erase(npuw::NPUW_SDPA_MASK_RT_KEY);
     npuw::DetectAttentionMask().run_on_model(model);
@@ -3393,7 +3370,7 @@ TEST(HFAHostMaskTest, CatalogueF1NoncanonicalRangeStartAndStepKeepGraphMask) {
                                          catalogue::Layout::Gemma3n,
                                          false,
                                          &cone);
-        ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
         auto row_add = cone.rows.get_node_shared_ptr()
                            ->get_input_node_shared_ptr(0)
                            ->get_input_node_shared_ptr(0)
@@ -3419,7 +3396,7 @@ TEST(HFAHostMaskTest, CatalogueF1SwappedRowColumnComparisonKeepsGraphMask) {
                                      catalogue::Layout::Direct,
                                      false,
                                      &cone);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     auto compare =
         as_type_ptr<op::v1::LessEqual>(cone.predicates->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1));
     ASSERT_NE(compare, nullptr);
@@ -3439,7 +3416,7 @@ TEST(HFAHostMaskTest, CatalogueF1NumpyBroadcastKeepsGraphMask) {
                                      catalogue::Layout::Direct,
                                      false,
                                      &cone);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     auto broadcast = as_type_ptr<op::v3::Broadcast>(cone.select->get_input_node_shared_ptr(0));
     ASSERT_NE(broadcast, nullptr);
     cone.select->input(0).replace_source_output(std::make_shared<op::v3::Broadcast>(broadcast->input_value(0),
@@ -3459,7 +3436,7 @@ TEST(HFAHostMaskTest, CatalogueF1PaddingGatherAxisOneKeepsGraphMask) {
                                      catalogue::Layout::Direct,
                                      false,
                                      &cone);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     auto gather = as_type_ptr<op::v8::Gather>(
         cone.predicates->get_input_node_shared_ptr(1)->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0));
     ASSERT_NE(gather, nullptr);
@@ -3477,7 +3454,7 @@ TEST(HFAHostMaskTest, CatalogueF1NaNAndPositiveInfinityKeepGraphMask) {
     for (float masked : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
         std::shared_ptr<Model> model;
         auto sdpa = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL);
-        ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
         sdpa->get_input_node_shared_ptr(3)->input(2).replace_source_output(
             op::v0::Constant::create(element::f32, Shape{}, {masked}));
         ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
@@ -3498,7 +3475,7 @@ TEST(HFAHostMaskTest, DetectedCatalogueF1F16IsReplaced) {
     sdpa->get_rt_info().erase(npuw::NPUW_SDPA_MASK_RT_KEY);
     npuw::DetectAttentionMask().run_on_model(model);
     ASSERT_EQ(sdpa->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), npuw::NPUW_SDPA_MASK_CAUSAL);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     EXPECT_EQ(sdpa->input_value(3).get_element_type(), element::f16);
     EXPECT_EQ(sdpa->input_value(3).get_shape(), (Shape{1, 1, 8, 24}));
 }
@@ -3508,7 +3485,7 @@ TEST(HFAHostMaskTest, CatalogueF2RankThreePositionIdsKeepGraphMask) {
     std::shared_ptr<Model> model;
     catalogue::Mask cone;
     auto sdpa = make_host_pass_model(model, 25, catalogue::Family::F2, catalogue::Layout::Direct, false, &cone);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     auto positions = model->get_parameters().back();
     positions->set_partial_shape({1, 1, 8});
     positions->validate_and_infer_types();
@@ -3524,7 +3501,7 @@ TEST(HFAHostMaskTest, CatalogueF5NegativeInfinityArithmeticKeepsGraphMask) {
     for (bool causal_infinity : {false, true}) {
         std::shared_ptr<Model> model;
         auto sdpa = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL, catalogue::Family::F5);
-        ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
         auto sum = sdpa->get_input_node_shared_ptr(3)->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
         ASSERT_TRUE(is_type<op::v1::Add>(sum));
         auto padding = as_type_ptr<op::v1::Multiply>(sum->get_input_node_shared_ptr(1));
@@ -3547,7 +3524,7 @@ TEST(HFAHostMaskTest, CatalogueF5OverflowConvertKeepsGraphMask) {
     using namespace ov;
     std::shared_ptr<Model> model;
     auto sdpa = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL, catalogue::Family::F5);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
     auto sum = sdpa->get_input_node_shared_ptr(3)->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
     ASSERT_TRUE(is_type<op::v1::Add>(sum));
     auto padding = as_type_ptr<op::v1::Multiply>(sum->get_input_node_shared_ptr(1));
@@ -3671,7 +3648,7 @@ TEST(HFAHostMaskTest, DetectedWindowWithUnrelatedGreaterCutoffKeepsGraphMask) {
         auto sdpa = make_host_pass_model(model, window, catalogue::Family::F2, catalogue::Layout::Phi4, false, &cone);
         detect_catalogue_window(model, sdpa, cone);
         ASSERT_EQ(sdpa->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), window);
-        EXPECT_EQ(npuw::replace_hfa_host_mask(model->clone(), true), window >= 25);
+        EXPECT_EQ(npuw::ReplaceHFAHostMask().run_on_model(model->clone()), window >= 25);
         auto cutoff = std::make_shared<op::v1::Greater>(cone.columns, catalogue::scalar(5));
         cone.predicates->input(0).replace_source_output(
             std::make_shared<op::v13::BitwiseAnd>(cone.predicates->input_value(0), cutoff));
@@ -3715,7 +3692,7 @@ TEST(HFAHostMaskTest, CatalogueWindowRequiresBothSameWindowBoundsAndExactOr) {
         std::shared_ptr<Model> model;
         catalogue::Mask cone;
         auto sdpa = make_host_pass_model(model, 25, catalogue::Family::F2, catalogue::Layout::Phi4, false, &cone);
-        ASSERT_TRUE(npuw::replace_hfa_host_mask(model->clone(), true));
+        ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model->clone()));
         if (kind == 0) {
             cone.position_bound->input(1).replace_source_output(
                 std::make_shared<op::v1::Add>(cone.rows, catalogue::scalar(-25)));
@@ -3765,7 +3742,7 @@ TEST(HFAHostMaskTest, PassReplacesWindowsCoveringContext) {
         if (window < 25) {
             expect_host_mask_rejected(model, sdpa);
         } else {
-            EXPECT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+            EXPECT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
         }
     }
 }
@@ -3821,7 +3798,7 @@ TEST(HFAHostMaskTest, PassSharesRowAcrossCausalLayersAndRejectsBooleanMask) {
     model->add_results({std::make_shared<ov::op::v0::Result>(second)});
     const auto reference = host_mask_reference(model);
     const auto row = model->get_parameters()[3];
-    ASSERT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
     expect_host_mask_graph(model, reference);
     EXPECT_EQ(first->input_value(3), second->input_value(3));
     auto bool_mask = std::make_shared<ov::op::v0::Convert>(row, ov::element::boolean);
@@ -3829,7 +3806,7 @@ TEST(HFAHostMaskTest, PassSharesRowAcrossCausalLayersAndRejectsBooleanMask) {
     first->get_rt_info().erase(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY);
     second->input(3).replace_source_output(graph_mask);
     second->get_rt_info().erase(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY);
-    EXPECT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+    EXPECT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
     EXPECT_EQ(first->get_input_node_shared_ptr(3), bool_mask);
     EXPECT_EQ(first->get_rt_info().count(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
     EXPECT_EQ(model->get_parameters().size(), 5u);
@@ -3858,7 +3835,7 @@ TEST(HFAHostMaskTest, PassSharesRowAcrossMixedF1F2Layers) {
     }
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
     const auto rejected_mask = layers.back()->input_value(3);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     for (size_t idx = 0; idx < 3; ++idx) {
         EXPECT_TRUE(layers[idx]->get_rt_info().at(npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
         EXPECT_EQ(layers[idx]->input_value(3), first->input_value(3));
@@ -3885,7 +3862,7 @@ TEST(HFAHostMaskTest, PassUsesSeparateParametersForTwoMaskDtypes) {
     second->get_rt_info() = first->get_rt_info();
     model->add_results({std::make_shared<op::v0::Result>(second)});
     const auto reference = host_mask_reference(model);
-    ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    ASSERT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
     expect_host_mask_graph(model, reference);
     EXPECT_NE(first->input_value(3), second->input_value(3));
     EXPECT_EQ(first->input_value(3).get_element_type(), element::f32);
@@ -3969,7 +3946,7 @@ TEST(HFAHostMaskTest, DetectedCausalMaskAllowsShapeOnlyInputs) {
         ov::npuw::DetectAttentionMask().run_on_model(model);
         ASSERT_EQ(sdpa->get_rt_info().at(ov::npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(),
                   ov::npuw::NPUW_SDPA_MASK_CAUSAL);
-        EXPECT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+        EXPECT_TRUE(ov::npuw::ReplaceHFAHostMask().run_on_model(model));
         EXPECT_TRUE(ov::npuw::has_hfa_host_mask(model));
     }
 }
@@ -3981,7 +3958,7 @@ TEST(HFAHostMaskTest, StandardCausalBooleanPaddingIsReplaced) {
     sdpa->get_rt_info().erase(npuw::NPUW_SDPA_MASK_RT_KEY);
     npuw::DetectAttentionMask().run_on_model(model);
     ASSERT_EQ(sdpa->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), npuw::NPUW_SDPA_MASK_CAUSAL);
-    EXPECT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    EXPECT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
 }
 
 TEST(HFAHostMaskTest, PassRejectsOrXorEvenWithoutExtraParameters) {
@@ -4141,7 +4118,7 @@ TEST(HFAHostMaskTest, PassAllowsSelectMaskValueSet) {
         auto sdpa = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL);
         sdpa->get_input_node_shared_ptr(3)->input(2).replace_source_output(
             op::v0::Constant::create(element::f32, Shape{}, {masked}));
-        EXPECT_TRUE(npuw::replace_hfa_host_mask(model, true));
+        EXPECT_TRUE(npuw::ReplaceHFAHostMask().run_on_model(model));
         EXPECT_TRUE(npuw::has_hfa_host_mask(model));
     }
 }

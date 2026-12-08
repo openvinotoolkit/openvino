@@ -13,6 +13,7 @@
 #include "openvino/core/node_output.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/pass/pass.hpp"
 
 namespace ov::npuw {
 
@@ -30,7 +31,14 @@ inline std::string hfa_host_mask_input_name(const ov::element::Type& dtype, size
 // F2 with W > C is accepted as causal, as in the existing NPUW path. Unknown forms reject.
 // The replacement Parameter must be bound to HostMaskTensor and consumed by HFA.
 // Host fill writes -65504 for hidden columns.
-bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors = true);
+// Run only with NPUW_ATTN_HFA_HOST_MASK and NPUW_LLM_OPTIMIZE_V_TENSORS on.
+// Returns true when at least one mask is replaced.
+class ReplaceHFAHostMask : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("ov::npuw::ReplaceHFAHostMask");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+};
+
 bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model);
 
 }  // namespace ov::npuw
