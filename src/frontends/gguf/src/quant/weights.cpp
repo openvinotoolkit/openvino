@@ -255,16 +255,16 @@ std::shared_ptr<ov::Node> make_mxfp4(const WeightTensors& tensors) {
 
     // Keep the leading (expert) dims: [.., rows, groups, group_size]. For 3D expert tensors this gives the rank-4
     // decompression block that the CPU plugin folds into GatherMatmulCompressed (weights stay f4e2m1/e8m0).
-    std::vector<int64_t> w_grp_dims(orig_shape.begin(), orig_shape.end() - 1);
-    w_grp_dims.push_back((int64_t)num_groups);
-    w_grp_dims.push_back((int64_t)group_size);
+    ov::Shape w_grp_dims(orig_shape.begin(), orig_shape.end() - 1);
+    w_grp_dims.push_back(num_groups);
+    w_grp_dims.push_back(group_size);
     ov::Shape s_dims(orig_shape.begin(), orig_shape.end() - 1);
     s_dims.push_back(num_groups);
     s_dims.push_back(1);
     auto w_node = std::make_shared<ov::op::v0::Constant>(weight);
     auto w_grp = std::make_shared<ov::op::v1::Reshape>(
         w_node,
-        ov::op::v0::Constant::create(ov::element::i64, {w_grp_dims.size()}, w_grp_dims),
+        std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{w_grp_dims.size()}, w_grp_dims),
         false);
     auto w_f16 = std::make_shared<ov::op::v0::Convert>(w_grp, ov::element::f16);
 
