@@ -3,6 +3,7 @@
 //
 
 #include "test_utils.h"
+#include "common_test_utils/common_utils.hpp"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/graph/serialization/string_serializer.hpp"
 
@@ -19,6 +20,8 @@
 #include "openvino/op/subtract.hpp"
 #include "ov_ops/moe_compressed.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <variant>
 #include <vector>
 
@@ -553,22 +556,40 @@ private:
     bool m_had_prev = false;
 };
 
-TEST(execution_config, mixed_swiglu_environment_source_rejected) {
-    ScopedEnvVar env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", "1");
-    try {
-        ExecutionConfig::validate_experimental_swiglu_environment();
-        FAIL() << "Expected an unsupported environment source to be rejected";
-    } catch (const ov::Exception& error) {
-        EXPECT_NE(std::string(error.what()).find("unset OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU"), std::string::npos);
+TEST(execution_config, mixed_swiglu_environment_does_not_override_property) {
+    auto& engine = get_test_engine();
+    for (const char* value : {"0", "false", "off", "no", "1", "true", "on", "yes", "invalid"}) {
+        SCOPED_TRACE(value);
+        ScopedEnvVar env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", value);
+        for (bool enabled : {false, true}) {
+            ExecutionConfig config;
+            config.set_user_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+            config.finalize(engine);
+            EXPECT_EQ(config.get_enable_experimental_mixed_swiglu(), enabled);
+        }
     }
 }
 
-TEST(execution_config, mixed_swiglu_false_environment_values_are_accepted) {
-    for (const char* value : {"0", "false", "off"}) {
-        SCOPED_TRACE(value);
-        ScopedEnvVar env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", value);
-        EXPECT_NO_THROW(ExecutionConfig::validate_experimental_swiglu_environment());
+TEST(execution_config, mixed_swiglu_config_file_does_not_override_property) {
+    struct TestConfig : ExecutionConfig {
+        using ExecutionConfig::apply_config_options;
+    };
+    const auto path = ov::test::utils::generateTestFilePrefix() + "_swiglu_config.json";
+    struct FileCleanup {
+        std::string path;
+        ~FileCleanup() { std::filesystem::remove(path); }
+    } cleanup{path};
+    {
+        std::ofstream file(path);
+        ASSERT_TRUE(file.is_open());
+        file << R"({"GPU": {"GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU": "true", "GPU_USE_ONEDNN": "false"}})";
+        ASSERT_TRUE(file.good());
     }
+    TestConfig config;
+    config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(false), ov::intel_gpu::use_onednn(true));
+    config.apply_config_options("GPU", path);
+    EXPECT_FALSE(config.get_enable_experimental_mixed_swiglu());
+    EXPECT_FALSE(config.get_use_onednn());
 }
 
 #ifdef ENABLE_DEBUG_CAPS

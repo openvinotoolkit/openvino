@@ -367,7 +367,6 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
-    ExecutionConfig::validate_experimental_swiglu_environment();
 
     auto transformed_model = clone_and_transform_model(model, config, context);
 
@@ -400,7 +399,6 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
-    ExecutionConfig::validate_experimental_swiglu_environment();
 
     auto transformed_model = clone_and_transform_model(model, config, context_impl);
 
@@ -569,10 +567,6 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
-    ExecutionConfig::validate_experimental_swiglu_environment();
-#ifdef ENABLE_DEBUG_CAPS
-    config.validate_experimental_swiglu_debug_config(context_impl->get_device_name());
-#endif
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();
 

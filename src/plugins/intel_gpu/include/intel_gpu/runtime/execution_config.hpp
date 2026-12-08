@@ -35,15 +35,12 @@ struct ExecutionConfig : public ov::PluginConfig {
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();
-    static void validate_experimental_swiglu_environment();
-#ifdef ENABLE_DEBUG_CAPS
-    void validate_experimental_swiglu_debug_config(std::string_view device_name) const;
-#endif
 
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
     bool visit_attributes(ov::AttributeVisitor& visitor);
 
 protected:
+    void filter_external_options(ov::AnyMap& options) const override;
     void finalize_impl(const IRemoteContext* context) override;
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
     void apply_rt_info(const IRemoteContext* context, const ov::RTMap& rt_info, bool is_llm, bool is_paged_attention_model, bool has_lora);

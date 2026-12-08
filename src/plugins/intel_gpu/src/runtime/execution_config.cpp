@@ -17,6 +17,7 @@
 #include "intel_gpu/runtime/stream.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/log_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
@@ -37,7 +38,6 @@
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
-#include "openvino/util/env_util.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "ov_ops/rms.hpp"
 #include "transformations/utils/utils.hpp"
@@ -218,23 +218,13 @@ void ExecutionConfig::finalize(cldnn::engine& engine) {
     PluginConfig::finalize(ctx.get(), nullptr);
 }
 
-void ExecutionConfig::validate_experimental_swiglu_environment() {
+void ExecutionConfig::filter_external_options(ov::AnyMap& options) const {
     const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
-    const auto env_name = std::string("OV_") + option.name();
-    if (ov::util::getenv_bool(env_name.c_str())) {
-        OPENVINO_THROW(option.name(), " cannot be enabled via environment; unset ", env_name, " and use the per-model property instead");
+    if (options.erase(option.name()) != 0) {
+        ov::util::log_message(std::string("Ignoring external configuration for ") + option.name() +
+                              "; use the per-model property instead");
     }
 }
-
-#ifdef ENABLE_DEBUG_CAPS
-void ExecutionConfig::validate_experimental_swiglu_debug_config(std::string_view device_name) const {
-    const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
-    const auto debug_options = read_config_file(get_debug_config(), device_name);
-    if (debug_options.count(option.name()) != 0) {
-        OPENVINO_THROW(option.name(), " cannot be set via a GPU debug configuration file; use the per-model property instead");
-    }
-}
-#endif
 
 void ExecutionConfig::apply_weightless_options() {
     const auto enable_weightless = ov::util::is_weightless_enabled(get_user_properties());
@@ -424,9 +414,6 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
 }
 
 void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
-#ifdef ENABLE_DEBUG_CAPS
-    validate_experimental_swiglu_debug_config(context->get_device_name());
-#endif
     apply_weightless_options();
 
     GPU_DEBUG_IF(get_help()) {

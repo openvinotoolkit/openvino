@@ -200,6 +200,7 @@ protected:
     };
 
     virtual void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) {}
+    virtual void filter_external_options(ov::AnyMap& options) const {}
     void apply_env_options();
     void apply_config_options(std::string_view device_name, const std::filesystem::path& config_path = {});
     virtual void finalize_impl(const IRemoteContext* context) {}

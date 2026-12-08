@@ -544,9 +544,9 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
                     }
                 } else if (node.is_type<cldnn::fully_connected>()) {
                     auto fc_prim = node.as<cldnn::fully_connected>().get_primitive();
+                    auto wei_layout = node.get_input_layout(1);
+                    info["weights_precision"] = ov::element::Type(wei_layout.data_type).get_type_name();
                     if (fc_prim->decompression_scale.is_valid()) {
-                        auto wei_layout = node.get_input_layout(1);
-                        info["weights_precision"] = ov::element::Type(wei_layout.data_type).get_type_name();
                         if (fc_prim->decompression_zero_point.is_valid()) {
                             size_t zp_idx = fc_prim->input.size() + 1 /*weights*/
                                             + (fc_prim->bias.is_valid() ? 1 : 0)

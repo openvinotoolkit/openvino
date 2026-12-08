@@ -7,8 +7,14 @@
 #include <intel_gpu/runtime/experimental_mixed_swiglu.hpp>
 #include <limits>
 #include "fully_connected_inst.h"
+#include "intel_gpu/op/fully_connected.hpp"
 #include "openvino/opsets/opset13.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/experimental_mixed_swiglu.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "fusion_test_common.hpp"
 #include "primitive_inst.h"
 
@@ -1767,9 +1773,128 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
                                           test_case == Case::output_threshold;
                     EXPECT_EQ(fused, static_cast<size_t>(enabled && eligible));
                 }
+                if (test_case == Case::f32_weights) {
+                    bool found_fc = false;
+                    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+                        const auto& info = node->get_rt_info();
+                        const auto type = info.find(ov::exec_model_info::LAYER_TYPE);
+                        if (type != info.end() && type->second.as<std::string>() == "FullyConnected") {
+                            found_fc = true;
+                            ASSERT_NE(info.find("weights_precision"), info.end());
+                            EXPECT_EQ(info.at("weights_precision").as<std::string>(), "f32");
+                        }
+                    }
+                    EXPECT_TRUE(found_fc);
+                }
             }
         }
     }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, marked_projection_with_unfused_fc_output) {
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(get_test_engine().get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    namespace ops = ov::opset13;
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 7;
+    std::vector<ov::float16> weights(2 * outputs * width);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        weights[i] = ov::float16(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.02F);
+    }
+    auto input = std::make_shared<ops::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
+    auto constant = ops::Constant::create(ov::element::f16, ov::Shape{2 * outputs, width}, weights);
+    auto convert = std::make_shared<ops::Convert>(constant, ov::element::f32);
+    auto matmul = std::make_shared<ops::MatMul>(input, convert, false, true);
+    matmul->set_friendly_name("projection");
+    auto split = std::make_shared<ops::VariadicSplit>(matmul,
+                                                     ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                     ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
+    auto swish = std::make_shared<ops::Swish>(split->output(0));
+    auto product = std::make_shared<ops::Multiply>(swish, split->output(1));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
+    ASSERT_TRUE(ov::intel_gpu::is_experimental_mixed_swiglu(matmul));
+    matmul->get_rt_info()[ov::intel_gpu::experimental_mixed_swiglu_marker] = true;
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(false, true);
+    manager.run_passes(model);
+    std::shared_ptr<ov::intel_gpu::op::FullyConnected> fc;
+    for (const auto& node : model->get_ops()) {
+        if (auto candidate = ov::as_type_ptr<ov::intel_gpu::op::FullyConnected>(node)) {
+            fc = candidate;
+        }
+    }
+    ASSERT_NE(fc, nullptr);
+    ASSERT_EQ(fc->get_input_element_type(1), ov::element::f16);
+    // The test resumes from an intermediate graph, so preserve its weights through Core's earlier precision pass.
+    ov::disable_conversion(fc->get_input_node_shared_ptr(1), ov::element::f16, ov::element::f32);
+    model->add_results({std::make_shared<ops::Result>(fc)});
+
+    ov::Core core;
+    auto compiled = core.compile_model(model,
+                                       "GPU",
+                                       ov::hint::inference_precision(ov::element::f32),
+                                       ov::num_streams(1),
+                                       ov::enable_profiling(true),
+                                       ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+    auto request = compiled.create_infer_request();
+    ov::Tensor data(ov::element::f32, {1, 1, width});
+    for (size_t i = 0; i < width; ++i) {
+        data.data<float>()[i] = static_cast<float>(static_cast<int>(i % 9) - 4) * 0.1F;
+    }
+    request.set_input_tensor(data);
+    request.infer();
+    const auto projection = request.get_output_tensor(1);
+    const auto actual = request.get_output_tensor(0);
+    ASSERT_EQ(projection.get_size(), 2 * outputs);
+    ASSERT_EQ(actual.get_size(), outputs);
+    std::vector<double> expected(2 * outputs, 0.0);
+    for (size_t row = 0; row < expected.size(); ++row) {
+        for (size_t col = 0; col < width; ++col) {
+            expected[row] += static_cast<double>(weights[row * width + col]) * data.data<float>()[col];
+        }
+        EXPECT_NEAR(projection.data<const float>()[row], expected[row], 2e-6);
+    }
+    for (size_t row = 0; row < outputs; ++row) {
+        EXPECT_NEAR(actual.data<const float>()[row], expected[row] / (1.0 + std::exp(-expected[row])) * expected[row + outputs], 2e-6);
+    }
+    bool executed_fc = false;
+    bool executed_swiglu = false;
+    for (const auto& info : request.get_profiling_info()) {
+        if (info.status == ov::ProfilingInfo::Status::EXECUTED) {
+            EXPECT_EQ(info.exec_type.find("fully_connected_gpu_swiglu_mixed"), std::string::npos);
+            executed_fc |= info.node_name.find("projection") != std::string::npos;
+            executed_swiglu |= info.exec_type.find("swiglu_gpu") != std::string::npos;
+        }
+    }
+    EXPECT_TRUE(executed_fc);
+    EXPECT_TRUE(executed_swiglu);
+
+    std::shared_ptr<ov::Node> runtime_fc;
+    std::shared_ptr<ov::Node> runtime_swiglu;
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& info = node->get_rt_info();
+        const auto layer_type = info.find(ov::exec_model_info::LAYER_TYPE);
+        if (layer_type == info.end()) {
+            continue;
+        }
+        if (layer_type->second.as<std::string>() == "FullyConnected") {
+            ASSERT_EQ(runtime_fc, nullptr);
+            runtime_fc = node;
+        } else if (layer_type->second.as<std::string>() == "swiglu") {
+            ASSERT_EQ(runtime_swiglu, nullptr);
+            runtime_swiglu = node;
+        }
+    }
+    ASSERT_NE(runtime_fc, nullptr);
+    ASSERT_NE(runtime_swiglu, nullptr);
+    const auto& fc_info = runtime_fc->get_rt_info();
+    ASSERT_NE(fc_info.find("weights_precision"), fc_info.end());
+    EXPECT_EQ(fc_info.at("weights_precision").as<std::string>(), "f16")
+        << fc_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+    ASSERT_EQ(runtime_swiglu->get_input_size(), 1);
+    EXPECT_EQ(runtime_swiglu->get_input_node_shared_ptr(0), runtime_fc);
 }
 
 class fc_imad_int8_eltwise_add_ocl_dynamic : public FullyConnectedFusingTest {

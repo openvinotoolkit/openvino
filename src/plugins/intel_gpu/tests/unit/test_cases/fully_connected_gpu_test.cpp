@@ -149,7 +149,7 @@ TEST(fully_connected_gpu, dynamic_byxf) {
         EXPECT_FLOAT_EQ(result[i], expected[i]) << i;
 }
 
-TEST(fully_connected_gpu, fp32_input_fp16_weights_fallback) {
+TEST(fully_connected_gpu, fp32_input_fp16_weights) {
     auto& engine = get_test_engine();
     constexpr size_t width = 64;
     constexpr size_t outputs = 7;

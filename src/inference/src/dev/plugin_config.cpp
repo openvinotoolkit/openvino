@@ -139,6 +139,7 @@ bool PluginConfig::visit_attributes(ov::AttributeVisitor& visitor) {
 void PluginConfig::apply_env_options() {
     ov::AnyMap env_properties = read_env();
     cleanup_unsupported(env_properties);
+    filter_external_options(env_properties);
     for (auto& [name, val] : env_properties) {
         util::log_message("Non default env value for " + name + " = " + val.as<std::string>());
     }
@@ -149,6 +150,7 @@ void PluginConfig::apply_config_options(std::string_view device_name, const std:
     if (!config_path.empty()) {
         ov::AnyMap config_properties = read_config_file(config_path, device_name);
         cleanup_unsupported(config_properties);
+        filter_external_options(config_properties);
         for (auto& [name, val] : config_properties) {
             util::log_message("Non default config value for " + name + " = " + val.as<std::string>());
         }
