@@ -355,9 +355,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const bool llm_requested = properties.count(use_llm_key) && properties.at(use_llm_key).as<bool>() == true;
     const bool pa_requested = properties.count(use_pa_key) && properties.at(use_pa_key).as<bool>() == true;
     const bool kokoro_requested = properties.count(use_kokoro_key) && properties.at(use_kokoro_key).as<bool>() == true;
-<<<<<<< HEAD
     const bool bagel_requested = properties.count(use_bagel_key) && properties.at(use_bagel_key).as<bool>() == true;
-=======
     const bool vision_merger_requested =
         properties.count(use_vision_merger_key) && properties.at(use_vision_merger_key).as<bool>() == true;
     if (!vision_merger_requested) {
@@ -365,7 +363,6 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
         config.erase(use_vision_merger_key);
         config.erase(ov::intel_npu::npuw::vision_merger::max_len.name());
     }
->>>>>>> de814b235bad690593c91b222bed0f2effd1725b
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;
     const bool gqa_explicitly_disabled = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == false;
