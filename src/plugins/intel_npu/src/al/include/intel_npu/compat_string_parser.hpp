@@ -16,7 +16,7 @@
         string  ::=  expr (';' expr)*
         expr    ::=  attr | '{' string '}'
         attr    ::=  name '=' value | name '=' list
-        list    ::=  LIST_START_DELIMITER string ('|' string)* LIST_END_DELIMITER
+        list    ::=  '[' string ('|' string)* ']'
         name    ::=  [a-z][_a-z0-9]*
         value   ::=  [A-Z0-9][_A-Z0-9\.]*
 
@@ -321,7 +321,7 @@ inline void Parser::parseAttr() {
     }
 }
 
-// list ::= LIST_START_DELIMITER string ('|' string)* LIST_END_DELIMITER
+// list ::= '[' string ('|' string)* ']'
 inline std::vector<std::string_view> Parser::parseList() {
     std::vector<std::string_view> items;
     expect(LIST_START_DELIMITER);
