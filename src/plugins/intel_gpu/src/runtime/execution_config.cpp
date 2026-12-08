@@ -408,6 +408,7 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     if (!is_set_by_user(ov::internal::enable_lp_transformations)) {
         m_enable_lp_transformations = info.supports_imad || info.supports_immad;
     }
+    auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue();
 #ifdef ENABLE_ONEDNN_FOR_GPU
     if (!is_set_by_user(ov::intel_gpu::use_onednn)) {
 #    if defined(OV_GPU_VENDOR_NVIDIA)
@@ -419,7 +420,7 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         }
 #    endif
     }
-    if (auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue()) {
+    if (external_queue) {
         m_queue_type = dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type();
         // oneDNN requires an in-order queue, including when the queue belongs to the user.
         if (m_use_onednn && m_queue_type == QueueTypes::out_of_order) {
@@ -435,6 +436,13 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
+    if (!external_queue && !is_set_by_user(ov::intel_gpu::queue_type) &&
+        info.dev_type == cldnn::device_type::integrated_gpu && !info.supports_immad &&
+        get_performance_mode() != ov::hint::PerformanceMode::THROUGHPUT) {
+        // Non-systolic iGPUs execute serialized latency-bound workloads (e.g. LLM decode) with
+        // significantly lower host enqueue and event-tracking overhead on an in-order queue.
+        m_queue_type = QueueTypes::in_order;
+    }
 
     // Enable dynamic quantization by default, unless accuracy is prioritized.
     // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).

@@ -556,3 +556,30 @@ TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
     EXPECT_FALSE(config.get_enable_weightless());
     EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
 }
+
+TEST(execution_config, non_immad_igpu_queue_type_defaults) {
+    auto& engine = get_test_engine();
+    const auto& info = engine.get_device_info();
+    if (info.dev_type != cldnn::device_type::integrated_gpu || info.supports_immad) {
+        GTEST_SKIP() << "Test targets non-systolic integrated GPUs";
+    }
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    {
+        ExecutionConfig config;
+        config.finalize(ctx.get(), nullptr);
+        EXPECT_EQ(config.get_queue_type(), QueueTypes::in_order);
+    }
+    {
+        ExecutionConfig config;
+        config.set_user_property(ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+        config.finalize(ctx.get(), nullptr);
+        EXPECT_EQ(config.get_queue_type(), QueueTypes::out_of_order);
+    }
+    {
+        ExecutionConfig config;
+        config.set_user_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+        config.finalize(ctx.get(), nullptr);
+        EXPECT_EQ(config.get_queue_type(), QueueTypes::out_of_order);
+    }
+}
