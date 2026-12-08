@@ -273,6 +273,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorder_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reorg_yolo_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/resample_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_ctor_alloc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reshape_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/reverse_sequence_gpu_test.cpp
