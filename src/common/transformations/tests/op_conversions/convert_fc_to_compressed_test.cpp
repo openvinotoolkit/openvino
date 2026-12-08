@@ -18,6 +18,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 
@@ -272,19 +273,24 @@ TEST_F(TransformationTestsF, ConvertFCToCompressedRank0ScaleZpWithTranspose) {
     }
 }
 
-TEST_F(TransformationTestsF, ConvertFCToCompressedSkipsOutputChannelGroups) {
+TEST(ConvertFCToCompressedRegression, ConvertFCToCompressedSkipsOutputChannelGroups) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, 32});
     auto weights = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{2, 16, 32}, {1});
     auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+    auto zp = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1});
+    auto subtract = std::make_shared<ov::op::v1::Subtract>(convert, zp);
     auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2, 1, 32}, {0.25f});
-    auto multiply = std::make_shared<ov::op::v1::Multiply>(convert, scale);
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(subtract, scale);
     auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {32, 32});
     auto reshape = std::make_shared<ov::op::v1::Reshape>(multiply, shape, false);
     auto fc = std::make_shared<ov::op::internal::FullyConnected>(input, reshape);
-    model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
-    model_ref = model->clone();
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{fc, zp}, ov::ParameterVector{input});
+    ov::pass::Manager manager;
 
     manager.register_pass<ov::pass::ConvertFullyConnectedToFullyConnectedCompressed>(
         std::vector<ov::element::Type>{ov::element::f32},
         std::vector<ov::element::Type>{ov::element::i8});
+    manager.run_passes(model);
+    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node_shared_ptr(), fc);
+    EXPECT_FALSE(ov::pass::constant_folding_is_disabled(zp));
 }
