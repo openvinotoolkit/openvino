@@ -1779,8 +1779,7 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
                         const auto type = info.find(ov::exec_model_info::LAYER_TYPE);
                         if (type != info.end() && type->second.as<std::string>() == "FullyConnected") {
                             found_fc = true;
-                            ASSERT_NE(info.find("weights_precision"), info.end());
-                            EXPECT_EQ(info.at("weights_precision").as<std::string>(), "f32");
+                            EXPECT_EQ(info.find("weights_precision"), info.end());
                         }
                     }
                     EXPECT_TRUE(found_fc);

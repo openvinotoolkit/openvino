@@ -545,7 +545,11 @@ std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive
                 } else if (node.is_type<cldnn::fully_connected>()) {
                     auto fc_prim = node.as<cldnn::fully_connected>().get_primitive();
                     auto wei_layout = node.get_input_layout(1);
-                    info["weights_precision"] = ov::element::Type(wei_layout.data_type).get_type_name();
+                    if (fc_prim->decompression_scale.is_valid() ||
+                        (m_config.get_enable_experimental_mixed_swiglu() && node.get_input_layout(0).data_type == cldnn::data_types::f32 &&
+                         wei_layout.data_type == cldnn::data_types::f16)) {
+                        info["weights_precision"] = ov::element::Type(wei_layout.data_type).get_type_name();
+                    }
                     if (fc_prim->decompression_scale.is_valid()) {
                         if (fc_prim->decompression_zero_point.is_valid()) {
                             size_t zp_idx = fc_prim->input.size() + 1 /*weights*/

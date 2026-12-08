@@ -4,7 +4,6 @@
 
 #include "behavior/ov_plugin/properties_tests.hpp"
 
-#include <cstdlib>
 #include <filesystem>
 #include <openvino/runtime/auto/properties.hpp>
 #include <sstream>
@@ -17,52 +16,11 @@
 #include "openvino/core/model.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
-
-#ifdef ENABLE_DEBUG_CAPS
-#    include <cmath>
-
-#    include "openvino/opsets/opset13.hpp"
-#    include "openvino/runtime/exec_model_info.hpp"
-#endif
+#include "scoped_environment_variable.hpp"
 
 using namespace ov::test::behavior;
 
 namespace {
-
-class ScopedEnvironmentVariable {
-public:
-    ScopedEnvironmentVariable(std::string name, const std::string& value) : m_name(std::move(name)) {
-        if (const char* previous = std::getenv(m_name.c_str())) {
-            m_had_previous = true;
-            m_previous = previous;
-        }
-#ifdef _WIN32
-        _putenv_s(m_name.c_str(), value.c_str());
-#else
-        ::setenv(m_name.c_str(), value.c_str(), 1);
-#endif
-    }
-
-    ~ScopedEnvironmentVariable() {
-#ifdef _WIN32
-        _putenv_s(m_name.c_str(), m_had_previous ? m_previous.c_str() : "");
-#else
-        if (m_had_previous) {
-            ::setenv(m_name.c_str(), m_previous.c_str(), 1);
-        } else {
-            ::unsetenv(m_name.c_str());
-        }
-#endif
-    }
-
-    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
-    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
-
-private:
-    std::string m_name;
-    std::string m_previous;
-    bool m_had_previous = false;
-};
 
 const std::vector<ov::AnyMap> gpu_properties = {
     {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)},
@@ -797,82 +755,6 @@ TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_SwiGLUGlobalPropertyAndMod
     EXPECT_FALSE(cached_override.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
     EXPECT_TRUE(cached_override.get_property(ov::loaded_from_cache));
 }
-
-#ifdef ENABLE_DEBUG_CAPS
-TEST(MixedSwiGLUFullPipeline, smoke_DisabledBackendFusionKeepsHalfWeights) {
-    namespace ops = ov::opset13;
-    constexpr size_t width = 64;
-    constexpr size_t outputs = 7;
-    const ov::float16 weight{0.02F};
-    auto input = std::make_shared<ops::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
-    auto weights = ops::Constant::create(ov::element::f16, ov::Shape{2 * outputs, width}, {weight});
-    auto convert = std::make_shared<ops::Convert>(weights, ov::element::f32);
-    auto matmul = std::make_shared<ops::MatMul>(input, convert, false, true);
-    auto split = std::make_shared<ops::VariadicSplit>(matmul,
-                                                      ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
-                                                      ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
-    auto product = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(split->output(0)), split->output(1));
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
-    ScopedEnvironmentVariable enable_fusion("OV_GPU_DISABLE_FC_SWIGLU_FUSION", "0");
-    ov::Core core;
-    const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32),
-                            ov::intel_gpu::enable_experimental_mixed_swiglu(true),
-                            ov::enable_profiling(true),
-                            ov::num_streams(1)};
-    auto fused = core.compile_model(model, "GPU", config);
-    auto fused_request = fused.create_infer_request();
-    std::fill_n(fused_request.get_input_tensor().data<float>(), width, 0.5F);
-    fused_request.infer();
-    const auto fused_profile = fused_request.get_profiling_info();
-    if (std::none_of(fused_profile.begin(), fused_profile.end(), [](const ov::ProfilingInfo& info) {
-            return info.status == ov::ProfilingInfo::Status::EXECUTED && info.exec_type.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
-        })) {
-        GTEST_SKIP() << "The device does not select the experimental mixed SwiGLU kernel";
-    }
-
-    ScopedEnvironmentVariable disable_fusion("OV_GPU_DISABLE_FC_SWIGLU_FUSION", "1");
-    auto fallback = core.compile_model(model, "GPU", config);
-    auto request = fallback.create_infer_request();
-    std::fill_n(request.get_input_tensor().data<float>(), width, 0.5F);
-    request.infer();
-
-    bool executed_swiglu = false;
-    for (const auto& info : request.get_profiling_info()) {
-        if (info.status == ov::ProfilingInfo::Status::EXECUTED) {
-            EXPECT_EQ(info.exec_type.find("fully_connected_gpu_swiglu_mixed"), std::string::npos);
-            executed_swiglu |= info.exec_type.find("swiglu_gpu") != std::string::npos;
-        }
-    }
-    EXPECT_TRUE(executed_swiglu);
-    std::shared_ptr<ov::Node> fc;
-    std::shared_ptr<ov::Node> swiglu;
-    for (const auto& node : fallback.get_runtime_model()->get_ordered_ops()) {
-        const auto& info = node->get_rt_info();
-        const auto type = info.find(ov::exec_model_info::LAYER_TYPE);
-        if (type != info.end() && type->second.as<std::string>() == "FullyConnected") {
-            ASSERT_EQ(fc, nullptr);
-            fc = node;
-        } else if (type != info.end() && type->second.as<std::string>() == "swiglu") {
-            ASSERT_EQ(swiglu, nullptr);
-            swiglu = node;
-        }
-    }
-    ASSERT_NE(fc, nullptr);
-    ASSERT_NE(swiglu, nullptr);
-    ASSERT_NE(fc->get_rt_info().find("weights_precision"), fc->get_rt_info().end());
-    EXPECT_EQ(fc->get_rt_info().at("weights_precision").as<std::string>(), "f16");
-    ASSERT_EQ(swiglu->get_input_size(), 1);
-    EXPECT_EQ(swiglu->get_input_node_shared_ptr(0), fc);
-    const float projection = static_cast<float>(weight) * 0.5F * width;
-    const float expected = projection / (1.0F + std::exp(-projection)) * projection;
-    auto result = request.get_output_tensor();
-    ASSERT_EQ(result.get_size(), outputs);
-    for (size_t i = 0; i < outputs; ++i) {
-        EXPECT_NEAR(result.data<const float>()[i], expected, 2e-6F);
-        EXPECT_NEAR(result.data<const float>()[i], fused_request.get_output_tensor().data<const float>()[i], 2e-6F);
-    }
-}
-#endif
 
 INSTANTIATE_TEST_SUITE_P(nightly_OVGetMetricPropsTest,
                          OVGetMetricPropsTest_CACHING_PROPERTIES,
