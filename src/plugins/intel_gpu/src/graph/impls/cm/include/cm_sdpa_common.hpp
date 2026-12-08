@@ -400,17 +400,13 @@ void sdpa_kernel(uint slm_K,
                  int kv_stop,
                  int q_len,
                  int kv_len,
-                 SurfaceIndex query [[type("buffer_t")]],
-                 SurfaceIndex key [[type("buffer_t")]],
-                 SurfaceIndex value [[type("buffer_t")]],
-                 SurfaceIndex output [[type("buffer_t")]],
                  uint q_pitch_bytes,
                  uint k_pitch_bytes,
                  uint v_pitch_bytes,
-                 uint q_off,
-                 uint k_off,
-                 uint v_off,
-                 uint o_off) {
+                 svmptr_t q_base,
+                 svmptr_t k_base,
+                 svmptr_t v_base,
+                 svmptr_t o_base) {
     constexpr int padded_head_size = (head_size + 16 - 1) / 16 * 16;
     constexpr uint o_pitch = (num_heads * head_size * sizeof(half));
 
@@ -435,7 +431,7 @@ void sdpa_kernel(uint slm_K,
         // load as many as possible given one address
         if constexpr (head_size == 128 || head_size == 64) {
             matrix<uint, q_step, head_size / 2> QmatI32;
-            cm_load_2d(QmatI32, query, q_off, q_pitch_bytes);
+            cm_ptr_load_2d(QmatI32, q_base, q_pitch_bytes, q_tokens_left);
 #    pragma unroll
             for (int k = 0, ri = 0; k < head_size / 2; k += REG_K / 2, ri++) {
                 Transpose2DMatrix(QmatI32.select<q_step, 1, REG_K / 2, 1>(0, k), rQ[ri].format<uint, REG_K / 2, q_step>());
@@ -448,7 +444,7 @@ void sdpa_kernel(uint slm_K,
             for (; i < num_full_blocks; i++) {
                 matrix<uint, q_step, REG_K / 2> QmatI32;
                 int k = i * REG_K;
-                cm_load_2d(QmatI32, query, q_off + k * sizeof(uint) / 2, q_pitch_bytes);
+                cm_ptr_load_2d(QmatI32, q_base + k * sizeof(half), q_pitch_bytes, q_tokens_left);
                 Transpose2DMatrix(QmatI32, rQ[i].format<uint, REG_K / 2, q_step>());
                 rQ[i].format<half>() = cm_mul<half>(rQ[i].format<half>(), (half)q_prescale);
             }
@@ -458,7 +454,7 @@ void sdpa_kernel(uint slm_K,
             if constexpr (head_size % REG_K > 0) {
                 int k = num_full_blocks * REG_K;
                 matrix<uint, q_step, REG_K / 2> QmatI32;
-                cm_load_2d_with_tail<q_step, REG_K / 2, (head_size % REG_K) / 2>(QmatI32, query, q_off + k * sizeof(half), q_pitch_bytes);
+                cm_ptr_load_2d_with_tail<q_step, REG_K / 2, (head_size % REG_K) / 2>(QmatI32, q_base + k * sizeof(half), q_pitch_bytes, q_tokens_left);
                 Transpose2DMatrix(QmatI32, rQ[num_full_blocks].format<uint, REG_K / 2, q_step>());
                 rQ[num_full_blocks].format<half>() = cm_mul<half>(rQ[num_full_blocks].format<half>(), (half)q_prescale);
             }
@@ -491,21 +487,14 @@ void sdpa_kernel(uint slm_K,
             int i = wg_local_id;
             for (; i < num_full_blocks; i += local_size / 2) {
                 int k = i * REG_K;
-                cm_load_2d(temp, key, k_off + k * sizeof(half), k_pitch_bytes);
-                // Zero out unused K rows to prevent NaN from garbage data in KV cache
-                // (Similar approach as PA kernel: cm_pa_common.hpp)
-                for (int r = kv_valid_rows; r < kv_step; r++)
-                    temp.row(r) = 0;
+                cm_ptr_load_2d(temp, k_base + k * sizeof(half), k_pitch_bytes, kv_valid_rows);
                 cm_slm_block_write(slm_K, slm_offset + k * 2 * REG_M * sizeof(half), temp.format<half>());
             }
             // if with tail, load with head_size % REG_K
             // following code will be optimized out when head_size_tail = 0
             if constexpr (head_size % REG_K > 0) {
                 int k = num_full_blocks * REG_K;
-                cm_load_2d_with_tail<2 * REG_M, REG_K, head_size % REG_K>(temp, key, k_off + k * sizeof(half), k_pitch_bytes);
-                // Zero out unused K rows
-                for (int r = kv_valid_rows; r < kv_step; r++)
-                    temp.row(r) = 0;
+                cm_ptr_load_2d_with_tail<2 * REG_M, REG_K, head_size % REG_K>(temp, k_base + k * sizeof(half), k_pitch_bytes, kv_valid_rows);
                 cm_slm_block_write(slm_K, slm_offset + k * 2 * REG_M * sizeof(half), temp.format<half>());
             }
         } else {
@@ -520,11 +509,7 @@ void sdpa_kernel(uint slm_K,
             int i = wg_local_id - local_size / 2;
             for (; i < num_full_blocks; i += local_size / 2) {
                 int k = i * VK_STEP;
-                cm_load_2d(temp2, value, v_off + k * sizeof(half), v_pitch_bytes);
-                // Zero out unused V rows to prevent NaN from garbage data in KV cache
-                // (Similar approach as PA kernel: cm_pa_common.hpp)
-                for (int r = kv_valid_rows; r < kv_step; r++)
-                    temp2.row(r) = 0;
+                cm_ptr_load_2d(temp2, v_base + k * sizeof(half), v_pitch_bytes, kv_valid_rows);
 #    pragma unroll
                 for (int p = 0; p < VK_STEP / REG_N; p++) {
                     temp_vnni.select<REG_K / 2, 1, REG_N, 2>(0, 0) = temp2.select<REG_K / 2, 2, REG_N, 1>(0, p * REG_N);
@@ -537,10 +522,7 @@ void sdpa_kernel(uint slm_K,
             // following code will be optimized out when head_size_tail = 0
             if constexpr (head_size % VK_STEP > 0) {
                 int k = num_full_blocks * VK_STEP;
-                cm_load_2d_with_tail<REG_K, VK_STEP, head_size % VK_STEP>(temp2, value, v_off + k * sizeof(half), v_pitch_bytes);
-                // Zero out unused V rows
-                for (int r = kv_valid_rows; r < kv_step; r++)
-                    temp2.row(r) = 0;
+                cm_ptr_load_2d_with_tail<REG_K, VK_STEP, head_size % VK_STEP>(temp2, v_base + k * sizeof(half), v_pitch_bytes, kv_valid_rows);
 #    pragma unroll
                 for (int p = 0; p < VK_STEP / REG_N; p++) {
                     temp_vnni.select<REG_K / 2, 1, REG_N, 2>(0, 0) = temp2.select<REG_K / 2, 2, REG_N, 1>(0, p * REG_N);
@@ -550,8 +532,8 @@ void sdpa_kernel(uint slm_K,
                 }
             }
         }
-        k_off += kv_step * k_pitch_bytes;
-        v_off += kv_step * v_pitch_bytes;
+        k_base += static_cast<uint64_t>(kv_step) * k_pitch_bytes;
+        v_base += static_cast<uint64_t>(kv_step) * v_pitch_bytes;
     };
 
     load_slm_KV(0);
@@ -637,7 +619,7 @@ void sdpa_kernel(uint slm_K,
                     cur_O_f16[r + p * REG_M] = cm_mul<float>(cO.row(r), cur_sum[r + p * REG_M]);
                 }
             }
-            cm_store_2d(cur_O_f16, output, o_off + k * sizeof(half), o_pitch);
+            cm_ptr_store_2d(cur_O_f16, o_base + k * sizeof(half), o_pitch, q_tokens_left);
         }
     }
 }
