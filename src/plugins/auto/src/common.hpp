@@ -98,19 +98,20 @@ struct WorkerInferRequest {
     std::list<Time>               m_end_times;
     int                           m_index = 0;
     AutoImmediateExecutor::Ptr    m_fallback_exec;
-    // the request could not be started, so its completion callback will never hand this worker back
-    bool                          m_dispatch_failed = false;
     // served by the CPU helper, which is released while its requests are still alive
     bool                          m_is_cpu_helper = false;
 };
 
-// flags the worker as not dispatched unless dismissed, i.e. when its scope is left by an exception
+// set when a stage failed to start the inference on the leased worker: the pipeline tasks swallow the stage
+// exceptions, so no completion callback gives the worker back unless the scheduler returns it after the task
+extern thread_local bool m_this_dispatch_failed;
+
+// flags the dispatch as not started unless dismissed, i.e. when its scope is left by an exception
 struct DispatchFailureGuard {
-    WorkerInferRequest* m_worker;
     bool m_dismissed = false;
     ~DispatchFailureGuard() {
         if (!m_dismissed) {
-            m_worker->m_dispatch_failed = true;
+            m_this_dispatch_failed = true;
         }
     }
 };
@@ -123,7 +124,7 @@ struct ThisRequestExecutor : public ov::threading::ITaskExecutor {
         (*m_workptrptr)->m_task = std::move(task);
         (*m_workptrptr)->m_fallback_exec = m_fallback_exec;
         // the completion callback may already own the worker once start_async() returns
-        DispatchFailureGuard guard{*m_workptrptr};
+        DispatchFailureGuard guard{};
         (*m_workptrptr)->m_inferrequest->start_async();
         guard.m_dismissed = true;
     };

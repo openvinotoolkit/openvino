@@ -551,6 +551,58 @@ TEST_F(AutoDynamicDeviceSelectionTest, low_power_device_failure_falls_back_inste
     run_inferences(compiled_model, 1);
 }
 
+TEST_F(AutoDynamicDeviceSelectionTest, low_power_device_param_is_dropped_while_it_backs_off) {
+    std::atomic<int> gpu1_compile_count{0};
+    ON_CALL(*core,
+            compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                          ::testing::Matcher<const std::string&>(StrEq("GPU.1")),
+                          _))
+        .WillByDefault([&gpu1_compile_count](const std::shared_ptr<const ov::Model>&,
+                                             const std::string&,
+                                             const ov::AnyMap&) -> ov::SoPtr<ov::ICompiledModel> {
+            ++gpu1_compile_count;
+            OPENVINO_THROW("mock GPU.1 compile failure");
+        });
+    config.insert(ov::intel_auto::low_power_device("GPU.1"));
+    ON_CALL(*plugin, get_low_power_mode()).WillByDefault(Return(true));
+    // captures the low power override handed to every selection, null once the device failed; shared so that
+    // the mock outliving the test body cannot dangle
+    auto low_power_passed = std::make_shared<std::vector<bool>>();
+    ON_CALL(*plugin, select_device)
+        .WillByDefault([low_power_passed](const std::vector<DeviceInformation>& meta_devices,
+                                           const std::string&,
+                                           unsigned int,
+                                           const ov::auto_plugin::DeviceSelectionPolicy&,
+                                           const std::optional<DeviceInformation>& low_power,
+                                           bool*) {
+            low_power_passed->push_back(low_power.has_value());
+            if (low_power) {
+                // as in the real select_device: the override wins even when it is not a listed candidate
+                return *low_power;
+            }
+            for (const auto& device : meta_devices) {
+                if (device.device_name == ov::test::utils::DEVICE_GPU) {
+                    return device;
+                }
+            }
+            return meta_devices.front();
+        });
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    // a few requests more, all within the first backoff window
+    run_inferences(compiled_model, 3);
+
+    // the override is offered until the device fails to compile, never again after that
+    const auto first_low_power = std::find(low_power_passed->begin(), low_power_passed->end(), true);
+    ASSERT_NE(first_low_power, low_power_passed->end()) << "the low power override must be offered at least once";
+    EXPECT_TRUE(std::all_of(first_low_power + 1, low_power_passed->end(), [](bool passed) {
+        return !passed;
+    }));
+    // GPU.1 never gets a second compile attempt inside the backoff window
+    EXPECT_EQ(gpu1_compile_count.load(), 1);
+}
+
 // Reproduces schedule_dynamic_task()'s queueing path: while one dynamic inference is still
 // being dispatched (the execution gate is busy), a second inference started concurrently must
 // be queued in m_gate_pending_tasks and only dispatched once release_execution_slot() picks it
@@ -1431,13 +1483,12 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, cpu_is_released_without_a_non_cpu_p
     EXPECT_EQ(m_cpu_compile_count.load(), 2);
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, cpu_is_kept_when_cache_blob_was_not_written) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, cpu_is_released_even_when_cache_blob_was_not_written) {
     m_write_cpu_cache_blob = false;
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     switch_between_devices(true, &compiled_model);
-    // without a blob there is nothing to reload the device from
-    EXPECT_EQ(m_cpu_compile_count.load(), 1);
-    EXPECT_FALSE(m_cpu_model.expired());
+    // switching back costs a full recompilation, the release logs a warning for it but the bound holds
+    EXPECT_EQ(m_cpu_compile_count.load(), 2);
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, profiling_does_not_keep_the_inactive_device_alive) {
@@ -1501,6 +1552,33 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, profiling_of_a_failed_inference_doe
     EXPECT_THROW(request->get_profiling_info(), ov::Exception);
 }
 
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, failed_dispatches_do_not_exhaust_the_workers) {
+    config.insert(ov::intel_auto::compile_for_all(true));
+    expect_selected_devices({"GPU.0", "CPU"});
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+
+    // the mock compiled model runs with a single worker, so every round below must hand its leased worker
+    // back even though the pipeline swallows the failure to set the tensors up
+    for (size_t round = 0; round < 3; round++) {
+        auto request = compiled_model->create_infer_request();
+        // remote tensors of different devices make the request fail before it reaches any device
+        const auto input = request->get_inputs().at(0);
+        const auto output = request->get_outputs().at(0);
+        auto remote_input =
+            std::make_shared<DeviceTaggedRemoteTensor>("GPU.0", input.get_element_type(), input.get_shape());
+        auto remote_output =
+            std::make_shared<DeviceTaggedRemoteTensor>("CPU", output.get_element_type(), output.get_shape());
+        OV_ASSERT_NO_THROW(request->set_tensor(input, ov::SoPtr<ov::ITensor>{remote_input, nullptr}));
+        OV_ASSERT_NO_THROW(request->set_tensor(output, ov::SoPtr<ov::ITensor>{remote_output, nullptr}));
+        OV_ASSERT_NO_THROW(request->start_async());
+        EXPECT_THROW(request->wait(), ov::Exception);
+        // a fresh request must still find a worker on every device
+        auto next = compiled_model->create_infer_request();
+        OV_ASSERT_NO_THROW(next->infer());
+    }
+}
+
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_cache_is_rejected_with_compile_for_all) {
     // The mock Core handles nested device properties, not the DEVICE_PROPERTIES_CPU shorthand.
     config.insert(ov::device::properties(ov::AnyMap{{"CPU", ov::AnyMap{ov::cache_dir("")}}}));
@@ -1514,16 +1592,15 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_caching_support_is_r
     EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_is_kept_once_it_was_not_reloaded_from_cache) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_is_released_even_when_not_reloaded_from_cache) {
     m_cpu_loaded_from_cache = false;
     config.insert(ov::intel_auto::compile_for_all(true));
     expect_selected_devices({"GPU.0", "CPU", "GPU.0", "CPU", "GPU.0", "CPU"});
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     run_inferences(compiled_model, 6);
-    // released once, compiled again without a cache hit, then never released again
-    EXPECT_EQ(m_cpu_compile_count.load(), 2);
-    EXPECT_FALSE(m_cpu_model.expired());
+    // every recompile without a cache hit is released again once inactive, the bound stays at two models
+    EXPECT_EQ(m_cpu_compile_count.load(), 3);
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_whose_workers_fail_to_be_created_is_not_selected_again) {
@@ -1620,10 +1697,11 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, previous_device_is_kept_when_the_ne
     EXPECT_FALSE(m_cpu_model.expired());
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, initial_device_is_kept_without_cache_blob) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, initial_device_is_recompiled_without_cache_blob) {
     switch_between_devices(true);
-    // nothing to reload GPU.0 from, so it stays compiled when the requests move to CPU
-    EXPECT_EQ(m_gpu0_compile_count.load(), 1);
+    // the two-model bound is hard even for GPU.0, the initial device with no cache blob: it stays while active,
+    // is released once inactive, and its selection at the third request pays a full recompilation
+    EXPECT_EQ(m_gpu0_compile_count.load(), 2);
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, initial_device_is_released_when_it_has_cache_blob) {

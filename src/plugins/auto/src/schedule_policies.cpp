@@ -9,21 +9,15 @@
 namespace ov {
 namespace auto_plugin {
 
-ReloadablePolicy::ReloadablePolicy(size_t max_inactive, std::chrono::milliseconds min_idle)
+InstanceEvictionPolicy::InstanceEvictionPolicy(size_t max_inactive, std::chrono::milliseconds min_idle)
     : m_max_inactive(max_inactive),
       m_min_idle(min_idle) {}
 
-EvictionDecision ReloadablePolicy::decide(const std::vector<InstanceUsage>& inactive, Time now) const {
+EvictionDecision InstanceEvictionPolicy::decide(const std::vector<InstanceUsage>& inactive, Time now) const {
     EvictionDecision decision;
     std::vector<const InstanceUsage*> evictable;
     for (const auto& usage : inactive) {
-        const bool recompiled_without_cache = usage.stats && usage.stats->compile_count > 1 &&
-                                              usage.stats->last_loaded_from_cache.value_or(true) == false;
-        if (!usage.reloadable || recompiled_without_cache) {
-            decision.keep_resident.push_back(usage.instance);
-        } else {
-            evictable.push_back(&usage);
-        }
+        evictable.push_back(&usage);
     }
     std::sort(evictable.begin(), evictable.end(), [](const InstanceUsage* lhs, const InstanceUsage* rhs) {
         return lhs->last_used > rhs->last_used;

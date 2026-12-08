@@ -65,8 +65,6 @@ private:
      * released while the active one is loaded. A device that could not be released is tried again at the next dispatch.
      */
     void release_inactive_devices(const DeviceName& active_device);
-    // whether the device has a cache blob to be recompiled from; only used on the dynamic dispatch thread
-    bool is_reloadable(const DeviceName& device_name);
     // the candidates the failure policy lets the dynamic selection try now; the caller holds m_fallback_mutex
     std::vector<DeviceInformation> available_candidates() const;
     // backs the devices off, and excludes the ones that failed too often for good
@@ -88,7 +86,7 @@ private:
     std::shared_ptr<ov::Model>                                           m_dynamic_model;
     // the members below belong to the dynamic dispatch thread
     // null keeps every compiled model
-    std::optional<ReloadablePolicy>                                      m_eviction_policy;
+    std::optional<InstanceEvictionPolicy>                                m_eviction_policy;
     FailurePolicy                                                        m_failure_policy;
     mutable std::mutex                                                   m_gate_mutex;
     bool                                                                 m_gate_busy = false;
