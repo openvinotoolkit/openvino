@@ -562,6 +562,15 @@ bool crop_in_place_optimization::match(const program_node& node,
                            (!is_runtime && !node.get_dependencies().empty() &&
                             node.get_dependency(0).is_dynamic());
 
+    // The dynamic padding mask is indexed by the crop axis (padding::DynamicDimsMask is a bitset<SHAPE_RANK_MAX>). A crop built from the
+    // reference/offset form carries axis=-1; indexing the mask with it is out of bounds (silent on libstdc++, access violation on MSVC).
+    if (dyn_aware) {
+        const auto crop_axis_value = crop_params.typed_desc<crop>()->axis;
+        if (crop_axis_value < 0 || static_cast<size_t>(crop_axis_value) >= SHAPE_RANK_MAX) {
+            return false;
+        }
+    }
+
     // Loop and If do not run do_runtime_in_place_crop(), so a dynamic crop offset stays 0.
     if (dyn_aware && !node.get_dependencies().empty() &&
         (node.get_dependency(0).is_type<loop>() || node.get_dependency(0).is_type<condition>())) {
