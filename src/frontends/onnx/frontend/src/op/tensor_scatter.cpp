@@ -157,7 +157,7 @@ ov::OutputVector tensor_scatter(const ov::frontend::onnx::Node& node) {
                     const auto safe_len = std::make_shared<v1::Maximum>(max_len, one);
                     const auto start_vec = std::make_shared<v1::FloorMod>(write_indices, safe_len);
                     const auto start = std::make_shared<v8::Gather>(start_vec, zero, zero);  // scalar
-                    // start < S and s < L <= S, so a single conditional subtraction wraps the sum.
+                    // start < S and s < L <= S (ONNX contract, checked above), so one subtraction wraps the sum.
                     const auto sum = std::make_shared<v1::Add>(positions, start);
                     const auto wraps = std::make_shared<v1::GreaterEqual>(sum, safe_len);
                     positions = std::make_shared<v1::Select>(wraps, std::make_shared<v1::Subtract>(sum, safe_len), sum);
