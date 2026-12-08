@@ -78,7 +78,7 @@ void restore_weightless_attrs(const std::shared_ptr<ov::Model>& model,
     }
 }
 
-bool is_single_axis(const ov::Output<ov::Node>& value, int64_t rank, int64_t expected) {
+bool is_single_axis(const ov::Output<ov::Node>& value, int64_t rank, size_t expected) {
     const auto constant = ov::util::get_constant_from_source(value);
     if (constant == nullptr || !constant->get_element_type().is_integral_number()) {
         return false;
