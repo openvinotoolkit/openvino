@@ -88,7 +88,31 @@ MatMulPattern::MatMulPattern()
                                         [](const Output<Node>& output) {
                                             auto node = std::dynamic_pointer_cast<v0::MatMul>(output.get_node_shared_ptr());
                                             assert(node);
-                                            return !has_dynamic_rank(node) && (!node->get_transpose_a() || !node->get_transpose_b());
+                                            if (has_dynamic_rank(node) || (node->get_transpose_a() && node->get_transpose_b())) {
+                                                return false;
+                                            }
+
+                                            const auto& lhs = node->get_input_partial_shape(0);
+                                            const auto& rhs = node->get_input_partial_shape(1);
+                                            const auto lhs_rank = lhs.rank().get_length();
+                                            const auto rhs_rank = rhs.rank().get_length();
+                                            const Dimension unit(1);
+
+                                            // Missing leading axes are implicit ones. Check only shared batch axes.
+                                            for (int64_t offset = 3; offset <= std::min(lhs_rank, rhs_rank); ++offset) {
+                                                const auto& lhs_dim = lhs[lhs_rank - offset];
+                                                const auto& rhs_dim = rhs[rhs_rank - offset];
+                                                if (are_equal_dimensions(lhs_dim, rhs_dim) ||
+                                                    (lhs_dim.is_static() && lhs_dim == unit) ||
+                                                    (rhs_dim.is_static() && rhs_dim == unit)) {
+                                                    continue;
+                                                }
+                                                // Lowering can only broadcast an axis known to be 1 at compile time.
+                                                if (lhs_dim.compatible(unit) || rhs_dim.compatible(unit)) {
+                                                    return false;
+                                                }
+                                            }
+                                            return true;
                                         }),
                   ConvertMatMul()) {}
 
