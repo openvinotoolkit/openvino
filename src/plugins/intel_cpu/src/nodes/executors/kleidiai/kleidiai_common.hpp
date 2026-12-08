@@ -10,6 +10,8 @@
 #include <limits>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -90,66 +92,46 @@ namespace ov::intel_cpu::kai_common {
 inline constexpr float FLOAT_MAX = std::numeric_limits<float>::max();
 inline constexpr float FLOAT_MIN = (-std::numeric_limits<float>::max());
 
-class ScopedSmeSvL {
-public:
-    explicit ScopedSmeSvL(size_t expectedSvl) noexcept {
-#if defined(__linux__)
-        if (expectedSvl == 0) {
-            m_valid = false;
-            return;
-        }
-
-        const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
-        if (currentSvl < 0) {
-            m_valid = false;
-            return;
-        }
-        m_originalSvl = static_cast<uint64_t>(currentSvl);
-        if ((m_originalSvl & PR_SME_VL_LEN_MASK) != expectedSvl) {
-            const auto requestedSvl =
-                static_cast<uint64_t>(expectedSvl) | (m_originalSvl & ~static_cast<uint64_t>(PR_SME_VL_LEN_MASK));
-            if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0) {
-                m_valid = false;
-                return;
-            }
-            m_restoreSvl = true;
-            const int activeSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
-            m_valid = activeSvl >= 0 && (static_cast<size_t>(activeSvl) & PR_SME_VL_LEN_MASK) == expectedSvl;
-        }
-#else
-        static_cast<void>(expectedSvl);
-#endif
-    }
-
-    ScopedSmeSvL(const ScopedSmeSvL&) = delete;
-    ScopedSmeSvL& operator=(const ScopedSmeSvL&) = delete;
-
-    ~ScopedSmeSvL() {
-#if defined(__linux__)
-        if (m_restoreSvl) {
-            static_cast<void>(::prctl(PR_SME_SET_VL, m_originalSvl, 0, 0, 0));
-        }
-#endif
-    }
-
-    [[nodiscard]] bool isValid() const noexcept {
-        return m_valid;
-    }
-
-private:
-    bool m_valid = true;
-#if defined(__linux__)
-    uint64_t m_originalSvl = 0;
-    bool m_restoreSvl = false;
-#endif
-};
-
 inline size_t getCurrentSmeSvL() noexcept {
 #if defined(__linux__)
     const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
     return currentSvl < 0 ? 0 : static_cast<size_t>(currentSvl) & PR_SME_VL_LEN_MASK;
 #else
     return 0;
+#endif
+}
+
+template <typename Fn>
+bool runWithSmeSvL(size_t expectedSvl, Fn&& fn) {
+#if defined(__linux__)
+    if (expectedSvl == 0) {
+        return false;
+    }
+    if (getCurrentSmeSvL() == expectedSvl) {
+        std::invoke(std::forward<Fn>(fn));
+        return true;
+    }
+
+    bool success = false;
+    std::thread worker([&] {
+        const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        if (currentSvl < 0) {
+            return;
+        }
+        const auto requestedSvl = static_cast<uint64_t>(expectedSvl) |
+                                  (static_cast<uint64_t>(currentSvl) & ~static_cast<uint64_t>(PR_SME_VL_LEN_MASK));
+        if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0 || getCurrentSmeSvL() != expectedSvl) {
+            return;
+        }
+        std::invoke(std::forward<Fn>(fn));
+        success = true;
+    });
+    worker.join();
+    return success;
+#else
+    static_cast<void>(expectedSvl);
+    std::invoke(std::forward<Fn>(fn));
+    return true;
 #endif
 }
 
@@ -333,12 +315,20 @@ public:
         if (m <= 1) {
             return 0;
         }
-        ScopedSmeSvL svlGuard(m_packed_svl);
-        if (!svlGuard.isValid() || m_packed_m_step == 0 || m_packed_n_step == 0 ||
-            !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
+        bool layoutValid = false;
+        if (!runWithSmeSvL(m_packed_svl,
+                           [&] {
+                               layoutValid = m_packed_m_step != 0 && m_packed_n_step != 0 &&
+                                             hasCompatiblePackedLayout(mopaInterface.get_n_step());
+                               if (!layoutValid) {
+                                   return;
+                               }
+                               packedlhs_block_in_bytes =
+                                   kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(m, K, m_packed_m_step, kr, sr);
+                           }) ||
+            !layoutValid) {
             return 0;
         }
-        packedlhs_block_in_bytes = kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(m, K, m_packed_m_step, kr, sr);
         return packedlhs_block_in_bytes;
     }
 
@@ -359,14 +349,17 @@ public:
         if (M == 1) {
             size_t n_step = 0;
             size_t n_blocks = 0;
-            {
-                ScopedSmeSvL svlGuard(m_packed_svl);
-                OPENVINO_ASSERT(svlGuard.isValid(), "Failed to restore SME streaming vector length");
+            bool layoutValid = false;
+            const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
                 n_step = mlaInterface.get_n_step();
-                OPENVINO_ASSERT(n_step != 0 && hasCompatiblePackedLayout(mlaInterface.get_nr()),
-                                "Incompatible KleidiAI SME2 GEMV layout");
+                layoutValid = n_step != 0 && hasCompatiblePackedLayout(mlaInterface.get_nr());
+                if (!layoutValid) {
+                    return;
+                }
                 n_blocks = (N + n_step - 1) / n_step;
-            }
+            });
+            OPENVINO_ASSERT(svlValid, "Failed to set SME streaming vector length");
+            OPENVINO_ASSERT(layoutValid, "Incompatible KleidiAI SME2 GEMV layout");
             constexpr size_t kMinGemvParallelWork = 1ULL << 20;  // 1M MACs (~4 MB weights)
             const size_t raw_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
             const size_t num_threads =
@@ -375,26 +368,30 @@ public:
             cpu_parallel->parallel_for(num_chunks, [&](size_t chunk_idx) {
                 const size_t start_block = (chunk_idx * n_blocks) / num_chunks;
                 const size_t end_block = ((chunk_idx + 1) * n_blocks) / num_chunks;
-                ScopedSmeSvL svlGuard(m_packed_svl);
-                OPENVINO_ASSERT(svlGuard.isValid() && hasCompatiblePackedLayout(mlaInterface.get_nr()) &&
-                                    mlaInterface.get_n_step() == n_step,
-                                "Incompatible KleidiAI SME2 GEMV worker state");
-
-                const size_t n_start = start_block * n_step;
-                const size_t n_iter = std::min(N, end_block * n_step) - n_start;
-                const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
-                const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
-                kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
-                                                                        n_iter,
-                                                                        K,
-                                                                        lhs,
-                                                                        K * sizeof(float),
-                                                                        rhs_packed + rhs_offset,
-                                                                        dst + dst_offset / sizeof(float),
-                                                                        dst_stride_row,
-                                                                        dst_stride_col,
-                                                                        -std::numeric_limits<float>::infinity(),
-                                                                        std::numeric_limits<float>::infinity());
+                bool layoutValid = false;
+                const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                    layoutValid =
+                        hasCompatiblePackedLayout(mlaInterface.get_nr()) && mlaInterface.get_n_step() == n_step;
+                    if (!layoutValid) {
+                        return;
+                    }
+                    const size_t n_start = start_block * n_step;
+                    const size_t n_iter = std::min(N, end_block * n_step) - n_start;
+                    const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
+                    const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
+                    kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
+                                                                            n_iter,
+                                                                            K,
+                                                                            lhs,
+                                                                            K * sizeof(float),
+                                                                            rhs_packed + rhs_offset,
+                                                                            dst + dst_offset / sizeof(float),
+                                                                            dst_stride_row,
+                                                                            dst_stride_col,
+                                                                            -std::numeric_limits<float>::infinity(),
+                                                                            std::numeric_limits<float>::infinity());
+                });
+                OPENVINO_ASSERT(svlValid && layoutValid, "Incompatible KleidiAI SME2 GEMV worker state");
             });
         } else {
             const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
@@ -409,10 +406,12 @@ public:
                 fallback_lhs_buf.resize(req_lhs_bytes);
                 lhs_packed = fallback_lhs_buf.data();
             }
-            {
-                ScopedSmeSvL svlGuard(m_packed_svl);
-                OPENVINO_ASSERT(svlGuard.isValid() && hasCompatiblePackedLayout(mopaInterface.get_n_step()),
-                                "Incompatible KleidiAI SME2 MOPA layout");
+            bool layoutValid = false;
+            const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                layoutValid = hasCompatiblePackedLayout(mopaInterface.get_n_step());
+                if (!layoutValid) {
+                    return;
+                }
                 kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
                                                    K,
                                                    kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
@@ -422,7 +421,9 @@ public:
                                                    lhs,
                                                    K * sizeof(float),
                                                    lhs_packed);
-            }
+            });
+            OPENVINO_ASSERT(svlValid, "Failed to set SME streaming vector length");
+            OPENVINO_ASSERT(layoutValid, "Incompatible KleidiAI SME2 MOPA layout");
 
             const size_t num_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
             // Do not split a MOPA rectangle smaller than the workload's fixed row/column granularity.
@@ -444,23 +445,27 @@ public:
                 const size_t m_iter = std::min(M, end_m_block * m_packed_m_step) - m_start;
                 const size_t n_start = start_n_block * m_packed_n_step;
                 const size_t n_iter = std::min(N, end_n_block * m_packed_n_step) - n_start;
-                ScopedSmeSvL svlGuard(m_packed_svl);
-                OPENVINO_ASSERT(svlGuard.isValid() && hasCompatiblePackedLayout(mopaInterface.get_n_step()),
-                                "Incompatible KleidiAI SME2 MOPA worker state");
-
-                const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
-                const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
-                const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
-                mopaInterface.run_matmul(m_iter,
-                                         n_iter,
-                                         K,
-                                         lhs_packed + lhs_offset,
-                                         rhs_packed + rhs_offset,
-                                         dst + dst_offset / sizeof(float),
-                                         dst_stride_row,
-                                         dst_stride_col,
-                                         -std::numeric_limits<float>::infinity(),
-                                         std::numeric_limits<float>::infinity());
+                bool layoutValid = false;
+                const bool svlValid = runWithSmeSvL(m_packed_svl, [&] {
+                    layoutValid = hasCompatiblePackedLayout(mopaInterface.get_n_step());
+                    if (!layoutValid) {
+                        return;
+                    }
+                    const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
+                    const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
+                    const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
+                    mopaInterface.run_matmul(m_iter,
+                                             n_iter,
+                                             K,
+                                             lhs_packed + lhs_offset,
+                                             rhs_packed + rhs_offset,
+                                             dst + dst_offset / sizeof(float),
+                                             dst_stride_row,
+                                             dst_stride_col,
+                                             -std::numeric_limits<float>::infinity(),
+                                             std::numeric_limits<float>::infinity());
+                });
+                OPENVINO_ASSERT(svlValid && layoutValid, "Incompatible KleidiAI SME2 MOPA worker state");
             });
         }
     }
