@@ -34,9 +34,12 @@
 #include "gtest/gtest.h"
 #include "helper_ops/gguf_constant.hpp"
 #include "model_contract.hpp"
+#include "op_table.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/frontend/extension/conversion.hpp"
 #include "openvino/frontend/extension/decoder_transformation.hpp"
 #include "openvino/frontend/gguf/adapt_mmproj_to_genai.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
@@ -50,6 +53,7 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/moe.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_causal_conv1d.hpp"
@@ -67,12 +71,270 @@
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/util/common_util.hpp"
+#include "ov_ops/gather_matmul.hpp"
 #include "quant/gguf.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/convert_precision.hpp"
 #include "utils.hpp"
 
 namespace {
 class GGUFArchitectureAccuracy : public ::testing::TestWithParam<const char*> {};
+
+void check_gemma3n_magnitudes(bool gpu) {
+    using namespace ov::frontend::gguf;
+    ov::Core core;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/gemma3n.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    auto loaded = get_gguf_data(temporary.path);
+    detail::MetadataStore store{std::get<0>(loaded)};
+    const auto parameters = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox);
+    detail::WeightStore tensors{std::get<1>(loaded)};
+    const BuildContext context{GgufMetadata(store), parameters.architecture, &tensors};
+
+    for (const std::string scenario : {"altup_proj", "altup_unembd", "sparsity"}) {
+        SCOPED_TRACE(scenario);
+        const auto graph = DecoderBuilder(context, parameters).build();
+        const auto& values = *graph->values;
+        const bool sparsity = scenario == "sparsity";
+        const auto output_name = sparsity ? "blk.0.sparse_gate" : scenario + ".rescale";
+        ov::OutputVector outputs{values.at(output_name)};
+        if (sparsity)
+            outputs.push_back(values.at("blk.0.sparsity.deviation"));
+        ov::ParameterVector inputs;
+        const auto replace_input = [&](const std::shared_ptr<ov::Node>& original, const std::string& name) {
+            auto input =
+                std::make_shared<ov::op::v0::Parameter>(ov::element::f32, original->get_output_partial_shape(0));
+            input->set_friendly_name(name);
+            input->output(0).set_names({name});
+            ov::replace_node(original, input);
+            inputs.push_back(input);
+        };
+        if (sparsity) {
+            replace_input(values.at("blk.0.sparsity.delta").get_node()->input_value(0).get_node_shared_ptr(), "x");
+        } else {
+            replace_input(values.at(scenario + ".rescale.input").get_node_shared_ptr(), "x");
+            const auto scaled = values.at(scenario + ".target_magnitude").get_node()->input_value(0);
+            replace_input(scaled.get_node()->input_value(0).get_node_shared_ptr(), "target");
+        }
+        auto model = std::make_shared<ov::Model>(outputs, inputs);
+        std::vector<ov::Tensor> data;
+        for (const auto& input : inputs) {
+            ov::Shape shape;
+            for (const auto& dim : input->get_partial_shape())
+                shape.push_back(dim.is_dynamic() ? 2 : static_cast<size_t>(dim.get_length()));
+            ASSERT_EQ(shape.size(), 4);
+            data.emplace_back(ov::element::f32, shape);
+        }
+        auto& x = data[0];
+        const auto width = x.get_shape().back();
+        ASSERT_GT(width, 1);
+        for (size_t i = 0; i < x.get_size(); ++i)
+            x.data<float>()[i] =
+                sparsity ? (i % width == 0 ? 900.f : -200.f) : (i % 2 ? -360.f - float(i % 23) : 320.f + float(i % 29));
+        if (!sparsity) {
+            auto& target = data[1];
+            ASSERT_EQ(x.get_shape()[0], 1);
+            ASSERT_EQ(target.get_shape()[0], 1);
+            ASSERT_EQ(target.get_shape()[1], 1);
+            ASSERT_EQ(target.get_shape()[2], x.get_shape()[2]);
+            ASSERT_EQ(target.get_shape()[3], width);
+            for (size_t i = 0; i < target.get_size(); ++i)
+                target.data<float>()[i] = 400.f + float(i % 37);
+        }
+        auto cpu =
+            core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        for (size_t i = 0; i < data.size(); ++i)
+            cpu.set_input_tensor(i, data[i]);
+        cpu.infer();
+        const auto reference = cpu.get_output_tensor(0);
+        ASSERT_EQ(reference.get_size(), x.get_size());
+        const auto tokens = x.get_shape()[2];
+        for (size_t row = 0; row < x.get_size() / width; ++row) {
+            float mean = 0.f;
+            if (sparsity) {
+                for (size_t col = 0; col < width; ++col)
+                    mean += x.data<const float>()[row * width + col];
+                mean /= static_cast<float>(width);
+            }
+            float sum = 0.f;
+            float target_sum = 0.f;
+            for (size_t col = 0; col < width; ++col) {
+                const float value = x.data<const float>()[row * width + col] - mean;
+                sum += value * value;
+                if (!sparsity) {
+                    const float target = data[1].data<const float>()[(row % tokens) * width + col];
+                    target_sum += target * target;
+                }
+            }
+            const float deviation = std::sqrt(sum / static_cast<float>(width - 1));
+            if (sparsity) {
+                EXPECT_NEAR(cpu.get_output_tensor(1).data<const float>()[row], deviation, 0.02f);
+            }
+            for (size_t col = 0; col < width; ++col) {
+                const auto index = row * width + col;
+                const float expected =
+                    sparsity ? std::max(0.f, x.data<const float>()[index] - mean - 1.6448533535003662f * deviation)
+                             : x.data<const float>()[index] * std::sqrt(target_sum / sum);
+                EXPECT_NEAR(reference.data<const float>()[index], expected, 0.02f);
+            }
+        }
+        if (!gpu)
+            continue;
+        auto half_model = model->clone();
+        ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true)
+            .run_on_model(half_model);
+        auto device = core.compile_model(half_model, "GPU", ov::hint::inference_precision(ov::element::f16))
+                          .create_infer_request();
+        for (size_t i = 0; i < data.size(); ++i) {
+            ov::Tensor half(ov::element::f16, data[i].get_shape());
+            for (size_t j = 0; j < half.get_size(); ++j)
+                half.data<ov::float16>()[j] = data[i].data<const float>()[j];
+            device.set_input_tensor(i, half);
+        }
+        device.infer();
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            const auto actual = device.get_output_tensor(i);
+            const auto expected = cpu.get_output_tensor(i);
+            ASSERT_EQ(actual.get_element_type(), ov::element::f16);
+            ASSERT_EQ(actual.get_size(), expected.get_size());
+            for (size_t j = 0; j < actual.get_size(); ++j) {
+                const float value = actual.data<const ov::float16>()[j];
+                const float ref = expected.data<const float>()[j];
+                EXPECT_TRUE(std::isfinite(value)) << j;
+                EXPECT_NEAR(value, ref, 2.f + 0.015f * std::abs(ref)) << j;
+            }
+        }
+    }
+}
+
+TEST(GGUFGemma3nMagnitudes, EmittedGraphMatchesF32Reference) {
+    check_gemma3n_magnitudes(false);
+}
+
+TEST(GGUFGemma3nMagnitudes, EmittedGraphAvoidsF16OverflowOnGPU) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device.rfind("GPU", 0) == 0;
+        }))
+        GTEST_SKIP() << "No GPU device is available";
+    const auto capabilities = core.get_property("GPU", ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) == capabilities.end())
+        GTEST_SKIP() << "GPU does not support FP16";
+    check_gemma3n_magnitudes(true);
+}
+
+TEST(GGUFGemma3nMagnitudes, SmallF16ValuesRemainFiniteOnGPU) {
+    using namespace ov::frontend::gguf;
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device.rfind("GPU", 0) == 0;
+        }))
+        GTEST_SKIP() << "No GPU device is available";
+    const auto capabilities = core.get_property("GPU", ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) == capabilities.end())
+        GTEST_SKIP() << "GPU does not support FP16";
+
+    constexpr size_t width = 2048;
+    const float scale = 1.f / std::sqrt(static_cast<float>(width));
+    GgufWeightTable weights;
+    const auto make_model = [&](ov::element::Type type) {
+        GraphEmitter emitter(weights, "test");
+        const auto x = emitter.add_input("x", type, {1, 1, -1, width});
+        const auto target = emitter.add_input("target", type, {1, 1, -1, width});
+        const auto magnitude = emitter.add_op("GGML_OP_L2_NORM", "magnitude", {"x"}, 101, {{"scale", scale}});
+        const auto target_magnitude =
+            emitter.add_op("GGML_OP_L2_NORM", "target_magnitude", {"target"}, 101, {{"scale", scale}});
+        const auto rescaled =
+            emitter.add_op("GGML_OP_L2_NORM", "rescaled", {"x", target_magnitude}, 102, {{"scale", scale}});
+        return std::make_shared<ov::Model>(ov::OutputVector{emitter.value(magnitude), emitter.value(rescaled)},
+                                           ov::ParameterVector{x, target});
+    };
+    const auto model = make_model(ov::element::f32);
+    auto cpu = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    auto half_model = model->clone();
+    ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true).run_on_model(half_model);
+    std::vector<std::pair<ov::InferRequest, bool>> gpu_requests;
+    for (const auto& graph : {half_model, make_model(ov::element::f16)})
+        gpu_requests.emplace_back(
+            core.compile_model(graph, "GPU", ov::hint::inference_precision(ov::element::f16)).create_infer_request(),
+            true);
+    gpu_requests.emplace_back(
+        core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16)).create_infer_request(),
+        false);
+
+    for (const float value : {0.001f, 0.00001f}) {
+        SCOPED_TRACE(value);
+        const ov::Shape shape{1, 1, 2, width};
+        ov::Tensor x32(ov::element::f32, shape), target32(ov::element::f32, shape);
+        ov::Tensor x16(ov::element::f16, shape), target16(ov::element::f16, shape);
+        for (size_t i = 0; i < x16.get_size(); ++i) {
+            x16.data<ov::float16>()[i] = i % 2 ? -value : value;
+            target16.data<ov::float16>()[i] = 1.f;
+            x32.data<float>()[i] = static_cast<float>(x16.data<ov::float16>()[i]);
+            target32.data<float>()[i] = 1.f;
+        }
+        cpu.set_input_tensor(0, x32);
+        cpu.set_input_tensor(1, target32);
+        cpu.infer();
+        for (auto& [gpu, half] : gpu_requests) {
+            SCOPED_TRACE(half ? "f16 inputs" : "f32 inputs");
+            gpu.set_input_tensor(0, half ? x16 : x32);
+            gpu.set_input_tensor(1, half ? target16 : target32);
+            gpu.infer();
+            for (size_t output = 0; output < 2; ++output) {
+                const auto actual = gpu.get_output_tensor(output);
+                const auto expected = cpu.get_output_tensor(output);
+                ASSERT_EQ(actual.get_element_type(), half ? ov::element::f16 : ov::element::f32);
+                ASSERT_EQ(actual.get_size(), expected.get_size());
+                for (size_t i = 0; i < actual.get_size(); ++i) {
+                    const float result =
+                        half ? static_cast<float>(actual.data<const ov::float16>()[i]) : actual.data<const float>()[i];
+                    const float reference = expected.data<const float>()[i];
+                    EXPECT_TRUE(std::isfinite(result)) << output << " " << i;
+                    EXPECT_NEAR(result, reference, 1e-7f + std::abs(reference) * 0.01f) << output << " " << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(GGUFGemma3nMagnitudes, MagnitudesUseConversionExtension) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/gemma3n.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    FrontEnd frontend;
+    const auto input = frontend.load(temporary.path);
+    std::set<std::string> converted;
+    const auto original = get_supported_ops().at("GGML_OP_L2_NORM");
+    frontend.add_extension(std::make_shared<ov::frontend::ConversionExtension>(
+        "GGML_OP_L2_NORM",
+        [&](const ov::frontend::NodeContext& context) {
+            const auto& gguf_context = dynamic_cast<const NodeContext&>(context);
+            auto result = original(gguf_context);
+            if (gguf_context.get_op_case() == 101 || gguf_context.get_op_case() == 102) {
+                converted.insert(gguf_context.get_name());
+                const auto two = ov::op::v0::Constant::create(result[0].get_element_type(), {}, {2.f});
+                auto marker = std::make_shared<ov::op::v1::Multiply>(result[0], two);
+                marker->set_friendly_name("override." + gguf_context.get_name());
+                result[0] = marker;
+            }
+            return result;
+        }));
+    const auto model = frontend.convert(input);
+    std::set<std::string> reachable;
+    for (const auto& node : model->get_ops())
+        reachable.insert(node->get_friendly_name());
+    for (const auto* name : {"altup_proj.target_magnitude",
+                             "altup_proj.rescale",
+                             "blk.0.sparsity.deviation",
+                             "altup_unembd.target_magnitude",
+                             "altup_unembd.rescale"}) {
+        EXPECT_EQ(converted.count(name), 1) << name;
+        EXPECT_EQ(reachable.count("override." + std::string(name)), 1) << name;
+    }
+}
 
 TEST(GGUFQwenMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
     using namespace ov::frontend::gguf;
@@ -590,6 +852,47 @@ TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
             const auto* row = actual.data<const float>() + actual.get_size() - vocab;
             ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(row, oracle.data<float>() + step * vocab, vocab), 1e-5);
             past += static_cast<int32_t>(tokens.size());
+        }
+    }
+}
+
+// Routed experts with separate gate and up weights are emitted in the Optimum layout, which the
+// MoE fusion recognizes; a fused gate/up projection keeps MUL_MAT_ID. Flint keeps its F16 rescale
+// in that layout, so it is not fused.
+TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
+    const std::map<std::string, bool> families{{"qwen3moe", true},
+                                               {"qwen3vlmoe", true},
+                                               {"qwen35moe", true},
+                                               {"afmoe", true},
+                                               {"olmoe", true},
+                                               {"ernie4_5-moe", true},
+                                               {"glm4moe", true},
+                                               {"minimax-m2", true},
+                                               {"flint-rescale", false},
+                                               {"qwen35moe-fused", false},
+                                               {"gemma4-moe", false}};
+    for (const auto& [family, fused] : families) {
+        SCOPED_TRACE(family);
+        const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + family + ".npz");
+        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+        ov::frontend::gguf::FrontEnd frontend;
+        auto model = frontend.convert(frontend.load(temporary.path));
+        const auto count = [&](const auto& is_target) {
+            const auto ops = model->get_ops();
+            return std::count_if(ops.begin(), ops.end(), is_target);
+        };
+        const auto gather_matmuls = count([](const auto& node) {
+            return ov::is_type<ov::op::internal::GatherMatmul>(node);
+        });
+        ASSERT_GT(gather_matmuls, 0);
+        ov::pass::MoeOpFusion().run_on_model(model);
+        const auto moes = count([](const auto& node) {
+            return ov::is_type<ov::op::internal::MOE>(node);
+        });
+        if (fused) {
+            EXPECT_EQ(moes * 3, gather_matmuls);
+        } else {
+            EXPECT_EQ(moes, 0);
         }
     }
 }
@@ -2567,25 +2870,33 @@ INSTANTIATE_TEST_SUITE_P(Architectures, GGUFDecoderPagedAttentionParity, ::testi
 TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const char* override_dir = std::getenv("OV_GGUF_ACCURACY_DATA");
     const bool legacy_hadamard = std::string(GetParam()) == "qwen3next-legacy-hadamard";
-    const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : GetParam();
+    // Keeps the exact llama.cpp attention soft cap, which the default adaptation drops.
+    const bool exact_soft_cap = std::string(GetParam()) == "gemma2-exact-softcap";
+    const bool bundled_only = legacy_hadamard || exact_soft_cap;
+    const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : exact_soft_cap ? "gemma2" : GetParam();
     const bool inkling = std::string(GetParam()).find("inkling2") == 0;
     const bool mamba = inkling || std::string(GetParam()).find("mamba2") == 0 ||
                        std::string(GetParam()) == "nemotron_h" || std::string(GetParam()).find("lfm2") == 0 ||
                        std::string(GetParam()).find("lfm3") == 0;
     const bool lfm2 = std::string(GetParam()).find("lfm2") == 0 || std::string(GetParam()).find("lfm3") == 0;
-    const auto directory = override_dir && !legacy_hadamard
+    const auto directory = override_dir && !bundled_only
                                ? std::filesystem::path(override_dir)
                                : std::filesystem::path(ov_gguf_test::test_data_dir()) / "arch_accuracy";
     ASSERT_TRUE(std::filesystem::exists(directory)) << "Missing architecture reference data: " << directory;
     const auto base = directory / fixture_family;
-    const bool real_checkpoint = override_dir && !legacy_hadamard && !std::filesystem::exists(base.string() + ".npz");
+    const bool real_checkpoint = override_dir && !bundled_only && !std::filesystem::exists(base.string() + ".npz");
     const bool gemma3n_fixture = !real_checkpoint && GetParam() == std::string("gemma3n");
+    // By default GenAI Gemma2 graphs use SDPA without the attention soft cap, as Optimum IRs do. The
+    // fixture's cap of 2 is much stronger than the cap of 50 in real checkpoints.
+    const bool gemma2_fixture = !real_checkpoint && GetParam() == std::string("gemma2");
     // Gemma3n half attention rounding differs across CPU kernels and the nonflash llama.cpp oracle.
 #if defined(OPENVINO_ARCH_ARM64)
-    const double nmse_tolerance = gemma3n_fixture ? 3e-4 : 1e-5;
+    const double base_tolerance = gemma3n_fixture ? 3e-4 : 1e-5;
 #else
-    const double nmse_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
+    const double base_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
 #endif
+    const double nmse_tolerance = gemma2_fixture ? 1e-3 : base_tolerance;
+    const bool require_top1 = gemma3n_fixture || gemma2_fixture;
     std::vector<std::vector<int64_t>> schedule{{1, 2, 3}, {4}, {5, 6}};
     std::vector<float> reference;
     std::vector<float> draft_features;
@@ -2656,7 +2967,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     using GenAIExtension = ov::frontend::gguf::GenAIExtension;
     auto extension = std::make_shared<GenAIExtension>(deepstack_layers ? GenAIExtension::InputMode::EMBEDS_TO_LOGITS
                                                                        : GenAIExtension::InputMode::IDS_TO_LOGITS);
-    fe.add_extension(extension);
+    if (!exact_soft_cap)
+        fe.add_extension(extension);
     std::shared_ptr<ov::Model> model;
     if (legacy_hadamard) {
         using namespace ov::frontend::gguf;
@@ -2710,6 +3022,10 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         DecoderBuilder builder(context, parameters);
         std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(builder.build());
         model = fe.convert(fe.load(decoder));
+    } else if (exact_soft_cap) {
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.keep_attention_soft_cap = true;
+        model = ov::frontend::gguf::adapt_to_genai(fe.convert(fe.load(model_path)), options).at("language");
     } else {
         model = fe.convert(fe.load(model_path));
     }
@@ -2833,7 +3149,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
             }
         } else {
             EXPECT_LT(metric.value(), nmse_tolerance) << "Normalized MSE against llama.cpp CPU";
-            if (gemma3n_fixture) {
+            if (require_top1) {
                 EXPECT_EQ(predicted, wanted);
             }
         }
@@ -2923,6 +3239,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "qwen3moe",
                                            "gemma",
                                            "gemma2",
+                                           "gemma2-exact-softcap",
                                            "gemma3",
                                            "exaone4",
                                            "ernie4_5-moe",
