@@ -432,8 +432,7 @@ bool ov::npuw::weights::WeightSharingContextAccessor::serialize_native_format(ov
 
 std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharingContextAccessor::consume_from(
     ov::npuw::orc::Stream& stream,
-    const ov::ICore& core,
-    std::optional<std::size_t> bank_size) {
+    const ov::ICore& core) {
     NPUW_ASSERT(stream.input() && "WeightSharingContextAccessor::consume_from must receive an input stream");
 
     // TODO who will create the m_context if it is not already created?
@@ -442,13 +441,10 @@ std::set<WeightSharingContextAccessor::UID_Type> ov::npuw::weights::WeightSharin
     }
 
     std::set<UID_Type> deserialized_uids;
-    if (!bank_size) {
-        std::size_t count = 0;
-        stream & count;
-        bank_size = count;
-    }
-    LOG_DEBUG("WeightSharingContextAccessor::consume_from - total devices: " << *bank_size);
-    for (size_t i = 0; i < *bank_size; ++i) {
+    size_t bank_size = 0;
+    stream & bank_size;
+    LOG_DEBUG("WeightSharingContextAccessor::consume_from - total devices: " << bank_size);
+    for (size_t i = 0; i < bank_size; ++i) {
         std::string device;
         stream & device;
         std::size_t storage_size = 0;

@@ -1866,7 +1866,7 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
     stream & bank_name;
 
     if (!is_weightless) {
-        bank->serialize(stream);
+        stream&* bank;
     }
 
     LOG_INFO("Done.");
@@ -1897,19 +1897,12 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
         stream & bank_name;
 
         shared_weight_ctx_per_bank[bank_name] = std::make_shared<ov::weight_sharing::Context>();
-        const auto requested =
-            compiled->m_prefill_compiled->get_property(std::string(::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION::key()))
-                .as<int32_t>();
-        const auto phase0 =
-            compiled->m_prefill_compiled->get_property(std::string(::intel_npu::NPUW_ENSURE_COMPATIBILITY::key()))
-                .as<bool>();
-        auto bank = ov::npuw::weights::bank(bank_name,
-                                            compiled->get_plugin()->get_core(),
-                                            "",
-                                            shared_weight_ctx_per_bank[bank_name],
-                                            requested,
-                                            phase0);
         if (is_weightless) {
+            auto bank = ov::npuw::weights::bank(bank_name,
+                                                compiled->get_plugin()->get_core(),
+                                                "",
+                                                shared_weight_ctx_per_bank[bank_name]);
+
             for (const auto& compiled_variant : compiled->m_generate_compiled_variants) {
                 compiled_variant->set_weights_bank(bank);
                 compiled_variant->finalize_weights_bank();
@@ -1923,7 +1916,11 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                 compiled->m_lm_head_compiled->finalize_weights_bank();
             }
         } else {
-            bank->deserialize_section(stream);
+            auto bank = ov::npuw::weights::bank(bank_name,
+                                                compiled->get_plugin()->get_core(),
+                                                "",
+                                                shared_weight_ctx_per_bank[bank_name]);
+            stream&* bank;
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.
             if (compiled->m_kvcache_compiled) {

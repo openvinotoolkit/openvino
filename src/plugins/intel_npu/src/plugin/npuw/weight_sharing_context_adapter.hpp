@@ -96,9 +96,7 @@ public:
                                                                              const ov::Tensor& tensor);
 
     bool serialize_native_format(ov::npuw::orc::Stream& stream);
-    std::set<UID_Type> consume_from(ov::npuw::orc::Stream& stream,
-                                    const ov::ICore& core,
-                                    std::optional<std::size_t> bank_size = {});
+    std::set<UID_Type> consume_from(ov::npuw::orc::Stream& stream, const ov::ICore& core);
 
 protected:
     static ov::Tensor tensor_from_shared_buffer(const ov::weight_sharing::WeightBuffer& shared_source);

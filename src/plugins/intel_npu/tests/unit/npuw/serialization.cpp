@@ -6,7 +6,6 @@
 
 #include <gtest/gtest.h>
 
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -597,7 +596,7 @@ ov::npuw::s11n::WeightsContext::ConstsCache make_consts_cache(
         const auto attr = constant->get_rt_info()
                               .at(ov::WeightlessCacheAttribute::get_type_info_static())
                               .as<ov::WeightlessCacheAttribute>();
-        cache[{attr.bin_offset, constant->get_byte_size()}].push_back(constant);
+        cache[{attr.bin_offset, constant->get_byte_size()}] = constant;
     }
     return cache;
 }
@@ -1619,7 +1618,7 @@ TEST(SerializationTest, OVTypes_Tensor_with_weights) {
     WeightsContext ctx(false, const_offset);
 
     WeightsContext::ConstsCache consts_cache;
-    consts_cache[{0, 0}] = {nullptr};
+    consts_cache[{0, 0}] = nullptr;
     WeightsContext des_ctx(nullptr, "", consts_cache, {});
 
     write_weightless(ss, {var}, ctx);
@@ -1691,14 +1690,14 @@ TEST(SerializationTest, OVTypes_Tensor_allocator) {
     expect_tensors_equal(var, res);
 }
 
-TEST(SerializationTest, OVTypes_Tensor_weightless_converted_bf16_is_embedded) {
+TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
     using namespace ov::npuw::s11n;
 
     std::vector<ov::float16> expected_values = {ov::float16(1.0f), ov::float16(-2.5f), ov::float16(3.25f)};
     ov::Tensor var(ov::element::f16, ov::Shape{3}, expected_values.data());
 
     std::stringstream ss;
-    WeightsContext export_ctx(true, {{var.data(), 0}}, {{0, var.get_byte_size()}});
+    WeightsContext export_ctx(true, {{var.data(), 0}});
     write_weightless(ss, {var}, export_ctx);
 
     std::filesystem::path file_path = ov::test::utils::generateTestFilePrefix() + "_npuw_bf16_weights.bin";
@@ -1722,34 +1721,6 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_converted_bf16_is_embedded) {
     ASSERT_EQ(res.size(), 1);
     expect_tensors_equal(var, res.front());
     std::filesystem::remove(file_path);
-}
-
-TEST(SerializationTest, OVTypes_Tensor_legacy_weightless_bf16_requires_reexport) {
-    using namespace ov::npuw::s11n;
-    ov::Tensor source(ov::element::f16, {1});
-    const ScopedFile file = write_binary_file("legacy_host_bf16", {0x80, 0x3f});
-    std::stringstream serialized;
-    WeightsContext legacy_output(true, {{source.data(), 0}});
-    write_weightless(serialized, {source}, legacy_output);
-    auto mapped = ov::load_mmap_object(file.path);
-    auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-    WeightsContext input(weights, file.path.string(), {}, {{0, 2}});
-    std::vector<ov::Tensor> restored;
-    try {
-        read_weightless(serialized, restored, input);
-        FAIL() << "Expected ambiguous legacy host tensor to require re-export";
-    } catch (const ov::Exception& ex) {
-        EXPECT_NE(std::string(ex.what()).find("re-export"), std::string::npos) << ex.what();
-    }
-
-    auto converted = make_weightless_constant_from_bytes(ov::element::f16, {1}, {0x00, 0x3c}, 0);
-    converted->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-        ov::WeightlessCacheAttribute(2, 0, ov::element::bf16);
-    WeightsContext::ConstsCache cache;
-    cache[{0, 2}] = {converted};
-    WeightsContext model_ctx(nullptr, "", cache, {{0, 2}});
-    std::stringstream model_stream(serialized.str());
-    EXPECT_THROW(read_weightless(model_stream, restored, model_ctx), ov::Exception);
 }
 
 // The weightless-import mmap path in serialize_weightless() reads `byte_size` and `offset`
@@ -1891,44 +1862,6 @@ TEST(SerializationTest, OVTypes_LazyTensor_uninitialized) {
     EXPECT_EQ(var, res);
 }
 
-TEST(SerializationTest, LlmHeaderRejectsAmbiguousPreviousVersions) {
-    std::stringstream serialized;
-    ov::npuw::s11n::write_header(serialized, NPUW_LLM_COMPILED_MODEL_INDICATOR);
-    const auto current = serialized.str();
-    const auto version_pos = current.rfind(NPUW_LLM_SERIALIZATION_VERSION);
-    ASSERT_NE(version_pos, std::string::npos);
-    EXPECT_STREQ(NPUW_LLM_SERIALIZATION_VERSION, "0.39");
-    std::stringstream current_stream(current);
-    EXPECT_NO_THROW(ov::npuw::s11n::read_and_check_header(current_stream, NPUW_LLM_COMPILED_MODEL_INDICATOR, "LLM"));
-
-    for (const auto* legacy_version : {"0.36", "0.37", "0.38"}) {
-        auto legacy = current;
-        legacy.replace(version_pos, std::strlen(NPUW_LLM_SERIALIZATION_VERSION), legacy_version);
-        std::stringstream legacy_stream(legacy);
-        EXPECT_THROW(ov::npuw::s11n::read_and_check_header(legacy_stream, NPUW_LLM_COMPILED_MODEL_INDICATOR, "LLM"),
-                     ov::Exception)
-            << legacy_version;
-    }
-}
-
-TEST(SerializationTest, NonLlmHeaderUsesUpstreamVersion) {
-    EXPECT_STREQ(NPUW_SERIALIZATION_VERSION, "0.38");
-    std::stringstream serialized;
-    ov::npuw::s11n::write_header(serialized, NPUW_BATCHED_COMPILED_MODEL_INDICATOR);
-    auto current = serialized.str();
-    const auto version_pos = current.rfind(NPUW_SERIALIZATION_VERSION);
-    ASSERT_NE(version_pos, std::string::npos);
-    std::stringstream current_stream(current);
-    EXPECT_NO_THROW(
-        ov::npuw::s11n::read_and_check_header(current_stream, NPUW_BATCHED_COMPILED_MODEL_INDICATOR, "batched"));
-
-    current.replace(version_pos, std::strlen(NPUW_SERIALIZATION_VERSION), NPUW_LLM_SERIALIZATION_VERSION);
-    std::stringstream mismatched_stream(current);
-    EXPECT_THROW(
-        ov::npuw::s11n::read_and_check_header(mismatched_stream, NPUW_BATCHED_COMPILED_MODEL_INDICATOR, "batched"),
-        ov::Exception);
-}
-
 TEST(SerializationTest, OVTypes_LazyTensor_const_roundtrip) {
     using namespace ov::npuw::s11n;
 
@@ -2008,28 +1941,6 @@ TEST(SerializationTest, OVTypes_LazyTensor_subtract128_roundtrip) {
     EXPECT_EQ(res.eval_meta().shape, (ov::Shape{2, 3}));
     EXPECT_EQ(res.eval_meta().type, ov::element::i8);
     expect_tensors_equal(expected, res.eval());
-}
-
-TEST(SerializationTest, LazyTensorReshapeRetainsMmapAfterDetach) {
-    using namespace ov::npuw::s11n;
-    const std::vector<uint8_t> bytes{1, 2, 3, 4, 5, 6, 7, 8};
-    const ScopedFile weights_file = write_binary_file("reshape_lifetime", bytes);
-    auto constant = make_weightless_constant<uint8_t>(ov::element::u8, ov::Shape{2, 4}, bytes, 0);
-    auto original = ov::npuw::weights::LazyTensor(constant).canonicalize_constant_shape();
-    ov::npuw::weights::LazyTensor restored;
-    std::stringstream serialized;
-    write(serialized, original);
-    read(serialized, restored);
-    {
-        auto mapped = ov::load_mmap_object(weights_file.path);
-        auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-        restored.read_weight(WeightsContext(weights, weights_file.path.string(), {}, {}));
-    }
-
-    auto view = restored.eval();
-    restored.detach();
-    EXPECT_EQ(view.get_shape(), (ov::Shape{2, 4}));
-    EXPECT_EQ(std::memcmp(view.data(), bytes.data(), bytes.size()), 0);
 }
 
 TEST(SerializationTest, OVTypes_LazyTensor_subtract128_embedded_roundtrip) {
@@ -3142,315 +3053,6 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_exact_fit_roundtrip) 
     expect_lazy_weightless_mmap_roundtrip(ov::element::u4, ov::Shape{2, 8}, 8, 0, "u4_exact");
 }
 
-TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_preserves_original_type_at_shared_offset) {
-    using namespace ov::npuw::s11n;
-    const ScopedFile weights_file = write_binary_file("mixed_original_types", {0x80, 0x3f});
-    auto mapped = ov::load_mmap_object(weights_file.path);
-    auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-    const BF16Cache bf16_offsets{{0, 2}};
-    WeightsContext ctx(weights, weights_file.path.string(), {}, bf16_offsets);
-
-    auto converted = make_weightless_constant_from_bytes(ov::element::f16, {1}, {0x00, 0x3c}, 0);
-    converted->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-        ov::WeightlessCacheAttribute(2, 0, ov::element::bf16);
-    const auto raw_f16 = make_weightless_constant_from_bytes(ov::element::f16, {1}, {0x80, 0x3f}, 0);
-    const auto raw_u8 = make_weightless_constant_from_bytes(ov::element::u8, {2}, {0x80, 0x3f}, 0);
-    for (const auto& source : {converted, raw_f16, raw_u8}) {
-        SCOPED_TRACE(source->get_element_type().to_string());
-        auto original = ov::npuw::weights::LazyTensor(source).canonicalize_constant_shape();
-        std::stringstream serialized;
-        write(serialized, original);
-        ov::npuw::weights::LazyTensor restored;
-        read(serialized, restored);
-        restored.read_weight(ctx);
-        const auto actual = restored.eval();
-        ASSERT_EQ(actual.get_byte_size(), source->get_byte_size());
-        EXPECT_EQ(actual.get_element_type(), source->get_element_type());
-        EXPECT_EQ(actual.get_shape(), source->get_shape());
-        EXPECT_EQ(std::memcmp(actual.data(), source->get_data_ptr(), source->get_byte_size()), 0);
-    }
-}
-
-TEST(SerializationTest, BankV1WeightlessPermutePreservesBf16AndRawF16Sources) {
-    using namespace ov::npuw::s11n;
-    const std::vector<ov::bfloat16> bf16_values{ov::bfloat16(1.0f),
-                                                ov::bfloat16(-2.0f),
-                                                ov::bfloat16(3.0f),
-                                                ov::bfloat16(4.0f)};
-    std::vector<uint8_t> bytes(bf16_values.size() * sizeof(ov::bfloat16));
-    std::memcpy(bytes.data(), bf16_values.data(), bytes.size());
-    const ScopedFile file = write_binary_file("permuted_bf16", bytes);
-    auto mapped = ov::load_mmap_object(file.path);
-    auto weights = std::make_shared<Weights>(mapped->data(), mapped->size(), mapped);
-    const BF16Cache bf16_offsets{{0, bytes.size()}};
-    WeightsContext file_ctx(weights, file.path.string(), {}, bf16_offsets);
-
-    auto converted = make_weightless_constant<ov::float16>(
-        ov::element::f16,
-        {1, 2, 2},
-        {ov::float16(1.0f), ov::float16(-2.0f), ov::float16(3.0f), ov::float16(4.0f)},
-        0);
-    converted->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-        ov::WeightlessCacheAttribute(bytes.size(), 0, ov::element::bf16);
-    const auto raw = make_weightless_constant_from_bytes(ov::element::f16, {1, 2, 2}, bytes, 0);
-    WeightsContext::ConstsCache cache;
-    cache[{0, bytes.size()}] = {converted, raw};
-    WeightsContext model_ctx(nullptr, "", cache, bf16_offsets);
-    ov::npuw::weights::Bank current(nullptr, "", "permuted-current");
-    ov::npuw::weights::Bank legacy(nullptr, "", "permuted-legacy", nullptr, 0);
-
-    for (const auto& source : {converted, raw}) {
-        auto original = ov::npuw::weights::LazyTensor(source).permute({0, 2, 1});
-        EXPECT_THROW(legacy.prepare_tensor(original, "NPU").validate_weightless_serialization(bf16_offsets),
-                     ov::Exception);
-        for (const auto& device : {"NPU", "CPU"}) {
-            auto prepared = current.prepare_tensor(original, device);
-            ASSERT_NO_THROW(prepared.validate_weightless_serialization(bf16_offsets));
-            EXPECT_EQ(prepared.get_hash(), original.get_hash());
-            EXPECT_EQ(prepared, original);
-            EXPECT_THROW(legacy.prepare_tensor(original, "NPU").validate_weightless_serialization(bf16_offsets),
-                         ov::Exception);
-            for (const auto* ctx : {&file_ctx, &model_ctx}) {
-                std::stringstream serialized;
-                write(serialized, prepared);
-                ov::npuw::weights::LazyTensor restored;
-                read(serialized, restored);
-                ASSERT_NO_THROW(restored.read_weight(*ctx));
-                expect_tensors_equal(original.eval(), restored.eval());
-
-                auto desc = ov::npuw::CompiledModelDescTestAccessor::make();
-                auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc).get();
-                closure.closure.resize(1);
-                closure.closure_uid = {0};
-                closure.is_remote = {true};
-                desc.lazy_closure = {prepared};
-                WeightsContext output(true, {}, bf16_offsets);
-                std::stringstream blob;
-                auto writer = Stream::writer(blob);
-                ASSERT_NO_THROW(desc.serialize(writer, output));
-                auto imported_desc = ov::npuw::CompiledModelDescTestAccessor::make();
-                auto reader = Stream::reader(blob);
-                ASSERT_NO_THROW(imported_desc.serialize(reader, *ctx));
-                ASSERT_EQ(imported_desc.lazy_closure.size(), 1u);
-                expect_tensors_equal(original.eval(), imported_desc.lazy_closure[0].eval());
-            }
-        }
-    }
-}
-
-TEST(SerializationTest, BankV1PreparesNestedBf16SourcesWithoutChangingLegacy) {
-    using namespace ov::npuw::s11n;
-    auto source = make_weightless_constant<ov::float16>(
-        ov::element::f16,
-        {1, 2, 2},
-        {ov::float16(1.0f), ov::float16(2.0f), ov::float16(3.0f), ov::float16(4.0f)},
-        0);
-    source->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-        ov::WeightlessCacheAttribute(source->get_byte_size(), 0, ov::element::bf16);
-    const ov::npuw::weights::LazyTensor first(source);
-    ov::npuw::weights::LazyTensor concat(std::vector<ov::npuw::weights::LazyTensor>{first, first}, 0);
-    auto original = concat.permute({0, 2, 1}).reshape({8});
-    const auto transforms = original.get_transformations();
-    ASSERT_EQ(transforms.size(), 5u);
-    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Reshape>(transforms[0]));
-    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Permute>(transforms[1]));
-    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Concat>(transforms[2]));
-    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Const>(transforms[3]));
-    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Const>(transforms[4]));
-    const auto expected = original.eval();
-    const BF16Cache bf16_offsets{{0, source->get_byte_size()}};
-    ov::npuw::weights::Bank current(nullptr, "", "nested-current");
-    ov::npuw::weights::Bank legacy(nullptr, "", "nested-legacy", nullptr, 0);
-    auto prepared = current.prepare_tensor(original, "NPU");
-    EXPECT_EQ(prepared, original);
-    EXPECT_EQ(prepared.get_hash(), original.get_hash());
-    EXPECT_NO_THROW(prepared.validate_weightless_serialization(bf16_offsets));
-    EXPECT_THROW(legacy.prepare_tensor(original, "NPU").validate_weightless_serialization(bf16_offsets), ov::Exception);
-
-    std::stringstream serialized;
-    write(serialized, prepared);
-    ov::npuw::weights::LazyTensor restored;
-    read(serialized, restored);
-    WeightsContext::ConstsCache cache;
-    cache[{0, source->get_byte_size()}] = {source};
-    WeightsContext ctx(nullptr, "", cache, bf16_offsets);
-    restored.read_weight(ctx);
-    expect_tensors_equal(expected, restored.eval());
-    expect_lazy_tensor_transform_types_equal(original, restored);
-}
-
-TEST(SerializationTest, OVTypes_LazyTensor_legacy_canonical_bf16_requires_reexport) {
-    using namespace ov::npuw::s11n;
-    struct LegacyConstPayload {
-        void serialize(ov::npuw::orc::Stream& stream) {
-            std::string type = "f16";
-            ov::Shape shape{1};
-            std::size_t offset = 0;
-            std::size_t size = 2;
-            bool embedded = false;
-            stream & type & shape & offset & size & embedded;
-        }
-    };
-    struct LegacyReshapePayload {
-        void serialize(ov::npuw::orc::Stream& stream) {
-            bool initialized = true;
-            std::size_t hash = 42;
-            auto source = ov::npuw::orc::make_payload_section(1, 0, LegacyConstPayload{});
-            ov::Shape shape{1};
-            bool canonical = true;
-            stream & initialized & hash & source & shape & canonical;
-        }
-    };
-    const ScopedFile weights_file = write_binary_file("legacy_canonical_bf16", {0x80, 0x3f});
-    auto mapped = ov::load_mmap_object(weights_file.path);
-    auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-    WeightsContext ctx(weights, weights_file.path.string(), {}, BF16Cache{{0, 2}});
-    std::stringstream serialized;
-    auto stream = ov::npuw::orc::Stream::writer(serialized);
-    bool initialized = true;
-    std::size_t hash = 42;
-    auto reshape = ov::npuw::orc::make_payload_section(8, 0, LegacyReshapePayload{});
-    stream & initialized & hash & reshape;
-    ov::npuw::weights::LazyTensor restored;
-    read(serialized, restored);
-    std::stringstream legacy_copy;
-    EXPECT_NO_THROW(write(legacy_copy, restored));
-    try {
-        restored.read_weight(ctx);
-        FAIL() << "Expected legacy canonical BF16 weights to require re-export";
-    } catch (const ov::Exception& ex) {
-        EXPECT_NE(std::string(ex.what()).find("re-export"), std::string::npos) << ex.what();
-    }
-}
-
-TEST(SerializationTest, OVTypes_LazyTensor_legacy_const_bf16_requires_full_cache) {
-    using namespace ov::npuw::s11n;
-    const ScopedFile file = write_binary_file("legacy_const_bf16", {0x80, 0x3f});
-    auto mapped = ov::load_mmap_object(file.path);
-    auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-    WeightsContext ctx(weights, file.path.string(), {}, BF16Cache{{0, 2}});
-    auto source = make_weightless_constant_from_bytes(ov::element::f16, {1}, {0x00, 0x3c}, 0);
-    source->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-        ov::WeightlessCacheAttribute(2, 0, ov::element::bf16);
-    auto original = ov::npuw::weights::LazyTensor(source);
-    std::stringstream serialized;
-    write(serialized, original);
-    ov::npuw::weights::LazyTensor restored;
-    read(serialized, restored);
-    EXPECT_THROW(restored.read_weight(ctx), ov::Exception);
-
-    WeightsContext::ConstsCache cache;
-    cache[{0, 2}] = {source};
-    WeightsContext model_ctx(nullptr, "", cache, BF16Cache{{0, 2}});
-    EXPECT_THROW(restored.read_weight(model_ctx), ov::Exception);
-}
-
-TEST(SerializationTest, WeightlessSubmodelRejectsUnversionedBf16SourceBeforeExport) {
-    using namespace ov::npuw::s11n;
-    auto source = make_weightless_constant_from_bytes(ov::element::f16, {1}, {0x00, 0x3c}, 0);
-    source->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-        ov::WeightlessCacheAttribute(2, 0, ov::element::bf16);
-    auto desc = ov::npuw::CompiledModelDescTestAccessor::make();
-    auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc).get();
-    closure.closure.resize(1);
-    closure.closure_uid = {0};
-    closure.is_remote = {true};
-    desc.lazy_closure = {ov::npuw::weights::LazyTensor(source)};
-    WeightsContext ctx(true, {}, BF16Cache{{0, 2}});
-    std::stringstream legacy;
-    auto legacy_stream = Stream::writer(legacy);
-    EXPECT_THROW(desc.serialize(legacy_stream, ctx), ov::Exception);
-
-    desc.lazy_closure = {ov::npuw::weights::LazyTensor(source).canonicalize_constant_shape()};
-    std::stringstream current;
-    auto current_stream = Stream::writer(current);
-    EXPECT_NO_THROW(desc.serialize(current_stream, ctx));
-}
-
-TEST(SerializationTest, WeightlessHostTensorWithBf16OffsetIsEmbedded) {
-    using namespace ov::npuw::s11n;
-    ov::Tensor source(ov::element::f16, {1});
-    auto* bytes = static_cast<uint8_t*>(source.data());
-    bytes[0] = 0x80;
-    bytes[1] = 0x3f;
-    const std::unordered_map<const void*, std::size_t> offsets{{source.data(), 0}};
-    WeightsContext output(true, offsets, BF16Cache{{0, 2}});
-    std::vector<ov::Tensor> tensors{source};
-    std::stringstream serialized;
-    auto writer = ov::npuw::orc::Stream::writer(serialized);
-    ov::npuw::orc::serialize_weightless(writer, tensors, output);
-    std::vector<ov::Tensor> restored;
-    WeightsContext input;
-    auto reader = ov::npuw::orc::Stream::reader(serialized);
-    ov::npuw::orc::serialize_weightless(reader, restored, input);
-    ASSERT_EQ(restored.size(), 1u);
-    expect_tensors_equal(source, restored.front());
-}
-
-TEST(SerializationTest, OVTypes_LazyTensor_weightless_mappingsFollowViewLifetime) {
-    using namespace ov::npuw::s11n;
-    constexpr std::size_t count = 48;
-    std::vector<uint8_t> bytes(count * 4, 0x5a);
-    const ScopedFile weights_file = write_binary_file("mapping_lifetime", bytes);
-    auto mapped = ov::load_mmap_object(weights_file.path);
-    auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-    WeightsContext ctx(weights, weights_file.path.string(), {}, {});
-    std::vector<ov::npuw::weights::LazyTensor> tensors;
-    for (std::size_t i = 0; i < count; ++i) {
-        auto source = make_weightless_constant_from_bytes(ov::element::u8, {4}, {0x5a, 0x5a, 0x5a, 0x5a}, i * 4);
-        std::stringstream serialized;
-        auto original = ov::npuw::weights::LazyTensor(source);
-        write(serialized, original);
-        ov::npuw::weights::LazyTensor restored;
-        read(serialized, restored);
-        restored.read_weight(ctx);
-        tensors.push_back(restored);
-    }
-
-    std::vector<std::weak_ptr<void>> mappings;
-    std::size_t peak = 0;
-    for (auto& tensor : tensors) {
-        auto view = tensor.eval();
-        mappings.emplace_back(ov::get_tensor_impl(view)._so);
-        const auto live = std::count_if(mappings.begin(), mappings.end(), [](const auto& mapping) {
-            return !mapping.expired();
-        });
-        peak = std::max(peak, static_cast<std::size_t>(live));
-        EXPECT_EQ(live, 1);
-        view = ov::Tensor();
-        EXPECT_TRUE(mappings.back().expired());
-    }
-    EXPECT_EQ(peak, 1u);
-
-    std::vector<ov::Tensor> live_views;
-    std::vector<std::weak_ptr<void>> live_mappings;
-    for (std::size_t i = 0; i < 4; ++i) {
-        live_views.push_back(tensors[i].eval());
-        live_mappings.emplace_back(ov::get_tensor_impl(live_views.back())._so);
-    }
-    EXPECT_EQ(std::count_if(live_mappings.begin(),
-                            live_mappings.end(),
-                            [](const auto& mapping) {
-                                return !mapping.expired();
-                            }),
-              4);
-    live_views.clear();
-    EXPECT_EQ(std::count_if(live_mappings.begin(),
-                            live_mappings.end(),
-                            [](const auto& mapping) {
-                                return !mapping.expired();
-                            }),
-              0);
-
-    auto retained = tensors.front().eval();
-    std::weak_ptr<void> retained_mapping = ov::get_tensor_impl(retained)._so;
-    tensors.front().detach();
-    EXPECT_FALSE(retained_mapping.expired());
-    EXPECT_EQ(static_cast<const uint8_t*>(retained.data())[0], 0x5a);
-    retained = ov::Tensor();
-    EXPECT_TRUE(retained_mapping.expired());
-}
-
 TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_offset_oob) {
     // shape {4} u8 = 4 bytes, but the offset is far past the 8-byte weights file
     expect_lazy_weightless_mmap_rejected(ov::element::u8, ov::Shape{4}, 64 * 1024, 8, "u8_oob");
@@ -3541,6 +3143,39 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
 
     // offset (8) <= weights_size (8), but byte_size (8) > weights_size - offset (0)
     OV_EXPECT_THROW_HAS_SUBSTRING(res.eval(), ov::AssertFailure, "[NPU] ORC weight offset/size out of range");
+}
+
+TEST(SerializationTest, WeightlessMappingFollowsEvaluatedTensorLifetime) {
+    using namespace ov::npuw::s11n;
+    const ScopedFile weights_file = write_binary_file("mapping_lifetime", {1, 2, 3, 4});
+    auto constant = make_weightless_constant_from_bytes(ov::element::u8, {4}, {1, 2, 3, 4}, 0);
+    ov::npuw::weights::LazyTensor original(constant);
+    ov::npuw::weights::LazyTensor restored;
+    std::stringstream stream;
+    write(stream, original);
+    read(stream, restored);
+    {
+        auto mapped = ov::load_mmap_object(weights_file.path);
+        auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
+        WeightsContext ctx(weights, weights_file.path.string(), {}, {});
+        restored.read_weight(ctx);
+    }
+
+    std::weak_ptr<void> mapping;
+    {
+        auto tensor = restored.eval();
+        mapping = ov::get_tensor_impl(tensor)._so;
+        EXPECT_FALSE(mapping.expired());
+    }
+    EXPECT_TRUE(mapping.expired());
+    {
+        auto tensor = restored.eval();
+        mapping = ov::get_tensor_impl(tensor)._so;
+        restored.detach();
+        EXPECT_FALSE(mapping.expired());
+        EXPECT_EQ(tensor.data<const uint8_t>()[3], 4);
+    }
+    EXPECT_TRUE(mapping.expired());
 }
 
 TEST(SerializationTest, MmapWeights_releases_provider_handle) {

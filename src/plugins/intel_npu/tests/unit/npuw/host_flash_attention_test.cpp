@@ -1659,8 +1659,7 @@ protected:
 
     std::shared_ptr<ov::npuw::CompiledModel> compile(bool fused,
                                                      bool short_tiles = false,
-                                                     bool alternating_masks = false,
-                                                     int32_t bank_version = -1) {
+                                                     bool alternating_masks = false) {
         std::vector<std::shared_ptr<ov::Model>> models;
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
@@ -1752,8 +1751,7 @@ protected:
                                                                  {"NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "attn"},
                                                                  {"NPUW_ATTN", "HFA"},
                                                                  {"NPUW_ATTN_HFA_FUSED", fused ? "YES" : "NO"},
-                                                                 {"NPUW_ATTN_HFA_MASK_SKIPPING", "YES"},
-                                                                 {"NPUW_BANK_COMPATIBILITY_VERSION", bank_version}});
+                                                                 {"NPUW_ATTN_HFA_MASK_SKIPPING", "YES"}});
         m_hfa = nullptr;
         for (size_t idx = 0; idx < compiled->m_compiled_submodels.size(); ++idx) {
             auto& desc = compiled->m_compiled_submodels[idx];
@@ -1981,30 +1979,6 @@ TEST_F(HostFlashAttentionRuntimeTest, MaskedTileExportImport) {
     }
     ASSERT_NE(m_hfa, nullptr);
     ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
-    check(imported, QUERY_SIZE + 3);
-}
-
-TEST_F(HostFlashAttentionRuntimeTest, BankVersionZeroExportImport) {
-    auto compiled = compile(true, false, false, 0);
-    std::stringstream stream;
-    compiled->export_model(stream);
-    const auto root = ov::npuw::orc::read_file(stream);
-    const auto bank = std::find_if(root.children.begin(), root.children.end(), [](const auto& child) {
-        return child.type == ov::npuw::weights::Bank::kOrcType;
-    });
-    ASSERT_NE(bank, root.children.end());
-    EXPECT_EQ(bank->version, 0u);
-    stream.clear();
-    stream.seekg(0);
-    auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
-    EXPECT_EQ(imported->get_weights_bank()->get_version(), 0u);
-    m_hfa = nullptr;
-    for (auto& desc : imported->m_compiled_submodels) {
-        if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
-            m_hfa = hfa;
-        }
-    }
-    ASSERT_NE(m_hfa, nullptr);
     check(imported, QUERY_SIZE + 3);
 }
 
