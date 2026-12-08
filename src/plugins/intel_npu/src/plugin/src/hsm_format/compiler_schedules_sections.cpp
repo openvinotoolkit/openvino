@@ -55,7 +55,7 @@ std::vector<std::shared_ptr<CREToken>> ELFMainScheduleSection::get_cre_tokens(
     const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
     /*all_registered_sections*/) const {
     OPENVINO_ASSERT(get_id().has_value());
-    m_logger.debug("Added ELF_MAIN_SCHEDULE_%u to the CRE", get_id().value().get_value());
+    m_logger.debug("Returned ELF_MAIN_SCHEDULE_%u for CRE registration", get_id().value().get_value());
     return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
 }
 
@@ -179,7 +179,7 @@ ELFInitSchedulesSection::ELFInitSchedulesSection(
 std::vector<std::shared_ptr<CREToken>> ELFInitSchedulesSection::get_cre_tokens(
     const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
     /*all_registered_sections*/) const {
-    m_logger.debug("Added the ELF_INIT_SCHEDULES section type to the CRE");
+    m_logger.debug("Returned the ELF_INIT_SCHEDULES section type for CRE registration");
     return {std::make_shared<SectionType>(get_type())};
 }
 
@@ -368,7 +368,7 @@ std::vector<std::shared_ptr<CREToken>> DynamicScheduleSection::get_cre_tokens(
     const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
     /*all_registered_sections*/) const {
     OPENVINO_ASSERT(get_id().has_value());
-    m_logger.debug("Added DYNAMIC_SCHEDULE_%u to the CRE", get_id().value().get_value());
+    m_logger.debug("Returned DYNAMIC_SCHEDULE_%u for CRE registration", get_id().value().get_value());
     return {std::make_shared<SectionType>(get_type()), std::make_shared<SectionID>(get_id().value())};
 }
 

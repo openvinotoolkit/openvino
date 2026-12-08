@@ -18,7 +18,7 @@ BatchSizeSection::BatchSizeSection(const int64_t batch_size)
 std::vector<std::shared_ptr<CREToken>> BatchSizeSection::get_cre_tokens(
     const std::unordered_map<SectionID, std::shared_ptr<ISection>>&
     /*all_registered_sections*/) const {
-    m_logger.debug("Added the BATCH_SIZE section type to the CRE");
+    m_logger.debug("Returned the BATCH_SIZE section type for CRE registration");
     return {std::make_shared<SectionType>(get_type())};
 }
 
