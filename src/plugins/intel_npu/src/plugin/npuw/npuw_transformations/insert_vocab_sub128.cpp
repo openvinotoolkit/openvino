@@ -144,10 +144,9 @@ public:
 
         auto callback = [=](opp::Matcher& matcher) {
             const auto& values = matcher.get_pattern_value_map();
-            const auto vocab = dq.vocab(values);
             dq.shift(values);
             if (shifted) {
-                shifted->push_back(vocab);
+                shifted->push_back(dq.vocab(values));
             }
             return true;
         };
