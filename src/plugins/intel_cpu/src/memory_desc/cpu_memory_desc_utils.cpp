@@ -111,6 +111,9 @@ CpuBlockedMemoryDescPtr MemoryDescUtils::generateCpuBlockedMemoryDesc(const ov::
         // the innermost dimension always steps by exactly one element for sub-byte types, since
         // its byte stride is an unaddressable placeholder that cannot go through the formula above
         if (bitwidth < CHAR_BIT) {
+            OPENVINO_ASSERT(byte_strides.back() == element_type.size(),
+                            "Sub-byte tensor must have a dense innermost dimension, got byte stride ",
+                            byte_strides.back());
             blk_strides.back() = 1;
         }
     }

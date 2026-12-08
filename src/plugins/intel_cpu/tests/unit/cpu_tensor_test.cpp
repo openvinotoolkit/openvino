@@ -7,6 +7,7 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 
+#include <climits>
 #include <limits>
 #include <openvino/core/shape.hpp>
 #include <openvino/core/strides.hpp>
@@ -216,6 +217,42 @@ TEST_F(CPUTensorTest, canAccessSubBytePaddedTensorStrides) {
     std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
     ASSERT_EQ(ov::element::u4, t->get_element_type());
     ASSERT_EQ(ov::Strides({64, 1}), t->get_strides());
+}
+
+TEST_F(CPUTensorTest, reportsByteStridesForAllSubByteTypes) {
+    // the mocked descriptor keeps a reference to its strides, so they must outlive the tensor
+    const auto dense_strides = ov::Strides({16, 1});
+    const auto padded_strides = ov::Strides({32, 1});
+    for (const auto& type : {ov::element::u2, ov::element::u4, ov::element::i4, ov::element::nf4, ov::element::f4e2m1}) {
+        SCOPED_TRACE(type.get_type_name());
+        const size_t row_bytes = 16 * type.bitwidth() / CHAR_BIT;
+
+        auto dense_memptr = create_memory(create_memdesc(type, Shape{2, 16}, dense_strides));
+        ov::intel_cpu::Tensor dense(dense_memptr);
+        EXPECT_EQ(dense.get_strides(), ov::Strides({row_bytes, 1}));
+
+        auto padded_memptr = create_memory(create_memdesc(type, Shape{2, 16}, padded_strides));
+        ov::intel_cpu::Tensor padded(padded_memptr);
+        EXPECT_EQ(padded.get_strides(), ov::Strides({2 * row_bytes, 1}));
+    }
+}
+
+TEST_F(CPUTensorTest, reportsUnitByteStrideForOneDimensionalSubByteTensor) {
+    Shape shape{16};
+    auto strides = ov::Strides({1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    EXPECT_EQ(t->get_strides(), ov::Strides({1}));
+}
+
+TEST_F(CPUTensorTest, reportsStridesForZeroSizedSubByteTensor) {
+    Shape shape{2, 0};
+    auto strides = ov::Strides({0, 0});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    EXPECT_EQ(t->get_strides(), ov::Strides({0, 0}));
 }
 
 TEST_F(CPUTensorTest, canAccessNonUnitInnermostStrideForByteGranularType) {

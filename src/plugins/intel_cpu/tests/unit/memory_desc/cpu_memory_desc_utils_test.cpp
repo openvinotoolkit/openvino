@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -88,4 +89,78 @@ TEST(GenerateCpuBlockedMemoryDescTest, UnalignedSubByteShapeFallsBackToRowMajorS
     const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor));
 
     EXPECT_EQ(desc->getStrides(), VectorDims({3, 1}));
+}
+
+class GenerateCpuBlockedMemoryDescSubByteTest : public ::testing::TestWithParam<ov::element::Type> {
+protected:
+    static constexpr size_t cols = 16;
+
+    size_t row_bytes() const {
+        return cols * GetParam().bitwidth() / CHAR_BIT;
+    }
+};
+
+TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, DenseTensorUsesRowMajorStrides) {
+    std::vector<uint8_t> buffer(2 * row_bytes());
+    ov::Tensor tensor(GetParam(), ov::Shape{2, cols}, buffer.data());
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor));
+
+    EXPECT_EQ(desc->getStrides(), VectorDims({cols, 1}));
+}
+
+TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, PaddedTensorConvertsByteStridesToElementStrides) {
+    const auto padded_row_bytes = 2 * row_bytes();
+    std::vector<uint8_t> buffer(2 * padded_row_bytes);
+    ov::Tensor tensor(GetParam(), ov::Shape{2, cols}, buffer.data(), ov::Strides{padded_row_bytes, 1});
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor));
+
+    EXPECT_EQ(desc->getStrides(), VectorDims({2 * cols, 1}));
+}
+
+TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, RoiTensorKeepsRowStrideOfParent) {
+    std::vector<uint8_t> buffer(4 * row_bytes());
+    ov::Tensor parent(GetParam(), ov::Shape{4, cols}, buffer.data());
+    ov::Tensor roi(parent, ov::Coordinate{1, 0}, ov::Coordinate{3, cols});
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(roi));
+
+    EXPECT_EQ(desc->getShape().getStaticDims(), VectorDims({2, cols}));
+    EXPECT_EQ(desc->getStrides(), VectorDims({cols, 1}));
+}
+
+TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, OneDimensionalTensorHasUnitStride) {
+    std::vector<uint8_t> buffer(row_bytes());
+    ov::Tensor tensor(GetParam(), ov::Shape{cols}, buffer.data());
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor));
+
+    EXPECT_EQ(desc->getStrides(), VectorDims({1}));
+}
+
+TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, ZeroSizedTensorKeepsShape) {
+    ov::Tensor tensor(GetParam(), ov::Shape{0, cols});
+
+    CpuBlockedMemoryDescPtr desc;
+    ASSERT_NO_THROW(desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor)));
+    EXPECT_EQ(desc->getShape().getStaticDims(), VectorDims({0, cols}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SubByteTypes,
+    GenerateCpuBlockedMemoryDescSubByteTest,
+    ::testing::Values(ov::element::u2, ov::element::u4, ov::element::i4, ov::element::nf4, ov::element::f4e2m1),
+    [](const ::testing::TestParamInfo<ov::element::Type>& info) {
+        return info.param.get_type_name();
+    });
+
+TEST(GenerateCpuBlockedMemoryDescTest, NonByteAlignedBitWidthFallsBackToRowMajorStrides) {
+    // u3 values straddle byte boundaries, so byte strides are not representable.
+    std::vector<uint8_t> buffer(6);
+    ov::Tensor tensor(ov::element::u3, ov::Shape{2, 8}, buffer.data());
+
+    const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor));
+
+    EXPECT_EQ(desc->getStrides(), VectorDims({8, 1}));
 }
