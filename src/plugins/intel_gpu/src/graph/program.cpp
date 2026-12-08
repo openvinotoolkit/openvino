@@ -783,13 +783,17 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                     return true;
                 }
                 const auto& parameter = get_node(id).get_output_layout();
-                return !parameter.is_dynamic() && parameter.get_shape().size() == 1 && parameter.get_shape()[0] == count &&
-                       parameter.data_type == data_types::f16;
+                // The prediction reuses the router's own parameter memory, so only the element count matters ([E] or [1, E]).
+                const bool valid = !parameter.is_dynamic() && parameter.count() == count && parameter.get_linear_size() == count &&
+                                   parameter.data_type == data_types::f16;
+                if (!valid) {
+                    link.rejection_reason = "unsupported_router_parameter_layout " + id + " " + parameter.to_short_string();
+                }
+                return valid;
             };
             if (!validate_parameter(link.projection_bias, link.experts) ||
                 !validate_parameter(link.routing_bias, link.experts) ||
                 !validate_parameter(link.routing_eps, 1)) {
-                link.rejection_reason = "unsupported_router_parameter_layout";
                 return les_router_status::unsupported_layout;
             }
             return les_router_status::supported;
