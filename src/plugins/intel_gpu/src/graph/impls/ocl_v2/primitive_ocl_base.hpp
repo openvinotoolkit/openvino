@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "common_utils/dispatch_utils.hpp"
 #include "common_utils/kernel_generator_base.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/network.hpp"
@@ -235,6 +236,9 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
         if (kd.need_dispatch_data_update) {
             kd.update_dispatch_data_func(*instance.get_impl_params(), kd, m_rt_params.get());
+            // Every ocl_v2 dispatch passes through here, so the work-group limits are checked once for all of them
+            // (kernel_selector checks them in KernelBase::CheckDispatchData()).
+            check_work_group_limits(stage.kernel->get_id(), params.workGroups.local, instance.get_impl_params()->get_device_info());
             kd.need_dispatch_data_update = false;
         }
 

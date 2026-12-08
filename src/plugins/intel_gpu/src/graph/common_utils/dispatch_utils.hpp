@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 #include <vector>
 
 #include "intel_gpu/runtime/device_info.hpp"
@@ -19,6 +20,12 @@ enum class ChannelName : uint8_t { X = 0, Y = 1, Z = 2, W = 3, U = 4, V = 5, FEA
 // Returns the per-dimension limit capped by max_work_group_size, or max_work_group_size alone when the per-dimension
 // limit is unknown, and is never below 1 (the same as kernel_selector's EngineInfo::GetMaxWorkItemSize()).
 size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim);
+
+// Throws when the local size `lws` of kernel `kernel_id` exceeds a work-group limit of the device: the per-dimension
+// limits (get_max_work_item_size) or max_work_group_size. A local size the runtime chooses (an empty lws or one with a
+// zero) is not checked. It is the ocl_v2 counterpart of kernel_selector's KernelBase::CheckDispatchData(), limited to
+// the limits every device enforces: OpenCL 2.0 allows a global size that the local size does not divide.
+void check_work_group_limits(const std::string& kernel_id, const std::vector<size_t>& lws, const cldnn::device_info& info);
 
 std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
                                     const cldnn::device_info& info,

@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "intel_gpu/runtime/utils.hpp"
+#include "openvino/core/except.hpp"
 
 namespace ov::intel_gpu {
 
@@ -18,6 +19,32 @@ size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim) {
                                ? std::min(info.max_work_item_sizes[dim], info.max_work_group_size)
                                : info.max_work_group_size;
     return std::max<size_t>(1, static_cast<size_t>(limit));
+}
+
+void check_work_group_limits(const std::string& kernel_id, const std::vector<size_t>& lws, const cldnn::device_info& info) {
+    // Nothing to check against for a device that reports no work-group limit, or for a local size the runtime chooses.
+    if (info.max_work_group_size == 0 || lws.empty() || std::find(lws.begin(), lws.end(), size_t{0}) != lws.end()) {
+        return;
+    }
+    auto lws_to_string = [&lws]() {
+        std::string s = "(";
+        for (size_t dim = 0; dim < lws.size(); ++dim) {
+            s += (dim == 0 ? "" : ", ") + std::to_string(lws[dim]);
+        }
+        return s + ")";
+    };
+    // Each extent is checked before the product is formed, so the product of the at most three of them cannot overflow.
+    size_t total = 1;
+    for (size_t dim = 0; dim < lws.size(); ++dim) {
+        const size_t max_in_dim = get_max_work_item_size(info, dim);
+        OPENVINO_ASSERT(lws[dim] <= max_in_dim,
+                        "[GPU] Kernel '", kernel_id, "' has the local size ", lws_to_string(), ", whose dimension ", dim,
+                        " exceeds the device limit of ", max_in_dim, " work-items");
+        total *= lws[dim];
+    }
+    OPENVINO_ASSERT(total <= info.max_work_group_size,
+                    "[GPU] Kernel '", kernel_id, "' has the local size ", lws_to_string(), " of ", total,
+                    " work-items, more than the device limit of ", info.max_work_group_size);
 }
 
 std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,
