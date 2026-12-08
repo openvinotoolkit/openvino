@@ -21,6 +21,11 @@ public:
     program_node& input(size_t index = 0) const {
         return get_dependency(index);
     }
+
+    // The output shapes follow the input shapes only, no input values are read on the host
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
 };
 using qsa_indexer_node = typed_program_node<qsa_indexer>;
 

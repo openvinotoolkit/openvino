@@ -21,6 +21,12 @@ public:
     program_node& input(size_t index = 0) const {
         return get_dependency(index);
     }
+
+    // The output shapes follow the index query shape only. With the default (all inputs), shape inference waited for
+    // every input to be computed on the GPU, a host sync in each QSA layer of every decode step.
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
 };
 using paged_qsa_indexer_node = typed_program_node<paged_qsa_indexer>;
 
