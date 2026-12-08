@@ -7862,7 +7862,8 @@ TEST(fully_connected_onednn_gpu, f32_compressed_padded_high_rank_input_onednn) {
                     expected += activation(r, k) * weight(o, k);
                 expected *= scale_of(o);
                 const float actual = output[static_cast<size_t>(row_fastest ? o * rows + r : r * ofm + o)];
-                if (std::abs(expected - actual) > 2e-2f) {
+                // negated so that a NaN counts as wrong
+                if (!(std::abs(expected - actual) <= 2e-2f)) {
                     if (wrong++ == 0) {
                         ADD_FAILURE() << "first wrong value at row " << r << " ofm " << o << ": expected " << expected << ", got " << actual;
                     }
@@ -7937,7 +7938,8 @@ TEST(fully_connected_onednn_gpu, f32_compressed_padded_weights_onednn) {
                 for (int64_t k = 0; k < ifm; ++k)
                     expected += activation(r, k) * weight(o, k);
                 expected *= scale_of(o);
-                if (std::abs(expected - output[static_cast<size_t>(r * ofm + o)]) > 2e-2f)
+                // negated so that a NaN counts as wrong
+                if (!(std::abs(expected - output[static_cast<size_t>(r * ofm + o)]) <= 2e-2f))
                     ++wrong;
             }
         }
