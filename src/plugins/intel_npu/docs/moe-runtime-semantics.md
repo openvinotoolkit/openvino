@@ -79,12 +79,3 @@ is insufficient. Other cases retain the host-routed default.
 Explicit routing hints are preserved. Device routing remains unsupported for
 prefill, and explicit device decode must satisfy the core lowering requirements.
 `DENSE` remains restricted to CPU execution.
-
-## FUSED stage contract
-
-`NPUW_LLM_PREFILL_MOE_HINT=FUSED` and `NPUW_LLM_GENERATE_MOE_HINT=FUSED` are
-independent opt-ins that fuse supported three-GEMM experts into
-`MOECompressed`. Two-GEMM experts and nonzero or dynamic expert biases are not
-supported. The selected backend must support the fused operation and stage.
-Unsupported detected experts or backend compilation fail explicitly.
-`NPUW_ACC_CHECK` is not supported with FUSED.

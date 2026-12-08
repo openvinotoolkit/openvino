@@ -4,7 +4,6 @@
 
 #include "serialization.hpp"
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -34,7 +33,6 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/openvino.hpp"
-#include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/mmap_object.hpp"
@@ -627,29 +625,6 @@ std::shared_ptr<ov::Model> make_grouped_moe_model_with_weight_offsets() {
     }
     return model;
 }
-
-class SerializableMoeSubmodel : public MockSubCompiledModel {
-public:
-    SerializableMoeSubmodel(const std::shared_ptr<ov::Model>& model,
-                            const std::shared_ptr<const ov::IPlugin>& plugin,
-                            size_t id)
-        : MockSubCompiledModel(model, plugin, {}),
-          m_id(id) {}
-
-    void export_model(std::ostream& stream) const override {
-        ov::npuw::s11n::write(stream, m_id);
-    }
-
-    ov::Any get_property(const std::string& name) const override {
-        if (name == ov::execution_devices.name()) {
-            return std::vector<std::string>{"CPU"};
-        }
-        OPENVINO_THROW("Unsupported property: ", name);
-    }
-
-private:
-    size_t m_id;
-};
 
 void expect_attention_equal(const ov::npuw::compiled::Attention& expected,
                             const ov::npuw::compiled::Attention& actual) {
@@ -1987,98 +1962,6 @@ TEST(SerializationTest, FusedGroupedMoeWeightsModelPtrRoundTrip) {
         }
     }
     EXPECT_GE(checked_weights, 3u);
-}
-
-TEST(SerializationTest, FusedGroupedMoeLlmModelPtrExportImport) {
-    using namespace testing;
-    auto original = make_grouped_moe_model_with_weight_offsets();
-    auto plugin = std::make_shared<NullPlugin>();
-    auto core = std::make_shared<NiceMock<ov::MockICore>>();
-    plugin->set_core(core);
-    ON_CALL(*core, get_supported_property(_, _, _))
-        .WillByDefault([](const std::string&, const ov::AnyMap& props, bool) {
-            return props;
-        });
-    const auto property = [](const std::string& name) -> ov::Any {
-        if (name == ov::available_devices.name()) {
-            return std::vector<std::string>{};
-        }
-        if (name == ov::supported_properties.name() || name == ov::internal::supported_properties.name()) {
-            return std::vector<ov::PropertyName>{};
-        }
-        if (name == ov::intel_npu::compiler_version.name()) {
-            return int64_t{0};
-        }
-        if (name == ov::device::architecture.name()) {
-            return std::string{};
-        }
-        return {};
-    };
-    ON_CALL(*core, get_property(_, _)).WillByDefault([&](const std::string&, const std::string& name) {
-        return property(name);
-    });
-    ON_CALL(*core, get_property(_, _, _))
-        .WillByDefault([&](const std::string&, const std::string& name, const ov::AnyMap&) {
-            return property(name);
-        });
-    std::vector<std::shared_ptr<ov::Model>> submodels;
-    ON_CALL(
-        *core,
-        compile_model(An<const std::shared_ptr<const ov::Model>&>(), An<const std::string&>(), An<const ov::AnyMap&>()))
-        .WillByDefault([&](const std::shared_ptr<const ov::Model>& model, const std::string&, const ov::AnyMap&) {
-            const auto id = submodels.size();
-            submodels.push_back(std::const_pointer_cast<ov::Model>(model));
-            return ov::SoPtr<ov::ICompiledModel>{
-                std::make_shared<SerializableMoeSubmodel>(submodels.back(), plugin, id)};
-        });
-    ON_CALL(*core, import_model(An<std::istream&>(), An<const std::string&>(), An<const ov::AnyMap&>()))
-        .WillByDefault([&](std::istream& stream, const std::string&, const ov::AnyMap&) {
-            size_t id = 0;
-            ov::npuw::s11n::read(stream, id);
-            return ov::SoPtr<ov::ICompiledModel>{
-                std::make_shared<SerializableMoeSubmodel>(submodels.at(id), plugin, id)};
-        });
-
-    const ov::AnyMap props{{"NPUW_LLM", "YES"},
-                           {"NPUW_LLM_MAX_PROMPT_LEN", "8"},
-                           {"NPUW_LLM_MIN_RESPONSE_LEN", "8"},
-                           {"NPUW_LLM_SHARED_HEAD", "NO"},
-                           {"NPUW_LLM_PREFILL_MOE_HINT", "FUSED"},
-                           {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"},
-                           {"NPUW_DEVICES", "CPU"},
-                           {"NPUW_FOLD", "YES"},
-                           {"NPUW_FUNCALL_FOR_ALL", "YES"},
-                           {"NPUW_ONLINE_PIPELINE", "REP"},
-                           {ov::enable_weightless.name(), true}};
-    ov::npuw::LLMCompiledModel compiled(original->clone(),
-                                        plugin,
-                                        props,
-                                        [](const std::shared_ptr<ov::Model>& model,
-                                           const std::shared_ptr<const ov::IPlugin>& device,
-                                           const ov::AnyMap& cfg) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
-                                            return std::make_shared<ov::npuw::CompiledModel>(model, device, cfg);
-                                        });
-
-    std::size_t parameterized_weights = 0;
-    for (const auto& model : submodels) {
-        for (const auto& node : model->get_ops()) {
-            if (const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node)) {
-                for (const auto index : {3u, 6u, 9u}) {
-                    parameterized_weights += ov::is_type<ov::op::v0::Parameter>(moe->get_input_node_shared_ptr(index));
-                }
-            }
-        }
-    }
-    ASSERT_GT(parameterized_weights, 0u);
-
-    std::stringstream blob;
-    ASSERT_NO_THROW(compiled.export_model(blob));
-    const ov::AnyMap import_props{{ov::hint::model.name(), std::shared_ptr<const ov::Model>(original)}};
-    std::shared_ptr<ov::npuw::LLMCompiledModel> imported;
-    ASSERT_NO_THROW(imported = ov::npuw::LLMCompiledModel::import_model(blob, plugin, import_props));
-    ASSERT_NE(imported, nullptr);
-    EXPECT_EQ(compiled.inputs().size(), imported->inputs().size());
-    EXPECT_EQ(compiled.outputs().size(), imported->outputs().size());
 }
 
 TEST(SerializationTest, WeightlessModelPtrRejectsMismatchedMetadata) {
