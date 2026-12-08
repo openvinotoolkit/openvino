@@ -43,7 +43,8 @@ class TestTFHubConvertModel(TestConvertModel):
     def setup_class(self):
         self.model_dir = tempfile.TemporaryDirectory()
 
-    @retry(3, exceptions=(OSError,), delay=5)
+    # OpError: TF Hub fails to rename the downloaded module on Windows when another process holds it
+    @retry(3, exceptions=(OSError, tf.errors.OpError), delay=5, exponential_backoff=True, max_delay=30)
     def load_model(self, model_name, model_link: str):
         if is_hf_link(model_link):
             model_cached = snapshot_download(model_name)  # required to avoid HF rate limits

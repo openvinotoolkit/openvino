@@ -53,7 +53,8 @@ class TestTFReadModel(TestConvertModel):
             pass
         return None
 
-    @retry(3, exceptions=(OSError,), delay=5)
+    # OpError: TF Hub fails to rename the downloaded module on Windows when another process holds it
+    @retry(3, exceptions=(OSError, tf.errors.OpError), delay=5, exponential_backoff=True, max_delay=30)
     def load_model(self, _, model_link: str):
         # inference model from a disk
         # so use model path for both TF and OV inferences
