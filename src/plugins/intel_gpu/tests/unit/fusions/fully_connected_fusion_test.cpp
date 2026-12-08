@@ -2,11 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
+#include <cmath>
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/dynamic_quantize.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
+#include <intel_gpu/primitives/swiglu.hpp>
 #include <intel_gpu/runtime/experimental_mixed_swiglu.hpp>
 #include <limits>
+
 #include "fully_connected_inst.h"
+#include "fusion_test_common.hpp"
 #include "intel_gpu/op/fully_connected.hpp"
 #include "openvino/opsets/opset13.hpp"
 #include "openvino/pass/manager.hpp"
@@ -14,20 +24,9 @@
 #include "openvino/runtime/exec_model_info.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/experimental_mixed_swiglu.hpp"
-#include "transformations/rt_info/disable_precision_conversion.hpp"
-#include "fusion_test_common.hpp"
 #include "primitive_inst.h"
-
-#include <intel_gpu/primitives/input_layout.hpp>
-#include <intel_gpu/primitives/quantize.hpp>
-#include <intel_gpu/primitives/eltwise.hpp>
-#include <intel_gpu/primitives/fully_connected.hpp>
-#include <intel_gpu/primitives/swiglu.hpp>
-#include <intel_gpu/primitives/data.hpp>
-#include <intel_gpu/primitives/crop.hpp>
-#include <intel_gpu/primitives/dynamic_quantize.hpp>
-
-#include <cmath>
+#include "test_utils.h"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -1809,8 +1808,8 @@ TEST(smoke_fully_connected_mixed_swiglu, marked_projection_with_unfused_fc_outpu
     auto matmul = std::make_shared<ops::MatMul>(input, convert, false, true);
     matmul->set_friendly_name("projection");
     auto split = std::make_shared<ops::VariadicSplit>(matmul,
-                                                     ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
-                                                     ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
+                                                      ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                      ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
     auto swish = std::make_shared<ops::Swish>(split->output(0));
     auto product = std::make_shared<ops::Multiply>(swish, split->output(1));
     auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
@@ -1891,8 +1890,7 @@ TEST(smoke_fully_connected_mixed_swiglu, marked_projection_with_unfused_fc_outpu
     ASSERT_NE(runtime_swiglu, nullptr);
     const auto& fc_info = runtime_fc->get_rt_info();
     ASSERT_NE(fc_info.find("weights_precision"), fc_info.end());
-    EXPECT_EQ(fc_info.at("weights_precision").as<std::string>(), "f16")
-        << fc_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+    EXPECT_EQ(fc_info.at("weights_precision").as<std::string>(), "f16") << fc_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
     ASSERT_EQ(runtime_swiglu->get_input_size(), 1);
     EXPECT_EQ(runtime_swiglu->get_input_node_shared_ptr(0), runtime_fc);
 }

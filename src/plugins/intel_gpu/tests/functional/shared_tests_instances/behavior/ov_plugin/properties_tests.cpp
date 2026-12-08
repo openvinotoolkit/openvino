@@ -6,20 +6,21 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <openvino/runtime/auto/properties.hpp>
 #include <sstream>
 #include <string>
-#include <utility>
-#include <openvino/runtime/auto/properties.hpp>
 #include <thread>
+#include <utility>
 
-#include "intel_gpu/runtime/internal_properties.hpp"
 #include "common_test_utils/common_utils.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 
 #ifdef ENABLE_DEBUG_CAPS
 #    include <cmath>
+
 #    include "openvino/opsets/opset13.hpp"
 #    include "openvino/runtime/exec_model_info.hpp"
 #endif
@@ -775,8 +776,8 @@ TEST(MixedSwiGLUFullPipeline, smoke_DisabledBackendFusionKeepsHalfWeights) {
     auto convert = std::make_shared<ops::Convert>(weights, ov::element::f32);
     auto matmul = std::make_shared<ops::MatMul>(input, convert, false, true);
     auto split = std::make_shared<ops::VariadicSplit>(matmul,
-                                                     ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
-                                                     ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
+                                                      ops::Constant::create(ov::element::i64, ov::Shape{}, {-1}),
+                                                      ops::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs}));
     auto product = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(split->output(0)), split->output(1));
     auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
     ScopedEnvironmentVariable enable_fusion("OV_GPU_DISABLE_FC_SWIGLU_FUSION", "0");
@@ -791,8 +792,7 @@ TEST(MixedSwiGLUFullPipeline, smoke_DisabledBackendFusionKeepsHalfWeights) {
     fused_request.infer();
     const auto fused_profile = fused_request.get_profiling_info();
     if (std::none_of(fused_profile.begin(), fused_profile.end(), [](const ov::ProfilingInfo& info) {
-            return info.status == ov::ProfilingInfo::Status::EXECUTED &&
-                   info.exec_type.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
+            return info.status == ov::ProfilingInfo::Status::EXECUTED && info.exec_type.find("fully_connected_gpu_swiglu_mixed") != std::string::npos;
         })) {
         GTEST_SKIP() << "The device does not select the experimental mixed SwiGLU kernel";
     }

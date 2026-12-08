@@ -2,28 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-#include "common_test_utils/common_utils.hpp"
-#include "intel_gpu/graph/serialization/binary_buffer.hpp"
-#include "intel_gpu/graph/serialization/string_serializer.hpp"
-
-#include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
-
-#include "openvino/op/constant.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/paged_attention.hpp"
-#include "openvino/op/subtract.hpp"
-#include "ov_ops/moe_compressed.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <variant>
 #include <vector>
+
+#include "common_test_utils/common_utils.hpp"
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/graph/serialization/string_serializer.hpp"
+#include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/subtract.hpp"
+#include "ov_ops/moe_compressed.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
@@ -577,7 +576,9 @@ TEST(execution_config, mixed_swiglu_config_file_does_not_override_property) {
     const auto path = ov::test::utils::generateTestFilePrefix() + "_swiglu_config.json";
     struct FileCleanup {
         std::string path;
-        ~FileCleanup() { std::filesystem::remove(path); }
+        ~FileCleanup() {
+            std::filesystem::remove(path);
+        }
     } cleanup{path};
     {
         std::ofstream file(path);
