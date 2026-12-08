@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -481,8 +481,12 @@ class HostMaskTemplates {
         auto col = compare ? unsqueeze(compare->input_value(0), 0) : std::nullopt;
         auto row = compare ? unsqueeze(compare->input_value(1), 1) : std::nullopt;
         auto row_range = row ? op<ov::op::v4::Range>(*row) : nullptr;
-        auto start = row_range ? convert(row_range->input_value(0), ov::element::i32) : std::nullopt;
-        auto add = start ? binary<ov::op::v1::Add>(*start) : nullptr;
+        std::shared_ptr<ov::op::v1::Add> add;
+        if (row_range) {
+            if (auto start = convert(row_range->input_value(0), ov::element::i32)) {
+                add = binary<ov::op::v1::Add>(*start);
+            }
+        }
         auto offset = add ? number(add->input_value(1)) : std::nullopt;
         auto ones = lower ? op<ov::op::v3::Broadcast>(lower->input_value(1)) : nullptr;
         if (!select || !col || !row_range || !offset || !ones || !dimensions(add->input_value(0), {m_history})) {

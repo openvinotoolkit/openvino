@@ -2635,8 +2635,9 @@ TEST_P(HostFlashAttentionInt8HostMaskRuntimeTest, HostMaskOnOffMatchWithMaskedTi
                       ov::element::f32);
         }
         EXPECT_EQ(host->_compiled_tile_model->inputs().size(), fused ? 9u : 10u);
-        if (fused)
+        if (fused) {
             EXPECT_EQ(host->_compiled_masked_tile_model->inputs().size(), 10u);
+        }
         EXPECT_EQ(host->_compiled_final_tile_model->inputs().size(), 7u);
         auto on_request = on->create_infer_request();
         auto off_request = off->create_infer_request();

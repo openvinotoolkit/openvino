@@ -491,8 +491,8 @@ void extract_and_copy_tile(const ov::SoPtr<ov::ITensor>& source_tensor,
         OPENVINO_ASSERT(source_tensor->get_element_type() == dest_tensor->get_element_type());
         ov::npuw::util::make_tensor_slice(source_tensor,
                                           sequence_dim,
-                                          sequence_offset,
-                                          sequence_offset + sequence_length)
+                                          static_cast<uint32_t>(sequence_offset),
+                                          static_cast<uint32_t>(sequence_offset + sequence_length))
             ->copy_to(dest_tensor._ptr);
         return;
     }
