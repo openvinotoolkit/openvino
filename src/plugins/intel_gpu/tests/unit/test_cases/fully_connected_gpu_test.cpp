@@ -6744,6 +6744,102 @@ TEST(fully_connected_gpu, compressed_i8_f16_16_rows_legacy_shape_infer_plain_for
     test_compressed_fc_legacy_shape_infer_format(data_types::f16, 16);
 }
 
+// fully_connected_gpu_bfyx_ref is the only FC kernel that unpacks a non-scalar 4-bit zero point (the others read the packed
+// pair as one byte) and the only one that decompresses into yxfb. So such an FC stays on the yxfb format and the reference
+// kernel for the row counts that otherwise get yxfb, while one with an 8-bit zero point moves to the plain format.
+static void test_compressed_fc_legacy_shape_infer_zp(data_types act_dt, int64_t rows, bool packed_zp) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 128, ofm = 64, groups = 4, group_size = ifm / groups;
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto input = round_to_data_type(rg.generate_random_1d<float>(rows * ifm, -1, 1), act_dt);
+    const auto weights = rg.generate_random_1d<int>(ofm * ifm, 0, 15, 1);
+    const auto scales = round_to_data_type(rg.generate_random_1d<float>(ofm * groups, 0.01, 0.05, 1000), data_types::f16);
+    // A different zero point per channel and group: read as bytes, the packed pair {a, b} would give a + 16 * b
+    std::vector<int> zps(ofm * groups);
+    for (size_t i = 0; i < zps.size(); ++i)
+        zps[i] = static_cast<int>((i * 5 + 3) % 16);
+    auto pack_int4 = [](const std::vector<int>& values) {
+        std::vector<uint8_t> packed(values.size() / 2);
+        for (size_t i = 0; i < packed.size(); ++i)
+            packed[i] = static_cast<uint8_t>((values[2 * i] & 0xF) | ((values[2 * i + 1] & 0xF) << 4));
+        return packed;
+    };
+
+    auto input_mem = engine.allocate_memory({ov::PartialShape{rows, ifm}, act_dt, format::bfyx});
+    set_values_as(input_mem, input);
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::u4, format::bfyx});
+    set_values(weights_mem, pack_int4(weights));
+    auto scale_mem = engine.allocate_memory({ov::PartialShape{ofm, groups}, data_types::f16, format::bfyx});
+    set_values_as(scale_mem, scales);
+    auto zp_mem = engine.allocate_memory({ov::PartialShape{ofm, groups}, packed_zp ? data_types::u4 : data_types::u8, format::bfyx});
+    if (packed_zp) {
+        set_values(zp_mem, pack_int4(zps));
+    } else {
+        set_values(zp_mem, std::vector<uint8_t>(zps.begin(), zps.end()));
+    }
+
+    topology topology(input_layout("input", input_mem->get_layout()),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem),
+                      data("zp", zp_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "zp", act_dt, 2, 2));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::hint::dynamic_quantization_group_size(0));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::any, "", impl_types::ocl}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    const auto output_format = network.get_primitive("fc")->get_output_layout().format;
+    const auto kernel_name = network.get_primitive("fc")->get_impl()->get_kernel_name();
+    if (packed_zp) {
+        ASSERT_EQ(output_format, format::yxfb);
+        ASSERT_EQ(kernel_name, "fully_connected_gpu_bfyx_ref");
+    } else {
+        ASSERT_EQ(output_format, format::bfyx);
+        ASSERT_NE(kernel_name, "fully_connected_gpu_bfyx_ref");
+    }
+    auto output_mem = outputs.at("fc").get_memory();
+    std::vector<float> output;
+    if (act_dt == data_types::f16) {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> lock(output_mem, get_test_stream());
+        output.assign(lock.begin(), lock.end());
+    } else {
+        cldnn::mem_lock<float, mem_lock_type::read> lock(output_mem, get_test_stream());
+        output.assign(lock.begin(), lock.end());
+    }
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t o = 0; o < ofm; ++o) {
+            float ref = 0.f;
+            for (int64_t i = 0; i < ifm; ++i) {
+                const int64_t g = o * groups + i / group_size;
+                ref += input[r * ifm + i] * (weights[o * ifm + i] - zps[g]) * scales[g];
+            }
+            // yxfb has the row index running fastest
+            const int64_t idx = output_format == format::yxfb ? o * rows + r : r * ofm + o;
+            ASSERT_NEAR(ref, output[idx], act_dt == data_types::f16 ? 1e-1f : 2e-2f) << "row " << r << " ofm " << o;
+        }
+    }
+}
+
+TEST(fully_connected_gpu, compressed_u4_packed_zp_f32_8_rows_legacy_shape_infer_reference_kernel) {
+    test_compressed_fc_legacy_shape_infer_zp(data_types::f32, 8, true);
+}
+
+TEST(fully_connected_gpu, compressed_u4_packed_zp_f16_16_rows_legacy_shape_infer_reference_kernel) {
+    test_compressed_fc_legacy_shape_infer_zp(data_types::f16, 16, true);
+}
+
+TEST(fully_connected_gpu, compressed_u4_u8_zp_f32_8_rows_legacy_shape_infer_plain_format) {
+    test_compressed_fc_legacy_shape_infer_zp(data_types::f32, 8, false);
+}
+
+TEST(fully_connected_gpu, compressed_u4_u8_zp_f16_16_rows_legacy_shape_infer_plain_format) {
+    test_compressed_fc_legacy_shape_infer_zp(data_types::f16, 16, false);
+}
+
 TEST(smoke_fully_connected_onednn_gpu, dynamic_shape_agnostic_not_selected_on_intel) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
@@ -7201,6 +7297,70 @@ TEST(fully_connected_onednn_gpu, f32_compressed_i8_legacy_shape_infer_high_rank_
         ASSERT_EQ(static_cast<size_t>(ofm), output.size());
         for (int64_t o = 0; o < ofm; ++o) {
             EXPECT_NEAR(static_cast<float>(ifm * 3 * (o % 4 + 1)), output[o], 1e-2f) << "ofm " << o;
+        }
+    }
+}
+
+// oneDNN also takes a bias with a row per batch ([M, N]), while the OCL FC adds one bias vector to every row. Such an FC with
+// f32 activations and a few rows stays on oneDNN, while a bias of one vector still goes to OCL.
+TEST(fully_connected_onednn_gpu, f32_compressed_row_bias_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
+        GTEST_SKIP();
+
+    const int64_t rows = 2, ifm = 128, ofm = 64, groups = 4;
+    for (const auto wei_dt : {data_types::i8, data_types::u4}) {
+        const bool is_int4 = wei_dt == data_types::u4;
+        for (const auto& [bias_shape, row_bias, expect_onednn] :
+             std::vector<std::tuple<ov::PartialShape, bool, bool>>{{{rows, ofm}, true, true}, {{1, ofm}, false, false}, {{ofm}, false, false}}) {
+            SCOPED_TRACE(::testing::Message() << "weights " << ov::element::Type(wei_dt).get_type_name() << ", bias " << bias_shape);
+            const int64_t scale_groups = is_int4 ? groups : 1;
+            auto input = engine.allocate_memory({{rows, ifm}, data_types::f32, format::bfyx});
+            auto weights = engine.allocate_memory({{ofm, ifm}, wei_dt, format::bfyx});
+            auto scale = engine.allocate_memory({{ofm, scale_groups}, data_types::f16, format::bfyx});
+            auto bias = engine.allocate_memory({bias_shape, data_types::f32, format::get_default_format(bias_shape.size())});
+            set_values(input, std::vector<float>(rows * ifm, 1.0f));
+            // All weights are 2
+            if (is_int4) {
+                set_values(weights, std::vector<uint8_t>(ofm * ifm / 2, 0x22));
+            } else {
+                set_values(weights, std::vector<int8_t>(ofm * ifm, 2));
+            }
+            std::vector<ov::float16> scales;
+            for (int64_t o = 0; o < ofm; ++o) {
+                scales.insert(scales.end(), scale_groups, ov::float16(static_cast<float>(o % 4 + 1)));
+            }
+            set_values(scale, scales);
+            // A bias per row is 1 in the first row and 2 in the second, a bias of one vector is 1 + o % 3
+            std::vector<float> biases;
+            for (int64_t r = 0; r < (row_bias ? rows : 1); ++r) {
+                for (int64_t o = 0; o < ofm; ++o) {
+                    biases.push_back(row_bias ? static_cast<float>(r + 1) : static_cast<float>(1 + o % 3));
+                }
+            }
+            set_values(bias, biases);
+
+            topology topology(input_layout("input", input->get_layout()),
+                              data("weights", weights),
+                              data("bias", bias),
+                              data("scale", scale),
+                              fully_connected("fc", input_info("input"), "weights", "bias", "scale", "", data_types::f32, 2, 2));
+            ExecutionConfig config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            network network(engine, topology, config);
+            network.set_input_data("input", input);
+            auto outputs = network.execute();
+
+            EXPECT_EQ(expect_onednn, network.get_primitive("fc")->get_impl()->is_onednn());
+            cldnn::mem_lock<float> output(outputs.at("fc").get_memory(), get_test_stream());
+            ASSERT_EQ(static_cast<size_t>(rows * ofm), output.size());
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t o = 0; o < ofm; ++o) {
+                    const float bias_value = row_bias ? static_cast<float>(r + 1) : static_cast<float>(1 + o % 3);
+                    EXPECT_NEAR(static_cast<float>(ifm * 2 * (o % 4 + 1)) + bias_value, output[r * ofm + o], 1e-2f) << "row " << r << " ofm " << o;
+                }
+            }
         }
     }
 }

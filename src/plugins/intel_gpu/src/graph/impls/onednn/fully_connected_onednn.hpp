@@ -37,9 +37,10 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
     // 8-bit weights. Only FCs that OCL handles qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not
     // their scales), an f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without
-    // bf16 decoding or sub-byte unpacking), scales and zero points that OCL and oneDNN read the same way, no more than four
-    // input dims with the legacy shape inference (OCL takes the feature size from the fourth dim), and an output type that OCL
-    // writes. input_layout(i) returns the layout of input i.
+    // bf16 decoding or sub-byte unpacking), a bias of one vector per output channel (OCL adds it to every row, oneDNN also
+    // takes one per row), scales and zero points that OCL and oneDNN read the same way, no more than four input dims with the
+    // legacy shape inference (OCL takes the feature size from the fourth dim), and an output type that OCL writes.
+    // input_layout(i) returns the layout of input i.
     template <typename InputLayout>
     static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, bool new_shape_infer, const layout& out_layout, const InputLayout& input_layout) {
         const auto& in_layout = input_layout(0);
@@ -65,9 +66,21 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             };
             return rank == 2 || (std::all_of(shape.begin() + 2, shape.end(), unit) && !std::all_of(shape.begin(), shape.end() - 2, unit));
         };
+        // A bias of one vector per output channel: oneDNN takes dim 0 of a bias with more than one dim as a batch of rows, e.g. [M, N].
+        const auto is_bias_vector = [&](const layout& bias) {
+            const auto& weights_shape = input_layout(1).get_partial_shape();
+            if (bias.is_dynamic() || weights_shape.rank().is_dynamic() || weights_shape.size() < 1 || weights_shape[0].is_dynamic()) {
+                return false;
+            }
+            const auto& bias_shape = bias.get_partial_shape();
+            return bias.count() == static_cast<size_t>(weights_shape[0].get_length()) && (bias_shape.size() < 2 || bias_shape[0] == 1);
+        };
         size_t idx = 2;
-        if (prim.bias.is_valid() && !one_of(input_layout(idx++).data_type, {data_types::f16, data_types::f32})) {
-            return false;
+        if (prim.bias.is_valid()) {
+            const auto& bias_layout = input_layout(idx++);
+            if (!one_of(bias_layout.data_type, {data_types::f16, data_types::f32}) || !is_bias_vector(bias_layout)) {
+                return false;
+            }
         }
         if (prim.decompression_scale.is_valid()) {
             const auto& scale_layout = input_layout(idx++);
