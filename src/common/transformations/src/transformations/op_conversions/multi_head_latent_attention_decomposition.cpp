@@ -69,7 +69,8 @@ ov::pass::MultiHeadLatentAttentionDecomposition::MultiHeadLatentAttentionDecompo
         const auto node = ov::as_type_ptr<ov::op::internal::MultiHeadLatentAttention>(
             m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
         OPENVINO_ASSERT(node, "MultiHeadLatentAttentionDecomposition: matched node is expected to be MLA");
-        if (transformation_callback(node)) {
+        // Constants and Converts need a concrete activation type; defer until shape/type inference resolves it.
+        if (transformation_callback(node) || node->get_output_element_type(0).is_dynamic()) {
             return false;
         }
         auto outputs = decompose(node);
@@ -97,7 +98,8 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
 
     const auto query = input(MLAInputs::QUERY);
     const auto key = input(MLAInputs::KEY);
-    const auto q_type = query.get_element_type();
+    // The merged data type: the query type alone may stay dynamic when key/past resolve it.
+    const auto q_type = node->get_output_element_type(0);
     const auto& q_ps = query.get_partial_shape();
     const bool single_batch = q_ps.rank().is_static() && q_ps[0].is_static() && q_ps[0].get_length() == 1;
 
@@ -309,7 +311,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_sdpa(
                                                                                 const ov::Output<ov::Node>& mask,
                                                                                 float scale) {
     // A scale that does not survive the narrow type (overflow, or flush to zero) is applied in f32 instead.
-    const auto q_type = query.get_element_type();
+    const auto q_type = mask.get_element_type();
     const auto narrow_ok = [&](float rounded, float min_normal) {
         return std::isfinite(rounded) && std::abs(rounded) >= min_normal;
     };
