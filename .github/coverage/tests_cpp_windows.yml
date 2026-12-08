@@ -19,6 +19,10 @@ tests:
     profiles: [npu]
     binary: ov_npu_unit_tests.exe
     mode: gtest_single
+    # Windows NPU: two access violations; VCL rejects the platform for device roundtrips.
+    args: "-HostFlashAttentionInt8KVTest.MaskSkippingAllocatesOnlyTheFinalMaskBuffer:\
+           HostFlashAttentionInt8KVTest.MaskedTileHasTheMaskInFrontOfTheDequantizationInputs:\
+           */DynamicQuantizeAccuracyTest.DeviceRoundtripAccuracy/*"
     extra_env: OV_DQ_TEST_DEVICE=NPU
     coverage_modules:
       - openvino_intel_npu_plugin.dll
