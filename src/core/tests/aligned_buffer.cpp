@@ -24,8 +24,8 @@ TEST(aligned_buffer, alloc_failure_throws) {
 
 TEST(aligned_buffer, alignment) {
     AlignedBuffer buffer(100, 64);
-    ASSERT_NE(buffer.get_ptr(), nullptr);
-    size_t addr = reinterpret_cast<size_t>(buffer.get_ptr()) % 64;
+    ASSERT_NE(buffer.data(), nullptr);
+    size_t addr = reinterpret_cast<size_t>(buffer.data()) % 64;
     EXPECT_EQ(addr, 0);
 }
 
@@ -34,28 +34,29 @@ TEST(aligned_buffer, move) {
         AlignedBuffer buffer1(100, 64);
         AlignedBuffer buffer2(std::move(buffer1));
         EXPECT_EQ(buffer1.size(), 0);
-        EXPECT_EQ(buffer1.get_ptr(), nullptr);
+        EXPECT_EQ(buffer1.data(), nullptr);
         EXPECT_EQ(buffer2.size(), 100);
-        EXPECT_NE(buffer2.get_ptr(), nullptr);
+        EXPECT_NE(buffer2.data(), nullptr);
     }
     {
         AlignedBuffer buffer1(100, 64);
         AlignedBuffer buffer2;
         buffer2 = std::move(buffer1);
         EXPECT_EQ(buffer1.size(), 0);
-        EXPECT_EQ(buffer1.get_ptr(), nullptr);
+        EXPECT_EQ(buffer1.data(), nullptr);
         EXPECT_EQ(buffer2.size(), 100);
-        EXPECT_NE(buffer2.get_ptr(), nullptr);
+        EXPECT_NE(buffer2.data(), nullptr);
     }
 }
 
-TEST(aligned_buffer, mutable_buffer_data_matches_get_ptr) {
+TEST(aligned_buffer, data_accessors_point_to_same_memory) {
     AlignedBuffer buffer(100, 64);
-    auto&& const_buffer = std::as_const(buffer);
+    const auto& const_buffer = std::as_const(buffer);
 
-    EXPECT_EQ(buffer.data(), buffer.get_ptr());
-    EXPECT_EQ(const_buffer.data(), const_buffer.get_ptr());
-    EXPECT_EQ(buffer.data_as<char>(), buffer.get_ptr<char>());
+    ASSERT_NE(buffer.data(), nullptr);
+    EXPECT_EQ(const_buffer.data(), buffer.data());
+    EXPECT_EQ(buffer.data_as<char>(), reinterpret_cast<char*>(buffer.data()));
+    EXPECT_EQ(const_buffer.data_as<char>(), reinterpret_cast<const char*>(buffer.data()));
     EXPECT_EQ(buffer.size(), 100);
 }
 
