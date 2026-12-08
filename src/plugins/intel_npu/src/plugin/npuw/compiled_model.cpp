@@ -2797,12 +2797,21 @@ std::pair<std::string, PropertyNormalizer> typed_property(const ov::Property<T, 
                 return ov::Any(value.as<T>());
             }};
 }
-}  // anonymous namespace
 
-void ov::npuw::CompiledModel::set_property(const ov::AnyMap& properties) {
-    // Properties which can be changed after compilation.
+// Properties which can be changed after compilation.
+const std::unordered_map<std::string, PropertyNormalizer>& runtime_mutable_properties() {
     static const std::unordered_map<std::string, PropertyNormalizer> runtime_mutable = {
         typed_property(ov::hint::model_priority)};
+    return runtime_mutable;
+}
+}  // anonymous namespace
+
+bool ov::npuw::CompiledModel::is_runtime_mutable_property(const std::string& key) {
+    return runtime_mutable_properties().count(key) > 0;
+}
+
+void ov::npuw::CompiledModel::set_property(const ov::AnyMap& properties) {
+    const auto& runtime_mutable = runtime_mutable_properties();
 
     ov::AnyMap updates;
     for (const auto& [key, value] : properties) {

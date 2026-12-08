@@ -5,7 +5,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -32,6 +34,40 @@ inline bool port_has_prefix(const ov::Output<const ov::Node>& port, const std::s
     });
 }
 
+// fp16 lowest: the request clamps masks to it before they reach a variant
+constexpr float kMaskedOut = -65504.0f;
+
+// A folded variant adds one mask row to every score row, as a column of K scaled by sqrt(E + 1). Biases are
+// clamped to +-kFoldedMaskBiasLimit there, which keeps that column within fp16 range for E up to ~4000
+constexpr float kFoldedMaskBiasLimit = 512.0f;
+
+// Folding keeps the attention probabilities only if all rows are equal and the clamp cannot change a probability:
+// every bias is within the limit, or below it and so far under the row maximum that its weight is zero either way
+inline bool mask_can_be_folded(const float* mask, std::size_t rows, std::size_t cols) {
+    if (rows == 0 || cols == 0) {
+        return false;
+    }
+    for (std::size_t r = 1; r < rows; ++r) {
+        if (std::memcmp(mask, mask + r * cols, cols * sizeof(float)) != 0) {
+            return false;
+        }
+    }
+    float highest = -std::numeric_limits<float>::infinity();
+    for (std::size_t c = 0; c < cols; ++c) {
+        highest = std::max(highest, std::max(mask[c], kMaskedOut));
+    }
+    for (std::size_t c = 0; c < cols; ++c) {
+        const auto bias = std::max(mask[c], kMaskedOut);
+        if (!(bias <= kFoldedMaskBiasLimit)) {  // also rejects NaN
+            return false;
+        }
+        if (bias < -kFoldedMaskBiasLimit && !(highest >= -kFoldedMaskBiasLimit / 2)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace bagel
 }  // namespace npuw
 }  // namespace ov
@@ -54,8 +90,10 @@ public:
         std::size_t seq;
         std::size_t gen;
         std::size_t kv;
+        // The attention mask is folded into Q.K^T (see folds_mask() and mask_can_be_folded())
+        bool fold = false;
         bool operator<(const LMKey& other) const {
-            return std::tie(seq, gen, kv) < std::tie(other.seq, other.gen, other.kv);
+            return std::tie(seq, gen, kv, fold) < std::tie(other.seq, other.gen, other.kv, other.fold);
         }
     };
     using ShapeKey = std::vector<ov::Shape>;
@@ -108,6 +146,9 @@ private:
     Mode m_mode;
     ov::AnyMap m_inner_props;
     std::vector<std::size_t> m_seq_buckets;
+    // The sequence bucket of a decode call (one token plus the dummy generation token); variants of larger
+    // sequences do not compute logits
+    std::size_t m_decode_seq_bucket = 0;
     std::vector<std::size_t> m_kv_buckets;
     bool m_fold_mask = false;
 

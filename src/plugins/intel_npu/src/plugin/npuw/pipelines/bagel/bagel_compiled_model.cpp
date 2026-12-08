@@ -125,11 +125,11 @@ std::size_t convert_index_copy_to_scatter_update(const std::shared_ptr<ov::Model
 }
 
 // Half of the fp16 maximum: the largest magnitude of the mask term added to Q.K^T inside the folded attention
-constexpr double kMaxMaskTerm = 32752.0;
+constexpr double kMaxFoldedTerm = 32752.0;
 
-// Exact only when all mask rows are equal: Q' = [Q * sqrt((E+1)/E) | 1], K' = [K | mask row * sqrt(E+1)] adds the
-// mask inside Q.K^T. SDPA without a scale input divides by sqrt(E+1), which turns the Q scale into the original
-// 1 / sqrt(E) and the mask column into the original additive mask
+// Q' = [Q * sqrt((E+1)/E) | 1], K' = [K | clamp(mask row) * sqrt(E+1)] adds the mask inside Q.K^T: SDPA without a scale
+// input divides by sqrt(E+1), which turns the Q scale into the original 1 / sqrt(E) and the mask column into the
+// original additive mask. Exact for masks accepted by mask_can_be_folded(), which the request checks per call
 std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
     std::size_t count = 0;
     for (const auto& node : model->get_ordered_ops()) {
@@ -159,10 +159,13 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
         };
         const auto E = qs[3];
         const auto S = ks[2];
+        const auto sdpa_scale = std::sqrt(double(E + 1));
+        if (ov::npuw::bagel::kFoldedMaskBiasLimit * sdpa_scale > kMaxFoldedTerm) {
+            continue;  // the scaled bias column would not fit fp16, the attention keeps its mask input
+        }
         const auto q_type = q.get_element_type();
         const auto k_type = k.get_element_type();
 
-        const auto sdpa_scale = std::sqrt(double(E + 1));
         const auto q_scale = ov::op::v0::Constant::create(q_type, {}, {sdpa_scale / std::sqrt(double(E))});
         const auto q_scaled = std::make_shared<ov::op::v1::Multiply>(q, q_scale);
         const auto ones = ov::op::v0::Constant::create(q_type, {qs[0], qs[1], qs[2], 1}, {1});
@@ -178,11 +181,9 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
             column = std::make_shared<ov::op::v0::Convert>(column, k_type);
             ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
         }
-        // The column is multiplied by sqrt(E + 1) to undo SDPA's scale. It is clamped first so that the product
-        // stays within kMaxMaskTerm: a masked-out value (down to the fp16 lowest) would overflow fp16 otherwise,
-        // and the headroom keeps the sum with the Q.K part finite. Larger magnitudes only lose precision where
-        // the softmax weight is already zero
-        const auto limit = kMaxMaskTerm / sdpa_scale;
+        // The column is multiplied by sqrt(E + 1) to undo SDPA's scale. It is clamped first so that the product stays
+        // within fp16 range; mask_can_be_folded() only admits masks for which the clamp changes no probability
+        const auto limit = ov::npuw::bagel::kFoldedMaskBiasLimit;
         column = std::make_shared<ov::op::v0::Clamp>(column, -limit, limit);
         ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
         column = std::make_shared<ov::op::v1::Multiply>(column, ov::op::v0::Constant::create(k_type, {}, {sdpa_scale}));
@@ -274,6 +275,8 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     m_cfg.parseEnvVars();
     m_cfg.update(to_string_map(bagel_props));
     m_seq_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_SEQ_BUCKETS>(), "NPUW_BAGEL_SEQ_BUCKETS");
+    const auto decode_bucket = std::lower_bound(m_seq_buckets.begin(), m_seq_buckets.end(), 2);
+    m_decode_seq_bucket = decode_bucket == m_seq_buckets.end() ? m_seq_buckets.back() : *decode_bucket;
     m_kv_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_KV_BUCKETS>(), "NPUW_BAGEL_KV_BUCKETS");
     m_fold_mask = m_cfg.get<::intel_npu::NPUW_BAGEL_FOLD_MASK>();
     if (m_mode == Mode::LANGUAGE_MODEL) {
@@ -357,9 +360,9 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::lm_variant(const LMK
     }
 
     std::stringstream tag;
-    tag << "S=" << S << " n_gen=" << G << " P=" << P;
+    tag << "S=" << S << " n_gen=" << G << " P=" << P << (key.fold ? " folded mask" : "");
     // Only decode-sized calls read logits; for longer sequences the LM head output costs gigabytes
-    auto compiled = compile_variant(shapes, tag.str(), key.seq > m_seq_buckets.front(), folds_mask(key.gen));
+    auto compiled = compile_variant(shapes, tag.str(), key.seq > m_decode_seq_bucket, key.fold);
     m_lm_variants.emplace(key, compiled);
     return compiled;
 }
@@ -397,15 +400,24 @@ std::shared_ptr<const ov::Model> ov::npuw::BagelCompiledModel::get_runtime_model
 }
 
 void ov::npuw::BagelCompiledModel::set_property(const ov::AnyMap& properties) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto& [key, value] : properties) {
-        m_inner_props[key] = value;
+    // Variants are NPUW compiled models, which accept only a few properties after compilation. The check comes
+    // first and works the same before and after a variant exists, so a rejected value never changes the
+    // properties later variants are compiled with
+    for (const auto& item : properties) {
+        OPENVINO_ASSERT(ov::npuw::CompiledModel::is_runtime_mutable_property(item.first),
+                        "NPUW_BAGEL: '",
+                        item.first,
+                        "' cannot be changed after the model is compiled");
     }
+    std::lock_guard<std::mutex> lock(m_mutex);
     for (auto& item : m_lm_variants) {
         item.second->set_property(properties);
     }
     for (auto& item : m_shape_variants) {
         item.second->set_property(properties);
+    }
+    for (const auto& [key, value] : properties) {
+        m_inner_props[key] = value;
     }
 }
 

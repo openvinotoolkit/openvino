@@ -123,6 +123,8 @@ public:
     std::shared_ptr<const ov::Model> get_runtime_model() const override;
 
     void set_property(const ov::AnyMap& properties) override;
+    // True for the properties set_property() accepts, the only ones that can change after compilation
+    static bool is_runtime_mutable_property(const std::string& key);
     ov::Any get_property(const std::string& name) const override;
 
     std::shared_ptr<ov::IAsyncInferRequest> create_infer_request() const override;

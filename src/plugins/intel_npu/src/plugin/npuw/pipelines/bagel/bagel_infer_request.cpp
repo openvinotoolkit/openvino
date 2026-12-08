@@ -12,7 +12,7 @@
 namespace {
 
 // fp16 lowest: keeps the NPU fp16 softmax away from -inf arithmetic
-constexpr float kMaskedOut = -65504.0f;
+using ov::npuw::bagel::kMaskedOut;
 
 ov::Shape zero_dynamic_dims(const ov::PartialShape& shape) {
     ov::Shape result;
@@ -259,7 +259,11 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     call.kv_padded = m_compiled_model->kv_bucket(std::max<std::size_t>(call.kv, 1));
     const auto S = call.seq, Sb = call.seq_padded, P = call.kv, Pb = call.kv_padded;
 
-    auto& variant = variant_for(m_compiled_model->lm_variant({Sb, n_gen, Pb}));
+    // Generation variants fold the mask into the attention when that keeps its probabilities, otherwise the
+    // variant with the mask input is used
+    const bool fold =
+        m_compiled_model->folds_mask(n_gen) && ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
+    auto& variant = variant_for(m_compiled_model->lm_variant({Sb, n_gen, Pb, fold}));
 
     const auto zero = [](const ov::SoPtr<ov::ITensor>& t) {
         std::memset(t->data(), 0, t->get_byte_size());
@@ -299,15 +303,6 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         for (std::size_t r = S; r < Sb; ++r) {
             std::copy_n(dst + (S - 1) * dst_cols, dst_cols, dst + r * dst_cols);
             dst[r * dst_cols + Pb + r] = 0.0f;
-        }
-        if (m_compiled_model->folds_mask(n_gen)) {
-            for (std::size_t r = 1; r < Sb; ++r) {
-                OPENVINO_ASSERT(std::memcmp(dst, dst + r * dst_cols, dst_cols * sizeof(float)) == 0,
-                                "NPUW_BAGEL: attention_mask row ",
-                                r,
-                                " differs from row 0, which the folded mask of generation variants "
-                                "does not support; set NPUW_BAGEL_FOLD_MASK=NO");
-            }
         }
     }
 

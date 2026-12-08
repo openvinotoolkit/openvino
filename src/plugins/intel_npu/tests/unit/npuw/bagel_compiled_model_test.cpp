@@ -27,6 +27,7 @@ using ov::test::npuw::MockSubCompiledModel;
 using ov::test::npuw::NullPlugin;
 using Mode = ov::npuw::BagelCompiledModel::Mode;
 using LMKey = ov::npuw::BagelCompiledModel::LMKey;
+namespace bagel = ov::npuw::bagel;
 
 // Key strings the inner compile call is expected to carry. Kept as literals so the
 // test breaks loudly if an option's public name ever changes.
@@ -83,8 +84,12 @@ std::shared_ptr<ov::Model> make_attention_model() {
                                        "bagel_attention");
 }
 
-// Runs a static variant on the CPU plugin with fixed q, k, v and a mask whose rows all equal `mask_row`
-std::vector<float> run_attention(const std::shared_ptr<ov::Model>& model, const std::vector<float>& mask_row) {
+// Runs a static variant on the CPU plugin with a mask whose rows all equal `mask_row`. q, k and v are fixed values,
+// or with `mask_decides` q = k = 0 and v is 0 for the first key and 1 for the others, so the output is the share of
+// attention that does not go to the first key
+std::vector<float> run_attention(const std::shared_ptr<ov::Model>& model,
+                                 const std::vector<float>& mask_row,
+                                 bool mask_decides = false) {
     ov::Core core;
     auto request =
         core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
@@ -98,7 +103,10 @@ std::vector<float> run_attention(const std::shared_ptr<ov::Model>& model, const 
             }
         } else if (name == "q" || name == "k" || name == "v") {
             for (std::size_t i = 0; i < tensor.get_size(); ++i) {
-                tensor.data<float>()[i] = std::sin(0.37f * static_cast<float>(i) + (name == "v" ? 1.f : 0.f));
+                const bool first_key = (i / 4) % 8 == 0;
+                tensor.data<float>()[i] = mask_decides
+                                              ? (name == "v" && !first_key ? 1.f : 0.f)
+                                              : std::sin(0.37f * static_cast<float>(i) + (name == "v" ? 1.f : 0.f));
             }
         }
     }
@@ -240,23 +248,31 @@ TEST_F(BagelCompiledModelTest, LanguageModelVariantIsReshapedToItsBucketShapes) 
     EXPECT_EQ(model->input("past_key_values.0.key").get_shape(), (ov::Shape{1, 2, 8, 4}));
 }
 
-TEST_F(BagelCompiledModelTest, LogitsAreKeptOnlyInTheSmallestSequenceBucket) {
-    RecordingFactory recorder;
-    const auto compiled = create_compiled_model(make_lm_model(), {}, recorder);
-
-    compiled->lm_variant({4, 1, 4});
-    compiled->lm_variant({8, 1, 4});
-
-    ASSERT_EQ(recorder.calls().size(), 2u);
+TEST_F(BagelCompiledModelTest, LogitsAreKeptOnlyInTheDecodeSequenceBucket) {
     const auto has_logits = [](const std::shared_ptr<ov::Model>& model) {
         const auto outputs = model->outputs();
         return std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
             return output.get_names().count("logits") > 0;
         });
     };
-    EXPECT_TRUE(has_logits(recorder.calls()[0].model));
-    EXPECT_FALSE(has_logits(recorder.calls()[1].model)) << "only decode-sized calls read logits";
-    EXPECT_EQ(recorder.calls()[1].model->outputs().size(), 1u);
+    struct Case {
+        const char* seq_buckets;
+        std::size_t decode_bucket;  // one decode token plus the dummy generation token
+        std::size_t larger_bucket;
+    };
+    // With "1,2,64" the smallest bucket cannot hold a decode call, the second one does
+    for (const auto& c : {Case{"4,8", 4, 8}, Case{"1,2,64", 2, 64}}) {
+        RecordingFactory recorder;
+        const auto compiled = create_compiled_model(make_lm_model(), {{kSeqBuckets, c.seq_buckets}}, recorder);
+        ASSERT_EQ(compiled->seq_bucket(2), c.decode_bucket) << c.seq_buckets;
+
+        compiled->lm_variant({c.decode_bucket, 1, 4});
+        compiled->lm_variant({c.larger_bucket, 1, 4});
+
+        ASSERT_EQ(recorder.calls().size(), 2u);
+        EXPECT_TRUE(has_logits(recorder.calls()[0].model)) << c.seq_buckets;
+        EXPECT_FALSE(has_logits(recorder.calls()[1].model)) << "only decode-sized calls read logits, " << c.seq_buckets;
+    }
 }
 
 TEST_F(BagelCompiledModelTest, VariantsAreCompiledOncePerKey) {
@@ -269,6 +285,39 @@ TEST_F(BagelCompiledModelTest, VariantsAreCompiledOncePerKey) {
 
     compiled->lm_variant({4, 2, 4});  // another number of generation tokens is another variant
     EXPECT_EQ(recorder.calls().size(), 2u);
+    compiled->lm_variant({4, 2, 4, true});  // so is the same call with the mask folded
+    EXPECT_EQ(recorder.calls().size(), 3u);
+}
+
+// --- Properties -------------------------------------------------------------
+
+TEST_F(BagelCompiledModelTest, PropertiesThatCannotChangeAfterCompilationAreRejectedAndForgotten) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_lm_model(), {}, recorder);
+
+    EXPECT_ANY_THROW(compiled->set_property({{kDevices, "CPU"}}));  // no variant exists yet
+    compiled->lm_variant({4, 1, 4});
+    EXPECT_ANY_THROW(compiled->set_property({{kDevices, "CPU"}}));  // a variant exists
+    compiled->lm_variant({8, 1, 4});
+
+    ASSERT_EQ(recorder.calls().size(), 2u);
+    EXPECT_EQ(recorder.calls()[0].props.at(kDevices).as<std::string>(), "NPU");
+    EXPECT_EQ(recorder.calls()[1].props.at(kDevices).as<std::string>(), "NPU");
+    EXPECT_EQ(compiled->get_property(kDevices).as<std::string>(), "NPU");
+}
+
+TEST_F(BagelCompiledModelTest, ModelPriorityCanChangeAndReachesVariantsCompiledLater) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_lm_model(), {}, recorder);
+    const auto priority = ov::hint::model_priority.name();
+
+    compiled->lm_variant({4, 1, 4});
+    ASSERT_NO_THROW(compiled->set_property({{priority, ov::hint::Priority::LOW}}));
+    compiled->lm_variant({8, 1, 4});
+
+    ASSERT_EQ(recorder.calls().size(), 2u);
+    EXPECT_EQ(recorder.calls()[0].props.count(priority), 0u);
+    EXPECT_EQ(recorder.calls()[1].props.at(priority).as<ov::hint::Priority>(), ov::hint::Priority::LOW);
 }
 
 // --- Buckets ----------------------------------------------------------------
@@ -302,8 +351,8 @@ TEST_F(BagelCompiledModelTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
     RecordingFactory recorder;
     const auto compiled = create_compiled_model(make_attention_model(), {}, recorder);
 
-    compiled->lm_variant({4, 1, 4});  // one generation token: the mask stays an SDPA input
-    compiled->lm_variant({4, 2, 4});  // several generation tokens: the mask is folded into Q.K^T
+    compiled->lm_variant({4, 1, 4});        // one generation token: the mask stays an SDPA input
+    compiled->lm_variant({4, 2, 4, true});  // several generation tokens: the mask is folded into Q.K^T
     ASSERT_EQ(recorder.calls().size(), 2u);
     const auto count_sdpa_inputs = [](const std::shared_ptr<ov::Model>& model) {
         for (const auto& op : model->get_ordered_ops()) {
@@ -317,13 +366,73 @@ TEST_F(BagelCompiledModelTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
     ASSERT_EQ(count_sdpa_inputs(recorder.calls()[1].model), 3u);
 
     // Finite non-zero values must act as additive biases, not only 0 and "masked out"
-    const std::vector<float> mask_row{0.f, -1.5f, 2.f, 0.5f, -3.f, 0.f, -65504.f, 0.f};
+    const std::vector<float> mask_row{0.f, -1.5f, 2.f, 300.f, -400.f, -20000.f, -65504.f, 0.f};
+    std::vector<float> rows;
+    for (int r = 0; r < 4; ++r) {
+        rows.insert(rows.end(), mask_row.begin(), mask_row.end());
+    }
+    ASSERT_TRUE(bagel::mask_can_be_folded(rows.data(), 4, mask_row.size()));
     const auto expected = run_attention(recorder.calls()[0].model, mask_row);
     const auto folded = run_attention(recorder.calls()[1].model, mask_row);
 
     ASSERT_EQ(folded.size(), expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
         EXPECT_NEAR(folded[i], expected[i], 1e-4f) << "element " << i;
+    }
+}
+
+// A bias below the clamp is only safe when the row has an entry far above it: -20000 and -30000 differ by 10000,
+// but both would be clamped to the same value
+TEST(BagelMaskFolding, DecidesFromTheMaskValues) {
+    const auto foldable = [](const std::vector<float>& row, std::size_t rows = 4) {
+        std::vector<float> mask;
+        for (std::size_t r = 0; r < rows; ++r) {
+            mask.insert(mask.end(), row.begin(), row.end());
+        }
+        return bagel::mask_can_be_folded(mask.data(), rows, row.size());
+    };
+    const auto inf = std::numeric_limits<float>::infinity();
+
+    EXPECT_TRUE(foldable({0.f, 0.f, -65504.f, -65504.f}));  // the usual padding mask
+    EXPECT_TRUE(foldable({0.f, -inf, 2.f, -300.f}));        // biases within the limit, a masked-out entry
+    EXPECT_TRUE(foldable({0.f, -20000.f, -30000.f}));       // far below the best entry: weight is zero anyway
+    EXPECT_TRUE(foldable({-100.f, -65504.f}));              // best entry is within the limit's half
+    EXPECT_FALSE(foldable({-20000.f, -30000.f}));           // the difference between them matters
+    EXPECT_FALSE(foldable({-600.f, -65504.f}));             // best entry is clamped itself
+    EXPECT_FALSE(foldable({-inf, -inf}));                   // nothing to attend to
+    EXPECT_FALSE(foldable({0.f, 600.f}));                   // a large positive bias is clamped
+    EXPECT_FALSE(foldable({0.f, std::nanf("")}));
+    EXPECT_FALSE(foldable({0.f, 1.f}, 0));  // no rows
+
+    std::vector<float> unequal_rows{0.f, 0.f, 0.f, -65504.f};
+    EXPECT_FALSE(bagel::mask_can_be_folded(unequal_rows.data(), 2, 2));
+}
+
+TEST_F(BagelCompiledModelTest, LargeFiniteBiasesAreNotFoldedAndKeepTheirProbabilities) {
+    const auto devices = ov::Core().get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+        GTEST_SKIP() << "the CPU plugin is needed to evaluate the variants";
+    }
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_attention_model(), {}, recorder);
+    compiled->lm_variant({4, 2, 4});
+    compiled->lm_variant({4, 2, 4, true});
+    ASSERT_EQ(recorder.calls().size(), 2u);
+
+    // q = k = 0, so only the mask decides: the first key wins by 10000 and takes all of the attention
+    const std::vector<float> mask_row{-20000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f};
+    std::vector<float> rows;
+    for (int r = 0; r < 4; ++r) {
+        rows.insert(rows.end(), mask_row.begin(), mask_row.end());
+    }
+    EXPECT_FALSE(bagel::mask_can_be_folded(rows.data(), 4, mask_row.size()));
+
+    for (const auto value : run_attention(recorder.calls()[0].model, mask_row, true)) {
+        EXPECT_NEAR(value, 0.f, 1e-4f);
+    }
+    // Folding would clamp every bias to the same value and spread the attention evenly over the 8 keys
+    for (const auto value : run_attention(recorder.calls()[1].model, mask_row, true)) {
+        EXPECT_NEAR(value, 7.f / 8.f, 1e-3f);
     }
 }
 
