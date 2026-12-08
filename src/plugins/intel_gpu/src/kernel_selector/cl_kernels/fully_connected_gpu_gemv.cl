@@ -261,34 +261,47 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
     __local float all_sum_even[16][16];  // [wi_id, thr_id]
     __local float all_sum_odd[16][16];
 
-    // Scale layout is fbyx
-    scales += (n / 32) * 32 + (n % 32) / 2;
-#    if DECOMPRESSION_ZP_TERM && !DECOMPRESSION_ZP_SCALAR
-    zps += (n / 32) * 32 + (n % 32) / 2;
+#    ifdef SWIGLU_LENGTH
+    float2 swiglu_first = (float2)(0.0f);
+    for (int oi = 0; oi < 2; ++oi) {
+        if (oi > 0) {
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        const int n_oi = n + oi * SWIGLU_LENGTH;
+        const __global DECOMPRESSION_SCALE_TYPE* scales_oi = scales + (n_oi / 32) * 32 + (n_oi % 32) / 2;
+#        if DECOMPRESSION_ZP_TERM && !DECOMPRESSION_ZP_SCALAR
+        const __global DECOMPRESSION_ZP_TYPE* zps_oi = zps + (n_oi / 32) * 32 + (n_oi % 32) / 2;
+#        endif
+#    else
+    const int n_oi = n;
+    const __global DECOMPRESSION_SCALE_TYPE* scales_oi = scales + (n_oi / 32) * 32 + (n_oi % 32) / 2;
+#        if DECOMPRESSION_ZP_TERM && !DECOMPRESSION_ZP_SCALAR
+    const __global DECOMPRESSION_ZP_TYPE* zps_oi = zps + (n_oi / 32) * 32 + (n_oi % 32) / 2;
+#        endif
 #    endif
 
     float2 sum_all = 0;
     for (int gk = gk0; gk < gk1; gk++) {
         __global INPUT0_TYPE* A = input + gk * DECOMPRESSION_GROUP_SIZE;
         const __global FILTER_TYPE* B =
-            weights + FUNC_CALL(get_4bit_weight_index)(gk * DECOMPRESSION_GROUP_SIZE, n, WEIGHTS_K, WEIGHTS_N, 32);
+            weights + FUNC_CALL(get_4bit_weight_index)(gk * DECOMPRESSION_GROUP_SIZE, n_oi, WEIGHTS_K, WEIGHTS_N, 32);
 
         GEMV_ACCUMULATOR_VEC_TYPE sum = 0;
 #    ifdef SINGLE_GROUP_NUM
-        float scale_0 = convert_float(scales[0]);
-        float scale_1 = convert_float(scales[16]);
+        float scale_0 = convert_float(scales_oi[0]);
+        float scale_1 = convert_float(scales_oi[16]);
 #    else
-        float scale_0 = convert_float(scales[gk * WEIGHTS_N]);
-        float scale_1 = convert_float(scales[gk * WEIGHTS_N + 16]);
+        float scale_0 = convert_float(scales_oi[gk * WEIGHTS_N]);
+        float scale_1 = convert_float(scales_oi[gk * WEIGHTS_N + 16]);
 #    endif
 
 #    if DECOMPRESSION_ZP_TERM && !DECOMPRESSION_ZP_SCALAR
 #        ifdef SINGLE_GROUP_NUM
-        half zp0 = zps[0];
-        half zp1 = zps[16];
+        half zp0 = zps_oi[0];
+        half zp1 = zps_oi[16];
 #        else
-        half zp0 = zps[gk * WEIGHTS_N];
-        half zp1 = zps[gk * WEIGHTS_N + 16];
+        half zp0 = zps_oi[gk * WEIGHTS_N];
+        half zp1 = zps_oi[gk * WEIGHTS_N + 16];
 #        endif
         GEMV_FILTER_VEC_TYPE zpx16 = {zp0, zp1, zp0, zp1, zp0, zp1, zp0, zp1, zp0, zp1, zp0, zp1, zp0, zp1, zp0, zp1};
 #    elif DECOMPRESSION_ZP_SCALAR
@@ -373,26 +386,46 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(fully_connected
     sum_value[1] = sub_group_reduce_add(sum_value[1]);
 
     if (wi_id == 0) {
+#    ifdef SWIGLU_LENGTH
+        if (oi == 0) {
+            swiglu_first = sum_value;
+        } else {
+            int cur_n = n + thr_id;
+#        if SWIGLU_SPLIT_TO_GLU_IDX == 0
+            swiglu_first[0] = (swiglu_first[0] / (1.0f + native_exp(-swiglu_first[0]))) * sum_value[0];
+            swiglu_first[1] = (swiglu_first[1] / (1.0f + native_exp(-swiglu_first[1]))) * sum_value[1];
+#        else
+            swiglu_first[0] = swiglu_first[0] * (sum_value[0] / (1.0f + native_exp(-sum_value[0])));
+            swiglu_first[1] = swiglu_first[1] * (sum_value[1] / (1.0f + native_exp(-sum_value[1])));
+#        endif
+            output[cur_n] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(swiglu_first[0], ACTIVATION_PARAMS_TYPED));
+            output[cur_n + 16] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(swiglu_first[1], ACTIVATION_PARAMS_TYPED));
+        }
+#    else
         int cur_n = n + thr_id;
 
         // bias
-#    if BIAS_TERM
+#        if BIAS_TERM
         sum_value[0] += bias[cur_n];
         sum_value[1] += bias[cur_n + 16];
-#    endif
+#        endif
 
 // fused_op
-#    if HAS_FUSED_OPS
+#        if HAS_FUSED_OPS
         for (int i = 0; i < 2; i++) {
             FUSED_OPS_VEC
             output[cur_n + 16 * i] = FUSED_OPS_RESULT_VEC;
         }
-#    else
+#        else
         for (int i = 0; i < 2; i++) {
             output[cur_n + 16 * i] = TO_GEMV_OUTPUT_VEC_TYPE(ACTIVATION_TYPED(sum_value[i], ACTIVATION_PARAMS_TYPED));
         }
+#        endif
 #    endif
     }
+#    ifdef SWIGLU_LENGTH
+    }
+#    endif
 }
 #elif KERNEL_LAYOUT_OS_IS_YX_OSV64_ISV2
     // global:[N//4, M, 16]

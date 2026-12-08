@@ -231,6 +231,7 @@ public:
 #define CASE_FC_FP16_INT4_SWIGLU_2 { 1, 64}, { 1, 128 }, { 128, 64 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
 #define CASE_FC_FP16_INT4_SWIGLU_3 { 1, 320 }, { 1, 128 }, { 128, 320 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
 #define CASE_FC_FP16_INT4_SWIGLU_4 { 8, 1, 64}, { 8, 1, 128 }, { 128, 64 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
+#define CASE_FC_FP16_INT4_SWIGLU_5 { 1, 256 }, { 1, 128 }, { 128, 256 }, data_types::f16, format::bfyx, data_types::i4, format::oiyx, data_types::f16, format::bfyx
 
 /* ----------------------------------------------------------------------------------------------------- */
 /* ---------------------------------------- FC cases --------------------------------------------------- */
@@ -1334,7 +1335,7 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_eltwise_add_ocl_dynamic, ::testing
 
 class fc_fp16_swiglu_ocl : public FullyConnectedFusingTest {
 protected:
-    void run_test(bool is_dynamic, bool is_per_channel_quan) {
+    void run_test(bool is_dynamic, bool is_per_channel_quan, size_t gate_idx = 0) {
         auto p = GetParam();
         auto test_input_layout = get_input_layout(p);
         auto dynamic_input_layout =
@@ -1363,7 +1364,7 @@ protected:
                                  -1,
                                  swiglu_length,
                                  ov::op::internal::GLU::GluType::Swish,
-                                 0,
+                                 gate_idx,
                                  tensor()),
                           reorder("reorder_bfyx", input_info("swiglu"), p.default_format, data_types::f32));
 
@@ -1408,11 +1409,21 @@ TEST_P(fc_fp16_swiglu_ocl, per_channel_quan_dynamic) {
     run_test(true, true);
 }
 
+TEST_P(fc_fp16_swiglu_ocl, gate1_static) {
+    if (engine.get_device_info().supports_immad)
+        return;
+
+    if (engine.get_device_info().execution_units_count < 128)
+        return;
+    run_test(false, false, 1);
+}
+
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_swiglu_ocl, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
     fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_1, 2, 3 },
     fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_2, 2, 3 },
     fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_3, 2, 3 },
     fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_4, 2, 3 },
+    fully_connected_test_params{ CASE_FC_FP16_INT4_SWIGLU_5, 2, 3 },
 }));
 
 

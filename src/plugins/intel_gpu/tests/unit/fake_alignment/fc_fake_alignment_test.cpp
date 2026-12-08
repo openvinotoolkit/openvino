@@ -9,6 +9,7 @@
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/primitives/swiglu.hpp>
 
 #include "fully_connected_inst.h"
 #include "eltwise_inst.h"
@@ -382,4 +383,55 @@ INSTANTIATE_TEST_SUITE_P(smoke, fully_connected_skip_fake_align_test2,
             layout{ov::PartialShape{1014, 1, 3584}, data_types::f16, format::bfyx}     // not used in this test
         },
     }));
+TEST(fully_connected_swiglu_single_batch_opt, validates_i4_u4_swiglu_constraints) {
+    auto& engine = get_test_engine();
+    cldnn::program prog(engine);
+
+    auto input_prim = std::make_shared<input_layout>("input", layout{ov::PartialShape{1, 128}, data_types::f16, format::bfyx});
+    auto weights_prim = std::make_shared<input_layout>("weights", layout{ov::PartialShape{128, 128}, data_types::u4, format::oiyx});
+    auto scale_prim = std::make_shared<input_layout>("scale", layout{ov::PartialShape{128, 1}, data_types::f16, format::bfyx});
+    auto fc_prim = std::make_shared<fully_connected>("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2);
+
+    auto& in_node = prog.get_or_create(input_prim);
+    auto& wt_node = prog.get_or_create(weights_prim);
+    auto& sc_node = prog.get_or_create(scale_prim);
+    auto& fc_node = prog.get_or_create(fc_prim);
+    program_wrapper::add_connection(prog, in_node, fc_node);
+    program_wrapper::add_connection(prog, wt_node, fc_node);
+    program_wrapper::add_connection(prog, sc_node, fc_node);
+
+    auto impl_param = *fc_node.get_kernel_impl_params();
+    impl_param.weights_layout = layout{ov::PartialShape{128, 128}, data_types::u4, format::oiyx};
+    impl_param.output_layouts[0] = layout{ov::PartialShape{1, 64}, data_types::f16, format::bfyx};
+
+    // Valid default SwiGLU (glu_stride=64, gate_idx=0) -> eligible for single-batch GEMV optimization
+    auto swiglu_ok = std::make_shared<swiglu>("swiglu_ok", input_info("fc"), -1, 64, ov::op::internal::GLU::GluType::Swish, 0, tensor());
+    impl_param.fused_desc.push_back(fused_primitive_desc(swiglu_ok));
+    EXPECT_TRUE(fully_connected_inst::can_apply_single_batch_optimization(impl_param));
+
+    // gate_idx = 1 -> also eligible
+    auto swiglu_g1 = std::make_shared<swiglu>("swiglu_g1", input_info("fc"), -1, 64, ov::op::internal::GLU::GluType::Swish, 1, tensor());
+    impl_param.fused_desc[0] = fused_primitive_desc(swiglu_g1);
+    EXPECT_TRUE(fully_connected_inst::can_apply_single_batch_optimization(impl_param));
+
+    // Non-default swish_beta != 1.0f -> rejected
+    auto swiglu_beta = std::make_shared<swiglu>("swiglu_beta",
+                                                input_info("fc"),
+                                                -1,
+                                                64,
+                                                ov::op::internal::GLU::GluType::Swish,
+                                                0,
+                                                std::numeric_limits<float>::lowest(),
+                                                std::numeric_limits<float>::max(),
+                                                1.702f,
+                                                0.0f,
+                                                tensor());
+    impl_param.fused_desc[0] = fused_primitive_desc(swiglu_beta);
+    EXPECT_FALSE(fully_connected_inst::can_apply_single_batch_optimization(impl_param));
+
+    // Unaligned glu_stride (not multiple of 32) -> rejected
+    auto swiglu_unaligned = std::make_shared<swiglu>("swiglu_unaligned", input_info("fc"), -1, 48, ov::op::internal::GLU::GluType::Swish, 0, tensor());
+    impl_param.fused_desc[0] = fused_primitive_desc(swiglu_unaligned);
+    EXPECT_FALSE(fully_connected_inst::can_apply_single_batch_optimization(impl_param));
+}
 }  // fake_alignment_tests

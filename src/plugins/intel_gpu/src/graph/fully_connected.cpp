@@ -7,6 +7,7 @@
 #include <string>
 #include <algorithm>
 #include "utils.hpp"
+#include <limits>
 #include "swiglu_inst.h"
 
 #include "matmul_shape_inference.hpp"
@@ -432,10 +433,25 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
         }
     }
 
-    // Don't support swiglu fused
+    bool has_swiglu = false;
     if (!impl_param.fused_desc.empty()) {
         for (const auto& f : impl_param.fused_desc) {
             if (f.is_type<swiglu>()) {
+                has_swiglu = true;
+            }
+        }
+        if (has_swiglu) {
+            if (impl_param.fused_desc.size() != 1) {
+                return false;
+            }
+            const auto desc = impl_param.typed_desc<fully_connected>();
+            const auto swiglu_desc = impl_param.fused_desc[0].typed_desc<swiglu>();
+            if (desc == nullptr || desc->bias.is_valid() || swiglu_desc == nullptr ||
+                swiglu_desc->glu_type != ov::op::internal::GLU::GluType::Swish || swiglu_desc->glu_stride <= 0 ||
+                swiglu_desc->glu_stride % 32 != 0 || swiglu_desc->gate_idx > 1 ||
+                swiglu_desc->clamp_min != std::numeric_limits<float>::lowest() ||
+                swiglu_desc->clamp_max != std::numeric_limits<float>::max() ||
+                swiglu_desc->swish_beta != 1.0F || swiglu_desc->up_add_val != 0.0F || swiglu_desc->scale_factor > 0.0F) {
                 return false;
             }
         }
@@ -444,7 +460,8 @@ bool fully_connected_inst::can_apply_single_batch_optimization(const kernel_impl
     // Single batch
     auto shape = impl_param.output_layouts[0].get_partial_shape().to_shape();
     auto shape_size = ov::shape_size(shape);
-    return one_of(shape_size, shape) && (shape_size % 16 == 0);
+    const size_t align = has_swiglu ? 32 : 16;
+    return one_of(shape_size, shape) && (shape_size % align == 0);
 }
 
 fully_connected_inst::typed_primitive_inst(network& network, fully_connected_node const& node)
