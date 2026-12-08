@@ -16,6 +16,53 @@
 using namespace cldnn;
 using namespace ::tests;
 
+TEST(quantize_gpu, reference_u8_input_with_fractional_ranges) {
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory({data_types::u8, format::bfyx, {1, 1, 1, 6}});
+    auto input_low = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+    auto input_high = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+    auto output_low = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+    auto output_high = engine.allocate_memory({data_types::f16, format::bfyx, {1, 1, 1, 1}});
+
+    set_values<uint8_t>(input, {0, 1, 2, 3, 4, 255});
+    set_values<ov::float16>(input_low, {0.25f});
+    set_values<ov::float16>(input_high, {3.25f});
+    set_values<ov::float16>(output_low, {0.25f});
+    set_values<ov::float16>(output_high, {1.75f});
+
+    topology topology;
+    topology.add(input_layout("input", input->get_layout()),
+                 input_layout("input_low", input_low->get_layout()),
+                 input_layout("input_high", input_high->get_layout()),
+                 input_layout("output_low", output_low->get_layout()),
+                 input_layout("output_high", output_high->get_layout()),
+                 quantize("quantize",
+                          input_info("input"),
+                          input_info("input_low"),
+                          input_info("input_high"),
+                          input_info("output_low"),
+                          input_info("output_high"),
+                          4,
+                          data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    ov::intel_gpu::ImplementationDesc quantize_impl = {format::bfyx, "quantize_gpu_ref"};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"quantize", quantize_impl}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    network.set_input_data("input_low", input_low);
+    network.set_input_data("input_high", input_high);
+    network.set_input_data("output_low", output_low);
+    network.set_input_data("output_high", output_high);
+    auto output = network.execute().at("quantize").get_memory();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+    const std::vector<float> expected = {0.25f, 0.75f, 1.25f, 1.75f, 1.75f, 1.75f};
+    ASSERT_EQ(output->count(), expected.size());
+    for (size_t index = 0; index < expected.size(); ++index) {
+        ASSERT_NEAR(static_cast<float>(output_ptr[index]), expected[index], 0.001f) << " index = " << index;
+    }
+}
+
 TEST(quantize_gpu, quantize_levels_2_output_broadcast_inputs_1) {
     auto& engine = get_test_engine();
     auto input = engine.allocate_memory({data_types::f32, format::bfyx, {1, 16, 2, 2}});
