@@ -957,6 +957,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::npuw::LoraStatefulToStatelessPass().run_on_model(kvcache_model);
 
     // The DYNAMIC attention hint cannot run the boolean mask of the dense SDPA, so the SDPA is not isolated for it.
+    // The pass runs once, before the prefill and generate models are cloned: a DYNAMIC hint of either stage turns the
+    // isolation off for both.
     const bool dyn_attn =
         m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC ||
         m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
@@ -968,6 +970,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                    .run_on_model(kvcache_model);
     if (converted_qsa && m_enable_prefix_caching) {
         OPENVINO_THROW_NOT_IMPLEMENTED("QSA models do not support NPUW_LLM_ENABLE_PREFIX_CACHING yet.");
+    }
+    if (converted_qsa && dyn_attn) {
+        const auto prefill_hint = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>();
+        if (prefill_hint == ::intel_npu::npuw::llm::AttentionHint::HFA ||
+            prefill_hint == ::intel_npu::npuw::llm::AttentionHint::PYRAMID) {
+            LOG_WARN("A DYNAMIC attention hint of one stage keeps the dense QSA SDPA of the prefill model "
+                     "non-isolated, so its HFA/PYRAMID attention may not match it.");
+        }
     }
 
     LOG_DEBUG("   ...also convert BF16 to FP16");

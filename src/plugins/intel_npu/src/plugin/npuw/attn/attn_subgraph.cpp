@@ -851,7 +851,7 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             return;
                         }
                         if (this_case == attention::Selector::Case::PREFILL) {
-                            if (state.cached_attention_mask) {
+                            if (state.cached_attention_mask && !has_per_layer_mask(ctx, state)) {
                                 ctx.target_request->set_tensor(mask_iport, state.cached_attention_mask);
                                 return;
                             }
