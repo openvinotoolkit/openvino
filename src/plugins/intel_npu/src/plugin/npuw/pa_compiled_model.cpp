@@ -174,32 +174,28 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
         }
     }
     derived->reshape(shapes);
-    for (const auto& node : derived->get_ops()) {
-        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+    // With a token count, only the PA ops and the caches they read stay dynamic.
+    for (const auto& node : derived->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::Parameter>(node)) {
             continue;
         }
-        const auto& queries = node->get_input_partial_shape(0);
-        OPENVINO_ASSERT(queries.is_static() && queries[0] == static_cast<int64_t>(chunk_size),
-                        "PA: the layers do not keep the token count");
-    }
-    derived->set_friendly_name(base_model->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
-    return derived;
-}
-
-// Whether the model has its shapes static outside its PA ops and their inputs.
-// A RoPE table cut to max_context_len, for one, is not.
-bool static_outside_pa(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            const auto& queries = node->get_input_partial_shape(0);
+            OPENVINO_ASSERT(queries.is_static() && queries[0] == static_cast<int64_t>(chunk_size),
+                            "PA: the layers do not keep the token count");
             continue;
         }
         for (const auto& output : node->outputs()) {
-            if (output.get_partial_shape().is_dynamic()) {
-                return false;
-            }
+            OPENVINO_ASSERT(output.get_partial_shape().is_static(),
+                            "PA: ",
+                            node->get_friendly_name(),
+                            " has a dynamic shape in the variant of ",
+                            chunk_size,
+                            " tokens");
         }
     }
-    return true;
+    derived->set_friendly_name(base_model->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
+    return derived;
 }
 
 // GPU workaround. A GPU cannot build a PA op with a fixed token count, see
@@ -265,13 +261,6 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
                                                                          ov::value_cache_group_size.name()};
     for (const auto& key : cache_keys) {
         config[key] = dynamic_model->get_property(key);
-    }
-    // Every subgraph is a function, its weights in the shared bank, unless a
-    // subgraph that is not repeated has a dynamic shape: then those keep their
-    // weights in each variant.
-    if (!static_outside_pa(derived.begin()->second)) {
-        LOG_INFO("PA: the model has dynamic shapes outside its PA ops; its unique subgraphs are no functions");
-        config.erase(std::string(::intel_npu::NPUW_FUNCALL_FOR_ALL::key()));
     }
     SemiStaticModels compiled;
     for (const auto& [chunk_size, model] : derived) {
