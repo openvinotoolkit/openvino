@@ -32,6 +32,11 @@ void reshape_to_static(std::shared_ptr<ov::Model> model,
             NPUW_ASSERT(input.get_partial_shape().size() == 3u);
             NPUW_ASSERT(input.get_partial_shape()[2].is_static());
             new_shape = ov::PartialShape({1, input_size, input.get_partial_shape()[2]});
+        } else if (input_name == "ngram_embeddings") {
+            const auto& partial_shape = input.get_partial_shape();
+            NPUW_ASSERT(partial_shape.size() == 4u);
+            NPUW_ASSERT(partial_shape[2].is_static() && partial_shape[3].is_static());
+            new_shape = ov::PartialShape({1, input_size, partial_shape[2], partial_shape[3]});
         } else if (input_name.find(ov::npuw::util::kDeepstackVisualEmbedsParamName) != std::string::npos) {
             // NB: VLMs case (Qwen3-VL "DeepStack"). The parameter has shape
             // [num_deepstack_layers, num_visual_tokens, EMB_SIZE]: dim 0 selects one of
