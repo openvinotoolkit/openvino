@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-08-11-24-00-000-48021884641",
+  "timestamp": "2026-12-08T11:24:00Z",
+  "run_id": "48021884641",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48021884641",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "39483",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39483",
+  "author": "cwzrad",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNREFUSED on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Samples / Samples",
+      "conclusion": "failure",
+      "symptom": "Step Download OpenVINO artifacts (wheels) failed: ListArtifacts request got ECONNREFUSED after 1 minute."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check propagated the failed Samples job; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "2026-12-08T10:42:48.8040510Z ##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+    "2026-12-08T10:42:48.8104994Z ##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED"
+  ],
+  "root_cause": "The Samples job on an aks-linux-4-cores-16gb runner could not reach the GitHub Actions artifact service while downloading the openvino_wheels artifact. The download-artifact action failed immediately with ECONNREFUSED on ListArtifacts, before any OpenVINO code ran. The PR only changes NPU plugin files, which are unrelated. This is a transient runner-to-GitHub connectivity problem; the same signature has been seen on earlier merge-queue runs.",
+  "reproduction_steps": "N/A - runner network failure, not reproducible outside CI.",
+  "recommended_actions": [
+    "Remediation requested through remediate_transient_failure; the job re-runs failed jobs if the PR is still queued, or re-adds it if it was dropped.",
+    "If it recurs on the same runner pool, check network health of aks-linux-4-cores-16gb runners toward the GitHub artifact service.",
+    "Consider enabling retries around the artifact download action for connection-level errors."
+  ],
+  "prevention_strategies": "Monitor runner-pool connectivity to GitHub Actions endpoints and add connection-level retries for artifact download steps.",
+  "historical_context": "Pattern 1808e665f1f70825 (same signature) was previously seen 5 times, most recently on 2026-11-03 (run 41662992699, PR 39428). Related patterns: 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED) and b889d24cd154d2dd (ListArtifacts ECONNREFUSED, older signature variant)."
+}
