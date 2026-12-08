@@ -127,11 +127,12 @@ public:
  *   y0 = x0 * A0 + x1 * A1, y1 = x0 * B0 + x1 * B1 (Add or Subtract, optional scalar factors)
  *   y = Reshape(Concat(Unsqueeze(y0, -1), Unsqueeze(y1, -1)), [B, H, L, D])
  * into RoPE(x, cos, sin) with is_interleaved = true, cos = interleave(A0, B1) and sin = interleave(-A1, B0).
+ * RoPEs that use the same tables in one model share the new cos/sin tables.
  */
-class ov::pass::RoPEFusionInterleavedGather : public ov::pass::MatcherPass {
+class ov::pass::RoPEFusionInterleavedGather : public ov::pass::ModelPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("RoPEFusionInterleavedGather");
-    RoPEFusionInterleavedGather();
+    OPENVINO_MODEL_PASS_RTTI("RoPEFusionInterleavedGather");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 
 /**

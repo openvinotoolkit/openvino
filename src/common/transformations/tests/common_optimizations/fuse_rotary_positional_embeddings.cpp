@@ -3032,4 +3032,35 @@ TEST_F(RoPEFusionInterleavedGatherSingleTest, SamePairElementNotFused) {
         ov::ParameterVector{x});
 }
 
+// Tables are shared within one run only: a pass object run on two models with the same source tables gives each
+// model its own cos/sin tables
+TEST(TransformationTests, RoPEFusionInterleavedGatherTablesNotSharedAcrossModels) {
+    const auto tables = make_gather_interleaved_rope_inputs();
+    auto make_model = [&]() {
+        auto x = std::make_shared<v0::Parameter>(
+            ov::element::f32,
+            ov::PartialShape{1, interleaved_heads, interleaved_seq, interleaved_head_size});
+        return std::make_shared<ov::Model>(
+            ov::OutputVector{make_gather_interleaved_rope(x, InterleavedEvenHalf::SubtractX0First, 1, tables)},
+            ov::ParameterVector{x});
+    };
+    auto rope_of = [](const std::shared_ptr<ov::Model>& model) {
+        return ov::as_type_ptr<ov::op::internal::RoPE>(model->get_results()[0]->get_input_node_shared_ptr(0));
+    };
+    auto first = make_model();
+    auto second = make_model();
+
+    ov::pass::RoPEFusionInterleavedGather pass;
+    ASSERT_TRUE(pass.run_on_model(first));
+    ASSERT_TRUE(pass.run_on_model(second));
+
+    const auto first_rope = rope_of(first);
+    const auto second_rope = rope_of(second);
+    ASSERT_NE(first_rope, nullptr);
+    ASSERT_NE(second_rope, nullptr);
+    for (const size_t i : {size_t{1}, size_t{2}}) {
+        EXPECT_NE(first_rope->get_input_node_ptr(i), second_rope->get_input_node_ptr(i));
+    }
+}
+
 }  // namespace

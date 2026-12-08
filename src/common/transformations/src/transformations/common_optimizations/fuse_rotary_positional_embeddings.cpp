@@ -1649,8 +1649,8 @@ bool broadcastable_to(const PartialShape& table_shape, const PartialShape& x_sha
 
 }  // namespace
 
-RoPEFusionInterleavedGather::RoPEFusionInterleavedGather() {
-    MATCHER_SCOPE(RoPEFusionInterleavedGather);
+bool RoPEFusionInterleavedGather::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(RoPEFusionInterleavedGather);
     using namespace pattern;
 
     auto x = any_input(has_static_dims({1, 3}) && shape_matches("[batch, num_heads, seq_len, head_size]"));
@@ -1696,15 +1696,18 @@ RoPEFusionInterleavedGather::RoPEFusionInterleavedGather() {
     auto scaled = optional<v1::Multiply>({concat, output_scale});
     auto result =
         wrap_type<v1::Reshape>({scaled, any_input()}, shape_matches("[batch, num_heads, seq_len, head_size]"));
+    const auto matcher = std::make_shared<Matcher>(result, "RoPEFusionInterleavedGather");
 
     // RoPEs sharing the source tables share the new tables as well
     using CoefficientKey = decltype(std::declval<InterleavedCoefficient>().key());
-    auto tables_cache =
-        std::make_shared<std::map<std::array<CoefficientKey, 4>, std::pair<Output<Node>, Output<Node>>>>();
+    std::map<std::array<CoefficientKey, 4>, std::pair<Output<Node>, Output<Node>>> tables_cache;
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
-        const auto& pattern_map = m.get_pattern_value_map();
-        auto root = m.get_match_root();
+    bool fused = false;
+    for (const auto& root : model->get_ordered_ops()) {
+        if (!ov::is_type<v1::Reshape>(root) || !matcher->match(root->output(0))) {
+            continue;
+        }
+        const auto& pattern_map = matcher->get_pattern_value_map();
         const auto& x_val = pattern_map.at(x);
 
         // {coefficient of x0, coefficient of x1} of a half
@@ -1735,12 +1738,12 @@ RoPEFusionInterleavedGather::RoPEFusionInterleavedGather() {
         const auto& table_shape = a0.table.get_partial_shape();
         if (!broadcastable_to(table_shape, x_val.get_partial_shape()) || a1.table.get_partial_shape() != table_shape ||
             b0.table.get_partial_shape() != table_shape || b1.table.get_partial_shape() != table_shape) {
-            return false;
+            continue;
         }
 
         const std::array<CoefficientKey, 4> key{a0.key(), b1.key(), a1.key(), b0.key()};
-        auto cached = tables_cache->find(key);
-        if (cached == tables_cache->end()) {
+        auto cached = tables_cache.find(key);
+        if (cached == tables_cache.end()) {
             NodeRegistry rg;
             auto cos = interleave_tables(rg, a0.build(rg), b1.build(rg));
             auto sin = interleave_tables(rg, a1.build(rg), b0.build(rg));
@@ -1749,11 +1752,11 @@ RoPEFusionInterleavedGather::RoPEFusionInterleavedGather() {
                 sources.push_back(c->table.get_node_shared_ptr());
             }
             ov::copy_runtime_info(sources, rg.get());
-            cached = tables_cache->emplace(key, std::make_pair(cos, sin)).first;
+            cached = tables_cache.emplace(key, std::make_pair(cos, sin)).first;
         }
         const auto& [cos, sin] = cached->second;
 
-        const auto& symbols = m.get_symbols();
+        const auto& symbols = matcher->get_symbols();
         ov::op::internal::RoPE::Config config;
         config.head_cnt = static_cast<size_t>(symbols.at("num_heads").i());
         config.head_size = static_cast<size_t>(symbols.at("head_size").i());
@@ -1774,12 +1777,9 @@ RoPEFusionInterleavedGather::RoPEFusionInterleavedGather() {
         rope->set_friendly_name(root->get_friendly_name());
         ov::copy_runtime_info(matched_nodes, rope);
         ov::replace_node(root, rope);
-        register_new_node(rope);
-        return true;
-    };
-
-    auto m = std::make_shared<pattern::Matcher>(result, matcher_name);
-    this->register_matcher(m, callback);
+        fused = true;
+    }
+    return fused;
 }
 
 }  // namespace ov::pass
