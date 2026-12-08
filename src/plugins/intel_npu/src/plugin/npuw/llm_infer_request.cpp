@@ -2089,6 +2089,9 @@ void ov::npuw::LLMInferRequest::infer() {
     auto input_ids = get_tensor(ov::npuw::util::find_port_by_name(inputs, m_input_ids_name).value());
     auto attention_mask = get_tensor(ov::npuw::util::find_port_by_name(inputs, layer_names::attention_mask).value());
 
+    // Dynamic ports accept any rank, but the code below indexes shape dims 0 and 1.
+    OPENVINO_ASSERT(input_ids->get_shape().size() >= 2u, "Input ids must have rank of at least 2.");
+
     auto position_ids = ov::npuw::util::TensorPtr();
     auto position_ids_opt = ov::npuw::util::find_port_by_name(inputs, layer_names::position_ids);
     if (position_ids_opt.has_value()) {
@@ -2150,6 +2153,7 @@ void ov::npuw::LLMInferRequest::infer() {
         OPENVINO_ASSERT(ov::element::i64 == attention_mask->get_element_type());
     }
     OPENVINO_ASSERT(ov::element::i64 == position_ids->get_element_type());
+    OPENVINO_ASSERT(position_ids->get_size() > 0, "Position ids must contain at least one element.");
 
     // Eagle3: Store Eagle3 specific inputs with pre-validation
     if (m_eagle3_ext.is_eagle3_model()) {
