@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "fallback_unsupported_lp_conv_to_fp16.hpp"
+#include "fallback_unsupported_lp_conv.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,14 +35,16 @@
 using namespace ov::pass;
 
 namespace {
-std::pair<ov::Output<ov::Node>, std::shared_ptr<ov::Node>> ensure_fp16(const ov::Output<ov::Node>& input,
-                                                                       const std::string& convert_name,
-                                                                       const std::shared_ptr<ov::Node>& rt_source) {
-    if (input.get_element_type() == ov::element::f16) {
+std::pair<ov::Output<ov::Node>, std::shared_ptr<ov::Node>> ensure_precision(
+    const ov::Output<ov::Node>& input,
+    const ov::element::Type& precision,
+    const std::string& convert_name,
+    const std::shared_ptr<ov::Node>& rt_source) {
+    if (input.get_element_type() == precision) {
         return {input, nullptr};
     }
 
-    auto convert = std::make_shared<ov::op::v0::Convert>(input, ov::element::f16);
+    auto convert = std::make_shared<ov::op::v0::Convert>(input, precision);
     convert->set_friendly_name(convert_name);
     ov::copy_runtime_info(rt_source, convert);
     return {convert->output(0), convert};
@@ -50,7 +52,7 @@ std::pair<ov::Output<ov::Node>, std::shared_ptr<ov::Node>> ensure_fp16(const ov:
 
 }  // namespace
 
-ov::intel_cpu::FallbackUnsupportedLPConvToFP16::FallbackUnsupportedLPConvToFP16() {
+ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element::Type fallback_precision) {
     auto conv_mul_add_fq = std::make_shared<ov::intel_cpu::ConvMulAddFQBlock>(false);
 
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
@@ -81,11 +83,11 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFP16::FallbackUnsupportedLPConvToFP16(
             const auto zero_point_out = u8_zero_point_out ? u8_zero_point_out : i8_zero_point_out;
             if (const auto zp_constant = ov::as_type_ptr<ov::op::v0::Constant>(zero_point_out->get_node_shared_ptr())) {
                 const auto zp = zp_constant->cast_vector<float>();
-                OPENVINO_ASSERT(!zp.empty(), "zero point constant is unexpectedly empty in fp16 fallback");
+                OPENVINO_ASSERT(!zp.empty(), "zero point constant is unexpectedly empty in convolution fallback");
                 const auto activation_out = conv_mul_add_fq->get_anchor("activation", pattern_map);
                 const bool uniform = is_uniform_zero_point(zp_constant);
                 // keep int8 (defer to FuseConvolutionAndZeroPoints) only in the case it fuses: uniform u8 zero point,
-                // u8 activation, u8 tail and 4D conv (ACL limit). Others fall back to fp16.
+                // u8 activation, u8 tail and 4D conv (ACL limit). Others fall back to floating point.
                 // TODO: relax the tail check when u8-src f32-output LP conv is supported (see graph_optimizer.cpp)
                 if (u8_subtract_out && zp_constant->get_element_type() == element::u8 && !activation_out && uniform &&
                     fake_quantize->get_output_element_type(0) == element::u8 &&
@@ -99,23 +101,30 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFP16::FallbackUnsupportedLPConvToFP16(
 
         constexpr size_t scales_port = 1;
         const auto rank_value = conv->get_input_shape(1).size();
-        auto [activation_f16, activation_convert] =
-            ensure_fp16(conv->input_value(0), conv->get_friendly_name() + "/ActivationToFP16", conv);
-
-        auto [weights_f16, weights_convert] =
-            ensure_fp16(conv->input_value(1), conv->get_friendly_name() + "/WeightsToFP16", conv);
-        auto [scales_f16, scales_convert] =
-            ensure_fp16(mul->input_value(scales_port), mul->get_friendly_name() + "/ScalesToFP16", mul);
+        const std::string convert_suffix = fallback_precision == ov::element::f16 ? "ToFP16" : "ToFP32";
+        auto [activation, activation_convert] =
+            ensure_precision(conv->input_value(0),
+                             fallback_precision,
+                             conv->get_friendly_name() + "/Activation" + convert_suffix,
+                             conv);
+        auto [weights, weights_convert] = ensure_precision(conv->input_value(1),
+                                                           fallback_precision,
+                                                           conv->get_friendly_name() + "/Weights" + convert_suffix,
+                                                           conv);
+        auto [scales, scales_convert] = ensure_precision(mul->input_value(scales_port),
+                                                         fallback_precision,
+                                                         mul->get_friendly_name() + "/Scales" + convert_suffix,
+                                                         mul);
 
         std::vector<int64_t> reshape_pattern(static_cast<size_t>(rank_value), 1);
         reshape_pattern[0] = -1;
         auto reshape_const = ov::op::v0::Constant::create(ov::element::i64, {reshape_pattern.size()}, reshape_pattern);
-        auto scales_reshape = std::make_shared<ov::op::v1::Reshape>(scales_f16, reshape_const, true);
+        auto scales_reshape = std::make_shared<ov::op::v1::Reshape>(scales, reshape_const, true);
         scales_reshape->set_friendly_name(mul->get_friendly_name() + "/ScalesToWeightsShape");
 
-        auto scales_to_weights = std::make_shared<ov::op::v1::Multiply>(weights_f16, scales_reshape);
+        auto scales_to_weights = std::make_shared<ov::op::v1::Multiply>(weights, scales_reshape);
         scales_to_weights->set_friendly_name(mul->get_friendly_name() + "/WeightsScaled");
-        auto conv_scaled = conv->clone_with_new_inputs({activation_f16, scales_to_weights->output(0)});
+        auto conv_scaled = conv->clone_with_new_inputs({activation, scales_to_weights->output(0)});
         ov::NodeVector rt_info_sources{conv, mul};
         if (activation_convert) {
             rt_info_sources.push_back(activation_convert);
@@ -130,10 +139,10 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFP16::FallbackUnsupportedLPConvToFP16(
 
         ov::replace_node(mul, conv_scaled);
 
-        // Keep this matched Conv->Mul->Add->FQ pattern in FP16 end-to-end for CPU plugin selection.
-        if (add->get_output_element_type(0) == ov::element::f16) {
+        // Keep the convolution output in the fallback precision when it matches the Add.
+        if (add->get_output_element_type(0) == fallback_precision) {
             if (auto type_relaxed = std::dynamic_pointer_cast<ov::op::TypeRelaxedBase>(conv_scaled)) {
-                type_relaxed->set_overridden_output_type(ov::element::f16, 0);
+                type_relaxed->set_overridden_output_type(fallback_precision, 0);
                 conv_scaled->validate_and_infer_types();
             }
         }
@@ -141,6 +150,6 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFP16::FallbackUnsupportedLPConvToFP16(
         return true;
     };
 
-    auto matcher = std::make_shared<pattern::Matcher>(conv_mul_add_fq, "FallbackUnsupportedLPConvToFP16");
+    auto matcher = std::make_shared<pattern::Matcher>(conv_mul_add_fq, "FallbackUnsupportedLPConv");
     register_matcher(matcher, callback);
 }
