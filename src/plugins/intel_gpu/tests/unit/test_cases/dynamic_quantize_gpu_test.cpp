@@ -567,6 +567,45 @@ TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs16) {
                                 "dynamic_quantize_gpu_opt");
 }
 
+// Small group size (<= 32) dispatches one work-item per group. The sub-group is formed along the groups dimension when their
+// number is a multiple of the sub-group size (4096 / 32 = 128 groups), otherwise the local size stays 1 (480 / 32 = 15 groups).
+// The cases above use a single row, so these check several rows, dynamic batch and both group-count branches.
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e4m3_multi_row) {
+    this->test_dynamic_quantization(false, {1, 37, 4096}, {1, 37, 4096}, QuantizationType::Symmetric, 32,
+                                data_types::f8e4m3, data_types::f8e8m0, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e5m2_multi_row_dynamic) {
+    this->test_dynamic_quantization(false, {-1, 37, 4096}, {3, 37, 4096}, QuantizationType::Symmetric, 32,
+                                data_types::f8e5m2, data_types::f8e8m0, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e4m3_multi_row_groups_not_multiple_of_simd) {
+    this->test_dynamic_quantization(false, {1, 37, 480}, {1, 37, 480}, QuantizationType::Symmetric, 32,
+                                data_types::f8e4m3, data_types::f8e8m0, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row) {
+    this->test_dynamic_quantization(false, {1, 37, 4096}, {1, 37, 4096}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_dynamic) {
+    this->test_dynamic_quantization(false, {-1, 37, 4096}, {3, 37, 4096}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_groups_not_multiple_of_simd) {
+    this->test_dynamic_quantization(false, {1, 37, 480}, {1, 37, 480}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
 // For bf16 the input storage type is a raw ushort, so the kernels have to decode bf16 (instead of
 // relying on an implicit type conversion, which would reinterpret the bit pattern, e.g. 0.5 -> 16128).
 // The scale is derived from the decoded group min/max, so it is compared against a value computed on
