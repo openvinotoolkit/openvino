@@ -12,17 +12,17 @@
 #include "gathermatmul_scatter_gen.hpp"
 // clang-format on
 
+#include <array>
+
 #include "../primitive_ocl_base.hpp"
 #include "../utils/jitter.hpp"
 #include "../utils/kernel_generator.hpp"
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "gather_matmul_impl.hpp"
-#include <array>
-
+#include "gather_matmul_inst.h"
 #include "gathermatmul_t1_dpas_gen.hpp"
 #include "gathermatmul_t1_gen.hpp"
-#include "gather_matmul_inst.h"
 #include "ocl_v2/utils/fused_ops_jitter.hpp"
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -198,8 +198,10 @@ public:
         size_t top_k = indices_shape[1];
         const auto desc = params.typed_desc<gather_matmul>();
         const bool packed_lowbit = desc->weights_t1 || desc->weights_u1;  // packed bytes; K is t1_k
-        size_t k = packed_lowbit ? static_cast<size_t>(desc->t1_k)
-                                 : (weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2]);
+        size_t k = weight_shape.size() == 4 ? weight_shape[2] * weight_shape[3] : weight_shape[2];
+        if (packed_lowbit) {
+            k = static_cast<size_t>(desc->t1_k);
+        }
         size_t n_all_experts = weight_shape[0];
         size_t max_groups = n_all_experts * top_k;
 

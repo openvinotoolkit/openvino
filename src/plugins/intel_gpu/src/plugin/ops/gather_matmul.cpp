@@ -89,7 +89,7 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
 
     // Base-3 ternary experts, marked by ExpandGatherMatmulScalarU2ZeroPoint: repack the u2 constant (codes {0, 1, 2},
     // zero point 1) into t1 bytes here, so the program and the model cache hold only 1.625 bits per weight.
-    if (op->get_rt_info().count("gpu_gathermatmul_t1")) {
+    if (op->get_rt_info().count("gpu_gathermatmul_t1") != 0) {
         const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
         OPENVINO_ASSERT(weights && weights->get_element_type() == ov::element::u2, "GatherMatmul t1: weights must be a u2 constant");
         const auto& w_shape = weights->get_shape();
@@ -97,7 +97,7 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
         const size_t E = w_shape[0], N = w_shape[1], K = w_shape[2], KB = K / 64;
         const auto* src = static_cast<const uint8_t*>(weights->get_data_ptr());
         auto code = [&](size_t idx) -> uint32_t {  // u2, LSB-first
-            return (src[idx >> 2] >> ((idx & 3) * 2)) & 0x3u;
+            return (src[idx >> 2] >> ((idx & 3) * 2)) & 0x3U;
         };
         const cldnn::layout t1_layout(ov::PartialShape{static_cast<int64_t>(E), static_cast<int64_t>(N), static_cast<int64_t>(KB * 13)},
                                       cldnn::data_types::u8,
@@ -115,7 +115,7 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
                         uint32_t v = 0;
                         for (size_t k = 0; k < 5; ++k) {
                             const size_t i = 5 * j + k;  // value within the 64-block; 64 is padding
-                            const uint32_t t = i < 64 ? code(base + b * 64 + i) : 1u;
+                            const uint32_t t = i < 64 ? code(base + b * 64 + i) : 1U;
                             OPENVINO_ASSERT(t <= 2, "GatherMatmul t1: weights are not ternary");
                             v = v * 3 + t;
                         }
@@ -137,7 +137,7 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
     }
 
     // Binary experts, marked by ExpandGatherMatmulScalarZeroPoint: the u1 bits (MSB first) go as raw bytes.
-    if (op->get_rt_info().count("gpu_gathermatmul_u1")) {
+    if (op->get_rt_info().count("gpu_gathermatmul_u1") != 0) {
         const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
         // the scalar zero point may still sit behind the Convert that ConvertPrecision left on it
         const auto zp = ov::util::get_constant_from_source(op->input_value(5));

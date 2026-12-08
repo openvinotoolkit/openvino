@@ -41,7 +41,7 @@ struct gather_matmul : public primitive_base<gather_matmul> {
     // Binary (u1) weights: WEIGHT is u8 [n_all_experts, N, K / 8], 8 values per byte, most significant bit first,
     // value = (bit - u1_zp) * scale. t1_k is the logical K.
     bool weights_u1 = false;
-    float u1_zp = 0.5f;
+    float u1_zp = 0.5F;
     // t1/u1 only: WEIGHT_SCALE holds FP8 E4M3 codes (u8) instead of f16.
     bool scales_fp8 = false;
 

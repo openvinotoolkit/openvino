@@ -35,10 +35,17 @@ class GatherMatmulLowBit : public testing::TestWithParam<LowBitCase> {
 protected:
     static constexpr size_t E = 8, N = 256, K = 512, G = 128, TOP_K = 2;
 
+    // Every GatherMatmul GPU implementation needs a systolic GPU, and the plugin only forms GatherMatmul on one.
+    void SetUp() override {
+        const auto caps = ov::Core().get_property("GPU", ov::device::capabilities);
+        if (std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::HW_MATMUL) == caps.end()) {
+            GTEST_SKIP() << "GatherMatmul requires a systolic GPU (HW_MATMUL capability)";
+        }
+    }
+
     // Expert weight codes with one scale per (expert, row, group of G); also returns the decompressed values.
     // zp_override > 0 replaces the format's zero point (1 for u2, 0.5 for u1).
-    static void make_weights(ov::element::Type wt, ov::Tensor& codes, ov::Tensor& scales, std::vector<float>& dense, float& zp,
-                             float zp_override = 0.f) {
+    static void make_weights(ov::element::Type wt, ov::Tensor& codes, ov::Tensor& scales, std::vector<float>& dense, float& zp, float zp_override = 0.f) {
         std::mt19937 rng(7);
         const uint32_t levels = wt == ov::element::u2 ? 3 : 2;
         zp = zp_override > 0.f ? zp_override : (wt == ov::element::u2 ? 1.0f : 0.5f);

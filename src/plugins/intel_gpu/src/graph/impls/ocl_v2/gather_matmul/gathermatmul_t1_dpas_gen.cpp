@@ -45,14 +45,13 @@ size_t max_expert_tiles(size_t rows, size_t n_experts, size_t tile_rows) {
     // Keep empty-shape capacity unchanged. Every nonempty tile consumes at least one row;
     // padding adds at most tile_rows - 1 rows per expert.
     if (rows == 0 || n_experts == 0) {
-        return rows / tile_rows + (rows % tile_rows != 0) + n_experts;
+        return rows / tile_rows + (rows % tile_rows == 0 ? 0 : 1) + n_experts;
     }
     if (n_experts >= rows) {
         return rows;
     }
     // floor((rows + (tile_rows - 1) * n_experts) / tile_rows), without overflow.
-    return rows / tile_rows + (tile_rows - 1) * (n_experts / tile_rows) +
-           (rows % tile_rows + (tile_rows - 1) * (n_experts % tile_rows)) / tile_rows;
+    return rows / tile_rows + (tile_rows - 1) * (n_experts / tile_rows) + (rows % tile_rows + (tile_rows - 1) * (n_experts % tile_rows)) / tile_rows;
 }
 }  // namespace
 
@@ -229,9 +228,7 @@ DispatchDataFunc GatherMatmulT1DpasGenerator::get_dispatch_data_func() const {
             break;
         default:
             // Stage 3 groups SUBT eight-row subtiles into each output tile.
-            wgs.global = {kWgSubgroups * 16,
-                          (n + kWgSubgroups * 16 - 1) / (kWgSubgroups * 16),
-                          max_expert_tiles(rows, n_experts, 8 * subt(u1))};
+            wgs.global = {kWgSubgroups * 16, (n + kWgSubgroups * 16 - 1) / (kWgSubgroups * 16), max_expert_tiles(rows, n_experts, 8 * subt(u1))};
             wgs.local = {kWgSubgroups * 16, 1, 1};
             push(rtp->n_tokens);
             break;
