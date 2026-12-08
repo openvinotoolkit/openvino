@@ -137,13 +137,23 @@ TEST_P(PullReshapeThroughDequantizationTransformation, CompareFunctions) {
 }
 
 TEST(PullReshapeThroughDequantization, PreservesPerChannelScaleMapping) {
-    const Shape inputShape{2, 4, 1, 2};
-    const Shape safeShape{2, 4, 2, 1};
-    for (const Shape& targetShape : {Shape{4, 4, 1, 1}, safeShape}) {
-        SCOPED_TRACE(testing::Message() << targetShape);
+    struct Case {
+        Shape input;
+        Shape scale;
+        Shape target;
+        bool canMove;
+    };
+    const Case cases[] = {
+        {{2, 4, 1, 2}, {1, 4, 1, 1}, {4, 4, 1, 1}, false},
+        {{2, 4, 1, 2}, {1, 4, 1, 1}, {2, 4, 2, 1}, true},
+        {{4, 4, 2}, {4, 1}, {4, 8}, false},
+        {{4, 4, 2}, {4, 1}, {4, 2, 2, 2}, true},
+    };
+    for (const auto& [inputShape, scaleShape, targetShape, canMove] : cases) {
+        SCOPED_TRACE(testing::Message() << inputShape << " -> " << targetShape);
         auto weights = opset1::Constant::create(element::i8, inputShape, {1});
         auto convert = std::make_shared<opset1::Convert>(weights, element::f32);
-        auto scales = opset1::Constant::create(element::f32, Shape{1, 4, 1, 1}, {0.25f, 0.5f, 1.f, 2.f});
+        auto scales = opset1::Constant::create(element::f32, scaleShape, {0.25f, 0.5f, 1.f, 2.f});
         auto multiply = std::make_shared<opset1::Multiply>(convert, scales);
         auto pattern = opset1::Constant::create(element::i64, Shape{targetShape.size()}, targetShape);
         auto reshape = std::make_shared<opset1::Reshape>(multiply, pattern, false);
@@ -161,7 +171,7 @@ TEST(PullReshapeThroughDequantization, PreservesPerChannelScaleMapping) {
             EXPECT_EQ(expected[0].data<float>()[i], actual[0].data<float>()[i]);
         }
         const auto output = model->get_result()->input_value(0).get_node_shared_ptr();
-        EXPECT_EQ(is_type<opset1::Multiply>(output), targetShape == safeShape);
+        EXPECT_EQ(is_type<opset1::Multiply>(output), canMove);
     }
 }
 

@@ -4,6 +4,7 @@
 
 #include "low_precision/pull_reshape_through_dequantization.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <queue>
 #include <vector>
@@ -39,44 +40,47 @@ std::shared_ptr<Node> moveThroughElementwise(const std::shared_ptr<Node>& reshap
 
         const auto& targetShape = reshape->get_output_shape(0);
         const auto& inputShape = elementwise->get_output_shape(0);
-        if (targetShape.size() == elementwiseValuesShape.size() && targetShape.size() == inputShape.size()) {
-            bool eltwiseConstAffected = false;
-            for (size_t i = 0; i < targetShape.size(); ++i) {
-                if (elementwiseValuesShape[i] != 1 && elementwiseValuesShape[i] != targetShape[i]) {
-                    eltwiseConstAffected = true;
-                    break;
-                }
-            }
-            if (!eltwiseConstAffected) {
-                // A non-broadcast axis selects the same values only if its flat stride is preserved.
-                size_t inputStride = 1;
-                size_t targetStride = 1;
-                for (size_t i = targetShape.size(); i-- > 0;) {
-                    if (elementwiseValuesShape[i] != 1 && inputStride != targetStride) {
-                        return nullptr;
-                    }
-                    inputStride *= inputShape[i];
-                    targetStride *= targetShape[i];
-                }
-                return elementwiseValues;
-            }
+        if (ov::shape_size(inputShape) == 0 || elementwise->get_input_shape(0) != inputShape) {
+            return nullptr;
         }
 
-        // If shape calculation is needed, fold_reshape is used for result constant shape computation
-        const auto newReshapeValuesVector = ov::pass::low_precision::NetworkHelper::updateReshapeValues(
-            elementwiseValuesShape,
-            inputShape,
-            targetShape);
+        // Right-align the constant as in NumPy broadcasting. A reshape may split or
+        // merge consecutive axes of the same kind, but cannot mix a broadcast axis
+        // and an axis along which the constant varies.
+        Shape alignedShape(inputShape.size(), 1);
+        std::copy(elementwiseValuesShape.rbegin(), elementwiseValuesShape.rend(), alignedShape.rbegin());
+        Shape newValuesShape(targetShape.size(), 1);
+        size_t targetAxis = targetShape.size();
+        size_t inputAxis = inputShape.size();
+        while (inputAxis > 0) {
+            const bool varies = alignedShape[inputAxis - 1] != 1;
+            size_t runSize = 1;
+            do {
+                runSize *= inputShape[--inputAxis];
+            } while (inputAxis > 0 && (inputShape[inputAxis - 1] == 1 || (alignedShape[inputAxis - 1] != 1) == varies));
 
-        // in some cases it's impossible to definitely reshape eltwise constant using Reshape
-        if (ov::shape_size(newReshapeValuesVector) != ov::shape_size(elementwiseValuesShape)) {
-            return nullptr;
+            while (runSize > 1) {
+                if (targetAxis == 0) {
+                    return nullptr;
+                }
+                const size_t dim = targetShape[--targetAxis];
+                if (runSize % dim != 0) {
+                    return nullptr;
+                }
+                if (varies) {
+                    newValuesShape[targetAxis] = dim;
+                }
+                runSize /= dim;
+            }
+        }
+        if (newValuesShape == elementwiseValuesShape) {
+            return elementwiseValues;
         }
 
         const auto newReshapeValues = std::make_shared<opset1::Constant>(
             reshapeValues->get_output_element_type(0),
-            Shape{ newReshapeValuesVector.size() },
-            newReshapeValuesVector);
+            Shape{ newValuesShape.size() },
+            newValuesShape);
 
         const auto newElementwiseValues = ov::pass::low_precision::fold_reshape<opset1::Reshape>(
             elementwiseValues,
