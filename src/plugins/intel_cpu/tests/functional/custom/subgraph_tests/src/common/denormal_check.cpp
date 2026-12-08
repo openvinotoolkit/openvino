@@ -42,7 +42,7 @@ void SetUp() override {
     ov::ParameterVector params {std::make_shared<ov::op::v0::Parameter>(rtPrc, ov::Shape(inpShape))};
     pConstStorage.reset(new ov::AlignedBuffer(elemsCount, alignment));
 
-    auto constTensor = ov::Tensor(rtPrc, inpShape, pConstStorage->get_ptr());
+    auto constTensor = ov::Tensor(rtPrc, inpShape, pConstStorage->data());
     auto constNode = std::make_shared<ov::op::v0::Constant>(constTensor);
     ov::NodeVector input = {params[0], constNode};
     auto concat = std::make_shared<ov::op::v0::Concat>(input, 1);
@@ -76,9 +76,9 @@ TEST_F(DenormalNullifyCheck, smoke_CPU_Denormal_Check) {
                 auto denormal = random.Generate(denormalsRange) + 1;
                 float tmp;
                 memcpy(&tmp, &denormal, sizeof(float));
-                pConstStorage->get_ptr<float>()[i] = tmp;
+                pConstStorage->data_as<float>()[i] = tmp;
             } else {
-                pConstStorage->get_ptr<float>()[i] = randomRange[i];
+                pConstStorage->data_as<float>()[i] = randomRange[i];
             }
         }
 
