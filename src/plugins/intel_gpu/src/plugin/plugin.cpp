@@ -688,7 +688,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model
     }
 
     // Ensure the tensor stays alive as long as the compiled model
-    if (compiled_model) {
+    if (compiled_model && compiled_model->needs_backing_tensor()) {
         compiled_model->set_backing_tensor(std::make_shared<ov::Tensor>(model));
     }
 

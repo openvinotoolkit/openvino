@@ -19,6 +19,7 @@
 #include "intel_gpu/plugin/async_infer_request.hpp"
 #include "intel_gpu/plugin/hsm_writer_handler.hpp"
 #include "data_inst.h"
+#include "weight_streaming.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -380,6 +381,14 @@ const std::vector<std::shared_ptr<Graph>>& CompiledModel::get_graphs() const {
 std::shared_ptr<Graph> CompiledModel::get_graph(size_t n) const {
     OPENVINO_ASSERT(m_graphs.size() >= n, "[GPU] Invalid graph idx: ", n, ". Only ", m_graphs.size(), " were created");
     return m_graphs[n];
+}
+
+bool CompiledModel::needs_backing_tensor() const {
+    if (m_graphs.empty()) {
+        return true;
+    }
+    const auto& streaming = m_graphs.front()->get_network()->get_program()->get_weight_streaming();
+    return streaming == nullptr || !streaming->reads_blob_file;
 }
 
 ov::Any CompiledModel::get_property(const std::string& name) const {

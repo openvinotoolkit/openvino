@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <set>
@@ -36,6 +37,15 @@ inline constexpr size_t min_unit_bytes = 1024 * 1024;
 // Constants of a model matched by weights_streaming_host_model_match from this size on are read in place from host memory.
 inline constexpr size_t min_host_model_constant_bytes = 4096;
 
+// Internal, for comparing unit granularities: OV_GPU_WEIGHTS_STREAMING_LAYER_UNITS=1 streams whole decoder layers.
+inline bool layer_units() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("OV_GPU_WEIGHTS_STREAMING_LAYER_UNITS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 // Module part of an id, from the path component before the decoder layer list up to the first '/', e.g.
 // "fc:self.model.language_model.layers.3.mlp.up_proj/aten::linear/MatMul" -> "language_model.layers.3.mlp.up_proj".
 // Layer lists: layers.<N> (Llama, Qwen, Mistral, Phi, OPT, ChatGLM), h.<N> (GPT-2, Falcon, Bloom), blocks.<N> (MPT),
@@ -44,6 +54,7 @@ inline constexpr size_t min_host_model_constant_bytes = 4096;
 inline std::string module_key(const std::string& id) {
     const size_t end = std::min(id.find('/'), id.size());
     size_t layer = std::string::npos;
+    size_t layer_end = end;
     for (const std::string tag : {"layers.", "h.", "blocks.", "blk."}) {
         for (size_t pos = id.find(tag); pos < end; pos = id.find(tag, pos + 1)) {
             const bool starts_component = pos == 0 || id[pos - 1] == '.' || id[pos - 1] == ':' || id[pos - 1] == '_';
@@ -52,7 +63,10 @@ inline std::string module_key(const std::string& id) {
                 ++digits;
             }
             if (starts_component && digits > pos + tag.size() && (digits == end || id[digits] == '.')) {
-                layer = std::min(layer, pos);
+                if (pos < layer) {
+                    layer = pos;
+                    layer_end = digits;
+                }
                 break;
             }
         }
@@ -65,7 +79,7 @@ inline std::string module_key(const std::string& id) {
         const auto separator = id.find_last_of(".:", layer - 2);
         begin = separator == std::string::npos ? 0 : separator + 1;
     }
-    return id.substr(begin, end - begin);
+    return id.substr(begin, (layer_units() ? layer_end : end) - begin);
 }
 
 // A budget is set in bytes or as a percentage below 100.
@@ -135,6 +149,8 @@ struct state {
     std::vector<memory::ptr> views;  // sub-buffers of the slots bound to the data nodes
     stream::ptr copy_stream;
     std::shared_ptr<file_source> file;
+    // The streamed units are read from the imported blob file; nothing refers to the blob mapping any more.
+    bool reads_blob_file = false;
 
     // Finds the first and the last node that uses each unit; must be called once before the first pass.
     void prepare(const std::vector<exec_node>& exec_order);

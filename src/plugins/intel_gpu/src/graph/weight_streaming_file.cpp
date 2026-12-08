@@ -73,13 +73,14 @@ struct state::file_source {
         size_t need;
     };
     std::vector<std::vector<read_op>> reads;  // per unit
-    // A small constant of an imported blob, copied from its mapping into the slot instead of being read from the file.
+    // A small constant of an imported blob, copied from the blob into the slot instead of being read from the file.
     struct copy_op {
         const char* source;
         size_t slot_offset;
         size_t size;
     };
     std::vector<std::vector<copy_op>> copies;            // per unit
+    std::deque<std::vector<char>> small_data;            // the bytes that the copies refer to
     std::vector<size_t> sizes;                           // bytes of each unit, padded to the sector alignment
     std::vector<std::vector<state::segment>> host_tier;  // per unit: pinned host copies, empty when the unit is in the file
     std::vector<memory::ptr> slots;
@@ -342,8 +343,8 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
     std::vector<size_t> file_units;
     std::vector<uint64_t> file_offset(s.units.size());
     // Reads of a unit whose constants are all sector-aligned in an imported blob file; false if any of them is not. Small
-    // constants (scales, zero points) lie far from the weights in the blob, so they are copied from the mapping instead of
-    // costing a scattered read each.
+    // constants (scales, zero points) lie far from the weights in the blob, so they are kept in memory instead of costing a
+    // scattered read each, which also lets the blob mapping go: a mapped file makes direct reads of it slower.
     constexpr size_t small_constant_bytes = 1024 * 1024;
     auto blob_reads = [&](const state::unit& unit, std::vector<state::file_source::read_op>& ops, std::vector<state::file_source::copy_op>& copies) {
         for (const auto& segment : unit.segments) {
@@ -355,7 +356,9 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
             if (size < small_constant_bytes) {
                 const char* mapped = static_cast<const char*>(segment.host->lock(p.get_stream(), mem_lock_type::read));
                 segment.host->unlock(p.get_stream());
-                copies.push_back({mapped, segment.offset, size});
+                auto& owned = file->small_data.emplace_back(size);
+                std::memcpy(owned.data(), mapped, size);
+                copies.push_back({owned.data(), segment.offset, size});
                 continue;
             }
             auto& blob = file->blob_files[*in_blob->file];
@@ -552,6 +555,7 @@ std::shared_ptr<state::file_source> make_file_source(program& p, state& s, const
                     write_error,
                     write_error == ERROR_DISK_FULL || write_error == ERROR_HANDLE_DISK_FULL ? " (disk full)" : "");
     s.host_sources.clear();
+    s.reads_blob_file = blob_bytes > 0;
     if (p.get_config().get_weights_streaming_verbose()) {
         const auto write_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - write_start).count();
         std::cerr << "[GPU] weight streaming tiers: host_units="

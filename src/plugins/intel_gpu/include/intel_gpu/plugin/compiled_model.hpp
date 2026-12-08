@@ -102,6 +102,9 @@ public:
     void set_backing_tensor(const std::shared_ptr<ov::Tensor>& tensor) {
         _backing_tensor = tensor;
     }
+    // False when the weights were read out of the imported blob already or are streamed from its file: a mapping of the
+    // blob that is kept alive would slow those direct reads down.
+    bool needs_backing_tensor() const;
 
 private:
     void export_payload(cldnn::BinaryOutputBuffer& ob) const;
