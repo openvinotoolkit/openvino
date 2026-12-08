@@ -41,6 +41,16 @@ enum GgufTensorType {
     GGUF_TYPE_COUNT,
 };
 
+inline element::Type native_file_type(int64_t type) {
+    switch (type) {
+    case GGUF_TYPE_Q4_K: return element::gguf_q4_k;
+    case GGUF_TYPE_Q5_K: return element::gguf_q5_k;
+    case GGUF_TYPE_Q6_K: return element::gguf_q6_k;
+    case GGUF_TYPE_Q8_0: return element::gguf_q8_0;
+    default: return element::dynamic;
+    }
+}
+
 struct GgufTensor {
     const char* name = nullptr;
     size_t namelen = 0;

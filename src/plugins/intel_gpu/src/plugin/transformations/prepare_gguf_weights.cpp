@@ -24,16 +24,7 @@ using op::v0::Constant;
 using op::v0::MatMul;
 using op::v8::Gather;
 
-element::Type native_file_type(int64_t type) {
-    using namespace ov::frontend::gguf;
-    switch (type) {
-    case GGUF_TYPE_Q4_K: return element::gguf_q4_k;
-    case GGUF_TYPE_Q5_K: return element::gguf_q5_k;
-    case GGUF_TYPE_Q6_K: return element::gguf_q6_k;
-    case GGUF_TYPE_Q8_0: return element::gguf_q8_0;
-    default: return element::dynamic;
-    }
-}
+using frontend::gguf::native_file_type;
 
 bool file_types_supported(const Model& model) {
     if (!model.has_rt_info("gguf_file", "quantized_types"))

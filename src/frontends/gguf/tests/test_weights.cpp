@@ -136,41 +136,51 @@ TEST(GGUFRawCompressedFC, RejectsIncompatibleReductionDimension) {
                                                                                ov::element::f32));
 }
 
-TEST(GGUFRawCompressedFC, SharedEmitterPreservesRawWeightThroughConversion) {
-    for (const auto qtype : {GGUF_TYPE_Q4_K, GGUF_TYPE_IQ2_XS, GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS, GGUF_TYPE_IQ3_S}) {
+TEST(GGUFRawCompressedFC, SharedEmitterSelectsWeightRepresentation) {
+    for (const auto qtype : {GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q3_K, GGUF_TYPE_Q4_K,
+                             GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K, GGUF_TYPE_Q8_0}) {
         SCOPED_TRACE(qtype);
-        const auto bytes = load_npy<uint8_t>(qtype == GGUF_TYPE_Q4_K ? "q4_k_qbytes" :
-                                             qtype == GGUF_TYPE_IQ2_XS ? "iq2_xs_qbytes" :
-                                             qtype == GGUF_TYPE_IQ2_S ? "iq2_s_qbytes" :
-                                             qtype == GGUF_TYPE_IQ3_XXS ? "iq3_xxs_qbytes" : "iq3_s_qbytes");
         const auto weight_type = gguf_raw_element_type(qtype);
+        const auto bytes = load_npy<uint8_t>(weight_type.to_string().substr(5) + "_qbytes");
+        const bool compatible = qtype == GGUF_TYPE_Q4_0 || qtype == GGUF_TYPE_Q4_1 || qtype == GGUF_TYPE_Q3_K;
         for (const auto activation_type : {ov::element::f32, ov::element::f16}) {
             SCOPED_TRACE(activation_type);
             ov::Tensor storage(weight_type, {kRows, kCols});
+            ASSERT_EQ(storage.get_byte_size(), bytes.size());
             std::memcpy(storage.data(), bytes.data(), bytes.size());
             const GgufWeightTable weights{{"projection.weight", raw_weight(storage, qtype)}};
             GraphEmitter emitter(weights, "test");
             emitter.add_input("activation", activation_type, {1, 1, -1, kCols});
             emitter.add_weight("projection.weight");
             emitter.add_op("GGML_OP_MUL_MAT", "first", {"projection.weight", "activation"});
-            emitter.add_op("GGML_OP_MUL_MAT", "second", {"projection.weight", "activation"});
+            if (compatible) {
+                emitter.add_input("indices", ov::element::i32, {1, 1, 1, -1});
+                emitter.add_op("GGML_OP_GET_ROWS", "second", {"projection.weight", "indices"});
+            } else {
+                emitter.add_op("GGML_OP_MUL_MAT", "second", {"projection.weight", "activation"});
+            }
             emitter.graph()->model_output_names = {"first", "second"};
             std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(emitter.graph());
             FrontEnd frontend;
             const auto model = frontend.convert(frontend.load(decoder));
+            ASSERT_EQ(model->get_output_size(), 2u);
+            if (compatible) {
+                for (const auto& node : model->get_ordered_ops())
+                    for (const auto& port : node->outputs())
+                        EXPECT_FALSE(port.get_element_type().is_gguf_block());
+                continue;
+            }
             std::stringstream xml, binary;
             ASSERT_NO_THROW(ov::pass::Serialize(xml, binary).run_on_model(model));
-            const auto payload = binary.str();
-            ov::Tensor constants(ov::element::u8, {payload.size()});
-            std::memcpy(constants.data(), payload.data(), payload.size());
+            auto payload = binary.str();
+            ov::Tensor constants(ov::element::u8, {payload.size()}, payload.data());
             ov::Core core;
             const auto restored = core.read_model(xml.str(), constants);
-            ov::Tensor truncated(ov::element::u8, {payload.size() - 1});
-            std::memcpy(truncated.data(), payload.data(), truncated.get_byte_size());
+            ov::Tensor truncated(ov::element::u8, {payload.size() - 1}, payload.data());
             EXPECT_ANY_THROW(core.read_model(xml.str(), truncated));
             for (const auto& checked_model : {model, restored}) {
-                std::shared_ptr<ov::Node> shared_weight;
-                for (const auto& result : checked_model->get_results()) {
+                const auto& results = checked_model->get_results();
+                for (const auto& result : results) {
                     const auto fc = ov::as_type_ptr<ov::op::internal::FullyConnectedCompressed>(
                         result->get_input_node_shared_ptr(0));
                     ASSERT_TRUE(fc);
@@ -184,13 +194,9 @@ TEST(GGUFRawCompressedFC, SharedEmitterPreservesRawWeightThroughConversion) {
                         EXPECT_EQ(raw->get_data_ptr(), storage.data());
                     EXPECT_EQ(raw->get_byte_size(), bytes.size());
                     EXPECT_EQ(std::memcmp(raw->get_data_ptr(), bytes.data(), bytes.size()), 0);
-                    if (shared_weight) {
-                        EXPECT_EQ(raw, shared_weight);
-                    }
-                    shared_weight = raw;
-                    for (size_t input = 2; input < 5; ++input) {
+                    EXPECT_EQ(raw, results.front()->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1));
+                    for (size_t input = 2; input < 5; ++input)
                         EXPECT_EQ(fc->get_input_shape(input), (ov::Shape{0}));
-                    }
                 }
             }
         }
@@ -198,9 +204,7 @@ TEST(GGUFRawCompressedFC, SharedEmitterPreservesRawWeightThroughConversion) {
 }
 
 TEST(GGUFRawCompressedFC, RejectsUnsupportedConsumersAndMatmulCases) {
-    for (const auto qtype : {GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K, GGUF_TYPE_Q8_0,
-                            GGUF_TYPE_Q4_0, GGUF_TYPE_Q4_1, GGUF_TYPE_Q3_K, GGUF_TYPE_IQ2_XS,
-                            GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS, GGUF_TYPE_IQ3_S}) {
+    for (const auto qtype : {GGUF_TYPE_Q4_K, GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K, GGUF_TYPE_Q8_0}) {
         SCOPED_TRACE(qtype);
         const GgufWeightTable weights{{"projection.weight",
                           raw_weight(ov::Tensor(gguf_raw_element_type(qtype), {kRows, kCols}), qtype)}};
@@ -217,12 +221,6 @@ TEST(GGUFRawCompressedFC, RejectsUnsupportedConsumersAndMatmulCases) {
         EXPECT_THROW(emitter.add_op("GGML_OP_GET_ROWS", "embedding", {"projection.weight", "indices"}),
                      ov::frontend::OpConversionFailure);
         emitter.add_input("embedding_indices", ov::element::i64, {1, 1, 1, -1});
-        if (qtype == GGUF_TYPE_Q3_K || qtype == GGUF_TYPE_IQ2_XS || qtype == GGUF_TYPE_IQ2_S ||
-            qtype == GGUF_TYPE_IQ3_XXS || qtype == GGUF_TYPE_IQ3_S) {
-            EXPECT_THROW(emitter.add_op("GGML_OP_GET_ROWS", "unsupported_raw_embedding",
-                                       {"projection.weight", "embedding_indices"}),
-                         ov::frontend::OpConversionFailure);
-        }
         for (const auto op_case : {2, 3, 4, 10}) {
             EXPECT_THROW(emitter.add_op("GGML_OP_GET_ROWS", "unsupported_embedding",
                                        {"projection.weight", "embedding_indices"}, op_case),
@@ -288,6 +286,16 @@ TEST(GGUFRawCompressedFC, RejectsMismatchedRawQuantType) {
         const auto incorrect = qtype == GGUF_TYPE_Q4_K ? GGUF_TYPE_Q5_K : GGUF_TYPE_Q4_K;
         const GgufWeightTable weights{{"projection.weight",
                           raw_weight(ov::Tensor(gguf_raw_element_type(qtype), {kRows, kCols}), incorrect)}};
+        GraphEmitter emitter(weights, "test");
+        EXPECT_THROW(emitter.add_weight("projection.weight"), ov::frontend::OpConversionFailure);
+    }
+}
+
+TEST(GGUFRawCompressedFC, RejectsRawTypesWithoutCompatibilityRepresentation) {
+    for (const auto qtype : {GGUF_TYPE_IQ2_XS, GGUF_TYPE_IQ2_S, GGUF_TYPE_IQ3_XXS, GGUF_TYPE_IQ3_S}) {
+        SCOPED_TRACE(qtype);
+        const GgufWeightTable weights{{"projection.weight",
+                          raw_weight(ov::Tensor(gguf_raw_element_type(qtype), {kRows, kCols}), qtype)}};
         GraphEmitter emitter(weights, "test");
         EXPECT_THROW(emitter.add_weight("projection.weight"), ov::frontend::OpConversionFailure);
     }

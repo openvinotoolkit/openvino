@@ -26,6 +26,16 @@ OutputVector translate_weight(const NodeContext& context) {
     FRONT_END_OP_CONVERSION_CHECK(!source.preserve_raw || !source.data.get_element_type().is_gguf_block() ||
                                      source.data.get_element_type() == gguf_raw_element_type(source.qtype),
                                  "Mismatched raw GGUF weight quantization type: ", context.get_name());
+    if (source.preserve_raw && native_file_type(source.qtype) == ov::element::dynamic) {
+        FRONT_END_OP_CONVERSION_CHECK(quant_layout(source.qtype, source.source_name).has_value(),
+                                      "No compatibility representation for GGUF weight: ", context.get_name());
+        if (source.data.get_element_type().is_gguf_block()) {
+            FRONT_END_OP_CONVERSION_CHECK(source.data.get_shape() == source.shape, "Mismatched raw GGUF weight shape");
+            ov::Tensor bytes(ov::element::u8, {source.data.get_byte_size()}, source.data.data());
+            source.data = ov::Tensor(bytes, std::make_shared<ov::Tensor>(source.data));
+        }
+        source.preserve_raw = false;
+    }
     auto node = std::make_shared<GGUFConstant>(source);
     node->set_friendly_name(context.get_name());
     return rename_outputs_with_suffix({node}, context.get_name());
