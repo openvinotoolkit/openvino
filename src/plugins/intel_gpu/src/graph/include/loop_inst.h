@@ -327,6 +327,22 @@ private:
     static std::vector<layout> calc_output_layouts(loop_node const& /*node*/, kernel_impl_params const& impl_param);
     static layout calc_output_layout(const loop_node& /*node*/, kernel_impl_params const& impl_param);
     bool preproc_memories_done = false;
+    // State of one external input as seen by the last preprocessing: buffer identity (tracker, address) and the layouts that were bound into the
+    // body network. preprocess_*() runs once per shape; when the caller swaps an external buffer without changing its layout the body keeps
+    // reading the old one, so the changed inputs have to be re-bound (see rebind_changed_external_inputs()).
+    struct external_input_snapshot {
+        const void* tracker = nullptr;
+        const void* buffer = nullptr;
+        layout mem_layout;
+        layout impl_layout;
+        bool valid = false;
+    };
+    std::vector<external_input_snapshot> preproc_input_snapshot;
+    void snapshot_external_inputs();
+    // Re-binds only the external inputs whose buffer changed. Returns false when that is not possible (a layout changed, a snapshot is missing,
+    // a mapping cannot be found). Some inputs may already be re-bound when false is returned; the caller then redoes the whole input
+    // preprocessing, which re-binds every input.
+    bool rebind_changed_external_inputs();
     std::vector<backedge_memory_mapping> backedge_memory_mappings;
     std::vector<concatenated_memory_mapping::ptr> concatenated_input_mem_mappings;
     std::vector<concatenated_memory_mapping::ptr> concatenated_output_mem_mappings;
@@ -339,7 +355,6 @@ private:
     void preprocess_output_memory(int64_t num_iteration);
     void preprocess_backedge_memory();
     void update_mapped_memory();
-    void update_input_mapped_memory();
     void update_output_mapped_memory();
     void update_backedge_mapped_memory();
     void postprocess_output_memory(bool is_dynamic, int64_t current_iteration);
@@ -370,6 +385,13 @@ private:
     memory::ptr get_external_memory(const primitive_id& external_id, size_t mem_idx = 0) const;
     layout get_external_output_layout(const primitive_id& external_id, size_t mem_idx = 0) const;
     std::pair<memory::ptr, layout> get_external_memory_and_layout(const input_info& external_id) const;
+    bool is_skipped_external_input(size_t memory_num) const;
+    void snapshot_external_input(size_t memory_num);
+    bool rebind_external_input(size_t memory_num);
+    // Prepares the memory of a body input that is fed directly (no iteration axis) from an external input: aligns the layout of the body input
+    // and reinterprets the external buffer when its layout differs. Returns the memory to be bound into the body network.
+    memory::ptr prepare_plain_body_input(const cldnn::loop::io_primitive_map& input_map, memory::ptr memory, size_t memory_num);
+    bool is_backedge_target(const primitive_id& internal_id) const;
     std::shared_ptr<concatenated_memory_mapping> get_sliced_mem(const primitive_id& internal_id) const;
     static int64_t calculate_num_iterations(const cldnn::loop::io_primitive_map& io_prim_map, ov::PartialShape& pshape);
     std::vector<event::ptr> handle_buffers_for_next_iteration(const backedge_memory_mapping& mapping,

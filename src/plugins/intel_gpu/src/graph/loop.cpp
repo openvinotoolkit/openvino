@@ -233,36 +233,6 @@ static void validate_mappings(loop_node const & node) {
     }
 }
 
-void loop_inst::update_input_mapped_memory() {
-    for (size_t memory_num = 0; memory_num < inputs_memory_count(); memory_num++) {
-        const primitive_id& input_external_id = dependencies().at(memory_num).first->id();
-        auto input_map_ptrs = find_io_primitive_maps(_input_primitive_maps,
-                                                    _output_primitive_maps, input_external_id, true);
-        if (input_map_ptrs.empty()) {
-            if (input_external_id == _trip_count_id ||
-                input_external_id == _initial_execution_id) {
-                continue;
-            }
-        }
-
-        auto memory = input_memory_ptr(memory_num);
-        for (size_t i = 0; i < input_map_ptrs.size(); ++i) {
-            const auto* const input_map = input_map_ptrs.at(i);
-            bool is_concatenated_input = (input_map->axis >= 0);
-            if (is_concatenated_input) {
-                for (auto& mem_mapping : concatenated_input_mem_mappings) {
-                    if (mem_mapping->get_sliced_data_prim_id() == input_map->internal_id.pid) {
-                        mem_mapping->update_concatenated_mem(memory);
-                        break;
-                    }
-                }
-            } else {
-                body_network->set_input_data(input_map->internal_id.pid, memory);
-            }
-        }
-    }
-}
-
 void loop_inst::update_output_mapped_memory() {
     OPENVINO_ASSERT(outputs_allocated(), "output buffer should be allocated");
     for (size_t i = 0; i < _output_primitive_maps.size(); ++i) {
@@ -291,16 +261,9 @@ void loop_inst::update_output_mapped_memory() {
 void loop_inst::update_backedge_mapped_memory() {
     // checking if memory is a destination of a backedge
     for (const auto& back_edge : _back_edges) {
-        //find corresponding input of the backedge
-        const auto input_map_ptrs = find_io_primitive_maps(_input_primitive_maps,
-                                                            _output_primitive_maps, back_edge.to, false);
-        assert(input_map_ptrs.size() == 1);
-        const auto& input_map = input_map_ptrs.front();
         auto backedged_sliced_output = get_sliced_mem(back_edge.from);
         const auto backedge_to_prim = body_network->get_primitive(back_edge.to);
         const auto backedge_from_prim = body_network->get_primitive(back_edge.from);
-
-        memory::ptr initial_mem = get_external_memory(input_map->external_id.pid, input_map->external_id.idx);
 
         for (auto& backedge_mapping : backedge_memory_mappings) {
             if (backedge_mapping.from_primitive->id() == backedge_from_prim->id() &&
@@ -313,7 +276,6 @@ void loop_inst::update_backedge_mapped_memory() {
                     if (output_mapping.empty()) {
                         // from and to primitives in backedge are connected directly
                         if (backedge_to_prim.get() == backedge_from_prim->dependencies().front().first) {
-                            backedge_mapping.initial_mem = initial_mem;
                             continue;
                         }  // generally, shouldn't go this way, but...
                             auto output_prim = body_network->get_primitive(back_edge.from);
@@ -327,10 +289,8 @@ void loop_inst::update_backedge_mapped_memory() {
                     body_network->set_input_data(back_edge.to, backedge_mem);
                     body_network->set_output_memory(back_edge.from, backedge_mem);
                     backedge_mapping.from_mem = backedge_mem;
-                    backedge_mapping.initial_mem = initial_mem;
                 } else {
                     backedge_mapping.concat_mem_mapping = backedged_sliced_output;
-                    backedge_mapping.initial_mem = initial_mem;
                 }
                 break;
             }
@@ -344,8 +304,10 @@ void loop_inst::update_mapped_memory() {
         return;
     }
 
+    // The external inputs are not touched here: the outer layouts may still be the ones of the previous round at this point. They are refreshed
+    // by rebind_changed_external_inputs() during execution, after the zero-iteration check (for a dynamic loop update_shape() has completed by
+    // then and the outer layouts are the ones of this round).
     update_output_mapped_memory();
-    update_input_mapped_memory();
     update_backedge_mapped_memory();
 }
 
@@ -477,34 +439,21 @@ void loop_inst::preprocess_input_memory(const int64_t num_iterations) {
             GPU_DEBUG_LOG << i << ") input mapping - internal " << internal_id.to_string() << std::endl;
 
             if (input_map->axis < 0) {
-                auto input_inst = body_network->get_primitive(internal_id.pid);
-                if (!input_inst->get_output_layout().identical(_impl_params->get_input_layout(memory_num))) {
-                    input_inst->set_output_layout(_impl_params->get_input_layout(memory_num));
-                }
+                const auto body_input_memory = prepare_plain_body_input(*input_map, memory, memory_num);
 
-                if (!input_inst->get_output_layout().is_dynamic() && !memory->get_layout().identical(input_inst->get_output_layout())) {
-                    OPENVINO_ASSERT(input_inst->get_output_layout().bytes_count() <= memory->get_layout().bytes_count(),
-                                    "input layout size(", input_inst->get_output_layout().to_short_string(),
-                                    ") should not exceed memory size(", memory->get_layout().to_short_string(), ")");
-                    memory = body_network->get_engine().reinterpret_buffer(*memory, input_inst->get_output_layout());
-                    GPU_DEBUG_LOG << input_inst->id() << " is changed memory because layout is changed from "
-                                        << memory->get_layout().to_short_string()
-                                        << " to " << input_inst->get_output_layout().to_short_string() << std::endl;
-                }
-
-                auto internal_input_memory = memory;
+                auto internal_input_memory = body_input_memory;
                 auto iter = std::find_if(_back_edges.begin(), _back_edges.end(), [&](cldnn::loop::backedge_mapping& mapping) {
                     return (mapping.to == internal_id.pid);
                 });
                 // if internal input memory is in backedge, allocate new memory.
                 // Because internal input memory's data will be updated through backedge process.
                 if (iter != _back_edges.end()) {
-                    internal_input_memory = body_network->get_engine().allocate_memory(memory->get_layout(), false);
-                    internal_input_memory->copy_from(body_network->get_stream(), *memory);
+                    internal_input_memory = body_network->get_engine().allocate_memory(body_input_memory->get_layout(), false);
+                    internal_input_memory->copy_from(body_network->get_stream(), *body_input_memory);
                     GPU_DEBUG_LOG << "Input memory of internal node(" << internal_id.to_string() << ") is set to new memory("
                                     << internal_input_memory << ", " << internal_input_memory->get_layout().to_short_string()
                                     << ") instead of external node(" << external_id.to_string()
-                                    <<")'s memory(" << memory << "," << memory->get_layout().to_short_string() << ")" << std::endl;
+                                    <<")'s memory(" << body_input_memory << "," << body_input_memory->get_layout().to_short_string() << ")" << std::endl;
                 }
 
                 body_network->set_input_data(internal_id.pid, internal_input_memory);
@@ -757,6 +706,138 @@ void loop_inst::postprocess_output_memory(bool is_dynamic, int64_t current_itera
         const auto& concat_output = concatenated_output_mem_mappings.at(i);
         concat_output->concat_mem(current_iteration);
     }
+}
+
+bool loop_inst::is_skipped_external_input(size_t memory_num) const {
+    const auto& dep_id = dependencies().at(memory_num).first->id();
+    if (dep_id == _trip_count_id || dep_id == _num_iterations_id || dep_id == _initial_execution_id) {
+        return true;
+    }
+    return find_io_primitive_maps(_input_primitive_maps, _output_primitive_maps, dep_id, true).empty();
+}
+
+bool loop_inst::is_backedge_target(const primitive_id& internal_id) const {
+    return std::any_of(_back_edges.begin(), _back_edges.end(), [&](const cldnn::loop::backedge_mapping& mapping) {
+        return mapping.to == internal_id;
+    });
+}
+
+memory::ptr loop_inst::prepare_plain_body_input(const cldnn::loop::io_primitive_map& input_map, memory::ptr memory, size_t memory_num) {
+    auto input_inst = body_network->get_primitive(input_map.internal_id.pid);
+    if (!input_inst->get_output_layout().identical(_impl_params->get_input_layout(memory_num))) {
+        input_inst->set_output_layout(_impl_params->get_input_layout(memory_num));
+    }
+
+    if (!input_inst->get_output_layout().is_dynamic() && !memory->get_layout().identical(input_inst->get_output_layout())) {
+        OPENVINO_ASSERT(input_inst->get_output_layout().bytes_count() <= memory->get_layout().bytes_count(),
+                        "input layout size(", input_inst->get_output_layout().to_short_string(),
+                        ") should not exceed memory size(", memory->get_layout().to_short_string(), ")");
+        const auto old_layout = memory->get_layout();
+        memory = body_network->get_engine().reinterpret_buffer(*memory, input_inst->get_output_layout());
+        GPU_DEBUG_LOG << input_inst->id() << " is changed memory because layout is changed from "
+                      << old_layout.to_short_string() << " to " << input_inst->get_output_layout().to_short_string() << std::endl;
+    }
+    return memory;
+}
+
+void loop_inst::snapshot_external_input(size_t memory_num) {
+    auto& snapshot = preproc_input_snapshot[memory_num];
+    snapshot = external_input_snapshot();
+    if (is_skipped_external_input(memory_num)) {
+        return;
+    }
+    if (const auto mem = input_memory_ptr(memory_num)) {
+        snapshot.tracker = mem->get_mem_tracker().get();
+        snapshot.buffer = mem->buffer_ptr();
+        snapshot.mem_layout = mem->get_layout();
+        snapshot.impl_layout = _impl_params->get_input_layout(memory_num);
+        snapshot.valid = true;
+    }
+}
+
+void loop_inst::snapshot_external_inputs() {
+    preproc_input_snapshot.assign(inputs_memory_count(), external_input_snapshot());
+    for (size_t i = 0; i < inputs_memory_count(); ++i) {
+        snapshot_external_input(i);
+    }
+}
+
+bool loop_inst::rebind_external_input(size_t memory_num) {
+    const auto& dep_id = dependencies().at(memory_num).first->id();
+    const auto input_map_ptrs = find_io_primitive_maps(_input_primitive_maps, _output_primitive_maps, dep_id, true);
+    if (input_map_ptrs.empty()) {
+        return true;
+    }
+    const auto outer_memory = input_memory_ptr(memory_num);
+    if (!outer_memory) {
+        return false;
+    }
+
+    // Every mapping of this external input starts from the original outer memory.
+    for (const auto* input_map : input_map_ptrs) {
+        const auto& internal_id = input_map->internal_id;
+        if (input_map->axis >= 0) {
+            // The slices are separate copies of the concatenated memory, only the source has to be replaced.
+            const auto iter = std::find_if(concatenated_input_mem_mappings.begin(), concatenated_input_mem_mappings.end(),
+                                           [&](const concatenated_memory_mapping::ptr& mapping) {
+                                               return mapping->get_sliced_data_prim_id() == internal_id.pid;
+                                           });
+            if (iter == concatenated_input_mem_mappings.end()) {
+                return false;
+            }
+            (*iter)->update_concatenated_mem(outer_memory);
+        } else if (is_backedge_target(internal_id.pid)) {
+            const auto iter = std::find_if(backedge_memory_mappings.begin(), backedge_memory_mappings.end(), [&](const backedge_memory_mapping& mapping) {
+                return mapping.to_primitive->id() == internal_id.pid;
+            });
+            if (iter == backedge_memory_mappings.end()) {
+                return false;
+            }
+            iter->initial_mem = get_external_memory_and_layout(input_map->external_id).first;
+            // Dynamic loop: the target was bound directly to the initial memory and is only switched to the output of the body after the
+            // first iteration.
+            if (iter->type == backedge_memory_mapping::SINGLE_SHARED && iter->from_mem == nullptr) {
+                body_network->set_input_data(internal_id.pid, iter->initial_mem);
+            }
+        } else {
+            body_network->set_input_data(internal_id.pid, prepare_plain_body_input(*input_map, outer_memory, memory_num));
+        }
+    }
+
+    if (preproc_input_snapshot.size() == inputs_memory_count()) {
+        snapshot_external_input(memory_num);
+    }
+    return true;
+}
+
+bool loop_inst::rebind_changed_external_inputs() {
+    if (preproc_input_snapshot.size() != inputs_memory_count()) {
+        return false;
+    }
+    std::vector<size_t> changed;
+    for (size_t i = 0; i < inputs_memory_count(); ++i) {
+        if (is_skipped_external_input(i)) {
+            continue;
+        }
+        const auto& snapshot = preproc_input_snapshot[i];
+        const auto mem = input_memory_ptr(i);
+        if (!mem) {
+            if (snapshot.valid) {
+                return false;
+            }
+            continue;
+        }
+        if (!snapshot.valid || !snapshot.mem_layout.identical(mem->get_layout()) ||
+            !snapshot.impl_layout.identical(_impl_params->get_input_layout(i))) {
+            return false;
+        }
+        if (snapshot.tracker != mem->get_mem_tracker().get() || snapshot.buffer != mem->buffer_ptr()) {
+            changed.push_back(i);
+        }
+    }
+    return std::ranges::all_of(changed, [&](size_t i) {
+        return rebind_external_input(i);
+    });
 }
 
 void loop_inst::reset_memory() {
