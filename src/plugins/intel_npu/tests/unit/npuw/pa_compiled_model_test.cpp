@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "llm_test_helpers.hpp"
@@ -227,23 +228,65 @@ TEST(PAVariantModel, TakesThePerLayerInputsTokensSecond) {
     EXPECT_EQ(model->input("inputs_embeds").get_partial_shape(), (ov::PartialShape{1, -1, hidden}));
 }
 
-// The LM head model takes the hidden state of one sampled row and returns its
+// Cut at the pick of the sampled rows, the body returns the hidden states of
+// all the tokens, and the LM head takes one sampled row and returns its
 // logits, as the dynamic model does for each row.
-TEST(PALMHeadModel, TakesOneSampledRowAndReturnsItsLogits) {
+TEST(PALMHeadModel, CutsTheModelAtThePickOfTheSampledRows) {
     const auto pa_model = make_pipeline_pa_model();
-    const auto model = PACompiledModel::make_lm_head_model(pa_model);
+    auto logits = pa_model->output("logits").get_partial_shape();
+    const auto hidden =
+        pa_model->input("sampled_tokens_indices").get_target_inputs().begin()->get_node()->get_input_partial_shape(0);
+    const auto parts = PACompiledModel::split_lm_head(pa_model);
 
-    ASSERT_EQ(model->inputs().size(), 1u);
-    const auto& row = model->input(0).get_partial_shape();
+    ASSERT_EQ(parts.lm_head->inputs().size(), 1u);
+    const auto& row = parts.lm_head->input(0).get_partial_shape();
     ASSERT_TRUE(row.is_static());
     ASSERT_EQ(row.size(), 3u);
     EXPECT_EQ(row[0], 1);
     EXPECT_EQ(row[1], 1);
-    auto logits = pa_model->output("logits").get_partial_shape();
     logits[0] = 1;
-    EXPECT_EQ(model->output(0).get_partial_shape(), logits);
-    for (const auto& node : model->get_ordered_ops()) {
+    EXPECT_EQ(parts.lm_head->output(0).get_partial_shape(), logits);
+    for (const auto& node : parts.lm_head->get_ordered_ops()) {
         EXPECT_FALSE(ov::is_type<ov::op::PagedAttentionExtension>(node)) << node;
+    }
+
+    ASSERT_EQ(parts.body->outputs().size(), 1u);
+    EXPECT_EQ(parts.body->output(0).get_partial_shape(), hidden);
+    EXPECT_FALSE(ov::npuw::util::has_input(parts.body, "sampled_tokens_indices"));
+}
+
+// With tied embeddings the embedding and the LM head read one table. The LM
+// head shares no node with the body all the same.
+TEST(PALMHeadModel, SharesNoNodeWithTheBodyWithTiedEmbeddings) {
+    const auto pa_model = make_pipeline_pa_model();
+    std::shared_ptr<ov::Node> lm_head = pa_model->output("logits").get_node()->input_value(0).get_node_shared_ptr();
+    while (!ov::is_type<ov::op::v0::MatMul>(lm_head)) {
+        lm_head = lm_head->input_value(0).get_node_shared_ptr();
+    }
+    std::shared_ptr<ov::Node> embedding;
+    for (const auto& node : pa_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v8::Gather>(node) &&
+            node->get_input_partial_shape(0) == lm_head->get_input_partial_shape(1) &&
+            node->get_input_element_type(0) == lm_head->get_input_element_type(1)) {
+            embedding = node;
+            break;
+        }
+    }
+    ASSERT_NE(embedding, nullptr);
+    lm_head->input(1).replace_source_output(embedding->input_value(0));
+    pa_model->validate_nodes_and_infer_types();
+
+    const auto parts = PACompiledModel::split_lm_head(pa_model);
+    std::unordered_set<const ov::Node*> head;
+    for (const auto& node : parts.lm_head->get_ordered_ops()) {
+        head.insert(node.get());
+    }
+    for (const auto& node : parts.lm_head->get_ordered_ops()) {
+        for (const auto& output : node->outputs()) {
+            for (const auto& reader : output.get_target_inputs()) {
+                EXPECT_TRUE(head.count(reader.get_node()) > 0) << node << " is read by " << *reader.get_node();
+            }
+        }
     }
 }
 

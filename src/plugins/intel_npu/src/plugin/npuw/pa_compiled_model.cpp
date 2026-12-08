@@ -152,18 +152,9 @@ std::shared_ptr<ov::Node> sampled_rows_gather(const std::shared_ptr<ov::Model>& 
     return readers.begin()->get_node()->shared_from_this();
 }
 
-std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov::Model>& base_model,
-                                                       std::size_t chunk_size) {
-    auto derived = base_model->clone();
-    // A variant returns the hidden states of its tokens: the pick of the
-    // sampled rows and the LM head run in the LM head model.
-    const auto sampled = derived->input("sampled_tokens_indices").get_node_shared_ptr();
-    const auto logits = derived->get_results();
-    derived->add_results({std::make_shared<ov::op::v0::Result>(sampled_rows_gather(derived)->input_value(0))});
-    for (const auto& result : logits) {
-        derived->remove_result(result);
-    }
-    derived->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(sampled));
+// A variant: the body with a token count.
+std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov::Model>& body, std::size_t chunk_size) {
+    auto derived = body->clone();
     // The tokens are the second dimension of every input that carries them.
     std::map<std::string, ov::PartialShape> shapes;
     for (const char* name : kTokenInputs) {
@@ -194,7 +185,7 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
                             " tokens");
         }
     }
-    derived->set_friendly_name(base_model->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
+    derived->set_friendly_name(body->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
     return derived;
 }
 
@@ -234,10 +225,11 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
         gpu_workaround = pa_blocks.add(compile_pa_blocks_with_dynamic_tokens());
     }
 
-    const auto prepared = ov::npuw::PACompiledModel::prepare_variant_model(base_model);
+    const auto parts =
+        ov::npuw::PACompiledModel::split_lm_head(ov::npuw::PACompiledModel::prepare_variant_model(base_model));
     std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
     for (const auto chunk_size : kChunkSizes) {
-        derived.emplace(chunk_size, derive_pa_semi_static_model(prepared, chunk_size));
+        derived.emplace(chunk_size, derive_pa_semi_static_model(parts.body, chunk_size));
     }
 
     // One bank for all the variants, unless the caller names one.
@@ -271,10 +263,7 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     auto lm_head_config = config;
     lm_head_config.erase(std::string(::intel_npu::NPUW_FUNCALL_ASYNC::key()));
     lm_head_config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("NONE");
-    compiled.lm_head =
-        std::make_shared<ov::npuw::CompiledModel>(ov::npuw::PACompiledModel::make_lm_head_model(prepared),
-                                                  plugin,
-                                                  lm_head_config);
+    compiled.lm_head = std::make_shared<ov::npuw::CompiledModel>(parts.lm_head, plugin, lm_head_config);
     LOG_INFO("PA: compiled the LM head through NPUW");
     return compiled;
 }
@@ -296,18 +285,38 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
     return model;
 }
 
-std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::make_lm_head_model(const std::shared_ptr<ov::Model>& base_model) {
-    auto model = base_model->clone();
+ov::npuw::PACompiledModel::Parts ov::npuw::PACompiledModel::split_lm_head(const std::shared_ptr<ov::Model>& model) {
     const auto gather = sampled_rows_gather(model);
+    const auto sampled = model->input("sampled_tokens_indices").get_node_shared_ptr();
+    const auto hidden = gather->input_value(0);
+
+    // The LM head takes one sampled row where the Gather was.
     auto shape = gather->get_output_partial_shape(0);
     shape[0] = 1;
-    auto rows = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0), shape);
-    gather->output(0).replace(rows->output(0));
-    auto lm_head = std::make_shared<ov::Model>(model->get_results(),
-                                               ov::ParameterVector{rows},
-                                               base_model->get_friendly_name() + "_lm_head");
-    lm_head->validate_nodes_and_infer_types();
-    return lm_head;
+    auto row = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0), shape);
+    gather->output(0).replace(row->output(0));
+    // With tied embeddings the LM head and the body read one table, through
+    // the same nodes. The LM head, a few ops, is cloned so that it shares none:
+    // NPUW partitions a model by what reads its nodes. Its Constants still
+    // share their memory with the body's.
+    Parts parts;
+    parts.lm_head = std::make_shared<ov::Model>(model->get_results(),
+                                                ov::ParameterVector{row},
+                                                model->get_friendly_name() + "_lm_head")
+                        ->clone();
+    parts.lm_head->validate_nodes_and_infer_types();
+
+    // The body returns what the Gather read, the hidden states of all the tokens.
+    ov::ParameterVector parameters;
+    for (const auto& parameter : model->get_parameters()) {
+        if (parameter != sampled) {
+            parameters.push_back(parameter);
+        }
+    }
+    parts.body = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(hidden)},
+                                             parameters,
+                                             model->get_friendly_name());
+    return parts;
 }
 
 ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& properties,

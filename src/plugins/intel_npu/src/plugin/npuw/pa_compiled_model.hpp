@@ -36,10 +36,15 @@ public:
     // layout of PAVariantLayout, its bf16 weights converted to f16.
     static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
 
-    // The part of the model behind the pick of the sampled rows, the LM head,
-    // for one row: it takes the hidden state of a sampled token and returns its
-    // logits. The variants return the hidden states of their tokens instead.
-    static std::shared_ptr<ov::Model> make_lm_head_model(const std::shared_ptr<ov::Model>& base_model);
+    // The model cut at the pick of the sampled rows. The body returns the
+    // hidden states of all its tokens and the variants are made from it. The
+    // LM head takes the hidden state of one sampled token and returns its
+    // logits. The cut is made in the model itself.
+    struct Parts {
+        std::shared_ptr<ov::Model> body;
+        std::shared_ptr<ov::Model> lm_head;
+    };
+    static Parts split_lm_head(const std::shared_ptr<ov::Model>& model);
 
     // The NPUW config the variants compile with: the NPU defaults of the LLM
     // path plus the partitioning above, under the caller's properties, with one
