@@ -458,7 +458,9 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     bool changed = false;
     for (const auto& node : model->get_ordered_ops())
         changed |= ov::op::util::process_subgraph(*this, node);
-    changed |= fold_scaled_weights(model);
+    // Folding depends on scale values, which a custom materializer does not read; keep the multiply instead.
+    if (!m_materializer)
+        changed |= fold_scaled_weights(model);
     separate_incompatible_projections(model);
     fuse_projections(model);
     Plans plans;
