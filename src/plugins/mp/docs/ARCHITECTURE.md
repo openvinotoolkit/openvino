@@ -717,11 +717,21 @@ inputs and takes its memory budget from `get_available_memory()`.
 
 ## Compiled Blob
 
-`CompiledModel::export_model` writes a container around one device-plugin
-blob per rank: a header (magic, version, world size, parallelism, the sharded
-state ids and their replica count), the device of every rank, the model-level
-input and output ports, then the rank blobs. The exact layout and its version
-are kept in one place, [`mp_blob.hpp`](../src/mp_blob.hpp).
+`CompiledModel::export_model` writes an HSM container
+([`hsm_format.hpp`](../../../inference/dev_api/openvino/runtime/hsm_format.hpp)), the
+section-based format of the device plugins' own blobs, around one
+device-plugin blob per rank. `HsmWriterHandler` adds the sections to a
+`DeferredWriter`; what they hold is defined in one place,
+[`hsm_common.hpp`](../src/hsm_common.hpp):
+
+| Section | Device, tag | Content |
+|---|---|---|
+| runtime requirements | Core (`any`), `runtime_requirements` | `meta=1.0;ov=<major.minor.patch>;mp=<format version>` |
+| metadata | `mp`, `model` | world size, parallelism, the sharded state ids and their replica count, the device of every rank, the model-level input and output ports |
+| rank blob, one per rank | `mp`, device tag 0, the rank in the reserved tag bytes | the blob the rank's device plugin exports, page-aligned |
+
+Each rank's device plugin exports straight into its section, in whatever
+format it uses; MP neither copies nor parses it.
 
 The weight shards are already baked
 into each rank's blob, so no shard metadata is stored, and the device plugin
@@ -733,16 +743,31 @@ ports are the
 model-level ports the compiled model reported, so an imported model reports
 the same ones (rank 0's would carry its sharded cache shapes).
 
-`Plugin::import_model` validates the header, refuses a requested parallelism other
-than the blob's, asks the device plugin whether
+`Plugin::import_model` checks the runtime requirements before anything else,
+so a blob of another release or MP format is refused before any payload is read;
+for the `ov::runtime_requirements` string a compiled model reports,
+`ov::compatibility_check` gives the same answer. It then collects the sections
+(`HsmReaderHandler`): one metadata section and one rank section for each of the
+ranks 0..n-1; sections it does not know are skipped, so that a later release
+can add some. It reads the metadata, refuses a requested topology or parallelism
+other than the blob's, asks the device plugin whether
 it can serve the recorded devices, creates the rank contexts over them and
-hands each rank blob to the device plugin with that rank's context, which
+hands each rank section to the device plugin with that rank's context, which
 binds it exactly as after `compile_model`. The resulting `CompiledModel` has
 no `ov::Model`; its ports are built from the recorded descriptions.
 
+The plugin reports `ov::internal::emit_hsm_format`, so the core caches the
+container as it is, without a header of its own, and
+`ov::internal::caching_with_mmap`, so a cache load hands the plugin the mapped
+entry as a tensor. A rank whose device plugin reports `caching_with_mmap` too
+imports a view of its section instead of a copy; any other
+rank, and every rank of an import from a stream, reads its section through a
+stream.
+
 Everything read back is untrusted input (a stale, truncated or corrupt
-cache entry), so each length is bounds-checked before it is used to size
-an allocation or move the stream. A blob is bound to its topology:
+cache entry): the HSM reader checks the header and the manifest against the
+size of the container, and each metadata length is bounds-checked before it is
+used to size an allocation. A blob is bound to its topology:
 importing it against a different device set is rejected.
 
 `ov::cache_dir` works because the plugin advertises

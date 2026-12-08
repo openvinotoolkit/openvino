@@ -11,6 +11,8 @@ set(TARGET_NAME openvino_mp_plugin)
 set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cache_controller.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_reader_handler.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_writer_handler.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/mp_config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin.cpp
@@ -25,8 +27,10 @@ set(HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/cache_controller.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/device_locks.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_common.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_reader_handler.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_writer_handler.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/infer_request.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/mp_blob.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/rank_workers.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/remote_context.hpp)
