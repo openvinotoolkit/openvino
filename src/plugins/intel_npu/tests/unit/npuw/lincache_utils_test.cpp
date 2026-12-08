@@ -17,6 +17,16 @@ TEST(MatchLinCacheStringTest, MatchesPastConvCache) {
     EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.past.conv.99", "past"));
 }
 
+TEST(MatchLinCacheStringTest, MatchesPastPleConvCache) {
+    EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.past.ple_conv.0", "past"));
+    EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.past.ple_conv.99", "past"));
+}
+
+TEST(MatchLinCacheStringTest, MatchesPresentPleConvCache) {
+    EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.present.ple_conv.0", "present"));
+    EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.present.ple_conv.99", "present"));
+}
+
 TEST(MatchLinCacheStringTest, MatchesPresentConvCache) {
     EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.present.conv.0", "present"));
     EXPECT_TRUE(ov::npuw::util::matchLinCacheString("cache_params.present.conv.99", "present"));
@@ -65,6 +75,11 @@ TEST(MatchLinCacheStringTest, DefaultParameterIsPast) {
 TEST(StartsWithPastLincacheTest, DetectsConvCacheNames) {
     EXPECT_TRUE(ov::npuw::util::starts_with_past_lincache("cache_params.past.conv.0"));
     EXPECT_TRUE(ov::npuw::util::starts_with_past_lincache("cache_params.past.conv.15"));
+}
+
+TEST(StartsWithPastLincacheTest, DetectsPleConvCacheNames) {
+    EXPECT_TRUE(ov::npuw::util::starts_with_past_lincache("cache_params.past.ple_conv.0"));
+    EXPECT_TRUE(ov::npuw::util::starts_with_past_lincache("cache_params.past.ple_conv.15"));
 }
 
 TEST(StartsWithPastLincacheTest, DetectsSsmCacheNames) {

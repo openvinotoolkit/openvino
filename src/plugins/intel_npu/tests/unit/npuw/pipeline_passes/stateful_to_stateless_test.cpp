@@ -457,6 +457,36 @@ TEST(StatefulToStatelessTest, LFM2_ConvertsToStateless) {
     }
 }
 
+TEST(StatefulToStatelessTest, PleConvNamesAndShapesArePreserved) {
+    for (const bool reorder_beams : {false, true}) {
+        auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
+        beam_idx->output(0).set_names({"beam_idx"});
+        const std::string variable_name = "cache_params.past.ple_conv.0cache_params.present.ple_conv.0";
+        auto ple_state = reorder_beams
+                             ? make_cache_state(beam_idx, variable_name, ov::element::f32, {-1, 16, 9}, {1, 16, 9})
+                             : make_cache_state(variable_name, ov::element::f32, {-1, 16, 9}, {1, 16, 9});
+        auto conv_state = make_cache_state(beam_idx,
+                                          "cache_params.past.conv.0cache_params.present.conv.0",
+                                          ov::element::f32,
+                                          {-1, 16, 4},
+                                          {1, 16, 4});
+        auto model = std::make_shared<ov::Model>(
+            ov::ResultVector{std::make_shared<ov::op::v0::Result>(ple_state.output)},
+            ov::SinkVector{ple_state.assign, conv_state.assign},
+            ov::ParameterVector{beam_idx});
+
+        ASSERT_NO_THROW(ov::pass::StatefulToStateless().run_on_model(model));
+        EXPECT_TRUE(model->get_sinks().empty());
+        EXPECT_TRUE(model->get_variables().empty());
+        ASSERT_TRUE(has_input_with_name(model, "cache_params.past.ple_conv.0"));
+        EXPECT_TRUE(has_output_with_name(model, "cache_params.present.ple_conv.0"));
+        EXPECT_TRUE(has_input_with_name(model, "cache_params.past.conv.0"));
+        EXPECT_TRUE(has_output_with_name(model, "cache_params.present.conv.0"));
+        EXPECT_EQ(model->input("cache_params.past.ple_conv.0").get_partial_shape(), (ov::PartialShape{-1, 16, 9}));
+        EXPECT_EQ(model->input("cache_params.past.ple_conv.0").get_element_type(), ov::element::f32);
+    }
+}
+
 // Verifies ordering: KV caches first (key before value, layer 0 before 1), then conv in natural order.
 TEST(StatefulToStatelessTest, LFM2_KVCacheBeforeConv) {
     auto model = build_model_with_lfm2_like_cache();
