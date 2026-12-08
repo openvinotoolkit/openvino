@@ -37,26 +37,33 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
     // 8-bit weights. Only FCs that OCL handles qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not
     // their scales), an f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without
-    // bf16 decoding or sub-byte unpacking), scales and zero points that OCL and oneDNN read the same way, and an output type
-    // that OCL writes. input_layout(i) returns the layout of input i.
+    // bf16 decoding or sub-byte unpacking), scales and zero points that OCL and oneDNN read the same way, no more than four
+    // input dims with the legacy shape inference (OCL takes the feature size from the fourth dim), and an output type that OCL
+    // writes. input_layout(i) returns the layout of input i.
     template <typename InputLayout>
-    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& out_layout, const InputLayout& input_layout) {
+    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, bool new_shape_infer, const layout& out_layout, const InputLayout& input_layout) {
         const auto& in_layout = input_layout(0);
         if (!prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || in_layout.data_type != data_types::f32 ||
-            !one_of(out_layout.data_type, {data_types::f32, data_types::f16, data_types::i8, data_types::u8})) {
+            (!new_shape_infer && prim.input_size > 4) || !one_of(out_layout.data_type, {data_types::f32, data_types::f16, data_types::i8, data_types::u8})) {
             return false;
         }
-        // OCL reads a scale or zero point from its first two dims, so any other dims must be 1. oneDNN reads the last two dims
-        // when the dims before them are all 1, e.g. [1, N, 1] as N channels, where OCL reads N groups shared by all channels.
+        // OCL reads a non-scalar scale or zero point of rank 2 to 4 from its first two dims, so any other dims must be 1. oneDNN
+        // reads the last two dims when the dims before them are all 1, e.g. [1, N, 1] as N channels, where OCL reads N groups
+        // shared by all channels. A rank-1 parameter is per-channel on oneDNN, but a group axis on OCL when transpose_b_scale
+        // or transpose_b_zp is false, and OCL swaps the dims of such a [G, N] layout only up to rank 4.
         const auto read_from_first_two_dims = [](const layout& param) {
-            const auto& shape = param.get_partial_shape();
-            if (shape.size() <= 2 || (param.is_static() && param.count() == 1)) {
+            if (param.is_static() && param.count() == 1) {
                 return true;
+            }
+            const auto& shape = param.get_partial_shape();
+            const size_t rank = shape.size();
+            if (rank < 2 || rank > 4) {
+                return false;
             }
             const auto unit = [](const ov::Dimension& dim) {
                 return dim == 1;
             };
-            return std::all_of(shape.begin() + 2, shape.end(), unit) && !std::all_of(shape.begin(), shape.end() - 2, unit);
+            return rank == 2 || (std::all_of(shape.begin() + 2, shape.end(), unit) && !std::all_of(shape.begin(), shape.end() - 2, unit));
         };
         size_t idx = 2;
         if (prim.bias.is_valid() && !one_of(input_layout(idx++).data_type, {data_types::f16, data_types::f32})) {
@@ -106,7 +113,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         if (forced != forcing.end() && forced->second.impl_type == impl_types::onednn) {
             return true;
         }
-        return !prefer_ocl_for_f32_compressed(*prim, params.get_output_layout(0), [&](size_t idx) -> const layout& {
+        return !prefer_ocl_for_f32_compressed(*prim, params.get_program().is_new_shape_infer(), params.get_output_layout(0), [&](size_t idx) -> const layout& {
             return params.get_input_layout(idx);
         });
     }
@@ -154,7 +161,8 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         bool u8s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) &&
                          one_of(wei_dt, {data_types::i8, data_types::u8}) &&
                          one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i32, data_types::i8, data_types::u8});
-        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, out_layout, [&](size_t idx) -> const layout& {
+        if (info.vendor_id == INTEL_VENDOR_ID &&
+            prefer_ocl_for_f32_compressed(*fc_prim, node.get_program().is_new_shape_infer(), out_layout, [&](size_t idx) -> const layout& {
                 return idx == 1 ? fc_node.weights().get_output_layout(false) : fc_node.get_input_layout(idx);
             })) {
             LOG_AND_RETURN_FALSE(node);
