@@ -19,6 +19,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "openvino/util/common_util.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
@@ -237,6 +238,8 @@ TEST_P(ConvAndFQ, CompareWithRefs) {
 namespace {
 
 #if defined(OPENVINO_ARCH_ARM64)
+const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
+
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
     void SetUp() override {
@@ -360,7 +363,7 @@ TEST_P(ConvAndFQChainedI8ZeroPoint, CompareWithRefs) {
 const QuantizationParams chainedI8ZeroPointParams{{{-1.45F}, {1.44F}, {-1.45F}, {1.44F}},
                                                   {{0.F}, {2.55F}, {0.F}, {2.55F}},
                                                   {},
-                                                  element::f16,
+                                                  expectedFallbackPrecision,
                                                   true};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
@@ -383,8 +386,8 @@ const element::Type expectedConvPrecBySignedFQRange = element::i8;
 const element::Type expectedConvPrecByUnsignedFQRange = element::u8;
 const element::Type expectedConvPrecZeroPointNoBias = element::i8;
 const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::u8;
-const element::Type expectedConvPrecPerChannelZeroPointWithBias = element::f16;
-const element::Type expected3DConvPrecPerTensorZeroPointWithBias = element::f16;
+const element::Type expectedConvPrecPerChannelZeroPointWithBias = expectedFallbackPrecision;
+const element::Type expected3DConvPrecPerTensorZeroPointWithBias = expectedFallbackPrecision;
 #else
 const element::Type expectedConvPrecBySignedFQRange = element::f32;
 const element::Type expectedConvPrecByUnsignedFQRange = element::f32;

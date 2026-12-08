@@ -95,12 +95,13 @@ TEST_P(OVDynamicBatchShape_Tests, InferDynamicBatchBound_cached) {
         ov::test::utils::removeFilesWithExt(cacheFolderName, "cl_cache");
         ov::test::utils::removeDir(cacheFolderName);
 
+        core = std::make_shared<ov::Core>(ov::test::utils::create_core());
         core->set_property(ov::cache_dir(cacheFolderName));
         run();
     }
     {
         core.reset();
-        core = ov::test::utils::PluginCache::get().core();
+        core = std::make_shared<ov::Core>(ov::test::utils::create_core());
         core->set_property(ov::cache_dir(cacheFolderName));
         run();
 
