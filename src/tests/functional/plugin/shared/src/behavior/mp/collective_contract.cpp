@@ -19,11 +19,11 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/tp_all_reduce.hpp"
+#include "openvino/op/tp_gather.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "ov_ops/tp_all_reduce.hpp"
-#include "ov_ops/tp_gather.hpp"
 
 namespace ov {
 namespace test {
