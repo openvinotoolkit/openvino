@@ -14205,3 +14205,103 @@ TEST(convolution_onednn_dynamic_azp, impl_reuse_mixed_conv0_channel_conv1_tensor
 TEST(convolution_onednn_dynamic_azp, impl_reuse_no_flag_conv0_channel_conv1_uniform) {
     test_onednn_conv_dynamic_azp_impl_reuse(true, false, false);
 }
+
+// Winograd 6x3 is reached through the byxf format chosen by the layout optimizer on devices without immad.
+// Topology: pooling -> conv 1x1 -> conv 3x3 (bias, fused swish) -> pooling. The 1x1 neighbor also favors byxf, as in VGG.
+// Symmetric padding must keep winograd. Asymmetric padding must not use it: the kernel derives the output size from
+// padding_begin only. Negative padding must not use it either (the kernel pads are unsigned); as negative pads have no
+// defined result, only the kernel selection is checked for them.
+struct conv_winograd_padding_params {
+    const char* name;
+    ov::CoordinateDiff pad_begin;
+    ov::CoordinateDiff pad_end;
+    bool expect_winograd;
+    bool compare_values = true;
+};
+
+class convolution_gpu_winograd_padding : public ::testing::TestWithParam<conv_winograd_padding_params> {};
+
+TEST_P(convolution_gpu_winograd_padding, kernel_selection_and_accuracy) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16)
+        GTEST_SKIP() << "The test is skipped (cl_khr_fp16 is not supported).";
+    // The winograd kernels require sub-group functions.
+    if (!engine.get_device_info().supports_intel_subgroups)
+        GTEST_SKIP() << "cl_intel_subgroups is not supported";
+    if (engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "Convolutions use oneDNN on devices with immad";
+
+    const auto& p = GetParam();
+    const int64_t features = 64;
+    const ov::Shape input_shape = {1, features, 32, 32};
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto input_mem = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+    auto weights_1x1_mem = engine.allocate_memory({ov::Shape{features, features, 1, 1}, data_types::f16, format::bfyx});
+    auto weights_3x3_mem = engine.allocate_memory({ov::Shape{features, features, 3, 3}, data_types::f16, format::bfyx});
+    auto bias_mem = engine.allocate_memory({ov::Shape{1, features, 1, 1}, data_types::f16, format::bfyx});
+    set_values(input_mem, rg.generate_random_1d<ov::float16>(ov::shape_size(input_shape), -1, 1));
+    set_values(weights_1x1_mem, rg.generate_random_1d<ov::float16>(features * features, -0.25, 0.25, 64));
+    set_values(weights_3x3_mem, rg.generate_random_1d<ov::float16>(features * features * 9, -0.125, 0.125, 128));
+    set_values(bias_mem, rg.generate_random_1d<ov::float16>(features, -1, 1));
+
+    topology topology(
+        input_layout("input", input_mem->get_layout()),
+        data("weights_1x1", weights_1x1_mem),
+        data("weights_3x3", weights_3x3_mem),
+        data("bias", bias_mem),
+        pooling("pool_in", input_info("input"), pooling_mode::max, {1, 1}, {1, 1}),
+        convolution("conv_1x1", input_info("pool_in"), "weights_1x1", no_bias, 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+        convolution("conv_3x3", input_info("conv_1x1"), "weights_3x3", "bias", 1, {1, 1}, {1, 1}, p.pad_begin, p.pad_end, false),
+        activation("swish", input_info("conv_3x3"), activation_func::swish, {1.0f, 0.0f}),
+        pooling("pool_out", input_info("swish"), pooling_mode::max, {1, 1}, {1, 1}),
+        reorder("output", input_info("pool_out"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topology, config);
+    // Checked on the built network: the OV_GPU_DISABLE_WINOGRAD_CONVOLUTION env option is applied when the config is finalized.
+    if (net.get_config().get_disable_winograd_convolution())
+        GTEST_SKIP() << "Winograd convolution is disabled";
+
+    // The kernels are selected when the network is built: check the selection before anything is executed.
+    const auto primitives_info = net.get_primitives_info();
+    const auto conv_info = std::find_if(primitives_info.begin(), primitives_info.end(), [](const primitive_info& info) {
+        return info.original_id == "conv_3x3";
+    });
+    ASSERT_NE(conv_info, primitives_info.end());
+    const bool is_winograd = conv_info->kernel_id.find("convolution_gpu_winograd_6x3_s1_fused") != std::string::npos;
+    ASSERT_EQ(is_winograd, p.expect_winograd) << "conv_3x3 kernel: " << conv_info->kernel_id;
+    if (!p.compare_values)
+        return;
+
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+
+    // Reference: no layout optimization and no fusion, so neither winograd nor the fused activation is used.
+    ExecutionConfig config_ref = get_test_default_config(engine);
+    config_ref.set_property(ov::intel_gpu::optimize_data(false));
+    network net_ref(engine, topology, config_ref);
+    net_ref.set_input_data("input", input_mem);
+    auto outputs_ref = net_ref.execute();
+
+    // Winograd 6x3 in f16 deviates from the direct convolution by up to about 0.15 here (|output| <= 6), with or
+    // without padding. A wrong fused activation or wrong padding handling deviates by much more.
+    auto values = get_output_values_to_float(net, outputs.at("output"));
+    auto values_ref = get_output_values_to_float(net_ref, outputs_ref.at("output"));
+    ASSERT_EQ(values.size(), values_ref.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_NEAR(values[i], values_ref[i], 0.25f) << "i = " << i << ", conv_3x3 kernel: " << conv_info->kernel_id;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         convolution_gpu_winograd_padding,
+                         ::testing::Values(conv_winograd_padding_params{"pad_1_1", {1, 1}, {1, 1}, true},
+                                           conv_winograd_padding_params{"pad_2_2", {2, 2}, {2, 2}, true},
+                                           conv_winograd_padding_params{"pad_0_1", {0, 0}, {1, 1}, false},
+                                           conv_winograd_padding_params{"pad_1_0", {1, 1}, {0, 0}, false},
+                                           conv_winograd_padding_params{"pad_neg_1", {-1, -1}, {-1, -1}, false, false}),
+                         [](const testing::TestParamInfo<conv_winograd_padding_params>& info) {
+                             return std::string(info.param.name);
+                         });
