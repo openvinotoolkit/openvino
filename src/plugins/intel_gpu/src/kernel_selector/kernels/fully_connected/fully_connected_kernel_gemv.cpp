@@ -5,6 +5,8 @@
 #include "fully_connected_kernel_gemv.h"
 #include "fully_connected_kernel_bf_tiled.h"
 
+#include <limits>
+
 #include "common_types.h"
 #include "kernel_selector_utils.h"
 #include "swiglu/swiglu_kernel_base.h"
@@ -129,7 +131,21 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
     }
 
     if (is_swiglu_fused(fc_params)) {
-        DO_NOT_USE_THIS_KERNEL(params.layerID);
+        const auto swiglu_p = fc_params.fused_ops[0].GetOpParams<swiglu_fuse_params>();
+        if (!swiglu_p || swiglu_p->glu_stride == 0 || swiglu_p->glu_stride * 2 != weights.OFM().v || swiglu_p->glu_stride % 32 != 0 ||
+            swiglu_p->gate_idx > 1 || !fc_params.bias.empty() ||
+            swiglu_p->clamp_min != std::numeric_limits<float>::lowest() ||
+            swiglu_p->clamp_max != std::numeric_limits<float>::max() ||
+            swiglu_p->swish_beta != 1.0f || swiglu_p->up_add_val != 0.0f || swiglu_p->scale_factor > 0.0f) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        const auto out_bf = get_output_aligned_bf_size(fc_params, false);
+        if (out_bf.second != swiglu_p->glu_stride) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
+        if (get_gemv_weights_layout(fc_params) != WeightsLayout::os_is_yx_osv32_isv2) {
+            DO_NOT_USE_THIS_KERNEL(params.layerID);
+        }
     }
 
     // GWS[0] = OFM / ofm_per_work_item must be exact and divisible by LWS[0].
@@ -159,7 +175,8 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
 FullyConnected_GEMV::DispatchData FullyConnected_GEMV::SetDefault(const fully_connected_params& params, int /*autoTuneIndex*/, int /*kernel_number*/) const {
     auto dispatchData = Parent::SetDefault(params);
 
-    dispatchData.gws = {params.weights.OFM().v / get_ofm_per_work_item(params.weights.GetLayout()), 1, gemv_lws[2]};
+    const size_t dispatch_ofm = is_swiglu_fused(params) ? params.fused_ops[0].GetOpParams<swiglu_fuse_params>()->glu_stride : params.weights.OFM().v;
+    dispatchData.gws = {dispatch_ofm / get_ofm_per_work_item(get_gemv_weights_layout(params)), 1, gemv_lws[2]};
     dispatchData.lws = {gemv_lws[0], gemv_lws[1], gemv_lws[2]};
 
     return dispatchData;
@@ -182,13 +199,12 @@ JitConstants FullyConnected_GEMV::GetJitConstants(const fully_connected_params& 
                                                   const FullyConnectedKernelBase::DispatchData& dispatchData) const {
     JitConstants jit = Parent::GetJitConstants(params, dispatchData);
 
-    // TODO: SWIGLU support
-    // if (is_swiglu_fused(params)) {
-    //     auto split_length = params.fused_ops[0].GetOpParams<swiglu_fuse_params>()->split_length;
-    //     auto gate_idx = params.fused_ops[0].GetOpParams<swiglu_fuse_params>()->gate_idx;
-    //     jit.AddConstant(MakeJitConstant("SWIGLU_LENGTH", split_length));
-    //     jit.AddConstant(MakeJitConstant("SWIGLU_SPLIT_TO_GLU_IDX", gate_idx));
-    // }
+    if (is_swiglu_fused(params)) {
+        auto split_length = params.fused_ops[0].GetOpParams<swiglu_fuse_params>()->glu_stride;
+        auto gate_idx = params.fused_ops[0].GetOpParams<swiglu_fuse_params>()->gate_idx;
+        jit.AddConstant(MakeJitConstant("SWIGLU_LENGTH", split_length));
+        jit.AddConstant(MakeJitConstant("SWIGLU_SPLIT_TO_GLU_IDX", gate_idx));
+    }
 
     if (params.weights.GetLayout() == WeightsLayout::os_iyx_osv16) {
         jit.AddConstant(MakeJitConstant("FILTER_LAYOUT_OS_IS_YX_TYPE", 0));
