@@ -765,6 +765,39 @@ TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_SwiGLUEnvironmentDoesNotIn
     EXPECT_TRUE(core.compile_model(model, target_device).get_property(ov::loaded_from_cache));
 }
 
+TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_SwiGLUGlobalPropertyAndModelOverrideUseSeparateCaches) {
+    ov::Core core = ov::test::utils::create_core();
+    const auto cache = ov::test::utils::generateTestFilePrefix() + "_swiglu_global_cache";
+    struct CacheCleanup {
+        std::string path;
+        ~CacheCleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    } cleanup{cache};
+    core.set_property(ov::cache_dir(cache));
+    core.set_property(target_device, ov::intel_gpu::enable_experimental_mixed_swiglu(true));
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{parameter}, ov::ParameterVector{parameter});
+
+    auto global = core.compile_model(model, target_device);
+    EXPECT_TRUE(global.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_FALSE(global.get_property(ov::loaded_from_cache));
+
+    auto overridden = core.compile_model(model, target_device, ov::intel_gpu::enable_experimental_mixed_swiglu(false));
+    EXPECT_FALSE(overridden.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_FALSE(overridden.get_property(ov::loaded_from_cache));
+
+    auto cached_global = core.compile_model(model, target_device);
+    EXPECT_TRUE(cached_global.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_TRUE(cached_global.get_property(ov::loaded_from_cache));
+
+    auto cached_override = core.compile_model(model, target_device, ov::intel_gpu::enable_experimental_mixed_swiglu(false));
+    EXPECT_FALSE(cached_override.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu));
+    EXPECT_TRUE(cached_override.get_property(ov::loaded_from_cache));
+}
+
 #ifdef ENABLE_DEBUG_CAPS
 TEST(MixedSwiGLUFullPipeline, smoke_DisabledBackendFusionKeepsHalfWeights) {
     namespace ops = ov::opset13;

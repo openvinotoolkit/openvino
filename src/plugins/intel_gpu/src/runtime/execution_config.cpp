@@ -221,7 +221,7 @@ void ExecutionConfig::finalize(cldnn::engine& engine) {
 void ExecutionConfig::filter_external_options(ov::AnyMap& options) const {
     const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
     if (options.erase(option.name()) != 0) {
-        ov::util::log_message(std::string("Ignoring external configuration for ") + option.name() + "; use the per-model property instead");
+        ov::util::log_message(std::string("Ignoring external configuration for ") + option.name() + "; use an explicit GPU-wide or per-model property instead");
     }
 }
 

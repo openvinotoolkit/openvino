@@ -145,7 +145,7 @@ static constexpr Property<float, PropertyMutability::RW> buffers_preallocation_r
 static constexpr Property<size_t, PropertyMutability::RW> max_kernels_per_batch{"GPU_MAX_KERNELS_PER_BATCH"};
 static constexpr Property<bool, PropertyMutability::RW> use_onednn{"GPU_USE_ONEDNN"};
 static constexpr Property<bool, PropertyMutability::RW> enable_sdpa_micro{"GPU_ENABLE_SDPA_MICRO"};
-// Experimental per-model opt-in; environment and debug configuration values are ignored.
+// Experimental opt-in via GPU-wide or per-model properties; environment and debug configuration values are ignored.
 static constexpr Property<bool, PropertyMutability::RW> enable_experimental_mixed_swiglu{"GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU"};
 static constexpr Property<bool, PropertyMutability::RW> use_cm{"GPU_USE_CM"};
 static constexpr Property<bool, PropertyMutability::RW> enable_zero_copy_cache_load{"GPU_ENABLE_ZERO_COPY_CACHE_LOAD"};
