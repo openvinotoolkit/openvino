@@ -191,19 +191,14 @@ threshold is 1 flattened activation row. Model accuracy requires independent val
 
 For eligible shuffled FC nodes,
 `OV_GPU_GGUF_PREFILL_THRESHOLD` controls the GEMV-to-GEMM boundary (default 1).
-On Xe3 or newer, `OV_GPU_GGUF_SMALL_M_THRESHOLD` independently controls the upper
-row limit for the 32-by-32 small-M OCL GEMM tile (default 64). Rows at or below
-the prefill threshold use GEMV; larger row counts at or below the small-M limit
-use the small tile; remaining rows use the existing large OCL tile. These controls
-do not bypass format, fusion, shuffle or architecture eligibility checks. For
-example, thresholds 3 and 32 select GEMV for rows 1-3, small GEMM for 4-32, and
-large GEMM from 33. The defaults select GEMV for row 1, small GEMM for rows
-2-64, and large GEMM from 65 on eligible Xe3 nodes.
-Setting the small-M limit to zero disables that tile; a larger limit permits
-crossover experiments above 32 rows. These are diagnostic compilation controls,
-not a per-prompt runtime API. Set them before compilation and keep them stable
-through inference, including asynchronous shape specialization. Use fresh caches
-when changing policies or builds; private compiled artifacts are not guaranteed
+Rows at or below the prefill threshold use GEMV. On Xe3 or newer, eligible OCL
+GEMM uses the 32-by-32 small-M tile for row counts up to 64 and larger tiles
+above 64. With defaults, the respective ranges are 1, 2-64, and 65 or more.
+The prefill threshold does not bypass format, fusion, shuffle or architecture
+eligibility checks. It is a diagnostic compilation control, not a per-prompt
+runtime API. Set it before compilation and keep it stable through inference,
+including asynchronous shape specialization. Use fresh caches when changing
+the threshold or build; private compiled artifacts are not guaranteed
 to be compatible across builds. The row count is the product of FC activation
 dimensions except the final input-channel dimension, not necessarily one
 request's token count. Performance-optimal boundaries require device, shape and

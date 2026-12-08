@@ -29,7 +29,6 @@ constexpr int GGUF_GEMV_SG_SIZE = 16;
 
 // K-split (occupancy) factor for the shuffle GEMV.
 // Mirrors choose_ksplit() in q4k_gemv/test_gemv_sg_kernels.py.
-// Overridable via OV_GPU_GGUF_SHUFFLE_KSPLIT.
 inline int gguf_shuffle_choose_ksplit(size_t N, size_t K) {
     const long TARGET_THREADS = 4096;
     const long BASE_KEEP = 512;
@@ -37,12 +36,6 @@ inline int gguf_shuffle_choose_ksplit(size_t N, size_t K) {
     const long MIN_BLK_PER_SG = 2;
     const long MIN_THREADS = 1024;
     const long OPG = GGUF_GEMV_SG_SIZE;
-
-    if (const char* env = std::getenv("OV_GPU_GGUF_SHUFFLE_KSPLIT")) {
-        const long v = std::atol(env);
-        if (v >= 1)
-            return static_cast<int>(v);
-    }
 
     const long nbpr = static_cast<long>(K) / 256;
     const long base = std::max<long>(1, static_cast<long>(N) / OPG);

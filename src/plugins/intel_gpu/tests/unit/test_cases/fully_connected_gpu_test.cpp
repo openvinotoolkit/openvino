@@ -125,7 +125,6 @@ struct gguf_fc_mode {
     size_t rank4_batch = 0;
     bool low_bit_prefill = false;
     bool small_m_tile = false;
-    const char* small_m_threshold = nullptr;
     bool tail_tile = false;
 };
 
@@ -655,7 +654,6 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
     auto& engine = get_test_engine();
     gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", GetParam().shuffle ? "1" : "0");
     gguf_scoped_env_var threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", GetParam().threshold);
-    gguf_scoped_env_var small_m_threshold("OV_GPU_GGUF_SMALL_M_THRESHOLD", GetParam().small_m_threshold);
     gguf_scoped_env_var prefill_f16("OV_GPU_GGUF_PREFILL_F16", GetParam().low_bit_prefill ? "0" : nullptr);
     gguf_scoped_env_var dq_act("OV_GPU_GGUF_PREFILL_DQ_ACT", GetParam().low_bit_prefill ? "0" : nullptr);
     gguf_scoped_env_var dq_group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", nullptr);
@@ -999,8 +997,7 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
                          : weight_type == ov::element::gguf_q6_k ? "fc_gguf_q6k_sg"
                                            : "fc_gguf_q8_0_sg";
         const bool ocl_for_iteration = ocl_selected && !broadcast_peer;
-        const size_t small_m_cutoff = GetParam().small_m_threshold ? static_cast<size_t>(std::atol(GetParam().small_m_threshold)) : 64;
-        const bool small_m = prefill && ocl_for_iteration && rows <= small_m_cutoff && engine.get_device_info().arch >= gpu_arch::xe3;
+        const bool small_m = prefill && ocl_for_iteration && rows <= 64 && engine.get_device_info().arch >= gpu_arch::xe3;
         const bool tail = prefill && ocl_for_iteration && !small_m && engine.get_device_info().arch == gpu_arch::xe3 &&
                   (weight_type == ov::element::gguf_q4_k || weight_type == ov::element::gguf_q6_k) &&
                   rows > 256 && rows <= 1024 && rows % 256 > 0 && rows % 256 <= 32;
@@ -1148,7 +1145,6 @@ TEST_P(gguf_qkv_dynamic_reference, matches_unfused_and_reference) {
     auto& engine = get_test_engine();
     gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", mode.shuffle ? "1" : "0");
     gguf_scoped_env_var threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", nullptr);
-    gguf_scoped_env_var small_m_threshold("OV_GPU_GGUF_SMALL_M_THRESHOLD", "0");
     gguf_scoped_env_var prefill_f16("OV_GPU_GGUF_PREFILL_F16", nullptr);
     const size_t columns = 512;
     const std::array<size_t, 3> channels{16, 48, 64};
@@ -1280,11 +1276,13 @@ TEST_P(gguf_qkv_dynamic_reference, matches_unfused_and_reference) {
             EXPECT_EQ(weight_bytes, total_bytes);
             RecordProperty(std::string(shared ? "fused_stage_" : "unfused_stage_") + std::to_string(iteration), stages);
             if (shared) {
+                const bool ocl_gemm = gguf_gemm_capable(engine, mode.shuffle, 128);
+                const bool small_m = rows > 1 && rows <= 64 && ocl_gemm && engine.get_device_info().arch >= gpu_arch::xe3;
                 const std::string expected = rows > 1
-                    ? (gguf_gemm_capable(engine, mode.shuffle, 128) ? "fc_gguf_gemm_q4k"
-                                                                   : "fc_gguf_transcode_gguf_q4_k")
+                    ? (ocl_gemm ? "fc_gguf_gemm_q4k" : "fc_gguf_transcode_gguf_q4_k")
                     : (mode.shuffle ? "fc_gguf_q4k_sg" : "fc_gguf_opt_gguf_q4_k");
                 EXPECT_NE(stages.find(expected), std::string::npos) << stages;
+                EXPECT_EQ(stages.find("_small_m") != std::string::npos, small_m) << stages;
             }
         }
         for (size_t head = 0; head < channels.size(); ++head) {
@@ -1344,12 +1342,6 @@ INSTANTIATE_TEST_SUITE_P(gguf_small_m,
                                     mode.small_m_tile = true;
                                     modes.push_back(mode);
                                     if (type == ov::element::gguf_q4_k || type == ov::element::gguf_q6_k) {
-                                        for (const auto* cutoff : {"0", "64"}) {
-                                            auto variant = mode;
-                                            variant.name += "_cutoff_" + std::string(cutoff);
-                                            variant.small_m_threshold = cutoff;
-                                            modes.push_back(variant);
-                                        }
                                         mode.name += "_swish";
                                         mode.post_activation = activation_func::swish;
                                         modes.push_back(mode);

@@ -87,14 +87,7 @@ size_t derive_bm(const ov::Shape& shape_a) {
 // is shape-dependent (MAP-Elites-tuned on the B580): it helps moderate-N shapes that still have
 // enough row-groups for occupancy, and HURTS huge-N shapes by cutting the row-group count. Tuned per
 // (N, K): N4096-class shapes take NROW>1; the wide N>=12288 and tiny N<=1024 shapes keep NROW=1.
-// Overridable via OV_GPU_GGUF_OPT_NROW for re-tuning on other hardware.
 int gguf_opt_nrow(size_t N, size_t K) {
-    if (const char* env = std::getenv("OV_GPU_GGUF_OPT_NROW")) {
-        const long v = std::atol(env);
-        if (v >= 1) {
-            return static_cast<int>(v);
-        }
-    }
     // Verified back-to-back A/B on B580 (relL2 == baseline, layout unchanged):
     //   K12288 N4096 -> NROW=4 (x1.05),  K4096 N4096 -> NROW=8 (x1.06).
     // Wide-N (>=8192) and tiny-N (<=1024) shapes regress with NROW>1 -> keep 1.
@@ -995,12 +988,6 @@ public:
             const long v = std::atol(env);
             if (v >= 0) {
                 m_prefill_threshold = static_cast<size_t>(v);
-            }
-        }
-        if (const char* env = std::getenv("OV_GPU_GGUF_SMALL_M_THRESHOLD")) {
-            const long value = std::atol(env);
-            if (value >= 0) {
-                m_small_m_threshold = static_cast<size_t>(value);
             }
         }
 #ifdef ENABLE_ONEDNN_FOR_GPU
