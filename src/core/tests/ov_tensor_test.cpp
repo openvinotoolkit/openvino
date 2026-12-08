@@ -60,6 +60,12 @@ TEST_F(OVTensorTest, canCreateTensor) {
     ASSERT_THROW(t.data<std::int32_t>(), ov::Exception);
 }
 
+TEST_F(OVTensorTest, ggufBlockTensorHasNoByteStrides) {
+    const ov::Tensor tensor{ov::element::gguf_q8_0, ov::Shape{2, 32}};
+    EXPECT_EQ(tensor.get_byte_size(), 68u);
+    EXPECT_THROW(tensor.get_strides(), ov::Exception);
+}
+
 TEST_F(OVTensorTest, canCreateStringTensor) {
     ov::Shape shape = {4, 3, 2};
     ov::Tensor t{ov::element::string, shape};

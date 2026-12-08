@@ -82,6 +82,9 @@ size_t get_elements_capacity(const element::Type& type, const size_t memory_size
 }
 
 bool can_compute_byte_strides(const element::Type& type, const Shape& shape) {
+    if (type.is_gguf_block()) {
+        return false;
+    }
     const auto bitwidth = type.bitwidth();
     size_t row_bits;
     return bitwidth >= bits_per_byte ||
