@@ -32,7 +32,7 @@ std::vector<std::shared_ptr<CREToken>> EncryptedSchedulesFlagSection::get_cre_to
 }
 
 ov::util::MemoryView EncryptedSchedulesFlagSection::encode() const {
-    m_logger.debug("Encoding the encryption flag %d", m_flag);
+    m_logger.debug("Encoding the encryption flag %" PRIu8, m_flag);
     return ov::util::as_memory_view(m_flag);
 }
 
@@ -67,7 +67,7 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
     if (!section.read(0, sizeof(flag), &flag)) {
         return std::nullopt;
     }
-    logger.debug("Read the encryption flag %d", flag);
+    logger.debug("Read the encryption flag %" PRIu8, flag);
 
     if (flag != FLAG_TRUE_VALUE && flag != FLAG_FALSE_VALUE) {
         logger.warning("Invalid encryption flag value read while decoding the section. Value: %" PRIu8, flag);
