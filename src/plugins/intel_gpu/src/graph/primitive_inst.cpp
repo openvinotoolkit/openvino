@@ -1256,6 +1256,11 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                 auto* ext_block = get_network().get_output_memory_block(next->id());
                 if (ext_block) {
                     ext_block->resize(actual_layouts[0]);
+                    // The previous output of this node may be its own pool block: drop the stale pool user record before the buffer is
+                    // replaced (no-op if the node is not a pool user of it).
+                    if (_outputs[0] != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
+                        get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
+                    }
                     _outputs[0] = ext_block->memory();
                     _max_output_layout_count[0] = _outputs[0]->get_mem_tracker()->size() / cldnn::data_type_traits::size_of(actual_layouts[0].data_type);
                     GPU_DEBUG_TRACE_DETAIL << id() << ": use ext output memory block via forward probe -> " << next->id() << " - "
@@ -3548,6 +3553,12 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     }
     if (!node.can_share_buffer() || impl_params.can_be_optimized() || node.is_output()) {
         GPU_DEBUG_LOG << "[" << node.id() << ": output]" << std::endl;
+        // The node may have obtained a pool block in an earlier iteration (e.g. a dynamic concat that was not optimized in a previous round and
+        // is now fused in place). A direct allocation bypasses the pool, so drop the stale user record of this node; otherwise it stays a ghost
+        // user that keeps conflicting with other nodes. release_memory is a no-op if the node is not a user of the block.
+        if (curr_memory != nullptr && node.get_program().get_config().get_enable_memory_pool()) {
+            pool.release_memory(curr_memory, node.get_unique_id(), node.id(), net_id);
+        }
         return _engine.allocate_memory(layout, alloc_type, reset);
     }
     return get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory);
