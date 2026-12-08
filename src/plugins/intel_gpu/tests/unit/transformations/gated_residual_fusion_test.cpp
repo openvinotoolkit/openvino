@@ -1886,6 +1886,31 @@ TEST_F(TransformationTestsF, gated_residual_write_read_fusion_skips_different_ge
     manager.register_pass<GatedResidualWriteReadFusion>();
 }
 
+// The norm gain of the READ is computed from R' = WRITE output. Merging would make the node its own producer
+// (WRITE_READ -> Gather -> WRITE_READ), so the pair has to stay as it is.
+TEST_F(TransformationTestsF, gated_residual_write_read_fusion_skips_read_input_computed_from_the_write) {
+    auto residual = make_param({T, C * D});
+    auto y = make_param({T, D});
+    auto prev_gate = make_param({T, C});
+
+    auto write = make_write(residual, y, prev_gate);
+    auto gain = std::make_shared<ov::op::v8::Gather>(write,
+                                                     ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}),
+                                                     ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
+    auto inputs = f16_read_inputs(write, /*write_gate=*/false);
+    inputs[op::GatedResidual::ReadInputIdx::NORM_WEIGHT] = gain;
+    auto read = std::make_shared<op::GatedResidual>(inputs,
+                                                    GrMode::READ,
+                                                    static_cast<size_t>(C),
+                                                    static_cast<size_t>(D),
+                                                    static_cast<size_t>(LQ),
+                                                    EPS,
+                                                    /*produce_write_gate=*/false);
+    model = std::make_shared<ov::Model>(ov::OutputVector{read->output(0)}, ov::ParameterVector{residual, y, prev_gate});
+    manager.register_pass<GatedResidualWriteReadFusion>();
+    // no model_ref: the graph is expected to stay unchanged, and still be a valid DAG
+}
+
 TEST(gated_residual_write_read_op, input_forms_follow_the_read_inputs) {
     auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{T, C * D});
     auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{T, D});

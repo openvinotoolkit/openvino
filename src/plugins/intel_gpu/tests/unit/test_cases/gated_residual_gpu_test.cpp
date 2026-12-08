@@ -1342,6 +1342,140 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          gated_residual_caching_test,
                          ::testing::Values(gr_caching_case{false, true, true}, gr_caching_case{true, false, true}, gr_caching_case{true, false, false}));
 
+// A dynamic WRITE_READ keeps R' in an output appended to those of the READ and holds the WRITE stage next to the READ stages of every
+// row-count route. Reuse one network (and the imported one) across the routes: the buffers are reallocated when the rows grow, and
+// the stages of every route have to find them again.
+struct gr_write_read_caching_case {
+    bool u4;
+    bool write_gate;
+};
+
+class gated_residual_write_read_caching_test : public ::testing::TestWithParam<gr_write_read_caching_case> {};
+
+TEST_P(gated_residual_write_read_caching_test, imported_network_runs_every_row_route) {
+    const auto tc = GetParam();
+    if (!(tc.u4 ? gr_compression_available() : gr_available())) {
+        GTEST_SKIP() << "no GatedResidual implementation is available on this device";
+    }
+
+    const size_t C = kBranches;
+    const size_t D = 64;
+    const size_t L = 32;
+    const size_t CD = C * D;
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+    const auto gain = random_vec(rg, CD, 0.5f, 1.0f);
+    std::mt19937 gen(4321);
+    const auto wd = make_quant_matrix(gen, L, CD, true, false, true, 0);
+    const auto wu = make_quant_matrix(gen, CD, L, true, false, true, 0);
+    const auto wi = make_quant_matrix(gen, C, CD, true, false, true, 0);
+    // f16 weights, or the decompressed values of the u4 weights (the reference is the same either way)
+    const auto w_down = tc.u4 ? wd.dequant : random_vec(rg, L * CD, 0.1f);
+    const auto w_up = tc.u4 ? wu.dequant : random_vec(rg, CD * L, 0.1f);
+    const auto w_inject = tc.u4 ? wi.dequant : random_vec(rg, C * CD, 0.1f);
+
+    auto& engine = get_test_engine();
+    topology topology;
+    topology.add(input_layout("residual", layout{ov::PartialShape{-1, static_cast<int64_t>(CD)}, data_types::f16, format::bfyx}));
+    topology.add(input_layout("y", layout{ov::PartialShape{-1, static_cast<int64_t>(D)}, data_types::f16, format::bfyx}));
+    topology.add(input_layout("prev_gate", layout{ov::PartialShape{-1, static_cast<int64_t>(C)}, data_types::f16, format::bfyx}));
+    topology.add(data("gain", make_f16(engine, {static_cast<int64_t>(CD)}, gain)));
+    std::vector<input_info> inputs = {input_info("residual"), input_info("gain")};
+    auto add_weight = [&](const std::string& id, memory::ptr mem) {
+        topology.add(data(id, mem));
+        inputs.emplace_back(id);
+    };
+    if (tc.u4) {
+        add_weight("w_down", make_quant_weights(engine, wd));
+        add_weight("w_up", make_quant_weights(engine, wu));
+        add_weight("s_down", make_quant_scale(engine, wd));
+        add_weight("s_up", make_quant_scale(engine, wu));
+        add_weight("z_down", make_quant_zp(engine, wd));
+        add_weight("z_up", make_quant_zp(engine, wu));
+        if (tc.write_gate) {
+            add_weight("w_inject", make_quant_weights(engine, wi));
+            add_weight("s_inject", make_quant_scale(engine, wi));
+            add_weight("z_inject", make_quant_zp(engine, wi));
+        }
+    } else {
+        add_weight("w_down", make_f16(engine, {static_cast<int64_t>(L), static_cast<int64_t>(CD)}, w_down));
+        add_weight("w_up", make_f16(engine, {static_cast<int64_t>(CD), static_cast<int64_t>(L)}, w_up));
+        if (tc.write_gate) {
+            add_weight("w_inject", make_f16(engine, {static_cast<int64_t>(C), static_cast<int64_t>(CD)}, w_inject));
+        }
+    }
+    inputs.emplace_back("y");
+    inputs.emplace_back("prev_gate");
+    topology.add(gated_residual("gr", inputs, gated_residual::Mode::WRITE_READ, C, D, L, 1e-6f, tc.write_gate));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network::ptr network = get_network(engine, topology, config, get_test_stream_ptr(), true);
+
+    const size_t r_idx = tc.write_gate ? 2 : 1;
+    for (const size_t rows : kRowRoutes) {
+        gr_ref_params p;
+        p.rows = rows;
+        p.D = D;
+        p.L = L;
+        const auto residual = random_vec(rg, rows * CD, 1.0f);
+        const auto y = random_vec(rg, rows * D, 1.0f);
+        const auto prev_gate = random_vec(rg, rows * C, 1.0f, 1.0f);
+
+        network->set_input_data("residual", make_f16(engine, {static_cast<int64_t>(rows), static_cast<int64_t>(CD)}, residual));
+        network->set_input_data("y", make_f16(engine, {static_cast<int64_t>(rows), static_cast<int64_t>(D)}, y));
+        network->set_input_data("prev_gate", make_f16(engine, {static_cast<int64_t>(rows), static_cast<int64_t>(C)}, prev_gate));
+        // outputs other than the network's own are read through the instance: wait for the network's event first
+        for (auto& output : network->execute()) {
+            output.second.get_memory();
+        }
+        // A dynamic output buffer may be larger than the shape of this run, so check the layout and read the used part only.
+        const auto inst = network->get_primitive("gr");
+        ASSERT_EQ(inst->outputs_memory_count(), tc.write_gate ? 3U : 2U) << "rows=" << rows;
+        ASSERT_EQ(inst->get_output_layout(0).get_partial_shape(), (ov::PartialShape{static_cast<int64_t>(rows), static_cast<int64_t>(D)})) << "rows=" << rows;
+        ASSERT_EQ(inst->get_output_layout(r_idx).get_partial_shape(), (ov::PartialShape{static_cast<int64_t>(rows), static_cast<int64_t>(CD)}))
+            << "rows=" << rows;
+
+        // R' = R + S_prev * Y
+        const auto ref_r = reference_write(rows, C, D, residual, y, prev_gate);
+        cldnn::mem_lock<ov::float16> r_new(inst->output_memory_ptr(r_idx), get_test_stream());
+        ASSERT_GE(r_new.size(), ref_r.size()) << "rows=" << rows;
+        std::vector<float> r_used(ref_r.size());
+        for (size_t i = 0; i < ref_r.size(); i++) {
+            r_used[i] = static_cast<float>(r_new[i]);
+            ASSERT_NEAR(r_used[i], ref_r[i], 1e-2f) << "R' mismatch at rows=" << rows << " index=" << i;
+        }
+
+        // the READ of R' (the one the kernel wrote)
+        std::vector<float> ref_mixed;
+        std::vector<float> ref_gate;
+        reference_read(p, r_used, gain, w_down, w_up, tc.write_gate ? &w_inject : nullptr, ref_mixed, ref_gate);
+        cldnn::mem_lock<ov::float16> mixed(inst->output_memory_ptr(0), get_test_stream());
+        ASSERT_GE(mixed.size(), ref_mixed.size()) << "rows=" << rows;
+        for (size_t i = 0; i < ref_mixed.size(); i++) {
+            ASSERT_NEAR(static_cast<float>(mixed[i]), ref_mixed[i], 2e-2f) << "mixed mismatch at rows=" << rows << " index=" << i;
+        }
+        if (tc.write_gate) {
+            ASSERT_EQ(inst->get_output_layout(1).get_partial_shape(), (ov::PartialShape{static_cast<int64_t>(rows), static_cast<int64_t>(C)}))
+                << "rows=" << rows;
+            cldnn::mem_lock<ov::float16> gate(inst->output_memory_ptr(1), get_test_stream());
+            ASSERT_GE(gate.size(), ref_gate.size()) << "rows=" << rows;
+            for (size_t i = 0; i < ref_gate.size(); i++) {
+                ASSERT_NEAR(static_cast<float>(gate[i]), ref_gate[i], 2e-2f) << "write gate mismatch at rows=" << rows << " index=" << i;
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         gated_residual_write_read_caching_test,
+                         ::testing::Values(gr_write_read_caching_case{false, true},
+                                           gr_write_read_caching_case{false, false},
+                                           gr_write_read_caching_case{true, true},
+                                           gr_write_read_caching_case{true, false}));
+
 // --- ov::Model / ov::Core level tests (plugin pipeline, dynamic rows) ----------
 //
 // The tests above go through the raw cldnn::topology/network API, i.e. they bypass

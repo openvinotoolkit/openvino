@@ -8,6 +8,8 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "compressed_weights_pattern.hpp"
@@ -829,34 +831,66 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
 // ===========================================================================
 // GR WRITE + READ
 // ===========================================================================
-GatedResidualWriteReadFusion::GatedResidualWriteReadFusion() {
-    using namespace ov::pass;
-    using namespace ov::pass::pattern;
+namespace {
 
+// True if `node` is `target` or consumes it through any path. `order` maps the nodes of the model to their topological
+// position: a node placed before `target` cannot consume it, which bounds the walk.
+bool depends_on(const std::shared_ptr<ov::Node>& node,
+                const ov::Node* target,
+                const std::unordered_map<const ov::Node*, size_t>& order,
+                std::unordered_set<const ov::Node*>& visited) {
+    if (node.get() == target) {
+        return true;
+    }
+    const auto node_pos = order.find(node.get());
+    const auto target_pos = order.find(target);
+    if (node_pos == order.end() || target_pos == order.end() || node_pos->second < target_pos->second || !visited.insert(node.get()).second) {
+        return false;
+    }
+    for (const auto& input : node->input_values()) {
+        if (depends_on(input.get_node_shared_ptr(), target, order, visited)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool GatedResidualWriteReadFusion::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    using Mode = op::GatedResidual::Mode;
     constexpr size_t RESIDUAL_IDX = op::GatedResidual::ReadInputIdx::RESIDUAL;
 
-    using Mode = op::GatedResidual::Mode;
+    const auto ordered_ops = model->get_ordered_ops();
+    std::unordered_map<const ov::Node*, size_t> order;
+    for (size_t i = 0; i < ordered_ops.size(); ++i) {
+        order.emplace(ordered_ops[i].get(), i);
+    }
 
-    // A READ has several input forms, so its WRITE producer cannot be a pattern input and is checked in the predicate.
-    auto read = wrap_type<op::GatedResidual>([](const ov::Output<ov::Node>& out) {
-        const auto read_node = ov::as_type_ptr<op::GatedResidual>(out.get_node_shared_ptr());
-        if (!read_node || read_node->get_mode() != Mode::READ) {
-            return false;
+    bool changed = false;
+    for (const auto& node : ordered_ops) {
+        const auto read_node = ov::as_type_ptr<op::GatedResidual>(node);
+        if (!read_node || read_node->get_mode() != Mode::READ || transformation_callback(read_node)) {
+            continue;
         }
+        // A READ has several input forms, so its WRITE producer is found by the residual input.
         const auto residual = read_node->input_value(RESIDUAL_IDX);
         const auto write_node = ov::as_type_ptr<op::GatedResidual>(residual.get_node_shared_ptr());
-        return write_node && write_node->get_mode() == Mode::WRITE && residual.get_index() == 0 && write_node->get_hc_count() == read_node->get_hc_count() &&
-               write_node->get_hidden_size() == read_node->get_hidden_size();
-    });
-
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
-        const auto read_node = ov::as_type_ptr<op::GatedResidual>(m.get_match_root());
-        OPENVINO_ASSERT(read_node);
-        if (transformation_callback(read_node)) {
-            return false;
+        if (!write_node || write_node->get_mode() != Mode::WRITE || residual.get_index() != 0 || write_node->get_hc_count() != read_node->get_hc_count() ||
+            write_node->get_hidden_size() != read_node->get_hidden_size()) {
+            continue;
         }
-        const auto write_node = ov::as_type_ptr<op::GatedResidual>(read_node->input_value(RESIDUAL_IDX).get_node_shared_ptr());
-        OPENVINO_ASSERT(write_node);
+
+        // The merged node takes over the consumers of the WRITE, so a READ input computed from R' (e.g. a reshaped gain)
+        // would make the merged node its own producer.
+        bool cyclic = false;
+        for (size_t i = 0; i < read_node->get_input_size() && !cyclic; ++i) {
+            std::unordered_set<const ov::Node*> visited;
+            cyclic = i != RESIDUAL_IDX && depends_on(read_node->input_value(i).get_node_shared_ptr(), write_node.get(), order, visited);
+        }
+        if (cyclic) {
+            continue;
+        }
 
         ov::OutputVector inputs = read_node->input_values();
         inputs[RESIDUAL_IDX] = write_node->input_value(op::GatedResidual::WriteInputIdx::RESIDUAL);
@@ -874,7 +908,7 @@ GatedResidualWriteReadFusion::GatedResidualWriteReadFusion() {
         const auto residual_idx = op::GatedResidual::residual_output_idx(read_node->get_produce_write_gate());
         if (!fused->get_output_partial_shape(0).compatible(read_node->get_output_partial_shape(0)) ||
             !fused->get_output_partial_shape(residual_idx).compatible(write_node->get_output_partial_shape(0))) {
-            return false;
+            continue;
         }
         fused->set_friendly_name(read_node->get_friendly_name());
         ov::copy_runtime_info({read_node, write_node}, fused);
@@ -886,11 +920,9 @@ GatedResidualWriteReadFusion::GatedResidualWriteReadFusion() {
         ov::replace_node(read_node, read_outputs);
         // The other consumers of the WRITE's result (e.g. the next WRITE) read R' from the merged node.
         write_node->output(0).replace(fused->output(residual_idx));
-        return true;
-    };
-
-    auto matcher = std::make_shared<ov::pass::pattern::Matcher>(read, "GatedResidualWriteReadFusion");
-    this->register_matcher(matcher, callback);
+        changed = true;
+    }
+    return changed;
 }
 
 }  // namespace ov::intel_gpu

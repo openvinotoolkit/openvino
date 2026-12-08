@@ -6,6 +6,7 @@
 
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pass.hpp"
 
 namespace ov::intel_gpu {
 
@@ -80,11 +81,14 @@ public:
 /// The pass fuses only when:
 ///   * the READ's residual input is output 0 of a WRITE (the only output of a WRITE);
 ///   * both have the same branch count C and hidden size D, so the merged node has one geometry;
+///   * no other input of the READ depends on the WRITE's result (the merged node would feed itself);
 ///   * the merged node's READ and R' output shapes are compatible with the replaced nodes' shapes.
-class GatedResidualWriteReadFusion : public ov::pass::MatcherPass {
+///
+/// It is a ModelPass because the rewrite changes nodes outside the matched READ: the other consumers of the WRITE.
+class GatedResidualWriteReadFusion : public ov::pass::ModelPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("GatedResidualWriteReadFusion");
-    GatedResidualWriteReadFusion();
+    OPENVINO_MODEL_PASS_RTTI("GatedResidualWriteReadFusion");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 
 }  // namespace ov::intel_gpu
