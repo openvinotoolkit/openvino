@@ -136,7 +136,7 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
             swiglu_p->gate_idx > 1 || !fc_params.bias.empty() ||
             swiglu_p->clamp_min != std::numeric_limits<float>::lowest() ||
             swiglu_p->clamp_max != std::numeric_limits<float>::max() ||
-            swiglu_p->swish_beta != 1.0f || swiglu_p->up_add_val != 0.0f || swiglu_p->scale_factor > 0.0f) {
+            swiglu_p->swish_beta != 1.0F || swiglu_p->up_add_val != 0.0F || swiglu_p->scale_factor > 0.0F) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
         const auto out_bf = get_output_aligned_bf_size(fc_params, false);
