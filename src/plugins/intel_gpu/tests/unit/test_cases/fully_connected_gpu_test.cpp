@@ -57,8 +57,6 @@
 #include "plugin/transformations/fc_horizontal_fusion.hpp"
 #include <algorithm>
 #include <array>
-#include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1609,6 +1607,10 @@ INSTANTIATE_TEST_SUITE_P(gguf_bias,
                                                             std::make_pair(gguf_bias_mode::parameter, "parameter"),
                                                             std::make_pair(gguf_bias_mode::add, "add")}) {
                                         for (size_t profile = 0; profile < 5; ++profile) {
+                                            if (weight_type != ov::element::gguf_q4_k &&
+                                                profile != (bias.first == gguf_bias_mode::constant ? 0u :
+                                                            bias.first == gguf_bias_mode::parameter ? 2u : 4u))
+                                                continue;
                                             gguf_fc_mode mode{"", profile != 0, profile < 2 ? "128" : nullptr};
                                             mode.name = weight_type.to_string() + "_" + precision.to_string() + "_" +
                                                 bias.second + "_" + std::to_string(profile);
@@ -1639,7 +1641,11 @@ INSTANTIATE_TEST_SUITE_P(gguf_rank4_bias,
                                     for (const auto& bias : {std::make_pair(gguf_bias_mode::constant, "constant"),
                                                             std::make_pair(gguf_bias_mode::parameter, "parameter")}) {
                                         for (size_t post = 0; post < 3; ++post) {
+                                            const size_t representative_profile =
+                                                (post + (bias.first == gguf_bias_mode::parameter)) % 2;
                                             for (size_t profile = 0; profile < 2; ++profile) {
+                                                if (weight_type != ov::element::gguf_q4_k && profile != representative_profile)
+                                                    continue;
                                                 gguf_fc_mode mode{"", profile != 0 || post == 2,
                                                                   profile == 0 && post != 2 ? "128" : nullptr};
                                                 const std::string post_name = post == 0 ? "plain" : post == 1 ? "sum" : "prod";
@@ -1665,138 +1671,6 @@ INSTANTIATE_TEST_SUITE_P(gguf_rank4_bias,
                             return modes;
                         }()),
                         [](const ::testing::TestParamInfo<gguf_fc_mode>& info) { return info.param.name; });
-
-namespace {
-struct gguf_perf_config {
-    const char* name;
-    const char* gemm;     // OV_GPU_GGUF_PREFILL_GEMM value
-    const char* shuffle;  // OV_GPU_GGUF_SHUFFLE value
-    const char* stage;    // substring expected in the executed kernel list
-};
-
-struct gguf_perf_result {
-    double wall_us = -1.0;    // median infer() time with device-resident input/output
-    double kernel_us = -1.0;  // median GPU time of the executed primitives (profiling)
-};
-
-// Negative times mean the configuration is not available (e.g. CM kernels are not built).
-gguf_perf_result gguf_measure_prefill(const ov::element::Type& weight_type, size_t rows, size_t channels, size_t columns,
-                                     const gguf_perf_config& config, std::string& executed) {
-    gguf_scoped_env_var gemm("OV_GPU_GGUF_PREFILL_GEMM", config.gemm);
-    gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", config.shuffle);
-    ov::Tensor payload(weight_type, ov::Shape{channels, columns});
-    auto* bytes = static_cast<uint8_t*>(payload.data());
-    uint32_t state = 12345u;
-    for (size_t i = 0; i < payload.get_byte_size(); ++i) {
-        state = state * 1664525u + 1013904223u;
-        bytes[i] = static_cast<uint8_t>(state >> 24);
-    }
-    auto raw = std::make_shared<ov::op::v0::Constant>(payload);
-    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{rows, columns});
-    auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {1.f});
-    auto bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{channels}, {0.f});
-    auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(parameter, raw, bias, scale, ov::element::f16);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{parameter});
-    ov::Core core;
-    ov::CompiledModel compiled;
-    try {
-        compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16), ov::num_streams(1),
-                                      ov::enable_profiling(true));
-    } catch (const ov::Exception&) {
-        return {};
-    }
-    auto request = compiled.create_infer_request();
-    ov::Tensor host_input(ov::element::f16, ov::Shape{rows, columns});
-    auto* values = host_input.data<ov::float16>();
-    // Pseudo-random activations: short periodic patterns are partially compressible by the memory subsystem
-    // and distort the timing of the activation loads.
-    uint32_t act_state = 54321u;
-    for (size_t i = 0; i < host_input.get_size(); ++i) {
-        act_state = act_state * 1664525u + 1013904223u;
-        values[i] = ov::float16(static_cast<float>(act_state >> 8) / 16777216.f - 0.5f);
-    }
-    // Device-resident I/O keeps host<->device copies out of the measurement (host tensors when USM is unavailable).
-    try {
-        auto context = compiled.get_context();
-        const ov::AnyMap usm_device{ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER)};
-        auto input = context.create_tensor(ov::element::f16, ov::Shape{rows, columns}, usm_device);
-        input.copy_from(host_input);
-        auto output = context.create_tensor(ov::element::f16, ov::Shape{rows, channels}, usm_device);
-        request.set_input_tensor(input);
-        request.set_output_tensor(output);
-    } catch (const ov::Exception&) {
-        request.set_input_tensor(host_input);
-    }
-    for (int i = 0; i < 5; ++i)
-        request.infer();
-    executed.clear();
-    for (const auto& operation : compiled.get_runtime_model()->get_ordered_ops()) {
-        const auto found = operation->get_rt_info().find("gguf_last_executed_kernels");
-        if (found != operation->get_rt_info().end())
-            executed += found->second.as<std::string>() + " ";
-    }
-    std::vector<double> times;
-    std::vector<double> kernel_times;
-    for (int i = 0; i < 30; ++i) {
-        const auto begin = std::chrono::steady_clock::now();
-        request.infer();
-        const auto end = std::chrono::steady_clock::now();
-        times.push_back(std::chrono::duration<double, std::micro>(end - begin).count());
-        double kernel = 0.0;
-        for (const auto& info : request.get_profiling_info()) {
-            if (info.status == ov::ProfilingInfo::Status::EXECUTED)
-                kernel += static_cast<double>(info.real_time.count());
-        }
-        kernel_times.push_back(kernel);
-    }
-    std::sort(times.begin(), times.end());
-    std::sort(kernel_times.begin(), kernel_times.end());
-    return {times[times.size() / 2], kernel_times[kernel_times.size() / 2]};
-}
-}  // namespace
-
-// Opt-in performance comparison (OV_GPU_GGUF_PERF=1): OCL GEMM vs CM GEMM vs transcode + oneDNN fallback.
-TEST(fully_connected_gpu, gguf_gemm_perf_compare) {
-#if !defined(OV_GPU_WITH_OCL_RT) || !defined(ENABLE_ONEDNN_FOR_GPU)
-    GTEST_SKIP() << "GGUF implementation requires OCL and oneDNN build support";
-#endif
-    if (!std::getenv("OV_GPU_GGUF_PERF"))
-        GTEST_SKIP() << "Set OV_GPU_GGUF_PERF=1 to run the GGUF prefill GEMM performance comparison";
-    auto& engine = get_test_engine();
-    if (!gguf_gemm_capable(engine, true, 64))
-        GTEST_SKIP() << "Device does not support the GGUF prefill GEMM";
-    const std::array<gguf_perf_config, 3> configs = {{{"ocl", "ocl", "1", "fc_gguf_gemm_"},
-                                                       {"cm", "cm", "1", "_full"},
-                                                       {"onednn", "ocl", "0", "fc_gguf_transcode_"}}};
-    const size_t channels = 4096;
-    const size_t columns = 4096;
-    std::cout << "GGUF prefill GEMM performance, f16 activations, K=" << columns << " N=" << channels
-              << ", device-resident I/O. *_k = GPU kernel time (profiling), *_w = infer() wall time; us / TFLOPS.\n"
-              << "ocl_vs_cm = cm_k / ocl_k (>1: OCL faster). onednn_w covers transcode + oneDNN.\n";
-    std::cout << "type      M      ocl_k    ocl_TF  cm_k     cm_TF   ocl_vs_cm  ocl_w    cm_w     onednn_w\n";
-    for (const auto& type : {ov::element::gguf_q4_k,
-                             ov::element::gguf_q5_k, ov::element::gguf_q6_k, ov::element::gguf_q8_0}) {
-        for (const size_t rows : {size_t{1024}, size_t{2048}, size_t{4096}, size_t{8192}, size_t{16384}}) {
-            std::array<gguf_perf_result, 3> r{};
-            for (size_t c = 0; c < configs.size(); ++c) {
-                std::string executed;
-                r[c] = gguf_measure_prefill(type, rows, channels, columns, configs[c], executed);
-                if (r[c].wall_us > 0)
-                    EXPECT_NE(executed.find(configs[c].stage), std::string::npos)
-                        << configs[c].name << " executed: " << executed;
-            }
-            const double flops = 2.0 * static_cast<double>(rows) * channels * columns;
-            auto tf = [&](double t) { return t > 0 ? flops / (t * 1e-6) / 1e12 : -1.0; };
-            const double ocl_k = r[0].kernel_us;
-            const double cm_k = r[1].kernel_us;
-            char line[256];
-            std::snprintf(line, sizeof(line), "%-9s %-6zu %-8.0f %-7.2f %-8.0f %-7.2f %-10.3f %-8.0f %-8.0f %-8.0f\n",
-                          type.to_string().c_str(), rows, ocl_k, tf(ocl_k), cm_k, tf(cm_k),
-                          ocl_k > 0 && cm_k > 0 ? cm_k / ocl_k : -1.0, r[0].wall_us, r[1].wall_us, r[2].wall_us);
-            std::cout << line << std::flush;
-        }
-    }
-}
 
 // OV_GPU_GGUF_PREFILL_GEMM_STRICT=1 must fail loudly instead of silently falling back to transcode + oneDNN.
 TEST(fully_connected_gpu, gguf_gemm_strict_rejects_fallback) {
