@@ -137,7 +137,8 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayer_GroupConvolutionWithBias) {
         auto group_conv = make_group_conv(input);
         auto bias_const = v0::Constant::create(ov::element::f16, ov::Shape{1, 4, 1, 1}, {2.3f});
         auto add = std::make_shared<v1::Add>(group_conv, bias_const);
-        auto result = std::make_shared<v0::Result>(add);
+        auto convert = std::make_shared<v0::Convert>(add, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
 
         model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
         manager.register_pass<ov::pass::activations_scaling::ScaleDownSingleLayer>(scale_factor, ov::element::f16);
@@ -152,10 +153,12 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayer_GroupConvolutionWithBias) {
         auto add = std::make_shared<v1::Add>(group_conv, scale_down_bias);
         auto scale_up_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {scale_factor});
         auto scale_up = std::make_shared<v1::Multiply>(add, scale_up_const);
-        auto result = std::make_shared<v0::Result>(scale_up);
+        auto convert = std::make_shared<v0::Convert>(scale_up, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
 
         model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
     }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
 TEST_F(TransformationTestsF, ScaleDownSingleLayer_ConvolutionBackpropDataWithOutputShape) {
@@ -175,7 +178,8 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayer_ConvolutionBackpropDataWithOut
     {
         auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 4, 8, 8});
         auto deconv = make_deconv(input);
-        auto result = std::make_shared<v0::Result>(deconv);
+        auto convert = std::make_shared<v0::Convert>(deconv, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
 
         model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
         manager.register_pass<ov::pass::activations_scaling::ScaleDownSingleLayer>(scale_factor, ov::element::f16);
@@ -187,10 +191,12 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayer_ConvolutionBackpropDataWithOut
         auto deconv = make_deconv(scale_down);
         auto scale_up_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {scale_factor});
         auto scale_up = std::make_shared<v1::Multiply>(deconv, scale_up_const);
-        auto result = std::make_shared<v0::Result>(scale_up);
+        auto convert = std::make_shared<v0::Convert>(scale_up, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
 
         model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
     }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
 TEST(ScaleDownSingleLayerRegression, PreserveF32OutputOfTypeRelaxedBiasAdd) {

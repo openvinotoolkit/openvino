@@ -33,7 +33,6 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/result.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -192,7 +191,6 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
             }
         }
 
-        auto original_output = has_bias ? child_node->output(0) : output_of_scaled_op->output(0);
         if (has_bias) {
             auto add = child_node->shared_from_this();
             output_prec = add->get_output_element_type(0);
@@ -218,21 +216,6 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
                                            scale_up_value));
         scale_up->set_friendly_name(scaled_op->get_friendly_name() + "_scale_up");
         ov::copy_runtime_info(scaled_op, scale_up);
-        scale_up->output(0).set_names(original_output.get_names());
-        original_output.set_names({});
-        for (const auto& in : target_inputs) {
-            if (ov::is_type<v0::Result>(in.get_node())) {
-                auto original_node = original_output.get_node_shared_ptr();
-                if (original_node->get_output_size() == 1) {
-                    const auto original_name = original_node->get_friendly_name();
-                    original_node->set_friendly_name(scale_up->get_friendly_name());
-                    scale_up->set_friendly_name(original_name);
-                } else {
-                    scale_up->set_friendly_name(original_node->get_friendly_name() + ".0");
-                }
-                break;
-            }
-        }
         for (auto& in : target_inputs) {
             in.replace_source_output(scale_up);
         }
