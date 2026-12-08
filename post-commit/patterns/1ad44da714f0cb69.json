@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "CMake FetchContent download of node-api-headers v1.9.0 tarball from github.com fails with curl status_code 16 \"Error in the HTTP2 framing layer\": server sends close_notify before any HTTP response, so CMake configure aborts|Network",
+  "signature_hash": "1ad44da714f0cb69",
+  "title": "Windows build configure fails: FetchContent download of node-api-headers from github.com aborts with HTTP2 framing error",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-08T14:35:13Z",
+  "last_seen": "2026-12-08T14:35:13Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48080713547"
+  ],
+  "affected_commits": [
+    "43afa564d34e60935d4a3238454958b95e1cfaea"
+  ],
+  "recent_timestamps": [
+    "2026-12-08T14:35:13Z"
+  ]
+}

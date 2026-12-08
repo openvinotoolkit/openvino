@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-08-14-35-13-987-48080713547",
+  "timestamp": "2026-12-08T14:35:13Z",
+  "run_id": "48080713547",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48080713547",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "commit_sha": "43afa564d34e60935d4a3238454958b95e1cfaea",
+  "pr_number": "40814",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40814",
+  "author": "praasz",
+  "category": "Network",
+  "title": "Windows build configure fails: FetchContent download of node-api-headers from github.com aborts with HTTP2 framing error",
+  "signature": "CMake FetchContent download of node-api-headers v1.9.0 tarball from github.com fails with curl status_code 16 \"Error in the HTTP2 framing layer\": server sends close_notify before any HTTP response, so CMake configure aborts|Network",
+  "signature_hash": "1ad44da714f0cb69",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "CMake configure fails downloading node-api-headers v1.9.0 from github.com (HTTP2 framing error, status_code 16); no OpenVINO code was compiled"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 only because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "CMake Error at node-api-headers-subbuild/node-api-headers-populate-prefix/src/node-api-headers-populate-stamp/download-node-api-headers-populate.cmake:163 (message):\n  Each download failed!\n    error: downloading 'https://github.com/nodejs/node-api-headers/archive/refs/tags/v1.9.0.tar.gz' failed\n          status_code: 16\n          status_string: \"Error in the HTTP2 framing layer\"",
+    "GET /nodejs/node-api-headers/archive/refs/tags/v1.9.0.tar.gz HTTP/2\n  Host: github.com\n  ...\n  Request completely sent off\n  schannel: server close notification received (close_notify)\n  closing connection #0",
+    "ninja: build stopped: subcommand failed.\nCMake Error at C:/Program Files/CMake/share/cmake-3.31/Modules/FetchContent.cmake:1918 (message):\n  Build step for node-api-headers failed: 1\n-- Configuring incomplete, errors occurred!\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The Build / Build job runs CMake configure (Ninja, VS2022 Debug, ENABLE_TESTS=ON). The JS/Node bindings fetch node-api-headers v1.9.0 from github.com via FetchContent (src/bindings/js/node/CMakeLists.txt:37-41). The download was cut off at the TLS/HTTP-2 layer: curl sent the GET request and the server replied with a TLS close_notify before any HTTP response, so curl reported 'Error in the HTTP2 framing layer' (status_code 16). FetchContent did not retry, so one transient network drop aborted configure before any OpenVINO source was compiled. This is a network/external-download failure, not a code defect. It is not caused by PR #40814 (tensor name copying in core and inference), which does not touch the fetched headers. The overall-status job failure is a downstream effect.",
+  "reproduction_steps": "N/A: transient network error from github.com on the CI runner during CMake configure. It is not reproducible without a flaky or blocked connection to https://github.com/nodejs/node-api-headers/archive/refs/tags/v1.9.0.tar.gz.",
+  "recommended_actions": [
+    "Re-run the failed Build / Build job (or the whole Windows VS2022 Debug workflow); the error is transient and unrelated to PR #40814.",
+    "Make the Windows configure step resilient to transient downloads: retry the CMake configure step in job_build_windows.yml, or pre-populate FETCHCONTENT_BASE_DIR from the cache.",
+    "Long term, vendor node-api-headers v1.9.0 or fetch it from a cached or mirrored source so the build does not depend on github.com at configure time.",
+    "If the same signature recurs across runs, escalate to CI infrastructure owners."
+  ],
+  "prevention_strategies": "Cache configure-time downloads (FetchContent) across runs and retry them on transient failure. Prefer vendored or mirrored copies for small third-party headers used only by optional bindings.",
+  "historical_context": "No prior record has this signature (1ad44da714f0cb69). The closest is ccb160c523d99c6f (2026-12-01): an openvino_tokenizers wheel build where FetchContent download of pcre2 failed with HTTP 618. Both are transient CMake FetchContent download failures from GitHub, but the normalized errors differ, so they are tracked as separate signatures. Other Network-category download-timeout patterns exist, for example 36999727fab6986e (codeload.github.com 404) and 6519f63a719d4f66 (raw.githubusercontent.com timeout)."
+}
