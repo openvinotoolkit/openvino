@@ -115,9 +115,8 @@ struct gguf_fc_mode {
     size_t channels = 32;
     size_t columns = 256;
     ov::element::Type weight_type = ov::element::gguf_q4_k;
-    bool cm = false;
+    bool check_large_prefill = false;
     ov::element::Type precision = ov::element::f32;
-    bool use_cm = true;
     activation_func post_activation = activation_func::none;
     size_t static_rows = 0;
     std::optional<eltwise_mode> post_eltwise;
@@ -132,7 +131,7 @@ struct gguf_fc_mode {
 
 class gguf_fc_dynamic_reference : public ::testing::TestWithParam<gguf_fc_mode> {};
 
-// True when the OCL / CM prefill GEMM can run on this device for a shuffled GGUF weight whose output channel
+// True when the OCL prefill GEMM can run on this device for a shuffled GGUF weight whose output channel
 // count is `channels` (mirrors gguf_select_prefill_kernel in fc_gguf_opt.cpp).
 TEST(fully_connected_gpu, gguf_gpu_shuffle_matches_cpu_bytes) {
     auto& engine = get_test_engine();
@@ -184,7 +183,6 @@ std::string gguf_ocl_gemm_stage(const ov::element::Type& type) {
 
 TEST(fully_connected_gpu, gguf_gpu_shuffle_shared_gather_export) {
     gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", "1");
-    gguf_scoped_env_var prefill("OV_GPU_GGUF_PREFILL_GEMM", "ocl");
     const ov::Shape weight_shape{32, 256};
     const auto type = ov::element::gguf_q8_0;
     const auto block_bytes = type.block_byte_size();
@@ -257,7 +255,6 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
     GTEST_SKIP() << "GGUF implementation requires OCL and oneDNN build support";
 #else
     gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", "0");
-    gguf_scoped_env_var cm("OV_GPU_GGUF_PREFILL_GEMM", "ocl");
     gguf_scoped_env_var threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "64");
     const auto cache_value = std::getenv("OV_GPU_GGUF_TEST_CACHE_DIR");
     const auto external_cache = cache_value ? std::optional<std::string>{cache_value} : std::nullopt;
@@ -425,12 +422,11 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
                 const auto stage = info.find("gguf_last_executed_kernels");
                 if (stage == info.end())
                     continue;
-                for (const auto& name : stage->second.as<std::vector<std::string>>()) {
-                    found_stage = true;
-                    executed_stages += name + ";";
-                    EXPECT_NE(name.find(std::string(std::getenv("OV_GPU_GGUF_SHUFFLE")) == "1"
-                                            ? "_sg_" : "fc_gguf_opt_"), std::string::npos) << name;
-                }
+                const auto& stages = stage->second.as<std::string>();
+                found_stage = true;
+                executed_stages += stages + ";";
+                EXPECT_NE(stages.find(std::string(std::getenv("OV_GPU_GGUF_SHUFFLE")) == "1"
+                                          ? "_sg_" : "fc_gguf_opt_"), std::string::npos) << stages;
             }
             EXPECT_TRUE(found_stage);
             if (external_cache)
@@ -465,11 +461,6 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
             check_cache(static_model, true, false, {2, 2});
         }
         if (second_source == 42) {
-            auto& engine = get_test_engine();
-            const auto device_config = get_test_default_config(engine);
-            const bool cm_available = engine.get_device_info().supports_immad &&
-                check_cm_jit_support(engine, device_config) && device_config.get_use_cm();
-            RecordProperty("fusion_cache_cm_available", cm_available ? "1" : "0");
             std::vector<char> fusion_payload(bytes * 2);
             std::memcpy(fusion_payload.data(), weights[0]->get_data_ptr(), bytes);
             std::memcpy(fusion_payload.data() + bytes, weights[0]->get_data_ptr(), bytes);
@@ -477,17 +468,13 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
                 type, ov::Shape{64, 256}, fusion_payload.data());
             size_t fusion_hits = 0;
             size_t fusion_misses = 0;
-            const std::array<std::pair<std::string, int>, 6> cache_modes{{
-                {"raw", 1}, {"sg", 1}, {"cm", 1}, {"raw", 2}, {"sg", 2}, {"cm", 2}}};
+            const std::array<std::pair<std::string, int>, 4> cache_modes{{
+                {"raw", 1}, {"sg", 1}, {"raw", 2}, {"sg", 2}}};
             for (const auto& mode : cache_modes) {
                 const auto& route = mode.first;
                 const auto stream_count = mode.second;
                 const auto cache_mode = route + (stream_count == 1 ? "" : "_streams2");
-                if (route == "cm" && !cm_available)
-                    continue;
                 gguf_scoped_env_var fusion_shuffle("OV_GPU_GGUF_SHUFFLE", route == "raw" ? "0" : "1");
-                gguf_scoped_env_var fusion_cm("OV_GPU_GGUF_PREFILL_GEMM", route == "cm" ? "cm" : "ocl");
-                gguf_scoped_env_var fusion_threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", route == "cm" ? "32" : "64");
                 const auto directory = cache.path / "fusion" / cache_mode;
                 for (const std::string signature : {"plain", "bias", "relu", "swish", "add", "multiply", "stateful"}) {
                     const bool binary_post = signature == "add" || signature == "multiply";
@@ -654,14 +641,9 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
                                 if (found == info.end())
                                     continue;
                                 ++executed_fcs;
-                                 const std::string expected_stage = route == "cm" && signature != "bias" && rows > 32 ? "gemm_q80_full"
-                                     : route == "raw" ? "fc_gguf_opt_gguf_q8_0" : "fc_gguf_q8_0_sg";
-                                std::string stages;
-                                for (const auto& name : found->second.as<std::vector<std::string>>())
-                                    stages += name + ";";
-                                EXPECT_TRUE(stages.find(expected_stage) != std::string::npos ||
-                                             (route == "cm" && rows > 32 && stages.find("fc_gguf_gemm_q8_0") != std::string::npos))
-                                    << stages;
+                                const auto* expected_stage = route == "raw" ? "fc_gguf_opt_gguf_q8_0" : "fc_gguf_q8_0_sg";
+                                const auto& stages = found->second.as<std::string>();
+                                EXPECT_NE(stages.find(expected_stage), std::string::npos) << stages;
                                 const auto fused_count = info.at("gguf_runtime_fused_count").as<std::string>();
                                 if (binary_post) {
                                     EXPECT_NE(fused_count, "0");
@@ -707,13 +689,6 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
     GTEST_SKIP() << "GGUF implementation requires OCL and oneDNN build support";
 #else
     auto& engine = get_test_engine();
-    if (GetParam().cm && GetParam().use_cm) {
-        const auto device_config = get_test_default_config(engine);
-        if (!engine.get_device_info().supports_immad ||
-            !check_cm_jit_support(engine, device_config) || !device_config.get_use_cm()) {
-            GTEST_SKIP() << "CM build, JIT, IMMAD and enabled CM config required";
-        }
-    }
     gguf_scoped_env_var shuffle("OV_GPU_GGUF_SHUFFLE", GetParam().shuffle ? "1" : "0");
     gguf_scoped_env_var threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", GetParam().threshold);
     gguf_scoped_env_var small_m_threshold("OV_GPU_GGUF_SMALL_M_THRESHOLD", GetParam().small_m_threshold);
@@ -722,7 +697,6 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
     gguf_scoped_env_var dq_group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", nullptr);
     gguf_scoped_env_var dq_asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", nullptr);
     gguf_scoped_env_var requant_group("OV_GPU_GGUF_REQUANT_GROUP", nullptr);
-    gguf_scoped_env_var cm("OV_GPU_GGUF_PREFILL_GEMM", GetParam().cm ? "cm" : "ocl");
     std::array<float, 32> reference = {
         47592.5f, -49073.5f, 51735.f, -21023.f, 21752.5f, -15406.f, 11638.f, -308.5f,
         3469.5f, 41631.f, -34432.f, 39985.5f, -18508.5f, 49953.f, -14508.f, 23126.5f,
@@ -883,10 +857,7 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
     auto request = compiled.create_infer_request();
     for (const auto& operation : compiled.get_runtime_model()->get_ordered_ops())
         EXPECT_EQ(operation->get_rt_info().count("gguf_last_executed_kernels"), 0u);
-    const bool gemm_capable = gguf_gemm_capable(engine, shuffled, channels);
-    const bool cm_selected = GetParam().cm && GetParam().use_cm && gemm_capable;
-    // Without a usable CM kernel (or without a request for it) a capable node uses the OCL GEMM.
-    const bool ocl_selected = gemm_capable && !cm_selected;
+    const bool ocl_selected = gguf_gemm_capable(engine, shuffled, channels);
     auto weights = engine.allocate_memory({ov::PartialShape(weight_shape), weight_type, format::bfyx});
     {
         mem_lock<uint8_t, mem_lock_type::write> bytes(weights, get_test_stream());
@@ -912,15 +883,13 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     if (has_post_activation || GetParam().post_eltwise)
         config.set_property(ov::intel_gpu::optimize_data(true));
-    if (!GetParam().use_cm)
-        config.set_property(ov::intel_gpu::use_cm(false));
     network network(engine, topology, config);
     std::vector<size_t> row_counts = {1, 2, 31, 32, 33, 1, 1, 33, 2};
     if (GetParam().small_m_tile)
         row_counts = {1, 2, 3, 4, 8, 17, 31, 32, 33, 48, 64, 65, 1, 17, 1};
     if (GetParam().tail_tile)
         row_counts = {1, 64, 256, 257, 288, 289, 513, 768, 792, 800, 801, 1024, 1025, 1, 792};
-    if (GetParam().cm) {
+    if (GetParam().check_large_prefill) {
         row_counts.push_back(128);
         row_counts.push_back(1);
     }
@@ -1065,11 +1034,6 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
                          : weight_type == ov::element::gguf_q5_k ? "fc_gguf_q5k_sg"
                          : weight_type == ov::element::gguf_q6_k ? "fc_gguf_q6k_sg"
                                            : "fc_gguf_q8_0_sg";
-        const std::string cm_stage = weight_type == ov::element::gguf_q4_k ? "gemm_q4k_full"
-                         : weight_type == ov::element::gguf_q5_k ? "gemm_q5k_full"
-                         : weight_type == ov::element::gguf_q6_k ? "gemm_q6k_full"
-                                           : "gemm_q80_full";
-        const bool cm_for_iteration = cm_selected && !broadcast_peer;
         const bool ocl_for_iteration = ocl_selected && !broadcast_peer;
         const size_t small_m_cutoff = GetParam().small_m_threshold ? static_cast<size_t>(std::atol(GetParam().small_m_threshold)) : 64;
         const bool small_m = prefill && ocl_for_iteration && rows <= small_m_cutoff && engine.get_device_info().arch >= gpu_arch::xe3;
@@ -1077,18 +1041,16 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
                   (weight_type == ov::element::gguf_q4_k || weight_type == ov::element::gguf_q6_k) &&
                   rows > 256 && rows <= 1024 && rows % 256 > 0 && rows % 256 <= 32;
         const std::string expected_stage = broadcast_peer ? sg_stage
-                  : prefill && cm_for_iteration ? cm_stage
                   : prefill && ocl_for_iteration ? gguf_ocl_gemm_stage(weight_type) + (small_m ? "_small_m" : tail ? "_tail" : "")
                           : prefill ? "fc_gguf_transcode_" + weight_type.to_string()
                           : shuffled ? sg_stage : "fc_gguf_opt_" + weight_type.to_string();
         EXPECT_NE(entries.find(expected_stage), std::string::npos) << "iteration=" << iteration << " entries=" << entries;
         EXPECT_EQ(entries.find("_small_m") != std::string::npos, small_m) << entries;
         EXPECT_EQ(entries.find("_tail") != std::string::npos, tail) << entries;
-        if (!has_bias && GetParam().post_activation != activation_func::negative && GetParam().use_cm)
+        if (!has_bias && GetParam().post_activation != activation_func::negative)
             EXPECT_NE(public_entries.find(expected_stage), std::string::npos) << public_entries;
         if (has_bias) {
             EXPECT_TRUE(public_entries.find(sg_stage) != std::string::npos ||
-                public_entries.find(cm_stage) != std::string::npos ||
                 public_entries.find(gguf_ocl_gemm_stage(weight_type)) != std::string::npos ||
                 public_entries.find("fc_gguf_opt_" + weight_type.to_string()) != std::string::npos ||
                 public_entries.find("fc_gguf_transcode_" + weight_type.to_string()) != std::string::npos)
@@ -1104,21 +1066,16 @@ TEST_P(gguf_fc_dynamic_reference, matches_reference) {
         EXPECT_EQ(public_entries.find("fc_gguf_act_dq"), std::string::npos) << public_entries;
         if (!prefill) {
             EXPECT_EQ(entries.find("fc_gguf_transcode"), std::string::npos) << entries;
-            EXPECT_EQ(entries.find("gemm_q"), std::string::npos) << entries;
+            EXPECT_EQ(entries.find("fc_gguf_gemm"), std::string::npos) << entries;
             EXPECT_EQ(public_entries.find("fc_gguf_transcode"), std::string::npos) << public_entries;
-            EXPECT_EQ(public_entries.find("gemm_q"), std::string::npos) << public_entries;
+            EXPECT_EQ(public_entries.find("fc_gguf_gemm"), std::string::npos) << public_entries;
         }
-        if (cm_for_iteration) {
+        if (ocl_for_iteration && prefill) {
             EXPECT_EQ(entries.find("fc_gguf_transcode"), std::string::npos) << entries;
-            EXPECT_EQ(entries.find("fc_gguf_gemm_q"), std::string::npos) << entries;
-            EXPECT_EQ(entries.find("convert_act_f32_to_f16") != std::string::npos, prefill && !half_precision) << entries;
-        } else if (ocl_for_iteration && prefill) {
-            EXPECT_EQ(entries.find("fc_gguf_transcode"), std::string::npos) << entries;
-            EXPECT_EQ(entries.find("_full"), std::string::npos) << entries;
             EXPECT_EQ(entries.find("convert_act_f32_to_f16"), std::string::npos) << entries;
         } else if (broadcast_peer) {
             EXPECT_EQ(entries.find("fc_gguf_transcode"), std::string::npos);
-            EXPECT_EQ(public_entries.find("gemm_q"), std::string::npos);
+            EXPECT_EQ(public_entries.find("fc_gguf_gemm"), std::string::npos);
             EXPECT_EQ(public_entries.find("fc_gguf_transcode"), std::string::npos);
         }
         std::vector<float> actual;
@@ -1512,63 +1469,62 @@ INSTANTIATE_TEST_SUITE_P(gguf,
                                           gguf_fc_mode{"q5k_shuffle_fallback_n17", true, "64", false, 17, 512, ov::element::gguf_q5_k},
                                           gguf_fc_mode{"q6k_prefill_fallback_n17", true, nullptr, true, 17, 1024, ov::element::gguf_q6_k},
                                           gguf_fc_mode{"q8_prefill_fallback_k64", true, nullptr, false, 32, 64, ov::element::gguf_q8_0},
-                                          gguf_fc_mode{"cm_q4k", true, nullptr, false, 32, 256, ov::element::gguf_q4_k, true},
-                                          gguf_fc_mode{"cm_q4k_n64", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true},
-                                          gguf_fc_mode{"cm_q4k_n96", true, nullptr, false, 96, 512, ov::element::gguf_q4_k, true},
-                                          gguf_fc_mode{"cm_q5k_n64", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true},
-                                          gguf_fc_mode{"cm_q6k_n64", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true},
-                                          gguf_fc_mode{"cm_q80_n64", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true},
-                                          gguf_fc_mode{"cm_q4k_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16},
-                                          gguf_fc_mode{"cm_q5k_f16", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16},
-                                          gguf_fc_mode{"cm_q6k_f16", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16},
-                                          gguf_fc_mode{"cm_q80_f16", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16},
-                                          gguf_fc_mode{"cm_config_disabled", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, false},
-                                          gguf_fc_mode{"cm_post_relu", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::relu},
-                                          gguf_fc_mode{"cm_post_relu_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::relu},
-                                          gguf_fc_mode{"cm_post_swish", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::swish},
-                                          gguf_fc_mode{"cm_post_swish_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::swish},
-                                          gguf_fc_mode{"cm_post_negative_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::negative},
-                                          gguf_fc_mode{"cm_static_prefill", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 128},
-                                          gguf_fc_mode{"cm_static_decode_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 1},
-                                          gguf_fc_mode{"raw_static_decode", false, nullptr, false, 64, 512, ov::element::gguf_q4_k, false, ov::element::f32, true, activation_func::none, 1},
-                                          gguf_fc_mode{"raw_static_prefill_f16", false, nullptr, true, 64, 512, ov::element::gguf_q4_k, false, ov::element::f16, true, activation_func::none, 128},
-                                          gguf_fc_mode{"sg_static_decode_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, false, ov::element::f16, true, activation_func::none, 1},
-                                          gguf_fc_mode{"cm_post_sum", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_post_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_post_prod", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_post_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"raw_post_sum", false, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"raw_post_prod_f16", false, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_static_sum", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 128, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_static_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 128, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_static_prod", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 128, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_static_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 128, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_sum_broadcast_rebind", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum, true},
-                                          gguf_fc_mode{"cm_prod_broadcast_rebind_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod, true},
-                                          gguf_fc_mode{"cm_q5k_sum", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_q5k_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_q5k_prod", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q5k_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q5k_sum_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum, true},
-                                          gguf_fc_mode{"cm_q5k_prod_broadcast_f16", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod, true},
-                                          gguf_fc_mode{"raw_q5k_sum", false, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"raw_q5k_prod_f16", false, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q6k_sum", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_q6k_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_q6k_prod", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q6k_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q6k_sum_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum, true},
-                                          gguf_fc_mode{"cm_q6k_prod_broadcast_f16", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod, true},
-                                          gguf_fc_mode{"raw_q6k_sum", false, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"raw_q6k_prod_f16", false, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q80_sum", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_q80_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"cm_q80_prod", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q80_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod},
-                                          gguf_fc_mode{"cm_q80_sum_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum, true},
-                                          gguf_fc_mode{"cm_q80_prod_broadcast_f16", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod, true},
-                                          gguf_fc_mode{"raw_q80_sum", false, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, true, activation_func::none, 0, eltwise_mode::sum},
-                                          gguf_fc_mode{"raw_q80_prod_f16", false, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, true, activation_func::none, 0, eltwise_mode::prod}),
+                                          gguf_fc_mode{"ocl_q4k", true, nullptr, false, 32, 256, ov::element::gguf_q4_k, true},
+                                          gguf_fc_mode{"ocl_q4k_n64", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true},
+                                          gguf_fc_mode{"ocl_q4k_n96", true, nullptr, false, 96, 512, ov::element::gguf_q4_k, true},
+                                          gguf_fc_mode{"ocl_q5k_n64", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true},
+                                          gguf_fc_mode{"ocl_q6k_n64", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true},
+                                          gguf_fc_mode{"ocl_q80_n64", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true},
+                                          gguf_fc_mode{"ocl_q4k_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16},
+                                          gguf_fc_mode{"ocl_q5k_f16", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16},
+                                          gguf_fc_mode{"ocl_q6k_f16", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16},
+                                          gguf_fc_mode{"ocl_q80_f16", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16},
+                                          gguf_fc_mode{"ocl_post_relu", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::relu},
+                                          gguf_fc_mode{"ocl_post_relu_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::relu},
+                                          gguf_fc_mode{"ocl_post_swish", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::swish},
+                                          gguf_fc_mode{"ocl_post_swish_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::swish},
+                                          gguf_fc_mode{"ocl_post_negative_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::negative},
+                                          gguf_fc_mode{"ocl_static_prefill", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 128},
+                                          gguf_fc_mode{"ocl_static_decode_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 1},
+                                          gguf_fc_mode{"raw_static_decode", false, nullptr, false, 64, 512, ov::element::gguf_q4_k, false, ov::element::f32, activation_func::none, 1},
+                                          gguf_fc_mode{"raw_static_prefill_f16", false, nullptr, true, 64, 512, ov::element::gguf_q4_k, false, ov::element::f16, activation_func::none, 128},
+                                          gguf_fc_mode{"sg_static_decode_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, false, ov::element::f16, activation_func::none, 1},
+                                          gguf_fc_mode{"ocl_post_sum", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_post_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_post_prod", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_post_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"raw_post_sum", false, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"raw_post_prod_f16", false, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_static_sum", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 128, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_static_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 128, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_static_prod", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 128, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_static_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 128, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_sum_broadcast_rebind", true, nullptr, false, 64, 512, ov::element::gguf_q4_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum, true},
+                                          gguf_fc_mode{"ocl_prod_broadcast_rebind_f16", true, nullptr, true, 64, 512, ov::element::gguf_q4_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod, true},
+                                          gguf_fc_mode{"ocl_q5k_sum", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_q5k_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_q5k_prod", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q5k_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q5k_sum_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum, true},
+                                          gguf_fc_mode{"ocl_q5k_prod_broadcast_f16", true, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod, true},
+                                          gguf_fc_mode{"raw_q5k_sum", false, nullptr, true, 64, 512, ov::element::gguf_q5_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"raw_q5k_prod_f16", false, nullptr, false, 64, 512, ov::element::gguf_q5_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q6k_sum", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_q6k_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_q6k_prod", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q6k_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q6k_sum_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum, true},
+                                          gguf_fc_mode{"ocl_q6k_prod_broadcast_f16", true, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod, true},
+                                          gguf_fc_mode{"raw_q6k_sum", false, nullptr, true, 64, 512, ov::element::gguf_q6_k, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"raw_q6k_prod_f16", false, nullptr, false, 64, 512, ov::element::gguf_q6_k, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q80_sum", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_q80_sum_f16", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"ocl_q80_prod", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q80_prod_f16", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod},
+                                          gguf_fc_mode{"ocl_q80_sum_broadcast", true, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum, true},
+                                          gguf_fc_mode{"ocl_q80_prod_broadcast_f16", true, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod, true},
+                                          gguf_fc_mode{"raw_q80_sum", false, nullptr, true, 64, 512, ov::element::gguf_q8_0, true, ov::element::f32, activation_func::none, 0, eltwise_mode::sum},
+                                          gguf_fc_mode{"raw_q80_prod_f16", false, nullptr, false, 64, 512, ov::element::gguf_q8_0, true, ov::element::f16, activation_func::none, 0, eltwise_mode::prod}),
                         [](const ::testing::TestParamInfo<gguf_fc_mode>& info) { return info.param.name; });
 
 INSTANTIATE_TEST_SUITE_P(gguf_rank4_swish,
@@ -1586,7 +1542,7 @@ INSTANTIATE_TEST_SUITE_P(gguf_rank4_swish,
                                         mode.weight_type = weight_type;
                                         mode.precision = precision;
                                         mode.rank4_batch = 2;
-                                        mode.cm = profile == 2;
+                                        mode.check_large_prefill = profile == 2;
                                         mode.post_activation = activation_func::swish;
                                         modes.push_back(mode);
                                     }
@@ -1619,7 +1575,7 @@ INSTANTIATE_TEST_SUITE_P(gguf_bias,
                                             mode.weight_type = weight_type;
                                             mode.precision = precision;
                                             mode.bias_mode = bias.first;
-                                            mode.cm = profile >= 3;
+                                            mode.check_large_prefill = profile == 3;
                                             mode.rank3 = profile == 2;
                                             mode.static_rows = profile == 1 || profile == 4 ? 33 : 0;
                                             modes.push_back(mode);
@@ -1658,7 +1614,6 @@ INSTANTIATE_TEST_SUITE_P(gguf_rank4_bias,
                                                 mode.bias_mode = bias.first;
                                                 mode.rank4_batch = (profile == 0 && post == 0) ||
                                                                    (profile == 1 && post == 1) ? 1 : 2;
-                                                mode.cm = profile == 1;
                                                 mode.static_rows = profile == 1 ? 33 : 0;
                                                 if (post)
                                                     mode.post_eltwise = post == 1 ? eltwise_mode::sum : eltwise_mode::prod;

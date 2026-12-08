@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// GGUF prefill GEMM (OCL dpas) for Q4_0, Q4_1, Q4_K, Q5_K, Q6_K and Q8_0 (ported from the CM gemm_q*_full.cm kernels).
+// GGUF prefill GEMM (OCL DPAS) for Q4_K, Q5_K, Q6_K and Q8_0.
 //
-// One source for all six formats: the host defines exactly one GG_FMT_* macro per kernel and gives each format its
+// One source for all four formats: the host defines exactly one GG_FMT_* macro per kernel and gives each format its
 // own entry point (fc_gguf_gemm_<fmt>). Each section below is the per-format tile codec (gg_fetch / gg_decode, see
 // fc_gguf_gemm_body.cl) that decodes the SG-shuffled weight layout; the shared pipeline lives in the body.
 
@@ -15,7 +15,7 @@
 #include "fc_gguf_gemm_common.cl"
 
 #if GG_FMT_Q4_K
-// GGUF Q4_K prefill GEMM (port of cm/gguf/gemm_q4k_full.cm). w = q * (sq * d) - (mq * dmin).
+// GGUF Q4_K prefill GEMM. w = q * (sq * d) - (mq * dmin).
 // Weights (shuffle layout): pqs_T(128B/block) || psl_T(16B/block, SoA fields sl,ml,sh,mh,d,dmin).
 
 #define GG_RAW_T uint8
@@ -40,7 +40,7 @@ inline void FUNC(gg_decode)(uint8 r, uint j, uint8* blo, uint8* bhi) {
 }
 
 #elif GG_FMT_Q5_K
-// GGUF Q5_K prefill GEMM (port of cm/gguf/gemm_q5k_full.cm). w = (nib | bit5 << 4) * (sq * d) - (mq * dmin).
+// GGUF Q5_K prefill GEMM. w = (nib | bit5 << 4) * (sq * d) - (mq * dmin).
 // Weights (shuffle layout): pqs_T(128B/block) || pqh_T(32B/block) || psl_T(16B/block).
 
 #define GG_RAW_T uint16
@@ -79,7 +79,7 @@ inline void FUNC(gg_decode)(uint16 r, uint j, uint8* blo, uint8* bhi) {
 }
 
 #elif GG_FMT_Q6_K
-// GGUF Q6_K prefill GEMM (port of cm/gguf/gemm_q6k_full.cm). w = ((nib | h2 << 4) - 32) * (d * sc).
+// GGUF Q6_K prefill GEMM. w = ((nib | h2 << 4) - 32) * (d * sc).
 // Weights (shuffle layout): pql_T(128B/block) || pqh_T(64B/block) || ps_T(16B/block) || pd_T(2B/block).
 
 #define GG_RAW_T uint8
@@ -113,7 +113,7 @@ inline void FUNC(gg_decode)(uint8 r, uint j, uint8* blo, uint8* bhi) {
 }
 
 #elif GG_FMT_Q8_0
-// GGUF Q8_0 prefill GEMM (port of cm/gguf/gemm_q80_full.cm). w = q * d.
+// GGUF Q8_0 prefill GEMM. w = q * d.
 // Weights (shuffle layout): pqs_T(256B/block) || pd_T(16B/block). Sub-block payload: 512B = lo(256B) || hi(256B).
 
 #define GG_RAW_T uint16

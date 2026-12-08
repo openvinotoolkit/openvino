@@ -253,8 +253,7 @@ TEST(GGUFWeightNormalization, FileGpuOneUnsupportedUseForcesWholeModelFallback) 
         for (const auto& node : compiled.get_runtime_model()->get_ops()) {
             const auto& info = node->get_rt_info();
             if (const auto found = info.find("gguf_last_executed_kernels"); found != info.end())
-                for (const auto& stage : found->second.as<std::vector<std::string>>())
-                    stages += stage + ";";
+                stages += found->second.as<std::string>() + ";";
         }
         EXPECT_EQ(stages.find("fc_gguf") != std::string::npos, !unsupported_use && route != RouteCase::UnsupportedFile) << stages;
         EXPECT_EQ(product->get_input_node_shared_ptr(1), raw);

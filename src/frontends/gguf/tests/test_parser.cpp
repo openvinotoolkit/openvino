@@ -671,7 +671,6 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
         })) {
         GTEST_SKIP() << "GPU device unavailable";
     }
-    GgufScopedEnvironment cm("OV_GPU_GGUF_GEMM_CM", "0");
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
     GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
@@ -766,7 +765,6 @@ TEST_F(GGUFParser, FileQ40FallbackPreservesSingleSignGroups) {
         })) {
         GTEST_SKIP() << "GPU device unavailable";
     }
-    GgufScopedEnvironment cm("OV_GPU_GGUF_GEMM_CM", "0");
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
     GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
@@ -1522,7 +1520,6 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
     const bool gemm_aligned = layout_case == DenseLayout::Shuffled;
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", layout_case == DenseLayout::Raw ? "0" : "1");
     GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
-    GgufScopedEnvironment prefill("OV_GPU_GGUF_PREFILL_GEMM", "ocl");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "1");
     GgufScopedEnvironment prefill_dq("OV_GPU_GGUF_PREFILL_DQ_ACT", "0");
     const auto* strict_env = std::getenv("OV_GPU_GGUF_PREFILL_GEMM_STRICT");

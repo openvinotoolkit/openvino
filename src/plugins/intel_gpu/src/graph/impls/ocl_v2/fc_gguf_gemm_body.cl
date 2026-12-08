@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// GGUF prefill GEMM pipeline template (ported from the CM gemm_q*_full.cm kernels). Included by
+// GGUF prefill GEMM pipeline template. Included by
 // fc_gguf_gemm_opt.cl after it has defined the per-format tile codec:
 //
 //   GG_RAW_T gg_fetch(const __global uchar* W, uint num_blocks, uint blk, uint j)   // raw encoded tile
@@ -11,8 +11,7 @@
 // for sub-block `j` of row-group/K-block `blk` and this lane's output column; blo/bhi are the two
 // B operands (K 0..15, K 16..31) of intel_sub_group_f16_f16_matrix_mad_k16.
 //
-// Work decomposition (identical to the CM kernel, with the 16 lanes of a CM thread becoming one
-// sub-group): work-group = TOKEN_LOCAL sub-groups, each owning TOKENS_PER_THREAD tokens x
+// Work decomposition: work-group = TOKEN_LOCAL sub-groups, each owning TOKENS_PER_THREAD tokens x
 // (ROW_GROUPS * 16) outputs. The sub-groups of a work-group share the weight tile: every phase the
 // SLM_NPROD (row group, sub-block) tiles of that phase are decoded cooperatively (one per
 // sub-group), published through an SLM ring, then consumed by all sub-groups.

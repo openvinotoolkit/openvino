@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Shared helpers for the GGUF prefill GEMM kernels (fc_gguf_gemm_opt.cl), ported from the CM
-// kernels cm/gguf/gemm_q*_full.cm. Pure helpers only; the pipeline itself lives in
-// fc_gguf_gemm_body.cl.
+// Shared helpers for the GGUF prefill GEMM kernels (fc_gguf_gemm_opt.cl).
+// The pipeline itself lives in fc_gguf_gemm_body.cl.
 //
 // Operand layout used with intel_sub_group_f16_f16_matrix_mad_k16 (SIMD16, M=8, N=16, K=16):
 //   A  (short8): lane = K column, element i = token row i      (2D block read gives this directly)
@@ -21,7 +20,7 @@
 #pragma OPENCL EXTENSION cl_intel_subgroup_local_block_io : enable
 #endif
 
-// Pack two floats into a half2 (round-to-nearest-even, same as the CM float->half assignment).
+// Pack two floats into a half2 using round-to-nearest-even.
 inline uint FUNC(gg_pk)(float a, float b) {
     return as_uint(convert_half2_rte((float2)(a, b)));
 }

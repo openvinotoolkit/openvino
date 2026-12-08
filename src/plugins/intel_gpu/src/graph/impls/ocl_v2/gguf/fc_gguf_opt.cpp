@@ -584,9 +584,6 @@ protected:
     }
 };
 
-// NOTE: FCGGUFShuffleGenerator and FCGGUFQ{4k,5k,6k,40,41,80}SgGenerator are in
-//       fc_gguf_shuffle_gen.hpp and shared with the CM impl.
-
 // =================================================================================================
 // Per-token / per-group INT8|UINT8 activation DQ generator (fc_gguf_act_dq.cl).
 // Quantises FP16 activation [M, K] -> INT8/UINT8 [M, K] + f16 scale [M, groups] (+ u8 ZP [M, groups]
@@ -643,14 +640,14 @@ protected:
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 // =================================================================================================
-// Prefill GEMM (OCL dpas kernels fc_gguf_gemm_opt.cl, or the CM kernels gemm_q*_full.cm for comparison).
+// OpenCL DPAS prefill GEMM (fc_gguf_gemm_opt.cl).
 //
-// Both consume the SG-shuffled weight layout produced by RepackGGUFWeightsShuffle (the same buffer the
-// decode shuffle GEMV reads), keep fp32 accumulators and produce the fp16/fp32 output directly.
+// The GEMM consumes the SG-shuffled weight layout produced by RepackGGUFWeightsShuffle (the same buffer the
+// decode shuffle GEMV reads), keeps fp32 accumulators and produces the fp16/fp32 output directly.
 // =================================================================================================
 constexpr int GGUF_TOKENS_PER_TILE = 8;  // dpas RepeatCount (fixed by the ISA)
 
-// Format index shared by the OCL and CM GEMM stage tables; -1 = no GEMM kernel for this format.
+// Format index for the GEMM stage table; -1 = no GEMM kernel for this format.
 int gguf_gemm_fmt_index(element::Type_t t) {
     switch (t) {
     case element::Type_t::gguf_q4_k:
@@ -729,7 +726,7 @@ OclGemmConfig pick_ocl_gemm_config(const RuntimeParams& params, bool small_m = f
         }
         return cfg;
     }
-    // BMG (Xe2): same tile as the CM kernel; not tuned for the OCL kernel yet.
+    // BMG (Xe2): use the default tile.
     return OclGemmConfig{2, 4, 8, 1, 4, false, 0};
 }
 
@@ -1041,7 +1038,7 @@ public:
             add_stage(q8_0_sg_stage, params);
         }
         // Pick the prefill kernel of this node and compile only its stages (the transcode / act-DQ kernels
-        // are only needed by the oneDNN fallback, the CM kernels only when OV_GPU_GGUF_PREFILL_GEMM=cm).
+        // are only needed by the oneDNN fallback).
         const int fmt_idx = gguf_gemm_fmt_index(wet);
         m_gemm_family = fmt_idx >= 0;
         m_gemm_strict = gguf_prefill_gemm_strict();
@@ -1182,8 +1179,7 @@ public:
                 }
             }
             if (M > decode_cutoff && binary_post_ops_match_output) {
-                // Prefill: the kernel was chosen per node in the constructor (OCL GEMM by default; CM GEMM
-                // for comparison; transcode + oneDNN as the fallback for nodes without a GEMM kernel).
+                // Prefill: use the per-node OpenCL GEMM or transcode + oneDNN fallback chosen at construction.
                 const size_t fmt = static_cast<size_t>(std::max(0, gguf_gemm_fmt_index(static_cast<element::Type_t>(in1.data_type))));
                 switch (m_prefill_kernel) {
                 case PrefillKernel::ocl:

@@ -110,10 +110,9 @@ current file path: 204/204 full-vocabulary rows identical.
 
 ## 4. Prune and qualify
 
-Remove extra native OCL formats and GGUF-specific CM kernels/registrations in
-separate changes after routing is correct. Use the archive for the four-format
-dispatch, upload-shuffle IDs, conversion regression tests and actual kernel observations;
-do not remove a compatible file format or unrelated CM kernels.
+Keep native dispatch limited to the four supported OpenCL formats. Use the archive for
+upload-shuffle IDs, conversion regression tests and actual kernel observations;
+do not remove a compatible file format or unrelated GPU kernels.
 
 Compare the common conversion path to the old file frontend (not the old native
 kernel): affine rounding, Q5_K head vs ordinary matrix, Q8_1 F32 multiplication, Q8_K

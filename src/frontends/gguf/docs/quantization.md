@@ -170,61 +170,10 @@ the original bytes and no separate scale/zero-point tensors. Tensor/Constant own
 retains the file mapping. Each row must contain whole blocks; file bounds and checked
 element/byte counts apply before creating a view. Other formats retain their default path.
 
-The appended `preserve_q3_k` field additionally permits explicit internal file-to-FC
-loading of Q3_K (GGUF type 11, 110 bytes per 256 values). The existing OCL FC reads its
-raw blocks; default large-M prefill can transcode to F16. Q3_K has no raw Gather, SG or
-CM implementation and is not added to the property's six-format selection.
-Its file regression checks F32/F16 inference, shuffle on/off without selecting SG,
-dynamic input rebinding and actual raw/transcode stages against existing ggml fixtures.
-Unsupported GetRows and other raw consumers remain rejected. This is not a full Q3_K
-checkpoint or GenAI support claim; the default Q3_K decomposed path is unchanged.
+Internal raw-loader tests also cover Q3_K, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
+Preserving their blocks does not enable GPU execution or add new public load options.
 
-The appended `preserve_iq2_xs` field permits explicit internal file-to-FC loading
-of IQ2_XS (GGUF type 17, 74 bytes per 256 values). It uses the existing raw OCL FC
-and default large-M F16 transcode, without adding Gather, SG or CM support.
-IQ2_XS is not part of the environment variable's six-format selection. There is
-no default decomposed IQ2_XS representation: unset/false, independent opt-out and
-the old `{true}` option continue to reject this format. Its file regression uses
-independent ggml CPU quantize/to_float fixtures with fixed provenance in
-[iq2_xs_fixture.json](../tests/test_data/iq2_xs_fixture.json), checks F32/F16
-inference, dynamic rebinding and actual raw/transcode stages, and verifies OCL
-fallback when CM is requested. This is not a full IQ2_XS checkpoint or GenAI
-support claim; no model-specific graph or default threshold is changed.
-
-The appended `preserve_iq2_s` field provides the same explicit internal file-to-FC
-path for IQ2_S (GGUF type 22, 82 bytes per 256 values), using the existing raw OCL
-and default large-M F16 transcode implementations. Default loading, independent
-opt-out and the old `{true}` option still reject IQ2_S; no compatible decomposed
-representation is added. The format is not included in the global six-format
-selection and does not gain Gather, SG or CM support. Its F32/F16 dynamic file
-regression uses independent ggml CPU fixtures with provenance in
-[iq2_s_fixture.json](../tests/test_data/iq2_s_fixture.json), checks actual
-raw/transcode stages and verifies OCL fallback when CM is requested. This is
-not a full IQ2_S checkpoint or GenAI support claim.
-
-The appended `preserve_iq3_xxs` field permits explicit internal file-to-FC loading
-of IQ3_XXS (GGUF type 18, 98 bytes per 256 values), reusing the existing raw OCL
-and default large-M F16 transcode implementations. Default loading, independent
-opt-out and the old `{true}` option continue to reject this format; no decomposed
-representation is added. It is not included in the global six-format selection
-and has no Gather, SG or CM support. Independent ggml CPU fixtures and fixed
-provenance are recorded in
-[iq3_xxs_fixture.json](../tests/test_data/iq3_xxs_fixture.json). The F32/F16 dynamic
-file regression checks actual raw/transcode stages and safe OCL fallback when CM
-is requested. This is not a full IQ3_XXS checkpoint or GenAI support claim.
-
-The appended `preserve_iq3_s` field provides explicit internal file-to-FC loading
-for IQ3_S (GGUF type 21, 110 bytes per 256 values), using the existing raw OCL
-and default large-M F16 transcode implementations. Default loading, independent
-opt-out and the old `{true}` option still reject IQ3_S; no decomposed representation
-is added. The format is not part of the global six-format selection and does not
-gain Gather, SG or CM support. Its F32/F16 dynamic file regression uses independent
-ggml CPU fixtures with provenance in
-[iq3_s_fixture.json](../tests/test_data/iq3_s_fixture.json), checks actual
-raw/transcode stages and verifies OCL fallback when CM is requested. This is not
-a full IQ3_S checkpoint or GenAI support claim.
-
-For the six formats selected by the environment variable, supported raw consumers are
+For the four native GPU formats, supported raw consumers are
 ordinary MatMul and embedding GetRows with nonempty static 2D weights. MatMul uses the
 existing internal `FullyConnectedCompressed`; frontend
 activation/output semantics remain F32, while device precision conversion can select F16.
@@ -236,12 +185,11 @@ cases and other raw consumers are rejected. MoE is not enabled by this dense pat
 
 Whole-row weight splitting preserves block bytes. Column permutations must also move
 whole quantization blocks; otherwise existing non-permuted execution is retained.
-SG shuffle is lossless repacking. With the source defaults, large prefill batches use
-F16 transcode plus GEMM rather than native block computation; preserving raw input does
-not mean every inference stage computes directly from GGUF blocks. The default prefill
+SG shuffle is lossless repacking. For prefill, eligible shuffled FC nodes use OpenCL
+GEMM; other nodes can use F16 transcode plus oneDNN where available. The default prefill
 threshold is 1 flattened activation row. Model accuracy requires independent validation.
 
-For eligible shuffled FC nodes with `OV_GPU_GGUF_PREFILL_GEMM=ocl`,
+For eligible shuffled FC nodes,
 `OV_GPU_GGUF_PREFILL_THRESHOLD` controls the GEMV-to-GEMM boundary (default 1).
 On Xe3 or newer, `OV_GPU_GGUF_SMALL_M_THRESHOLD` independently controls the upper
 row limit for the 32-by-32 small-M OCL GEMM tile (default 64). Rows at or below
@@ -296,8 +244,8 @@ NumPy broadcasting; parameter bias remains a runtime input. Empty optional input
 exactly zero Constants need no Add. Constant channel-wise Adds must not be folded into
 the GGUF primitive's unread bias slot. They can execute as supported eltwise post-ops
 or remain separate, with the existing shape and implementation guards unchanged.
-This does not add native bias support to private GPU FC primitives or guarantee CM
-bias fusion. Six-format F16/F32 GPU regressions cover nonuniform constant/parameter
+This does not add native bias support to private GPU FC primitives or guarantee
+bias fusion. F16/F32 GPU regressions cover nonuniform constant/parameter
 bias, constant Add, static/dynamic shapes and same-shape fresh input buffers. Rank-4
 bias execution is also checked with leading batch dimensions of 1 and 2, both alone
 and before Add/Multiply followed by ReLU. The reference preserves the FC, bias and

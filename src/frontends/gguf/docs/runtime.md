@@ -313,15 +313,8 @@ default-zero-point schedules,
 other devices/versions, LLMPipeline or general internal-op IR support. The opt-in is inactive by
 default and does not change the separate failing multi-request cache diagnostic below.
 
-A strict-long replay on the same build also passes with a 60-token prefill and 12 single-token
-decode steps. Fresh save/load processes match all 13 full-vocabulary logits rows bitwise and
-retain the original CPU gates (13/13 top-1 matches, NMSE 0.000732 to 0.005171, not CPU bitwise
-equality). Actual runtime records in each process show 229 CM FCs and four SG FCs in prefill;
-all 233 FCs use SG in every decode step. This extends only the strict single-request IR scope
-above, with explicit GatedDeltaNet registration, unchanged routing thresholds and no compiled cache.
-
 GPU GGUF implementations serialize their execution-selection state with the compiled kernels:
-OCL shuffle flags, prefill threshold and F16/DQ selection, and CM weight format and threshold.
+OCL shuffle flags, prefill threshold and F16/DQ selection.
 Import restores these values rather than using the import process's environment defaults;
 temporary transcode and activation scratch buffers remain lazily allocated. This fixes missing
 derived state also missing in the fixed source, without changing kernels or default routing.
@@ -329,8 +322,8 @@ No compatibility with blobs exported before this state was serialized is asserte
 
 File regressions export and import eleven raw FC formats through a fresh Core after external IR
 read-back, checking dynamic rows, new input buffers, original numerical limits and executed stages.
-The six applicable formats also exercise actual CM after import. A Q4_0 regression separately
-checks same-process, fresh-Core cache misses/hits for static and dynamic raw/SG graphs, payload-tail
+A Q8_0 regression separately checks same-process, fresh-Core cache misses/hits for static and
+dynamic raw/SG graphs, payload-tail
 invalidation, and two independent asynchronous requests. These are full compiled blobs, not
 weightless or encrypted caches.
 
@@ -339,14 +332,13 @@ and return to the original weights using a caller-owned test cache and stable gr
 They cover F32 static M2 and dynamic M1/2 raw/SG graphs, assert actual cache-hit status and executed
 stages, and keep the original numerical limits. Hit phases leave compiled blobs unchanged; changed
 weights add distinct entries without replacing the original blobs. This acceptance is limited to
-the tested device, build and configuration; these raw/SG replays alone do not establish CM support.
+the tested device, build and configuration.
 
-Additional Q4_0 replays share identical weights and one cache directory per raw, SG or CM-enabled
+Additional Q8_0 tests share identical weights and one cache directory per raw or SG
 configuration across plain, nonzero bias, ReLU, Swish, Add+ReLU and Multiply+ReLU graphs. They check
 first misses, repeated and fresh-process hits, changed payload tails and restoration of the original
 weights. Dynamic M1/33 execution with new buffers and two independent asynchronous requests retains
-the original numerical limits and checks actual fused operations and stages. Eligible CM graphs
-execute CM at M33 and SG at M1; channel-broadcast bias uses the existing safe SG fallback, not CM.
+the original numerical limits and checks actual fused operations and stages.
 
 These stateless graphs also exercise cancel calls followed by wait, restart of the same request
 with different activation data in new buffers, dynamic shape changes, and request destruction and
@@ -355,15 +347,15 @@ warm cache replays record cancelled and normally completed outcomes separately: 
 completed every submitted task, so this validates recovery after a cancel call, not device-task
 interruption or the Cancelled-exception branch.
 
-A separate stateful Q4_0 variant adds a fixed-size feedback state to the FC input and updates it
+A separate stateful Q8_0 variant adds a fixed-size feedback state to the FC input and updates it
 with the mean activation over dynamic rows. Cold and fresh-process warm cache replays check two
 independent request histories, resetting one request without resetting the other, resetting an
 individual VariableState, and recreating a request with fresh initial state. Both FC outputs and
-state tensors use independent analytical references, with actual raw/SG and eligible CM execution
+state tensors use independent analytical references, with actual raw/SG execution
 checks. The stateful variant does not cancel requests; it does not establish cancellation rollback
 or complete-model KV/recurrent-state semantics.
 
-The seven Q4_0 graph variants also run with explicitly requested one- and two-stream compiled
+The seven Q8_0 graph variants also run with explicitly requested one- and two-stream compiled
 models, querying the returned stream configuration after each cold compilation or cache import.
 They retain both requests' independent output/state checks, reset/recreation and actual execution
 checks, with distinct cache directories for each stream configuration. This establishes isolation
@@ -396,7 +388,7 @@ cross-version or weightless/encrypted compatibility.
 The same opt-in cache sequence also covers the five FC-only formats Q3_K, IQ2_XS,
 IQ2_S, IQ3_XXS and IQ3_S with one stream and one request. It checks F32/F16 inference,
 native raw/default transcode routes and independent FC references across payload changes.
-It does not enable Gather, SG/CM kernels or additional streams for these formats, and
+It does not enable Gather, SG kernels or additional streams for these formats, and
 does not extend the full-checkpoint, source-transformation or cache-compatibility claims.
 
 The existing real-checkpoint architecture-accuracy test can opt into a separate compiled-cache
