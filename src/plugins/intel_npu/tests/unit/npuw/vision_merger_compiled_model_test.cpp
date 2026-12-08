@@ -12,12 +12,14 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "compiled_model.hpp"
+#include "intel_npu/config/npuw.hpp"
 #include "intel_npu/npuw_private_properties.hpp"
 #include "llm_test_helpers.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -196,6 +198,30 @@ protected:
     std::shared_ptr<ov::ISyncInferRequest> m_request;
     ov::element::Type m_mask_type = ov::element::f32;
 
+    // The padded hidden rows and query rows are zero, the valid query rows see -inf on the padded keys.
+    void expect_padded_inputs(std::size_t len, float mask_value) const {
+        ASSERT_EQ(m_seen->hidden.size(), kMaxLen * kHidden);
+        for (std::size_t i = 0; i < m_seen->hidden.size(); ++i) {
+            EXPECT_EQ(m_seen->hidden[i], i < len * kHidden ? static_cast<float>(i + 1) : 0.0f)
+                << "hidden_states[" << i << "]";
+        }
+
+        ASSERT_EQ(m_seen->mask.size(), kMaxLen * kMaxLen);
+        for (std::size_t row = 0; row < kMaxLen; ++row) {
+            for (std::size_t col = 0; col < kMaxLen; ++col) {
+                const float value = m_seen->mask[row * kMaxLen + col];
+                if (row >= len) {
+                    EXPECT_EQ(value, 0.0f) << "padded query row " << row << ", col " << col;
+                } else if (col >= len) {
+                    EXPECT_TRUE(std::isinf(value) && value < 0.0f)
+                        << "valid query row " << row << ", padded key " << col;
+                } else {
+                    EXPECT_EQ(value, mask_value) << "valid query row " << row << ", valid key " << col;
+                }
+            }
+        }
+    }
+
     // Every valid query row must see -inf on the padded keys and the unchanged value on the valid ones.
     void expect_padded_keys_hidden(std::size_t len, float mask_value) const {
         ASSERT_EQ(m_seen->mask.size(), kMaxLen * kMaxLen);
@@ -230,26 +256,17 @@ TEST_F(VisionMergerTest, PadsInputsAndHidesPaddedKeys) {
     constexpr std::size_t len = 4;
     set_inputs(len, len, 0.5f);
     m_request->infer();
+    expect_padded_inputs(len, 0.5f);
+}
 
-    ASSERT_EQ(m_seen->hidden.size(), kMaxLen * kHidden);
-    for (std::size_t i = 0; i < m_seen->hidden.size(); ++i) {
-        EXPECT_EQ(m_seen->hidden[i], i < len * kHidden ? static_cast<float>(i + 1) : 0.0f)
-            << "hidden_states[" << i << "]";
-    }
+TEST_F(VisionMergerTest, ClearsTheRowsLeftByALongerPreviousInput) {
+    set_inputs(kMaxLen, kMaxLen, 0.5f);
+    m_request->infer();
 
-    ASSERT_EQ(m_seen->mask.size(), kMaxLen * kMaxLen);
-    for (std::size_t row = 0; row < kMaxLen; ++row) {
-        for (std::size_t col = 0; col < kMaxLen; ++col) {
-            const float value = m_seen->mask[row * kMaxLen + col];
-            if (row >= len) {
-                EXPECT_EQ(value, 0.0f) << "padded query row " << row << ", col " << col;
-            } else if (col >= len) {
-                EXPECT_TRUE(std::isinf(value) && value < 0.0f) << "valid query row " << row << ", padded key " << col;
-            } else {
-                EXPECT_EQ(value, 0.5f) << "valid query row " << row << ", valid key " << col;
-            }
-        }
-    }
+    constexpr std::size_t len = 4;
+    set_inputs(len, len, 0.5f);
+    m_request->infer();
+    expect_padded_inputs(len, 0.5f);
 }
 
 TEST_F(VisionMergerTest, ReturnsOnlyTheValidRowsOfTheOutputs) {
@@ -312,6 +329,29 @@ TEST(VisionMergerCtorTest, ThrowsOnModelWithoutDynamicInputs) {
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::VisionMergerCompiledModel(make_model(false), plugin, {}),
                                   ov::Exception,
                                   "no dynamic input dimension");
+}
+
+TEST(VisionMergerCtorTest, ThrowsWhenTheSdpaMaskHasAnUnsupportedLayout) {
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, kHidden});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
+    mask->output(0).set_names({"mask4d"});
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, q, q, mask, false);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                             ov::ParameterVector{q, mask});
+    const auto plugin = std::make_shared<NullPlugin>();
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::VisionMergerCompiledModel(model, plugin, {}),
+                                  ov::Exception,
+                                  "only a [1, N, N] mask can have its padded keys hidden");
+}
+
+TEST(VisionMergerOptionsTest, TheSelectorAndTheLengthAreCacheKeys) {
+    std::set<std::string> keys;
+    ::intel_npu::for_each_cached_npuw_option([&](auto tag) {
+        using Opt = typename decltype(tag)::type;
+        keys.insert(std::string{Opt::key()});
+    });
+    EXPECT_TRUE(keys.count(ov::intel_npu::npuw::vision_merger::enabled.name()));
+    EXPECT_TRUE(keys.count(ov::intel_npu::npuw::vision_merger::max_len.name()));
 }
 
 }  // namespace

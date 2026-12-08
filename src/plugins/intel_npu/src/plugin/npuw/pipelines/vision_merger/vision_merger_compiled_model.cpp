@@ -125,6 +125,49 @@ void fill_neg_inf(const ov::SoPtr<ov::ITensor>& view, const T& neg_inf) {
     }
 }
 
+void zero_view(const ov::SoPtr<ov::ITensor>& view) {
+    const auto& shape = view->get_shape();
+    const auto& strides = view->get_strides();
+    const auto elem_size = view->get_element_type().size();
+    OPENVINO_ASSERT(view->get_element_type().bitwidth() >= 8, "NPUW_VISION_MERGER: sub-byte inputs are not supported");
+    if (shape.empty() || ov::shape_size(shape) == 0) {
+        return;
+    }
+    const bool contiguous_rows = strides.back() == elem_size;
+    const auto rows = ov::shape_size(shape) / shape.back();
+    auto* base = static_cast<uint8_t*>(view->data());
+    std::vector<std::size_t> index(shape.size() - 1, 0);
+    for (std::size_t row = 0; row < rows; ++row) {
+        std::size_t offset = 0;
+        for (std::size_t d = 0; d + 1 < shape.size(); ++d) {
+            offset += index[d] * strides[d];
+        }
+        if (contiguous_rows) {
+            std::memset(base + offset, 0, shape.back() * elem_size);
+        } else {
+            for (std::size_t c = 0; c < shape.back(); ++c) {
+                std::memset(base + offset + c * strides.back(), 0, elem_size);
+            }
+        }
+        for (std::size_t d = shape.size() - 1; d-- > 0;) {
+            if (++index[d] < shape[d]) {
+                break;
+            }
+            index[d] = 0;
+        }
+    }
+}
+
+// Zeroes what lies past the first `valid_len` elements of each of `dims`; the caller overwrites the rest.
+void zero_padding(const ov::SoPtr<ov::ITensor>& tensor, const std::vector<std::size_t>& dims, std::size_t valid_len) {
+    for (const auto d : dims) {
+        const auto len = tensor->get_shape()[d];
+        if (valid_len < len) {
+            zero_view(ov::npuw::util::view(tensor, d, valid_len, len - valid_len));
+        }
+    }
+}
+
 void block_padded_keys(const ov::SoPtr<ov::ITensor>& mask, std::size_t valid_len) {
     const auto& shape = mask->get_shape();
     if (valid_len >= shape[2]) {
@@ -169,8 +212,14 @@ std::vector<bool> ov::npuw::find_attention_mask_inputs(const std::shared_ptr<con
 void ov::npuw::VisionMergerCompiledModel::find_attention_masks(const std::shared_ptr<ov::Model>& model) {
     const auto structural = find_attention_mask_inputs(model);
     for (std::size_t i = 0; i < structural.size(); ++i) {
-        m_in_is_mask.push_back(structural[i] && model->input(i).get_partial_shape().size() == 3 &&
-                               m_in_dyn_dims[i] == std::vector<std::size_t>{1, 2});
+        const bool square =
+            model->input(i).get_partial_shape().size() == 3 && m_in_dyn_dims[i] == std::vector<std::size_t>{1, 2};
+        OPENVINO_ASSERT(!structural[i] || m_in_dyn_dims[i].empty() || square,
+                        "NPUW_VISION_MERGER: input '",
+                        port_name(model->input(i)),
+                        "' feeds the attention mask of a ScaledDotProductAttention, but only a [1, N, N] mask can "
+                        "have its padded keys hidden");
+        m_in_is_mask.push_back(structural[i] && square);
     }
 }
 
@@ -326,7 +375,8 @@ std::size_t ov::npuw::VisionMergerInferRequest::valid_len() const {
                             dim_len,
                             " where ",
                             *len,
-                            " is expected");
+                            " is expected. Every dynamic dimension must have the same length, models with a "
+                            "differently sized dynamic input (e.g. the Qwen2.5-VL window_index) are not supported");
             len = dim_len;
         }
     }
@@ -357,9 +407,11 @@ void ov::npuw::VisionMergerInferRequest::infer() {
                 continue;
             }
             auto dst = m_inner->get_tensor(inner_in_ports[i]);
-            ov::npuw::util::fill_tensor_bytes(dst, 0);
+            const bool is_mask = m_model->is_attention_mask(i);
+            // The padded key columns of a mask are set to -inf below, so only its padded query rows need zeroing.
+            zero_padding(dst, is_mask ? std::vector<std::size_t>{dims.front()} : dims, len);
             copy_rows(src, prefix_view(dst, dims, src->get_shape()));
-            if (m_model->is_attention_mask(i)) {
+            if (is_mask) {
                 block_padded_keys(dst, len);
             }
         }

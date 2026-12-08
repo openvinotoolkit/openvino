@@ -23,6 +23,7 @@ std::vector<bool> find_attention_mask_inputs(const std::shared_ptr<const ov::Mod
 // compiled model. Every dynamic input dimension is pinned to NPUW_VISION_MERGER_MAX_LEN, the public
 // ports keep the model's dynamic shapes. A request pads the inputs up to the pinned length, hides
 // the padding from the attention mask, and returns only the valid rows of the outputs.
+// All dynamic input dimensions must share one length. The compiled model cannot be exported, so it is not cached.
 class VisionMergerCompiledModel final : public ov::npuw::ICompiledModel {
 public:
     // Pins the dynamic dimensions of `model` and compiles the result with the regular NPUW dispatch.
