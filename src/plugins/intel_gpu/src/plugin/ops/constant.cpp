@@ -200,7 +200,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         // Weights streamed from a file are written there at the end of the build, so until then they only
         // reference the model data; weight_streaming::pack() gives the remaining ones real memory.
         const bool reference_model_data =
-            keep_on_host && same_type && !partial_upload.enabled && constLayout.bytes_count() > 0 && !p.get_config().get_weights_streaming_ssd_dir().empty();
+            keep_on_host && plan->streamed_module_constant(*op) && same_type && !partial_upload.enabled && constLayout.bytes_count() > 0 && !p.get_config().get_weights_streaming_ssd_dir().empty();
 
         if (reference_model_data) {
             mem = std::make_shared<constant_view>(constLayout, op);

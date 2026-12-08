@@ -25,6 +25,8 @@ public:
     static std::shared_ptr<WeightStreamingPlan> create(const ov::Model& model, const ExecutionConfig& config, cldnn::engine& engine);
 
     bool keep_on_host(const ov::op::v0::Constant& constant) const;
+    // Constants of streamed modules only; host-model and gather tables stay in host memory for good.
+    bool streamed_module_constant(const ov::op::v0::Constant& constant) const;
 
     const std::set<std::string>& streamed_modules() const {
         return m_streamed_modules;
@@ -37,6 +39,8 @@ public:
 
 private:
     WeightStreamingPlan() = default;
+
+    bool host_resident(const ov::op::v0::Constant& constant) const;
 
     bool m_host_gather = false;
     bool m_host_model = false;

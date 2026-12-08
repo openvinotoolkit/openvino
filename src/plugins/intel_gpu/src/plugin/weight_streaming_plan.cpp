@@ -148,7 +148,19 @@ std::shared_ptr<WeightStreamingPlan> WeightStreamingPlan::create(const ov::Model
     return plan;
 }
 
+bool WeightStreamingPlan::streamed_module_constant(const ov::op::v0::Constant& constant) const {
+    if (m_streamed_modules.empty() || host_resident(constant)) {
+        return false;
+    }
+    const auto key = owner_module(constant);
+    return !key.empty() && m_streamed_modules.count(key) != 0;
+}
+
 bool WeightStreamingPlan::keep_on_host(const ov::op::v0::Constant& constant) const {
+    return host_resident(constant) || streamed_module_constant(constant);
+}
+
+bool WeightStreamingPlan::host_resident(const ov::op::v0::Constant& constant) const {
     const size_t bytes = constant.get_byte_size();
     if (m_host_model && bytes >= cldnn::weight_streaming::min_host_model_constant_bytes) {
         return true;
@@ -162,10 +174,6 @@ bool WeightStreamingPlan::keep_on_host(const ov::op::v0::Constant& constant) con
             })) {
             return true;
         }
-    }
-    if (!m_streamed_modules.empty()) {
-        const auto key = owner_module(constant);
-        return !key.empty() && m_streamed_modules.count(key) != 0;
     }
     return false;
 }
