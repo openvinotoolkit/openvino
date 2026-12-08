@@ -93,6 +93,7 @@ private:
     struct DeviceBank {
         std::unordered_map<int64_t, StoredTensor> storage;
         std::unordered_multimap<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
+        std::unordered_multimap<std::size_t, int64_t> embedded_tensors;
         std::vector<LazyTensor> duplicates;
         // The source buffer may be gone or its address reused, so a hit is only trusted after comparing the bytes
         BufferOwners aliases;

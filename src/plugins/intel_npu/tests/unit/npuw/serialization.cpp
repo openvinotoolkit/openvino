@@ -1754,7 +1754,7 @@ TEST(SerializationTest, OVTypes_Tensor_legacy_weightless_bf16_requires_reexport)
 
 // The weightless-import mmap path in serialize_weightless() reads `byte_size` and `offset`
 // straight from the (untrusted) stream and then does
-//     std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
+//     std::memcpy(t.data(), ctx.weights->data() + offset, byte_size);
 // without checking either
 //   (a) offset + byte_size <= ctx.weights->size()   (source / mmap over-read), or
 //   (b) byte_size <= t.get_byte_size()               (destination heap over-write).
@@ -3168,6 +3168,73 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_preserves_original_ty
         EXPECT_EQ(actual.get_element_type(), source->get_element_type());
         EXPECT_EQ(actual.get_shape(), source->get_shape());
         EXPECT_EQ(std::memcmp(actual.data(), source->get_data_ptr(), source->get_byte_size()), 0);
+    }
+}
+
+TEST(SerializationTest, BankV1WeightlessPermutePreservesBf16AndRawF16Sources) {
+    using namespace ov::npuw::s11n;
+    const std::vector<ov::bfloat16> bf16_values{ov::bfloat16(1.0f),
+                                                ov::bfloat16(-2.0f),
+                                                ov::bfloat16(3.0f),
+                                                ov::bfloat16(4.0f)};
+    std::vector<uint8_t> bytes(bf16_values.size() * sizeof(ov::bfloat16));
+    std::memcpy(bytes.data(), bf16_values.data(), bytes.size());
+    const ScopedFile file = write_binary_file("permuted_bf16", bytes);
+    auto mapped = ov::load_mmap_object(file.path);
+    auto weights = std::make_shared<Weights>(mapped->data(), mapped->size(), mapped);
+    const BF16Cache bf16_offsets{{0, bytes.size()}};
+    WeightsContext file_ctx(weights, file.path.string(), {}, bf16_offsets);
+
+    auto converted = make_weightless_constant<ov::float16>(
+        ov::element::f16,
+        {1, 2, 2},
+        {ov::float16(1.0f), ov::float16(-2.0f), ov::float16(3.0f), ov::float16(4.0f)},
+        0);
+    converted->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(bytes.size(), 0, ov::element::bf16);
+    const auto raw = make_weightless_constant_from_bytes(ov::element::f16, {1, 2, 2}, bytes, 0);
+    WeightsContext::ConstsCache cache;
+    cache[{0, bytes.size()}] = {converted, raw};
+    WeightsContext model_ctx(nullptr, "", cache, bf16_offsets);
+    ov::npuw::weights::Bank current(nullptr, "", "permuted-current");
+    ov::npuw::weights::Bank legacy(nullptr, "", "permuted-legacy", nullptr, 0);
+
+    for (const auto& source : {converted, raw}) {
+        auto original = ov::npuw::weights::LazyTensor(source).permute({0, 2, 1});
+        EXPECT_THROW(legacy.prepare_tensor(original, "NPU").validate_weightless_serialization(bf16_offsets),
+                     ov::Exception);
+        for (const auto& device : {"NPU", "CPU"}) {
+            auto prepared = current.prepare_tensor(original, device);
+            ASSERT_NO_THROW(prepared.validate_weightless_serialization(bf16_offsets));
+            EXPECT_EQ(prepared.get_hash(), original.get_hash());
+            EXPECT_EQ(prepared, original);
+            EXPECT_THROW(legacy.prepare_tensor(original, "NPU").validate_weightless_serialization(bf16_offsets),
+                         ov::Exception);
+            for (const auto* ctx : {&file_ctx, &model_ctx}) {
+                std::stringstream serialized;
+                write(serialized, prepared);
+                ov::npuw::weights::LazyTensor restored;
+                read(serialized, restored);
+                ASSERT_NO_THROW(restored.read_weight(*ctx));
+                expect_tensors_equal(original.eval(), restored.eval());
+
+                auto desc = ov::npuw::CompiledModelDescTestAccessor::make();
+                auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc).get();
+                closure.closure.resize(1);
+                closure.closure_uid = {0};
+                closure.is_remote = {true};
+                desc.lazy_closure = {prepared};
+                WeightsContext output(true, {}, bf16_offsets);
+                std::stringstream blob;
+                auto writer = Stream::writer(blob);
+                ASSERT_NO_THROW(desc.serialize(writer, output));
+                auto imported_desc = ov::npuw::CompiledModelDescTestAccessor::make();
+                auto reader = Stream::reader(blob);
+                ASSERT_NO_THROW(imported_desc.serialize(reader, *ctx));
+                ASSERT_EQ(imported_desc.lazy_closure.size(), 1u);
+                expect_tensors_equal(original.eval(), imported_desc.lazy_closure[0].eval());
+            }
+        }
     }
 }
 

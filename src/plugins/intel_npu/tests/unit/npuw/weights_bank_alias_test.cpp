@@ -15,6 +15,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "intel_npu/utils/stable_tensor_view.hpp"
@@ -371,6 +372,7 @@ TEST_F(WeightsBankAliasTest, RejectMalformedEmbeddedConstantsBeforeRegistration)
         {"dynamic type",
          {"dynamic", {4}, 0, 4, true, ov::Tensor(ov::element::u8, {4})},
          "embedded weight has unsupported element type"},
+        {"string type", {"string", {1}, 0, 0, true, ov::Tensor()}, "embedded weight has unsupported element type"},
         {"shape overflow",
          {"u8", {std::numeric_limits<std::size_t>::max(), 2}, 0, 0, true, ov::Tensor(ov::element::u8, {1})},
          "embedded weight byte size does not match its type and shape"},
@@ -400,13 +402,17 @@ TEST_F(WeightsBankAliasTest, EmbeddedPackedWeightReshapeRemainsShareable) {
     const EmbeddedConstPayload payload{"u4", {3}, 0, 2, true, weight};
     std::stringstream source_input(serialize_embedded_const(payload, false));
     std::stringstream reshape_input(serialize_embedded_const(payload, true));
+    std::stringstream duplicate_input(serialize_embedded_const(payload, true));
     LazyTensor source;
     LazyTensor reshaped;
+    LazyTensor duplicate;
     ASSERT_NO_THROW(ov::npuw::s11n::read(source_input, source));
     ASSERT_NO_THROW(ov::npuw::s11n::read(reshape_input, reshaped));
+    ASSERT_NO_THROW(ov::npuw::s11n::read(duplicate_input, duplicate));
 
     const auto source_uid = m_bank->registerLT(source, "NPU");
     const auto reshape_uid = m_bank->registerLT(reshaped, "NPU");
+    EXPECT_EQ(m_bank->registerLT(duplicate, "NPU"), reshape_uid);
     m_bank->evaluate_and_allocate();
 
     EXPECT_EQ(m_context->host_allocations(), 1u);
@@ -470,6 +476,35 @@ TEST_F(WeightsBankAliasTest, ReshapedViewsShareOneAllocation) {
         std::dynamic_pointer_cast<intel_npu::StableTensorView>(ov::get_tensor_impl(view_tensor)._ptr);
     ASSERT_TRUE(view_impl);
     EXPECT_EQ(view_impl->owner()->data(), base_tensor.data());
+}
+
+TEST_F(WeightsBankAliasTest, RankOneOwnerHasOneUidAndLaterReshapeSharesIt) {
+    for (const bool with_offset : {false, true}) {
+        SCOPED_TRACE(with_offset ? "with offset" : "without offset");
+        auto context = std::make_shared<ov::weight_sharing::Context>();
+        Bank bank(m_core, "", "rank-one-owner", context);
+        const auto base = make_u8_const({32});
+        if (with_offset) {
+            base->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                ov::WeightlessCacheAttribute(32, 0, ov::element::u8);
+        }
+        const auto initial_allocations = m_context->host_allocations();
+        const auto first_tensor = bank.prepare_tensor(LazyTensor(base), "NPU");
+        ASSERT_EQ(first_tensor.get_transformations().size(), 1u);
+        const auto first = bank.registerLT(first_tensor, "NPU");
+        bank.evaluate_and_allocate();
+        EXPECT_EQ(m_context->host_allocations(), initial_allocations + 1);
+        EXPECT_EQ(context->m_runtime_sources.size(), 1u);
+
+        auto reshaped = reshape_const(base, {4, 8});
+        reshaped->get_rt_info() = base->get_rt_info();
+        const auto second = bank.registerLT(bank.prepare_tensor(LazyTensor(reshaped), "NPU"), "NPU");
+        bank.evaluate_and_allocate();
+        EXPECT_EQ(m_context->host_allocations(), initial_allocations + 1);
+        EXPECT_EQ(context->m_runtime_sources.size(), 2u);
+        EXPECT_EQ(bank.get(first, "NPU").data(), bank.get(second, "NPU").data());
+        EXPECT_EQ(bank.get(second, "NPU").get_shape(), (ov::Shape{4, 8}));
+    }
 }
 
 TEST_F(WeightsBankAliasTest, NpuOnlyReshapedViewsUseOneNonCoherentAllocation) {
@@ -795,7 +830,7 @@ TEST_F(WeightsBankAliasTest, WeightlessReshapesShareAfterSerialization) {
 
 TEST_F(WeightsBankAliasTest, WeightlessCacheSupportsDifferentTypesAtOneOffset) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(32);
-    std::memset(buffer->get_ptr(), 42, 32);
+    std::memset(buffer->data(), 42, 32);
     const auto u8 = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{32}, buffer);
     const auto i8 = std::make_shared<ov::op::v0::Constant>(ov::element::i8, ov::Shape{4, 8}, buffer);
     for (const auto& constant : {u8, i8}) {
@@ -828,7 +863,7 @@ TEST_F(WeightsBankAliasTest, WeightlessCacheSupportsDifferentTypesAtOneOffset) {
 
 TEST_F(WeightsBankAliasTest, WeightlessModelCachePreservesOriginalInterpretationsAtOneOffset) {
     auto storage = std::make_shared<ov::AlignedBuffer>(2);
-    auto* bytes = storage->get_ptr<uint8_t>();
+    auto* bytes = reinterpret_cast<uint8_t*>(storage->data());
     bytes[0] = 0x80;
     bytes[1] = 0x3f;
     const auto bf16 = std::make_shared<ov::op::v0::Constant>(ov::element::bf16, ov::Shape{1}, storage);
@@ -891,6 +926,33 @@ TEST_F(WeightsBankAliasTest, WeightlessModelCachePreservesOriginalInterpretation
     EXPECT_THROW(legacy_restored.read_weight(legacy_ctx), ov::Exception);
 }
 
+TEST_F(WeightsBankAliasTest, BankV1AllocatesWeightlessPermutedBf16Source) {
+    const std::vector<ov::float16> values{ov::float16(1.0f), ov::float16(-2.0f), ov::float16(3.0f), ov::float16(4.0f)};
+    const auto source = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1, 2, 2}, values);
+    source->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(source->get_byte_size(), 0, ov::element::bf16);
+    auto original = LazyTensor(source).permute({0, 2, 1});
+    const auto expected = original.eval();
+    auto prepared = m_bank->prepare_tensor(original, "NPU");
+    const ov::npuw::s11n::BF16Cache bf16_offsets{{0, source->get_byte_size()}};
+    ASSERT_NO_THROW(prepared.validate_weightless_serialization(bf16_offsets));
+    std::stringstream serialized;
+    ov::npuw::s11n::write(serialized, prepared);
+    LazyTensor restored;
+    ov::npuw::s11n::read(serialized, restored);
+    ov::npuw::s11n::WeightsContext::ConstsCache cache;
+    cache[{0, source->get_byte_size()}] = {source};
+    const ov::npuw::s11n::WeightsContext ctx(nullptr, "", cache, bf16_offsets);
+    restored.read_weight(ctx);
+    const auto uid = m_bank->registerLT(restored, "NPU");
+    m_bank->evaluate_and_allocate();
+    const auto actual = m_bank->get(uid, "NPU");
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(actual.get_shape(), expected.get_shape());
+    EXPECT_EQ(actual.get_element_type(), expected.get_element_type());
+    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), expected.get_byte_size()), 0);
+}
+
 TEST_F(WeightsBankAliasTest, ImportedReshapeRejectsReusedSourceIdentityWithDifferentData) {
     const auto base = make_u8_const(ov::Shape{4, 8});
     auto first = LazyTensor(base).canonicalize_constant_shape();
@@ -937,6 +999,82 @@ TEST_F(WeightsBankAliasTest, EmbeddedSourceCanBeSerializedForMultipleReshapes) {
     EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second_uid, "NPU").data())[0], 1);
 }
 
+TEST_F(WeightsBankAliasTest, EmbeddedFingerprintsIndexDistinctWeightsAndFindDuplicates) {
+    constexpr std::size_t count = 64;
+    constexpr std::size_t size = 8192;
+    std::unordered_set<std::size_t> fingerprints;
+    std::vector<int64_t> uids;
+    std::string duplicate;
+    for (std::size_t i = 0; i < count; ++i) {
+        ov::Tensor weight(ov::element::u8, {size});
+        auto* data = static_cast<uint8_t*>(weight.data());
+        std::memset(data, 0x5a, size);
+        data[size - 1] = static_cast<uint8_t>(i);
+        const EmbeddedConstPayload payload{"u8", {size}, 0, size, true, weight};
+        const auto serialized = serialize_embedded_const(payload, false);
+        if (i == 7) {
+            duplicate = serialized;
+        }
+        std::stringstream stream(serialized);
+        LazyTensor restored;
+        ov::npuw::s11n::read(stream, restored);
+        const auto fingerprint = restored.embedded_fingerprint();
+        ASSERT_TRUE(fingerprint);
+        fingerprints.insert(*fingerprint);
+        uids.push_back(m_bank->registerLT(restored, "NPU"));
+    }
+    EXPECT_EQ(fingerprints.size(), count);
+    std::stringstream duplicate_stream(duplicate);
+    LazyTensor duplicate_tensor;
+    ov::npuw::s11n::read(duplicate_stream, duplicate_tensor);
+    EXPECT_EQ(m_bank->registerLT(duplicate_tensor, "NPU"), uids[7]);
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto tensor = m_bank->get(uids[i], "NPU");
+        EXPECT_EQ(static_cast<const uint8_t*>(tensor.data())[size - 1], static_cast<uint8_t>(i));
+    }
+}
+
+TEST_F(WeightsBankAliasTest, TransformedEmbeddedWeightsCompareTheirValues) {
+    auto make_restored = [](uint8_t value) {
+        ov::Tensor weight(ov::element::u8, {2, 2});
+        std::memset(weight.data(), value, weight.get_byte_size());
+        const EmbeddedConstPayload payload{"u8", {2, 2}, 0, 4, true, weight};
+        std::stringstream stream(serialize_embedded_const(payload, false));
+        LazyTensor restored;
+        ov::npuw::s11n::read(stream, restored);
+        return restored.subtract_128();
+    };
+    const auto first = m_bank->registerLT(make_restored(1), "NPU");
+    const auto second = m_bank->registerLT(make_restored(2), "NPU");
+    const auto duplicate = m_bank->registerLT(make_restored(1), "NPU");
+    EXPECT_NE(first, second);
+    EXPECT_EQ(first, duplicate);
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_EQ(static_cast<const int8_t*>(m_bank->get(first, "NPU").data())[0], -127);
+    EXPECT_EQ(static_cast<const int8_t*>(m_bank->get(second, "NPU").data())[0], -126);
+}
+
+TEST_F(WeightsBankAliasTest, TransformsSharingDetachedEmbeddedSourceRemainReusable) {
+    ov::Tensor weight(ov::element::u8, {4});
+    std::memset(weight.data(), 3, weight.get_byte_size());
+    const EmbeddedConstPayload payload{"u8", {4}, 0, 4, true, weight};
+    std::stringstream stream(serialize_embedded_const(payload, false));
+    LazyTensor source;
+    ov::npuw::s11n::read(stream, source);
+    auto first = source.subtract_128();
+    auto second = source.subtract_128();
+    const auto uid = m_bank->registerLT(first, "NPU");
+    m_bank->evaluate_and_allocate();
+    EXPECT_THROW(source.eval(), ov::Exception);
+    EXPECT_EQ(m_bank->registerLT(second, "NPU"), uid);
+    EXPECT_NO_THROW(m_bank->evaluate_and_allocate());
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+    EXPECT_EQ(static_cast<const int8_t*>(m_bank->get(uid, "NPU").data())[0], -125);
+}
+
 TEST_F(WeightsBankAliasTest, FullBankRoundTripPreservesReshapedViews) {
     const auto base = make_u8_const(ov::Shape{4, 8});
     const auto first_uid = m_bank->registerLT(LazyTensor(base).canonicalize_constant_shape(), "NPU");
@@ -976,8 +1114,8 @@ TEST_F(WeightsBankAliasTest, SharedContextRoundTripPreservesReshapedViews) {
         original.request_shared_weight_source_buffer(second_uid, ov::element::u8, {2, 16}, "NPU");
     ASSERT_TRUE(first_buffer);
     ASSERT_TRUE(second_buffer);
-    EXPECT_EQ(first_buffer->get_ptr(), original.get(first_uid, "NPU").data());
-    EXPECT_EQ(second_buffer->get_ptr(), first_buffer->get_ptr());
+    EXPECT_EQ(first_buffer->data(), original.get(first_uid, "NPU").data());
+    EXPECT_EQ(second_buffer->data(), first_buffer->data());
     EXPECT_EQ(original.get(second_uid, "NPU").get_shape(), (ov::Shape{2, 16}));
 
     std::stringstream serialized;
@@ -991,14 +1129,13 @@ TEST_F(WeightsBankAliasTest, SharedContextRoundTripPreservesReshapedViews) {
     EXPECT_EQ(restored.get(first_uid, "NPU").get_shape(), (ov::Shape{4, 8}));
     EXPECT_EQ(restored.get(second_uid, "NPU").get_shape(), (ov::Shape{2, 16}));
     EXPECT_EQ(restored_context->m_runtime_sources.size(), 3u);
-    const auto restored_first =
-        restored.request_shared_weight_source_buffer(first_uid, ov::element::u8, {4, 8}, "NPU");
+    const auto restored_first = restored.request_shared_weight_source_buffer(first_uid, ov::element::u8, {4, 8}, "NPU");
     const auto restored_second =
         restored.request_shared_weight_source_buffer(second_uid, ov::element::u8, {2, 16}, "NPU");
     ASSERT_TRUE(restored_first);
     ASSERT_TRUE(restored_second);
-    EXPECT_EQ(restored_first->get_ptr(), restored.get(first_uid, "NPU").data());
-    EXPECT_EQ(restored_second->get_ptr(), restored_first->get_ptr());
+    EXPECT_EQ(restored_first->data(), restored.get(first_uid, "NPU").data());
+    EXPECT_EQ(restored_second->data(), restored_first->data());
     const auto expected = make_bytes(ov::Shape{4, 8});
     EXPECT_EQ(std::memcmp(restored.get(second_uid, "NPU").data(), expected.data(), expected.size()), 0);
 }
@@ -1143,12 +1280,11 @@ TEST_F(WeightsBankAliasTest, SeparateBuffersAreAllocatedSeparately) {
 
 TEST_F(WeightsBankAliasTest, SameAddressWithAnotherTypeOrSizeIsAllocatedSeparately) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(32);
-    std::memset(buffer->get_ptr(), 7, 32);
+    std::memset(buffer->data(), 7, 32);
     const auto u8_full = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{32}, buffer);
     const auto i8_full = std::make_shared<ov::op::v0::Constant>(ov::element::i8, ov::Shape{32}, buffer);
     // A Constant needs a buffer of its exact size: wrap the first half of the same memory
-    auto half =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->get_ptr<char>(), 16, buffer);
+    auto half = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data(), 16, buffer);
     const auto u8_half = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{16}, half);
     ASSERT_EQ(LazyTensor(u8_full).const_data_ptr(), LazyTensor(i8_full).const_data_ptr());
     ASSERT_EQ(LazyTensor(u8_full).const_data_ptr(), LazyTensor(u8_half).const_data_ptr());
@@ -1168,11 +1304,10 @@ TEST_F(WeightsBankAliasTest, SameAddressWithAnotherTypeOrSizeIsAllocatedSeparate
 
 TEST_F(WeightsBankAliasTest, SameAddressWithMultipleLayoutsSharesEachLayoutInOnePass) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(32);
-    std::memset(buffer->get_ptr(), 7, 32);
+    std::memset(buffer->data(), 7, 32);
     const auto u8_full = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{32}, buffer);
     const auto i8_full = std::make_shared<ov::op::v0::Constant>(ov::element::i8, ov::Shape{4, 8}, buffer);
-    auto half =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->get_ptr<char>(), 16, buffer);
+    auto half = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data(), 16, buffer);
     const auto u8_half = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{16}, half);
     const auto u8_uid = m_bank->registerLT(LazyTensor(u8_full), "NPU");
     const auto i8_uid = m_bank->registerLT(LazyTensor(i8_full), "NPU");
@@ -1193,11 +1328,10 @@ TEST_F(WeightsBankAliasTest, SameAddressWithMultipleLayoutsSharesEachLayoutInOne
 
 TEST_F(WeightsBankAliasTest, SameAddressWithMultipleLayoutsSharesEachLayoutAcrossPasses) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(32);
-    std::memset(buffer->get_ptr(), 7, 32);
+    std::memset(buffer->data(), 7, 32);
     const auto u8_full = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{32}, buffer);
     const auto i8_full = std::make_shared<ov::op::v0::Constant>(ov::element::i8, ov::Shape{4, 8}, buffer);
-    auto half =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->get_ptr<char>(), 16, buffer);
+    auto half = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data(), 16, buffer);
     const auto u8_half = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{16}, half);
     const auto u8_uid = m_bank->registerLT(LazyTensor(u8_full), "NPU");
     const auto i8_uid = m_bank->registerLT(LazyTensor(i8_full), "NPU");
@@ -1218,7 +1352,7 @@ TEST_F(WeightsBankAliasTest, SameAddressWithMultipleLayoutsSharesEachLayoutAcros
 
 TEST_F(WeightsBankAliasTest, PackedAndByteLayoutsShareOnlyWithinTheirOwnType) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(32);
-    std::memset(buffer->get_ptr(), 0x42, 32);
+    std::memset(buffer->data(), 0x42, 32);
     const auto u8 = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{32}, buffer);
     const auto u4 = std::make_shared<ov::op::v0::Constant>(ov::element::u4, ov::Shape{64}, buffer);
     const auto u8_uid = m_bank->registerLT(LazyTensor(u8), "NPU");
@@ -1236,7 +1370,7 @@ TEST_F(WeightsBankAliasTest, PackedAndByteLayoutsShareOnlyWithinTheirOwnType) {
 
 TEST_F(WeightsBankAliasTest, ReplacingStaleOwnerPreservesOtherLayouts) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(32);
-    std::memset(buffer->get_ptr(), 7, 32);
+    std::memset(buffer->data(), 7, 32);
     const auto u8 = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{32}, buffer);
     const auto i8 = std::make_shared<ov::op::v0::Constant>(ov::element::i8, ov::Shape{32}, buffer);
     const auto old_u8 = m_bank->registerLT(LazyTensor(u8), "NPU");
@@ -1244,7 +1378,7 @@ TEST_F(WeightsBankAliasTest, ReplacingStaleOwnerPreservesOtherLayouts) {
     m_bank->evaluate_and_allocate();
     ASSERT_EQ(m_context->host_allocations(), 2u);
 
-    std::memset(buffer->get_ptr(), 42, 32);
+    std::memset(buffer->data(), 42, 32);
     const auto new_i8 = m_bank->registerLT(LazyTensor(reshape_const(i8, ov::Shape{4, 8})), "NPU");
     m_bank->evaluate_and_allocate();
     ASSERT_EQ(m_context->host_allocations(), 3u);

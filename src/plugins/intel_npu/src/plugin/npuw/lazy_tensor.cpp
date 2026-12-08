@@ -4,9 +4,11 @@
 
 #include "lazy_tensor.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <variant>
@@ -57,7 +59,9 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
 }
 
 std::size_t Const::hash() const {
-    std::size_t seed = m_canonical_offset ? std::hash<std::size_t>()(m_offset) : std::hash<const void*>()(m_cached_ptr);
+    std::size_t seed = m_embedded_fingerprint ? *m_embedded_fingerprint
+                                              : (m_canonical_offset ? std::hash<std::size_t>()(m_offset)
+                                                                    : std::hash<const void*>()(m_cached_ptr));
     seed += 0x9e3779b9;
     if (m_canonical_offset) {
         seed ^= std::hash<std::size_t>()(m_byte_size) + 0x9e3779b9;
@@ -73,6 +77,10 @@ bool Const::operator==(const Const& other) const {
     if (m_cached_type != other.m_cached_type || m_cached_shape != other.m_cached_shape ||
         m_canonical_offset != other.m_canonical_offset) {
         return false;
+    }
+    if (m_embedded_fingerprint || other.m_embedded_fingerprint) {
+        return m_embedded_fingerprint && other.m_embedded_fingerprint &&
+               *m_embedded_fingerprint == *other.m_embedded_fingerprint;
     }
     if (m_canonical_offset) {
         return m_offset == other.m_offset && m_byte_size == other.m_byte_size;
@@ -169,7 +177,8 @@ ov::Tensor Const::eval() const {
             std::make_shared<ov::npuw::s11n::Weights>(mapped_memory->data(), mapped_memory->size(), mapped_memory);
         auto lifetime =
             std::make_shared<MappedWeightLifetime>(weights, m_weights_path, m_handle_provider, m_offset, m_byte_size);
-        auto view = ov::make_tensor(m_cached_type, m_cached_shape, weights->get_ptr(m_offset));
+        auto* data = weights->data();
+        auto view = ov::make_tensor(m_cached_type, m_cached_shape, data ? data + m_offset : nullptr);
         return ov::make_tensor(ov::SoPtr<ov::ITensor>(view, lifetime));
     }
 
@@ -207,7 +216,7 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
             // Read original bf16 weight
             auto bf16_tensor = ov::Tensor(ov::element::bf16, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_byte_size() == m_byte_size);
-            std::memcpy(bf16_tensor.data(), ctx.weights->get_ptr(m_offset), m_byte_size);
+            std::memcpy(bf16_tensor.data(), ctx.weights->data() + m_offset, m_byte_size);
 
             m_read_from_bin = ov::Tensor(m_cached_type, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_size() == m_read_from_bin.get_size());
@@ -600,8 +609,11 @@ struct LazyTensorImpl {
     std::size_t get_hash() const;
     const void* const_data_ptr() const;
     ov::Tensor imported_const_for_comparison() const;
+    bool has_embedded_source() const;
+    bool has_same_sources(const LazyTensorImpl& other) const;
     LazyTensor reshape_source() const;
     LazyTensor canonicalize_constant_shape() const;
+    LazyTensor prepare_weight_source_types() const;
     void get_transformations(std::vector<LazyTensor::Transform>& vec) const;
 
     void detach();
@@ -689,7 +701,8 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
             // Multiple reshape closures can serialize the same source.
             stream & m_copied_if_not_in_model;
         } else {
-            OPENVINO_ASSERT(m_cached_type.is_static(), "[NPU] ORC embedded weight has unsupported element type");
+            OPENVINO_ASSERT(m_cached_type.is_static() && m_cached_type != ov::element::string,
+                            "[NPU] ORC embedded weight has unsupported element type");
             const auto expected_byte_size = ov::util::get_memory_size_safe(m_cached_type, m_cached_shape);
             OPENVINO_ASSERT(expected_byte_size && *expected_byte_size == m_byte_size,
                             "[NPU] ORC embedded weight byte size does not match its type and shape");
@@ -701,9 +714,13 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
                             "[NPU] ORC embedded weight shape does not match its metadata");
             OPENVINO_ASSERT(m_read_from_bin.get_byte_size() == m_byte_size,
                             "[NPU] ORC embedded weight byte size does not match its metadata");
+            const auto bytes = m_byte_size == 0
+                                   ? std::string_view{}
+                                   : std::string_view(static_cast<const char*>(m_read_from_bin.data()), m_byte_size);
+            m_embedded_fingerprint = std::hash<std::string_view>{}(bytes);
         }
     }
-    if (m_canonical_offset && (stream.input() || m_original_type.is_static())) {
+    if ((m_canonical_offset || m_record_original_type) && (stream.input() || m_original_type.is_static())) {
         std::string original_type;
         if (stream.output()) {
             OPENVINO_ASSERT(m_original_type.is_static(), "Canonical weight has no original element type");
@@ -713,7 +730,7 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
         if (stream.input()) {
             m_original_type = ov::element::Type(original_type);
             OPENVINO_ASSERT(m_has_offset && m_original_type.is_static(),
-                            "Malformed canonical weight original element type");
+                            "Malformed weight source original element type");
         }
     }
 }
@@ -787,6 +804,8 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
                 if constexpr (std::is_same_v<std::decay_t<decltype(op)>, ov::npuw::weights::op::Const>) {
                     if (op.m_canonical_offset && op.m_original_type.is_static()) {
                         version = op.kCanonicalVersion;
+                    } else if (op.m_record_original_type && op.m_original_type.is_static()) {
+                        version = op.kSourceTypeVersion;
                     }
                 }
                 auto section = ov::npuw::orc::make_payload_section(type_id, version, op);
@@ -803,13 +822,14 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
         m_transform.emplace<op::Concat>(ov::npuw::orc::load_versioned_payload<op::Concat>(section));
         break;
     case TransformType::CONST:
-        if (section.version == op::Const::kCanonicalVersion) {
-            OPENVINO_ASSERT(!section.is_container(), "Canonical Const section must be a leaf");
+        if (section.version == op::Const::kCanonicalVersion || section.version == op::Const::kSourceTypeVersion) {
+            OPENVINO_ASSERT(!section.is_container(), "Typed Const section must be a leaf");
             op::Const constant;
-            constant.m_canonical_offset = true;
+            constant.m_canonical_offset = section.version == op::Const::kCanonicalVersion;
+            constant.m_record_original_type = section.version == op::Const::kSourceTypeVersion;
             auto reader = ov::npuw::orc::Stream::memory_reader(section.payload.data(), section.payload.size());
             constant.serialize(reader);
-            OPENVINO_ASSERT(reader.remaining() == 0u, "Canonical Const payload has trailing bytes");
+            OPENVINO_ASSERT(reader.remaining() == 0u, "Typed Const payload has trailing bytes");
             m_transform.emplace<op::Const>(std::move(constant));
         } else {
             m_transform.emplace<op::Const>(ov::npuw::orc::load_versioned_payload<op::Const>(section));
@@ -836,6 +856,13 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
     default:
         OPENVINO_THROW("ORC LazyTensor: unknown op_type ", section.type, " — please upgrade NPUW");
         break;
+    }
+    if (has_embedded_source()) {
+        m_hash = std::visit(
+            [](const auto& op) {
+                return op.hash();
+            },
+            m_transform);
     }
 }
 
@@ -929,6 +956,55 @@ ov::Tensor LazyTensorImpl::imported_const_for_comparison() const {
     return c->eval();
 }
 
+bool LazyTensorImpl::has_embedded_source() const {
+    std::vector<LazyTensor::Transform> transformations;
+    get_transformations(transformations);
+    return std::any_of(transformations.begin(), transformations.end(), [](const auto& transform) {
+        const auto* constant = std::get_if<op::Const>(&transform);
+        return constant && constant->m_embedded_fingerprint.has_value();
+    });
+}
+
+bool LazyTensorImpl::has_same_sources(const LazyTensorImpl& other) const {
+    if (this == &other) {
+        return true;
+    }
+    auto same_child = [](const LazyTensor& left, const LazyTensor& right) {
+        if (left.m_impl == right.m_impl) {
+            return true;
+        }
+        return left.m_impl && right.m_impl && left.m_impl->has_same_sources(*right.m_impl);
+    };
+    return std::visit(
+        [&](const auto& op) {
+            using Op = std::decay_t<decltype(op)>;
+            const auto* rhs = std::get_if<Op>(&other.m_transform);
+            if (!rhs) {
+                return false;
+            }
+            if constexpr (std::is_same_v<Op, ov::npuw::weights::op::Const>) {
+                return false;
+            } else if constexpr (std::is_same_v<Op, ov::npuw::weights::op::Concat>) {
+                if (op.tensors.size() != rhs->tensors.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < op.tensors.size(); ++i) {
+                    if (!same_child(op.tensors[i], rhs->tensors[i])) {
+                        return false;
+                    }
+                }
+                return true;
+            } else if constexpr (std::is_same_v<Op, ov::npuw::weights::op::Unpack>) {
+                return same_child(op.w, rhs->w) && same_child(op.z, rhs->z) && same_child(op.s, rhs->s);
+            } else if constexpr (std::is_same_v<Op, ov::npuw::weights::op::Gather>) {
+                return same_child(op.w, rhs->w);
+            } else {
+                return same_child(op.tensor, rhs->tensor);
+            }
+        },
+        m_transform);
+}
+
 LazyTensor LazyTensorImpl::reshape_source() const {
     const auto* reshape = std::get_if<op::Reshape>(&m_transform);
     return reshape ? reshape->tensor : LazyTensor();
@@ -939,12 +1015,82 @@ LazyTensor LazyTensorImpl::canonicalize_constant_shape() const {
     if (c == nullptr || c->m_node == nullptr || c->m_cached_type == ov::element::string) {
         return LazyTensor();
     }
-    auto flattened = std::make_shared<ov::op::v0::Constant>(*c->m_node, ov::Shape{ov::shape_size(c->m_cached_shape)});
+    const ov::Shape flattened_shape{ov::shape_size(c->m_cached_shape)};
+    if (c->m_cached_shape == flattened_shape) {
+        if (!c->m_has_offset || c->m_canonical_offset) {
+            return LazyTensor();
+        }
+        LazyTensor source;
+        source.m_impl = std::make_shared<LazyTensorImpl>(*this);
+        source.mark_canonical_offset();
+        return source;
+    }
+    auto flattened = std::make_shared<ov::op::v0::Constant>(*c->m_node, flattened_shape);
     flattened->get_rt_info() = c->m_node->get_rt_info();
     LazyTensor source(flattened);
     const bool canonical = source.mark_canonical_offset();
     LazyTensor result;
     result.m_impl = std::make_shared<LazyTensorImpl>(op::Reshape(source, c->m_cached_shape, canonical));
+    return result;
+}
+
+LazyTensor LazyTensorImpl::prepare_weight_source_types() const {
+    auto prepared = std::make_shared<LazyTensorImpl>(*this);
+    auto prepare_child = [](LazyTensor& child) {
+        if (!child.m_impl) {
+            return false;
+        }
+        auto typed = child.m_impl->prepare_weight_source_types();
+        if (!typed) {
+            return false;
+        }
+        child = std::move(typed);
+        return true;
+    };
+    const bool changed = std::visit(overloaded{
+                                        [](op::Const& constant) {
+                                            if (!constant.m_has_offset || constant.m_cached_type != ov::element::f16 ||
+                                                !constant.m_original_type.is_static() || constant.m_canonical_offset ||
+                                                constant.m_record_original_type) {
+                                                return false;
+                                            }
+                                            constant.m_record_original_type = true;
+                                            return true;
+                                        },
+                                        [&prepare_child](op::Concat& op) {
+                                            bool result = false;
+                                            for (auto& tensor : op.tensors) {
+                                                result = prepare_child(tensor) || result;
+                                            }
+                                            return result;
+                                        },
+                                        [&prepare_child](op::Unpack& op) {
+                                            bool result = prepare_child(op.w);
+                                            result = prepare_child(op.z) || result;
+                                            return prepare_child(op.s) || result;
+                                        },
+                                        [&prepare_child](op::Permute& op) {
+                                            return prepare_child(op.tensor);
+                                        },
+                                        [&prepare_child](op::Convert& op) {
+                                            return prepare_child(op.tensor);
+                                        },
+                                        [&prepare_child](op::Subtract128& op) {
+                                            return prepare_child(op.tensor);
+                                        },
+                                        [&prepare_child](op::Reshape& op) {
+                                            return prepare_child(op.tensor);
+                                        },
+                                        [&prepare_child](op::Gather& op) {
+                                            return prepare_child(op.w);
+                                        },
+                                    },
+                                    prepared->m_transform);
+    if (!changed) {
+        return LazyTensor();
+    }
+    LazyTensor result;
+    result.m_impl = std::move(prepared);
     return result;
 }
 
@@ -1066,6 +1212,16 @@ LazyTensor LazyTensor::canonicalize_constant_shape() const {
     return *this;
 }
 
+LazyTensor LazyTensor::prepare_weight_source_types() const {
+    if (m_impl) {
+        const auto prepared = m_impl->prepare_weight_source_types();
+        if (prepared) {
+            return prepared;
+        }
+    }
+    return *this;
+}
+
 bool LazyTensor::operator==(const LazyTensor& other) const {
     if (!m_impl && !other.m_impl) {
         return true;
@@ -1117,9 +1273,40 @@ const void* LazyTensor::const_data_ptr() const {
     return m_impl->const_data_ptr();
 }
 
+std::optional<std::size_t> LazyTensor::embedded_fingerprint() const {
+    if (!m_impl) {
+        return std::nullopt;
+    }
+    const auto* constant = std::get_if<op::Const>(&m_impl->m_transform);
+    return constant ? constant->m_embedded_fingerprint : std::nullopt;
+}
+
 bool LazyTensor::is_duplicate_of(const LazyTensor& other, const ov::Tensor& allocated) const {
-    if (*this != other) {
+    const auto fingerprint = embedded_fingerprint();
+    const auto other_fingerprint = other.embedded_fingerprint();
+    if (fingerprint && other_fingerprint) {
+        const auto meta = eval_meta();
+        const auto other_meta = other.eval_meta();
+        if (*fingerprint != *other_fingerprint || meta.type != other_meta.type || meta.shape != other_meta.shape) {
+            return false;
+        }
+    } else if (*this != other) {
         return false;
+    }
+    if (m_impl && m_impl != other.m_impl && !std::holds_alternative<op::Const>(m_impl->m_transform) &&
+        m_impl->has_embedded_source()) {
+        if (m_impl->has_same_sources(*other.m_impl)) {
+            return true;
+        }
+        const auto current = eval();
+        const auto previous = allocated ? allocated : other.eval();
+        if (!current || !previous || current.get_element_type() != previous.get_element_type() ||
+            current.get_shape() != previous.get_shape() || current.get_byte_size() != previous.get_byte_size() ||
+            !current.is_continuous() || !previous.is_continuous()) {
+            return false;
+        }
+        return current.get_byte_size() == 0 ||
+               std::memcmp(current.data(), previous.data(), current.get_byte_size()) == 0;
     }
     const void* source = const_data_ptr();
     ov::Tensor imported;
@@ -1173,7 +1360,8 @@ void LazyTensor::validate_weightless_serialization(const ov::npuw::s11n::BF16Cac
         if (!constant || !constant->m_has_offset || constant->m_cached_type != ov::element::f16) {
             continue;
         }
-        const bool records_original_type = constant->m_canonical_offset && constant->m_original_type.is_static();
+        const bool records_original_type =
+            (constant->m_canonical_offset || constant->m_record_original_type) && constant->m_original_type.is_static();
         OPENVINO_ASSERT(records_original_type || bf16_consts.count({constant->m_offset, constant->m_byte_size}) == 0,
                         "Weightless f16 Const cannot record its original type in the legacy format; use a full cache");
     }

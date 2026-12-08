@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <variant>
 
 #include "openvino/op/constant.hpp"
@@ -66,6 +67,7 @@ public:
     LazyTensor reshape(const ov::Shape& shape) const;
     LazyTensor reshape_source() const;
     LazyTensor canonicalize_constant_shape() const;
+    LazyTensor prepare_weight_source_types() const;
 
     bool operator==(const LazyTensor& other) const;
     bool operator!=(const LazyTensor& other) const;
@@ -85,6 +87,7 @@ public:
     // Data pointer of the Constant behind a plain Constant-backed tensor. nullptr for tensors with
     // transformations, detached tensors and imported (weightless) ones.
     const void* const_data_ptr() const;
+    std::optional<std::size_t> embedded_fingerprint() const;
     // Checks identity and, where available, source bytes against the registered allocation.
     bool is_duplicate_of(const LazyTensor& other, const ov::Tensor& allocated) const;
 
@@ -112,6 +115,8 @@ public:
     static constexpr std::uint16_t kVersion = 0u;
     // Canonical Const v1 records the weight's original type for unambiguous import.
     static constexpr std::uint16_t kCanonicalVersion = 1u;
+    // Const v2 records the original type without changing identity semantics.
+    static constexpr std::uint16_t kSourceTypeVersion = 2u;
 
     Const() = default;
     explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n);
@@ -139,6 +144,8 @@ private:
     bool m_has_offset = false;
     // An offset is only a candidate identity; the bank checks bytes before sharing.
     bool m_canonical_offset = false;
+    bool m_record_original_type = false;
+    std::optional<std::size_t> m_embedded_fingerprint;
     ov::Tensor m_read_from_bin;
     std::string m_weights_path;
     ov::FileHandleProvider m_handle_provider = nullptr;

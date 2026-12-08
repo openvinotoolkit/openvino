@@ -485,7 +485,7 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
                 OPENVINO_ASSERT(offset <= wsz && byte_size <= wsz - offset,
                                 "[NPU] ORC weight offset/size out of range");
                 if (byte_size != 0) {
-                    std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
+                    std::memcpy(t.data(), ctx.weights->data() + offset, byte_size);
                 }
             } else {
                 const auto constant = ctx.find_constant(offset, byte_size, type);

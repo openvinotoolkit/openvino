@@ -166,24 +166,40 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
     }
 
     std::optional<int64_t> copy_from_uid;
-    const auto range = device_bank.registered_tensors.equal_range(tensor);
-    for (auto iter = range.first; iter != range.second; ++iter) {
-        auto& stored = device_bank.storage.at(iter->second);
-        if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
-            continue;
+    const auto find_duplicate = [&](auto first, auto last) -> std::optional<int64_t> {
+        for (auto iter = first; iter != last; ++iter) {
+            auto& stored = device_bank.storage.at(iter->second);
+            if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
+                continue;
+            }
+            if (stored.is_evaluated() && !compatible_with_consumer(stored.write_combined, params, device)) {
+                copy_from_uid = iter->second;
+                continue;
+            }
+            merge_tensor_params(stored.params, params, device, stored.is_evaluated());
+            return iter->second;
         }
-        if (stored.is_evaluated() && !compatible_with_consumer(stored.write_combined, params, device)) {
-            copy_from_uid = iter->second;
-            continue;
-        }
-        merge_tensor_params(stored.params, params, device, stored.is_evaluated());
-        // A duplicate may share its source with another tensor in this pass.
+        return std::nullopt;
+    };
+    const auto fingerprint = tensor.embedded_fingerprint();
+    std::optional<int64_t> duplicate;
+    if (fingerprint) {
+        const auto range = device_bank.embedded_tensors.equal_range(*fingerprint);
+        duplicate = find_duplicate(range.first, range.second);
+    } else {
+        const auto range = device_bank.registered_tensors.equal_range(tensor);
+        duplicate = find_duplicate(range.first, range.second);
+    }
+    if (duplicate) {
         device_bank.duplicates.push_back(tensor);
-        return iter->second;
+        return *duplicate;
     }
     NPUW_ASSERT(uid_count < std::numeric_limits<int64_t>::max() && "Weights bank uid space exhausted");
     const auto uid = uid_count++;
     device_bank.registered_tensors.emplace(tensor, uid);
+    if (fingerprint) {
+        device_bank.embedded_tensors.emplace(*fingerprint, uid);
+    }
     auto& stored = device_bank.storage[uid];
     stored = {tensor, ov::Tensor(), owner_uid, std::nullopt, copy_from_uid, false};
     merge_tensor_params(stored.params, params, device, false);
@@ -711,7 +727,11 @@ ov::npuw::orc::Version Bank::serialization_version(int32_t requested_version, bo
 }
 
 LazyTensor Bank::prepare_tensor(const LazyTensor& tensor, const std::string& device) const {
-    return supports_reshape_views(device) ? tensor.canonicalize_constant_shape() : tensor;
+    if (m_version == 0u) {
+        return tensor;
+    }
+    const auto prepared = tensor.prepare_weight_source_types();
+    return supports_reshape_views(device) ? prepared.canonicalize_constant_shape() : prepared;
 }
 
 void Bank::deserialize_section(ov::npuw::orc::Stream& stream) {
