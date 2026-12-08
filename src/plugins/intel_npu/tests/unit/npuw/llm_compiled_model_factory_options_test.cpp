@@ -1785,13 +1785,21 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
     EXPECT_EQ(compile_untied({}).lm_head, 0u);
 }
 
-// A tied vocabulary that is not shared stays as it is: the LM head alone is not made weights-as-inputs.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyIsNotShiftedIfSharingIsOff) {
+// A tied vocabulary that is not shared: only the LM head is shifted, the embedding stays u8.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfSharingIsOff) {
     const auto shifts =
         compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}, {"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
+}
+
+// A shared vocabulary is shifted once, in every stage.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, SharedVocabularyIsShiftedOnce) {
+    const auto shifts = compile_llm({{"NPU_COMPILER_DYNAMIC_QUANTIZATION", "YES"}});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 2u);
+    EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperPreparationAddsKvCacheInputsAndPresentOutputs) {

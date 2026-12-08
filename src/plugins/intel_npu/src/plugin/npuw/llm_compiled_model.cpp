@@ -895,13 +895,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     auto kvcache_model = model->clone();
 
     // Sharing is detected on the whole model, before the LM head is cut off. The Sub128 shifts are
-    // inserted later, when the stage configs are known. A tied vocabulary is never made a weights-as-inputs
-    // LM head on its own (NPUW_LLM_LM_HEAD_ASYM_WAI), so detection also runs for that option.
-    bool tied_vocab = false;
-    if (m_cfg.get<::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED>() || m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>()) {
-        ov::npuw::DetectVocabSharing(tied_vocab).run_on_model(kvcache_model);
+    // inserted later, when the stage configs are known.
+    bool shared_vocab = false;
+    if (m_cfg.get<::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED>()) {
+        ov::npuw::DetectVocabSharing(shared_vocab).run_on_model(kvcache_model);
     }
-    const bool shared_vocab = tied_vocab && m_cfg.get<::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED>();
 
     auto use_text_embed_key = pop_option(other_props, std::string("NPUW_TEXT_EMBED"));
     m_is_embedding = use_text_embed_key.value_or(false).as<bool>() == true;
@@ -1678,11 +1676,13 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         }
     }
 
-    // EISW-246388: an untied u8 asymmetric LM head is kept as a constant in the LM head blob, which the NPU reads
-    // from coherent memory on every token. Shifted by 128 (Sub128), it becomes an i8 weights-as-inputs closure in
-    // the weights bank instead. Only the LM head model changes: the prefill and generate models keep their
-    // embedding as it is (host gather), nothing is shared.
-    if (lm_head_model && !tied_vocab && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>()) {
+    // EISW-246388: a u8 asymmetric LM head that is not shared with the embedding is kept as a constant in the LM
+    // head blob, which the NPU reads from coherent memory on every token. Shifted by 128 (Sub128), it becomes an i8
+    // weights-as-inputs closure in the weights bank instead. Only the LM head model changes: the prefill and
+    // generate models keep their embedding as it is (host gather). InsertVocabSub128 matches only a u8 asymmetric
+    // head that is not shifted yet.
+    const bool head_is_shared = shared_vocab && m_cfg.get<::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED>();
+    if (lm_head_model && !head_is_shared && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>()) {
         const bool set_by_user = npuw_llm_props.count(std::string(::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI::key())) > 0;
         const auto head_compiler_ver =
             npudesc.has_value() && !set_by_user ? query_compiler_version(plugin, lm_head_config) : int64_t{0};
