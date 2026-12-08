@@ -60,34 +60,9 @@ static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::O
     return groups <= 1 ? std::numeric_limits<size_t>::max() : weight_logical_K(weights.get_shape()) / groups;
 }
 
-template <typename Predicates>
-static pattern::op::Predicate make_moe_predicate(const std::shared_ptr<const Predicates>& predicates,
-                                                 typename Predicates::ValuePredicate Predicates::*member,
-                                                 const char* name) {
-    return pattern::op::Predicate(
-        [predicates, member](const ov::Output<ov::Node>& value) {
-            if (!predicates) {
-                return true;
-            }
-            const auto& predicate = (*predicates).*member;
-            return !predicate || predicate(value);
-        },
-        name);
-}
-
-Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment)
-    : Convert3GatherMatmulMoeBlockToMoeOp(group_size_alignment, nullptr) {}
-
-Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(
-    size_t group_size_alignment,
-    std::shared_ptr<const Moe3GemmFusionPredicates> predicates) {
+Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment) {
     MATCHER_SCOPE(Convert3GatherMatmulMoeBlockToMoeOp);
 
-    const auto bias_input = [predicates]() {
-        return predicates
-                   ? pattern::any_input(make_moe_predicate(predicates, &Moe3GemmFusionPredicates::bias, "moe_bias"))
-                   : pattern::any_input();
-    };
     auto hidden_states_m = pattern::any_input(pattern::rank_equals(2) || pattern::rank_equals(3));
     auto hidden_state_reshape = pattern::optional<v1::Reshape>({hidden_states_m, pattern::any_input()});
     auto unsqueeze_m = pattern::wrap_type<v0::Unsqueeze>({hidden_state_reshape, pattern::any_input()});
@@ -96,12 +71,12 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(
     auto topk_indices_m = pattern::any_input();
 
     // Plain BGM (4 inputs: A, B, indices, bias)
-    auto bgm_gate_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, gate_w_m, topk_indices_m, bias_input()});
+    auto bgm_gate_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, gate_w_m, topk_indices_m, pattern::any_input()});
     // Compressed BGM (6 inputs: A, B, indices, bias, scale, zp)
     auto gate_scale_m = pattern::any_input();
     auto gate_zp_m = pattern::any_input();
     auto bgm_gate_6_m = pattern::wrap_type<GatherMatmulCompressed>(
-        {unsqueeze_m, gate_w_m, topk_indices_m, bias_input(), gate_scale_m, gate_zp_m});
+        {unsqueeze_m, gate_w_m, topk_indices_m, pattern::any_input(), gate_scale_m, gate_zp_m});
     // Or-pattern
     auto bgm_gate_m = bgm_gate_4_m | bgm_gate_6_m;
 
@@ -109,47 +84,31 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(
     auto swish_m = pattern::wrap_type<v4::Swish, v7::Gelu>({bgm_gate_m});
 
     auto up_w_m = pattern::any_input();
-    auto bgm_up_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, up_w_m, topk_indices_m, bias_input()});
+    auto bgm_up_4_m = pattern::wrap_type<GatherMatmul>({unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input()});
     auto up_scale_m = pattern::any_input();
     auto up_zp_m = pattern::any_input();
     auto bgm_up_6_m = pattern::wrap_type<GatherMatmulCompressed>(
-        {unsqueeze_m, up_w_m, topk_indices_m, bias_input(), up_scale_m, up_zp_m});
+        {unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input(), up_scale_m, up_zp_m});
     auto bgm_up_m = bgm_up_4_m | bgm_up_6_m;
 
     auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, bgm_up_m});
 
     auto down_w_m = pattern::any_input();
-    auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({swiglu_m, down_w_m, topk_indices_m, bias_input()});
+    auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({swiglu_m, down_w_m, topk_indices_m, pattern::any_input()});
     auto down_scale_m = pattern::any_input();
     auto down_zp_m = pattern::any_input();
     auto bgm_down_6_m = pattern::wrap_type<GatherMatmulCompressed>(
-        {swiglu_m, down_w_m, topk_indices_m, bias_input(), down_scale_m, down_zp_m});
+        {swiglu_m, down_w_m, topk_indices_m, pattern::any_input(), down_scale_m, down_zp_m});
     auto bgm_down_m = bgm_down_4_m | bgm_down_6_m;
 
     auto routing_m = pattern::any_input();
     auto routing_slice_m = pattern::optional<v8::Slice>(
         {routing_m, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
-    const pattern::PatternOps transpose_inputs{routing_slice_m, pattern::any_input()};
-    auto routing_transpose_m =
-        predicates ? pattern::wrap_type<v1::Transpose>(
-                         transpose_inputs,
-                         make_moe_predicate(predicates, &Moe3GemmFusionPredicates::routing_transpose, "moe_transpose"))
-                   : pattern::wrap_type<v1::Transpose>(transpose_inputs);
-    const pattern::PatternOps unsqueeze_inputs{routing_transpose_m, pattern::any_input()};
-    auto routing_unsqueeze_m =
-        predicates ? pattern::wrap_type<v0::Unsqueeze>(
-                         unsqueeze_inputs,
-                         make_moe_predicate(predicates, &Moe3GemmFusionPredicates::routing_unsqueeze, "moe_unsqueeze"))
-                   : pattern::wrap_type<v0::Unsqueeze>(unsqueeze_inputs);
+    auto routing_transpose_m = pattern::wrap_type<v1::Transpose>({routing_slice_m, pattern::any_input()});
+    auto routing_unsqueeze_m = pattern::wrap_type<v0::Unsqueeze>({routing_transpose_m, pattern::any_input()});
 
     auto final_mul_m = pattern::wrap_type<v1::Multiply>({bgm_down_m, routing_unsqueeze_m}, pattern::consumers_count(1));
-    const pattern::PatternOps reduction_inputs{final_mul_m, pattern::any_input()};
-    auto reduce_sum_m = predicates
-                            ? pattern::wrap_type<v1::ReduceSum>(
-                                  reduction_inputs,
-                                  make_moe_predicate(predicates, &Moe3GemmFusionPredicates::reduction, "moe_reduction"),
-                                  {{"keep_dims", false}})
-                            : pattern::wrap_type<v1::ReduceSum>(reduction_inputs, {{"keep_dims", false}});
+    auto reduce_sum_m = pattern::wrap_type<v1::ReduceSum>({final_mul_m, pattern::any_input()}, {{"keep_dims", false}});
     auto end_reshape_shape_m = pattern::any_input();
     auto end_reshape_m = pattern::wrap_type<v1::Reshape>({reduce_sum_m, end_reshape_shape_m});
 
@@ -166,9 +125,6 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(
                                    !(hidden_states_shape[1].is_static() && hidden_states_shape[1].get_length() == 1);
 
         auto routing = pm.at(routing_m);
-        if (predicates && predicates->preserve_routing_slice && pm.count(routing_slice_m) != 0) {
-            routing = pm.at(routing_slice_m);
-        }
         auto topk_indices = pm.at(topk_indices_m);
         auto gate_w = pm.at(gate_w_m);
         auto up_w = pm.at(up_w_m);
@@ -343,17 +299,8 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(
     this->register_matcher(matcher, callback);
 }
 
-Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp()
-    : Convert2GatherMatmulMoeBlockToMoeOp(nullptr) {}
-
-Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp(
-    std::shared_ptr<const Moe2GemmFusionPredicates> predicates) {
+Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
     MATCHER_SCOPE(Convert2GatherMatmulMoeBlockToMoeOp);
-
-    const auto make_predicate = [predicates](Moe2GemmFusionPredicates::ValuePredicate Moe2GemmFusionPredicates::*member,
-                                             const char* name) {
-        return make_moe_predicate(predicates, member, name);
-    };
 
     auto hidden_states_m = pattern::any_input(pattern::rank_equals(2) || pattern::rank_equals(3));
     auto hidden_state_reshape = pattern::optional<v1::Reshape>({hidden_states_m, pattern::any_input()});
@@ -373,40 +320,15 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp(
     auto bgm_gate_up_m = bgm_gate_up_4_m | bgm_gate_up_6_m;
 
     // Activation subgraph between gate_up and down BGMs
-    const pattern::PatternOps slice1_inputs{bgm_gate_up_m,
-                                            pattern::any_input(),
-                                            pattern::any_input(),
-                                            pattern::any_input(),
-                                            pattern::any_input()};
-    auto slice1_m = predicates ? pattern::wrap_type<v8::Slice>(
-                                     slice1_inputs,
-                                     make_predicate(&Moe2GemmFusionPredicates::slice, "moe_interleaved_slice"))
-                               : pattern::wrap_type<v8::Slice>(slice1_inputs);
-    auto clamp_m =
-        predicates
-            ? pattern::wrap_type<v0::Clamp>({slice1_m}, make_predicate(&Moe2GemmFusionPredicates::clamp, "moe_clamp"))
-            : pattern::wrap_type<v0::Clamp>({slice1_m});
-    auto add_const_m =
-        predicates ? pattern::wrap_type<v0::Constant>(make_predicate(&Moe2GemmFusionPredicates::offset, "moe_offset"))
-                   : pattern::wrap_const();
-    auto add1_m = pattern::wrap_type<v1::Add>({clamp_m, add_const_m});
+    auto slice1_m = pattern::wrap_type<v8::Slice>(
+        {bgm_gate_up_m, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
+    auto clamp_m = pattern::wrap_type<v0::Clamp>({slice1_m});
+    auto add1_m = pattern::wrap_type<v1::Add>({clamp_m, pattern::wrap_const()});
 
-    const pattern::PatternOps slice2_inputs{bgm_gate_up_m,
-                                            pattern::any_input(),
-                                            pattern::any_input(),
-                                            pattern::any_input(),
-                                            pattern::any_input()};
-    auto slice2_m = predicates ? pattern::wrap_type<v8::Slice>(
-                                     slice2_inputs,
-                                     make_predicate(&Moe2GemmFusionPredicates::slice, "moe_interleaved_slice"))
-                               : pattern::wrap_type<v8::Slice>(slice2_inputs);
-    auto minimum_const_m =
-        predicates ? pattern::wrap_type<v0::Constant>(make_predicate(&Moe2GemmFusionPredicates::minimum, "moe_minimum"))
-                   : pattern::wrap_const();
-    auto minimum1_m = pattern::wrap_type<v1::Minimum>({slice2_m, minimum_const_m});
-    auto swish_beta_m =
-        predicates ? pattern::wrap_type<v0::Constant>(make_predicate(&Moe2GemmFusionPredicates::beta, "moe_swish_beta"))
-                   : pattern::wrap_const();
+    auto slice2_m = pattern::wrap_type<v8::Slice>(
+        {bgm_gate_up_m, pattern::any_input(), pattern::any_input(), pattern::any_input(), pattern::any_input()});
+    auto minimum1_m = pattern::wrap_type<v1::Minimum>({slice2_m, pattern::wrap_const()});
+    auto swish_beta_m = pattern::wrap_const();
     auto swish_m = pattern::wrap_type<v4::Swish>({minimum1_m, swish_beta_m});
 
     auto multiply2_m = pattern::wrap_type<v1::Multiply>({add1_m, swish_m});
@@ -426,26 +348,11 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp(
     // CommonOptimizations run after MoE passes in the GPU pipeline; match it as optional here.
     auto routing_transpose_order_m = pattern::wrap_type<v0::Constant>(pattern::value_matches("1, 0"));
     auto routing_transpose_m = pattern::wrap_type<v1::Transpose>({pattern::any_input(), routing_transpose_order_m});
-    const pattern::PatternOps routing_reshape_inputs{routing_transpose_m, pattern::any_input()};
-    auto routing_reshape_m =
-        predicates ? pattern::optional<v1::Reshape>(
-                         routing_reshape_inputs,
-                         make_predicate(&Moe2GemmFusionPredicates::routing_reshape, "moe_routing_reshape"))
-                   : pattern::optional<v1::Reshape>(routing_reshape_inputs);
-    const pattern::PatternOps routing_unsqueeze_inputs{routing_reshape_m, pattern::any_input()};
-    auto routing_unsqueeze_m = predicates
-                                   ? pattern::wrap_type<v0::Unsqueeze>(
-                                         routing_unsqueeze_inputs,
-                                         make_predicate(&Moe2GemmFusionPredicates::routing_unsqueeze, "moe_unsqueeze"))
-                                   : pattern::wrap_type<v0::Unsqueeze>(routing_unsqueeze_inputs);
+    auto routing_reshape_m = pattern::optional<v1::Reshape>({routing_transpose_m, pattern::any_input()});
+    auto routing_unsqueeze_m = pattern::wrap_type<v0::Unsqueeze>({routing_reshape_m, pattern::any_input()});
 
     auto final_mul_m = pattern::wrap_type<v1::Multiply>({bgm_down_m, routing_unsqueeze_m});
-    const pattern::PatternOps reduction_inputs{final_mul_m, pattern::any_input()};
-    auto reduce_sum_m = predicates ? pattern::wrap_type<v1::ReduceSum>(
-                                         reduction_inputs,
-                                         make_predicate(&Moe2GemmFusionPredicates::reduction, "moe_reduction"),
-                                         {{"keep_dims", false}})
-                                   : pattern::wrap_type<v1::ReduceSum>(reduction_inputs, {{"keep_dims", false}});
+    auto reduce_sum_m = pattern::wrap_type<v1::ReduceSum>({final_mul_m, pattern::any_input()}, {{"keep_dims", false}});
     auto end_reshape_shape_m = pattern::any_input();
     auto end_reshape_m = pattern::wrap_type<v1::Reshape>({reduce_sum_m, end_reshape_shape_m});
 
@@ -512,19 +419,6 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp(
         }
 
         const bool is_compressed = is_gate_up_compressed;
-        // Cross-node relationships require all matched values.
-        if (predicates && predicates->matched) {
-            const Moe2GemmFusionMatch matched{pm.at(slice1_m),
-                                              pm.at(slice2_m),
-                                              pm.at(clamp_m),
-                                              pm.at(minimum_const_m),
-                                              is_compressed ? pm.at(gate_up_zp_m) : ov::Output<ov::Node>{},
-                                              is_compressed ? pm.at(down_zp_m) : ov::Output<ov::Node>{},
-                                              is_compressed};
-            if (!predicates->matched(matched)) {
-                return false;
-            }
-        }
         if (is_compressed) {
             // Build MOECompressed inputs
             // GEMM2 compressed layout: hidden, routing, topk,

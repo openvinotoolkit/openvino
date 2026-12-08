@@ -83,49 +83,8 @@ prefill, and explicit device decode must satisfy the core lowering requirements.
 ## FUSED stage contract
 
 `NPUW_LLM_PREFILL_MOE_HINT=FUSED` and `NPUW_LLM_GENERATE_MOE_HINT=FUSED` are
-independent, explicit opt-ins. They replace supported expert graphs with
-`MOECompressed`; they do not supply a device kernel or guarantee that the
-selected backend can compile or execute it. FUSED is applied only when the
-model contains structural MoE evidence; router or expert names alone are not
-sufficient. The transformation can represent
-both `GEMM2_BIAS_SWIGLU_CLAMP` and `GEMM3_SWIGLU` experts, with f16/f32
-activations and u4/i4/nf4/u8/i8 compressed weights. These are graph-matching
-types, not a backend support matrix. The GEMM2 activation must use complementary
-interleaved lanes covering the entire feature dimension, without cropping or
-striding other dimensions. It also requires symmetric clamp bounds, the same
-upper bound for the swish lane, and an up-lane offset of one; otherwise it is
-not fused. Clamp bounds and swish beta must be finite and representable by
-the fused operation's float attributes.
-
-FUSED preserves routing-score slices. Two-GEMM fusion rejects mixed zero-point
-presence between gate/up and down weights. Three-GEMM fusion rejects nonzero
-or runtime expert biases, because `MOECompressed` cannot represent them.
-
-The selected backend and compiler determine the supported expert form, stage,
-activation, weight type, dimensions and quantization group sizes. NPUW has no
-capability property that uniquely identifies the available fused kernels, and
-the reported compiler version alone does not distinguish all builds with and
-without them. Consequently, a device-independent IC/OC/group predicate or a
-version threshold would incorrectly reject supported backends or accept
-unsupported ones. The backend must validate the emitted operation. If no
-configured device can compile the stage, compilation fails; OpenVINO
-backend exceptions include the FUSED stage and preserve the backend
-diagnostic. Normal configured device fallback still applies.
-
-After fusion, consecutive reshapes are collapsed only on paths directly
-following `MOECompressed` through reshapes or converts. Unrelated model
-regions are not changed by this cleanup.
-
-The following observations describe one locally tested compiler build, not a
-minimum compiler-version guarantee:
-
-| Expert form and stage | NPU.5010 observation |
-|---|---|
-| `GEMM3_SWIGLU`, single-token decode | Symmetric i4, hidden size 2048, intermediate size 768 and group size 128 executed successfully. |
-| `GEMM3_SWIGLU`, multi-token prefill | The tested compiler lacked the required prefill kernel and rejected compilation. |
-| `GEMM2_BIAS_SWIGLU_CLAMP` | NPU kernel support was not established by this validation. |
-
-Other devices, dimensions, quantization groups and precisions require their own
-backend validation. Verify the actual target compiler and model before enabling
-FUSED. Use `HOST_ROUTED` or `DEVICE_ROUTED` where the required kernel is
-unavailable. `NPUW_ACC_CHECK` is not supported with FUSED.
+independent opt-ins that fuse supported three-GEMM experts into
+`MOECompressed`. Two-GEMM experts and nonzero or dynamic expert biases are not
+supported. The selected backend must support the fused operation and stage.
+Unsupported detected experts or backend compilation fail explicitly.
+`NPUW_ACC_CHECK` is not supported with FUSED.

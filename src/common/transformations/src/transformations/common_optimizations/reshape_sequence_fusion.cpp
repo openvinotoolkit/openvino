@@ -65,33 +65,23 @@ bool has_valid_pattern(const ov::Output<ov::Node>& node_out) {
 }
 }  // namespace
 
-ReshapeSequenceFusion::ReshapeSequenceFusion(bool use_shape_for_elimination)
-    : ReshapeSequenceFusion(use_shape_for_elimination, false) {}
-
-ReshapeSequenceFusion::ReshapeSequenceFusion(bool use_shape_for_elimination, bool allow_special_zero_false) {
+ReshapeSequenceFusion::ReshapeSequenceFusion(bool use_shape_for_elimination) {
     MATCHER_SCOPE(ReshapeSequenceFusion);
     auto reshape_input = pattern::any_input();
-    auto reshape_a_pattern = allow_special_zero_false ? pattern::any_input() : pattern::wrap_type<v0::Constant>();
+    auto reshape_a_pattern = pattern::wrap_type<v0::Constant>();
     auto reshape_a = pattern::wrap_type<v1::Reshape>({reshape_input, reshape_a_pattern}, pattern::consumers_count(1));
     auto reshape_b_pattern = pattern::any_input();
     auto reshape_b = pattern::wrap_type<v1::Reshape>({reshape_a, reshape_b_pattern});
 
-    matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+    matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto input = pattern_map.at(reshape_input);
         auto reshape = m.get_match_root();
 
-        if (allow_special_zero_false && transformation_callback(reshape)) {
-            return false;
-        }
-
         auto pattern_a = pattern_map.at(reshape_a_pattern);
         auto pattern_b = pattern_map.at(reshape_b_pattern);
-        const auto reshape_b_node = ov::as_type_ptr<v1::Reshape>(reshape);
-        const bool independent_pattern = allow_special_zero_false && !reshape_b_node->get_special_zero();
         // skip reshapes which patterns contain special numbers like -1 or 0
-        if (!independent_pattern && (!ov::is_type<v0::Constant>(pattern_a.get_node_shared_ptr()) ||
-                                     !has_valid_pattern(pattern_a) || !has_valid_pattern(pattern_b))) {
+        if (!has_valid_pattern(pattern_a) || !has_valid_pattern(pattern_b)) {
             return false;
         }
 
@@ -99,8 +89,7 @@ ReshapeSequenceFusion::ReshapeSequenceFusion(bool use_shape_for_elimination, boo
         NodeVector nodes{pattern_map.at(reshape_a).get_node_shared_ptr(), reshape};
         while (ov::as_type_ptr<v1::Reshape>(input.get_node_shared_ptr())) {
             auto node = input.get_node_shared_ptr();
-            if ((!independent_pattern && !has_valid_pattern(node->get_input_node_shared_ptr(1))) ||
-                input.get_target_inputs().size() != 1) {
+            if (!has_valid_pattern(node->get_input_node_shared_ptr(1)) || input.get_target_inputs().size() != 1) {
                 break;
             }
             nodes.push_back(node);
