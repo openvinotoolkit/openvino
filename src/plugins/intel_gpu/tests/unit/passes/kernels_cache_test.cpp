@@ -138,8 +138,9 @@ TEST(kernels_cache, sub_kernel_ordering_test) {
 TEST(kernels_cache, sub_group_block_read_slm_emulation_path_compiles) {
     auto& engine = get_test_engine();
     const auto& info = engine.get_device_info();
-    if (!info.supports_intel_subgroups && !info.supports_khr_subgroups)
+    if (!info.supports_intel_subgroups && !info.supports_khr_subgroups) {
         GTEST_SKIP() << "The device has no sub-group support";
+    }
     ExecutionConfig config = get_test_default_config(engine);
     ov::threading::IStreamsExecutor::Config task_executor_config("slm_block_read_regression", 2);
     auto executor = std::make_shared<ov::threading::CPUStreamsExecutor>(task_executor_config);

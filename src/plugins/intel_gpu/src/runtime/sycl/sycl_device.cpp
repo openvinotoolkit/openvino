@@ -331,8 +331,9 @@ std::shared_ptr<ocl::ocl_device> find_matching_ocl_device(const device_info& inf
         ocl::ocl_device_detector detector;
         for (const auto& [key, dev] : detector.get_available_devices(nullptr, nullptr)) {
             auto ocl_dev = std::dynamic_pointer_cast<ocl::ocl_device>(dev);
-            if (ocl_dev && ocl_dev->get_info().vendor_id == info.vendor_id && ocl_dev->get_info().uuid.uuid == uuid)
+            if (ocl_dev && ocl_dev->get_info().vendor_id == info.vendor_id && ocl_dev->get_info().uuid.uuid == uuid) {
                 return ocl_dev;
+            }
         }
         GPU_DEBUG_LOG << "[GPU] No OpenCL device matches the SYCL device " << info.dev_name
                       << ", so OpenCL kernels cannot be built for it" << std::endl;
@@ -374,8 +375,9 @@ std::shared_ptr<ocl::ocl_device> sycl_device::get_ocl_device() const {
 #ifdef OV_GPU_VENDOR_NVIDIA
     if (_ocl_device) {
         std::call_once(_ocl_device_init, [this]() {
-            if (!_ocl_device->is_initialized())
+            if (!_ocl_device->is_initialized()) {
                 _ocl_device->initialize();
+            }
         });
     }
 #endif

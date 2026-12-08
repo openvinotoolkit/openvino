@@ -70,11 +70,13 @@ void patch_ptx_envreg(std::string& ptx) {
 // whole batch.
 void create_ptx_kernels(std::string ptx, std::vector<kernel::ptr>& out) {
     const auto program = std::make_shared<ptx_program>(std::move(ptx));
-    if (program->entry_points().empty())
+    if (program->entry_points().empty()) {
         OPENVINO_THROW("[GPU] No entry points found in PTX");
+    }
 
-    for (const auto& ep : program->entry_points())
+    for (const auto& ep : program->entry_points()) {
         out.push_back(std::make_shared<sycl_ptx_kernel>(program, ep, ep));
+    }
 }
 
 }  // namespace
@@ -94,8 +96,9 @@ void sycl_kernel_builder::build_kernels(
         const void* src, size_t src_bytes, KernelFormat src_format,
         const std::string& options,
         std::vector<kernel::ptr>& out) const {
-    if (!src || src_bytes == 0)
+    if (!src || src_bytes == 0) {
         OPENVINO_THROW("[GPU] sycl::nvidia::sycl_kernel_builder: empty kernel source");
+    }
 
     if (src_format == KernelFormat::NATIVE_BIN) {
         // A cached binary is PTX this function has already patched.

@@ -32,7 +32,7 @@ namespace {
 // Specifications per Compute Capability"), so they are not queried from the device.
 constexpr unsigned int CUDA_MAX_BLOCK_Z = 64;
 constexpr unsigned int CUDA_MAX_BLOCK_THREADS = 1024;
-constexpr unsigned int CUDA_MAX_GRID_X = 2147483647u;
+constexpr unsigned int CUDA_MAX_GRID_X = 2147483647U;
 constexpr unsigned int CUDA_MAX_GRID_YZ = 65535;
 
 // How a launch places the work-groups on the CUDA grid axes, which cap y and z at 65535. OpenCL has no query for the
@@ -73,10 +73,11 @@ std::string apply_grid_layout(const std::string& ptx, grid_layout layout) {
     static constexpr char axis_suffix[3] = {'x', 'y', 'z'};
     // grid_axis[d] is the CUDA grid axis that carries work-group dimension d.
     size_t grid_axis[3] = {0, 1, 2};
-    if (layout == grid_layout::swap_x_y)
+    if (layout == grid_layout::swap_x_y) {
         std::swap(grid_axis[0], grid_axis[1]);
-    else if (layout == grid_layout::swap_x_z)
+    } else if (layout == grid_layout::swap_x_z) {
         std::swap(grid_axis[0], grid_axis[2]);
+    }
     const size_t work_dim_len = std::strlen(work_dim_register);
 
     std::string out;
@@ -96,21 +97,25 @@ std::string apply_grid_layout(const std::string& ptx, grid_layout layout) {
         }
         // The leading '%' keeps the prefixes apart: '%ctaid.' never matches inside '%nctaid.'.
         for (const char* prefix : {"%ctaid.", "%nctaid."}) {
-            if (replaced)
+            if (replaced) {
                 break;
+            }
             const size_t len = std::strlen(prefix);
-            if (i + len >= ptx.size() || ptx.compare(i, len, prefix) != 0)
+            if (i + len >= ptx.size() || ptx.compare(i, len, prefix) != 0) {
                 continue;
+            }
             const char* suffix = std::find(std::begin(axis_suffix), std::end(axis_suffix), ptx[i + len]);
-            if (suffix == std::end(axis_suffix))
+            if (suffix == std::end(axis_suffix)) {
                 continue;
+            }
             out += prefix;
             out += axis_suffix[grid_axis[static_cast<size_t>(suffix - std::begin(axis_suffix))]];
             i += len + 1;
             replaced = true;
         }
-        if (!replaced)
+        if (!replaced) {
             out += ptx[i++];
+        }
     }
     return out;
 }
@@ -240,18 +245,21 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
                                                  const std::string& kernel_name) {
     CUfunction func = nullptr;
     CUresult r = cuModuleGetFunction(&func, module->cu_module, kernel_name.c_str());
-    if (r != CUDA_SUCCESS)
+    if (r != CUDA_SUCCESS) {
         throw_cuda_error(r, "cuModuleGetFunction for '" + kernel_name + "'");
+    }
 
     int max_threads = 0;
     r = cuFuncGetAttribute(&max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, func);
-    if (r != CUDA_SUCCESS)
+    if (r != CUDA_SUCCESS) {
         throw_cuda_error(r, "cuFuncGetAttribute(MAX_THREADS_PER_BLOCK) for '" + kernel_name + "'");
+    }
 
     int static_shared_bytes = 0;
     r = cuFuncGetAttribute(&static_shared_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, func);
-    if (r != CUDA_SUCCESS)
+    if (r != CUDA_SUCCESS) {
         throw_cuda_error(r, "cuFuncGetAttribute(SHARED_SIZE_BYTES) for '" + kernel_name + "'");
+    }
 
     auto function = std::make_shared<cuda_function>();
     function->module = module;
@@ -266,8 +274,9 @@ bool ptx_reads_work_dim(const std::string& ptx, size_t first, size_t last) {
     static constexpr char reg[] = "%envreg9";
     static constexpr size_t len = sizeof(reg) - 1;
     for (size_t pos = ptx.find(reg, first); pos != std::string::npos && pos + len <= last; pos = ptx.find(reg, pos + len)) {
-        if (pos + len == ptx.size() || !std::isdigit(static_cast<unsigned char>(ptx[pos + len])))
+        if (pos + len == ptx.size() || !std::isdigit(static_cast<unsigned char>(ptx[pos + len]))) {
             return true;
+        }
     }
     return false;
 }
@@ -290,9 +299,10 @@ ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
             std::smatch m;
             alignments.push_back(std::regex_search(param, m, local_align_re)
                                      ? static_cast<uint32_t>(std::stoul(m[1].str()))
-                                     : 0u);
-            if (comma == std::string::npos)
+                                     : 0U);
+            if (comma == std::string::npos) {
                 break;
+            }
             start = comma + 1;
         }
     }
@@ -303,13 +313,15 @@ ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
     static const std::regex function_re(R"(\.(entry|func)\b)");
     static const std::regex entry_name_re(R"(\.entry\s+([\w.$]+))");
     std::vector<size_t> starts;
-    for (std::sregex_iterator it(_ptx.begin(), _ptx.end(), function_re), end; it != end; ++it)
+    for (std::sregex_iterator it(_ptx.begin(), _ptx.end(), function_re), end; it != end; ++it) {
         starts.push_back(static_cast<size_t>(it->position()));
+    }
     bool func_reads_work_dim = false;
     for (size_t i = 0; i < starts.size(); ++i) {
         const size_t last = i + 1 < starts.size() ? starts[i + 1] : _ptx.size();
-        if (!ptx_reads_work_dim(_ptx, starts[i], last))
+        if (!ptx_reads_work_dim(_ptx, starts[i], last)) {
             continue;
+        }
         std::smatch m;
         if (std::regex_search(_ptx.cbegin() + starts[i], _ptx.cbegin() + last, m, entry_name_re,
                               std::regex_constants::match_continuous)) {
@@ -318,8 +330,9 @@ ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
             func_reads_work_dim = true;
         }
     }
-    if (func_reads_work_dim)
+    if (func_reads_work_dim) {
         _work_dim_entry_points.insert(_entry_points.begin(), _entry_points.end());
+    }
 }
 
 const std::vector<uint32_t>& ptx_program::local_param_alignments(const std::string& kernel_name) const {
@@ -368,8 +381,9 @@ std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layo
         _functions[layout_idx] = get_cuda_function(program->module(layout_idx, kernel_name), kernel_name);
     });
     const auto& plain = _functions[layout_idx];
-    if (block_threads <= static_cast<unsigned int>(plain->max_threads_per_block))
+    if (block_threads <= static_cast<unsigned int>(plain->max_threads_per_block)) {
         return plain;
+    }
 
     // Lock order is always this state, then the program: the program never calls back into a kernel's state.
     std::lock_guard<std::mutex> lock(_capped_mutex);
@@ -445,8 +459,9 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
         global_extent[d] = d < gws.size() ? gws[d] : 1;
         block_extent[d] = (d < lws.size() && lws[d] > 0) ? lws[d] : 1;
     }
-    if (lws.empty())
+    if (lws.empty()) {
         default_local_size(global_extent, block_extent);
+    }
     // A grid has no partial blocks, so a local size that does not divide the global size would launch work-items past
     // it that the kernel cannot tell apart. OpenCL 2.0 allows such a last work-group to be smaller; that is not
     // implemented here, so the launch is refused instead.
@@ -481,16 +496,18 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
     // dimension 1 or 2 is moved to x, and apply_grid_layout renames %ctaid/%nctaid to match. Work-groups are
     // independent, so their order does not matter and any exchange will do.
     cuda_dispatch dispatch;
-    if (grid_extent[1] > CUDA_MAX_GRID_YZ)
+    if (grid_extent[1] > CUDA_MAX_GRID_YZ) {
         dispatch.layout = grid_layout::swap_x_y;
-    else if (grid_extent[2] > CUDA_MAX_GRID_YZ)
+    } else if (grid_extent[2] > CUDA_MAX_GRID_YZ) {
         dispatch.layout = grid_layout::swap_x_z;
+    }
 
     size_t grid_axes[3] = {grid_extent[0], grid_extent[1], grid_extent[2]};
-    if (dispatch.layout == grid_layout::swap_x_y)
+    if (dispatch.layout == grid_layout::swap_x_y) {
         std::swap(grid_axes[0], grid_axes[1]);
-    else if (dispatch.layout == grid_layout::swap_x_z)
+    } else if (dispatch.layout == grid_layout::swap_x_z) {
         std::swap(grid_axes[0], grid_axes[2]);
+    }
 
     if (grid_axes[0] > CUDA_MAX_GRID_X || grid_axes[1] > CUDA_MAX_GRID_YZ || grid_axes[2] > CUDA_MAX_GRID_YZ) {
         OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its work-group count (",
@@ -631,8 +648,9 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
     std::vector<rw_accessor> accessors;
     std::vector<buffer_arg> buffers(args.size());
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i].kind != arg_t::kind_t::BUFFER)
+        if (args[i].kind != arg_t::kind_t::BUFFER) {
             continue;
+        }
         // As on the OpenCL backend, a memory argument the primitive does not provide is an error.
         OPENVINO_ASSERT(args[i].mem, "[GPU] Kernel '", _state->kernel_name, "' has no memory for argument ", i);
         if (const auto* buffer = dynamic_cast<const gpu_buffer*>(args[i].mem.get())) {
@@ -652,8 +670,9 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
                                  dispatch](::sycl::interop_handle ih) {
         // As clEnqueueNDRangeKernel does since OpenCL 2.1, a command without work-items succeeds without launching
         // anything: cuLaunchKernel would reject the zero grid. The task still runs, so the ordering it was given holds.
-        if (dispatch.empty())
+        if (dispatch.empty()) {
             return;
+        }
         const auto function =
             state->function_for_launch(static_cast<size_t>(dispatch.layout), dispatch.block_threads());
         kernel_params params = build_kernel_params(args, buffers, accessors, ih, *function, state->local_alignments);
@@ -669,16 +688,18 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
                                       cu_stream,
                                       params.pointers.empty() ? nullptr : params.pointers.data(),
                                       nullptr);
-        if (res != CUDA_SUCCESS)
+        if (res != CUDA_SUCCESS) {
             throw_cuda_error(res, "cuLaunchKernel for '" + state->kernel_name + "' with " + launch_shape());
+        }
 
 #ifndef SYCL_EXT_ONEAPI_ENQUEUE_NATIVE_COMMAND
         // An ordinary host_task's event completes when this callback returns, so without the native-command
         // extension the stream is synchronised to keep the event from completing while the kernel still accesses
         // its buffers. A native command's event covers the work it enqueues, so that path needs no wait.
         res = cuStreamSynchronize(cu_stream);
-        if (res != CUDA_SUCCESS)
+        if (res != CUDA_SUCCESS) {
             throw_cuda_error(res, "cuStreamSynchronize for '" + state->kernel_name + "' with " + launch_shape());
+        }
 #endif
     });
 }
