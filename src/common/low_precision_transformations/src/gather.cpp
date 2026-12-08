@@ -54,8 +54,8 @@ std::shared_ptr<opset1::Constant> gatherDeqConstant(
 
     // Dequantization channel matches with gather axis
     if (normalizedAxis < constantShape.size() && constantShape[normalizedAxis] != 1ul) {
-        // Equal values stay equal for any indices, so skip folding (indices may be non-constant).
-        if (NetworkHelper::isScalarLike(constant)) {
+        // Non-constant indices can't be folded, but equal values stay equal for any indices.
+        if (!ov::is_type<opset1::Constant>(gather->get_input_node_shared_ptr(1)) && NetworkHelper::isScalarLike(constant)) {
             return NetworkHelper::toScalar(constant);
         }
 
@@ -117,31 +117,18 @@ bool GatherTransformation::transform(ov::pass::pattern::Matcher &m) {
         return false;
     }
 
-    // Compute the new constants before any graph modification to bail out safely if folding fails.
-    const auto originalDequantization = NetworkHelper::getDequantization(node, defaultPrecisions);
-    std::shared_ptr<opset1::Constant> newMultiplyConstant;
-    std::shared_ptr<opset1::Constant> newSubtractConstant;
-    if (originalDequantization.multiply != nullptr) {
-        newMultiplyConstant = gatherDeqConstant(node, originalDequantization.multiplyConstant);
-        if (newMultiplyConstant == nullptr) {
-            return false;
-        }
-    }
-    if (originalDequantization.subtract != nullptr) {
-        newSubtractConstant = gatherDeqConstant(node, originalDequantization.subtractConstant);
-        if (newSubtractConstant == nullptr) {
-            return false;
-        }
-    }
-
-    const std::shared_ptr<Node> gather = NetworkHelper::separateInStandaloneBranch(node, defaultPrecisions);
+    const std::shared_ptr<Node> gather = NetworkHelper::separateInStandaloneBranch(m.get_match_root(), defaultPrecisions);
     FakeQuantizeDequantization dequantization = NetworkHelper::getDequantization(gather, defaultPrecisions);
 
     if (dequantization.multiply != nullptr) {
-        replace_node(dequantization.multiplyConstant, newMultiplyConstant);
+        const auto newConstant = gatherDeqConstant(gather, dequantization.multiplyConstant);
+        OPENVINO_ASSERT(newConstant != nullptr, "LPT: Gather dequantization constant can't be folded");
+        replace_node(dequantization.multiplyConstant, newConstant);
     }
     if (dequantization.subtract != nullptr) {
-        replace_node(dequantization.subtractConstant, newSubtractConstant);
+        const auto newConstant = gatherDeqConstant(gather, dequantization.subtractConstant);
+        OPENVINO_ASSERT(newConstant != nullptr, "LPT: Gather dequantization constant can't be folded");
+        replace_node(dequantization.subtractConstant, newConstant);
     }
 
     const auto newOperation = moveDequantizationAfter(gather, NetworkHelper::getDequantization(gather, defaultPrecisions));
