@@ -40,6 +40,7 @@ void sparse_attention_indexer(const T* q,
     std::vector<size_t> order(B);
     for (size_t n = 0; n < N; n++) {
         const int64_t K = key_length[key_length_size == 1 ? 0 : n];
+        OPENVINO_ASSERT(K >= 0, "SparseAttentionIndexer: key_length must be non-negative. Got: ", K);
         for (size_t l = 0; l < L; l++) {
             const int64_t p = K - static_cast<int64_t>(L) + static_cast<int64_t>(l);
             const size_t visible =

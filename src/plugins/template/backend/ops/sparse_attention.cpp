@@ -35,11 +35,12 @@ bool evaluate_node<ov::op::v17::SparseAttention>(std::shared_ptr<ov::Node> node,
     const size_t N = qs[0], H = qs[1], L = qs[2], E = qs[3], Hkv = kshape[1], S = kshape[2], Ev = vs[3];
     const size_t Hs = is[1], Lq = is[2], KB = is[3];
     outputs[0].set_shape({N, H, L, Ev});
-    std::vector<int32_t> idx(inputs[3].get_size()), cnt(inputs[4].get_size());
+    // Block ids stay i64: narrowing first could turn an out-of-range id into a valid one.
+    std::vector<int64_t> idx(inputs[3].get_size());
+    std::vector<int32_t> cnt(inputs[4].get_size());
     for (size_t i = 0; i < idx.size(); i++)
-        idx[i] = inputs[3].get_element_type() == element::i32
-                     ? inputs[3].data<const int32_t>()[i]
-                     : static_cast<int32_t>(inputs[3].data<const int64_t>()[i]);
+        idx[i] = inputs[3].get_element_type() == element::i32 ? inputs[3].data<const int32_t>()[i]
+                                                              : inputs[3].data<const int64_t>()[i];
     for (size_t i = 0; i < cnt.size(); i++) {
         const int64_t count = inputs[4].get_element_type() == element::i32 ? inputs[4].data<const int32_t>()[i]
                                                                            : inputs[4].data<const int64_t>()[i];

@@ -27,7 +27,7 @@ template <typename T, typename TSink = T>
 void sparse_attention(const T* q,
                       const T* k,
                       const T* v,
-                      const int32_t* block_indices,
+                      const int64_t* block_indices,
                       const int32_t* block_count,
                       const int64_t* key_length,
                       size_t key_length_size,
@@ -76,6 +76,9 @@ void sparse_attention(const T* q,
                                 "SparseAttention: block_count must be in [0, KB]");
                 for (int32_t i = 0; i < block_count[sel]; i++) {
                     const int64_t b = block_indices[sel * KB + i];
+                    // An id outside [0, S / R] selects no key; skipping it also keeps b * R from overflowing.
+                    if (b < 0 || b > static_cast<int64_t>(S / R))
+                        continue;
                     for (size_t t = 0; t < R; t++)
                         add(b * static_cast<int64_t>(R) + static_cast<int64_t>(t));
                 }
