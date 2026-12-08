@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -22,14 +23,22 @@ struct Vocab {
     std::shared_ptr<ov::op::v0::Constant> scale;  // nullptr if absent
 };
 
+// Returns false for a vocabulary that must not be shifted.
+using VocabFilter = std::function<bool(const Vocab&)>;
+
 // Shifts the u8 asymmetric vocabulary of the LM head by 128 (Sub128). If `shifted` is given, the
-// vocabularies that were shifted are added to it.
+// vocabularies that were shifted are added to it. If `accept` is given, only the vocabularies it accepts
+// are shifted.
 class InsertVocabSub128 : public ov::pass::GraphRewrite {
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("ov::npuw::InsertVocabSub128");
     InsertVocabSub128();
-    explicit InsertVocabSub128(std::vector<Vocab>& shifted);
+    explicit InsertVocabSub128(std::vector<Vocab>& shifted, VocabFilter accept = {});
 };
+
+// True if a scale of the vocabulary is f16-subnormal (non-zero and below 2^-14). The weights-as-inputs LM
+// head computes such rows as zero when the compiler dynamic quantization is off.
+bool has_f16_subnormal_scale(const Vocab& vocab);
 
 // Shifts the embedding Gather that reads one of `lm_head_vocabs`, with the same dequantization pattern as
 // InsertVocabSub128. CutLMHead gives the LM head model its own copy of the dequantization nodes, so the
