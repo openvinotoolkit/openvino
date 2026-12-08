@@ -396,6 +396,29 @@ TEST_F(CheckModelCacheOnednnConvAZP, ActivationZeroPointRestoredFromCache) {
     ov::test::utils::compare(orig_req.get_output_tensor(), new_req.get_output_tensor(), compiled_model.output().get_element_type());
 }
 
+TEST_F(CheckModelCacheOnednnConvAZP, RecordReplayDynamicNotRestoredFromCache) {
+    auto core = ov::test::utils::PluginCache::get().core();
+    const auto runtime = core->get_property(ov::test::utils::DEVICE_GPU, "GPU_RUNTIME_TYPE").as<std::string>();
+    if (runtime != "ZE") {
+        GTEST_SKIP() << "record/replay requires the Level Zero stream, current GPU runtime: " << runtime;
+    }
+
+    // Compile with the dynamic bypass enabled: the blob must be cached under a key
+    // that includes the replay configuration.
+    auto cached = core->compile_model(make_model(),
+                                      ov::test::utils::DEVICE_GPU,
+                                      ov::AnyMap{ov::cache_dir(cache_dir), {"GPU_RECORD_REPLAY_DYNAMIC", true}});
+    ASSERT_TRUE(cached->get_property("GPU_RECORD_REPLAY_DYNAMIC").as<bool>());
+
+    // A compile without the replay options must miss that cache entry and produce a
+    // fresh graph without the unsafe model-check bypass restored.
+    auto plain = core->compile_model(make_model(),
+                                     ov::test::utils::DEVICE_GPU,
+                                     ov::AnyMap{ov::cache_dir(cache_dir)});
+    ASSERT_FALSE(plain->get_property("GPU_RECORD_REPLAY_DYNAMIC").as<bool>());
+    ASSERT_FALSE(plain->get_property("GPU_RECORD_REPLAY").as<bool>());
+}
+
 TEST_P(CheckWeightlessCacheAccuracyLowPrecision, MatmulWeightsDecompression) {
     ov::test::MatMulDecompressionShapeParams shape_params{{{}, {{1, 4, 16}}}, {1, 16, 32}};
     auto dynShape = shape_params.data_shape.first;
