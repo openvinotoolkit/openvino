@@ -24,6 +24,7 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "ov_ops/rms.hpp"
 #include "shape_inference/custom/rms_norm.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/general_utils.h"
 #ifdef OPENVINO_ARCH_X86_64
 #    include "cpu/x64/cpu_isa_traits.hpp"
@@ -215,12 +216,16 @@ void RMSNorm::execute([[maybe_unused]] const dnnl::stream& strm) {
     m_executor->execute(inputs, getDstMemoryAtPort(0), context->getCpuParallel());
 }
 
+Capabilities RMSNorm::requiredCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op) {
+    return {capability::ov_avx2};
+}
+
 bool RMSNorm::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
         const auto rms = ov::as_type_ptr<const ov::op::internal::RMS>(op);
         if (rms) {
-            if (!ov::with_cpu_x86_avx2()) {
-                errorMessage = "RMSNorm needs avx2+.";
+            if (const auto missing = missing_capabilities(requiredCapabilities(op)); !missing.empty()) {
+                errorMessage = "RMSNorm needs " + missing + ".";
                 return false;
             }
             // check the last dimension of data

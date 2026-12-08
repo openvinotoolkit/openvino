@@ -57,6 +57,7 @@
 #include "openvino/runtime/threading/executor_manager.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
+#include "openvino/util/log.hpp"
 #include "openvino/util/xml_parse_utils.hpp"
 #include "sigstack_manager.h"
 #include "transformations/transformation_pipeline.h"
@@ -431,6 +432,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         }
     }
 #endif
+    store_producer_info(*cloned_model, conf);
     return std::make_shared<CompiledModel>(cloned_model, shared_from_this(), conf, false);
 }
 
@@ -689,9 +691,10 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
         return decltype(ov::range_for_streams)::value_type(range);
     }
     if (name == ov::internal::caching_properties) {
-        // The cached blob is shared by all CPUs of the same architecture: whether it can run on the current CPU is
-        // decided on import by the runtime requirements stored in the blob
-        std::vector<ov::PropertyName> cachingProperties = {ov::device::architecture};
+        // One cache entry per CPU model, so that CPUs sharing a cache directory do not overwrite each other's blob and
+        // a blob of a less capable CPU is not reused silently. The blob itself is not bound to the CPU model: on
+        // import, only the runtime requirements stored in it decide whether it can run on the current CPU
+        std::vector<ov::PropertyName> cachingProperties = {ov::device::full_name};
         return decltype(ov::internal::caching_properties)::value_type(std::move(cachingProperties));
     }
     if (name == ov::intel_cpu::denormals_optimization) {
@@ -958,6 +961,23 @@ std::shared_ptr<ov::ICompiledModel> Plugin::deserialize_model(ModelDeserializerB
         _config.erase(it);
     }
     conf.readProperties(_config, modelType);
+    if (const auto ignored = apply_producer_precision(*model, conf);
+        ignored.has_value() && conf.logLevel >= ov::log::Level::WARNING) {
+        ov::util::LogHelper(ov::util::LOG_TYPE::_LOG_TYPE_WARNING, __FILE__, __LINE__).stream()
+            << "[CPU] The requested inference precision " << ignored.value()
+            << " is ignored for the imported compiled model: it was compiled for inference precision "
+            << conf.inferencePrecision << ", which is used. Compile the model with the requested precision instead.";
+    }
+    if (const auto missing = capabilities_missing_on_producer(*model);
+        !missing.empty() && conf.logLevel >= ov::log::Level::WARNING) {
+        auto log = ov::util::LogHelper(ov::util::LOG_TYPE::_LOG_TYPE_WARNING, __FILE__, __LINE__);
+        log.stream() << "[CPU] The imported compiled model was produced on a less capable CPU (without ";
+        for (size_t i = 0; i < missing.size(); ++i) {
+            log.stream() << (i == 0 ? "" : ", ") << missing[i];
+        }
+        log.stream() << "). It runs correctly here, but may be slower than the model compiled on this CPU; "
+                        "recompile the model for optimal performance.";
+    }
 
     // import config props from caching model
     calculate_streams(conf, model, true);

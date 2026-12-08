@@ -20,6 +20,7 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/gated_residual.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -42,6 +43,7 @@ public:
     void execute(const dnnl::stream& strm) override;
     const std::vector<impl_desc_type>& getDefaultImplPriority() override;
     static bool isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept;
+    static Capabilities requiredCapabilities(const std::shared_ptr<const ov::Node>& op);
     // Whether the op in its compressed form is worth running: isSupportedOperation plus the limits of the oneDNN
     // weights decompression the projections run through, for each of its weights.
     static bool isSupportedCompressedOperation(const std::shared_ptr<const ov::Node>& op) noexcept;
