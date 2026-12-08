@@ -11,8 +11,7 @@
 
 #include "openvino/core/log_util.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 inline std::ostream& log_stream() {
     return std::cout;
@@ -52,8 +51,7 @@ private:
     std::ostringstream m_message;
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp
 
 // ---------------------------------------------------------------------------
 // Call-site macros.

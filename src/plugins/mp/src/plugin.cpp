@@ -41,8 +41,7 @@
 #include "mp_transformations/rank_passes.hpp"
 #include "mp_transformations/rank_weights.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 namespace {
 void expect_one_stream(const ov::AnyMap& config) {
@@ -806,5 +805,4 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model
     OPENVINO_THROW(kNoRemoteContextImport);
 }
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

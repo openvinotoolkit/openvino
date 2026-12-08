@@ -14,8 +14,7 @@
 #include "openvino/runtime/mp/collective_contract.hpp"
 #include "openvino/runtime/mp/properties.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 namespace internal {
 /// Number of ranks of an MP compiled model.
@@ -75,5 +74,4 @@ namespace tp {
 static constexpr Property<bool> shard_only{"MP_TP_SHARD_ONLY"};
 }  // namespace tp
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

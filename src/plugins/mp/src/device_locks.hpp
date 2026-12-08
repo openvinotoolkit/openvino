@@ -11,8 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 /// Process-wide locks of the devices of an MP group, held for a whole MP request.
 ///
@@ -66,5 +65,4 @@ private:
     std::vector<std::shared_ptr<std::mutex>> m_mutexes;
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

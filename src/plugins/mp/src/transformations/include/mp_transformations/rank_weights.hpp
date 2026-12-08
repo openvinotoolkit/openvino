@@ -9,9 +9,7 @@
 
 #include "openvino/core/model.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 /// The weights of the rank models, read off the analyzed model before any of them is built.
 ///
@@ -30,6 +28,4 @@ RankWeights rank_weights(const ov::Model& analyzed, uint32_t world_size);
 /// 0 when the replicated weights alone do not fit.
 size_t min_world_size(const RankWeights& weights, size_t free_bytes);
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

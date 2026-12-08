@@ -15,8 +15,7 @@
 #include "openvino/runtime/tensor.hpp"
 #include "mp/mp_debug.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 class CompiledModel;
 
@@ -97,5 +96,4 @@ private:
     std::vector<std::vector<uint8_t>> m_input_stage_refused;
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

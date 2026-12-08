@@ -13,8 +13,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 namespace {
 
@@ -339,5 +338,4 @@ void CacheController::unregister_request(uint64_t id) {
     m_requests.erase(id);
 }
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

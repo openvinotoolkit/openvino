@@ -17,8 +17,7 @@
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 /// \brief The paged-attention KV cache of a tensor-parallel model, managed by the plugin.
 ///
@@ -92,5 +91,4 @@ private:
 
 using CacheControllerPtr = std::shared_ptr<CacheController>;
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

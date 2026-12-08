@@ -10,9 +10,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 namespace {
 
@@ -282,6 +280,4 @@ int64_t localize(const ShardAnnotation& annotation, size_t listed, int64_t globa
     OPENVINO_THROW("[MP][TP] unknown element mode");
 }
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

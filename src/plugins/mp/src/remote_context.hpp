@@ -10,8 +10,7 @@
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 /// The context of an MP compiled model. An MP model has no single device, so it
 /// gives out host memory only: allocated through rank 0's context, which every
@@ -37,5 +36,4 @@ private:
     ov::SoPtr<ov::IRemoteContext> m_rank0_context;
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

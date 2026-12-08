@@ -28,9 +28,7 @@
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "mp_transformations/annotations.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 namespace {
 
@@ -1138,6 +1136,4 @@ bool TPShardingVerifier::run_on_model(const std::shared_ptr<ov::Model>& model) {
     return false;
 }
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

@@ -12,10 +12,7 @@
 #include "openvino/core/node.hpp"
 #include "mp_transformations/annotations.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
-namespace blocks {
+namespace ov::mp::tp::blocks {
 
 /// Ops a projection's result may pass through on its way to attention or to the next projection.
 bool is_transparent(const ov::Node* node);
@@ -101,7 +98,4 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
                             const std::vector<Segment>& segments,
                             const std::string& block);
 
-}  // namespace blocks
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp::blocks
