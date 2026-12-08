@@ -180,6 +180,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_avg_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_max_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/add_reorders_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/alloc_failure_state_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/arg_max_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/barriers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/batch_to_space_gpu_test.cpp
