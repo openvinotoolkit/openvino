@@ -140,7 +140,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
     // ensuring the buffer remains valid for the lifetime of the graph. Once the graph was created,
     // the instance of CompiledModel takes on the ownership of the buffer.
     // This ensures the validity of the buffer during the lifetime of the compiled model.
-    std::shared_ptr<ov::AlignedBuffer> weight_sharing_constant_buffer_view;
+    wsh::WeightBuffer weight_sharing_constant_buffer_view;
     if (p.get_weight_sharing_ctx()) {
         // It's assumed that the constant is a shared constant with cross-device visibility if the model has
         // a weight sharing context and a valid source buffer and a constant id is registered in the weight sharing context.

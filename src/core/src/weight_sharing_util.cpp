@@ -13,16 +13,14 @@
 #include "openvino/util/variant_visitor.hpp"
 
 namespace {
-std::shared_ptr<ov::IBufferDescriptor> get_descriptor(const ov::util::IBuffer* buffer) {
-    const auto aligned_buffer = dynamic_cast<const ov::AlignedBuffer*>(buffer);
-    return aligned_buffer ? aligned_buffer->get_descriptor() : nullptr;
+ov::wsh::DataID get_source_id(const ov::util::IBuffer& buffer) {
+    return buffer.get_id().value_or(ov::wsh::invalid_source_id);
 }
 
 bool set_source_buffer(ov::wsh::WeightSourceRegistry& sources,
                        const ov::wsh::WeightBuffer& buffer,
                        const std::string& device = {}) {
-    const auto& desc = buffer ? buffer->get_descriptor() : nullptr;
-    const auto source_id = desc ? desc->get_id() : ov::wsh::invalid_source_id;
+    const auto source_id = buffer ? get_source_id(*buffer) : ov::wsh::invalid_source_id;
     if (source_id != ov::wsh::invalid_source_id) {
         sources[source_id] = ov::wsh::WeightSource{device, buffer};
         return true;
@@ -46,11 +44,14 @@ const ov::wsh::WeightMetaData* get_constant_meta(const ov::wsh::WeightRegistry& 
 namespace ov::weight_sharing {
 
 bool Extension::set_constant_in_weight_registry(WeightRegistry& weight_registry, const ov::op::v0::Constant& constant) {
-    if (const auto desc = get_descriptor(constant.m_data.get())) {
-        const auto c_id = Extension::get_constant_id(constant);
-        weight_registry[desc->get_id()][c_id] =
-            WeightMetaData{desc->get_offset(), constant.get_byte_size(), constant.get_element_type()};
-        return true;
+    if (constant.m_data) {
+        if (const auto source_id = constant.m_data->get_id()) {
+            weight_registry[*source_id][Extension::get_constant_id(constant)] =
+                WeightMetaData{constant.m_data->get_properties().offset,
+                               constant.get_byte_size(),
+                               constant.get_element_type()};
+            return true;
+        }
     }
     return false;
 }
@@ -59,10 +60,8 @@ WeightSourceRegistry Extension::get_weight_sources(const Model& model) {
     WeightSourceRegistry src_map;
     for (const auto& node : model.get_ops()) {
         if (const auto const_node = ov::as_type<ov::op::v0::Constant>(node.get())) {
-            if (const auto desc = get_descriptor(const_node->m_data.get())) {
-                if (auto src_buffer = desc->get_source_buffer()) {
-                    src_map.emplace(desc->get_id(), WeightSource{{}, src_buffer});
-                }
+            if (auto src_buffer = get_constant_source_buffer(*const_node)) {
+                src_map.emplace(get_constant_source_id(*const_node), WeightSource{{}, src_buffer});
             }
         }
     }
@@ -80,13 +79,12 @@ WeightRegistry Extension::get_weight_registry(const Model& model) {
 }
 
 DataID Extension::get_constant_source_id(const ov::op::v0::Constant& constant) {
-    const auto desc = get_descriptor(constant.m_data.get());
-    return desc ? desc->get_id() : invalid_source_id;
+    return constant.m_data ? get_source_id(*constant.m_data) : invalid_source_id;
 }
 
 DataID Extension::get_constant_id(const ov::op::v0::Constant& constant) {
-    const auto desc = get_descriptor(constant.m_data.get());
-    return desc ? desc->get_offset() : invalid_constant_id;
+    return (constant.m_data && constant.m_data->get_id()) ? constant.m_data->get_properties().offset
+                                                          : invalid_constant_id;
 }
 
 std::optional<WeightOriginMetaData> Extension::get_constant_origin(const ov::op::v0::Constant& constant) {
@@ -100,25 +98,28 @@ std::optional<WeightOriginMetaData> Extension::get_constant_origin(const ov::op:
     }
 }
 
-std::shared_ptr<ov::AlignedBuffer> Extension::get_constant_source_buffer(const ov::op::v0::Constant& constant) {
-    const auto desc = get_descriptor(constant.m_data.get());
-    return desc ? desc->get_source_buffer() : nullptr;
+WeightBuffer Extension::get_constant_source_buffer(const ov::op::v0::Constant& constant) {
+    if (const auto aligned = std::dynamic_pointer_cast<ov::AlignedBuffer>(constant.m_data)) {
+        const auto desc = aligned->get_descriptor();
+        return desc ? desc->get_source_buffer() : nullptr;
+    } else if (const auto mapped = std::dynamic_pointer_cast<ov::MappedMemory>(constant.m_data)) {
+        return ov::detail::create_mmap_descriptor(mapped)->get_source_buffer();
+    }
+    return nullptr;
 }
 
 void Extension::hint_evict(ov::op::v0::Constant& constant) noexcept {
-    if (constant.m_data) {
-        if (get_descriptor(constant.m_data.get())) {
-            constant.m_data->hint_evict();
-        }
+    if (constant.m_data && constant.m_data->get_id()) {
+        constant.m_data->hint_evict();
     }
 }
 
 ov::util::PrefetchToken Extension::hint_prefetch(const ov::op::v0::Constant& constant) noexcept {
-    return (constant.m_data && get_descriptor(constant.m_data.get())) ? constant.m_data->hint_prefetch()
-                                                                      : ov::util::PrefetchToken{};
+    return (constant.m_data && constant.m_data->get_id()) ? constant.m_data->hint_prefetch()
+                                                          : ov::util::PrefetchToken{};
 }
 
-std::shared_ptr<ov::AlignedBuffer> get_source_buffer(const Context& shared_context, const DataID source_id) {
+WeightBuffer get_source_buffer(const Context& shared_context, const DataID source_id) {
     const auto& weights = shared_context.m_cache_sources;
     if (auto weight_it = weights.find(source_id); weight_it != weights.end()) {
         if (auto source_buffer = weight_it->second.m_weights.lock()) {
@@ -128,9 +129,7 @@ std::shared_ptr<ov::AlignedBuffer> get_source_buffer(const Context& shared_conte
     return nullptr;
 }
 
-std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
-                                              const DataID source_id,
-                                              const DataID constant_id) {
+WeightBuffer get_buffer(const Context& shared_context, const DataID source_id, const DataID constant_id) {
     if (const auto source_it = shared_context.m_cache_sources.find(source_id);
         source_it != shared_context.m_cache_sources.end()) {
         if (auto wt_buffer = source_it->second.m_weights.lock()) {
@@ -147,39 +146,17 @@ std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
     return nullptr;
 }
 
-std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
-                                              const std::shared_ptr<ov::AlignedBuffer>& source_buffer,
-                                              const DataID constant_id) {
+WeightBuffer get_buffer(const Context& shared_context, const WeightBuffer& source_buffer, const DataID constant_id) {
     if (source_buffer) {
-        const auto& desc = source_buffer->get_descriptor();
-        const auto wt_id = desc ? desc->get_id() : ov::wsh::invalid_source_id;
+        const auto wt_id = get_source_id(*source_buffer);
         if (const auto meta_data = get_constant_meta(shared_context.m_weight_registry, wt_id, constant_id)) {
             OPENVINO_ASSERT(meta_data->m_offset <= source_buffer->size() &&
                                 meta_data->m_size <= source_buffer->size() - meta_data->m_offset,
                             "WeightlessCacheAttribute offset/size is out of bounds for source buffer");
-            return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+            return std::make_shared<ov::SharedBuffer<WeightBuffer>>(
                 source_buffer->data_as<char>() + meta_data->m_offset,
                 meta_data->m_size,
                 source_buffer);
-        }
-    }
-    return nullptr;
-}
-
-std::shared_ptr<ov::AlignedBuffer> get_buffer(const Context& shared_context,
-                                              const std::shared_ptr<ov::MappedMemory>& source_buffer,
-                                              const DataID constant_id) {
-    if (source_buffer) {
-        if (const auto source_id = source_buffer->get_id()) {
-            if (const auto meta_data = get_constant_meta(shared_context.m_weight_registry, *source_id, constant_id)) {
-                OPENVINO_ASSERT(meta_data->m_offset <= source_buffer->size() &&
-                                    meta_data->m_size <= source_buffer->size() - meta_data->m_offset,
-                                "WeightlessCacheAttribute offset/size is out of bounds for source buffer");
-                return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(
-                    source_buffer->data() + meta_data->m_offset,
-                    meta_data->m_size,
-                    source_buffer);
-            }
         }
     }
     return nullptr;

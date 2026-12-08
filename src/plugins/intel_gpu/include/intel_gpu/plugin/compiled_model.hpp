@@ -15,6 +15,7 @@
 #include "intel_gpu/plugin/plugin.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 
@@ -129,7 +130,7 @@ private:
     // m_weight_sharing_source_buffers holds strong references to the source buffers, ensuring they remain valid even if
     // the original weight-sharing producer is destroyed.
     ov::internal::WeightSharingCtxPtr m_weight_sharing_context;
-    std::set<std::shared_ptr<ov::AlignedBuffer>> m_weight_sharing_source_buffers;
+    std::set<wsh::WeightBuffer> m_weight_sharing_source_buffers;
 };
 
 }  // namespace ov::intel_gpu
