@@ -118,7 +118,7 @@ std::vector<std::pair<ze_driver_handle_t, ze_device_handle_t>> find_ze_devices()
 
 bool ze_ocl_interop::check_support(ze_device_handle_t ze_device) const {
     auto it = _device_map.find(ze_device);
-    return it != _device_map.end() && it->second != nullptr && check_interop_extension(it->second);
+    return it != _device_map.end() && it->second != nullptr;
 };
 
 void ze_ocl_interop::init() {
