@@ -232,7 +232,15 @@ jobs:
         if: always()
         with:
           name: test-results-functional-gpu-${{ matrix.shard }}
-          path: ${{ env.INSTALL_TEST_DIR }}/TEST-gpu-functional-${{ matrix.shard }}.xml
+          # path: ${{ env.INSTALL_TEST_DIR }}/TEST-gpu-functional-${{ matrix.shard }}.xml
+          path: |
+            ${{ env.TEST_RESULTS_DIR }}/temp/*.log
+            ${{ env.TEST_RESULTS_DIR }}/logs/*.log
+            ${{ env.TEST_RESULTS_DIR }}/logs/*.csv
+            ${{ env.TEST_RESULTS_DIR }}/logs/failed/*.log
+            ${{ env.TEST_RESULTS_DIR }}/logs/crashed/*.log
+            ${{ env.TEST_RESULTS_DIR }}/logs/hanged/*.log
+            ${{ env.TEST_RESULTS_DIR }}/logs/interapted/*.log
           if-no-files-found: 'ignore'
 
   Overall_Status:

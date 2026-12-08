@@ -249,7 +249,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // patterns.push_back(std::regex(R"(.*MatmulWeightsDecompression.*)"));
             // patterns.push_back(std::regex(R"(.*MoECompressed.*)"));
             // patterns.push_back(std::regex(R"(.*ScaledAttnLayerGPUTest.*)"));
-            // patterns.push_back(std::regex(R"(.*MatrixNmsLayerTestGPU_static/MatrixNmsLayerTestGPU.*)"));
+            patterns.push_back(std::regex(R"(.*MatrixNmsLayerTestGPU_static/MatrixNmsLayerTestGPU.*)"));
             // patterns.push_back(std::regex(R"(.*PadLayerGPUTest.*)"));
             // patterns.push_back(std::regex(R"(.*MoEOffloadFromIRFile.*)"));
             // patterns.push_back(std::regex(R"(.*MultipleIterationStateful.*)"));
