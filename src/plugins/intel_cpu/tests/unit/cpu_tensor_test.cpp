@@ -289,15 +289,15 @@ TEST_F(CPUTensorTest, throwsInsteadOfOverflowingWhenConvertingGenuinelyHugeEleme
     OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("overflow"));
 }
 
-TEST_F(CPUTensorTest, u1StridesAreNotBitPacked) {
+TEST_F(CPUTensorTest, u1StridesAreByteStrides) {
     Shape shape{2, 8};
     auto strides = ov::Strides({8, 1});
 
     auto memptr = create_memory(create_memdesc(ov::element::u1, shape, strides));
     std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
     ASSERT_EQ(ov::element::u1, t->get_element_type());
-    ASSERT_EQ(ov::Strides({8, 1}), t->get_strides());
-    ASSERT_EQ(16U, t->get_byte_size());
+    // 8 bits per row == 1 byte; the innermost byte stride is the placeholder
+    ASSERT_EQ(ov::Strides({1, 1}), t->get_strides());
 }
 
 TEST_F(CPUTensorTest, u1StridesSurviveDescToTensorToDescRoundTrip) {
@@ -310,7 +310,7 @@ TEST_F(CPUTensorTest, u1StridesSurviveDescToTensorToDescRoundTrip) {
     const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::SoPtr<ov::ITensor>(t));
 
     ASSERT_EQ(VectorDims({8, 1}), desc->getStrides());
-    ASSERT_EQ(16U, desc->getCurrentMemSize());
+    ASSERT_EQ(2U, desc->getCurrentMemSize());
 }
 
 TEST_F(CPUTensorTest, isContinuousDoesNotThrowForDenseSubByteTensorWithUnalignedShape) {

@@ -85,13 +85,10 @@ CpuBlockedMemoryDescPtr MemoryDescUtils::generateCpuBlockedMemoryDesc(const ov::
     std::iota(blk_order.begin(), blk_order.end(), 0);
 
     auto element_type = tensor->get_element_type();
-    // u1 strides are never bit-packed in CpuBlockedMemoryDesc (see getCurrentMemSizeImp()).
-    const auto can_compute_byte_strides =
-        element_type != ov::element::u1 && ov::util::can_compute_byte_strides(element_type, tensor->get_shape());
 
     VectorDims blk_strides;
 
-    if (!can_compute_byte_strides) {
+    if (!ov::util::can_compute_byte_strides(element_type, tensor->get_shape())) {
         blk_strides = ov::row_major_strides(shape);
     } else if (tensor->get_size() == 0) {
         blk_strides.resize(shape.size());

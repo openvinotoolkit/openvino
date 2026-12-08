@@ -168,13 +168,7 @@ size_t CpuBlockedMemoryDesc::getCurrentMemSizeImp() const {
         }
     }
 
-    const auto prc = getPrecision();
-
-    if (prc == ov::element::u1) {
-        return e_size;
-    }
-
-    const auto byte_size = ov::util::get_memory_size_safe(prc, e_size);
+    const auto byte_size = ov::util::get_memory_size_safe(getPrecision(), e_size);
     OPENVINO_ASSERT(byte_size.has_value(),
                     "CpuBlockedMemoryDesc::getCurrentMemSizeImp overflow while converting elements to byte size");
     OPENVINO_ASSERT(*byte_size <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),

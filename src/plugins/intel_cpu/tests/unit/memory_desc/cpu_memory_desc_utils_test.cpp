@@ -7,6 +7,7 @@
 #include <climits>
 #include <cstdint>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 #include "memory_desc/cpu_blocked_memory_desc.h"
@@ -163,4 +164,14 @@ TEST(GenerateCpuBlockedMemoryDescTest, NonByteAlignedBitWidthFallsBackToRowMajor
     const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::get_tensor_impl(tensor));
 
     EXPECT_EQ(desc->getStrides(), VectorDims({8, 1}));
+}
+
+TEST(CpuBlockedMemoryDescTest, SubByteMemSizeIsBitPacked) {
+    for (const auto& [type, dims, bytes] : {std::tuple{ov::element::u1, VectorDims{2, 8}, size_t{2}},
+                                             std::tuple{ov::element::u1, VectorDims{3, 5}, size_t{2}},
+                                             std::tuple{ov::element::u2, VectorDims{2, 8}, size_t{4}},
+                                             std::tuple{ov::element::u4, VectorDims{2, 8}, size_t{8}}}) {
+        SCOPED_TRACE(type.get_type_name());
+        EXPECT_EQ(CpuBlockedMemoryDesc(type, Shape{dims}).getCurrentMemSize(), bytes);
+    }
 }
