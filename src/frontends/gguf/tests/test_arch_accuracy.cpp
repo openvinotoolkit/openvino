@@ -873,7 +873,8 @@ void check_inkling_paged_attention(const std::string& device,
             set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
             request.infer();
             const auto result = request.get_tensor("logits");
-            return std::vector<float>(result.data<const float>(), result.data<const float>() + result.get_size());
+            const auto* end = result.data<const float>() + result.get_size();
+            return std::vector<float>(end - result.get_shape().back(), end);
         };
         const cnpy::NpyArray* oracle = has_oracle ? &ov_gguf_test::npz_array(arrays, "logits") : nullptr;
         ASSERT_TRUE(!oracle || oracle->shape.size() == 2);
