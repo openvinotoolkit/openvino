@@ -140,11 +140,16 @@ CommonDispatchData DynamicQuantizeKernelOpt::SetDefault(const dynamic_quantize_p
     if (mode == DynQuanMode::SMALL_GS) {
         auto bf_size = get_input_bf_size(params);
         const size_t groups = bf_size.second / params.group_sizes.back();
-        dispatchData.gws = {bf_size.first, groups, 1};
         // The kernel is a sub-group kernel, but every work-item handles one whole group independently. With local size 1
         // a sub-group holds a single work-item and dim 0 (rows) is the fastest one, so neighbouring lanes would be
-        // rows apart. Let a sub-group walk adjacent groups of the same row instead (needs groups % simd == 0).
-        dispatchData.lws = {1, (groups % simd == 0) ? simd : 1, 1};
+        // rows apart. Let a sub-group walk adjacent groups of the same row instead. The local size is the largest divisor
+        // of the group count that fits a sub-group, so GWS stays exactly the number of groups (no padded work-items).
+        size_t lws_groups = simd;
+        while (groups % lws_groups != 0) {
+            --lws_groups;
+        }
+        dispatchData.gws = {bf_size.first, groups, 1};
+        dispatchData.lws = {1, lws_groups, 1};
     } else if (mode == DynQuanMode::LARGE_GS) {
         auto vec_size = get_match_vector_size(params);
         auto bf_size = get_input_bf_size(params);

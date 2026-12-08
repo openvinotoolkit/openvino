@@ -567,9 +567,10 @@ TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs16) {
                                 "dynamic_quantize_gpu_opt");
 }
 
-// Small group size (<= 32) dispatches one work-item per group. The sub-group is formed along the groups dimension when their
-// number is a multiple of the sub-group size (4096 / 32 = 128 groups), otherwise the local size stays 1 (480 / 32 = 15 groups).
-// The cases above use a single row, so these check several rows, dynamic batch and both group-count branches.
+// Small group size (<= 32) dispatches one work-item per group; a sub-group walks adjacent groups of a row. The local size along the
+// groups is the largest divisor of the group count that is <= 16, so the global size is exactly the group count: 4096 / 32 = 128 groups
+// -> 16, 480 / 32 = 15 -> 15, 480 / 16 = 30 -> 15, 64 / 32 = 2 -> 2, 11008 / 32 = 344 -> 8, 544 / 32 = 17 (prime) -> 1. The cases above use a
+// single row, these use several rows. The impl is forced to the opt kernel, which needs the quantized dimension to be a multiple of 32.
 TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e4m3_multi_row) {
     this->test_dynamic_quantization(false, {1, 37, 4096}, {1, 37, 4096}, QuantizationType::Symmetric, 32,
                                 data_types::f8e4m3, data_types::f8e8m0, data_types::dynamic, OutputStorageType::Planar,
@@ -582,8 +583,14 @@ TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e5m2_multi_row_d
                                 "dynamic_quantize_gpu_opt");
 }
 
-TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e4m3_multi_row_groups_not_multiple_of_simd) {
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e4m3_multi_row_odd_group_count) {
     this->test_dynamic_quantization(false, {1, 37, 480}, {1, 37, 480}, QuantizationType::Symmetric, 32,
+                                data_types::f8e4m3, data_types::f8e8m0, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantization_mxf8e4m3_multi_row_two_groups) {
+    this->test_dynamic_quantization(false, {1, 37, 64}, {1, 37, 64}, QuantizationType::Symmetric, 32,
                                 data_types::f8e4m3, data_types::f8e8m0, data_types::dynamic, OutputStorageType::Planar,
                                 "dynamic_quantize_gpu_opt");
 }
@@ -600,8 +607,32 @@ TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_dynam
                                 "dynamic_quantize_gpu_opt");
 }
 
-TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_groups_not_multiple_of_simd) {
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_odd_group_count) {
     this->test_dynamic_quantization(false, {1, 37, 480}, {1, 37, 480}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_odd_group_count_dynamic) {
+    this->test_dynamic_quantization(false, {-1, 37, 480}, {3, 37, 480}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_344_groups) {
+    this->test_dynamic_quantization(false, {1, 37, 11008}, {1, 37, 11008}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs32_multi_row_prime_group_count) {
+    this->test_dynamic_quantization(false, {1, 37, 544}, {1, 37, 544}, QuantizationType::Symmetric, 32,
+                                data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
+                                "dynamic_quantize_gpu_opt");
+}
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs16_multi_row_odd_group_count) {
+    this->test_dynamic_quantization(false, {1, 37, 480}, {1, 37, 480}, QuantizationType::Symmetric, 16,
                                 data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
                                 "dynamic_quantize_gpu_opt");
 }
