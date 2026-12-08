@@ -925,10 +925,7 @@ choose_config_xe2(int head_size, int seq, bool thin_q, bool quantized, bool is_i
 
     if (head_size <= 128) {
         if (is_integrated && arch == gpu_arch::xe3 && !quantized && !is_pa && !thin_q && is_prefill && head_size > 64) {
-            if (seq <= 256) {
-                return &xe3_h128_s256_integrated;
-            }
-            return &xe3_h128_integrated;
+            return (seq > 0 && seq <= 256) ? &xe3_h128_s256_integrated : &xe3_h128_integrated;
         }
         return choose_config_xehpc(head_size, seq, thin_q, quantized, is_integrated, is_pa, is_prefill);
     }
