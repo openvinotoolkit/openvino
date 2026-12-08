@@ -43,12 +43,8 @@ std::shared_ptr<ov::Model> make_model(const ModelOptions& options) {
     auto q = make_param(type, PartialShape{-1, head_num * head_size}, "q");
     auto k = make_param(type, PartialShape{-1, head_num * head_size}, "k");
     auto v = make_param(type, PartialShape{-1, head_num * head_size}, "v");
-    // GPU: key_cache [blocks, kv_heads, head_size, block], value_cache [blocks, kv_heads, block, head_size].
-    // CPU: both [blocks, kv_heads, block, head_size].
-    auto key_cache = make_param(type,
-                                options.cpu_layout ? PartialShape{-1, head_num, block, head_size}
-                                                   : PartialShape{-1, head_num, head_size, block},
-                                "key_cache.0");
+    // Both caches are token-major [blocks, kv_heads, block, head_size]; CPU and GPU differ only in the block size.
+    auto key_cache = make_param(type, PartialShape{-1, head_num, block, head_size}, "key_cache.0");
     auto value_cache = make_param(type, PartialShape{-1, head_num, block, head_size}, "value_cache.0");
     ParameterVector params{q,
                            k,
@@ -126,10 +122,7 @@ std::map<std::string, ov::Tensor> make_prefill_inputs(const ModelOptions& option
     inputs["k"] = create_and_fill_tensor(type, {tokens, head_num * head_size}, InputGenerateData(-1, 2, 32, 2));
     inputs["v"] = create_and_fill_tensor(type, {tokens, head_num * head_size}, InputGenerateData(-1, 2, 32, 3));
     inputs["key_cache.0"] =
-        create_and_fill_tensor(type,
-                               options.cpu_layout ? ov::Shape{block_nums, head_num, block, head_size}
-                                                  : ov::Shape{block_nums, head_num, head_size, block},
-                               InputGenerateData(-1, 2, 32, 5));
+        create_and_fill_tensor(type, {block_nums, head_num, block, head_size}, InputGenerateData(-1, 2, 32, 5));
     inputs["value_cache.0"] =
         create_and_fill_tensor(type, {block_nums, head_num, block, head_size}, InputGenerateData(-1, 2, 32, 6));
     if (options.relative_bias_distances > 0) {

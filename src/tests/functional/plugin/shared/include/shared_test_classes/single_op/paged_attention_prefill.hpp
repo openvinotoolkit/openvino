@@ -25,7 +25,7 @@ struct ModelOptions {
     int64_t head_size;
     int64_t head_num;
     int32_t sliding_window;
-    bool cpu_layout = false;  //< CPU cache layout and block size; GPU otherwise.
+    bool cpu_layout = false;  //< CPU block size and score window; GPU otherwise.
     size_t batch_size = 1;
     bool token_type_ids = false;
     int64_t relative_bias_distances = 0;  //< 0 disables the relative bias.

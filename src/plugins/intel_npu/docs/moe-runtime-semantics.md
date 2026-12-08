@@ -69,9 +69,10 @@ router/expert name hints for legacy exports. Host-routed stages preserve the
 The existing shape-compute folding runs after stage shapes are prepared.
 
 Without an explicit `NPUW_LLM_GENERATE_MOE_HINT`, automatic device routing requires
-NPU architecture `5010`, compiler version 7.29 or later, single-token generation,
-and a supported batched-MoE boundary in every prepared generate variant. Every
-candidate boundary must pass the shared matcher and device-eligibility checks;
+NPU architecture `4000`, `5010` or `6010`, compiler version 7.29 or later,
+single-token generation, and a supported batched-MoE boundary in every prepared
+generate variant. Every candidate boundary must pass the shared matcher and
+device-eligibility checks;
 an unsupported expert body prevents automatic device routing. A name hint alone
 is insufficient. Other cases retain the host-routed default.
 

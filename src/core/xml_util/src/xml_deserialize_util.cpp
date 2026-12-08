@@ -807,7 +807,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
 
         if (getStrAttribute(dn, name, value)) {
             auto buffer = std::make_shared<ov::AlignedBuffer>(value.size());
-            auto data = static_cast<char*>(buffer->get_ptr());
+            auto data = buffer->data_as<char>();
             value.copy(data, value.size());
             a->set(buffer);
         } else if (name == "value" && type == "Const") {
@@ -831,7 +831,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
 
             auto raw_buffer = m_weights_provider->make_region(offset, size);
             auto buffer = ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>::unpack_string_tensor(
-                raw_buffer->get_ptr<char>(),
+                raw_buffer->data_as<char>(),
                 size);
             a->set(buffer);
         }
@@ -900,7 +900,7 @@ void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_p
     if (el_type == element::string) {
         auto raw_buffer = m_weights_provider->make_region(offset, size);
         auto buffer = ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>::unpack_string_tensor(
-            raw_buffer->get_ptr<char>(),
+            raw_buffer->data_as<char>(),
             size);
         adapter.set(buffer);
     } else {

@@ -113,7 +113,7 @@ class TestInstanceNormEvalMode(PytorchLayerTest):
         # to hand the graph to the converter as is.
         scripted = torch.jit.script(model)
         with pytest.raises(ov.frontend.OpConversionFailure):
-            ov.convert_model(scripted, example_input=(example, ))
+            ov.convert_model(scripted, dynamo=False, example_input=(example, ))
 
     @pytest.mark.precommit
     @pytest.mark.nightly
@@ -124,5 +124,5 @@ class TestInstanceNormEvalMode(PytorchLayerTest):
         model, _ = self.create_model("both")
         example = torch.randn(3, 6, 10, 5)
         # control case: with both statistics provided the same scripted model must still convert
-        ov_model = ov.convert_model(torch.jit.script(model), example_input=(example, ))
+        ov_model = ov.convert_model(torch.jit.script(model), example_input=(example, ), dynamo=False)
         assert ov_model is not None
