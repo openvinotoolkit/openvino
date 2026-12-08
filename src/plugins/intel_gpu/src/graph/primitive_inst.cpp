@@ -3904,7 +3904,11 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
         // The shapes of the following nodes are often known now (e.g. right after a new input shape): create the static impls
         // they will need in parallel instead of one by one when execution reaches them.
         inst.get_network().create_static_impls_ahead(inst);
-        static_impl = find_impl(node, updated_params, shape_types::static_shape);
+        // A following primitive with equal params, e.g. an identical convolution, may have got this impl created ahead
+        static_impl = inst.get_network().take_static_impl_created_ahead(updated_params);
+        if (!static_impl) {
+            static_impl = find_impl(node, updated_params, shape_types::static_shape);
+        }
     }
     if (!static_impl) {
         auto stringify_layouts = [](const std::vector<layout>& layouts) {

@@ -110,9 +110,9 @@ public:
     engine& get_engine() const { return _engine; }
 
     /// @brief Called when @p trigger has to create its static impl synchronously. Predicts the layouts of the following nodes from
-    /// the current ones the way update_shape() computes them, creates the static impls of those that
-    /// primitive_inst::can_create_static_impl_ahead() on a few threads and waits for them. The impls are kept for
-    /// take_static_impl_created_ahead() until the next execution starts.
+    /// the current ones the way update_shape() computes them and, if at least two of those that
+    /// primitive_inst::can_create_static_impl_ahead() need a new static impl, creates them on a few threads and waits for them.
+    /// The impls are kept for take_static_impl_created_ahead() until the next execution starts.
     void create_static_impls_ahead(const primitive_inst& trigger);
     /// @brief Returns the impl that create_static_impls_ahead() created in the current execution for @p params, or nullptr
     std::unique_ptr<primitive_impl> take_static_impl_created_ahead(const kernel_impl_params& params);

@@ -289,7 +289,9 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     configure_primitives_second_output();
     build_insts_deps();
     build_exec_order();
+    // Impls are created ahead only when at least two are created at once, which needs two streams in the task executor
     _create_static_impls_ahead = _is_dynamic && get_config().get_runtime_impl_creation_threads() >= 2 && _program->get_task_executor() != nullptr &&
+                                 _program->get_task_executor()->get_streams_num() >= 2 &&
                                  std::any_of(_exec_order.begin(), _exec_order.end(), [](const std::shared_ptr<primitive_inst>& inst) {
                                      return inst->can_create_static_impl_ahead();
                                  });
@@ -1292,19 +1294,23 @@ void network::create_static_impls_ahead(const primitive_inst& trigger) {
             })) {
             continue;
         }
+        to_create.push_back(std::move(p));
+    }
+    // A single impl would be created alone while the inference thread waits, so it is left to its primitive: creating it here
+    // only delays the trigger
+    if (to_create.size() < 2) {
+        return;
+    }
 #ifdef ENABLE_ONEDNN_FOR_GPU
+    for (auto& item : to_create) {
         // create() modifies attrs_onednn, so every creation gets its own, built as in primitive_inst::update_impl()
         auto attrs = std::make_shared<dnnl::primitive_attr>();
         std::vector<fused_primitive_desc_onednn> fused_desc_onednn;
-        p.inst->get_node().create_onednn_primitive_attributes(p.params.fused_desc, attrs, fused_desc_onednn, &p.params);
-        p.params.attrs_onednn = attrs;
-        p.params.fused_desc_onednn = fused_desc_onednn;
+        item.inst->get_node().create_onednn_primitive_attributes(item.params.fused_desc, attrs, fused_desc_onednn, &item.params);
+        item.params.attrs_onednn = attrs;
+        item.params.fused_desc_onednn = fused_desc_onednn;
+    }
 #endif
-        to_create.push_back(std::move(p));
-    }
-    if (to_create.empty()) {
-        return;
-    }
 
     // The inference thread waits until all are done, so nothing runs behind it and nothing outlives this call. Each task
     // writes only the slots of the items it took.
