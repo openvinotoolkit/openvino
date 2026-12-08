@@ -13,6 +13,7 @@
 
 #include "arg_max_min_inst.h"
 #include "assign_inst.h"
+#include "border_inst.h"
 #include "broadcast_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
@@ -298,6 +299,11 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
     if (is_constant()) {
         ev = mem_new->copy_from(get_network().get_stream(), *_outputs[idx], false);
     } else {
+        // A pool buffer replaced by other memory is no longer used here. Return it, or the next realloc_outputs()
+        // releases the new memory instead and the pool keeps the buffer for good.
+        if (idx == 0 && is_dynamic()) {
+            release_and_clear_output_memory();
+        }
         _outputs[idx] = mem_new;
         _max_output_layout_count[idx] = mem_new->get_layout().get_linear_size();
         // Refresh dynamic arguments during preparation even if the input shape is unchanged.
@@ -329,6 +335,15 @@ void primitive_inst::update_shape() {
                                    << " was: " << _impl_params->get_input_layout(i).to_short_string() << " now: " << new_shape.to_short_string() << std::endl;
             _impl_params->input_layouts[i] = new_shape;
             input_shape_changed = true;
+        }
+    }
+    // Shape inference and impl selection of convolution / deconvolution use weights_layout. It is taken from the node,
+    // so for runtime weights with a dynamic shape it must follow the actual weights input
+    if (_impl_params->weights_layout.has_value() && (get_node().is_type<convolution>() || get_node().is_type<deconvolution>())) {
+        const auto weights_idx = get_node().get_primitive()->input.size();
+        const auto& weights_pshape = _impl_params->get_input_layout(weights_idx).get_partial_shape();
+        if (_impl_params->weights_layout->get_partial_shape() != weights_pshape) {
+            _impl_params->weights_layout = _impl_params->weights_layout->clone_with_other_shape(weights_pshape);
         }
     }
     if (get_node().is_type<read_value>()) {
@@ -1706,7 +1721,20 @@ bool primitive_inst::use_async_compilation() {
         }
     }
 
-    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls ||
+    // Some shape-agnostic kernels are much slower than the static kernels of the same primitive (e.g. resample_ref and
+    // resample_opt for blocked layouts, or the reference and the blocked depthwise deconvolution), so repeated shapes
+    // get a static impl compiled in the background. Border, concatenation and permute have had shape-agnostic kernels
+    // for planar layouts before, so only their b_fs_yx_fsv16 ones do this.
+    const auto* selected_impl = node.get_selected_impl();
+    const auto is_fsv16 = [](const layout& l) {
+        return l.format == format::b_fs_yx_fsv16;
+    };
+    const bool compile_static_impls = selected_impl != nullptr && selected_impl->is_dynamic() &&
+                                      (node.is_type<resample>() || node.is_type<deconvolution>() ||
+                                       ((node.is_type<border>() || node.is_type<concatenation>() || node.is_type<permute>()) &&
+                                        (is_fsv16(node.get_input_layout(0)) || is_fsv16(node.get_output_layout()))));
+
+    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls || compile_static_impls ||
             (get_node().is_type<softmax>() && (get_node().get_selected_impl() != nullptr) &&
              get_node().get_selected_impl()->get_kernel_name().find("softmax_gpu_ref") != std::string::npos));
 }
@@ -2198,11 +2226,14 @@ void primitive_inst::do_runtime_in_place_concat() const {
     if (_update_shape_done_by_other) {
         return;
     }
-    if (get_users().size() != 1) {
+    // The detached instances propagate_constants runs have no user instances (network::add_detached_instance does not
+    // build them), so they cannot be concatenated in place at runtime
+    const auto& user_insts = get_user_insts();
+    if (get_users().size() != 1 || user_insts.size() != 1) {
         return;
     }
 
-    auto* concat_inst = get_user_insts().front();
+    auto* concat_inst = user_insts.front();
 
     if (!concat_inst->get_node().is_type<concatenation>() || !concat_inst->get_node().can_be_optimized() || !concat_inst->get_node().is_runtime_skippable()) {
         return;
@@ -3281,6 +3312,17 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     };
 
     const auto& device_info = _engine.get_device_info();
+    GPU_DEBUG_IF(node.is_dynamic_output_layout() && !out_layout.is_static()) {
+        const auto element_size = data_type_traits::size_of(out_layout.data_type);
+        size_t max_shape_bytes = element_size;
+        for (const auto dim : out_layout.get_partial_shape().get_max_shape()) {
+            OPENVINO_ASSERT(dim == 0 || max_shape_bytes <= device_info.max_global_mem_size / dim,
+                            node.id(),
+                            ": dynamic output upper bound exceeds device memory: ",
+                            out_layout.to_short_string());
+            max_shape_bytes *= dim;
+        }
+    }
     auto layout = out_layout.clone_with_other_shape(out_layout.get_partial_shape().get_max_shape());
     bool usm_device_allocatable = true;
     const auto& total_device_input_mem_size = std::accumulate(impl_params.input_layouts.begin(), impl_params.input_layouts.end(), (uint64_t)0, device_mem_acc);
