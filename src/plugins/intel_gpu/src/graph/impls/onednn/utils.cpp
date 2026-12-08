@@ -3,11 +3,15 @@
 //
 
 #include "utils.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 
 #include <oneapi/dnnl/dnnl_debug.h>
 
 #include <algorithm>
 #include <numeric>
+
+#include "deconvolution_inst.h"
+#include "fully_connected_inst.h"
 
 namespace cldnn {
 namespace onednn {
@@ -128,23 +132,46 @@ int64_t get_compressed_weights_rank(const layout& weights_layout) {
     return std::max<int64_t>(2, rank);
 }
 
-int64_t get_ngroups(const layout& weights_layout, const layout& compressed_layout, bool weights_transposed) {
-    const auto weights_rank = get_compressed_weights_rank(weights_layout);
-    const auto ifm_dim_idx = weights_transposed ? (weights_rank - 1) : (weights_rank - 2);
-    const auto oc_dim_idx = weights_transposed ? (weights_rank - 2) : (weights_rank - 1);
-    const auto ifm = std::max<int64_t>(1, weights_layout.get_dim(ifm_dim_idx));
-    const auto oc = std::max<int64_t>(1, weights_layout.get_dim(oc_dim_idx));
-    const auto batch = std::max<int64_t>(1, static_cast<int64_t>(weights_layout.count()) / (ifm * oc));
-    return std::max<int64_t>(1, static_cast<int64_t>(compressed_layout.count()) / (oc * batch));
-}
-
-std::pair<int64_t, int64_t> get_scale_groups(const layout& weights_layout,
-                                             const layout& scale_layout,
-                                             bool weights_transposed) {
-    const auto weights_rank = get_compressed_weights_rank(weights_layout);
-    const int64_t ifm = weights_layout.get_dim(weights_transposed ? weights_rank - 1 : weights_rank - 2);
-    const int64_t ngroups = get_ngroups(weights_layout, scale_layout, weights_transposed);
-    return {ngroups, ifm / ngroups};
+fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
+                                                    const layout& weights,
+                                                    const layout& param,
+                                                    bool param_transposed,
+                                                    bool new_shape_infer) {
+    const auto k_size = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 1 : 2));
+    if (param.count() == 1) {
+        return {1, k_size, 0, false};
+    }
+    const auto& shape = param.get_partial_shape();
+    const size_t rank = std::min(fc.weights_rank, shape.size());
+    const size_t extra = shape.size() - rank;
+    const auto unit = [](const ov::Dimension& dim) { return dim == 1; };
+    const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
+    const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
+    const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
+    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
+    const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
+    const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
+    int64_t group_count = 1;
+    if (!shared_channels && !shared_batches) {
+        group_count = static_cast<int64_t>(param.count()) / std::max<int64_t>(1, channels * batches);
+    } else if (rank >= 2) {
+        group_count = param.get_dim(base + rank - (param_transposed ? 1 : 2));
+    }
+    const auto ngroups = std::max<int64_t>(1, group_count);
+    const int per_oc = 1 << (fc.input_size - 1);
+    if (ngroups == 1 && !shared_channels && (batches == 1 || shared_batches)) {
+        return {1, k_size, per_oc, false};
+    }
+    int mask = (1 << fc.input_size) - 1;
+    if (shared_channels) {
+        mask &= ~per_oc;
+    }
+    if (shared_batches) {
+        mask &= ~(1 << (fc.input_size - fc.weights_rank));
+    }
+    return {ngroups, k_size / ngroups, mask, true};
 }
 
 bool is_supported_scale_group(int64_t ngroups, int64_t group_size) {
@@ -394,7 +421,7 @@ public:
     }
 
     // Preserves the original tensor rank during conversion. cldnn::layout only supports 4D to 6D tensors.
-    // If it's a blocked format or grouped format, a 4D tensor cannot be converted to 3D, so it must be set by the caller.
+    // A blocked format keeps 4D without it; other formats with no 3D entry (e.g. grouped ones) need it set by the caller.
     MemoryDescriptorBuilder& keep_rank() {
         _keep_rank = true;
         return *this;
@@ -489,6 +516,9 @@ private:
                     fmt_tag = it->second;
                 } else if (_layout.format == cldnn::format::custom) {
                     fmt_tag = dnnl::memory::format_tag::any;
+                } else if (cldnn::format::is_blocked(_layout.format)) {
+                    // format_map_cldnn_4d_to_onednn_3d has no blocked format: keep the 4D dims, as keep_rank() does
+                    dims = convert_tensor(_layout.get_tensor(), cldnn::format::dimension(_layout.format), cldnn::format::is_grouped(_layout.format));
                 } else {
                     OPENVINO_THROW("[GPU] Unexpected layout format " + _layout.to_short_string());
                 }
@@ -1003,18 +1033,76 @@ size_t get_post_ops_count(const program_node& node) {
     return onednn_post_ops_count;
 }
 
+bool is_supported_prelu_slope(const program_node& node, const layout& output_layout, const layout& slope_layout) {
+    if (slope_layout.is_dynamic()) {
+        return false;
+    }
+    if (slope_layout.count() == 1) {
+        return true;
+    }
+
+    auto output_shape = output_layout.get_partial_shape();
+    const bool is_3d_fc = node.is_type<fully_connected>() && node.as<fully_connected>().get_primitive()->input_size > 2;
+    const size_t channel_axis = is_3d_fc ? 2 : 1;
+    const auto slope_shape = slope_layout.get_shape();
+    // A deconvolution with a dynamic input reports a fully dynamic output, so take its output features from the weights
+    if (node.is_type<deconvolution>() && output_shape.rank().is_static() && output_shape.size() > channel_axis && output_shape[channel_axis].is_dynamic()) {
+        const auto& deconv = node.as<deconvolution>();
+        const auto& weights_layout = deconv.weights().get_output_layout();
+        if (weights_layout.is_static()) {
+            const auto oiyx_weights = weights_layout.convert_to_weights_layout(deconv.get_primitive()->grouped_weights_shape);
+            output_shape[channel_axis] = ov::Dimension(oiyx_weights.group() * oiyx_weights.ofm());
+        }
+    }
+    if (output_shape.rank().is_dynamic() || output_shape.size() <= channel_axis || output_shape[channel_axis].is_dynamic()) {
+        return false;
+    }
+
+    const auto channel_size = static_cast<size_t>(output_shape[channel_axis].get_length());
+    if (slope_shape.size() == 1) {
+        return slope_shape[0] == channel_size;
+    }
+    // FC slope layouts use the logical per-output-channel axis even when the producer layout is rank-expanded.
+    if (node.is_type<fully_connected>()) {
+        return slope_shape.size() > channel_axis && slope_shape[channel_axis] == slope_layout.count();
+    }
+    if (slope_shape.size() > output_shape.size()) {
+        return false;
+    }
+
+    const auto offset = output_shape.size() - slope_shape.size();
+    bool has_channel_axis = false;
+    for (size_t i = 0; i < slope_shape.size(); ++i) {
+        const auto output_axis = i + offset;
+        if (output_axis == channel_axis) {
+            has_channel_axis = true;
+            if (slope_shape[i] != channel_size) {
+                return false;
+            }
+        } else if (slope_shape[i] != 1) {
+            return false;
+        }
+    }
+    return has_channel_axis;
+}
+
 bool is_supported_post_ops(const program_node& node) {
     if (get_post_ops_count(node) > 32) {
         return false;
     }
 
     const auto& fused_primitives = node.get_fused_primitives();
-    return std::all_of(fused_primitives.begin(), fused_primitives.end(), [](const auto& fo) {
+    return std::all_of(fused_primitives.begin(), fused_primitives.end(), [&node](const auto& fo) {
         if (fo.template is_type<activation>()) {
             // Some activations aren't implemented in oneDNN
             auto activation_prim = fo.template typed_desc<activation>();
             if (activation_prim->activation_function == activation_func::negative || activation_prim->activation_function == activation_func::negation ||
                 activation_prim->activation_function == activation_func::sign) {
+                return false;
+            }
+            if (activation_prim->activation_function == activation_func::relu_negative_slope && activation_prim->additional_params_input.is_valid() &&
+                fo.has_outer_dep() &&
+                !is_supported_prelu_slope(node, node.get_output_layout(), node.get_dependency(fo.outer_dep_start_idx).get_output_layout())) {
                 return false;
             }
         }

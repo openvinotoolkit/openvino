@@ -50,6 +50,7 @@ enum class EncoderTopology {
     UNIFIED_AUDIO,
     MINICPM46,
     MUSE_GLIMMER,
+    INKLING2,
     PHI4,
     LFM2,
     GEMMA4_AUDIO,
@@ -86,12 +87,13 @@ constexpr ProjectorTopology projector_catalog[] = {
     {"vision", "phi4", EncoderTopology::PHI4},
     {"vision", "lfm2", EncoderTopology::LFM2, 0, ProjectorLayout::Image},
     {"vision", "muse-glimmer", EncoderTopology::MUSE_GLIMMER, 0, ProjectorLayout::WindowedPatches},
+    {"vision", "inkling2v", EncoderTopology::INKLING2},
     {"vision", "gemma4v", EncoderTopology::GEMMA4, RMS_NORM, ProjectorLayout::PaddedPatches},
     {"vision", "gemma4uv", EncoderTopology::UNIFIED_VISION, 0, ProjectorLayout::PaddedPatches},
     {"audio", "gemma4a", EncoderTopology::GEMMA4_AUDIO, 0, ProjectorLayout::Unsupported, AudioLayout::Gemma4},
     {"audio", "lfm2a", EncoderTopology::LFM2_AUDIO},
     {"audio", "gemma4ua", EncoderTopology::UNIFIED_AUDIO, 0, ProjectorLayout::Unsupported, AudioLayout::UnifiedGemma4},
-    {"vision", "minicpmv4_6", EncoderTopology::MINICPM46},
+    {"vision", "minicpmv4_6", EncoderTopology::MINICPM46, SWAPPED_FFN},
     {"vision", "minicpmv4_7", EncoderTopology::MINICPM46, 0, ProjectorLayout::PackedPatches},
     {"audio", "qwen3a", EncoderTopology::QWEN3_AUDIO},
     {"audio", "qwen3tts_spkenc", EncoderTopology::QWEN3_SPEAKER},
@@ -240,6 +242,13 @@ EncoderConfig config(const GgufMetadata& meta, const std::string& modality, cons
             c.activation = "GGML_UNARY_OP_GELU_ERF";
             OPENVINO_ASSERT(c.merge > 0 && c.width / c.heads % 4 == 0,
                             "[GGUF] invalid Muse Glimmer merge or rotary head dimensions");
+            return c;
+        }
+        if (c.topology == EncoderTopology::INKLING2) {
+            c.merge = positive(meta, key + "spatial_merge_size");
+            c.activation = "GGML_UNARY_OP_GELU_ERF";
+            OPENVINO_ASSERT(c.merge > 1 && c.width / c.heads % 4 == 0,
+                            "[GGUF] Inkling vision requires spatial merging and rotary head width divisible by four");
             return c;
         }
         if (c.topology == EncoderTopology::RESAMPLER) {
@@ -704,6 +713,8 @@ private:
             return qwen_vision(c);
         if (c.topology == EncoderTopology::MUSE_GLIMMER)
             return muse_glimmer_vision(c);
+        if (c.topology == EncoderTopology::INKLING2)
+            return inkling_vision(c);
         if (c.topology == EncoderTopology::RESAMPLER)
             return resampler_vision(c);
         auto x = g.add_input("vision.pixel_values", ov::element::f32, {1, 3, c.image_size, c.image_size});
@@ -865,6 +876,23 @@ private:
             x = slice(x, 2, 0, -1);  // no break after the final row
         }
         return x;
+    }
+    GgufValue inkling_vision(const EncoderConfig& c) {
+        const auto pixels = g.add_input("vision.pixel_values", ov::element::f32, {1, 3, -1, -1});
+        const auto spatial = convolution(pixels, "v.patch_embd.weight", c.patch);
+        auto x = patch_embeddings(spatial, c.width);
+        auto learned =
+            resize_square_table(g.tensors().require("v.position_embd.weight"), spatial, c.width, 1, "Inkling");
+        x = add(x, reshape(transpose(learned, {0, 2, 3, 1}), {1, 1, -1, c.width}));
+        const auto cls = add(g.tensors().require("v.class_embd"), g.tensors().require("v.class_position_embd.weight"));
+        x = concat(reshape(cls, {1, 1, 1, c.width}), x, 1);
+        g.tensors().require("v.pre_ln.weight");
+        g.tensors().require("v.pre_ln.bias");
+        x = vit(x, c, {}, index_input("position_x"), {}, index_input("position_y"));
+        x = slice(x, 2, 1, std::numeric_limits<int64_t>::max() - 1);
+        x = gather_rows(x, "merge_indices");
+        x = reshape(x, {1, 1, -1, c.width * c.merge * c.merge});
+        return ffn(x, "mm.1", "mm.2", "GGML_UNARY_OP_GELU_ERF");
     }
     GgufValue minicpm46(const EncoderConfig& c) {
         auto pixels = g.add_input("vision.pixel_values", ov::element::f32, {1, 3, -1, -1});
@@ -1424,7 +1452,20 @@ private:
             return linear(x, "mm.a.mlp.2");
         }
         if (c.projector == "meralion") {
-            x = g.node("GGML_UNARY_OP_SILU", {linear(norm(x, "mm.a.norm_pre", c.eps), "mm.a.mlp.0")});
+            // Publisher exports keep a per-frame norm_pre; like ggml's broadcast, tile it over stacked frames.
+            const auto width = x.ne(0);
+            const auto tiled = [&](const GgufValue& v) {
+                if (!v || v.ne(0) == width)
+                    return v;
+                OPENVINO_ASSERT(v.ne(0) > 0 && width % v.ne(0) == 0,
+                                "[GGUF] MERaLiON norm_pre width must divide stacked width");
+                return g.node("GGML_OP_REPEAT", {v}, 0, {{"repeats", std::vector<int64_t>{width / v.ne(0)}}});
+            };
+            x = g.build_norm_ln(x,
+                                tiled(g.tensors().require("mm.a.norm_pre.weight")),
+                                tiled(g.tensors()("mm.a.norm_pre.bias")),
+                                c.eps);
+            x = g.node("GGML_UNARY_OP_SILU", {linear(x, "mm.a.mlp.0")});
             x = mul(g.node("GGML_UNARY_OP_SILU", {linear(x, "mm.a.mlp.1")}), linear(x, "mm.a.mlp.2"));
             return linear(x, "mm.a.mlp.3");
         }
