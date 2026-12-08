@@ -25,6 +25,8 @@ using ov::test::npuw::WhisperConfig;
 
 class FakeSubCompiledModel;
 
+std::vector<std::vector<int64_t>> g_generate_masks;
+
 class FakeSubInferRequest final : public ov::ISyncInferRequest {
 public:
     explicit FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledModel> compiled_model);
@@ -108,6 +110,12 @@ FakeSubInferRequest::FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledMo
 }
 
 void FakeSubInferRequest::infer() {
+    const auto& inputs = get_compiled_model()->inputs();
+    if (ov::npuw::util::find_port_by_name(inputs, "cache_position")) {
+        const auto mask =
+            ov::ISyncInferRequest::get_tensor(ov::npuw::util::find_port_by_name(inputs, "attention_mask").value());
+        g_generate_masks.emplace_back(mask->data<int64_t>(), mask->data<int64_t>() + mask->get_size());
+    }
     for (const auto& output : get_compiled_model()->outputs()) {
         auto tensor = ov::ISyncInferRequest::get_tensor(output);
         std::memset(tensor->data(), 0, tensor->get_byte_size());
@@ -164,6 +172,30 @@ protected:
                               ov::get_tensor_impl(encoder_hidden_states));
     }
 
+    std::vector<std::vector<int64_t>> decode_masks(bool with_rejected_prefill) {
+        g_generate_masks.clear();
+        auto request = std::make_shared<ov::npuw::WhisperInferRequest>(m_compiled);
+        const auto encoder_states = make_encoder_hidden_states(WhisperConfig{}.max_source_positions, kHiddenSize);
+        auto set = [&](const ov::Tensor& input_ids) {
+            const auto& inputs = request->get_inputs();
+            request->set_tensor(ov::npuw::util::find_port_by_name(inputs, "input_ids").value(),
+                                ov::get_tensor_impl(input_ids));
+            request->set_tensor(ov::npuw::util::find_port_by_name(inputs, "encoder_hidden_states").value(),
+                                ov::get_tensor_impl(encoder_states));
+        };
+        set(make_input_ids(2));
+        request->infer();
+        set(make_input_ids(1));
+        request->infer();
+        if (with_rejected_prefill) {
+            set(make_input_ids(ov::npuw::LLMCompiledModel::whisper_max_prompt_size + 60));
+            EXPECT_ANY_THROW(request->infer());
+            set(make_input_ids(1));
+        }
+        request->infer();
+        return g_generate_masks;
+    }
+
     static constexpr size_t kHiddenSize = 64;
 
     std::shared_ptr<ov::IPlugin> m_plugin;
@@ -218,6 +250,21 @@ TEST_F(WhisperInferRequestSecurityTest, MismatchedEncoderHiddenStatesIsRejected)
                make_encoder_hidden_states(WhisperConfig{}.max_source_positions + 1, kHiddenSize));
 
     OV_EXPECT_THROW_HAS_SUBSTRING(m_request->infer(), ov::Exception, "does not match the compiled prefill input");
+}
+
+TEST_F(WhisperInferRequestSecurityTest, ShortEncoderHiddenStatesIsRejected) {
+    set_inputs(make_input_ids(ov::npuw::LLMCompiledModel::whisper_max_prompt_size),
+               make_encoder_hidden_states(WhisperConfig{}.max_source_positions - 1, kHiddenSize));
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(m_request->infer(), ov::Exception, "does not match the compiled prefill input");
+}
+
+TEST_F(WhisperInferRequestSecurityTest, RejectedPrefillKeepsActiveDecodeState) {
+    const auto uninterrupted = decode_masks(false);
+    const auto interrupted = decode_masks(true);
+
+    ASSERT_EQ(uninterrupted.size(), 2u);
+    EXPECT_EQ(interrupted, uninterrupted);
 }
 
 }  // namespace
