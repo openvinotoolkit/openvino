@@ -19,7 +19,7 @@ def signature(line):
     return line
 
 
-def analysis_commands(build_dir, prepared_commands, configured_commands):
+def analysis_commands(build_dir, prepared_commands, configured_commands, *, inputs_only=False):
     prepared = Counter(map(signature, prepared_commands))
     configured = Counter()
     analysis = []
@@ -33,9 +33,10 @@ def analysis_commands(build_dir, prepared_commands, configured_commands):
             raise ValueError(f"Unsupported clang-tidy command: {args[:3]}")
         separator = args.index("--")
         compiler = args[separator + 1 :]
-        obj = build_dir / compiler[compiler.index("-o") + 1]
-        if not obj.is_file():
-            raise ValueError(f"Prepared object is missing: {obj}")
+        if not inputs_only:
+            obj = build_dir / compiler[compiler.index("-o") + 1]
+            if not obj.is_file():
+                raise ValueError(f"Prepared object is missing: {obj}")
 
         launchers = [i for i in range(3, separator) if args[i].startswith("--launcher=")]
         if not launchers:
@@ -63,6 +64,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--prepared-commands", type=Path, required=True)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--inputs-only", action="store_true", help="Allow missing objects when analysis runs alongside compilation")
     parser.add_argument("--jobs", type=int, required=True)
     parser.add_argument("targets", nargs="+")
     args = parser.parse_args()
@@ -71,7 +73,7 @@ def main():
         ["ninja", "-f", f"build-{args.config}.ninja", "-t", "commands", *args.targets], cwd=args.build_dir, text=True
     ).splitlines()
     try:
-        commands = analysis_commands(args.build_dir, args.prepared_commands.read_text().splitlines(), configured)
+        commands = analysis_commands(args.build_dir, args.prepared_commands.read_text().splitlines(), configured, inputs_only=args.inputs_only)
     except ValueError as error:
         sys.exit(str(error))
 

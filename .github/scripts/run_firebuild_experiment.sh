@@ -51,7 +51,7 @@ if [[ "${1##*/}" == cmake ]]; then
         pass_name='link'
     else
         sccache --zero-stats
-        pass_name='clang-tidy and link'
+        pass_name='clang-tidy build'
     fi
 fi
 

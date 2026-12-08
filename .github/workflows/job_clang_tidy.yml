@@ -48,11 +48,19 @@ on:
         type: string
         required: true
       prepare-only:
-        description: 'Compile the shared build before running separate clang-tidy analyses'
+        description: 'Build and upload a snapshot for downstream build or clang-tidy jobs'
+        type: boolean
+        default: false
+      finish-prepared-build:
+        description: 'Compile and link a restored build with clang-tidy disabled'
+        type: boolean
+        default: false
+      prepared-inputs-only:
+        description: 'The restored snapshot contains generated inputs and may omit compiled objects'
         type: boolean
         default: false
       prepared-build-artifact:
-        description: 'Artifact to upload during preparation or restore before analysis'
+        description: 'Build snapshot to upload during preparation or restore in a downstream job'
         type: string
         default: ''
       initial-cmake-extra-args:
@@ -146,8 +154,6 @@ jobs:
         if: inputs.firebuild-experiment
         id: tidy_cache_inputs
         env:
-          PREPARE_ONLY: ${{ inputs.prepare-only }}
-          PREPARED_ARTIFACT: ${{ inputs.prepared-build-artifact }}
           ANALYSIS_PROFILE: ${{ inputs.compile-commands-artifact }}
           BUILD_IMAGE: ${{ inputs.image }}
           FIREBUILD_SYCL_COMPILE: ${{ inputs.firebuild-sycl-compile }}
@@ -160,11 +166,8 @@ jobs:
             [[ "${CC##*/}" == icx && "${CXX##*/}" == icpx ]]
             printf '%s\n' 'CMAKE_C_COMPILER_LAUNCHER=' 'CMAKE_CXX_COMPILER_LAUNCHER=' >> "$GITHUB_ENV"
           fi
-          if [[ "$PREPARE_ONLY" != true && -n "$PREPARED_ARTIFACT" ]]; then
-            read -r snapshot _ < <(sha256sum "${RUNNER_TEMP}/prepared-build.tar.gz")
-          else
-            snapshot=$("${git_src[@]}" rev-parse HEAD)
-          fi
+          # Archive metadata can change on a rerun. Firebuild validates each process's file inputs.
+          snapshot=$("${git_src[@]}" rev-parse HEAD)
           key=$({
             printf '%s\n' "$snapshot" "$ANALYSIS_PROFILE" "$BUILD_IMAGE" "$FIREBUILD_SYCL_COMPILE"
             dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort
@@ -173,7 +176,7 @@ jobs:
           printf 'Firebuild input snapshot %s\n' "$snapshot"
 
       - name: Capture prepared Ninja recipes
-        if: ${{ inputs.firebuild-experiment && !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
+        if: ${{ inputs.firebuild-experiment && !inputs.prepare-only && !inputs.finish-prepared-build && inputs.prepared-build-artifact != '' }}
         env:
           BUILD_TARGET: ${{ inputs.build-target }}
         run: |
@@ -186,7 +189,7 @@ jobs:
         run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
 
       - name: Start compiler cache before Firebuild
-        if: inputs.firebuild-experiment && !inputs.firebuild-sycl-compile && (inputs.prepare-only || inputs.prepared-build-artifact == '')
+        if: inputs.firebuild-experiment && !inputs.firebuild-sycl-compile && (inputs.prepare-only || inputs.finish-prepared-build || inputs.prepared-build-artifact == '')
         env:
           SCCACHE_IDLE_TIMEOUT: '0'
         run: sccache --start-server
@@ -199,7 +202,7 @@ jobs:
         env:
           CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
           FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
-          ENABLE_CLANG_TIDY: ${{ inputs.prepare-only && 'OFF' || 'ON' }}
+          ENABLE_CLANG_TIDY: ${{ (inputs.prepare-only || inputs.finish-prepared-build) && 'OFF' || 'ON' }}
           PREPARE_ONLY: ${{ inputs.prepare-only }}
           INITIAL_CMAKE_EXTRA_ARGS: ${{ inputs.initial-cmake-extra-args }}
           INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
@@ -207,7 +210,8 @@ jobs:
           FINAL_ARTIFACT: ${{ inputs.prepared-build-artifact }}
         run: |
           linker_args=()
-          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+          # Rebuilt Arm Compute Library archives make plugin link caching ineffective on aarch64.
+          if [[ "$FIREBUILD_EXPERIMENT" == true && "$(uname -m)" != aarch64 ]]; then
             linker="$OPENVINO_REPO/.github/scripts/firebuild_link.sh"
             chmod +x "$linker"
             linker_args=("-DCMAKE_C_LINKER_LAUNCHER=$linker" "-DCMAKE_CXX_LINKER_LAUNCHER=$linker")
@@ -255,9 +259,10 @@ jobs:
           BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
           FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
-          FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only }}
-          FIREBUILD_SYCL_COMPILE: ${{ inputs.prepare-only && inputs.firebuild-sycl-compile }}
-          ANALYZE_PREPARED: ${{ inputs.firebuild-experiment && !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
+          FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only || inputs.finish-prepared-build }}
+          FIREBUILD_SYCL_COMPILE: ${{ (inputs.prepare-only || inputs.finish-prepared-build) && inputs.firebuild-sycl-compile }}
+          ANALYZE_PREPARED: ${{ inputs.firebuild-experiment && !inputs.prepare-only && !inputs.finish-prepared-build && inputs.prepared-build-artifact != '' }}
+          PREPARED_INPUTS_ONLY: ${{ inputs.prepared-inputs-only }}
           FIREBUILD_CACHE_DIR: ${{ runner.temp }}/firebuild-clang-tidy
         run: |
           read -r -a build_targets <<< "${BUILD_TARGET}"
@@ -273,7 +278,11 @@ jobs:
               build=(python3 "${OPENVINO_REPO}/.github/scripts/run_prepared_clang_tidy.py"
                 --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE"
                 --prepared-commands "${RUNNER_TEMP}/prepared-ninja-commands.txt"
-                --jobs "$CMAKE_BUILD_PARALLEL_LEVEL" "${build_targets[@]}")
+                --jobs "$CMAKE_BUILD_PARALLEL_LEVEL")
+              if [[ "$PREPARED_INPUTS_ONLY" == true ]]; then
+                build+=(--inputs-only)
+              fi
+              build+=("${build_targets[@]}")
             fi
             bash "${OPENVINO_REPO}/.github/scripts/run_firebuild_experiment.sh" "${build[@]}"
           else
@@ -292,6 +301,7 @@ jobs:
         with:
           name: ${{ inputs.initial-prepared-build-artifact }}
           path: ${{ runner.temp }}/prepared-build.tar.gz
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
@@ -341,6 +351,7 @@ jobs:
         with:
           name: ${{ inputs.prepared-build-artifact }}
           path: ${{ runner.temp }}/prepared-build.tar.gz
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
 
