@@ -24,6 +24,9 @@ namespace ov::intel_gpu::mlir {
 // The internal GroupedMatMulCompressed (2Dx3D form) is supported too:
 // The weights are dequantized by an elementwise linalg.generic which feeds linalgx.grouped_matmul.
 struct ConvertGroupedMatMul {
+    // Compressed weights types supported by the dequantization
+    inline static const std::vector<ov::element::Type> supported_compressed_weights_types{ov::element::u4, ov::element::i4, ov::element::u8};
+
     Operation* operator()(ConversionContext& context, const NodePtr& node) {
         auto loc = createLocation(context.context, node);
         auto& builder = context.builder();

@@ -52,7 +52,7 @@ inline AffineMap get_scale_zp_indexing_map(MLIRContext* ctx, ArrayRef<int64_t> s
                     "Scale / zp shape must match the weights one except the last (K) dim");
     const auto k = weights_shape.back();
     const auto g = scale_zp_shape.back();
-    OPENVINO_ASSERT(k % g == 0, "K (", k, ") must be divisible by the number of groups (", g, ")");
+    OPENVINO_ASSERT(g > 0 && g <= k && k % g == 0, "The number of groups (", g, ") must be positive and divide K (", k, ")");
     // Get identity indexing map and replace the last dim with 'k floordiv (K / G)' or '0' if G == 1.
     auto exprs = llvm::to_vector(AffineMap::getMultiDimIdentityMap(rank, ctx).getResults());
     const auto k_dim = rank - 1;

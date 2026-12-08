@@ -25,6 +25,7 @@
 #include "../common/converters/transpose.hpp"
 #include "../common/converters/unary_eltwise.hpp"
 #include "../common/converters/unsqueeze.hpp"
+#include "../interface/convert.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/ceiling.hpp"
@@ -77,6 +78,11 @@ FloorPattern::FloorPattern() : MarkPattern(wrap_type<v0::Floor>({any_input()}), 
 
 GatherPattern::GatherPattern() : MarkPattern(wrap_type<v8::Gather>({any_input(), any_input(), any_input()}), ConvertGather()) {}
 
+// Declared in interface/convert.hpp: the single list used by both GroupedMatMulPattern and the plugin pipeline
+const std::vector<ov::element::Type>& get_grouped_matmul_compressed_supported_weights_types() {
+    return ConvertGroupedMatMul::supported_compressed_weights_types;
+}
+
 // linalgx.grouped_matmul covers the 2Dx3D (MoE forward pass) case only: lhs must be rank 2.
 // Both GroupedMatMul-17 and the internal GroupedMatMulCompressed are matched.
 GroupedMatMulPattern::GroupedMatMulPattern()
@@ -88,7 +94,8 @@ GroupedMatMulPattern::GroupedMatMulPattern()
               auto weights = any_input(shape_matches("E, N, K") && type_matches(element::f16));
 
               // decompression::decompress_weights builds static indexing maps, so the weights/scale/zp must be static.
-              auto compressed_weights = any_input(has_static_shape() && shape_matches("E, N, K") && type_matches_any({element::u4, element::i4, element::u8}));
+              auto compressed_weights =
+                  any_input(has_static_shape() && shape_matches("E, N, K") && type_matches_any(get_grouped_matmul_compressed_supported_weights_types()));
               auto scale = any_input(has_static_shape() && shape_matches("E, N, G") && type_matches(element::f16));
               auto zero_point =
                   any_input(has_static_shape() && shape_matches("E, N, G") && type_matches_any({element::u4, element::i4, element::u8, element::i8}));
