@@ -99,7 +99,9 @@ class TestConvertModel:
         is_ok = True
         if isinstance(fw_outputs, np.ndarray):
             assert isinstance(ov_outputs, np.ndarray), "OV output structure does not match FW output."
-            print(f"fw_re: {fw_outputs};\n ov_res: {ov_outputs}")
+            # the tensor dumps are most of the log of the real-hardware runs, "Max diff" is enough there
+            if os.environ.get('NPU_TEST_MODE') != 'infer':
+                print(f"fw_re: {fw_outputs};\n ov_res: {ov_outputs}")
             is_ok = is_ok and compare_two_tensors(fw_outputs, ov_outputs, fw_eps)
         elif isinstance(fw_outputs, dict):
             for out_name in fw_outputs.keys():

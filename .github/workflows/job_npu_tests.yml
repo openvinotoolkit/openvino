@@ -209,7 +209,6 @@ jobs:
         if: ${{ inputs.mode == 'infer' }}
         run: |
           Add-Content -Path $env:GITHUB_ENV -Value "DIAG_JOB_START=$(Get-Date -Format o)"
-          Add-Content -Path $env:GITHUB_ENV -Value "OV_NPU_LOG_LEVEL=LOG_WARNING"
           Add-Content -Path $env:GITHUB_ENV -Value "PYTHONFAULTHANDLER=1"
           Add-Content -Path $env:GITHUB_ENV -Value "PYTEST_ADDOPTS=--durations=30"
 
@@ -277,7 +276,6 @@ jobs:
         timeout-minutes: 5
         env:
           PYTHONUNBUFFERED: '1'
-          OV_NPU_LOG_LEVEL: 'LOG_INFO'
           GH_TOKEN: ${{ github.token }}
           EXPECTED_RUNNER_GROUP: ${{ fromJSON(inputs.runner).group }}
         run: |
