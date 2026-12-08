@@ -42,7 +42,8 @@ if [[ "${1##*/}" == cmake ]]; then
 fi
 
 # Per-step runner paths and tokens vary even when the input snapshot is identical.
-analysis_env=(env -u HOSTNAME -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH
+analysis_env=(env -u HOSTNAME -u GITHUB_ARTIFACTS -u GITHUB_ARTIFACTS_LIST
+    -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH
     -u GITHUB_STATE -u GITHUB_STEP_SUMMARY -u GITHUB_RUN_ATTEMPT -u GITHUB_TOKEN
     -u RUNNER_NAME -u RUNNER_TRACKING_ID)
 for variable in "${!ACTIONS_@}" "${!SCCACHE_AZURE_@}"; do
