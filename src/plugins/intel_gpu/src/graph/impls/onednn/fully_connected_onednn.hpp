@@ -35,25 +35,35 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
 
     // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
-    // 8-bit weights. Only FCs that OCL handles qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not
-    // their scales), an f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without
-    // bf16 decoding or sub-byte unpacking), a bias of one vector per output channel (OCL adds it to every row, oneDNN also
-    // takes one per row), scales and zero points that OCL and oneDNN read the same way, no more than four input dims with the
-    // legacy shape inference (OCL takes the feature size from the fourth dim), and an output type that OCL writes.
-    // input_layout(i) returns the layout of input i.
+    // 8-bit weights. Only FCs that OCL computes as oneDNN does qualify: 2D weights in the transposed layout (OCL flattens 3D
+    // weights but not their scales), an f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain
+    // numbers, without bf16 decoding or sub-byte unpacking), a bias of one unpadded vector (oneDNN also takes one per row, OCL
+    // adds the same vector to every row and reads it from its first element), a scale and zero point that suit the optimized OCL
+    // kernels (fc_decompression_params_fit_optimized_ocl_kernels) and that OCL and oneDNN read the same way, no more than four
+    // input dims with the legacy shape inference (OCL takes the feature size from the fourth dim), and an f32 or f16 output (an
+    // integer output may be rounded and saturated differently). input_layout(i) returns the layout of input i.
     template <typename InputLayout>
     static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, bool new_shape_infer, const layout& out_layout, const InputLayout& input_layout) {
         const auto& in_layout = input_layout(0);
         if (!prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || in_layout.data_type != data_types::f32 ||
-            (!new_shape_infer && prim.input_size > 4) || !one_of(out_layout.data_type, {data_types::f32, data_types::f16, data_types::i8, data_types::u8})) {
+            (!new_shape_infer && prim.input_size > 4) || !one_of(out_layout.data_type, {data_types::f32, data_types::f16}) ||
+            !fc_decompression_params_fit_optimized_ocl_kernels(prim, input_layout)) {
             return false;
         }
-        // OCL reads a non-scalar scale or zero point of rank 2 to 4 from its first two dims, so any other dims must be 1. oneDNN
-        // reads the last two dims when the dims before them are all 1, e.g. [1, N, 1] as N channels, where OCL reads N groups
-        // shared by all channels. A rank-1 parameter is per-channel on oneDNN, but a group axis on OCL when transpose_b_scale
-        // or transpose_b_zp is false, and OCL swaps the dims of such a [G, N] layout only up to rank 4.
-        const auto read_from_first_two_dims = [](const layout& param) {
-            if (param.is_static() && param.count() == 1) {
+        const auto& weights_shape = input_layout(1).get_partial_shape();
+        if (weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() || weights_shape[1].is_dynamic()) {
+            return false;
+        }
+        const auto channels = weights_shape[0].get_length();
+        const auto k_size = weights_shape[1].get_length();
+        // OCL reads a non-scalar scale or zero point of rank 2 to 4 from its first two dims, as [N, groups] when transpose_b_scale
+        // or transpose_b_zp is set and as [groups, N] otherwise, so any other dims must be 1 and the dim of the channels must be N.
+        // oneDNN reads the last two dims when the dims before them are all 1, e.g. [1, N, 1] as N channels where OCL reads N
+        // groups shared by all channels, and takes a layout that contradicts the flag, e.g. [1, N] with the flag set, as the
+        // flag says. A rank-1 parameter is per-channel on oneDNN, but a group axis on OCL when the flag is not set, and OCL swaps
+        // the dims of such a [groups, N] layout only up to rank 4.
+        const auto read_like_onednn = [&](const layout& param, bool transposed) {
+            if (param.count() == 1) {
                 return true;
             }
             const auto& shape = param.get_partial_shape();
@@ -64,16 +74,17 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             const auto unit = [](const ov::Dimension& dim) {
                 return dim == 1;
             };
-            return rank == 2 || (std::all_of(shape.begin() + 2, shape.end(), unit) && !std::all_of(shape.begin(), shape.end() - 2, unit));
+            if (rank > 2 && (!std::all_of(shape.begin() + 2, shape.end(), unit) || std::all_of(shape.begin(), shape.end() - 2, unit))) {
+                return false;
+            }
+            const auto groups = shape[transposed ? 1 : 0].get_length();
+            return shape[transposed ? 0 : 1] == channels && groups > 0 && k_size % groups == 0;
         };
         // A bias of one vector per output channel: oneDNN takes dim 0 of a bias with more than one dim as a batch of rows, e.g. [M, N].
         const auto is_bias_vector = [&](const layout& bias) {
-            const auto& weights_shape = input_layout(1).get_partial_shape();
-            if (bias.is_dynamic() || weights_shape.rank().is_dynamic() || weights_shape.size() < 1 || weights_shape[0].is_dynamic()) {
-                return false;
-            }
             const auto& bias_shape = bias.get_partial_shape();
-            return bias.count() == static_cast<size_t>(weights_shape[0].get_length()) && (bias_shape.size() < 2 || bias_shape[0] == 1);
+            return bias.is_static() && !bias.data_padding && !bias.data_padding.is_dynamic() && bias.count() == static_cast<size_t>(channels) &&
+                   (bias_shape.size() < 2 || bias_shape[0] == 1);
         };
         size_t idx = 2;
         if (prim.bias.is_valid()) {
@@ -84,14 +95,14 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         }
         if (prim.decompression_scale.is_valid()) {
             const auto& scale_layout = input_layout(idx++);
-            if (!one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) || !read_from_first_two_dims(scale_layout)) {
+            if (!one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) || !read_like_onednn(scale_layout, prim.transpose_b_scale)) {
                 return false;
             }
         }
         if (prim.decompression_zero_point.is_valid()) {
             const auto& zp_layout = input_layout(idx);
-            const bool scalar_zp = prim.decompression_zero_point_scalar.has_value() && zp_layout.is_static() && zp_layout.count() == 1;
-            if (!scalar_zp && (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_from_first_two_dims(zp_layout))) {
+            if (!fc_has_scalar_zero_point(prim, zp_layout) &&
+                (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_like_onednn(zp_layout, prim.transpose_b_zp))) {
                 return false;
             }
         }

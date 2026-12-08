@@ -70,4 +70,30 @@ public:
 
 using fully_connected_inst = typed_primitive_inst<fully_connected>;
 
+// Whether the OCL FC kernels take the zero point as decompression_zero_point_scalar, which needs a buffer of only that value.
+inline bool fc_has_scalar_zero_point(const fully_connected& prim, const layout& zero_point) {
+    return prim.decompression_zero_point_scalar.has_value() && zero_point.is_static() && zero_point.get_linear_size() == 1;
+}
+
+// Whether the decompression scale and zero point of an FC suit the optimized OCL FC kernels, which are all but
+// fully_connected_gpu_bfyx_ref. They read the scale and zero point as arrays from their first element, skipping no padding,
+// and a zero point that is not a scalar (fc_has_scalar_zero_point) as bytes, without unpacking 4-bit values. The reference
+// kernel honors padding and unpacks a 4-bit zero point. input_layout(i) returns the layout of input i.
+template <typename InputLayout>
+bool fc_decompression_params_fit_optimized_ocl_kernels(const fully_connected& prim, const InputLayout& input_layout) {
+    const auto plain = [](const layout& param) {
+        return param.is_static() && !param.data_padding && !param.data_padding.is_dynamic() && format::is_simple_data_format(param.format);
+    };
+    // The inputs are the activations and the weights, then the optional bias, decompression scale and zero point
+    size_t idx = prim.bias.is_valid() ? 3 : 2;
+    if (prim.decompression_scale.is_valid() && !plain(input_layout(idx++))) {
+        return false;
+    }
+    if (prim.decompression_zero_point.is_valid()) {
+        const auto& zero_point = input_layout(idx);
+        return fc_has_scalar_zero_point(prim, zero_point) || (plain(zero_point) && !one_of(zero_point.data_type, {data_types::u4, data_types::i4}));
+    }
+    return true;
+}
+
 }  // namespace cldnn

@@ -39,19 +39,6 @@ bool is_batch_after_spatial(const std::string order) {
     return false;
 }
 
-// fully_connected_gpu_bfyx_ref is the only FC kernel that unpacks a non-scalar 4-bit zero point; the others read it as bytes.
-bool has_packed_zero_point(const kernel_impl_params& impl_param) {
-    const auto prim = impl_param.typed_desc<fully_connected>();
-    if (!prim->decompression_zero_point.is_valid()) {
-        return false;
-    }
-    // The inputs are the activations and the weights, then the optional bias, decompression scale and zero point
-    const size_t zp_idx = 2 + (prim->bias.is_valid() ? 1 : 0) + (prim->decompression_scale.is_valid() ? 1 : 0);
-    const auto& zp_layout = impl_param.get_input_layout(zp_idx);
-    const bool scalar = prim->decompression_zero_point_scalar.has_value() && zp_layout.is_static() && zp_layout.count() == 1;
-    return !scalar && one_of(zp_layout.data_type, {data_types::u4, data_types::i4});
-}
-
 format::type get_preferred_format(fully_connected_node const& node, const kernel_impl_params& impl_param) {
     if (node.get_preferred_impl_type() == impl_types::onednn && node.get_preferred_output_fmt() != format::any) {
         return node.get_preferred_output_fmt();
@@ -81,9 +68,13 @@ format::type get_preferred_format(fully_connected_node const& node, const kernel
     }
 
     // A batch of 8 (f32) or 16 (f16) falls through to yxfb, for which fully_connected_gpu_bfyx_ref is the only FC kernel
-    // with weight decompression, so compressed weights keep the plain format. A packed 4-bit zero point is the exception:
-    // only that reference kernel unpacks it, so such an FC stays on it.
-    const bool keep_plain = impl_param.typed_desc<fully_connected>()->compressed_weights && !has_packed_zero_point(impl_param);
+    // with weight decompression, so compressed weights keep the plain format. An FC with a scale or zero point that only the
+    // reference kernel reads correctly stays on that kernel.
+    const auto desc = impl_param.typed_desc<fully_connected>();
+    const auto input_layout_of = [&](size_t i) -> const layout& {
+        return impl_param.get_input_layout(i);
+    };
+    const bool keep_plain = desc->compressed_weights && fc_decompression_params_fit_optimized_ocl_kernels(*desc, input_layout_of);
 
     if (input_layout.data_type == data_types::f32 && one_of<cldnn::format>(input_layout.format, {format::bfyx, format::bfzyx, format::bfwzyx}) &&
         no_spatial_padding && (input_layout.batch() != 8 || keep_plain)) {
