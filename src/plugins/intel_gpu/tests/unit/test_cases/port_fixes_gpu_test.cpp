@@ -92,3 +92,94 @@ TEST(port_fixes_gpu, read_value_cpu_zp_copied_to_port2) {
     EXPECT_EQ(read_f32_mem(outs.at("out_sc").get_memory()), sc_vals) << "scale output (port 1) was overwritten by zp!";
     EXPECT_EQ(read_f32_mem(outs.at("out_zp").get_memory()), zp_vals) << "zp output (port 2) did not receive zp_state!";
 }
+
+
+// condition multi-output passthrough
+TEST(port_fixes_gpu, condition_multi_output_ports_and_nonzero_dep_port) {
+    auto& eng = get_test_engine();
+    const layout in_l{ov::PartialShape{1, 4, 2, 1}, data_types::f32, format::bfyx};
+    const layout topk_val_l{ov::PartialShape{1, 2, 2, 1}, data_types::f32, format::bfyx};
+    const layout topk_idx_l{ov::PartialShape{1, 2, 2, 1}, data_types::i32, format::bfyx};
+    const layout pred_l{ov::PartialShape{1, 1, 1, 1}, data_types::u8, format::bfyx};
+
+    ExecutionConfig bcfg = get_test_default_config(eng);
+    bcfg.set_property(ov::intel_gpu::optimize_data(true));
+    bcfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    bcfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"bo0", "bo1"}));
+
+    auto make_branch = [&](bool passthrough) {
+        topology bt;
+        bt.add(input_layout("bi0", topk_val_l));
+        bt.add(input_layout("bi1", topk_idx_l));
+        if (passthrough) {
+            bt.add(reorder("bo0", input_info("bi0"), format::bfyx, data_types::f32));
+            bt.add(reorder("bo1", input_info("bi1"), format::bfyx, data_types::i32));
+        } else {
+            bt.add(activation("bo0", input_info("bi0"), activation_func::abs));
+            bt.add(activation("bo1", input_info("bi1"), activation_func::abs));
+        }
+        condition::branch br;
+        br.inner_program = program::build_program(eng, bt, bcfg, false, false, true);
+        br.input_map.insert({"vals_prod", "bi0"});
+        br.input_map.insert({"topk", "bi1"});
+        br.output_map.insert({0, "bo0"});
+        br.output_map.insert({1, "bo1"});
+        return br;
+    };
+
+    auto k_mem = eng.allocate_memory(layout{ov::PartialShape{1, 1, 1, 1}, data_types::f32, format::bfyx});
+    set_values<float>(k_mem, {2.0f});
+
+    topology t;
+    t.add(input_layout("pred", pred_l));
+    t.add(input_layout("in", in_l));
+    t.add(data("k_const", k_mem));
+    auto topk = arg_max_min("topk", {input_info("in"), input_info("k_const")}, ov::op::TopKMode::MAX, 2, 1,
+                            ov::op::TopKSortType::SORT_VALUES, true, false, data_types::i32, 2);
+    topk.output_paddings = {padding(), padding()};
+    topk.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::i32}};
+    t.add(topk);
+    t.add(activation("vals_prod", input_info("topk", 0), activation_func::negative));
+
+    auto cond = condition("cond",
+                          {input_info("pred"), input_info("vals_prod", 0), input_info("topk", 1)},
+                          make_branch(true),
+                          make_branch(false));
+    cond.num_outputs = 2;
+    cond.output_paddings = {padding(), padding()};
+    cond.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::i32}};
+    t.add(cond);
+    t.add(activation("out0", input_info("cond", 0), activation_func::linear, {1.0f, 0.0f}));
+    t.add(reorder("out1", input_info("cond", 1), format::bfyx, data_types::f32));
+
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"out0", "out1"}));
+
+    network net(eng, t, cfg);
+    auto in_mem = eng.allocate_memory(in_l);
+    // shape [1, 4, 2, 1]: feature 0..3 for y=0: {10, 40, 20, 30}, for y=1: {5, 15, 35, 25}
+    // Top-2 along axis 1 (SORT_VALUES, MAX):
+    //   y=0: values = {40, 30}, indices = {1, 3}
+    //   y=1: values = {35, 25}, indices = {2, 3}
+    // In [1, 2, 2, 1] bfyx layout: f=0 has {y0, y1}, f=1 has {y0, y1} -> vals={40, 35, 30, 25}, idxs={1, 2, 3, 3}
+    set_values<float>(in_mem, {10.f, 5.f, 40.f, 15.f, 20.f, 35.f, 30.f, 25.f});
+
+    auto pred_mem = eng.allocate_memory(pred_l);
+    set_values<uint8_t>(pred_mem, {1});  // true branch: skipped passthrough!
+    net.set_input_data("pred", pred_mem);
+    net.set_input_data("in", in_mem);
+    auto outs = net.execute();
+
+    auto got0 = read_f32_mem(outs.at("out0").get_memory());
+    auto got1 = read_f32_mem(outs.at("out1").get_memory());
+    const std::vector<float> exp0{-40.f, -35.f, -30.f, -25.f};
+    const std::vector<float> exp1{1.f, 2.f, 3.f, 3.f};
+    // the layout of a passed-through output comes from the producing port (port 1 of topk is i32), not from port 0 (f32)
+    auto cond_inst = net.get_primitive("cond");
+    EXPECT_EQ(cond_inst->get_output_layout(0).data_type, data_types::f32);
+    EXPECT_EQ(cond_inst->get_output_layout(1).data_type, data_types::i32) << "condition output 1 took the layout of the producer's port 0";
+    EXPECT_EQ(got0, exp0) << "condition port 0 was overwritten or wrong on skipped passthrough";
+    EXPECT_EQ(got1, exp1) << "condition port 1 (mapped to topk port 1) was not properly set";
+}
