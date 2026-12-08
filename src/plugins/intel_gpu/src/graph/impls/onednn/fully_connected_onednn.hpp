@@ -35,85 +35,17 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
 
     // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
-    // 8-bit weights. Only FCs that OCL computes as oneDNN does qualify: 2D weights in the transposed layout (OCL flattens 3D
-    // weights but not their scales), an f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain
-    // numbers, without bf16 decoding or sub-byte unpacking), a bias of one unpadded vector (oneDNN also takes one per row, OCL
-    // adds the same vector to every row and reads it from its first element), a scale and zero point that suit the optimized OCL
-    // kernels (fc_decompression_params_fit_optimized_ocl_kernels) and that OCL and oneDNN read the same way, no more than four
-    // input dims with the legacy shape inference (OCL takes the feature size from the fourth dim), and an f32 or f16 output (an
-    // integer output may be rounded and saturated differently). input_layout(i) returns the layout of input i.
+    // 8-bit weights. Only an FC that OCL computes as oneDNN does qualifies (fc_f32_compressed_fits_ocl). input_layout(i) returns
+    // the layout of input i.
     template <typename InputLayout>
     static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, bool new_shape_infer, const layout& out_layout, const InputLayout& input_layout) {
-        const auto& in_layout = input_layout(0);
-        if (!prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || in_layout.data_type != data_types::f32 ||
-            (!new_shape_infer && prim.input_size > 4) || !one_of(out_layout.data_type, {data_types::f32, data_types::f16}) ||
-            !fc_decompression_params_fit_optimized_ocl_kernels(prim, input_layout)) {
+        if (!fc_f32_compressed_fits_ocl(prim, new_shape_infer, out_layout.data_type, input_layout)) {
             return false;
         }
-        const auto& weights_shape = input_layout(1).get_partial_shape();
-        if (weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() || weights_shape[1].is_dynamic()) {
-            return false;
-        }
-        const auto channels = weights_shape[0].get_length();
-        const auto k_size = weights_shape[1].get_length();
-        // OCL reads a non-scalar scale or zero point of rank 2 to 4 from its first two dims, as [N, groups] when transpose_b_scale
-        // or transpose_b_zp is set and as [groups, N] otherwise, so any other dims must be 1 and the dim of the channels must be N.
-        // oneDNN reads the last two dims when the dims before them are all 1, e.g. [1, N, 1] as N channels where OCL reads N
-        // groups shared by all channels, and takes a layout that contradicts the flag, e.g. [1, N] with the flag set, as the
-        // flag says. A rank-1 parameter is per-channel on oneDNN, but a group axis on OCL when the flag is not set, and OCL swaps
-        // the dims of such a [groups, N] layout only up to rank 4.
-        const auto read_like_onednn = [&](const layout& param, bool transposed) {
-            if (param.count() == 1) {
-                return true;
-            }
-            const auto& shape = param.get_partial_shape();
-            const size_t rank = shape.size();
-            if (rank < 2 || rank > 4) {
-                return false;
-            }
-            const auto unit = [](const ov::Dimension& dim) {
-                return dim == 1;
-            };
-            if (rank > 2 && (!std::all_of(shape.begin() + 2, shape.end(), unit) || std::all_of(shape.begin(), shape.end() - 2, unit))) {
-                return false;
-            }
-            const auto groups = shape[transposed ? 1 : 0].get_length();
-            return shape[transposed ? 0 : 1] == channels && groups > 0 && k_size % groups == 0;
-        };
-        // A bias of one vector per output channel: oneDNN takes dim 0 of a bias with more than one dim as a batch of rows, e.g. [M, N].
-        const auto is_bias_vector = [&](const layout& bias) {
-            const auto& bias_shape = bias.get_partial_shape();
-            return bias.is_static() && !bias.data_padding && !bias.data_padding.is_dynamic() && bias.count() == static_cast<size_t>(channels) &&
-                   (bias_shape.size() < 2 || bias_shape[0] == 1);
-        };
-        size_t idx = 2;
-        if (prim.bias.is_valid()) {
-            const auto& bias_layout = input_layout(idx++);
-            if (!one_of(bias_layout.data_type, {data_types::f16, data_types::f32}) || !is_bias_vector(bias_layout)) {
-                return false;
-            }
-        }
-        if (prim.decompression_scale.is_valid()) {
-            const auto& scale_layout = input_layout(idx++);
-            if (!one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) || !read_like_onednn(scale_layout, prim.transpose_b_scale)) {
-                return false;
-            }
-        }
-        if (prim.decompression_zero_point.is_valid()) {
-            const auto& zp_layout = input_layout(idx);
-            if (!fc_has_scalar_zero_point(prim, zp_layout) &&
-                (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_like_onednn(zp_layout, prim.transpose_b_zp))) {
-                return false;
-            }
-        }
-        const auto wei_dt = input_layout(1).data_type;
-        if (one_of(wei_dt, {data_types::u4, data_types::i4})) {
+        if (one_of(input_layout(1).data_type, {data_types::u4, data_types::i4})) {
             return true;
         }
-        if (!one_of(wei_dt, {data_types::u8, data_types::i8})) {
-            return false;
-        }
-        const auto& shape = in_layout.get_partial_shape();
+        const auto& shape = input_layout(0).get_partial_shape();
         const size_t rank = std::min(shape.size(), prim.input_size);
         if (shape.is_dynamic() || rank < 2) {
             return false;

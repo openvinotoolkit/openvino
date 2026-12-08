@@ -75,23 +75,89 @@ inline bool fc_has_scalar_zero_point(const fully_connected& prim, const layout& 
     return prim.decompression_zero_point_scalar.has_value() && zero_point.is_static() && zero_point.get_linear_size() == 1;
 }
 
-// Whether the decompression scale and zero point of an FC suit the optimized OCL FC kernels, which are all but
-// fully_connected_gpu_bfyx_ref. They read the scale and zero point as arrays from their first element, skipping no padding,
-// and a zero point that is not a scalar (fc_has_scalar_zero_point) as bytes, without unpacking 4-bit values. The reference
-// kernel honors padding and unpacks a 4-bit zero point. input_layout(i) returns the layout of input i.
+// Whether an FC with f32 activations and compressed weights computes the same on the optimized OCL FC kernels (all but
+// fully_connected_gpu_bfyx_ref, mainly bf_tiled) as on oneDNN and on the reference OCL kernel, so that it may run on them. Only
+// FCs that all three read alike qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not their scales), an
+// f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without bf16 decoding or
+// sub-byte unpacking), a bias of one unpadded vector (oneDNN also takes one per row, OCL adds the same vector to every row), a
+// scale and zero point without padding (the optimized kernels and oneDNN read them from their first element, only the reference
+// kernel honors the padding) that OCL and oneDNN read the same way, no more than four input dims with the legacy shape
+// inference (OCL takes the feature size from the fourth dim), and an f32 or f16 output (an integer output may be rounded and
+// saturated differently). input_layout(i) returns the layout of input i: the activations, the weights, then the optional bias,
+// decompression scale and zero point.
 template <typename InputLayout>
-bool fc_decompression_params_fit_optimized_ocl_kernels(const fully_connected& prim, const InputLayout& input_layout) {
-    const auto plain = [](const layout& param) {
-        return param.is_static() && !param.data_padding && !param.data_padding.is_dynamic() && format::is_simple_data_format(param.format);
-    };
-    // The inputs are the activations and the weights, then the optional bias, decompression scale and zero point
-    size_t idx = prim.bias.is_valid() ? 3 : 2;
-    if (prim.decompression_scale.is_valid() && !plain(input_layout(idx++))) {
+bool fc_f32_compressed_fits_ocl(const fully_connected& prim, bool new_shape_infer, data_types output_type, const InputLayout& input_layout) {
+    const auto& weights = input_layout(1);
+    if (!prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || input_layout(0).data_type != data_types::f32 ||
+        (!new_shape_infer && prim.input_size > 4) || !one_of(output_type, {data_types::f32, data_types::f16}) ||
+        !one_of(weights.data_type, {data_types::u4, data_types::i4, data_types::u8, data_types::i8})) {
         return false;
     }
+    const auto& weights_shape = weights.get_partial_shape();
+    if (weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() || weights_shape[1].is_dynamic()) {
+        return false;
+    }
+    const auto channels = weights_shape[0].get_length();
+    const auto k_size = weights_shape[1].get_length();
+    const auto unpadded = [](const layout& param) {
+        return param.is_static() && !param.data_padding && !param.data_padding.is_dynamic();
+    };
+    // OCL reads a non-scalar scale or zero point of rank 2 to 4 from its first two dims, as [N, groups] when transpose_b_scale
+    // or transpose_b_zp is set and as [groups, N] otherwise, so any other dims must be 1 and the dim of the channels must be N.
+    // oneDNN reads the last two dims when the dims before them are all 1, e.g. [1, N, 1] as N channels where OCL reads N
+    // groups shared by all channels, and takes a layout that contradicts the flag, e.g. [1, N] with the flag set, as the
+    // flag says. A rank-1 parameter is per-channel on oneDNN, but a group axis on OCL when the flag is not set, and OCL swaps
+    // the dims of such a [groups, N] layout only up to rank 4. It does so only for bfyx (convert_decompression_tensor in
+    // impls/ocl/fully_connected.cpp), so a [groups, N] parameter in another format would have its axes taken the other way
+    // round. A [N, groups] parameter is reordered to fbyx when it has several groups.
+    const auto read_like_onednn = [&](const layout& param, bool transposed) {
+        if (!unpadded(param)) {
+            return false;
+        }
+        if (param.count() == 1) {
+            return true;
+        }
+        if (param.format != format::bfyx && (!transposed || param.format != format::fbyx)) {
+            return false;
+        }
+        const auto& shape = param.get_partial_shape();
+        const size_t rank = shape.size();
+        if (rank < 2 || rank > 4) {
+            return false;
+        }
+        const auto unit = [](const ov::Dimension& dim) {
+            return dim == 1;
+        };
+        if (rank > 2 && (!std::all_of(shape.begin() + 2, shape.end(), unit) || std::all_of(shape.begin(), shape.end() - 2, unit))) {
+            return false;
+        }
+        const auto groups = shape[transposed ? 1 : 0].get_length();
+        return shape[transposed ? 0 : 1] == channels && groups > 0 && k_size % groups == 0;
+    };
+    // A bias of one vector per output channel: oneDNN takes dim 0 of a bias with more than one dim as a batch of rows, e.g. [M, N].
+    const auto is_bias_vector = [&](const layout& bias) {
+        const auto& bias_shape = bias.get_partial_shape();
+        return unpadded(bias) && bias.format == format::bfyx && bias.count() == static_cast<size_t>(channels) && (bias_shape.size() < 2 || bias_shape[0] == 1);
+    };
+    size_t idx = 2;
+    if (prim.bias.is_valid()) {
+        const auto& bias_layout = input_layout(idx++);
+        if (!one_of(bias_layout.data_type, {data_types::f16, data_types::f32}) || !is_bias_vector(bias_layout)) {
+            return false;
+        }
+    }
+    if (prim.decompression_scale.is_valid()) {
+        const auto& scale_layout = input_layout(idx++);
+        if (!one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) || !read_like_onednn(scale_layout, prim.transpose_b_scale)) {
+            return false;
+        }
+    }
     if (prim.decompression_zero_point.is_valid()) {
-        const auto& zero_point = input_layout(idx);
-        return fc_has_scalar_zero_point(prim, zero_point) || (plain(zero_point) && !one_of(zero_point.data_type, {data_types::u4, data_types::i4}));
+        const auto& zp_layout = input_layout(idx);
+        if (!fc_has_scalar_zero_point(prim, zp_layout) &&
+            (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_like_onednn(zp_layout, prim.transpose_b_zp))) {
+            return false;
+        }
     }
     return true;
 }

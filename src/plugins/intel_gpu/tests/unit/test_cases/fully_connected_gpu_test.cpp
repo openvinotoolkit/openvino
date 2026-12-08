@@ -6686,8 +6686,9 @@ TEST(smoke_fully_connected_onednn_gpu, dynamic_shape_agnostic_fused_op_rejected)
     }
 }
 
-// Without the new shape inference a static FC picks its output format itself. With compressed weights it must stay plain
-// for the row counts that otherwise get yxfb (8 for f32, 16 for f16), as only the reference kernel decompresses into yxfb.
+// Without the new shape inference a static FC picks its output format itself. An f32 FC with compressed weights must stay plain
+// for the row count that otherwise gets yxfb (8), as only the reference kernel decompresses into yxfb. An f16 FC (16 rows) keeps
+// yxfb and the reference kernel, because the other FC kernels accumulate f16 activations in half.
 static void test_compressed_fc_legacy_shape_infer_format(data_types act_dt, int64_t rows) {
     auto& engine = get_test_engine();
     const int64_t ifm = 128, ofm = 64;
@@ -6716,8 +6717,9 @@ static void test_compressed_fc_legacy_shape_infer_format(data_types act_dt, int6
     network.set_input_data("input", input_mem);
     auto outputs = network.execute();
 
-    ASSERT_EQ(network.get_primitive("fc")->get_output_layout().format, format::bfyx);
-    ASSERT_NE(network.get_primitive("fc")->get_impl()->get_kernel_name(), "fully_connected_gpu_bfyx_ref");
+    const bool plain = act_dt == data_types::f32;
+    ASSERT_EQ(network.get_primitive("fc")->get_output_layout().format, plain ? format::bfyx : format::yxfb);
+    ASSERT_EQ(network.get_primitive("fc")->get_impl()->get_kernel_name() == "fully_connected_gpu_bfyx_ref", !plain);
     auto output_mem = outputs.at("fc").get_memory();
     std::vector<float> output;
     if (act_dt == data_types::f16) {
@@ -6732,7 +6734,9 @@ static void test_compressed_fc_legacy_shape_infer_format(data_types act_dt, int6
             float ref = 0.f;
             for (int64_t i = 0; i < ifm; ++i)
                 ref += input[r * ifm + i] * weights[o * ifm + i] * scales[o];
-            ASSERT_NEAR(ref, output[r * ofm + o], act_dt == data_types::f16 ? 5e-2f : 2e-2f) << "row " << r << " ofm " << o;
+            // yxfb has the row index running fastest
+            const int64_t idx = plain ? r * ofm + o : o * rows + r;
+            ASSERT_NEAR(ref, output[idx], act_dt == data_types::f16 ? 5e-2f : 2e-2f) << "row " << r << " ofm " << o;
         }
     }
 }
@@ -6741,8 +6745,118 @@ TEST(fully_connected_gpu, compressed_i8_f32_8_rows_legacy_shape_infer_plain_form
     test_compressed_fc_legacy_shape_infer_format(data_types::f32, 8);
 }
 
-TEST(fully_connected_gpu, compressed_i8_f16_16_rows_legacy_shape_infer_plain_format) {
+TEST(fully_connected_gpu, compressed_i8_f16_16_rows_legacy_shape_infer_keeps_reference) {
     test_compressed_fc_legacy_shape_infer_format(data_types::f16, 16);
+}
+
+// The optimized OCL FC kernels convert the scale to the type they accumulate in, which is half for f16 activations, so an f32
+// scale of 1e-8 becomes zero there, while the reference kernel accumulates f16 activations in f32 and keeps it. With 16 rows of
+// f16 activations of 1024 and i8 weights of 127 the output is 1024 * 127 * 128 * 1e-8 = 0.1665 on the reference kernel and 0 on
+// the others, so that FC keeps yxfb and the reference kernel. The same FC with f32 activations (8 rows) stays plain and gets
+// the right value from the optimized kernels.
+static void test_compressed_fc_legacy_shape_infer_tiny_f32_scale(data_types act_dt, int64_t rows) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 128, ofm = 16;
+    auto input_mem = engine.allocate_memory({ov::PartialShape{rows, ifm}, act_dt, format::bfyx});
+    set_values_as(input_mem, std::vector<float>(rows * ifm, 1024.f));
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::i8, format::bfyx});
+    set_values(weights_mem, std::vector<int8_t>(ofm * ifm, 127));
+    auto scale_mem = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f32, format::bfyx});
+    set_values(scale_mem, std::vector<float>(ofm, 1e-8f));
+
+    topology topology(input_layout("input", input_mem->get_layout()),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", act_dt, 2, 2));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::hint::dynamic_quantization_group_size(0));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::any, "", impl_types::ocl}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    const bool plain = act_dt == data_types::f32;
+    ASSERT_EQ(network.get_primitive("fc")->get_output_layout().format, plain ? format::bfyx : format::yxfb);
+    ASSERT_EQ(network.get_primitive("fc")->get_impl()->get_kernel_name() == "fully_connected_gpu_bfyx_ref", !plain);
+    auto output_mem = outputs.at("fc").get_memory();
+    std::vector<float> output;
+    if (act_dt == data_types::f16) {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> lock(output_mem, get_test_stream());
+        output.assign(lock.begin(), lock.end());
+    } else {
+        cldnn::mem_lock<float, mem_lock_type::read> lock(output_mem, get_test_stream());
+        output.assign(lock.begin(), lock.end());
+    }
+    ASSERT_EQ(static_cast<size_t>(rows * ofm), output.size());
+    const float expected = static_cast<float>(1024.0 * 127.0 * static_cast<double>(ifm) * static_cast<double>(1e-8f));
+    for (size_t i = 0; i < output.size(); ++i)
+        ASSERT_NEAR(expected, output[i], 2e-3f) << "i = " << i;
+}
+
+TEST(fully_connected_gpu, compressed_i8_f16_16_rows_tiny_f32_scale_legacy_shape_infer_keeps_reference) {
+    test_compressed_fc_legacy_shape_infer_tiny_f32_scale(data_types::f16, 16);
+}
+
+TEST(fully_connected_gpu, compressed_i8_f32_8_rows_tiny_f32_scale_legacy_shape_infer_plain_format) {
+    test_compressed_fc_legacy_shape_infer_tiny_f32_scale(data_types::f32, 8);
+}
+
+// An f16 FC whose input is an in-place crop with an odd feature offset and whose weights are compressed does not build on
+// fully_connected_gpu_bf_tiled (its REALIGN_FP16_OFFSET code uses decompression parameters that the kernel does not define for
+// it), so with 16 rows it must keep yxfb and the reference kernel.
+TEST(fully_connected_gpu, compressed_i8_f16_16_rows_odd_offset_crop_legacy_shape_infer_keeps_reference) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+    const int64_t rows = 16, ifm = 128, ofm = 64, offset = 5, extra = 16;
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto input = round_to_data_type(rg.generate_random_1d<float>(rows * (ifm + extra), -1, 1), data_types::f16);
+    const auto weights = rg.generate_random_1d<int>(ofm * ifm, -8, 7, 1);
+    const auto scales = round_to_data_type(rg.generate_random_1d<float>(ofm, 0.01, 0.05, 1000), data_types::f16);
+
+    auto input_mem = engine.allocate_memory({ov::PartialShape{rows, ifm + extra}, data_types::f16, format::bfyx});
+    set_values_as(input_mem, input);
+    auto zero_mem = engine.allocate_memory({ov::PartialShape{1, ifm + extra}, data_types::f16, format::bfyx});
+    set_values_as(zero_mem, std::vector<float>(ifm + extra, 0.f));
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::i8, format::bfyx});
+    set_values(weights_mem, std::vector<int8_t>(weights.begin(), weights.end()));
+    auto scale_mem = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f16, format::bfyx});
+    set_values_as(scale_mem, scales);
+
+    topology topology(
+        input_layout("input", input_mem->get_layout()),
+        data("zero", zero_mem),
+        data("weights", weights_mem),
+        data("scale", scale_mem),
+        eltwise("sum", {input_info("input"), input_info("zero")}, eltwise_mode::sum),
+        crop("crop", input_info("sum"), tensor{static_cast<int32_t>(rows), static_cast<int32_t>(ifm), 1, 1}, tensor{0, static_cast<int32_t>(offset), 0, 0}),
+        fully_connected("fc", input_info("crop"), "weights", "", "scale", "", data_types::f16, 2, 2));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::hint::dynamic_quantization_group_size(0));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::any, "", impl_types::ocl}}}));
+    network network(engine, topology, config);
+    ASSERT_TRUE(network.get_primitive("crop")->can_be_optimized());
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    ASSERT_EQ(network.get_primitive("fc")->get_output_layout().format, format::yxfb);
+    ASSERT_EQ(network.get_primitive("fc")->get_impl()->get_kernel_name(), "fully_connected_gpu_bfyx_ref");
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> output(outputs.at("fc").get_memory(), get_test_stream());
+    ASSERT_EQ(static_cast<size_t>(rows * ofm), output.size());
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t o = 0; o < ofm; ++o) {
+            float ref = 0.f;
+            for (int64_t i = 0; i < ifm; ++i)
+                ref += input[r * (ifm + extra) + offset + i] * weights[o * ifm + i] * scales[o];
+            // yxfb has the row index running fastest
+            ASSERT_NEAR(ref, static_cast<float>(output[o * rows + r]), 5e-2f) << "row " << r << " ofm " << o;
+        }
+    }
 }
 
 // Allocates a bfyx tensor of the given 2D shape and padding, with value(r, c) in each element and pad_value in the padding. 4-bit
@@ -6791,10 +6905,10 @@ static const std::vector<std::pair<std::string, legacy_fc_params>> legacy_fc_par
 };
 
 // Without the new shape inference a static FC picks its output format itself, and with 8 (f32) or 16 (f16) rows it gets yxfb,
-// for which fully_connected_gpu_bfyx_ref is the only FC kernel with weight decompression. A compressed FC takes the plain format
-// instead if the other FC kernels read its scale and zero point correctly. They do not read a 4-bit zero point (they take the
-// packed pair as one byte) nor a scale or zero point with padding, while the reference kernel does. So only the FC with an
-// 8-bit zero point moves to the plain format.
+// for which fully_connected_gpu_bfyx_ref is the only FC kernel with weight decompression. An f32 compressed FC takes the plain
+// format instead if the other FC kernels read its scale and zero point correctly. They do not read a 4-bit zero point (they take
+// the packed pair as one byte) nor a scale or zero point with padding, while the reference kernel does. So only the f32 FC with
+// an 8-bit zero point moves to the plain format, and an f16 FC (16 rows) never does.
 static void test_compressed_fc_legacy_shape_infer_params(data_types act_dt, int64_t rows, legacy_fc_params params) {
     auto& engine = get_test_engine();
     // A padded [N, G] parameter with G > 1 is reordered to an unpadded layout before the FC gets it, so those have one group
@@ -6884,7 +6998,7 @@ static void test_compressed_fc_legacy_shape_infer_params(data_types act_dt, int6
 
     const auto output_format = network.get_primitive("fc")->get_output_layout().format;
     const auto kernel_name = network.get_primitive("fc")->get_impl()->get_kernel_name();
-    if (params == legacy_fc_params::u8_zp) {
+    if (act_dt == data_types::f32 && params == legacy_fc_params::u8_zp) {
         ASSERT_EQ(output_format, format::bfyx);
         ASSERT_NE(kernel_name, "fully_connected_gpu_bfyx_ref");
     } else {
@@ -7285,20 +7399,29 @@ TEST(fully_connected_onednn_gpu, f32_compressed_i8_bf16_bias_onednn) {
     test_f32_compressed_fc_keeps_onednn(data_types::i8, data_types::f16, std::nullopt, data_types::f32, false, data_types::bf16);
 }
 
+// One case of test_f32_compressed_per_channel_params: the shape and layout format of the scale and zero point (any: the default
+// format of the shape), the transpose flag, and whether the FC is expected to stay on oneDNN.
+struct per_channel_params_case {
+    ov::PartialShape shape;
+    bool transposed;
+    bool expect_onednn;
+    format param_format = format::any;
+};
+
 // Runs an f32 FC with 2D u8 weights, per-channel scales and zero points of the given shape, a few rows and the given
 // transpose_b_scale/zp flag, once per case. An FC whose scale layout OCL reads like oneDNN goes to OCL, the others to oneDNN.
 // The results are checked as per-channel unless check_values is false, for layouts that oneDNN does not read per channel.
-static void test_f32_compressed_per_channel_params(const std::vector<std::tuple<ov::PartialShape, bool, bool>>& cases, bool check_values = true) {
+static void test_f32_compressed_per_channel_params(const std::vector<per_channel_params_case>& cases, bool check_values = true) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
         GTEST_SKIP();
 
     const int64_t channels = 4, features = 64, rows = 2;
-    for (const auto& [param_shape, transposed, expect_onednn] : cases) {
-        SCOPED_TRACE(::testing::Message() << "params " << param_shape << ", transposed=" << transposed);
+    for (const auto& [param_shape, transposed, expect_onednn, requested_format] : cases) {
+        const auto param_format = requested_format == format::any ? format::get_default_format(param_shape.size()) : requested_format;
+        SCOPED_TRACE(::testing::Message() << "params " << param_shape << " " << param_format.to_string() << ", transposed=" << transposed);
         auto input = engine.allocate_memory({{1, rows, features}, data_types::f32, format::bfyx});
         auto weights = engine.allocate_memory({{channels, features}, data_types::u8, format::bfyx});
-        const auto param_format = format::get_default_format(param_shape.size());
         auto scale = engine.allocate_memory({param_shape, data_types::f16, param_format});
         auto zp = engine.allocate_memory({param_shape, data_types::u8, param_format});
         set_values(input, std::vector<float>(rows * features, 1.0f));
@@ -7371,6 +7494,22 @@ TEST(fully_connected_onednn_gpu, f32_compressed_u8_flag_contradicting_params_one
             {{channels, 1}, false, true},
         },
         false);
+}
+
+// OCL takes the channels of a non-transposed [groups, N] scale or zero point as the batch only if it is bfyx
+// (convert_decompression_tensor in impls/ocl/fully_connected.cpp). In another format, e.g. fbyx, it reads [1, N] as N groups
+// shared by all channels, so such an FC with f32 activations and a few rows stays on oneDNN. A bfyx one still goes to OCL, and
+// so does a transposed [N, 1] in fbyx, the layout a transposed parameter with several groups is reordered to.
+TEST(fully_connected_onednn_gpu, f32_compressed_u8_non_bfyx_params_onednn) {
+    const int64_t channels = 4;
+    test_f32_compressed_per_channel_params({
+        {{1, channels}, false, false, format::bfyx},
+        {{1, channels}, false, true, format::fbyx},
+        {{1, channels}, false, true, format::byxf},
+        {{1, channels}, false, true, format::yxfb},
+        {{1, channels}, false, true, format::fyxb},
+        {{channels, 1}, true, false, format::fbyx},
+    });
 }
 
 // With the legacy shape inference, OCL takes the feature size of an input with more than four dims from its fourth dim, but
