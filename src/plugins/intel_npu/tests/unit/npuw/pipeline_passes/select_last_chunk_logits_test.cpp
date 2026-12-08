@@ -49,8 +49,9 @@ void expect_selected_logits(const std::shared_ptr<ov::Model>& model,
     auto selection_indices = ov::Tensor(ov::element::i64, ov::Shape{kSelectedTokenCount});
     std::copy(indices.begin(), indices.end(), selection_indices.data<int64_t>());
 
-    auto output = ov::Tensor(ov::element::f32, model->output().get_shape());
-    ASSERT_TRUE(model->evaluate(ov::TensorVector{output}, ov::TensorVector{logits, selection_indices}));
+    ov::TensorVector outputs{ov::Tensor(ov::element::f32, model->output().get_shape())};
+    ASSERT_TRUE(model->evaluate(outputs, ov::TensorVector{logits, selection_indices}));
+    const auto& output = outputs[0];
     const ov::Shape expected_shape =
         batch_dim == 0u ? ov::Shape{1, kSelectedTokenCount, kVocabSize} : ov::Shape{kSelectedTokenCount, 1, kVocabSize};
     EXPECT_EQ(output.get_shape(), expected_shape);
