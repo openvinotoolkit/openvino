@@ -11,6 +11,7 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/system_conf.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 namespace ov {
@@ -521,12 +522,13 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_parallel_requests,
                          MoECompressedWeightsParallelRequestsTest::getTestCaseName);
 
 namespace {
-// True when the GatherMatmul nodes must take the AMX bf16 expert-parallel path: an AMX CPU, bf16 inference and the
-// threadpool runtime, which the one-core GEMMs need.
+// True when the GatherMatmul nodes must take the AMX bf16 expert-parallel path: bf16 inference, the threadpool
+// runtime, which the one-core GEMMs need, and AMX allowed by oneDNN. The executor asks oneDNN through the same helper,
+// so ONEDNN_MAX_CPU_ISA limits the expectation as it limits the executor.
 bool expert_parallel_expected(const ov::AnyMap& configuration) {
 #if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
     const auto precision = configuration.find(ov::hint::inference_precision.name());
-    return ov::with_cpu_x86_avx512_core_amx_bf16() && precision != configuration.end() &&
+    return ov::intel_cpu::hasAmxBf16Support() && precision != configuration.end() &&
            precision->second.as<ov::element::Type>() == ov::element::bf16;
 #else
     (void)configuration;

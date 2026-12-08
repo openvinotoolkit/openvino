@@ -47,6 +47,7 @@
 #include "openvino/runtime/system_conf.hpp"
 #include "thread_pool_imp.hpp"
 #include "utils/general_utils.h"
+#include "utils/precision_support.h"
 
 namespace ov::intel_cpu {
 
@@ -403,10 +404,7 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
 
     auto src_precision = srcMemory->getDesc().getPrecision();
     auto weights_precision = weightsMemory->getDesc().getPrecision();
-#ifdef OPENVINO_ARCH_X86_64
-    m_bf16AmxMode =
-        (src_precision == ov::element::bf16 && dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx));
-#endif
+    m_bf16AmxMode = src_precision == ov::element::bf16 && hasAmxBf16Support();
 
     const auto& weiDims = weightsMemory->getShape().getStaticDims();
     const dnnl::memory::dim N = weiDims[weiDims.size() - 2];

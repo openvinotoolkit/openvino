@@ -21,4 +21,10 @@ ov::element::Type defaultFloatPrecision();
  */
 bool hasFp8WeightsDecompressionSupport(ov::element::Type activationPrecision);
 
+/**
+ * @brief Whether oneDNN may use AMX for bf16. Asks oneDNN's mayiuse(), so ONEDNN_MAX_CPU_ISA applies and
+ *        OV_CPU_MAX_ISA does not. Code that selects oneDNN AMX kernels, and tests that predict that selection, call it.
+ */
+bool hasAmxBf16Support();
+
 }  // namespace ov::intel_cpu
