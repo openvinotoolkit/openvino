@@ -46,6 +46,7 @@
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
@@ -54,6 +55,7 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "pass/simplify_activation_shapes.hpp"
@@ -115,15 +117,13 @@ public:
     }
 };
 
-// inp_out_ids row-selection (attn_out_g/inpSA_g/...) squeezes both leading axes down to a flat
-// [tokens, hidden] before gathering, assuming the residual stream's leading axis was always 1;
-// now that FixEmbdAxis makes it backend-dependent too, flatten activation and indices to canonical
-// [rows, hidden] / [rows, 1] first (Reshape never reorders memory) and gather with a plain
-// (non-batched) axis-0 Gather, which is correct either way. Must run before inp_out_ids's own
-// value gets replaced (see run_on_model), while it still structurally identifies this call site.
-class FixInpOutIdsRowSelect : public ov::pass::MatcherPass {
+// llama.cpp selects the output rows (inp_out_ids) inside the last layer. GenAI selects the last
+// token itself, right before the LM head (slice/gather-before-matmul), as it does for Optimum IRs.
+// Drop the in-layer selection so the last layer keeps the same residual -> norm structure as the
+// other layers; plugins' pattern-based passes (e.g. GPU gemma3 f32 residual) then match it.
+class DropInpOutIdsRowSelect : public ov::pass::MatcherPass {
 public:
-    FixInpOutIdsRowSelect() {
+    DropInpOutIdsRowSelect() {
         using namespace ov::op;
         using ov::pass::pattern::any_input;
         using ov::pass::pattern::wrap_type;
@@ -138,26 +138,129 @@ public:
 
         ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
             const auto& pm = m.get_pattern_value_map();
-            auto unsqueeze = m.get_match_root();
-            auto data_squeeze = pm.at(p_data_squeeze).get_node_shared_ptr();
-            auto indices_squeeze = pm.at(p_indices_squeeze).get_node_shared_ptr();
-
-            auto data = data_squeeze->input_value(0);  // the original, un-squeezed activation
-            const int64_t hidden = data.get_partial_shape()[3].get_length();
-            auto data_flat_shape = v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{-1, hidden});
-            auto data_flat = make_shared<v1::Reshape>(data, data_flat_shape, false);
-            auto indices_flat_shape = v0::Constant::create(ov::element::i64, {2}, {-1, 1});
-            auto indices_flat = make_shared<v1::Reshape>(indices_squeeze->input_value(0), indices_flat_shape, false);
-            auto axis0 = v0::Constant::create(ov::element::i64, {1}, {0});
-            auto fixed_res = make_shared<v8::Gather>(data_flat, indices_flat, axis0);
-            auto axis1 = v0::Constant::create(ov::element::i64, {1}, {1});
-            auto fixed_unsqueeze = make_shared<v0::Unsqueeze>(fixed_res, axis1);
-            fixed_unsqueeze->set_friendly_name(unsqueeze->get_friendly_name());
-            ov::copy_runtime_info(unsqueeze, fixed_unsqueeze);
-            unsqueeze->output(0).replace(fixed_unsqueeze->output(0));
+            const auto data = pm.at(p_data_squeeze).get_node_shared_ptr()->input_value(0);
+            const auto producer = data.get_node_shared_ptr();
+            ov::copy_runtime_info({producer,
+                                   pm.at(p_data_squeeze).get_node_shared_ptr(),
+                                   pm.at(p_gather).get_node_shared_ptr(),
+                                   m.get_match_root()},
+                                  producer);
+            m.get_match_root()->output(0).replace(data);
             return true;
         };
-        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_unsqueeze, "gguf::FixInpOutIdsRowSelect"),
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_unsqueeze, "gguf::DropInpOutIdsRowSelect"),
+                         callback);
+    }
+};
+
+// llama.cpp applies the Gemma2 attention soft cap, which neither SDPA nor PagedAttention support, so
+// FLASH_ATTN_EXT decomposes the attention and SDPAToPagedAttention finds no SDPA. Optimum IRs use SDPA
+// without the soft cap (the HF SDPA attention ignores it); emit the same SDPA here.
+class SoftCappedAttentionToSDPA : public ov::pass::MatcherPass {
+public:
+    SoftCappedAttentionToSDPA() {
+        using namespace ov::op;
+        using ov::pass::pattern::any_input;
+        using ov::pass::pattern::optional;
+        using ov::pass::pattern::wrap_type;
+
+        auto is_order = [](const std::vector<int64_t>& order) {
+            return [order](const ov::Output<ov::Node>& output) {
+                const auto c = ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr());
+                return c && c->cast_vector<int64_t>() == order;
+            };
+        };
+        auto is_scalar = [](const ov::Output<ov::Node>& output) {
+            return output.get_partial_shape().is_static() && ov::shape_size(output.get_shape()) == 1;
+        };
+        auto plain_matmul = [](const ov::Output<ov::Node>& output) {
+            const auto mm = ov::as_type_ptr<v0::MatMul>(output.get_node_shared_ptr());
+            return mm && !mm->get_transpose_a() && !mm->get_transpose_b();
+        };
+        auto last_axis_softmax = [](const ov::Output<ov::Node>& output) {
+            const auto softmax = ov::as_type_ptr<v8::Softmax>(output.get_node_shared_ptr());
+            const auto rank = output.get_partial_shape().rank();
+            return softmax && rank.is_static() &&
+                   (softmax->get_axis() == -1 || softmax->get_axis() == rank.get_length() - 1);
+        };
+        auto is_real = [](const ov::Output<ov::Node>& output) {
+            return output.get_element_type().is_real();
+        };
+        auto is_f16_to_f32 = [](const ov::Output<ov::Node>& output) {
+            const auto convert = ov::as_type_ptr<v0::Convert>(output.get_node_shared_ptr());
+            return convert && convert->get_input_element_type(0) == ov::element::f16 &&
+                   convert->get_output_element_type(0) == ov::element::f32;
+        };
+
+        auto p_q = any_input(is_real);
+        auto p_k = any_input(is_real);
+        auto p_v = any_input(is_real);
+        auto p_k_t =
+            wrap_type<v1::Transpose>({optional<v0::Convert>(p_k), wrap_type<v0::Constant>(is_order({0, 1, 3, 2}))});
+        auto p_qk = wrap_type<v0::MatMul>({optional<v0::Convert>(p_q), p_k_t}, plain_matmul);
+        auto p_pre_scale = wrap_type<v0::Constant>(is_scalar);
+        auto p_pre_scale_value = optional<v0::Convert>({p_pre_scale}, is_f16_to_f32);
+        auto p_tanh = wrap_type<v0::Tanh>({wrap_type<v1::Multiply>({p_qk, p_pre_scale_value})});
+        auto p_cap = wrap_type<v0::Constant>(is_scalar);
+        auto p_cap_value = optional<v0::Convert>({p_cap}, is_f16_to_f32);
+        auto p_mask = any_input();
+        auto p_masked = wrap_type<v1::Add>({wrap_type<v1::Multiply>({p_tanh, p_cap_value}), p_mask});
+        auto p_softmax = wrap_type<v8::Softmax>({p_masked}, last_axis_softmax);
+        auto p_out = wrap_type<v0::MatMul>({p_softmax, optional<v0::Convert>(p_v)}, plain_matmul);
+        auto p_order = wrap_type<v0::Constant>(is_order({0, 2, 1, 3}));
+        auto p_root = wrap_type<v1::Transpose>({p_out, p_order});
+
+        ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
+            const auto root = m.get_match_root();
+            const auto marker = root->get_rt_info().find(genai_soft_cap_removal_rt_key);
+            if (marker == root->get_rt_info().end() || marker->second.as<std::string>() != "true")
+                return false;
+            const auto& pm = m.get_pattern_value_map();
+            const auto q = pm.at(p_q), k = pm.at(p_k), v = pm.at(p_v), mask_in = pm.at(p_mask);
+            const auto type = q.get_element_type();
+            if (k.get_element_type() != type || v.get_element_type() != type)
+                return false;
+
+            const auto value = [&](const std::shared_ptr<ov::Node>& pattern) {
+                return ov::as_type_ptr<v0::Constant>(pm.at(pattern).get_node_shared_ptr())->cast_vector<float>()[0];
+            };
+            const float scale = value(p_pre_scale) * value(p_cap);
+
+            ov::NodeVector created;
+            const auto add = [&](const std::shared_ptr<ov::Node>& node) {
+                created.push_back(node);
+                return node;
+            };
+            ov::Output<ov::Node> mask = mask_in;
+            if (ov::as_type_ptr<v0::Convert>(mask.get_node_shared_ptr()))
+                mask = mask.get_node_shared_ptr()->input_value(0);
+            if (mask.get_element_type() != type)
+                mask = add(std::make_shared<v0::Convert>(mask, type));
+
+            const auto sdpa =
+                add(std::make_shared<v13::ScaledDotProductAttention>(q,
+                                                                     k,
+                                                                     v,
+                                                                     mask,
+                                                                     add(v0::Constant::create(type, {}, {scale})),
+                                                                     false));
+            auto out = add(std::make_shared<v1::Transpose>(sdpa, pm.at(p_order)));
+            if (root->get_output_element_type(0) != type)
+                out = add(std::make_shared<v0::Convert>(out, root->get_output_element_type(0)));
+
+            ov::NodeVector matched;
+            for (const auto& [pattern, output] : pm) {
+                const auto& node = output.get_node_shared_ptr();
+                if (!ov::as_type_ptr<v0::Constant>(node) && output != q && output != k && output != v &&
+                    output != mask_in && std::find(matched.begin(), matched.end(), node) == matched.end())
+                    matched.push_back(node);
+            }
+            ov::copy_runtime_info(matched, created);
+            out->set_friendly_name(root->get_friendly_name());
+            ov::replace_node(root, out);
+            return true;
+        };
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_root, "gguf::SoftCappedAttentionToSDPA"),
                          callback);
     }
 };
@@ -295,7 +398,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     // Token-only lookups move to the embedding model. FixEmbdAxis replaces them, keeping names.
     std::string embedding_name, per_layer_name;
     int64_t per_layer_count = 0;
-    if (m_mode == InputMode::EMBEDS_TO_LOGITS) {
+    if (m_mode != InputMode::IDS_TO_LOGITS) {
         for (const auto& node : operations) {
             const auto& rt_info = node->get_rt_info();
             if (rt_info.count("gguf.token_embedding")) {
@@ -321,25 +424,42 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         OPENVINO_ASSERT(!embedding_name.empty(), "[GGUF] missing native token embedding boundary");
     }
 
-    // Must run before inp_out_ids's value is replaced below, while these patterns can still
-    // structurally identify "embd" and the inp_out_ids-rooted row-selection call sites.
+    // Must run while these patterns can still structurally identify "embd" and the
+    // inp_out_ids-rooted row-selection call sites.
     ov::pass::Manager self_correcting_axis_manager;
-    self_correcting_axis_manager.register_pass<FixInpOutIdsRowSelect>();
+    self_correcting_axis_manager.register_pass<DropInpOutIdsRowSelect>();
     self_correcting_axis_manager.register_pass<FixEmbdAxis>();
+    if (!m_keep_attention_soft_cap)
+        self_correcting_axis_manager.register_pass<SoftCappedAttentionToSDPA>();
     self_correcting_axis_manager.run_passes(model);
+    // Conversion can propagate the consumed marker to helper nodes.
+    for (const auto& node : model->get_ops())
+        node->get_rt_info().erase(genai_soft_cap_removal_rt_key);
+    if (const auto inp_out_ids = find_parameter(model, "inp_out_ids")) {
+        for (const auto& op : model->get_ordered_ops()) {
+            for (const auto& input : op->input_values())
+                OPENVINO_ASSERT(input.get_node() != inp_out_ids.get(),
+                                "[GGUF] unsupported inp_out_ids row selection in ",
+                                op->get_friendly_name());
+        }
+    }
 
     std::shared_ptr<v0::Parameter> inputs_embeds, per_layer_inputs;
-    auto native_hidden =
-        find_parameter(model, genai.attention_context_input.empty() ? "hidden_states" : genai.attention_context_input);
+    const auto hidden_name =
+        genai.attention_context_input.empty() ? std::string{"hidden_states"} : genai.attention_context_input;
+    auto native_hidden = find_parameter(model, hidden_name);
     std::shared_ptr<v0::Parameter> hidden_states;
-    if (native_hidden) {
+    if (native_hidden && std::find(contract.sequence_inputs.begin(), contract.sequence_inputs.end(), hidden_name) ==
+                             contract.sequence_inputs.end()) {
+        OPENVINO_ASSERT(native_hidden->get_partial_shape().rank() == 4,
+                        "[GGUF] native hidden-state input must have rank 4");
         const auto width = native_hidden->get_partial_shape()[3];
         hidden_states = make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, width});
         name_output(hidden_states, "hidden_states");
         native_hidden->output(0).replace(
             make_shared<v0::Unsqueeze>(hidden_states, v0::Constant::create(ov::element::i64, {1}, {1}))->output(0));
     }
-    if (m_mode == InputMode::EMBEDS_TO_LOGITS) {
+    if (m_mode != InputMode::IDS_TO_LOGITS) {
         // rt_info can propagate to helper nodes, so rediscover the lookups by name.
         const auto find_boundary = [&](const std::string& name) {
             std::shared_ptr<ov::Node> found;
@@ -489,7 +609,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     name_output(attention_mask, "attention_mask");
     const bool three_section_positions =
         genai.position_layout == ModelContract::GenAIContract::PositionLayout::THREE_AXIS;
-    const bool multimodal_positions = inputs_embeds && model->get_rt_info().count(gguf_imrope_key());
+    const bool multimodal_positions =
+        m_mode == InputMode::EMBEDS_TO_LOGITS && model->get_rt_info().count(gguf_imrope_key());
     auto position_ids = make_shared<v0::Parameter>(
         ov::element::i64,
         multimodal_positions ? ov::PartialShape{three_section_positions ? 3 : 4, -1, -1} : ov::PartialShape{-1, -1});
@@ -609,10 +730,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     // Cached tokens precede the current chunk in attention_mask.
     auto past_len = make_shared<v1::Subtract>(kv_len, query_len);
     auto one_1 = v0::Constant::create(ov::element::i64, {1}, {1});
-    auto squeeze_axis_0 = v0::Constant::create(ov::element::i64, {1}, {0});
     auto axis_1 = v0::Constant::create(ov::element::i64, {}, {1});
     auto one_i32 = v0::Constant::create(ov::element::i32, {}, {1});
-    auto zero_i32 = v0::Constant::create(ov::element::i32, {}, {0});
     auto zero_f = v0::Constant::create(ov::element::f32, {}, {0.f});
     auto neg_f = v0::Constant::create(ov::element::f32, {}, {NEG_INF});
     const auto query_shape = make_shared<v0::Concat>(ov::OutputVector{batch_len, query_len, one_1}, 0);
@@ -783,41 +902,6 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         }
     }
 
-    // inp_out_ids selects which rows the output head runs on. Emit the LAST row only: genai reads
-    // just the final token's logits, so projecting every prompt position to vocab costs an extra
-    // (tokens - 1) x hidden x vocab matmul per prefill.
-    //
-    // FixInpOutIdsRowSelect (above) already rewrote get_rows' original per-batch-row Gather into a
-    // flat, global one over [batch*seq, hidden], so the index this parameter carries must be a
-    // GLOBAL row index too: batch_index * seq_dim + (seq_dim - 1). Default ids_shape is [1, tokens]
-    // (batch_dim=1), giving the single global index tokens - 1. Under SDPAToPagedAttention it is
-    // [tokens, 1] (batch_dim=tokens, seq_dim=1), giving indices [0, 1, .., tokens - 1] -- the
-    // identity that layout needs, since it already carries one token per row.
-    if (auto inp_out_ids = find_parameter(model, "inp_out_ids")) {
-        auto batch_dim = gather_dims(ids_shape, {0});
-        auto seq_dim = gather_dims(ids_shape, {1});
-        auto seq_dim_i32 = make_shared<v0::Convert>(seq_dim, ov::element::i32);
-        auto last_index =
-            make_shared<v1::Subtract>(seq_dim_i32,
-                                      v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}));  // [1]: seq_dim - 1
-        auto batch_dim_scalar =
-            make_shared<v0::Squeeze>(make_shared<v0::Convert>(batch_dim, ov::element::i32), squeeze_axis_0);
-        auto row_ids = make_shared<v4::Range>(zero_i32,
-                                              batch_dim_scalar,
-                                              one_i32,
-                                              ov::element::i32);  // [batch_dim]: 0 .. batch_dim - 1
-        auto global_index = make_shared<v1::Add>(make_shared<v1::Multiply>(row_ids, seq_dim_i32),
-                                                 last_index);  // [batch_dim]
-        auto out_grid = make_shared<v1::Reshape>(global_index,
-                                                 make_shared<v0::Concat>(ov::OutputVector{batch_dim, one_1}, 0),
-                                                 false);  // [batch, 1]
-        auto out_ids =
-            make_shared<v1::Reshape>(out_grid,
-                                     make_shared<v0::Concat>(ov::OutputVector{ones_1_1, batch_dim, one_1}, 0),
-                                     false);
-        inp_out_ids->output(0).replace(out_ids->output(0));
-    }
-
     // ---- logits: rank-4 [.., .., .., vocab] -> [b, seq, vocab] ----
     // Keep the input's batch dimension, including when beam search expands it.
     // Keep ownership while add_results() may reallocate the model's ResultVector below.
@@ -825,11 +909,12 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     auto logits_src = old_result->input_value(0);
 
     // genai's gather/slice-before-matmul only finds the LM head as Result <- MatMul (optionally
-    // behind Add / Transpose / Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
+    // behind Add / Transpose / [Multiply ->] Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
     // prefill projects every prompt token to vocab, which exhausts GPU memory at long context.
     std::shared_ptr<v0::MatMul> lm_head;
     std::vector<std::shared_ptr<ov::Node>> head_chain;  // ops between the head and the Result
-    for (auto out = logits_src; head_chain.size() < 4;) {
+    constexpr size_t max_head_chain = 5;
+    for (auto out = logits_src; head_chain.size() < max_head_chain;) {
         const auto node = out.get_node_shared_ptr();
         if ((lm_head = ov::as_type_ptr<v0::MatMul>(node))) {
             break;
@@ -861,15 +946,15 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
         lm_head->input(0).replace_source_output(hidden_3d);
         lm_head->revalidate_and_infer_types();
-        // Softcap (x * (1/cap) -> tanh -> * cap): scalar constants keep the chain rank-3, and the
-        // first scale becomes x / cap, the form genai matches (MatMul -> Divide -> Tanh).
+        // Softcap: scalar constants keep the chain rank-3, and the scale feeding Tanh becomes x / cap.
         for (auto it = head_chain.rbegin(); it != head_chain.rend(); ++it) {
             auto node = *it;
             if (ov::is_type<v1::Multiply>(node)) {
                 const auto c = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
                 if (c && ov::shape_size(c->get_shape()) == 1) {
                     const float value = c->cast_vector<float>()[0];
-                    const bool first_scale = it == head_chain.rbegin() && head_chain.size() == 3;
+                    const bool first_scale =
+                        std::next(it) != head_chain.rend() && ov::is_type<v0::Tanh>(*std::next(it));
                     const auto scalar =
                         v0::Constant::create(c->get_element_type(), {}, {first_scale ? 1.0f / value : value});
                     if (first_scale) {
@@ -910,6 +995,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     name_output(logits, "logits");
     auto new_result = make_shared<v0::Result>(logits);
     new_result->set_friendly_name("logits");
+    // Result-owned name, so post-processing inserted before the Result keeps "logits".
+    new_result->output(0).set_names({"logits"});
 
     const auto auxiliary_results = model->get_results();
     if (genai.logits_first) {
@@ -984,6 +1071,13 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         if (p)
             kept.push_back(p);
     model->add_parameters(kept);
+    for (const auto& name : contract.sequence_inputs) {
+        auto parameter = find_parameter(model, name);
+        OPENVINO_ASSERT(parameter && parameter->get_partial_shape().rank() == 3,
+                        "[GGUF] declared sequence input must be a rank-3 parameter: ",
+                        name);
+        kept.push_back(parameter);
+    }
     const auto params_snapshot = model->get_parameters();  // copy: remove_parameter mutates the list
     for (const auto& p : params_snapshot) {
         if (std::find(preserved_inputs.begin(), preserved_inputs.end(), p) != preserved_inputs.end())

@@ -25,16 +25,16 @@ OutputVector translate_conv_transposend(const NodeContext& context) {
 
     std::shared_ptr<ov::Node> conv;
     if (groups == 1) {
-        conv = std::make_shared<v1::ConvolutionBackpropData>(context.get_input(0),
-                                                             context.get_input(1),
-                                                             strides,
-                                                             pads,
-                                                             pads,
-                                                             dilations,
-                                                             pad_type,
-                                                             output_padding);
+        conv = context.mark_node(std::make_shared<v1::ConvolutionBackpropData>(context.get_input(0),
+                                                                               context.get_input(1),
+                                                                               strides,
+                                                                               pads,
+                                                                               pads,
+                                                                               dilations,
+                                                                               pad_type,
+                                                                               output_padding));
     } else {
-        conv = std::make_shared<v1::GroupConvolutionBackpropData>(
+        conv = context.mark_node(std::make_shared<v1::GroupConvolutionBackpropData>(
             context.get_input(0),
             reshape_kernel_for_group(context, context.get_input(1), groups),
             strides,
@@ -42,7 +42,7 @@ OutputVector translate_conv_transposend(const NodeContext& context) {
             pads,
             dilations,
             pad_type,
-            output_padding);
+            output_padding));
     }
     if (!context.input_is_none(2)) {
         auto bias = context.get_input(2);
