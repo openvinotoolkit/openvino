@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <ranges>
 #include <sstream>
@@ -272,7 +273,7 @@ enum class SectionBoundary {
     ChildBody,
     MetadataBody,
     MetadataField,
-    SubmodelField,
+    WeightsBankField,
     LegacyMetadataField,
     LegacyValid,
 };
@@ -285,6 +286,28 @@ std::string make_section_boundary_blob(const SectionBoundary boundary) {
     add_fake_submodel(compiled);
     std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
     compiled->export_model(buffer);
+
+    if (boundary == SectionBoundary::WeightsBankField) {
+        // Valid WGHT header whose payload lacks the first tensor uid; the next sibling supplies bytes past the bound.
+        auto section = orc::read_file(buffer);
+        const auto bank = std::ranges::find(section.children, ov::npuw::weights::Bank::kOrcType, &orc::Section::type);
+        EXPECT_NE(bank, section.children.end());
+        std::stringstream payload(std::ios::in | std::ios::out | std::ios::binary);
+        auto payload_writer = orc::Stream::writer(payload);
+        std::string bank_name = "test_bank";
+        std::size_t device_count = 1u;
+        std::string device = "CPU";
+        std::size_t tensor_count = 1u;
+        payload_writer & bank_name & device_count & device & tensor_count;
+        const auto bytes = payload.str();
+        const auto* raw = reinterpret_cast<const std::byte*>(bytes.data());
+        bank->payload.assign(raw, raw + bytes.size());
+        section.children.push_back(orc::Section::raw(bank->type, bank->version, std::vector<std::byte>(64u)));
+
+        std::stringstream rewritten(std::ios::in | std::ios::out | std::ios::binary);
+        orc::write_file(rewritten, section, orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
+        return rewritten.str();
+    }
 
     if (boundary == SectionBoundary::LegacyMetadataField || boundary == SectionBoundary::LegacyValid) {
         auto section = orc::read_file(buffer);
@@ -328,11 +351,6 @@ std::string make_section_boundary_blob(const SectionBoundary boundary) {
             position = metadata_position;
             header = metadata_header;
             header.size = 0u;
-        } else if (boundary == SectionBoundary::SubmodelField) {
-            position = child_position;
-            orc::ScopedReadSection child(buffer, root.remaining());
-            header = child.header();
-            header.size = sizeof(std::size_t) + sizeof(bool) + sizeof(std::size_t);
         }
     }
     buffer.seekp(position);
@@ -341,10 +359,12 @@ std::string make_section_boundary_blob(const SectionBoundary boundary) {
     return buffer.str();
 }
 
-void expect_section_boundary_rejected(const SectionBoundary boundary, const std::string& message) {
+void expect_section_boundary_rejected(const SectionBoundary boundary,
+                                      const std::string& message,
+                                      const int nested_imports = 0) {
     auto [plugin, core] = make_test_plugin_with_core();
     EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
-        .Times(0);
+        .Times(nested_imports);
     std::istringstream input(make_section_boundary_blob(boundary), std::ios::in | std::ios::binary);
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(input, plugin, {}), ov::Exception, message);
 }
@@ -365,8 +385,8 @@ TEST(CompiledModelOrcImportValidationTest, RejectsOutOfMetadataFieldBeforeNested
     expect_section_boundary_rejected(SectionBoundary::MetadataField, "ORC read exceeds bounded input stream");
 }
 
-TEST(CompiledModelOrcImportValidationTest, RejectsOutOfSubmodelFieldBeforeNestedImport) {
-    expect_section_boundary_rejected(SectionBoundary::SubmodelField, "exceeds remaining payload");
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfWeightsBankFieldBeforeSectionEnd) {
+    expect_section_boundary_rejected(SectionBoundary::WeightsBankField, "ORC read exceeds bounded input stream", 1);
 }
 
 TEST(CompiledModelOrcImportValidationTest, RejectsOutOfLegacyMetadataBeforeNestedImport) {
@@ -404,7 +424,9 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSubmodelBlobOverrunBeforeNeste
 
     EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
         .Times(0);
-    EXPECT_THROW(ov::npuw::CompiledModel::import_model(stream, plugin, {}), ov::Exception);
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(stream, plugin, {}),
+                                  ov::Exception,
+                                  "exceeds remaining payload");
 }
 
 TEST(CompiledModelOrcImportValidationTest, ImportsSubmodelWithValidSectionSize) {

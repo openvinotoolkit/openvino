@@ -1697,18 +1697,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     compiled->m_import_weights_ctx = make_import_weights_ctx(properties, is_weightless, compiled->m_bf16_consts);
     bool have_weights = false;
-    auto peek_child_header = [](std::istream& child_source, const std::size_t available) {
-        const auto saved = child_source.tellg();
-        ov::npuw::orc::ScopedReadSection child(child_source, available);
-        const auto header = child.header();
-        child_source.seekg(saved);
-        return header;
-    };
-    auto consume_submodel = [&](std::istream& child_source, const std::size_t available) {
-        ov::npuw::orc::ScopedReadSection child(child_source, available);
-        if (child.header().type != CompiledModelDesc::kOrcType) {
-            OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
-        }
+    auto consume_submodel = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().version != CompiledModelDesc::kOrcVersion) {
             OPENVINO_THROW("Unsupported ORC NPUW subgraph version ", child.header().version);
         }
@@ -1729,8 +1718,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         child.expect_end();
     };
 
-    auto consume_weights_bank = [&](std::istream& child_source, const std::size_t available) {
-        ov::npuw::orc::ScopedReadSection child(child_source, available);
+    auto consume_weights_bank = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().type != weights::Bank::kOrcType) {
             OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
         }
@@ -1753,38 +1741,49 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         have_weights = true;
     };
 
+    // Reads each child header once and consumes submodels; returns the first non-submodel child.
+    auto consume_submodels = [&](std::istream& source, const auto& remaining_in_parent) {
+        while (const auto available = remaining_in_parent()) {
+            ov::npuw::orc::ScopedReadSection child(source, available);
+            if (child.header().type != CompiledModelDesc::kOrcType) {
+                return std::optional<ov::npuw::orc::ScopedReadSection>(child);
+            }
+            consume_submodel(child);
+        }
+        return std::optional<ov::npuw::orc::ScopedReadSection>();
+    };
+
     if (encrypted) {
         root.expect_end();
 
         const auto decrypt_fn = decrypt ? decrypt : get_decrypt_callback_or_throw(properties);
         std::istringstream decrypted_stream(decrypt_fn(encrypted_payload));
         auto decrypted_reader = ov::npuw::orc::Stream::reader(decrypted_stream);
-        while (decrypted_reader.remaining() != 0u &&
-               peek_child_header(decrypted_stream, decrypted_reader.remaining()).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(decrypted_stream, decrypted_reader.remaining());
-        }
+        auto bank_section = consume_submodels(decrypted_stream, [&] {
+            return decrypted_reader.remaining();
+        });
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (decrypted_reader.remaining() == 0u) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(decrypted_stream, decrypted_reader.remaining());
+            consume_weights_bank(*bank_section);
         }
     } else {
-        while (!root.done() && peek_child_header(stream, root.remaining()).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(stream, root.remaining());
-        }
+        auto bank_section = consume_submodels(stream, [&] {
+            return root.remaining();
+        });
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (root.done()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(stream, root.remaining());
-        } else if (!root.done()) {
+            consume_weights_bank(*bank_section);
+        } else if (bank_section) {
             OPENVINO_THROW("Unexpected ORC child after CompiledModelDesc containers");
         }
         root.expect_end();
