@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-08-20-23-33-514-48132601020",
+  "timestamp": "2026-12-08T20:23:33Z",
+  "run_id": "48132601020",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48132601020",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40863",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40863",
+  "author": "mryzhov",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests fail: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, import_model(istream) called 7 times instead of 8"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step fails (exit 1) because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 8 times Actual: called 7 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2046 ms)"
+  ],
+  "root_cause": "Timing-dependent race test. CachingTest.LoadMultiWithConfig_race runs a 2 s loop that builds a MULTI device list of 1 to 9 mock devices per iteration and sets EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _)).Times(devCount - 1) at caching_test.cpp line 2673. In the failing iteration the mock recorded 7 istream import calls where 8 were expected, so the expectation stayed unsatisfied and the TearDown VerifyAndClearExpectations check (caching_test.cpp line 318) failed. The failure is a call-count assertion in the mock harness, not a model load error. The same signature has 16 recorded occurrences across unrelated PRs, which points to a flake in the test rather than a regression. The PR's changed files (paged_qsa_indexer_fusion.cpp and its test) are transformation code and are not on the caching or MULTI test path, so the PR is unlikely to be causal (not verified in depth).",
+  "reproduction_steps": "Build the Windows Release inference functional tests and run the inference functional tests binary with --gtest_filter='*LoadMultiWithConfig_race*' in a loop. Each case runs for about 2 s, so the race may need several repetitions to reproduce.",
+  "recommended_actions": [
+    "Rerun the failed jobs through remediate_transient_failure (flaky test; the job re-runs failed jobs if the PR is still queued, or re-adds it if dropped).",
+    "Stabilize CachingTest.LoadMulti*_race in src/inference/tests/functional/caching_test.cpp: wait for all MULTI device loads to finish before verifying import_model expectations, or relax the exact count.",
+    "Review open rerun-pattern proposal PR #40636 for the gmock message Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model). It is not yet on master, so the rerunner does not match this string until it merges."
+  ],
+  "prevention_strategies": "Keep race tests deterministic: do not assert exact mock call counts while asynchronous device loads are still running, and verify expectations only after that work completes. Track the flake in one issue and link new occurrences to it.",
+  "historical_context": "Pattern 43e136cf67333978 (first seen 2026-07-13) now has 16 occurrences including this run. The previous occurrence was investigation 2026-12-03-18-43-15-339-47159844192 on PR 38093 with the same signature. Related CachingTest LoadMulti_race patterns 0528d54ff68248cd, 5f5789b1a8659a47 and 18324e8563a426a9 share the same mock-count symptom. Open rerun-pattern proposal PR #40636 carries the same candidate string and is not yet merged."
+}
