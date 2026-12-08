@@ -401,7 +401,8 @@ TEST(HostGatherIdClamp, UtilGatherRejectsDestinationWithTooFewRows) {
     idx.data<int64_t>()[0] = 0;
     idx.data<int64_t>()[1] = 0;
 
-    auto undersized_dst = ov::Tensor(element::f32, Shape{1, 1, kCols});
+    std::vector<float> backing(2 * kCols, 0.f);
+    auto undersized_dst = ov::Tensor(element::f32, Shape{1, 1, kCols}, backing.data());
     OV_EXPECT_THROW_HAS_SUBSTRING(
         ov::npuw::util::gather(ov::get_tensor_impl(src), ov::get_tensor_impl(idx), ov::get_tensor_impl(undersized_dst)),
         ov::Exception,
