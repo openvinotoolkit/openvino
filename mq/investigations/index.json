@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 536,
+  "total": 537,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5797,6 +5797,17 @@
       "category": "Flaky Test",
       "signature_hash": "888e75100389da06",
       "pr_number": "40440"
+    },
+    {
+      "investigation_id": "2026-12-08-00-39-38-874-47940480721",
+      "run_id": "47940480721",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47940480721",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-08T00:39:38Z",
+      "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+      "category": "Infrastructure",
+      "signature_hash": "6045e62488e3bf4e",
+      "pr_number": "38530"
     }
   ]
 }

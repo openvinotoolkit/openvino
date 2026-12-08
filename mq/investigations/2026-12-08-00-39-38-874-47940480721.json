@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-08-00-39-38-874-47940480721",
+  "timestamp": "2026-12-08T00:39:38Z",
+  "run_id": "47940480721",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47940480721",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "38530",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38530",
+  "author": "ricardoasouz",
+  "category": "Infrastructure",
+  "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model): TF Hub could not publish the efficientnet_v2 feature_vector cache entry (rename denied)."
+    },
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model): TF Hub could not publish the mobilenet_v1 classification cache entry (rename denied)."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check propagated the failed NPU jobs; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\e47a9915fb5dcb706452428f29d3fc735fe0687c.3bc3caf810e84d279b8a87434af583c6.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\e47a9915fb5dcb706452428f29d3fc735fe0687c : Access is denied.",
+    "; Input/output error",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 131.18s (0:02:11) =",
+    "UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\74b77e9a8e7ba5fa0d6135df8f06ca38ef849e35.6b7c4e65c4894d5ca94683becc6dd395.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\74b77e9a8e7ba5fa0d6135df8f06ca38ef849e35 : Access is denied. (job 5020)"
+  ],
+  "root_cause": "Both NPU Models Tests jobs (3720 and 5020) failed in the same step, 'TensorFlow Models Tests - NPU compile-only (convert_model)', on different runners. Inside TensorFlow Hub 0.16.1, atomic_download calls tf.compat.v1.gfile.Rename to publish an extracted temporary directory to its final tfhub_modules path. Windows denied that rename with 'Access is denied', which surfaced as UnknownError / Input/output error. The failure occurs before any OpenVINO conversion or NPU compilation. The read_model step in the same jobs passed, and the PR changes only GPU graph-optimizer and GPU unit-test files. The logs point to a transient Windows file-handle or concurrent cache-access conflict on the TF Hub cache, not a code defect. They cannot distinguish that from a persistent per-path permission problem.",
+  "reproduction_steps": "Not reliably reproducible on demand. On an equivalent Windows test install with Python 3.11.9, TensorFlow 2.20.0 and TensorFlow Hub 0.16.1, run python -m pytest install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py -m precommit -k \"TestTFHubConvertModel and (efficientnet_v2 or mobilenet_v1)\" -v -s with TEST_DEVICE=NPU and NPU_PLATFORM=4000, against a fresh job-private, writable TFHUB_CACHE_DIR.",
+  "recommended_actions": [
+    "Re-run the failed NPU jobs via remediate_transient_failure (the job decides between re-run and re-queue based on live merge-queue status).",
+    "If it recurs, make the TF Hub cache directory job-private (set TFHUB_CACHE_DIR to a per-job writable path) in the NPU model-hub test step so concurrent or stale handles cannot collide.",
+    "Check whether the aks-win-4-cores-8gb-test runner pool shares C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp between jobs, and whether antivirus or indexing holds handles on tfhub_modules.",
+    "Consider a bounded retry around the TF Hub load in models_hub_common for UnknownError rename failures."
+  ],
+  "prevention_strategies": "Isolate the TF Hub cache per test job so no two jobs publish to the same tfhub_modules path. Keep model-hub tests independent of a shared default temp cache on Windows runners.",
+  "historical_context": "Pattern 6045e62488e3bf4e (same signature) was previously seen on 2026-12-01 (run 46734932069, PR 40519) and on 2026-12-07 (run 47790631306, PR 40663). This is the third occurrence. Related but distinct pattern 2abe56c58c994e45 (Flaky Test, 4 occurrences Aug-Sep 2026) also involves the NPU TensorFlow compile-only convert_model step."
+}
