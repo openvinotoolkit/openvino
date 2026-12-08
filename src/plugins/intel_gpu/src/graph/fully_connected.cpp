@@ -76,7 +76,10 @@ format::type get_preferred_format(fully_connected_node const& node, const kernel
     const auto input_layout_of = [&](size_t i) -> const layout& {
         return impl_param.get_input_layout(i);
     };
-    const bool keep_plain = fc_f32_compressed_fits_ocl(*desc, output_type, input_layout_of);
+    const auto is_constant_of = [&](size_t i) {
+        return node.get_dependency(i).is_constant();
+    };
+    const bool keep_plain = fc_f32_compressed_fits_ocl(*desc, output_type, input_layout_of, is_constant_of);
 
     if (input_layout.data_type == data_types::f32 &&
         one_of<cldnn::format>(input_layout.format, {format::bfyx, format::bfzyx, format::bfwzyx}) &&

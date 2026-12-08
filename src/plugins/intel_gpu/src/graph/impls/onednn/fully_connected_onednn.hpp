@@ -36,10 +36,13 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
     // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
     // 8-bit weights. Only an FC that OCL computes as oneDNN does qualifies (fc_f32_compressed_fits_ocl). input_layout(i) returns
-    // the layout of input i.
-    template <typename InputLayout>
-    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& out_layout, const InputLayout& input_layout) {
-        if (!fc_f32_compressed_fits_ocl(prim, out_layout.data_type, input_layout)) {
+    // the layout of input i and is_constant(i) tells whether it is a constant.
+    template <typename InputLayout, typename IsConstant>
+    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim,
+                                              const layout& out_layout,
+                                              const InputLayout& input_layout,
+                                              const IsConstant& is_constant) {
+        if (!fc_f32_compressed_fits_ocl(prim, out_layout.data_type, input_layout, is_constant)) {
             return false;
         }
         if (one_of(input_layout(1).data_type, {data_types::u4, data_types::i4})) {
@@ -69,9 +72,15 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         if (forced != forcing.end() && forced->second.impl_type == impl_types::onednn) {
             return true;
         }
-        return !prefer_ocl_for_f32_compressed(*prim, params.get_output_layout(0), [&](size_t idx) -> const layout& {
-            return params.get_input_layout(idx);
-        });
+        return !prefer_ocl_for_f32_compressed(
+            *prim,
+            params.get_output_layout(0),
+            [&](size_t idx) -> const layout& {
+                return params.get_input_layout(idx);
+            },
+            [&](size_t idx) {
+                return params.get_program().get_node(prim->id).get_dependency(idx).is_constant();
+            });
     }
 
     bool validate_impl(const program_node& node) const override {
@@ -117,9 +126,13 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         bool u8s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) &&
                          one_of(wei_dt, {data_types::i8, data_types::u8}) &&
                          one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i32, data_types::i8, data_types::u8});
-        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, out_layout, [&](size_t idx) -> const layout& {
-                return idx == 1 ? fc_node.weights().get_output_layout(false) : fc_node.get_input_layout(idx);
-            })) {
+        const auto input_layout_of = [&](size_t idx) -> const layout& {
+            return idx == 1 ? fc_node.weights().get_output_layout(false) : fc_node.get_input_layout(idx);
+        };
+        const auto is_constant_of = [&](size_t idx) {
+            return fc_node.get_dependency(idx).is_constant();
+        };
+        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, out_layout, input_layout_of, is_constant_of)) {
             LOG_AND_RETURN_FALSE(node);
         }
 

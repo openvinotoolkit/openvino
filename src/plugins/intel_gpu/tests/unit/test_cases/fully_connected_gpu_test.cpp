@@ -7947,6 +7947,189 @@ TEST(fully_connected_onednn_gpu, f32_compressed_padded_weights_onednn) {
     }
 }
 
+// The padding of an input that is not a constant is dropped when the impl type is chosen, so a padded bias, scale, zero point or
+// weights that are a network input look unpadded to the routing, while the optimized OCL FC kernels read the bias, scale and zero
+// point from their first element and take the padding for values, and the weights reorder of the OCL FC cannot read padded weights.
+// An f32 FC with compressed weights and a few rows stays on oneDNN if one of them is not a constant, padded or not and with a static
+// or dynamic shape of the activations, while the same FC with constants runs on OCL. oneDNN adds a padded bias and reads weights
+// padded in the output channels correctly, but reads a padded scale or zero point from its first element too, so only the impl is
+// checked for those. The padding is filled with a large value to show that it is not read.
+TEST(fully_connected_onednn_gpu, f32_compressed_nonconstant_params_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
+        GTEST_SKIP();
+
+    const int64_t rows = 2, ifm = 64, ofm = 16;
+    const std::vector<int64_t> none{0, 0};
+    enum class nonconstant { none, weights, bias, scale, zero_point };
+    struct input_case {
+        std::string name;
+        data_types wei_dt = data_types::u4;
+        std::optional<data_types> zp_dt = data_types::u8;  // per channel
+        nonconstant input = nonconstant::none;             // the parameter that is a network input
+        std::vector<int64_t> lower{0, 0}, upper{0, 0};     // its padding
+        bool dynamic = false;
+        bool expect_onednn = true;
+        bool check_values = true;
+    };
+    std::vector<input_case> cases;
+    const auto add_case = [&](const std::string& name, const std::function<void(input_case&)>& edit) {
+        input_case c;
+        c.name = name;
+        edit(c);
+        cases.push_back(c);
+    };
+    add_case("constants", [](input_case& c) {
+        c.expect_onednn = false;
+    });
+    add_case("constants, dynamic shape", [](input_case& c) {
+        c.dynamic = true;
+        c.expect_onednn = false;
+    });
+    add_case("bias input with lower padding", [](input_case& c) {
+        c.input = nonconstant::bias;
+        c.lower = {0, 2};
+    });
+    add_case("bias input with upper padding, i8 weights", [](input_case& c) {
+        c.wei_dt = data_types::i8;
+        c.zp_dt = std::nullopt;
+        c.input = nonconstant::bias;
+        c.upper = {0, 3};
+    });
+    add_case("bias input with lower padding, dynamic shape", [](input_case& c) {
+        c.input = nonconstant::bias;
+        c.lower = {0, 2};
+        c.dynamic = true;
+    });
+    add_case("bias input without padding", [](input_case& c) {
+        c.input = nonconstant::bias;
+    });
+    add_case("scale input with lower padding", [](input_case& c) {
+        c.wei_dt = data_types::i8;
+        c.zp_dt = std::nullopt;
+        c.input = nonconstant::scale;
+        c.lower = {2, 0};
+        c.check_values = false;
+    });
+    add_case("scale input without padding", [](input_case& c) {
+        c.input = nonconstant::scale;
+    });
+    add_case("zero point input with lower padding", [](input_case& c) {
+        c.input = nonconstant::zero_point;
+        c.lower = {2, 0};
+        c.check_values = false;
+    });
+    add_case("zero point input without padding", [](input_case& c) {
+        c.input = nonconstant::zero_point;
+    });
+    add_case("weights input with lower padding in the output channels", [](input_case& c) {
+        c.wei_dt = data_types::i8;
+        c.zp_dt = std::nullopt;
+        c.input = nonconstant::weights;
+        c.lower = {1, 0};
+    });
+    add_case("weights input without padding", [](input_case& c) {
+        c.wei_dt = data_types::i8;
+        c.zp_dt = std::nullopt;
+        c.input = nonconstant::weights;
+    });
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        // Weights 1 + (o + i) % 7, scales 1 + o % 2, zero points o % 3, biases o % 4 - 1
+        auto weight = [](int64_t o, int64_t i) {
+            return static_cast<float>(1 + (o + i) % 7);
+        };
+        auto zero_point = [&](int64_t o) {
+            return c.zp_dt ? static_cast<float>(o % 3) : 0.f;
+        };
+        const auto lower_of = [&](nonconstant which) {
+            return c.input == which ? c.lower : none;
+        };
+        const auto upper_of = [&](nonconstant which) {
+            return c.input == which ? c.upper : none;
+        };
+        auto input = engine.allocate_memory({{rows, ifm}, data_types::f32, format::bfyx});
+        set_values(input, std::vector<float>(rows * ifm, 1.0f));
+        auto weights = make_padded_2d(engine, ofm, ifm, c.wei_dt, lower_of(nonconstant::weights), upper_of(nonconstant::weights), weight, 100.f);
+        auto bias = make_padded_2d(
+            engine,
+            1,
+            ofm,
+            data_types::f32,
+            lower_of(nonconstant::bias),
+            upper_of(nonconstant::bias),
+            [](int64_t, int64_t o) {
+                return static_cast<float>(o % 4 - 1);
+            },
+            100.f);
+        auto scale = make_padded_2d(
+            engine,
+            ofm,
+            1,
+            data_types::f16,
+            lower_of(nonconstant::scale),
+            upper_of(nonconstant::scale),
+            [](int64_t o, int64_t) {
+                return static_cast<float>(1 + o % 2);
+            },
+            100.f);
+        memory::ptr zp;
+        if (c.zp_dt) {
+            zp = make_padded_2d(
+                engine,
+                ofm,
+                1,
+                *c.zp_dt,
+                lower_of(nonconstant::zero_point),
+                upper_of(nonconstant::zero_point),
+                [&](int64_t o, int64_t) {
+                    return zero_point(o);
+                },
+                7.f);
+        }
+
+        const layout activation_layout = c.dynamic ? layout{ov::PartialShape{-1, ifm}, data_types::f32, format::bfyx} : input->get_layout();
+        topology topology(input_layout("input", activation_layout));
+        std::vector<std::pair<std::string, memory::ptr>> network_inputs{{"input", input}};
+        const auto add_param = [&](const std::string& id, const memory::ptr& mem, nonconstant which) {
+            if (c.input == which) {
+                topology.add(input_layout(id, mem->get_layout()));
+                network_inputs.emplace_back(id, mem);
+            } else {
+                topology.add(data(id, mem));
+            }
+        };
+        add_param("weights", weights, nonconstant::weights);
+        add_param("bias", bias, nonconstant::bias);
+        add_param("scale", scale, nonconstant::scale);
+        if (zp)
+            add_param("zp", zp, nonconstant::zero_point);
+        topology.add(fully_connected("fc", input_info("input"), "weights", "bias", "scale", zp ? "zp" : "", data_types::f32));
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network network(engine, topology, config);
+        for (const auto& [id, mem] : network_inputs)
+            network.set_input_data(id, mem);
+        auto outputs = network.execute();
+
+        EXPECT_EQ(c.expect_onednn, network.get_primitive("fc")->get_impl()->is_onednn());
+        if (!c.check_values)
+            continue;
+        cldnn::mem_lock<float> output(outputs.at("fc").get_memory(), get_test_stream());
+        ASSERT_EQ(static_cast<size_t>(rows * ofm), output.size());
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t o = 0; o < ofm; ++o) {
+                float expected = static_cast<float>(o % 4 - 1);
+                for (int64_t i = 0; i < ifm; ++i)
+                    expected += (weight(o, i) - zero_point(o)) * static_cast<float>(1 + o % 2);
+                EXPECT_NEAR(expected, output[r * ofm + o], 1e-2f) << "row " << r << " ofm " << o;
+            }
+        }
+    }
+}
+
 TEST(fully_connected_3d_onednn_gpu, compressed_int4_scale_static) {
     tests::random_generator rg(GET_SUITE_NAME);
 

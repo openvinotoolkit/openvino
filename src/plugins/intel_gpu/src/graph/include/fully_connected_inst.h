@@ -84,10 +84,12 @@ inline bool fc_has_scalar_zero_point(const fully_connected& prim, const layout& 
 // read them from their first element, only the reference kernel honors the padding) that OCL and oneDNN read the same way, no more
 // than three input dims (OCL flattens more dims to [rows, K] but keeps their padding, and takes the feature size from the fourth
 // dim with the legacy shape inference), and an f32 or f16 output (an integer output may be rounded and saturated differently).
-// input_layout(i) returns the layout of input i: the activations, the weights, then the optional bias, decompression scale and
-// zero point.
-template <typename InputLayout>
-bool fc_f32_compressed_fits_ocl(const fully_connected& prim, data_types output_type, const InputLayout& input_layout) {
+// The weights, bias, scale and zero point must be constants: the padding of an input that is not a constant is dropped when the
+// impl type is chosen (see test_no_input_pad), so the checks of the padding above can't see it. input_layout(i) returns the
+// layout of input i and is_constant(i) tells whether it is a constant: the activations, the weights, then the optional bias,
+// decompression scale and zero point.
+template <typename InputLayout, typename IsConstant>
+bool fc_f32_compressed_fits_ocl(const fully_connected& prim, data_types output_type, const InputLayout& input_layout, const IsConstant& is_constant) {
     const auto& weights = input_layout(1);
     // update_impl_params() in impls/ocl/fully_connected.cpp flattens an input of more than three dims to [rows, K] but keeps its
     // padding, so the padding of one dim then applies to another one. A padded input can't be recognized when the impl type is
@@ -103,7 +105,7 @@ bool fc_f32_compressed_fits_ocl(const fully_connected& prim, data_types output_t
     };
     // The weights reorder of the OCL FC cannot read padded weights: no impl is found for it when the network is built.
     const auto& weights_shape = weights.get_partial_shape();
-    if (!unpadded(weights) || weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() ||
+    if (!is_constant(1) || !unpadded(weights) || weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() ||
         weights_shape[1].is_dynamic()) {
         return false;
     }
@@ -148,21 +150,24 @@ bool fc_f32_compressed_fits_ocl(const fully_connected& prim, data_types output_t
     };
     size_t idx = 2;
     if (prim.bias.is_valid()) {
-        const auto& bias_layout = input_layout(idx++);
-        if (!one_of(bias_layout.data_type, {data_types::f16, data_types::f32}) || !is_bias_vector(bias_layout)) {
+        const auto bias_idx = idx++;
+        const auto& bias_layout = input_layout(bias_idx);
+        if (!is_constant(bias_idx) || !one_of(bias_layout.data_type, {data_types::f16, data_types::f32}) || !is_bias_vector(bias_layout)) {
             return false;
         }
     }
     if (prim.decompression_scale.is_valid()) {
-        const auto& scale_layout = input_layout(idx++);
-        if (!one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) || !read_like_onednn(scale_layout, prim.transpose_b_scale)) {
+        const auto scale_idx = idx++;
+        const auto& scale_layout = input_layout(scale_idx);
+        if (!is_constant(scale_idx) || !one_of(scale_layout.data_type, {data_types::f16, data_types::f32}) ||
+            !read_like_onednn(scale_layout, prim.transpose_b_scale)) {
             return false;
         }
     }
     if (prim.decompression_zero_point.is_valid()) {
         const auto& zp_layout = input_layout(idx);
-        if (!fc_has_scalar_zero_point(prim, zp_layout) &&
-            (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_like_onednn(zp_layout, prim.transpose_b_zp))) {
+        if (!is_constant(idx) || (!fc_has_scalar_zero_point(prim, zp_layout) &&
+                                  (!one_of(zp_layout.data_type, {data_types::u8, data_types::i8}) || !read_like_onednn(zp_layout, prim.transpose_b_zp)))) {
             return false;
         }
     }
