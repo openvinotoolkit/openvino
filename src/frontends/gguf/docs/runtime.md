@@ -314,37 +314,30 @@ No compatibility with blobs exported before this state was serialized is asserte
 
 File regressions export and import eleven raw FC formats through a fresh Core after external IR
 read-back, checking dynamic rows, new input buffers, original numerical limits and executed stages.
-A Q8_0 regression separately checks same-process, fresh-Core cache misses/hits for static and
-dynamic raw/SG graphs, payload-tail
-invalidation, and two independent asynchronous requests. These are full compiled blobs, not
-weightless or encrypted caches.
 
-Additional Q8_0 tests share identical weights and one cache directory per raw or SG
-configuration across plain, nonzero bias, ReLU, Swish, Add+ReLU and Multiply+ReLU graphs. They check
-first misses and repeated hits from a fresh Core in the same process. Dynamic M1/33 execution
-with new buffers and two independent asynchronous requests retains
-the original numerical limits and checks actual fused operations and stages.
+The raw Q8_0 cache regression checks static and dynamic graphs, including a cache miss after
+changing the weight payload tail, then a hit on repeat with a fresh Core in the same process.
+The SG Q8_0 cache regression checks cold and warm runs for fusion and stateful variants at dynamic
+M1/33, verifying actual fused operations and execution stages, independent request outputs, and
+that the compiled model reports the requested one or two streams.
 
-These stateless graphs also exercise cancel calls followed by wait, restart of the same request
+The stateless SG graphs also exercise cancel calls followed by wait, restart of the same request
 with different activation data in new buffers, dynamic shape changes, and request destruction and
 recreation. Both requests' outputs retain independent analytical checks. Cold and warm cache
 runs record cancelled and normally completed outcomes separately: the tested GPU
 completed every submitted task, so this validates recovery after a cancel call, not device-task
 interruption or the Cancelled-exception branch.
 
-A separate stateful Q8_0 variant adds a fixed-size feedback state to the FC input and updates it
+The stateful SG variant adds a fixed-size feedback state to the FC input and updates it
 with the mean activation over dynamic rows. Cold and warm cache runs check two
 independent request histories, resetting one request without resetting the other, resetting an
 individual VariableState, and recreating a request with fresh initial state. Both FC outputs and
-state tensors use independent analytical references, with actual raw/SG execution
-checks. The stateful variant does not cancel requests; it does not establish cancellation rollback
+state tensors use independent analytical references. The stateful variant does not cancel requests;
+it does not establish cancellation rollback
 or complete-model KV/recurrent-state semantics.
 
-The seven Q8_0 graph variants also run with explicitly requested one- and two-stream compiled
-models, querying the returned stream configuration after each cold compilation or cache import.
-They retain both requests' independent output/state checks, reset/recreation and actual execution
-checks, with distinct cache directories for each stream configuration. This establishes isolation
-under the tested two-stream configuration, not physical hardware overlap, blob interchange between
+The SG tests use distinct cache directories for the two stream configurations. This establishes
+isolation under the tested two-stream configuration, not physical hardware overlap, blob interchange between
 stream configurations, other formats or complete-model multi-request support. Arbitrary fused
 signatures, cross-device execution, cross-version compatibility,
 weightless/encrypted caching and complete checkpoints remain separate acceptance work.
