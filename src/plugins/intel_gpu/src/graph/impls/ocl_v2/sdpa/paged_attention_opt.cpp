@@ -1754,7 +1754,7 @@ public:
         return default_block_size;
     }
 #else
-    static size_t get_query_block_size(const PagedAttentionStage& stage, const bool use_micro_sdpa) {
+    size_t get_query_block_size(const PagedAttentionStage& stage, const bool use_micro_sdpa) const {
         const auto default_block_size = 16;
         return default_block_size;
     }
