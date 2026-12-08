@@ -27,9 +27,9 @@
 
 namespace {
 
-using SharedConstant = ov::intel_npu::transformations::SharedWeightsAssigner::SharedConstant;
-using PartitionedConstants = ov::intel_npu::transformations::SharedWeightsAssigner::PartitionedConstants;
-using SharedSourcesWithConstants = ov::intel_npu::transformations::SharedWeightsAssigner::SharedSourcesWithConstants;
+using SharedConstant = ov::intel_npu::transformations::SharedConstant;
+using PartitionedConstants = ov::intel_npu::transformations::PartitionedConstants;
+using SharedSourcesWithConstants = ov::intel_npu::transformations::SharedSourcesWithConstants;
 
 std::shared_ptr<ov::Model> make_test_model(
     size_t element_count,
@@ -77,7 +77,7 @@ ov::intel_npu::transformations::SharedWeightsAssigner::Options make_options(size
     ov::intel_npu::transformations::SharedWeightsAssigner::Options options;
     options.single_weight_shared_source_size_max = max_source_size;
     options.preserve_weightless_cache_attr = true;
-    options.source_id_generator = [id = static_cast<size_t>(100)]() mutable {
+    options.source_id_generator = [id = static_cast<ov::weight_sharing::DataID>(100)]() mutable {
         return id++;
     };
     return options;
@@ -173,6 +173,24 @@ TEST(SharedWeightsAssignerTest, MutateModelWithConstantSharingReturnsExpectedBuf
         shared_sources_constant_count += registry_entry.second.size();
     }
     EXPECT_EQ(shared_sources_constant_count, model_constants_count);
+}
+
+TEST(SharedWeightsAssignerTest, StringConstantsAreNotShared) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    // Enough strings for the constant's byte size to reach a full page, so only the type can reject it.
+    const size_t string_count = page_size / sizeof(std::string) + 1;
+    auto string_constant = ov::op::v0::Constant::create(ov::element::string,
+                                                        ov::Shape{string_count},
+                                                        std::vector<std::string>(string_count, "text"));
+    auto result = std::make_shared<ov::op::v0::Result>(string_constant);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{});
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options(std::numeric_limits<size_t>::max()));
+    auto collect_result = assigner.collect_and_partition(model);
+
+    EXPECT_EQ(collect_result.statistic.collected_constants_count, 0u);
+    EXPECT_EQ(collect_result.statistic.constant_cannot_be_shared_count, 1u);
+    EXPECT_TRUE(collect_result.partitioned_constants.empty());
 }
 
 TEST(SharedWeightsProducerTest, EmptyPropertyDoesNotMutateModel) {

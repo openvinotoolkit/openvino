@@ -13,7 +13,7 @@ namespace transformations {
 
 SharedWeightsContextExtractor::WeightSharingContextPtr SharedWeightsContextExtractor::extract_weight_sharing_context(
     const std::shared_ptr<ov::Model>& model) {
-    OPENVINO_ASSERT(model && "Model for extracting weight sharing context must not be null");
+    OPENVINO_ASSERT(model, "Model for extracting weight sharing context must not be null");
 
     auto context = std::make_shared<ov::weight_sharing::Context>();
     context->m_weight_registry = ov::weight_sharing::Extension::get_weight_registry(*model);

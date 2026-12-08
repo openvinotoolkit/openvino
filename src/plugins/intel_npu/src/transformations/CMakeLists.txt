@@ -15,6 +15,7 @@ set(HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/shared_weights_assigner.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/shared_weights_context_extractor.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/shared_weights_producer.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/shared_weights_types.hpp
 )
 
 # OBJECT library: objects are embedded into consumers, so nothing has to be installed or exported

@@ -8,18 +8,15 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include "openvino/core/model.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
-
-namespace ov {
-class Model;
-namespace op {
-namespace v0 {
-class Constant;
-}  // namespace v0
-}  // namespace op
-}  // namespace ov
+#include "shared_weights_types.hpp"
 
 namespace ov {
 namespace intel_npu {
@@ -33,15 +30,6 @@ namespace transformations {
  */
 class SharedWeightsAssigner {
 public:
-    /// Model constant selected for sharing.
-    using SharedConstant = std::shared_ptr<ov::op::v0::Constant>;
-    /// Constants grouped into one shared source.
-    using PartitionedConstants = std::vector<std::vector<SharedConstant>>;
-    /// A shared source and the model constants backed by it.
-    using SharedSourceAndConstants = std::pair<std::shared_ptr<ov::AlignedBuffer>, std::vector<SharedConstant>>;
-    /// Shared sources paired with their constants.
-    using SharedSourcesWithConstants = std::vector<SharedSourceAndConstants>;
-
     /// Configuration used when selecting and creating shared weight sources.
     struct Options {
         /// Device contexts whose data type requirements are considered when selecting constants.
@@ -51,7 +39,7 @@ public:
         /// Whether to copy the weightless-cache runtime attribute to replacement constants.
         bool preserve_weightless_cache_attr = true;
         /// Generates source IDs for newly allocated shared source buffers.
-        std::function<size_t()> source_id_generator;
+        std::function<ov::weight_sharing::DataID()> source_id_generator;
     };
 
     /// Counts and byte totals describing collection and partitioning results.
@@ -105,7 +93,7 @@ public:
 private:
     bool constant_can_be_shared(const ov::op::v0::Constant& constant) const;
 
-    std::tuple<std::vector<SharedWeightsAssigner::SharedConstant>, size_t> collect_weights_to_share(
+    std::tuple<std::vector<SharedConstant>, size_t> collect_weights_to_share(
         const std::shared_ptr<ov::Model>& model) const;
 
     PartitionedConstants partition_constants_by_size(std::vector<SharedConstant>&& constants) const;

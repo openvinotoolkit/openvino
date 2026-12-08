@@ -42,9 +42,9 @@ SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_
 
     std::vector<std::shared_ptr<ov::AlignedBuffer>> shared_weight_sources;
     for (const auto& [shared_source, constants] : shared_sources_with_constants) {
-        logger.info("SHARED_WEIGHTS: allocated shared source buffer: source_id: %zu, ptr: %p, size: %zu, "
+        logger.info("SHARED_WEIGHTS: allocated shared source buffer: source_id: %llu, ptr: %p, size: %zu, "
                     "holds shared weight count: %zu",
-                    shared_source->get_descriptor()->get_id(),
+                    static_cast<unsigned long long>(shared_source->get_descriptor()->get_id()),
                     static_cast<void*>(shared_source->get_ptr<char>()),
                     shared_source->size(),
                     constants.size());

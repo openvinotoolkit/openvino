@@ -14,6 +14,7 @@
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "shared_weights_types.hpp"
 
 namespace ov {
 namespace intel_npu {
@@ -25,12 +26,6 @@ namespace transformations {
 struct SharedWeightsContextExtractor {
     /// Pointer to an OpenVINO weight-sharing context.
     using WeightSharingContextPtr = std::shared_ptr<ov::weight_sharing::Context>;
-    /// Model constant backed by shared storage.
-    using SharedConstant = std::shared_ptr<ov::op::v0::Constant>;
-    /// A shared source and the constants backed by it.
-    using SharedSourceAndConstants = std::pair<std::shared_ptr<ov::AlignedBuffer>, std::vector<SharedConstant>>;
-    /// Shared sources paired with their constants.
-    using SharedSourcesWithConstants = std::vector<SharedSourceAndConstants>;
 
     /// Extracts the weight registry and runtime sources associated with a model.
     /// @param model Model containing the weight-sharing metadata.

@@ -11,11 +11,14 @@
 #include <sstream>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/util/node_util.hpp"
-#include "openvino/openvino.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/math_util.hpp"
@@ -71,9 +74,10 @@ SharedWeightsAssigner::SharedWeightsAssigner(Options options) : m_options(std::m
             // unique IDs across processes or against mmap source IDs, and IDs are not stable across process runs.
             // Reliable cross-model weight sharing requires IDs that are persistent across processes, unique across
             // weight banks in one process, and distinguishable from mmap source IDs.
-            static std::atomic<size_t> source_id_counter{[] {
+            static std::atomic<ov::weight_sharing::DataID> source_id_counter{[] {
                 std::random_device random_device;
-                std::uniform_int_distribution<size_t> distribution(1, std::numeric_limits<size_t>::max());
+                using ov::weight_sharing::DataID;
+                std::uniform_int_distribution<DataID> distribution(1, std::numeric_limits<DataID>::max());
                 return distribution(random_device);
             }()};
             return source_id_counter.fetch_add(1, std::memory_order_relaxed);
@@ -84,7 +88,7 @@ SharedWeightsAssigner::SharedWeightsAssigner(Options options) : m_options(std::m
 
 SharedWeightsAssigner::CollectResult SharedWeightsAssigner::collect_and_partition(
     const std::shared_ptr<ov::Model>& model) {
-    OPENVINO_ASSERT(model && "Model for assigning shared weights must not be null");
+    OPENVINO_ASSERT(model, "Model for assigning shared weights must not be null");
     OPENVINO_ASSERT(m_options.single_weight_shared_source_size_max > 0,
                     "single_weight_shared_source_size_max must be greater than zero");
 
@@ -99,7 +103,7 @@ SharedWeightsAssigner::CollectResult SharedWeightsAssigner::collect_and_partitio
     return result;
 }
 
-SharedWeightsAssigner::SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sharing(
+SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sharing(
     PartitionedConstants&& partitioned_constants) {
     SharedSourcesWithConstants shared_sources;
     for (const auto& partition : partitioned_constants) {
@@ -142,6 +146,14 @@ SharedWeightsAssigner::SharedSourcesWithConstants SharedWeightsAssigner::mutate_
 }
 
 bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& constant) const {
+    // Only trivially copyable element types can be relocated with a raw memcpy. A string constant holds
+    // std::string objects whose heap pointers would be duplicated (dangling once the original is destroyed)
+    // and whose destructors would never run in a plain AlignedBuffer.
+    const auto element_type = constant.get_element_type();
+    if (element_type == ov::element::string || element_type == ov::element::dynamic) {
+        return false;
+    }
+
     if (constant.get_byte_size() < m_min_relocate_bytes ||
         get_constant_aligned_size(constant) > m_options.single_weight_shared_source_size_max) {
         return false;
@@ -167,7 +179,7 @@ bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& c
     return !needs_conversion;
 }
 
-std::tuple<std::vector<SharedWeightsAssigner::SharedConstant>, size_t> SharedWeightsAssigner::collect_weights_to_share(
+std::tuple<std::vector<SharedConstant>, size_t> SharedWeightsAssigner::collect_weights_to_share(
     const std::shared_ptr<ov::Model>& model) const {
     std::vector<SharedConstant> constants_to_share;
     size_t constant_cannot_be_shared_count = 0;
@@ -186,7 +198,7 @@ std::tuple<std::vector<SharedWeightsAssigner::SharedConstant>, size_t> SharedWei
     return {constants_to_share, constant_cannot_be_shared_count};
 }
 
-SharedWeightsAssigner::PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(
+PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(
     std::vector<SharedConstant>&& constants) const {
     PartitionedConstants partitioned_constants;
     std::vector<SharedConstant> current_partition;
@@ -217,7 +229,7 @@ std::shared_ptr<ov::AlignedBuffer> SharedWeightsAssigner::make_shared_source(
         total_partition_size += get_constant_aligned_size(*constant);
     }
 
-    const size_t source_id = m_options.source_id_generator();
+    const ov::weight_sharing::DataID source_id = m_options.source_id_generator();
     auto raw = std::make_shared<ov::AlignedBuffer>(total_partition_size, m_min_relocate_bytes);
 
     return std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
