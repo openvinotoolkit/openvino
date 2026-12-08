@@ -157,6 +157,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/softplus_to_mish_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/space_to_batch_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_concat_pair_to_interpolate_fusion.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_sdpa_concat_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/split_squeeze_concat_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/strided_slice_reshape_concat_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/strides_optimization.hpp
