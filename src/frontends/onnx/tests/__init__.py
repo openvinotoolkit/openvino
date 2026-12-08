@@ -220,5 +220,3 @@ xfail_issue_onnx123_bfloat16 = xfail_test(
 xfail_issue_onnx123_attention = xfail_test(
     reason="OV ONNX FE Attention accuracy mismatch for bfloat16 and local/sliding-window "
            "variants exposed by ONNX 1.23")
-xfail_issue_onnx123_spacetodepth = xfail_test(
-    reason="SpaceToDepth CRD mode reference-data mismatch exposed by ONNX 1.23")
