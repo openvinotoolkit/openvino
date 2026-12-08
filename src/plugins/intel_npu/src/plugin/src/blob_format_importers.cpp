@@ -85,7 +85,7 @@ std::optional<ov::runtime::hsm::Reader> open_hsm_reader(BlobSource& blob_source)
     return reader;
 }
 
-std::shared_ptr<void> get_tensor_source_as_pointer(BlobSource& blob_source) {
+std::shared_ptr<ov::Tensor> get_tensor_source_as_pointer(BlobSource& blob_source) {
     const auto source = blob_source.get_source();
     if (const auto* tensor_and_cursor =
             std::get_if<std::pair<std::reference_wrapper<const ov::Tensor>, size_t>>(&source)) {
@@ -93,6 +93,12 @@ std::shared_ptr<void> get_tensor_source_as_pointer(BlobSource& blob_source) {
     }
 
     return nullptr;
+}
+
+bool is_encryption_flag_true(const HSMSectionsRegistry& hsm_sections_registry) {
+    const auto encryption_flag_section = std::dynamic_pointer_cast<EncryptedSchedulesFlagSection>(
+        hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG));
+    return encryption_flag_section != nullptr ? encryption_flag_section->get_flag() : false;
 }
 
 /**
@@ -461,17 +467,17 @@ public:
     /**
      * @param base_reader The HSM reader provided by OV, used to extract all sections as binary buffers before parsing
      * them.
-     * @param blob_so If @ref import_model(ov::Tensor) was called, then this object is a reference towards the tensor
-     * that we want to keep alive. Otherwise, it's just a nullptr.
+     * @param tensor_source If @ref import_model(ov::Tensor) was called, then this object is a reference towards the
+     * tensor that we want to keep alive. Otherwise, it's just a nullptr.
      */
     explicit HSMFormatImporter(ov::runtime::hsm::Reader& base_reader,
-                               const std::shared_ptr<void> blob_so,
+                               const std::shared_ptr<ov::Tensor> tensor_source,
                                const std::shared_ptr<const ov::Model>& original_model,
                                const ov::SoPtr<IEngineBackend>& backend,
                                const std::shared_ptr<CompilerOptionSupportHelper>& option_helper,
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
-          m_blob_so(blob_so) {
+          m_tensor_source(tensor_source) {
         std::tie(m_hsm_sections_registry, m_runtime_requirements) =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
 
@@ -620,18 +626,23 @@ private:
     }
 
     ov::Tensor extract_main_schedule() const override {
+        const bool payload_was_encrypted = is_encryption_flag_true(m_hsm_sections_registry);
+
         const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
             m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
         if (main_schedule_section) {
-            // If `import_model(ov::Tensor)` was called, then the shared object corresponds to the tensor that we want
-            // to keep alive. Otherwise, it's just a nullptr.
-            return ov::Tensor(main_schedule_section->get_schedule(), m_blob_so);
+            // If `import_model(ov::Tensor)` was called, then we may want to keep the original tensor source alive. We
+            // do so by attaching its shared pointer to the view tensors corresponding to compiler schedules.
+            // However, if the schedules were decrypted, then the schedules are actually allocated tensors, so we
+            // shouldn't keep the original tensor alive in this case
+            return ov::Tensor(main_schedule_section->get_schedule(),
+                              !payload_was_encrypted ? m_tensor_source : nullptr);
         }
 
         const auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
             m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         OPENVINO_ASSERT(dynamic_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
-        return ov::Tensor(dynamic_schedule_section->get_schedule(), m_blob_so);
+        return ov::Tensor(dynamic_schedule_section->get_schedule(), !payload_was_encrypted ? m_tensor_source : nullptr);
     }
 
     std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
@@ -641,11 +652,14 @@ private:
             return std::nullopt;
         }
 
+        const bool payload_was_encrypted = is_encryption_flag_true(m_hsm_sections_registry);
         std::vector<ov::Tensor> init_schedules = init_schedules_section->get_schedules();
         for (ov::Tensor& schedule : init_schedules) {
-            // If `import_model(ov::Tensor)` was called, then the shared object corresponds to the tensor that we want
-            // to keep alive. Otherwise, it's just a nullptr.
-            schedule = ov::Tensor(schedule, m_blob_so);
+            // If `import_model(ov::Tensor)` was called, then we may want to keep the original tensor source alive. We
+            // do so by attaching its shared pointer to the view tensors corresponding to compiler schedules.
+            // However, if the schedules were decrypted, then the schedules are actually allocated tensors, so we
+            // shouldn't keep the original tensor alive in this case
+            schedule = ov::Tensor(schedule, !payload_was_encrypted ? m_tensor_source : nullptr);
         }
 
         return init_schedules;
@@ -714,7 +728,7 @@ private:
 
     HSMSectionsRegistry m_hsm_sections_registry;
     std::optional<RuntimeRequirements> m_runtime_requirements;
-    std::shared_ptr<void> m_blob_so;
+    std::shared_ptr<ov::Tensor> m_tensor_source;
 };
 
 }  // namespace
