@@ -37,6 +37,7 @@ residual and output ordering; the shared sublayer methods do not assemble those.
 | [`blocks/`](../src/builder/blocks) | Reusable fragments: `common`, `ffn` (dense/GeGLU/MoE), `attention`, `gated_delta_net`, `qkv_repack` |
 | [`decoder_config.hpp`](../src/builder/decoder_config.hpp) | Per-architecture detection and per-layer accessors |
 | [`arch/decoder_builder.cpp`](../src/builder/arch/decoder_builder.cpp) | Decoder assembly order |
+| [`arch/inkling_builder.cpp`](../src/builder/arch/inkling_builder.cpp) | Inkling 2 depth mixing, relative attention, short convolutions and Mini loop unrolling, emitted as GGML operations only |
 | [`arch_registry.cpp`](../src/builder/arch_registry.cpp) | The `architectures` catalog returned by `builtin_architectures()` |
 | [`model_kind.hpp`](../src/builder/model_kind.hpp) | Diagnostic family detection for an unclaimed file |
 | [`gguf_builder.cpp`](../src/builder/gguf_builder.cpp) | Parse, resolve the definition, invoke its builder |
@@ -91,10 +92,19 @@ Complete parameters and overrides are validated before dependent plans are deriv
 
 `ModelContract` declares recurrent batching and image-attention semantics consumed by generic
 GenAI adaptation. Decoder configuration exports it automatically; other builders may call
-`configure_model_contract(contract)`. The common `GgufDecoder::get_model_contract()` accessor
+`configure_model_contract(contract)`; `model_contract()` returns the declarations made so far. The common `GgufDecoder::get_model_contract()` accessor
 also lets the llama.cpp adapter supply resolved facts. Architecture names are diagnostic data.
 An explicit `batchable_recurrent` value overrides structural inference; leave it unset to infer
 batching from generic operation capabilities. All three states survive IR serialization.
+`sequence_outputs` names auxiliary decoder outputs that `AdaptToGenAI` reshapes to
+`[B,T,D]`. `sequence_inputs` names auxiliary rank-3 `[B,T,D]` parameters that it
+preserves, such as a NextN draft's target hidden states.
+`component_groups` declares named groups of independently selectable models,
+the primary model of each group, its output names and its recurrent-state prefix.
+The contracts survive IR serialization; adaptation consumes them without family-name checks.
+`supports_genai_adaptation` lets a builder reject the standard decoder interface
+when its graph requires a different inference protocol. An unset value defers to
+legacy input compatibility, which is resolved before serializing the contract.
 
 ### Auto-detected features
 
@@ -117,11 +127,35 @@ helpers remain internal migration adapters under builder. The topology never rer
 | Scalar scales (minicpm) | `embedding_scale` / `residual_scale` / `logit_scale` |
 | Soft-caps (gemma2/3) | `attn_logit_softcapping` / `final_logit_softcapping` |
 | Sliding-window attention | `attention.sliding_window(_pattern)`, or sinks |
+| NoPE layers | `attention.rope_pattern` (per-layer boolean array or scalar) |
 | Per-layer KV heads | `attention.head_count_kv` as an array |
+| Classifier head (qwen35, MiniCPM-OCR-Jev) | `cls.output.weight` with `pooling_type` 3 (LAST) and `classifier.output_labels` |
+
+Attention output gates may provide one sigmoid value per channel or per head.
+The shared attention block reshapes per-head gates to `[B,T,H,1]` and broadcasts
+across head dimensions, preserving the existing full-width and interleaved gate
+paths. When GGUF frequency factors encode partial RoPE, retain those factors
+instead of reducing the rotary dimension; sliding layers can select a different
+RoPE configuration through the per-layer decoder parameters.
+
+MiniCPM's `logit_scale` is a divisor. When the key is absent, the builder uses
+`embedding_length / 256`, giving the model's `256 / embedding_length` output multiplier.
+This deliberately corrects the inverted fallback in unpatched llama.cpp, which defaults the
+divisor to `256 / embedding_length`. The llama.cpp branch used by frontend validation carries
+the same correction; `minicpm-default.npz` captures its CPU logits without the metadata key.
+Files with an explicit `logit_scale` retain its value.
+
+In `qwen35`, as in llama.cpp, a `cls.output.weight` (optional `cls.output.bias`) replaces the LM head
+with class scores for every token (the `classifier_head` family policy). The decoder stays causal and
+stateful, and the last layer keeps all rows, so a sequence-classification consumer can pool the last
+attended token. The file must use LAST pooling and name every head row in `classifier.output_labels`;
+`embedding_length_out`, when present, must match. Other `cls.output` uses, such as embedding
+projections, are rejected. The builder records `num_labels` and `id2label` in the model rt_info
+`gguf_classifier`, mirroring `config.json`. Other architectures keep their LM head.
 
 Per-layer variation goes through `DecoderConfig` accessors, not inline ternaries in `build_layer()`:
 `layer_is_swa`, `layer_is_moe`, `layer_head_size`, `layer_n_head_kv`, `layer_kq_scale`,
-`layer_rope_config` and `is_recurrent_layer`. Extend them for a new per-layer dimension.
+`layer_rope_config`, `layer_has_rope` and `is_recurrent_layer`. Extend them for a new per-layer dimension.
 
 ### Extend the decoder topology
 
@@ -143,6 +177,9 @@ Do not add `DecoderConfig` flags for non-decoder families such as encoders; writ
 Implement `ModelBuilder::build()` with a `GgufGraphContext`. `BuildContext` borrows metadata and
 weights for the synchronous factory/build call; a builder may copy it but must not use it afterward.
 The returned graph retains weight storage.
+`BuildContext::component` contains the component selected when conversion runs. A custom builder
+that handles the requested component must call `GgufGraphContext::acknowledge_component()`; otherwise
+the frontend rejects the graph rather than silently treating it as the target model.
 
 - Scalar getters `get_int`, `get_float`, `get_bool`, `get_str` return `std::optional`; use
   `value_or` only for defaults present in the reference. Array getters return typed vectors.
@@ -166,6 +203,17 @@ are a snapshot. `decoder_layer_parameters(layer)` supplies resolved heads, scale
 for a custom attention fragment. The Qwen3 builder in
 [`test_architecture_extension.cpp`](../tests/test_architecture_extension.cpp) owns its layer order
 this way; `VisionEncoderBuilder` in the same file is a larger non-decoder family.
+
+The [LFM builder](../src/builder/arch/lfm_builder.cpp) handles `lfm2`, `lfm2moe` and
+`lfm3` in one decoder loop. Family-specific metadata and tensor validation select
+normalization and output behavior; residual connections, short convolution,
+attention and FFN construction are shared.
+For `lfm3`, zero per-layer KV
+heads select short convolution; other layers use sliding or full attention. Its
+dense SwiGLU layers require both post-attention and post-FFN norms or neither.
+Sliding layers rotate the full head, while full-attention layers retain the
+partial rotation encoded by `rope_freqs.weight`. Final normalization requires
+`output_norm.weight`; an absent output projection uses tied token embeddings.
 
 ### Declare model contracts
 
@@ -328,7 +376,11 @@ For a missing one, express it exactly with existing nodes or add a converter: ex
 [`ConversionExtension`](extensions.md#add-or-override-an-operation-converter)
 (`ConverterRegisteredAfterLoadInfersBuilderValues` is a working test), or built in through
 [how_to_add_op.md](how_to_add_op.md). Converters are the only operation-support layer: never add a
-builder-specific enum, shape rule or `GgufGraphContext` method. An unsupported quantization format
+builder-specific enum, shape rule or `GgufGraphContext` method. Builders never construct OpenVINO
+operations: inputs, constants and states come from the builder API, and every computation is a
+GGML operation (`GgufGraphContext::node`, or `GraphEmitter::add_op` inside built-ins). A missing
+semantic becomes an `op_case` or converter, so the llama.cpp backend and `ConversionExtension`
+overrides see the same operations. An unsupported quantization format
 belongs to the weight loader in [`src/quant/`](../src/quant).
 
 For state, make previous-state inputs, the update and retained outputs explicit and declare them as

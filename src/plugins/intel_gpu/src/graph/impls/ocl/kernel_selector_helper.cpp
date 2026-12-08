@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "activation_inst.h"
+#include "common_utils/device_queries.hpp"
 #include "dynamic_quantize_inst.h"
 #include "eltwise_inst.h"
 #include "impls/ocl/kernels_cache.hpp"
@@ -213,44 +214,12 @@ bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig
     return cache.at(device);
 }
 
-bool query_register_file_size_option_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config) {
-    auto* device = e.get_device().get();
-    if (device->get_info().arch < gpu_arch::xe3) {
-        return false;
-    }
-
-    static std::mutex m;
-    std::lock_guard<std::mutex> lock(m);
-    static std::map<cldnn::device*, bool> cache;
-    if (cache.find(device) != cache.end()) {
-        return cache.at(device);
-    }
-
-    std::shared_ptr<kernel_selector::KernelString> kernel_string = std::make_shared<kernel_selector::KernelString>();
-    const char* kernel_code = "kernel void reg_file_size_check() {}";
-
-    kernel_string->str = kernel_code;
-    kernel_string->options = "-ze-exp-register-file-size 128";
-    kernel_string->entry_point = "reg_file_size_check";
-    kernel_string->batch_compilation = true;
-
-    try {
-        cldnn::kernel_impl_params dummy_params;
-        auto _kernels_cache_device_query = std::unique_ptr<cldnn::kernels_cache>(new cldnn::kernels_cache(e, config, 0));
-        _kernels_cache_device_query->add_kernels_source(dummy_params, {kernel_string}, false);
-        _kernels_cache_device_query->build_all();
-        cache[device] = true;
-    } catch (std::exception&) {
-        cache[device] = false;
-    }
-
-    return cache.at(device);
-}
-
 kernel_selector::data_type to_data_type(data_types dt) {
     switch (dt) {
     case cldnn::data_types::u2:
         return kernel_selector::data_type::UINT2;
+    case cldnn::data_types::u3:
+        return kernel_selector::data_type::UINT3;
     case cldnn::data_types::i4:
         return kernel_selector::data_type::INT4;
     case cldnn::data_types::u4:
@@ -292,6 +261,8 @@ data_types from_data_type(kernel_selector::data_type dt) {
     switch (dt) {
     case kernel_selector::data_type::UINT2:
         return cldnn::data_types::u2;
+    case kernel_selector::data_type::UINT3:
+        return cldnn::data_types::u3;
     case kernel_selector::data_type::INT4:
         return cldnn::data_types::i4;
     case kernel_selector::data_type::UINT4:
@@ -333,6 +304,8 @@ kernel_selector::weights_type to_weights_type(data_types dt) {
     switch (dt) {
     case cldnn::data_types::u2:
         return kernel_selector::weights_type::UINT2;
+    case cldnn::data_types::u3:
+        return kernel_selector::weights_type::UINT3;
     case cldnn::data_types::u4:
         return kernel_selector::weights_type::UINT4;
     case cldnn::data_types::i4:
@@ -366,6 +339,8 @@ data_types from_weights_type(kernel_selector::weights_type dt) {
     switch (dt) {
     case kernel_selector::weights_type::UINT2:
         return data_types::u2;
+    case kernel_selector::weights_type::UINT3:
+        return data_types::u3;
     case kernel_selector::weights_type::INT4:
         return data_types::i4;
     case kernel_selector::weights_type::UINT4:
@@ -964,6 +939,8 @@ cldnn::format::type from_weights_layout(kernel_selector::weights_layout l) {
         return cldnn::format::giy_xs_os_xsv2_osv16__ao32;
     case kernel_selector::weights_layout::ioyx:
         return cldnn::format::ioyx;
+    case kernel_selector::weights_layout::gioyx:
+        return cldnn::format::gioyx;
     case kernel_selector::weights_layout::giozyx:
         return cldnn::format::giozyx;
     default:

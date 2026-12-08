@@ -21,11 +21,46 @@
 
 namespace ov::frontend::gguf {
 
+struct ModelComponentContract {
+    std::vector<std::string> outputs;
+    std::string state_prefix;
+};
+
+struct ModelComponentGroup {
+    std::string primary;
+    std::map<std::string, ModelComponentContract> models;
+};
+
+// Define this outside ModelContract so Clang can instantiate std::optional.
+struct ModelGenAIContract {
+    enum class PositionLayout { THREE_AXIS, SEQUENCE_THREE_AXIS };
+    struct AuxiliaryOutput {
+        std::string source_tensor;
+        std::string name;
+        std::optional<int64_t> squeeze_axis;
+    };
+
+    bool enabled = true;
+    PositionLayout position_layout = PositionLayout::SEQUENCE_THREE_AXIS;
+    bool causal_attention = true;
+    std::string attention_context_input;
+    std::vector<AuxiliaryOutput> auxiliary_outputs;
+    std::vector<std::string> preserved_inputs;
+    bool logits_first = true;
+};
+
 struct ModelContract {
     enum class ImageAttentionMode { CAUSAL, GLOBAL_AND_SLIDING, SLIDING_ONLY };
 
+    using GenAIContract = ModelGenAIContract;
+
     std::optional<bool> batchable_recurrent;
     ImageAttentionMode image_attention = ImageAttentionMode::CAUSAL;
+    std::optional<GenAIContract> genai;
+    std::vector<std::string> sequence_outputs;
+    std::map<std::string, ModelComponentGroup> component_groups;
+    std::optional<bool> supports_genai_adaptation;
+    std::vector<std::string> sequence_inputs;
 };
 
 // Typed RoPE configuration, replacing the raw gguf `op_params`/`rope_params` int32 array
@@ -131,19 +166,6 @@ public:
     // graph, and a caller that wants an OpenVINO KV cache registers
     // ov::frontend::gguf::pass::GGUFMakeStateful as a DecoderTransformationExtension.
 
-    virtual ModelContract get_model_contract() const {
-        return {};
-    }
-
-    virtual std::string get_architecture() const {
-        return {};
-    }
-
-    virtual const ModelAdapters& get_model_adapters() const {
-        static const ModelAdapters empty;
-        return empty;
-    }
-
     // Auxiliary model-scope inputs (position IDs, KV-cache lengths, attention masks). A decoder
     // that folds these into get_model_inputs() leaves this empty. beam_idx is not among them: it
     // is a beam-search index into an OpenVINO state with no ggml counterpart, so GGUFMakeStateful
@@ -178,6 +200,22 @@ public:
     // that knows which Result feeds which Parameter back.
     virtual const std::vector<std::pair<std::string, std::string>>& get_recurrent_states() const {
         static const std::vector<std::pair<std::string, std::string>> empty;
+        return empty;
+    }
+
+    /// \brief Resolved model semantics for shared conversion and runtime adaptation.
+    virtual ModelContract get_model_contract() const {
+        return {};
+    }
+
+    /// \brief Architecture identifier for diagnostics and converted-model metadata.
+    virtual std::string get_architecture() const {
+        return {};
+    }
+
+    /// \brief Builder-provided graph adapters applied during model conversion.
+    virtual const ModelAdapters& get_model_adapters() const {
+        static const ModelAdapters empty;
         return empty;
     }
 

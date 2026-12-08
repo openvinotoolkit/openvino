@@ -19,10 +19,13 @@
 #include "common_test_utils/node_builders/constant.hpp"
 #include "gtest/gtest.h"
 #include "model_contract.hpp"
+#include "node_context.hpp"
 #include "op_test_utils.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/core/visibility.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
+#include "openvino/frontend/gguf/extension/genai.hpp"
+#include "openvino/frontend/gguf/frontend.hpp"
 #include "openvino/frontend/gguf/make_stateful.hpp"
 #include "openvino/frontend/gguf/tokenizer_metadata.hpp"
 #include "openvino/op/add.hpp"
@@ -32,6 +35,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
@@ -45,6 +49,7 @@
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/sink.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
@@ -55,6 +60,8 @@
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/system_conf.hpp"
+#include "quant/weights.hpp"
+#include "transformations/common_optimizations/compress_float_constants.hpp"
 #include "utils.hpp"
 
 using namespace ov_gguf_test;
@@ -84,6 +91,22 @@ struct MinimalGgufModel {
     // NOT end in "_embd" -- FixEmbdAxis must find it structurally (rooted at inp_tokens), not by name.
     std::shared_ptr<ov::Node> pe_tok;
 };
+
+void add_probe_result(const std::shared_ptr<ov::Model>& model,
+                      const ov::Output<ov::Node>& value,
+                      const std::string& name) {
+    auto result = std::make_shared<v0::Result>(value);
+    result->set_friendly_name(name);
+    model->add_results({result});
+}
+
+void name_probe_outputs(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& result : model->get_results()) {
+        const auto& name = result->get_friendly_name();
+        if (name.rfind("test_probe_", 0) == 0)
+            result->input_value(0).set_names({name});
+    }
+}
 
 std::map<std::string, ov::Tensor> make_genai_inputs(size_t length, size_t past = 0) {
     ov::Tensor ids(ov::element::i64, {1, length}), mask(ov::element::i64, {1, past + length});
@@ -210,6 +233,41 @@ TEST(GGUFAdaptToGenAI, RewritesIOContract) {
     EXPECT_EQ(m.model->get_results()[0]->get_output_partial_shape(0).rank().get_length(), 3);
 }
 
+TEST(GGUFAdaptToGenAI, EmbeddingLookupRetainsBorrowedWeightParameter) {
+    auto m = build_minimal_gguf_model();
+    std::shared_ptr<v8::Gather> lookup;
+    for (const auto& node : m.model->get_ops()) {
+        if (auto gather = ov::as_type_ptr<v8::Gather>(node)) {
+            if (ov::as_type_ptr<v0::Constant>(gather->get_input_node_shared_ptr(0))) {
+                lookup = gather;
+                break;
+            }
+        }
+    }
+    ASSERT_NE(lookup, nullptr);
+    auto table = ov::test::utils::make_param(ov::element::f32, {4, 2}, "gguf.target_token_embedding");
+    lookup->input(0).replace_source_output(table);
+    m.model->add_parameters({table});
+    AdaptToGenAI adapter(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS);
+    ASSERT_TRUE(adapter.run_on_model(m.model));
+    auto extracted = adapter.get_embedding_model();
+    ASSERT_NE(extracted, nullptr);
+    ASSERT_NO_THROW(extracted->validate_nodes_and_infer_types());
+    EXPECT_NE(find_parameter(extracted, "gguf.target_token_embedding"), nullptr);
+    ov::Core core;
+    auto request = core.compile_model(extracted, "CPU").create_infer_request();
+    ov::Tensor ids(ov::element::i64, {1, 2});
+    ids.data<int64_t>()[0] = 1;
+    ids.data<int64_t>()[1] = 3;
+    request.set_tensor("input_ids", ids);
+    request.set_tensor("gguf.target_token_embedding", make_f32_tensor({4, 2}, {0, 1, 2, 3, 4, 5, 6, 7}));
+    request.infer();
+    const auto result = request.get_tensor("inputs_embeds");
+    ASSERT_EQ(result.get_shape(), (ov::Shape{1, 2, 2}));
+    EXPECT_EQ(std::vector<float>(result.data<float>(), result.data<float>() + result.get_size()),
+              (std::vector<float>{2, 3, 6, 7}));
+}
+
 TEST(GGUFAdaptToGenAI, AcceptsPrunedTokenCountInput) {
     auto m = build_minimal_gguf_model();
     auto count = find_parameter(m.model, "token_len_per_seq");
@@ -280,6 +338,64 @@ TEST(GGUFAdaptToGenAI, EmbeddingModeExtractsLookupAndAcceptsInjectedValues) {
     EXPECT_EQ(batch_embeddings[0].data<float>()[0], 2.f);
     EXPECT_EQ(batch_embeddings[0].data<float>()[2], 6.f);
     EXPECT_FALSE(pass.run_on_model(m.model));
+}
+
+TEST(GGUFAdaptToGenAI, DeepStackScattersMediaFeaturesAcrossBatchesAndAcceptsTextOnly) {
+    auto m = build_minimal_gguf_model(4, 2);
+    auto deepstack = ov::test::utils::make_param(ov::element::f32, ov::PartialShape{-1, 2, -1, 2}, "deepstack_embeds");
+    auto injection = std::make_shared<v1::ReduceSum>(deepstack, v0::Constant::create(ov::element::i64, {1}, {1}), true);
+    auto combined = std::make_shared<v1::Add>(m.embd, injection);
+    m.embd->output(0).replace(combined->output(0));
+    combined->input(0).replace_source_output(m.embd);
+    m.model->add_parameters({deepstack});
+    AdaptToGenAI adapter(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS);
+    ASSERT_TRUE(adapter.run_on_model(m.model));
+    ov::Core core;
+    auto request =
+        core.compile_model(m.model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    for (size_t batch : {1, 2}) {
+        for (size_t length : {3, 1, 2}) {
+            ov::Tensor embeds(ov::element::f32, {batch, length, 2});
+            std::fill_n(embeds.data<float>(), embeds.get_size(), 1.f);
+            ov::Tensor positions(ov::element::i64, {batch, length});
+            std::fill_n(positions.data<int64_t>(), positions.get_size(), 0);
+            ov::Tensor attention(ov::element::i64, {batch, length});
+            std::fill_n(attention.data<int64_t>(), attention.get_size(), 1);
+            for (bool media : {true, false}) {
+                for (bool packed : {false, true}) {
+                    const ov::Shape token_shape = packed ? ov::Shape{batch * length, 1} : ov::Shape{batch, length};
+                    embeds.set_shape({token_shape[0], token_shape[1], 2});
+                    positions.set_shape(token_shape);
+                    attention.set_shape(token_shape);
+                    ov::Tensor mask(ov::element::boolean, {batch, media ? length : 1});
+                    std::fill_n(mask.data<bool>(), mask.get_size(), false);
+                    if (media)
+                        for (size_t b = 0; b < batch; ++b)
+                            mask.data<bool>()[b * length + length - 1] = true;
+                    ov::Tensor features(ov::element::f32, {2, media ? batch : 1, 2});
+                    for (size_t i = 0; i < features.get_size(); ++i)
+                        features.data<float>()[i] = float(i + 1);
+                    request.set_tensor("inputs_embeds", embeds);
+                    request.set_tensor("position_ids", positions);
+                    request.set_tensor("attention_mask", attention);
+                    request.set_tensor("visual_pos_masks", mask);
+                    request.set_tensor("deepstack_visual_embeds", features);
+                    request.infer();
+                    const auto output = request.get_output_tensor();
+                    ASSERT_EQ(output.get_shape(), (ov::Shape{token_shape[0], token_shape[1], 1}));
+                    for (size_t b = 0; b < batch; ++b)
+                        for (size_t t = 0; t < length; ++t) {
+                            float expected = 2.f;
+                            if (media && t == length - 1)
+                                for (size_t layer = 0; layer < 2; ++layer)
+                                    for (size_t d = 0; d < 2; ++d)
+                                        expected += features.data<float>()[(layer * batch + b) * 2 + d];
+                            EXPECT_EQ(output.data<float>()[b * length + t], expected);
+                        }
+                }
+            }
+        }
+    }
 }
 
 TEST(GGUFAdaptToGenAI, EmbeddingModeMovesPerLayerTokenLookupToItsOwnModel) {
@@ -400,24 +516,26 @@ TEST(GGUFAdaptToGenAI, EmbeddingModeRetainsScalingOnce) {
 TEST(GGUFAdaptToGenAI, BatchedMaskKeepsSequencesSeparateAndExcludesPadding) {
     auto m = build_minimal_gguf_model();
     auto mask = find_parameter(m.model, "self_kq_mask");
-    m.model->add_results({std::make_shared<v0::Result>(mask)});
+    add_probe_result(m.model, mask, "test_probe_global_mask");
     auto swa = ov::test::utils::make_param(ov::element::f32, ov::PartialShape{1, 1, -1, -1}, "self_kq_mask_swa");
     m.model->add_parameters({swa});
-    m.model->add_results({std::make_shared<v0::Result>(swa)});
+    add_probe_result(m.model, swa, "test_probe_sliding_mask");
     m.model->get_rt_info()[ov::frontend::gguf::pass::gguf_swa_window_key()] = int64_t{2};
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
+    name_probe_outputs(m.model);
     ov::Core core;
     auto request = core.compile_model(m.model, "CPU").create_infer_request();
-    // The second sequence has two left-padding columns and one current token.
-    for (size_t past : {0, 2}) {
+    // The second sequence has two left-padding columns and one current token. One-based
+    // positions, as HF Gemma3 VLMs use, must produce the same masks.
+    for (const auto& [origin, past] : std::vector<std::pair<int64_t, size_t>>{{0, 0}, {0, 2}, {1, 0}, {1, 2}}) {
         ov::Tensor ids(ov::element::i64, {2, 3}), positions(ov::element::i64, {2, 3});
         ov::Tensor attention(ov::element::i64, {2, past + 3}), beams(ov::element::i32, {2});
         std::fill_n(ids.data<int64_t>(), ids.get_size(), 1);
         std::fill_n(attention.data<int64_t>(), attention.get_size(), 1);
         attention.data<int64_t>()[past + 3] = attention.data<int64_t>()[past + 4] = 0;
         for (size_t i = 0; i < 3; ++i) {
-            positions.data<int64_t>()[i] = past + i;
-            positions.data<int64_t>()[3 + i] = std::max<int64_t>(0, int64_t(past + i) - 2);
+            positions.data<int64_t>()[i] = origin + past + i;
+            positions.data<int64_t>()[3 + i] = origin + std::max<int64_t>(0, int64_t(past + i) - 2);
         }
         beams.data<int32_t>()[0] = 0;
         beams.data<int32_t>()[1] = 1;
@@ -427,7 +545,7 @@ TEST(GGUFAdaptToGenAI, BatchedMaskKeepsSequencesSeparateAndExcludesPadding) {
         request.set_tensor("beam_idx", beams);
         request.infer();
         for (size_t layer = 0; layer < 2; ++layer) {
-            const auto actual = request.get_output_tensor(layer);
+            const auto actual = request.get_tensor(layer == 0 ? "test_probe_global_mask" : "test_probe_sliding_mask");
             ASSERT_EQ(actual.get_shape(), (ov::Shape{2, 1, 3, past + 3}));
             for (size_t b = 0; b < 2; ++b) {
                 // Padded query rows are ignored by generation.
@@ -454,14 +572,318 @@ static void image_attention_contract(const std::shared_ptr<ov::Model>& model, Im
     ov::frontend::gguf::write_model_contract(model, contract);
 }
 
-static std::shared_ptr<ov::Model> reload_ir_model(const std::shared_ptr<ov::Model>& model) {
-    std::stringstream xml, weights;
-    ov::pass::Serialize(xml, weights).run_on_model(model);
-    const auto bytes = weights.str();
-    ov::Tensor constants(ov::element::u8, {bytes.size()});
-    if (!bytes.empty())
-        std::memcpy(constants.data(), bytes.data(), bytes.size());
-    return ov::Core{}.read_model(xml.str(), constants);
+using GenAIContract = ov::frontend::gguf::ModelContract::GenAIContract;
+
+TEST(GGUFAdaptToGenAI, TextPositionsRespectExplicitMultimodalLayout) {
+    for (const auto layout :
+         {GenAIContract::PositionLayout::THREE_AXIS, GenAIContract::PositionLayout::SEQUENCE_THREE_AXIS}) {
+        auto m = build_minimal_gguf_model();
+        m.model->get_rt_info()[ov::frontend::gguf::pass::gguf_imrope_key()] = true;
+        add_probe_result(m.model, find_parameter(m.model, "inp_pos"), "test_probe_positions");
+        ov::frontend::gguf::ModelContract contract;
+        contract.genai.emplace();
+        contract.genai->position_layout = layout;
+        ov::frontend::gguf::write_model_contract(m.model, contract);
+        ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
+        name_probe_outputs(m.model);
+        auto inputs = make_genai_inputs(3);
+        const std::vector<int64_t> positions{3, 7, 11};
+        std::copy(positions.begin(), positions.end(), inputs.at("position_ids").data<int64_t>());
+        auto request = ov::Core{}.compile_model(m.model, "CPU").create_infer_request();
+        for (const auto& [name, value] : inputs)
+            request.set_tensor(name, value);
+        request.infer();
+        const auto actual = request.get_tensor("test_probe_positions");
+        ASSERT_EQ(actual.get_shape(), (ov::Shape{1, 1, 1, 12}));
+        const std::vector<int32_t> expected = layout == GenAIContract::PositionLayout::THREE_AXIS
+                                                  ? std::vector<int32_t>{3, 7, 11, 3, 7, 11, 3, 7, 11, 0, 0, 0}
+                                                  : std::vector<int32_t>{3, 7, 11, 3, 7, 11, 3, 7, 11, 3, 7, 11};
+        EXPECT_EQ(std::vector<int32_t>(actual.data<int32_t>(), actual.data<int32_t>() + actual.get_size()), expected);
+    }
+}
+
+TEST(GGUFAdaptToGenAI, RejectsNoncausalSlidingWindowBeforeRewriting) {
+    auto m = build_minimal_gguf_model();
+    auto swa = ov::test::utils::make_param(ov::element::f32, ov::PartialShape{1, 1, -1, -1}, "self_kq_mask_swa");
+    m.model->add_parameters({swa});
+    m.model->get_rt_info()[ov::frontend::gguf::pass::gguf_swa_window_key()] = int64_t{2};
+    ov::frontend::gguf::ModelContract contract;
+    contract.genai.emplace();
+    contract.genai->causal_attention = false;
+    ov::frontend::gguf::write_model_contract(m.model, contract);
+
+    EXPECT_THROW(AdaptToGenAI().run_on_model(m.model), ov::Exception);
+    EXPECT_NE(find_parameter(m.model, "inp_tokens"), nullptr);
+    EXPECT_NE(find_parameter(m.model, "self_kq_mask_swa"), nullptr);
+    EXPECT_EQ(find_parameter(m.model, "input_ids"), nullptr);
+    EXPECT_NO_THROW(m.model->validate_nodes_and_infer_types());
+}
+
+TEST(GGUFAdaptToGenAI, ExplicitPositionLayoutSurvivesIRReloadAndArchitectureRename) {
+    for (const auto layout :
+         {GenAIContract::PositionLayout::THREE_AXIS, GenAIContract::PositionLayout::SEQUENCE_THREE_AXIS}) {
+        for (const std::string architecture : {"unknown-decoder", "qwen3vl", "qwen35"}) {
+            SCOPED_TRACE(architecture);
+            auto m = build_minimal_gguf_model();
+            m.embd->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0)->set_friendly_name("token_embd.weight");
+            m.model->get_rt_info()[ov::frontend::gguf::pass::gguf_imrope_key()] = true;
+            m.model->get_rt_info()["gguf_architecture"] = "qwen3tts";
+            add_probe_result(m.model, find_parameter(m.model, "inp_pos"), "test_probe_positions");
+            ov::frontend::gguf::ModelContract contract;
+            contract.genai.emplace();
+            contract.genai->position_layout = layout;
+            ov::frontend::gguf::write_model_contract(m.model, contract);
+            auto restored = reload_ir_model(m.model);
+            restored->get_rt_info()["gguf_architecture"] = architecture;
+            ASSERT_TRUE(AdaptToGenAI(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS).run_on_model(restored));
+            name_probe_outputs(restored);
+            const bool three = layout == GenAIContract::PositionLayout::THREE_AXIS;
+            EXPECT_EQ(restored->input("position_ids").get_partial_shape(), (ov::PartialShape{three ? 3 : 4, -1, -1}));
+            auto inputs = make_genai_inputs(2);
+            inputs.erase("input_ids");
+            inputs["inputs_embeds"] = make_f32_tensor({1, 2, 2}, {0, 1, 2, 3});
+            const std::vector<int64_t> positions =
+                three ? std::vector<int64_t>{3, 7, 11, 2, 5, 13} : std::vector<int64_t>{3, 7, 11, 2, 5, 13, 17, 19};
+            ov::Tensor coordinates(ov::element::i64, {three ? size_t{3} : size_t{4}, 1, 2});
+            std::copy(positions.begin(), positions.end(), coordinates.data<int64_t>());
+            inputs["position_ids"] = coordinates;
+            auto request = ov::Core{}.compile_model(restored, "CPU").create_infer_request();
+            for (const auto& [name, value] : inputs)
+                request.set_tensor(name, value);
+            request.infer();
+            const auto actual = request.get_tensor("test_probe_positions");
+            ASSERT_EQ(actual.get_shape(), (ov::Shape{1, 1, 1, 8}));
+            const std::vector<int32_t> expected = three ? std::vector<int32_t>{3, 7, 11, 2, 5, 13, 0, 0}
+                                                        : std::vector<int32_t>{11, 2, 5, 13, 17, 19, 3, 7};
+            EXPECT_EQ(std::vector<int32_t>(actual.data<int32_t>(), actual.data<int32_t>() + actual.get_size()),
+                      expected);
+            EXPECT_FALSE(AdaptToGenAI().run_on_model(restored));
+        }
+    }
+}
+
+TEST(GGUFAdaptToGenAI, ExplicitNamedOutputsAndBorrowedInputsSurviveIRReload) {
+    for (const auto& [architecture, logits_first] : std::vector<std::pair<std::string, bool>>{{"unknown-draft", false},
+                                                                                              {"unknown-draft", true},
+                                                                                              {"eagle3", true},
+                                                                                              {"qwen3tts", true}}) {
+        SCOPED_TRACE(architecture + (logits_first ? " logits first" : " logits last"));
+        auto m = build_minimal_gguf_model();
+        auto table = ov::test::utils::make_param(ov::element::f32, {4, 2}, "external_table");
+        m.embd->get_input_node_shared_ptr(0)->input(0).replace_source_output(table);
+        m.embd->output(0).set_names({"opaque_features"});
+        auto mapping = v0::Constant::create(ov::element::i64, {2}, {3, 7});
+        mapping->output(0).set_names({"opaque_mapping"});
+        m.model->add_parameters({table});
+        m.model->add_results({std::make_shared<v0::Result>(m.embd), std::make_shared<v0::Result>(mapping)});
+        m.model->get_rt_info()["gguf_architecture"] = "eagle3";
+        ov::frontend::gguf::ModelContract contract;
+        contract.genai.emplace();
+        contract.genai->logits_first = logits_first;
+        contract.genai->preserved_inputs = {"external_table"};
+        contract.genai->auxiliary_outputs = {{"opaque_features", "last_hidden_state", 1},
+                                             {"opaque_mapping", "token_mapping", std::nullopt}};
+        ov::frontend::gguf::write_model_contract(m.model, contract);
+        auto restored = reload_ir_model(m.model);
+        restored->get_rt_info()["gguf_architecture"] = architecture;
+        const auto decoded = ov::frontend::gguf::read_model_contract(restored);
+        ASSERT_TRUE(decoded.genai);
+        EXPECT_EQ(decoded.genai->logits_first, logits_first);
+        ASSERT_EQ(decoded.genai->auxiliary_outputs.size(), 2);
+        EXPECT_EQ(decoded.genai->auxiliary_outputs[0].source_tensor, "opaque_features");
+        EXPECT_EQ(decoded.genai->auxiliary_outputs[0].squeeze_axis, std::optional<int64_t>{1});
+        EXPECT_EQ(decoded.genai->preserved_inputs, (std::vector<std::string>{"external_table"}));
+        ASSERT_TRUE(AdaptToGenAI().run_on_model(restored));
+        EXPECT_EQ(restored->output(logits_first ? 0 : 2).get_any_name(), "logits");
+        EXPECT_EQ(restored->output(logits_first ? 1 : 0).get_any_name(), "last_hidden_state");
+        EXPECT_EQ(restored->output(logits_first ? 2 : 1).get_any_name(), "token_mapping");
+        EXPECT_NE(find_parameter(restored, "external_table"), nullptr);
+        auto inputs = make_genai_inputs(2);
+        inputs["external_table"] = make_f32_tensor({4, 2}, {0, 1, 2, 3, 4, 5, 6, 7});
+        auto compiled = ov::Core{}.compile_model(restored, "CPU", ov::hint::inference_precision(ov::element::f32));
+        auto request = compiled.create_infer_request();
+        for (const auto& [name, value] : inputs)
+            request.set_tensor(name, value);
+        request.infer();
+        const auto hidden = request.get_tensor("last_hidden_state");
+        ASSERT_EQ(hidden.get_shape(), (ov::Shape{1, 2, 2}));
+        EXPECT_EQ(std::vector<float>(hidden.data<float>(), hidden.data<float>() + hidden.get_size()),
+                  (std::vector<float>{0, 1, 2, 3}));
+        const auto actual_mapping = request.get_tensor("token_mapping");
+        EXPECT_EQ(std::vector<int64_t>(actual_mapping.data<int64_t>(),
+                                       actual_mapping.data<int64_t>() + actual_mapping.get_size()),
+                  (std::vector<int64_t>{3, 7}));
+    }
+}
+
+TEST(GGUFAdaptToGenAI, PreservesInputByFriendlyNameWhenTensorAliasDiffers) {
+    auto m = build_minimal_gguf_model();
+    auto table = ov::test::utils::make_param(ov::element::f32, {4, 2}, "external_table_alias");
+    table->set_friendly_name("external_table_friendly");
+    table->output(0).set_names({"external_table_alias"});
+    m.embd->get_input_node_shared_ptr(0)->input(0).replace_source_output(table);
+    m.model->add_parameters({table});
+
+    ov::frontend::gguf::ModelContract contract;
+    contract.genai.emplace();
+    contract.genai->preserved_inputs = {"external_table_friendly"};
+    ov::frontend::gguf::write_model_contract(m.model, contract);
+
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
+    EXPECT_NE(find_parameter(m.model, "external_table_friendly"), nullptr);
+    EXPECT_NE(find_parameter(m.model, "external_table_alias"), nullptr);
+    EXPECT_NO_THROW(m.model->validate_nodes_and_infer_types());
+}
+
+TEST(GGUFAdaptToGenAI, LegacyAuxiliaryOutputsAndBorrowedInputsSurviveIRReload) {
+    for (const std::string architecture : {"eagle3", "qwen3tts"}) {
+        for (const bool older_contract : {false, true}) {
+            SCOPED_TRACE(architecture);
+            auto m = build_minimal_gguf_model();
+            auto table = ov::test::utils::make_param(ov::element::f32, {4, 2}, "gguf.target_token_embedding");
+            m.embd->get_input_node_shared_ptr(0)->input(0).replace_source_output(table);
+            m.embd->set_friendly_name(architecture == "eagle3" ? "eagle3.prenorm" : "qwen3tts.hidden_states");
+            m.model->add_parameters({table});
+            m.model->add_results({std::make_shared<v0::Result>(m.embd)});
+            if (architecture == "eagle3") {
+                auto mapping = v0::Constant::create(ov::element::i64, {2}, {3, 7});
+                mapping->set_friendly_name("d2t");
+                m.model->add_results({std::make_shared<v0::Result>(mapping)});
+            }
+            m.model->get_rt_info()["gguf_architecture"] = architecture;
+            if (older_contract)
+                ov::frontend::gguf::write_model_contract(m.model, {});
+            auto restored = reload_ir_model(m.model);
+            ASSERT_TRUE(AdaptToGenAI().run_on_model(restored));
+            EXPECT_EQ(restored->output("last_hidden_state").get_partial_shape(), (ov::PartialShape{-1, -1, 2}));
+            EXPECT_NE(find_parameter(restored, "gguf.target_token_embedding"), nullptr);
+            auto compiled = ov::Core{}.compile_model(restored, "CPU", ov::hint::inference_precision(ov::element::f32));
+            auto request = compiled.create_infer_request();
+            auto inputs = make_genai_inputs(2);
+            inputs["gguf.target_token_embedding"] = make_f32_tensor({4, 2}, {0, 1, 2, 3, 4, 5, 6, 7});
+            for (const auto& [name, value] : inputs)
+                request.set_tensor(name, value);
+            request.infer();
+            const auto hidden = request.get_tensor("last_hidden_state");
+            EXPECT_EQ(std::vector<float>(hidden.data<float>(), hidden.data<float>() + hidden.get_size()),
+                      (std::vector<float>{0, 1, 2, 3}));
+            if (architecture == "eagle3") {
+                EXPECT_EQ(restored->output(0).get_any_name(), "logits");
+                const auto mapping = request.get_tensor("d2t");
+                EXPECT_EQ(std::vector<int64_t>(mapping.data<int64_t>(), mapping.data<int64_t>() + mapping.get_size()),
+                          (std::vector<int64_t>{3, 7}));
+            }
+        }
+    }
+}
+
+TEST(GGUFAdaptToGenAI, ExplicitRoleOverridesArchitectureAndLegacyInputNames) {
+    const std::vector<std::tuple<bool, std::optional<bool>, bool>> cases{{false, std::nullopt, false},
+                                                                         {true, std::nullopt, true},
+                                                                         {false, true, true},
+                                                                         {true, false, false}};
+    for (const auto& [nested, capability, enabled] : cases) {
+        auto m = build_minimal_gguf_model();
+        m.model->get_rt_info()["gguf_architecture"] = "dspark";
+        m.model->add_parameters({ov::test::utils::make_param(ov::element::f32, {1, 1, 2, 3}, "dspark_ctx_feat")});
+        ov::frontend::gguf::ModelContract contract;
+        contract.genai.emplace();
+        contract.genai->enabled = nested;
+        contract.supports_genai_adaptation = capability;
+        ov::frontend::gguf::write_model_contract(m.model, contract);
+        m.model->set_rt_info(std::string(nested ? "true" : "false"), {"gguf_model_contract", "genai", "enabled"});
+        if (!capability)
+            m.model->get_rt_info()["gguf_model_contract"].as<ov::AnyMap>().erase("supports_genai_adaptation");
+        auto restored = reload_ir_model(m.model);
+        EXPECT_EQ(AdaptToGenAI().run_on_model(restored), enabled);
+        EXPECT_EQ(find_parameter(restored, enabled ? "input_ids" : "inp_tokens") != nullptr, true);
+    }
+}
+
+TEST(GGUFAdaptToGenAI, PrefixAttentionContractHandlesCachedAndPaddedKeysAfterIRReload) {
+    for (const bool legacy : {false, true}) {
+        SCOPED_TRACE(legacy);
+        auto m = build_minimal_gguf_model();
+        const std::string context_input = legacy ? "hidden_states" : "opaque_context";
+        auto context = ov::test::utils::make_param(ov::element::f32, {1, 1, -1, 3}, context_input);
+        m.model->add_parameters({context});
+        add_probe_result(m.model, find_parameter(m.model, "self_kq_mask"), "test_probe_prefix_mask");
+        add_probe_result(m.model, find_parameter(m.model, "token_len_per_seq"), "test_probe_prefix_count");
+        m.model->get_rt_info()["gguf_architecture"] = legacy ? "dflash" : "unknown-prefix-decoder";
+        ov::frontend::gguf::ModelContract contract;
+        if (!legacy) {
+            contract.genai.emplace();
+            contract.genai->causal_attention = false;
+            contract.genai->attention_context_input = context_input;
+        }
+        ov::frontend::gguf::write_model_contract(m.model, contract);
+        auto restored = reload_ir_model(m.model);
+        ASSERT_TRUE(AdaptToGenAI().run_on_model(restored));
+        name_probe_outputs(restored);
+        auto inputs = make_genai_inputs(3, 4);
+        inputs["attention_mask"].data<int64_t>()[1] = 0;
+        inputs["attention_mask"].data<int64_t>()[6] = 0;
+        inputs["hidden_states"] = make_f32_tensor({1, 2, 3}, std::vector<float>(6, 0.f));
+        auto compiled = ov::Core{}.compile_model(restored, "CPU", ov::hint::inference_precision(ov::element::f32));
+        auto request = compiled.create_infer_request();
+        for (const auto& [name, value] : inputs)
+            request.set_tensor(name, value);
+        request.infer();
+        const auto mask = request.get_tensor("test_probe_prefix_mask");
+        ASSERT_EQ(mask.get_shape(), (ov::Shape{1, 1, 5, 7}));
+        expect_mask(mask.data<float>(), 5, 7, [](size_t, size_t key) {
+            return key != 1 && key != 6;
+        });
+        EXPECT_EQ(request.get_tensor("test_probe_prefix_count").data<int64_t>()[0], 5);
+    }
+}
+
+TEST(GGUFAdaptToGenAI, LegacyGenAIFieldsResolveWhenOnlyOlderContractFieldsExist) {
+    for (const bool older_contract : {false, true}) {
+        auto m = build_minimal_gguf_model();
+        m.model->get_rt_info()["gguf_architecture"] = "qwen3tts";
+        if (older_contract)
+            m.model->get_rt_info()["gguf_model_contract"] =
+                ov::AnyMap{{"image_attention", std::string{"causal"}}, {"batchable_recurrent", std::string{"auto"}}};
+        const auto restored = reload_ir_model(m.model);
+        const auto contract = ov::frontend::gguf::read_model_contract(restored);
+        ASSERT_TRUE(contract.genai);
+        EXPECT_EQ(contract.genai->position_layout, GenAIContract::PositionLayout::THREE_AXIS);
+        EXPECT_TRUE(contract.genai->enabled);
+        restored->get_rt_info()["gguf_architecture"] = "dspark";
+        restored->add_parameters({ov::test::utils::make_param(ov::element::f32, {1, 1, 2, 3}, "dspark_ctx_feat")});
+        EXPECT_FALSE(AdaptToGenAI().run_on_model(restored));
+    }
+}
+
+TEST(GGUFAdaptToGenAI, RejectsMalformedSerializedGenAIContracts) {
+    const std::vector<std::pair<std::string, std::string>> invalid{{"version", "2"},
+                                                                   {"enabled", "auto"},
+                                                                   {"causal_attention", "yes"},
+                                                                   {"logits_first", "1"},
+                                                                   {"position_layout", "unknown"},
+                                                                   {"output_count", "-1"},
+                                                                   {"input_count", "1025"}};
+    for (const auto& [field, value] : invalid) {
+        SCOPED_TRACE(field);
+        auto m = build_minimal_gguf_model();
+        ov::frontend::gguf::ModelContract contract;
+        contract.genai.emplace();
+        ov::frontend::gguf::write_model_contract(m.model, contract);
+        m.model->set_rt_info(value, {"gguf_model_contract", "genai", field});
+        const auto restored = reload_ir_model(m.model);
+        EXPECT_THROW(ov::frontend::gguf::read_model_contract(restored), ov::Exception);
+    }
+    auto m = build_minimal_gguf_model();
+    ov::frontend::gguf::ModelContract contract;
+    contract.genai.emplace();
+    contract.genai->auxiliary_outputs = {{"features", "last_hidden_state", 4}};
+    EXPECT_THROW(ov::frontend::gguf::write_model_contract(m.model, contract), ov::Exception);
+    contract.genai->auxiliary_outputs = {{"features", "last_hidden_state", 1}, {"features", "mapping", std::nullopt}};
+    EXPECT_THROW(ov::frontend::gguf::write_model_contract(m.model, contract), ov::Exception);
+    contract.genai->auxiliary_outputs.clear();
+    contract.genai->preserved_inputs = {"external_table", "external_table"};
+    EXPECT_THROW(ov::frontend::gguf::write_model_contract(m.model, contract), ov::Exception);
 }
 
 class GGUFAdaptToGenAIImageMask : public testing::TestWithParam<ImageAttentionMode> {};
@@ -474,9 +896,10 @@ TEST_P(GGUFAdaptToGenAIImageMask, RespectsLayerTypeImageGroupsAndCachedPrefix) {
     auto mask = find_parameter(m.model, "self_kq_mask");
     auto swa_mask = ov::test::utils::make_param(ov::element::f32, ov::PartialShape{1, 1, -1, -1}, "self_kq_mask_swa");
     m.model->add_parameters({swa_mask});
-    m.model->add_results({std::make_shared<v0::Result>(mask), std::make_shared<v0::Result>(swa_mask)});
+    add_probe_result(m.model, mask, "test_probe_global_mask");
+    add_probe_result(m.model, swa_mask, "test_probe_sliding_mask");
     AdaptToGenAI(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS).run_on_model(m.model);
-    // Adaptation replaces the original first result with logits; the retained mask is now first.
+    name_probe_outputs(m.model);
     ov::Core core;
     for (const auto& node : m.model->get_ops())
         node->get_rt_info().clear();
@@ -501,7 +924,7 @@ TEST_P(GGUFAdaptToGenAIImageMask, RespectsLayerTypeImageGroupsAndCachedPrefix) {
                 request.set_tensor(entry.first, entry.second);
             request.infer();
             for (size_t layer = 0; layer < 2; ++layer) {
-                auto actual = request.get_output_tensor(layer);
+                auto actual = request.get_tensor(layer == 0 ? "test_probe_global_mask" : "test_probe_sliding_mask");
                 ASSERT_EQ(actual.get_shape(), (ov::Shape{1, 1, types.size(), past + types.size()}));
                 const bool bidirectional = layer == 1 || GetParam() == ImageAttentionMode::GLOBAL_AND_SLIDING;
                 SCOPED_TRACE("layer=" + std::to_string(layer) + " past=" + std::to_string(past));
@@ -527,8 +950,9 @@ TEST(GGUFAdaptToGenAI, EmbeddingModeMapsGenAIMultimodalPositionsToGGML) {
     auto m = build_minimal_gguf_model();
     m.model->get_rt_info()[ov::frontend::gguf::pass::gguf_imrope_key()] = true;
     auto positions = find_parameter(m.model, "inp_pos");
-    m.model->add_results({std::make_shared<v0::Result>(positions)});
+    add_probe_result(m.model, positions, "test_probe_rope_positions");
     AdaptToGenAI(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS).run_on_model(m.model);
+    name_probe_outputs(m.model);
     auto inputs = make_genai_inputs(2, 7);
     inputs.erase("input_ids");
     inputs.emplace("inputs_embeds", make_f32_tensor({1, 2, 2}, {1, 2, 3, 4}));
@@ -536,7 +960,11 @@ TEST(GGUFAdaptToGenAI, EmbeddingModeMapsGenAIMultimodalPositionsToGGML) {
     const std::vector<int64_t> data{3, 7, 11, 2, 5, 13, 17, 19};
     std::copy(data.begin(), data.end(), coordinates.data<int64_t>());
     inputs["position_ids"] = coordinates;
-    auto actual = run_on_cpu(m.model, inputs);
+    auto request = ov::Core{}.compile_model(m.model, "CPU").create_infer_request();
+    for (const auto& [name, tensor] : inputs)
+        request.set_tensor(name, tensor);
+    request.infer();
+    auto actual = request.get_tensor("test_probe_rope_positions");
     ASSERT_EQ(actual.get_shape(), (ov::Shape{1, 1, 1, 8}));
     for (size_t i = 0; i < data.size(); ++i)
         EXPECT_EQ(actual.data<int32_t>()[i], data[(i + 2) % data.size()]);
@@ -545,28 +973,52 @@ TEST(GGUFAdaptToGenAI, EmbeddingModeMapsGenAIMultimodalPositionsToGGML) {
 // translate_get_rows's embedding lookup restores ggml's rank-4 form with Unsqueeze(axis=0),
 // pinning the leading axis to a literal 1. AdaptToGenAI moves it to axis 1 so it instead mirrors
 // input_ids' own (backend-dependent) leading dim -- see FixEmbdAxis in adapt_to_genai.cpp.
+TEST(GGUFAdaptToGenAI, PackedTernaryEmbeddingAdaptsForBatchedLookup) {
+    constexpr size_t vocab = 4;
+    constexpr size_t hidden = 256;
+    auto m = build_minimal_gguf_model(vocab, hidden);
+    const auto bytes = load_npy<uint8_t>("pq2_0_qbytes");
+    ov::Tensor payload(ov::element::u8, {bytes.size()});
+    std::memcpy(payload.data(), bytes.data(), bytes.size());
+    auto weight = make_weight_node(payload, "PQ2_0", {vocab, hidden});
+    auto decoder = SingleOpBuilder()
+                       .op("GGML_OP_GET_ROWS")
+                       .input("weight", ov::element::f32, {vocab, hidden})
+                       .input("inp_tokens", ov::element::i32, {1, 1, 1, -1})
+                       .output("embd", ov::element::f32, {1, 1, -1, hidden})
+                       .decoder();
+    auto tensors = std::make_shared<TensorMap>();
+    (*tensors)["weight"] = weight;
+    (*tensors)["inp_tokens"] = m.inp_tokens;
+    NodeContext context(decoder, tensors);
+    auto embedding = op::translate_get_rows(context)[0].get_node_shared_ptr();
+    embedding->set_friendly_name(m.embd->get_friendly_name());
+    embedding->get_rt_info()["gguf.token_embedding"] = true;
+    m.embd->output(0).replace(embedding);
+    AdaptToGenAI pass(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS);
+    ASSERT_TRUE(pass.run_on_model(m.model));
+    const auto lookup = pass.get_embedding_model();
+    ASSERT_TRUE(lookup);
+    const auto reference = load_npy<float>("pq2_0_deq");
+    const auto ids = make_i64_tensor({2, 3}, {3, 0, 1, 2, 1, 3});
+    auto output = run_on_cpu(lookup, {{lookup->input().get_any_name(), ids}});
+    ASSERT_EQ(output.get_shape(), (ov::Shape{2, 3, hidden}));
+    for (size_t i = 0; i < ids.get_size(); ++i) {
+        for (size_t j = 0; j < hidden; ++j)
+            EXPECT_FLOAT_EQ(output.data<float>()[i * hidden + j], reference[ids.data<const int64_t>()[i] * hidden + j]);
+    }
+}
+
 TEST(GGUFAdaptToGenAI, FixesEmbdAxisStructurally) {
     auto m = build_minimal_gguf_model();
     auto embd_gather_input = m.embd->input_value(0);  // survives the Unsqueeze replacement
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
 
-    // The original Unsqueeze(axis=0) node was replaced; find its successor by name (the
-    // replacement copies it) and confirm the new axis is 1, fed by the same Gather.
-    std::shared_ptr<ov::Node> fixed_embd;
-    for (const auto& op : m.model->get_ordered_ops()) {
-        if (op->get_friendly_name() == "Unsqueeze_test_embd") {
-            fixed_embd = op;
-            break;
-        }
-    }
-    ASSERT_NE(fixed_embd, nullptr);
-    ASSERT_EQ(fixed_embd->get_type_name(), std::string("Unsqueeze"));
-    EXPECT_EQ(fixed_embd->input_value(0), embd_gather_input);  // still the same Gather, unchanged
-
-    auto axis_const = ov::as_type_ptr<v0::Constant>(fixed_embd->input_value(1).get_node_shared_ptr());
-    ASSERT_NE(axis_const, nullptr);
-    EXPECT_EQ(axis_const->cast_vector<int64_t>(), std::vector<int64_t>({1}));
+    const auto logits = ov::as_type_ptr<v1::ReduceSum>(m.model->get_results()[0]->input_value(0).get_node_shared_ptr());
+    ASSERT_NE(logits, nullptr);
+    EXPECT_EQ(logits->input_value(0), embd_gather_input);
+    EXPECT_EQ(embd_gather_input.get_partial_shape(), ov::PartialShape({-1, -1, 2}));
 }
 
 // Regression test for the BLOCKER FixEmbdAxis's name-only matcher used to miss: Gemma4 has a
@@ -663,97 +1115,50 @@ TEST(GGUFAdaptToGenAI, EmbdLeadingAxisSelfCorrectsUnderBothLayouts) {
     }
 }
 
-// translate_get_rows's inp_out_ids row-selection (attn_out_g/inpSA_g/...) uses a batch_dims=1
-// Gather keyed on the residual stream's leading axis staying literal 1. FixInpOutIdsRowSelect
-// replaces it with a flatten-based selection that works regardless of which axis holds the real
-// token count -- see FixInpOutIdsRowSelect in adapt_to_genai.cpp.
-TEST(GGUFAdaptToGenAI, FixesInpOutIdsRowSelectStructurally) {
-    auto m = build_minimal_gguf_model(/*vocab=*/4, /*hidden=*/2, /*with_inp_out_ids=*/true);
-
-    ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
-
-    std::shared_ptr<ov::Node> fixed_row_select;
-    std::shared_ptr<ov::Node> fixed_embd;
-    for (const auto& op : m.model->get_ordered_ops()) {
-        if (op->get_friendly_name() == "Unsqueeze_test_row_select") {
-            fixed_row_select = op;
-        } else if (op->get_friendly_name() == "Unsqueeze_test_embd") {
-            fixed_embd = op;  // the *replaced* embd node -- m.embd itself is now a stale, orphaned copy
-        }
-    }
-    ASSERT_NE(fixed_row_select, nullptr);
-    ASSERT_NE(fixed_embd, nullptr);
-    ASSERT_EQ(fixed_row_select->get_type_name(), std::string("Unsqueeze"));
-
-    auto gather = ov::as_type_ptr<v8::Gather>(fixed_row_select->input_value(0).get_node_shared_ptr());
-    ASSERT_NE(gather, nullptr);
-
-    // Both the activation and the indices are now fed through a Reshape (flatten), not a Squeeze.
-    auto data_flat = ov::as_type_ptr<v1::Reshape>(gather->input_value(0).get_node_shared_ptr());
-    auto indices_flat = ov::as_type_ptr<v1::Reshape>(gather->input_value(1).get_node_shared_ptr());
-    ASSERT_NE(data_flat, nullptr);
-    ASSERT_NE(indices_flat, nullptr);
-    EXPECT_EQ(data_flat->input_value(0), fixed_embd->output(0));  // still fed by the (now-fixed) embd
-}
-
-// Functional regression test: under the pre-PA layout ([1, tokens]), FixInpOutIdsRowSelect must
-// still select just the last token's row (the row-selection's whole point -- skip projecting
-// every other prompt position to vocab). Under the post-PA layout ([tokens, 1]) each row already
-// holds exactly one token, so "last row within a row" is the identity: all tokens pass through
-// unchanged, and genai's own PagedAttention machinery -- not this graph -- picks which ones matter.
-TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionCorrectUnderBothLayouts) {
+// llama.cpp's in-layer output-row selection (inp_out_ids) is dropped: every position reaches the
+// logits in both the pre-PA ([1, tokens]) and post-PA ([tokens, 1]) layouts, and GenAI selects the
+// last token before the LM head, as for Optimum IRs.
+TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionIsLeftToGenAI) {
     const int64_t hidden = 3;
     auto m = build_minimal_gguf_model(/*vocab=*/8, hidden, /*with_inp_out_ids=*/true);
-    // Add the probe Result before running the pass, same reasoning as the embd functional test.
+    m.row_select->get_rt_info()["gguf.test_row_select"] = true;
     auto row_result = std::make_shared<v0::Result>(m.row_select);
     m.model->add_results({row_result});
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     m.model->validate_nodes_and_infer_types();
+    for (const auto& parameter : m.model->get_parameters())
+        EXPECT_EQ(parameter->output(0).get_names().count("inp_out_ids"), 0);
+    const auto& row_rt_info = row_result->get_input_node_ptr(0)->get_rt_info();
+    EXPECT_EQ(row_rt_info.count("gguf.test_row_select"), 1);
+    EXPECT_EQ(row_rt_info.count("gguf.token_embedding"), 1);
 
     ov::Core core;
-    auto compiled = core.compile_model(m.model, "CPU");
-    auto req = compiled.create_infer_request();
-
+    auto req = core.compile_model(m.model, "CPU").create_infer_request();
     const std::vector<int64_t> tokens{2, 5, 7};
     const size_t T = tokens.size();
-
-    // Pre-PA layout: input_ids [1, tokens] -- only the last token's row survives.
-    {
-        ov::Tensor t(ov::element::i64, {1, T});
+    for (const auto& ids_shape : {ov::Shape{1, T}, ov::Shape{T, 1}}) {
+        ov::Tensor t(ov::element::i64, ids_shape);
         std::copy(tokens.begin(), tokens.end(), t.data<int64_t>());
         req.set_tensor("input_ids", t);
         req.infer();
         auto row_out = req.get_tensor(row_result->output(0));
-
-        ASSERT_EQ(row_out.get_size(), (size_t)hidden);
-        const float* data = row_out.data<float>();
-        for (int64_t h = 0; h < hidden; ++h) {
-            EXPECT_FLOAT_EQ(data[h], static_cast<float>(tokens.back() * hidden + h));
-        }
-    }
-
-    // Post-PA layout: input_ids [tokens, 1] -- every row already holds one token, so all T rows
-    // pass through unchanged, in order.
-    {
-        ov::Tensor t(ov::element::i64, {T, 1});
-        std::copy(tokens.begin(), tokens.end(), t.data<int64_t>());
-        req.set_tensor("input_ids", t);
-        req.infer();
-        auto row_out = req.get_tensor(row_result->output(0));
-
-        ASSERT_EQ(row_out.get_size(), T * (size_t)hidden);
-        const float* data = row_out.data<float>();
+        auto logits = req.get_tensor("logits");
+        ASSERT_EQ(row_out.get_size(), T * static_cast<size_t>(hidden));
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{ids_shape[0], ids_shape[1], 1}));
         for (size_t i = 0; i < T; ++i) {
+            float expected = 0.f;
             for (int64_t h = 0; h < hidden; ++h) {
-                EXPECT_FLOAT_EQ(data[i * hidden + h], static_cast<float>(tokens[i] * hidden + h));
+                const auto value = static_cast<float>(tokens[i] * hidden + h);
+                EXPECT_FLOAT_EQ(row_out.data<float>()[i * hidden + h], value);
+                expected += value;
             }
+            EXPECT_FLOAT_EQ(logits.data<float>()[i], expected);
         }
     }
 }
 
-// Functional/structural regression test for the whole bug class FixEmbdAxis and
-// FixInpOutIdsRowSelect fix: a genai-adapted model whose residual stream (embd) feeds a REAL
-// attention block (Q/K/V projections, a stateful KV cache, and an actual
+// Functional/structural regression test for the whole bug class FixEmbdAxis fixes: a genai-adapted model whose residual
+// stream (embd) feeds a REAL attention block (Q/K/V projections, a stateful KV cache, and an actual
 // v13::ScaledDotProductAttention) must survive ov::pass::SDPAToPagedAttention -- the exact
 // transformation that rewrites input_ids to rank-1 [tokens] and is what actually exposed this bug
 // (see the class comment on FixEmbdAxis in adapt_to_genai.cpp). Unlike the tests above, which probe
@@ -772,7 +1177,9 @@ namespace {
 std::shared_ptr<ov::Model> build_attention_gguf_model(int64_t vocab,
                                                       int64_t hidden,
                                                       bool auxiliary_tokens = false,
-                                                      ov::element::Type type = ov::element::f32) {
+                                                      ov::element::Type type = ov::element::f32,
+                                                      float soft_cap = 0.0f,
+                                                      bool allow_soft_cap_removal = false) {
     auto inp_tokens = ov::test::utils::make_param(ov::element::i32, ov::PartialShape{1, 1, 1, -1}, "inp_tokens");
     auto inp_pos = ov::test::utils::make_param(ov::element::i32, ov::PartialShape{1, 1, 1, -1}, "inp_pos");
     auto self_kq_mask = ov::test::utils::make_param(ov::element::f32, ov::PartialShape{1, 1, -1, -1}, "self_kq_mask");
@@ -848,17 +1255,31 @@ std::shared_ptr<ov::Model> build_attention_gguf_model(int64_t vocab,
     auto [k_concat, k_assign] = make_kv_cache(k, "attn_k_cache.0");
     auto [v_concat, v_assign] = make_kv_cache(v, "attn_v_cache.0");
 
-    auto scale = v0::Constant::create(type, {}, {1.0f});
-    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q,
-                                                                 k_concat,
-                                                                 v_concat,
-                                                                 std::make_shared<v0::Convert>(self_kq_mask, type),
-                                                                 scale,
-                                                                 /*causal=*/false);
+    auto mask = std::make_shared<v0::Convert>(self_kq_mask, type);
+    ov::Output<ov::Node> sdpa;
+    if (soft_cap != 0.0f) {
+        // translate_flash_attn_ext's soft-cap chain: f32 cap(Q * K^T * scale) + mask -> Softmax -> * V.
+        auto to_f32 = [](const ov::Output<ov::Node>& x) {
+            return std::make_shared<v0::Convert>(x, ov::element::f32);
+        };
+        auto k_t = std::make_shared<v1::Transpose>(to_f32(k_concat),
+                                                   v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+        auto qk = std::make_shared<v0::MatMul>(to_f32(q), k_t);
+        auto tanh = std::make_shared<v0::Tanh>(
+            std::make_shared<v1::Multiply>(qk, v0::Constant::create(ov::element::f32, {}, {0.125f / soft_cap})));
+        auto capped = std::make_shared<v1::Multiply>(tanh, v0::Constant::create(ov::element::f32, {}, {soft_cap}));
+        auto softmax = std::make_shared<v8::Softmax>(std::make_shared<v1::Add>(capped, to_f32(mask)), -1);
+        sdpa = std::make_shared<v0::MatMul>(softmax, to_f32(v_concat));
+    } else {
+        auto scale = v0::Constant::create(type, {}, {1.0f});
+        sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k_concat, v_concat, mask, scale, /*causal=*/false);
+    }
 
     // Merge heads back and flatten to [1, tokens, hidden] -- the "logits"-shaped output
     // AdaptToGenAI's final reshape expects.
     auto merged = std::make_shared<v1::Transpose>(sdpa, transpose_0213);
+    if (soft_cap != 0.0f && allow_soft_cap_removal)
+        merged->get_rt_info()[ov::frontend::gguf::genai_soft_cap_removal_rt_key] = std::string{"true"};
     auto merged_flat_shape = v0::Constant::create(ov::element::i64, {3}, {0, 0, -1});
     auto merged_flat = std::make_shared<v1::Reshape>(merged, merged_flat_shape, true);
     auto result = std::make_shared<v0::Result>(merged_flat);
@@ -1020,6 +1441,13 @@ INSTANTIATE_TEST_SUITE_P(GGUFAdaptToGenAI,
                                           testing::Bool()));
 
 constexpr float lm_head_soft_cap = 5.0f;
+constexpr float lm_head_logit_scale = 0.5f;
+
+enum class LmHeadTail { Plain, Softcap, ScaledSoftcap };
+
+bool has_softcap(LmHeadTail tail) {
+    return tail != LmHeadTail::Plain;
+}
 
 float lm_head_weight(int64_t row, int64_t col) {
     return 0.25f * static_cast<float>(row - col);
@@ -1027,12 +1455,12 @@ float lm_head_weight(int64_t row, int64_t col) {
 
 // Replaces the logits Result's input with the LM head as the frontend emits it: a rank-4
 // [1, 1, tokens, hidden] MatMul against [vocab, hidden], optionally followed by Gemma's final-logit
-// softcap (x * (1/cap) -> tanh -> * cap) with [1, 1, 1, 1] scale constants.
+// softcap with [1, 1, 1, 1] scale constants, optionally after a logit scale (Muse-Glimmer).
 void attach_lm_head(const std::shared_ptr<ov::Model>& model,
                     const ov::Output<ov::Node>& hidden_states,
                     int64_t vocab,
                     int64_t hidden,
-                    bool softcap) {
+                    LmHeadTail tail) {
     ov::Output<ov::Node> hidden_4d = hidden_states;
     if (hidden_states.get_partial_shape().size() == 3) {
         hidden_4d = std::make_shared<v0::Unsqueeze>(hidden_states, v0::Constant::create(ov::element::i64, {1}, {0}));
@@ -1048,7 +1476,12 @@ void attach_lm_head(const std::shared_ptr<ov::Model>& model,
                                      v0::Constant::create(ov::element::f32, {(size_t)vocab, (size_t)hidden}, weight),
                                      false,
                                      true);
-    if (softcap) {
+    if (tail == LmHeadTail::ScaledSoftcap) {
+        logits =
+            std::make_shared<v1::Multiply>(logits,
+                                           v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {lm_head_logit_scale}));
+    }
+    if (has_softcap(tail)) {
         auto scale_down = v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {1.0f / lm_head_soft_cap});
         auto scale_up = v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {lm_head_soft_cap});
         logits = std::make_shared<v1::Multiply>(logits, scale_down);
@@ -1059,11 +1492,10 @@ void attach_lm_head(const std::shared_ptr<ov::Model>& model,
     model->validate_nodes_and_infer_types();
 }
 
-// GenAI's gather/slice-before-matmul only finds the LM head as Result <- MatMul, optionally behind
-// Divide -> Tanh -> Multiply, with a rank-3 MatMul input; returns the MatMul when that holds.
-std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>& model, bool softcap) {
+// Returns the MatMul when GenAI's gather/slice-before-matmul can find it (see AdaptToGenAI).
+std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>& model, LmHeadTail tail) {
     auto node = model->get_results()[0]->get_input_node_shared_ptr(0);
-    if (softcap) {
+    if (has_softcap(tail)) {
         const auto scale_up = ov::as_type_ptr<v1::Multiply>(node);
         if (!scale_up) {
             return nullptr;
@@ -1077,6 +1509,13 @@ std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>&
             return nullptr;
         }
         node = scale_down->get_input_node_shared_ptr(0);
+        if (tail == LmHeadTail::ScaledSoftcap) {
+            const auto logit_scale = ov::as_type_ptr<v1::Multiply>(node);
+            if (!logit_scale) {
+                return nullptr;
+            }
+            node = logit_scale->get_input_node_shared_ptr(0);
+        }
     }
     auto matmul = ov::as_type_ptr<v0::MatMul>(node);
     if (!matmul || matmul->get_input_partial_shape(0).size() != 3) {
@@ -1086,6 +1525,42 @@ std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>&
 }
 
 }  // namespace
+
+TEST(GGUFAdaptToGenAI, PackedTernaryEmbeddingSurvivesPagedAttentionPrefill) {
+    constexpr size_t vocab = 4;
+    constexpr size_t hidden = 256;
+    auto model = build_attention_gguf_model(vocab, hidden);
+    const auto bytes = load_npy<uint8_t>("pq2_0_qbytes");
+    ov::Tensor payload(ov::element::u8, {bytes.size()});
+    std::memcpy(payload.data(), bytes.data(), bytes.size());
+    auto weight = make_weight_node(payload, "PQ2_0", {vocab, hidden});
+    std::shared_ptr<ov::Node> old_embedding;
+    for (const auto& node : model->get_ops()) {
+        if (node->get_friendly_name() == "embd")
+            old_embedding = node;
+    }
+    ASSERT_TRUE(old_embedding);
+    const auto indices = old_embedding->input_value(0).get_node_shared_ptr()->input_value(1);
+    auto embedding = std::make_shared<v0::Unsqueeze>(gather_weight_rows(weight, indices),
+                                                     v0::Constant::create(ov::element::i64, {1}, {0}));
+    embedding->set_friendly_name("embd");
+    embedding->get_rt_info()["gguf.token_embedding"] = true;
+    old_embedding->output(0).replace(embedding);
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
+    ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
+    auto ids = find_parameter(model, "input_ids");
+    ASSERT_TRUE(ids);
+    ids->set_partial_shape({3});
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    size_t attention_count = 0;
+    for (const auto& node : model->get_ops()) {
+        if (auto attention = ov::as_type_ptr<PagedAttentionExtension>(node)) {
+            ++attention_count;
+            EXPECT_EQ(attention->get_input_partial_shape(0), (ov::PartialShape{3, hidden}));
+        }
+    }
+    EXPECT_EQ(attention_count, 1);
+}
 
 TEST(GGUFAdaptToGenAI, SurvivesSDPAToPagedAttentionWithRealAttentionBlock) {
     const int64_t vocab = 8;
@@ -1123,21 +1598,175 @@ TEST(GGUFAdaptToGenAI, SurvivesSDPAToPagedAttentionWithRealAttentionBlock) {
     }
 }
 
-class GGUFAdaptToGenAILmHead : public ::testing::TestWithParam<bool> {};
+class GGUFAdaptToGenAISoftCappedAttention : public ::testing::TestWithParam<ov::element::Type> {};
+
+// Gemma2 attention soft cap: the decomposed attention becomes SDPA, as in Optimum IRs, so
+// SDPAToPagedAttention can convert it.
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
+    const auto type = GetParam();
+    auto model = build_attention_gguf_model(8, 4, false, type, 50.0f, true);
+    std::shared_ptr<ov::Node> softmax, tanh;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::as_type_ptr<v8::Softmax>(op))
+            softmax = op;
+        if (ov::as_type_ptr<v0::Tanh>(op))
+            tanh = op;
+    }
+    ASSERT_NE(softmax, nullptr);
+    ASSERT_NE(tanh, nullptr);
+    softmax->get_rt_info()["test.attention"] = true;
+    const auto qk = tanh->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+    qk->get_input_node_shared_ptr(0)->get_rt_info()["test.q_convert"] = true;
+    const auto q = qk->get_input_node_shared_ptr(0)->input_value(0);
+    const auto k = qk->get_input_node_shared_ptr(1)->get_input_node_shared_ptr(0)->input_value(0);
+    const auto v =
+        softmax->output(0).get_target_inputs().begin()->get_node()->get_input_node_shared_ptr(1)->input_value(0);
+
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    std::shared_ptr<v13::ScaledDotProductAttention> sdpa;
+    for (const auto& op : model->get_ordered_ops()) {
+        EXPECT_FALSE(op->get_rt_info().count(ov::frontend::gguf::genai_soft_cap_removal_rt_key));
+        EXPECT_EQ(ov::as_type_ptr<v0::Tanh>(op), nullptr);
+        EXPECT_EQ(ov::as_type_ptr<v8::Softmax>(op), nullptr);
+        if (const auto node = ov::as_type_ptr<v13::ScaledDotProductAttention>(op))
+            sdpa = node;
+    }
+    ASSERT_NE(sdpa, nullptr);
+    EXPECT_EQ(sdpa->get_output_element_type(0), type);
+    EXPECT_EQ(sdpa->input_value(0), q);
+    EXPECT_EQ(sdpa->input_value(1), k);
+    EXPECT_EQ(sdpa->input_value(2), v);
+    EXPECT_EQ(sdpa->get_input_element_type(3), type);
+    EXPECT_FALSE(sdpa->get_causal());
+    const auto scale = ov::util::get_constant_from_source(sdpa->input_value(4));
+    ASSERT_NE(scale, nullptr);
+    EXPECT_FLOAT_EQ(scale->cast_vector<float>()[0], 0.125f);
+
+    // SDPA -> Transpose(0,2,1,3) [-> Convert(f32)] replaces the chain and inherits its rt_info.
+    std::vector<std::shared_ptr<ov::Node>> replacement{sdpa};
+    ASSERT_EQ(sdpa->output(0).get_target_inputs().size(), 1);
+    auto node = sdpa->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+    const auto transpose = ov::as_type_ptr<v1::Transpose>(node);
+    ASSERT_NE(transpose, nullptr);
+    const auto order = ov::util::get_constant_from_source(transpose->input_value(1));
+    ASSERT_NE(order, nullptr);
+    EXPECT_EQ(order->cast_vector<int64_t>(), (std::vector<int64_t>{0, 2, 1, 3}));
+    replacement.push_back(transpose);
+    if (type != ov::element::f32) {
+        node = transpose->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+        ASSERT_NE(ov::as_type_ptr<v0::Convert>(node), nullptr);
+        EXPECT_EQ(node->get_output_element_type(0), ov::element::f32);
+        replacement.push_back(node);
+    }
+    for (const auto& item : replacement) {
+        EXPECT_TRUE(item->get_rt_info().count("test.attention")) << item;
+        EXPECT_TRUE(item->get_rt_info().count("test.q_convert")) << item;
+    }
+    EXPECT_EQ(model->get_results()[0]->get_output_element_type(0), ov::element::f32);
+
+    ov::pass::Manager pass_manager;
+    pass_manager.register_pass<ov::pass::SDPAToPagedAttention>();
+    ASSERT_NO_THROW(pass_manager.run_passes(model));
+    size_t pa_count = 0;
+    for (const auto& op : model->get_ordered_ops())
+        pa_count += ov::as_type_ptr<PagedAttentionExtension>(op) != nullptr;
+    EXPECT_EQ(pa_count, 1);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, KeepsExactSoftCapOnRequest) {
+    auto model = build_attention_gguf_model(8, 4, false, GetParam(), 50.0f, true);
+    ASSERT_TRUE(AdaptToGenAI(AdaptToGenAI::InputMode::IDS_TO_LOGITS, true).run_on_model(model));
+    size_t tanh_count = 0, sdpa_count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+        sdpa_count += ov::as_type_ptr<v13::ScaledDotProductAttention>(op) != nullptr;
+    }
+    EXPECT_EQ(tanh_count, 1);
+    EXPECT_EQ(sdpa_count, 0);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, KeepsUnmarkedSoftCap) {
+    auto model = build_attention_gguf_model(8, 4, false, GetParam(), 50.0f);
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
+    size_t tanh_count = 0, sdpa_count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+        sdpa_count += ov::as_type_ptr<v13::ScaledDotProductAttention>(op) != nullptr;
+    }
+    EXPECT_EQ(tanh_count, 1);
+    EXPECT_EQ(sdpa_count, 0);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, RemovesMarkedSoftCapAfterIRReload) {
+    for (const auto cap : {50.0f, 4.0f}) {
+        SCOPED_TRACE(cap);
+        for (const bool compressed : {false, true}) {
+            SCOPED_TRACE(compressed);
+            auto model = build_attention_gguf_model(8, 4, false, GetParam(), cap, true);
+            if (compressed)
+                ov::pass::compress_model_to_f16(model, true);
+            auto restored = ov_gguf_test::reload_ir_model(model);
+            if (compressed) {
+                std::shared_ptr<v0::Tanh> tanh;
+                for (const auto& op : restored->get_ordered_ops()) {
+                    if (auto node = ov::as_type_ptr<v0::Tanh>(op))
+                        tanh = node;
+                }
+                ASSERT_NE(tanh, nullptr);
+                const auto& consumers = tanh->output(0).get_target_inputs();
+                ASSERT_EQ(consumers.size(), 1);
+                auto post_scale =
+                    ov::as_type_ptr<v0::Convert>(consumers.begin()->get_node()->get_input_node_shared_ptr(1));
+                ASSERT_NE(post_scale, nullptr);
+                EXPECT_EQ(post_scale->get_input_element_type(0), ov::element::f16);
+                EXPECT_EQ(post_scale->get_output_element_type(0), ov::element::f32);
+                if (cap == 4.0f) {
+                    auto pre_scale =
+                        ov::as_type_ptr<v0::Convert>(tanh->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1));
+                    ASSERT_NE(pre_scale, nullptr);
+                    EXPECT_EQ(pre_scale->get_input_element_type(0), ov::element::f16);
+                    EXPECT_EQ(pre_scale->get_output_element_type(0), ov::element::f32);
+                }
+            }
+            ASSERT_TRUE(AdaptToGenAI().run_on_model(restored));
+            size_t tanh_count = 0, sdpa_count = 0;
+            std::shared_ptr<v13::ScaledDotProductAttention> sdpa;
+            for (const auto& op : restored->get_ordered_ops()) {
+                tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+                if (auto node = ov::as_type_ptr<v13::ScaledDotProductAttention>(op)) {
+                    sdpa = node;
+                    ++sdpa_count;
+                }
+            }
+            EXPECT_EQ(tanh_count, 0);
+            ASSERT_EQ(sdpa_count, 1);
+            const auto scale = ov::util::get_constant_from_source(sdpa->input_value(4));
+            ASSERT_NE(scale, nullptr);
+            EXPECT_FLOAT_EQ(scale->cast_vector<float>()[0], 0.125f);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(GGUFAdaptToGenAI,
+                         GGUFAdaptToGenAISoftCappedAttention,
+                         ::testing::Values(ov::element::f32, ov::element::f16));
+
+class GGUFAdaptToGenAILmHead : public ::testing::TestWithParam<LmHeadTail> {};
 
 // Without the rank-3 Result <- MatMul form, GenAI can't select the sampled tokens before the LM
 // head, and PagedAttention prefill projects every prompt token to vocab.
 TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
-    const bool softcap = GetParam();
+    const auto tail = GetParam();
     const int64_t vocab = 6, hidden = 3;
     auto m = build_minimal_gguf_model(vocab, hidden);
-    attach_lm_head(m.model, m.embd, vocab, hidden, softcap);
+    attach_lm_head(m.model, m.embd, vocab, hidden, tail);
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     ASSERT_NO_THROW(m.model->validate_nodes_and_infer_types());
     ASSERT_EQ(m.model->get_results().size(), 1);
-    ASSERT_NE(find_genai_lm_head(m.model, softcap), nullptr);
-    if (softcap) {
+    ASSERT_NE(find_genai_lm_head(m.model, tail), nullptr);
+    if (has_softcap(tail)) {
         const auto tanh = m.model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
         const auto divisor = ov::as_type_ptr<v0::Constant>(tanh->get_input_node_ptr(0)->get_input_node_shared_ptr(1));
         ASSERT_NE(divisor, nullptr);
@@ -1160,7 +1789,10 @@ TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
             for (int64_t h = 0; h < hidden; ++h) {
                 expected += lm_head_weight(v, h) * static_cast<float>(token * hidden + h);
             }
-            if (softcap) {
+            if (tail == LmHeadTail::ScaledSoftcap) {
+                expected *= lm_head_logit_scale;
+            }
+            if (has_softcap(tail)) {
                 expected = lm_head_soft_cap * std::tanh(expected / lm_head_soft_cap);
             }
             EXPECT_NEAR(logits.data<float>()[token * vocab + v], expected, 1e-4f);
@@ -1170,18 +1802,96 @@ TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
 
 // GenAI applies its token selection after SDPAToPagedAttention, so the head must keep its form there.
 TEST_P(GGUFAdaptToGenAILmHead, KeepsHeadFormThroughSDPAToPagedAttention) {
-    const bool softcap = GetParam();
+    const auto tail = GetParam();
     const int64_t vocab = 8, hidden = 4;
     auto model = build_attention_gguf_model(vocab, hidden);
-    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, softcap);
+    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, tail);
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
     ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
-    EXPECT_NE(find_genai_lm_head(model, softcap), nullptr);
+    EXPECT_NE(find_genai_lm_head(model, tail), nullptr);
 }
 
-INSTANTIATE_TEST_SUITE_P(Softcap, GGUFAdaptToGenAILmHead, ::testing::Bool());
+static std::string lm_head_tail_name(const ::testing::TestParamInfo<LmHeadTail>& info) {
+    switch (info.param) {
+    case LmHeadTail::Plain:
+        return "Plain";
+    case LmHeadTail::Softcap:
+        return "Softcap";
+    default:
+        return "ScaledSoftcap";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Tail,
+                         GGUFAdaptToGenAILmHead,
+                         ::testing::Values(LmHeadTail::Plain, LmHeadTail::Softcap, LmHeadTail::ScaledSoftcap),
+                         lm_head_tail_name);
+
+class GGUFAdaptToGenAIScaledLmHead : public ::testing::TestWithParam<float> {};
+
+TEST_P(GGUFAdaptToGenAIScaledLmHead, ExposesHeadForTokenSelectionAndPreservesLogits) {
+    const int64_t vocab = 6, hidden = 3;
+    auto m = build_minimal_gguf_model(vocab, hidden);
+    attach_lm_head(m.model, m.embd, vocab, hidden, LmHeadTail::Plain);
+    const auto head = m.model->get_results()[0]->input_value(0);
+    auto scaled =
+        std::make_shared<v1::Multiply>(head, v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {GetParam()}));
+    m.model->get_results()[0]->input(0).replace_source_output(scaled);
+
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
+    ASSERT_NE(find_genai_lm_head(m.model, LmHeadTail::Plain), nullptr);
+    auto request = ov::Core{}
+                       .compile_model(m.model, "CPU", ov::hint::inference_precision(ov::element::f32))
+                       .create_infer_request();
+    const size_t length = 3;
+    for (const auto& [name, tensor] : make_genai_inputs(length)) {
+        request.set_tensor(name, tensor);
+    }
+    request.infer();
+    const auto logits = request.get_tensor("logits");
+    ASSERT_EQ(logits.get_shape(), (ov::Shape{1, length, (size_t)vocab}));
+    for (size_t token = 0; token < length; ++token) {
+        for (int64_t v = 0; v < vocab; ++v) {
+            float expected = 0.f;
+            for (int64_t h = 0; h < hidden; ++h) {
+                expected += lm_head_weight(v, h) * static_cast<float>(token * hidden + h);
+            }
+            EXPECT_NEAR(logits.data<float>()[token * vocab + v], expected * GetParam(), 1e-4f);
+        }
+    }
+}
+
+TEST_P(GGUFAdaptToGenAIScaledLmHead, KeepsHeadVisibleAfterPagedAttentionConversion) {
+    const int64_t vocab = 8, hidden = 4;
+    auto model = build_attention_gguf_model(vocab, hidden);
+    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, LmHeadTail::Plain);
+    const auto head = model->get_results()[0]->input_value(0);
+    auto scaled =
+        std::make_shared<v1::Multiply>(head, v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {GetParam()}));
+    model->get_results()[0]->input(0).replace_source_output(scaled);
+
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
+    ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
+    ASSERT_NE(find_genai_lm_head(model, LmHeadTail::Plain), nullptr);
+}
+
+INSTANTIATE_TEST_SUITE_P(OutputScale, GGUFAdaptToGenAIScaledLmHead, ::testing::Values(0.25f, 1.5f));
+
+TEST(GGUFAdaptToGenAI, SharedHeadRetainsSeparateOutputScale) {
+    auto m = build_minimal_gguf_model(6, 3);
+    attach_lm_head(m.model, m.embd, 6, 3, LmHeadTail::Plain);
+    const auto head = m.model->get_results()[0]->input_value(0);
+    ov::frontend::gguf::name_output(head.get_node_shared_ptr(), "unscaled_logits");
+    auto scaled = std::make_shared<v1::Multiply>(head, v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {0.25f}));
+    m.model->get_results()[0]->input(0).replace_source_output(scaled);
+    m.model->add_results({std::make_shared<v0::Result>(head)});
+
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
+    EXPECT_NE(ov::as_type_ptr<v1::Multiply>(m.model->get_results()[0]->get_input_node_shared_ptr(0)), nullptr);
+    EXPECT_FALSE(ov::is_type<v1::Multiply>(head.get_node_shared_ptr()->get_input_node_shared_ptr(0)));
+}
 
 // The per-layer token lookup becomes a per_layer_inputs input, so the language model takes
 // embeddings only, and the unmodified PagedAttention conversion applies as for optimum-intel.
@@ -1221,6 +1931,266 @@ INSTANTIATE_TEST_SUITE_P(EmbeddingWidth,
                                                               ImageAttentionMode::GLOBAL_AND_SLIDING,
                                                               ImageAttentionMode::SLIDING_ONLY)));
 
+TEST(GGUFAdaptToGenAI, SequenceOutputsUseDeclaredContractBeforeAndAfterReload) {
+    auto native = build_minimal_gguf_model();
+    native.embd->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0)->set_friendly_name("token_embd.weight");
+    auto features = std::make_shared<v1::Multiply>(native.embd, v0::Constant::create(ov::element::f32, {}, {2.f}));
+    ov::frontend::gguf::name_output(features, "decoder_features");
+    features->output(0).set_names({"decoder_features", "features_alias", "extra_alias"});
+    auto summary = std::make_shared<v1::Multiply>(native.embd, v0::Constant::create(ov::element::f32, {}, {3.f}));
+    ov::frontend::gguf::name_output(summary, "decoder_summary");
+    native.model->add_results({std::make_shared<v0::Result>(features), std::make_shared<v0::Result>(summary)});
+    native.model->get_rt_info()["gguf_architecture"] = std::string("custom-sequence-decoder");
+    ov::frontend::gguf::ModelContract contract;
+    contract.sequence_outputs = {"decoder_features", "features_alias", "decoder_summary"};
+    contract.genai.emplace();
+    contract.genai->auxiliary_outputs = {{"features_alias", "renamed_features", 1}};
+    ov::frontend::gguf::write_model_contract(native.model, contract);
+    for (const bool reload : {false, true}) {
+        for (const auto mode : {AdaptToGenAI::InputMode::IDS_TO_LOGITS, AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS}) {
+            auto model = reload ? ov_gguf_test::reload_ir_model(native.model) : native.model->clone();
+            EXPECT_EQ(ov::frontend::gguf::read_model_contract(model).sequence_outputs, contract.sequence_outputs);
+            AdaptToGenAI adapter(mode);
+            ASSERT_TRUE(adapter.run_on_model(model));
+            EXPECT_EQ(model->output("decoder_features").get_partial_shape().rank(), 3);
+            EXPECT_EQ(model->output(0).get_any_name(), "logits");
+            EXPECT_EQ(model->output("features_alias"), model->output("decoder_features"));
+            EXPECT_EQ(model->output("extra_alias"), model->output("decoder_features"));
+            EXPECT_EQ(model->output("renamed_features"), model->output("decoder_features"));
+            auto request = ov::Core{}.compile_model(model, "CPU").create_infer_request();
+            for (const size_t batch : {1, 2}) {
+                for (const size_t length : {3, 1}) {
+                    ov::Tensor ids(ov::element::i64, {batch, length});
+                    ov::Tensor embeddings(ov::element::f32, {batch, length, 2});
+                    ov::Tensor positions(ov::element::i64, {batch, length});
+                    ov::Tensor mask(ov::element::i64, {batch, length});
+                    ov::Tensor beams(ov::element::i32, {batch});
+                    for (size_t i = 0; i < batch * length; ++i) {
+                        ids.data<int64_t>()[i] = int64_t(i % 4);
+                        positions.data<int64_t>()[i] = int64_t(i % length);
+                        mask.data<int64_t>()[i] = 1;
+                        for (size_t d = 0; d < 2; ++d)
+                            embeddings.data<float>()[i * 2 + d] = float((i % 4) * 2 + d);
+                    }
+                    std::fill_n(beams.data<int32_t>(), batch, 0);
+                    request.set_tensor(mode == AdaptToGenAI::InputMode::IDS_TO_LOGITS ? "input_ids" : "inputs_embeds",
+                                       mode == AdaptToGenAI::InputMode::IDS_TO_LOGITS ? ids : embeddings);
+                    request.set_tensor("position_ids", positions);
+                    request.set_tensor("attention_mask", mask);
+                    request.set_tensor("beam_idx", beams);
+                    request.infer();
+                    auto output = request.get_tensor("decoder_features");
+                    ASSERT_EQ(output.get_shape(), (ov::Shape{batch, length, 2}));
+                    for (size_t i = 0; i < output.get_size(); ++i)
+                        EXPECT_EQ(output.data<float>()[i], 2.f * embeddings.data<float>()[i]);
+                    auto secondary = request.get_tensor("decoder_summary");
+                    ASSERT_EQ(secondary.get_shape(), output.get_shape());
+                    for (size_t i = 0; i < secondary.get_size(); ++i)
+                        EXPECT_EQ(secondary.data<float>()[i], 3.f * embeddings.data<float>()[i]);
+                }
+            }
+        }
+    }
+}
+
+TEST(GGUFAdaptToGenAI, InvalidSequenceContractsRejectBeforeRewiring) {
+    for (const bool missing : {false, true}) {
+        auto model = build_minimal_gguf_model().model;
+        auto features = v0::Constant::create(ov::element::f32, {2, 2}, {1.f});
+        ov::frontend::gguf::name_output(features, "decoder_features");
+        model->add_results({std::make_shared<v0::Result>(features)});
+        ov::frontend::gguf::ModelContract contract;
+        contract.sequence_outputs = {missing ? "missing_features" : "decoder_features"};
+        ov::frontend::gguf::write_model_contract(model, contract);
+        const auto parameters = model->get_parameters();
+        const auto results = model->get_results();
+        EXPECT_THROW(AdaptToGenAI().run_on_model(model), ov::Exception);
+        EXPECT_EQ(model->get_parameters(), parameters);
+        EXPECT_EQ(model->get_results(), results);
+    }
+    auto model = build_minimal_gguf_model().model;
+    model->get_rt_info()["gguf_architecture"] = std::string("lfm3");
+    ov::frontend::gguf::write_model_contract(model, {});
+    EXPECT_TRUE(ov::frontend::gguf::read_model_contract(ov_gguf_test::reload_ir_model(model)).sequence_outputs.empty());
+    model->get_rt_info()["gguf_model_contract"].as<ov::AnyMap>()["sequence_outputs"] =
+        std::vector<std::string>{"duplicate", "duplicate"};
+    EXPECT_THROW(AdaptToGenAI().run_on_model(model), ov::Exception);
+}
+
+class DefaultContractModelDecoder : public SingleOpDecoder {
+public:
+    explicit DefaultContractModelDecoder(bool with_context)
+        : SingleOpDecoder("GGML_OP_NONE", {}, {}, {"supplied_logits", ov::element::f32, {1, 1, -1, 1}}, {}) {
+        auto native = build_minimal_gguf_model();
+        auto axes = v0::Constant::create(ov::element::i64, {4}, {0, 1, 2, 3});
+        auto positions = std::make_shared<v0::Convert>(find_parameter(native.model, "inp_pos"), ov::element::f32);
+        auto position_sum = std::make_shared<v1::ReduceSum>(positions, axes, true);
+        auto allowed = std::make_shared<v1::Equal>(find_parameter(native.model, "self_kq_mask"),
+                                                   v0::Constant::create(ov::element::f32, {}, {0.f}));
+        auto mask_sum =
+            std::make_shared<v1::ReduceSum>(std::make_shared<v0::Convert>(allowed, ov::element::f32), axes, true);
+        auto dependency = std::make_shared<v1::Multiply>(std::make_shared<v1::Add>(position_sum, mask_sum),
+                                                         v0::Constant::create(ov::element::f32, {}, {0.f}));
+        auto beams = std::make_shared<v1::ReduceSum>(find_parameter(native.model, "beam_idx"),
+                                                     v0::Constant::create(ov::element::i64, {1}, {0}),
+                                                     false);
+        auto beam_value = std::make_shared<v0::Convert>(beams, ov::element::f32);
+        std::shared_ptr<ov::Node> output = std::make_shared<v1::Add>(
+            std::make_shared<v1::Add>(native.model->get_results().front()->input_value(0), dependency),
+            beam_value);
+        if (with_context) {
+            auto context = ov::test::utils::make_param(ov::element::f32, {1, 1, 1, 1}, "dspark_ctx_feat");
+            native.model->add_parameters({context});
+            output = std::make_shared<v1::Add>(output, context);
+        }
+        for (const auto& parameter : native.model->get_parameters())
+            m_scope_inputs.emplace(parameter->get_friendly_name(), parameter);
+        m_scope_inputs.emplace("supplied_logits", output);
+    }
+    const std::map<std::string, std::shared_ptr<ov::Node>>& get_model_inputs() const override {
+        return m_scope_inputs;
+    }
+    void visit_subgraph(std::function<void(std::shared_ptr<ov::frontend::gguf::GgufDecoder>)>) const override {}
+
+protected:
+    void add_sequence_output(bool rank_three) {
+        std::shared_ptr<ov::Node> features =
+            std::make_shared<v1::Multiply>(m_scope_inputs.at("supplied_logits"),
+                                           v0::Constant::create(ov::element::f32, {}, {2.f}));
+        if (rank_three)
+            features = std::make_shared<v0::Squeeze>(features, v0::Constant::create(ov::element::i64, {1}, {0}));
+        m_scope_inputs.emplace("decoder_features", features);
+    }
+
+private:
+    std::map<std::string, std::shared_ptr<ov::Node>> m_scope_inputs;
+};
+
+class SequenceOutputModelDecoder : public DefaultContractModelDecoder {
+public:
+    explicit SequenceOutputModelDecoder(bool rank_three) : DefaultContractModelDecoder(false) {
+        add_sequence_output(rank_three);
+    }
+    std::vector<std::string> get_model_output_names() const override {
+        return {"supplied_logits", "decoder_features"};
+    }
+    ov::frontend::gguf::ModelContract get_model_contract() const override {
+        ov::frontend::gguf::ModelContract contract;
+        contract.sequence_outputs = {"decoder_features"};
+        return contract;
+    }
+};
+
+TEST(GGUFAdaptToGenAI, SuppliedDecoderSequenceOutputsSupportResultNamesAndIR) {
+    using namespace ov::frontend::gguf;
+    for (const bool rank_three : {false, true}) {
+        auto decoder = std::make_shared<SequenceOutputModelDecoder>(rank_three);
+        FrontEnd frontend;
+        auto converted = frontend.convert(frontend.load(std::shared_ptr<GgufDecoder>(decoder)));
+        ASSERT_EQ(converted->get_results().back()->get_friendly_name(), "decoder_features");
+        ASSERT_TRUE(converted->get_results().back()->input_value(0).get_names().empty());
+        const auto shape = converted->get_results().back()->input_value(0).get_partial_shape();
+        const auto width = static_cast<size_t>(shape[shape.rank().get_length() - 1].get_length());
+        for (const bool reload : {false, true}) {
+            for (const bool alias : {false, true}) {
+                SCOPED_TRACE("rank=" + std::to_string(rank_three ? 3 : 4) + " reload=" + std::to_string(reload) +
+                             " alias=" + std::to_string(alias));
+                auto model = reload ? ov_gguf_test::reload_ir_model(converted) : converted->clone();
+                if (alias)
+                    model->get_results().back()->output(0).set_names({"existing_alias"});
+                bool adapted = false;
+                ASSERT_NO_THROW(adapted = AdaptToGenAI().run_on_model(model));
+                ASSERT_TRUE(adapted);
+                EXPECT_EQ(model->output(0).get_any_name(), "logits");
+                EXPECT_EQ(model->output("decoder_features").get_partial_shape().rank(), 3);
+                if (alias) {
+                    EXPECT_EQ(model->output("existing_alias"), model->output("decoder_features"));
+                }
+                auto restored = ov_gguf_test::reload_ir_model(model);
+                auto request = ov::Core{}.compile_model(restored, "CPU").create_infer_request();
+                for (const size_t length : {3, 1}) {
+                    for (const auto& [name, tensor] : make_genai_inputs(length))
+                        request.set_tensor(name, tensor);
+                    request.infer();
+                    auto features = request.get_tensor("decoder_features");
+                    auto logits = request.get_tensor("logits");
+                    ASSERT_EQ(features.get_shape(), (ov::Shape{1, length, width}));
+                    ASSERT_EQ(features.get_shape(), logits.get_shape());
+                    for (size_t i = 0; i < features.get_size(); ++i) {
+                        ASSERT_TRUE(std::isfinite(logits.data<float>()[i]));
+                        EXPECT_EQ(features.data<float>()[i], 2.f * logits.data<float>()[i]);
+                    }
+                }
+            }
+        }
+        FrontEnd genai;
+        genai.add_extension(std::make_shared<GenAIExtension>());
+        auto adapted = genai.convert(genai.load(std::shared_ptr<GgufDecoder>(decoder)));
+        EXPECT_EQ(adapted->output("decoder_features").get_partial_shape().rank(), 3);
+    }
+}
+
+TEST(GGUFAdaptToGenAI, SuppliedDecoderDefaultCapabilityResolvesBeforeSerialization) {
+    for (const bool with_context : {false, true}) {
+        SCOPED_TRACE(with_context);
+        const std::shared_ptr<ov::frontend::gguf::GgufDecoder> decoder =
+            std::make_shared<DefaultContractModelDecoder>(with_context);
+        EXPECT_FALSE(decoder->get_model_contract().supports_genai_adaptation.has_value());
+        ov::frontend::gguf::FrontEnd frontend;
+        auto converted = frontend.convert(frontend.load(decoder));
+        EXPECT_EQ(converted->get_rt_info<std::string>({"gguf_model_contract", "supports_genai_adaptation"}),
+                  with_context ? "false" : "true");
+        if (with_context) {
+            ov::frontend::gguf::FrontEnd genai;
+            genai.add_extension(std::make_shared<ov::frontend::gguf::GenAIExtension>());
+            EXPECT_THROW(genai.convert(genai.load(decoder)), ov::Exception);
+        }
+        for (const auto& source : {converted, ov_gguf_test::reload_ir_model(converted)}) {
+            EXPECT_EQ(ov::frontend::gguf::read_model_contract(source).supports_genai_adaptation,
+                      std::optional<bool>{!with_context});
+            const auto parameters = source->get_parameters();
+            const auto results = source->get_results();
+            EXPECT_EQ(AdaptToGenAI().run_on_model(source), !with_context);
+            if (with_context) {
+                EXPECT_EQ(source->get_parameters(), parameters);
+                EXPECT_EQ(source->get_results(), results);
+                EXPECT_NE(find_parameter(source, "dspark_ctx_feat"), nullptr);
+            }
+        }
+        auto explicit_contract = ov::frontend::gguf::read_model_contract(converted);
+        explicit_contract.supports_genai_adaptation = true;
+        ov::frontend::gguf::write_model_contract(converted, explicit_contract);
+        EXPECT_EQ(
+            ov::frontend::gguf::read_model_contract(ov_gguf_test::reload_ir_model(converted)).supports_genai_adaptation,
+            std::optional<bool>{true});
+    }
+}
+
+TEST(GGUFAdaptToGenAI, UnsupportedAdaptationUsesDeclaredCapabilityBeforeAndAfterReload) {
+    auto model = build_minimal_gguf_model().model;
+    ov::frontend::gguf::ModelContract contract;
+    contract.supports_genai_adaptation = false;
+    model->get_rt_info()["gguf_architecture"] = std::string("custom-unsupported-decoder");
+    ov::frontend::gguf::write_model_contract(model, contract);
+    for (const auto& source : {model, ov_gguf_test::reload_ir_model(model)}) {
+        const auto parameters = source->get_parameters();
+        const auto results = source->get_results();
+        EXPECT_FALSE(AdaptToGenAI().run_on_model(source));
+        EXPECT_EQ(source->get_parameters(), parameters);
+        EXPECT_EQ(source->get_results(), results);
+    }
+    auto legacy = build_minimal_gguf_model().model;
+    legacy->add_parameters({ov::test::utils::make_param(ov::element::f32, {1}, "dspark_ctx_feat")});
+    EXPECT_FALSE(AdaptToGenAI().run_on_model(ov_gguf_test::reload_ir_model(legacy)));
+
+    auto aliased = build_minimal_gguf_model().model;
+    auto context = ov::test::utils::make_param(ov::element::f32, {1}, "renamed_context");
+    context->output(0).set_names({"dspark_ctx_feat"});
+    aliased->add_parameters({context});
+    EXPECT_FALSE(ov::frontend::gguf::read_model_contract(aliased).supports_genai_adaptation.value());
+    EXPECT_FALSE(AdaptToGenAI().run_on_model(ov_gguf_test::reload_ir_model(aliased)));
+}
+
 TEST(GGUFAdaptToGenAI, ModelContractSurvivesIRReloadBeforeAdaptation) {
     for (const auto batchable : std::vector<std::optional<bool>>{std::nullopt, false, true}) {
         auto model = build_attention_gguf_model(8, 4);
@@ -1251,7 +2221,7 @@ TEST(GGUFAdaptToGenAI, LegacyRecurrentContractSurvivesIRReloadBeforeAdaptation) 
         auto model = build_minimal_gguf_model().model;
         model->get_rt_info()["gguf_architecture"] = architecture;
         model->get_rt_info()[ov::frontend::gguf::pass::gguf_recurrent_states_key()] = std::vector<std::string>{};
-        auto restored = reload_ir_model(model);
+        auto restored = ov_gguf_test::reload_ir_model(model);
         ASSERT_FALSE(restored->has_rt_info({"gguf_model_contract"}));
         ASSERT_EQ(restored->get_rt_info<std::string>({"gguf_architecture"}), architecture);
         const bool batchable = architecture == "lfm2" || architecture == "lfm2moe";
@@ -1277,11 +2247,10 @@ TEST_P(GGUFAdaptToGenAILegacyImageContract, ReloadsOldSchemaAndKeepsGlobalAndSli
     auto global_mask = find_parameter(m.model, "self_kq_mask");
     auto sliding_mask =
         ov::test::utils::make_param(ov::element::f32, ov::PartialShape{1, 1, -1, -1}, "self_kq_mask_swa");
-    auto global_result = std::make_shared<v0::Result>(global_mask);
-    auto sliding_result = std::make_shared<v0::Result>(sliding_mask);
     m.model->add_parameters({sliding_mask});
-    m.model->add_results({global_result, sliding_result});
-    auto restored = reload_ir_model(m.model);
+    add_probe_result(m.model, global_mask, "test_probe_global_mask");
+    add_probe_result(m.model, sliding_mask, "test_probe_sliding_mask");
+    auto restored = ov_gguf_test::reload_ir_model(m.model);
     ASSERT_FALSE(restored->has_rt_info({"gguf_model_contract"}));
     ASSERT_EQ(restored->get_rt_info<std::string>({"gguf_architecture"}), architecture);
     for (const auto& node : restored->get_ops())
@@ -1289,6 +2258,7 @@ TEST_P(GGUFAdaptToGenAILegacyImageContract, ReloadsOldSchemaAndKeepsGlobalAndSli
     EXPECT_EQ(ov::frontend::gguf::read_model_contract(restored, hidden).image_attention, mode);
     AdaptToGenAI adapter(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS);
     ASSERT_TRUE(adapter.run_on_model(restored));
+    name_probe_outputs(restored);
     ASSERT_NE(adapter.get_embedding_model(), nullptr);
     ASSERT_EQ(find_parameter(restored, "input_ids"), nullptr);
     EXPECT_EQ(restored->input("inputs_embeds").get_partial_shape(), (ov::PartialShape{-1, -1, hidden}));
@@ -1310,7 +2280,7 @@ TEST_P(GGUFAdaptToGenAILegacyImageContract, ReloadsOldSchemaAndKeepsGlobalAndSli
         request.set_tensor(name, tensor);
     request.infer();
     for (size_t layer = 0; layer < 2; ++layer) {
-        const auto mask = request.get_output_tensor(layer);
+        const auto mask = request.get_tensor(layer == 0 ? "test_probe_global_mask" : "test_probe_sliding_mask");
         ASSERT_EQ(mask.get_shape(), (ov::Shape{1, 1, 3, 3}));
         expect_mask(mask.data<const float>(), 3, 3, [&, mode = mode](size_t q, size_t k) {
             const bool image_attention = mode == ImageAttentionMode::GLOBAL_AND_SLIDING ||
@@ -1343,7 +2313,7 @@ TEST(GGUFAdaptToGenAI, ExplicitPartialContractPreventsLegacyRecurrentFallbackAft
             model->get_rt_info()["gguf_architecture"] = architecture;
             model->get_rt_info()["gguf_model_contract"] = contract;
             model->get_rt_info()[ov::frontend::gguf::pass::gguf_recurrent_states_key()] = std::vector<std::string>{};
-            auto restored = reload_ir_model(model);
+            auto restored = ov_gguf_test::reload_ir_model(model);
             ASSERT_TRUE(restored->has_rt_info({"gguf_model_contract"}));
             EXPECT_NE(ov::frontend::gguf::read_model_contract(restored).batchable_recurrent, std::optional<bool>{true});
             ASSERT_TRUE(AdaptToGenAI().run_on_model(restored));
@@ -1365,7 +2335,7 @@ TEST(GGUFAdaptToGenAI, ExplicitPartialContractPreventsLegacyImageFallbackAfterIR
             table->set_friendly_name("token_embd.weight");
             m.model->get_rt_info()["gguf_architecture"] = architecture;
             m.model->get_rt_info()["gguf_model_contract"] = contract;
-            auto restored = reload_ir_model(m.model);
+            auto restored = ov_gguf_test::reload_ir_model(m.model);
             ASSERT_TRUE(restored->has_rt_info({"gguf_model_contract"}));
             EXPECT_EQ(ov::frontend::gguf::read_model_contract(restored, 32).image_attention,
                       ImageAttentionMode::CAUSAL);
@@ -1434,7 +2404,7 @@ class GGUFAdaptToGenAILegacyScaledEmbedding : public testing::TestWithParam<std:
 TEST_P(GGUFAdaptToGenAILegacyScaledEmbedding, ReloadPreservesTokenScalingAndInjectedMediaValues) {
     const auto& [architecture, per_layer] = GetParam();
     auto m = build_scaled_legacy_gguf_model(architecture, per_layer);
-    auto restored = reload_ir_model(m.model);
+    auto restored = ov_gguf_test::reload_ir_model(m.model);
     ASSERT_FALSE(restored->has_rt_info({"gguf_model_contract"}));
     for (const auto& node : restored->get_ops()) {
         ASSERT_EQ(node->get_rt_info().count("gguf.token_embedding"), 0);
@@ -1511,10 +2481,11 @@ TEST(GGUFAdaptToGenAI, LegacyBoundaryFallbackKeepsExplicitMarkersAuthoritative) 
         EXPECT_FLOAT_EQ(per_layer_embeddings.data<const float>()[i], 100.f + static_cast<float>(i));
 }
 
-class GGUFAdaptToGenAILegacyHadamardEmbedding : public testing::TestWithParam<std::tuple<bool, ov::element::Type>> {};
+class GGUFAdaptToGenAILegacyHadamardEmbedding
+    : public testing::TestWithParam<std::tuple<bool, ov::element::Type, bool>> {};
 
 TEST_P(GGUFAdaptToGenAILegacyHadamardEmbedding, ReloadExtractsCompleteInverseGetRowsEndpoint) {
-    const auto& [signed_transform, weight_type] = GetParam();
+    const auto& [signed_transform, weight_type, matrix_endpoint] = GetParam();
     auto m = build_minimal_gguf_model(4, 4);
     std::vector<float> latent_values(16);
     std::iota(latent_values.begin(), latent_values.end(), 1.f);
@@ -1542,13 +2513,21 @@ TEST_P(GGUFAdaptToGenAILegacyHadamardEmbedding, ReloadExtractsCompleteInverseGet
     const ov::frontend::gguf::NodeContext context(decoder, tensor_map);
     const auto translated = ov::frontend::gguf::op::translate_get_rows(context);
     ASSERT_EQ(translated.size(), 1);
-    const auto endpoint = translated.front().get_node_shared_ptr();
+    auto endpoint = translated.front().get_node_shared_ptr();
+    if (matrix_endpoint) {
+        endpoint->set_friendly_name("inverse_embedding");
+        const auto identity =
+            v0::Constant::create(ov::element::f32, {4, 4}, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1});
+        const auto matrix = std::make_shared<v0::MatMul>(endpoint, identity, false, false);
+        matrix->set_friendly_name("embd");
+        endpoint = matrix;
+    }
     endpoint->get_rt_info()["gguf.token_embedding"] = true;
     const auto logits = m.model->get_results().front()->get_input_node_shared_ptr(0);
     logits->input(0).replace_source_output(endpoint);
     m.model->get_rt_info()["gguf_architecture"] = std::string{"qwen35"};
     m.model->validate_nodes_and_infer_types();
-    const auto restored = reload_ir_model(m.model);
+    const auto restored = ov_gguf_test::reload_ir_model(m.model);
     for (const auto& node : restored->get_ops())
         ASSERT_EQ(node->get_rt_info().count("gguf.token_embedding"), 0);
     AdaptToGenAI direct_adapter(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS);
@@ -1588,7 +2567,9 @@ TEST_P(GGUFAdaptToGenAILegacyHadamardEmbedding, ReloadExtractsCompleteInverseGet
 
 INSTANTIATE_TEST_SUITE_P(InverseSignsAndWeightType,
                          GGUFAdaptToGenAILegacyHadamardEmbedding,
-                         testing::Combine(testing::Bool(), testing::Values(ov::element::f32, ov::element::f16)));
+                         testing::Combine(testing::Bool(),
+                                          testing::Values(ov::element::f32, ov::element::f16),
+                                          testing::Bool()));
 
 TEST(GGUFAdaptToGenAI, LegacyCompleteEmbeddingEndpointRejectsSeparateBranches) {
     auto m = build_minimal_gguf_model();
@@ -1602,7 +2583,7 @@ TEST(GGUFAdaptToGenAI, LegacyCompleteEmbeddingEndpointRejectsSeparateBranches) {
     const auto left_result = std::make_shared<v0::Result>(left);
     const auto right_result = std::make_shared<v0::Result>(right);
     m.model->add_results({left_result, right_result});
-    const auto restored = reload_ir_model(m.model);
+    const auto restored = ov_gguf_test::reload_ir_model(m.model);
     AdaptToGenAI adapter(AdaptToGenAI::InputMode::EMBEDS_TO_LOGITS);
     EXPECT_THROW(adapter.run_on_model(restored), ov::Exception);
 }
@@ -1616,7 +2597,7 @@ TEST(GGUFAdaptToGenAI, LegacyCompleteEmbeddingEndpointIgnoresPerLayerSuffix) {
     per_layer->set_friendly_name("Convert_native_per_layer_embd");
     const auto result = std::make_shared<v0::Result>(per_layer);
     m.model->add_results({result});
-    const auto restored = reload_ir_model(m.model);
+    const auto restored = ov_gguf_test::reload_ir_model(m.model);
     const auto legacy = ov::frontend::gguf::resolve_legacy_embedding_boundaries(restored, true, false);
     ASSERT_NE(legacy.token, nullptr);
     EXPECT_EQ(legacy.token->get_friendly_name(), m.embd->get_friendly_name());

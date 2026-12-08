@@ -58,6 +58,10 @@ void GgufGraphContext::configure_model_contract(const ModelContract& contract) {
     m_impl->emitter.graph()->model_contract = contract;
 }
 
+ModelContract GgufGraphContext::model_contract() const {
+    return m_impl->emitter.graph()->model_contract;
+}
+
 DecoderLayerParameters GgufGraphContext::decoder_layer_parameters(int layer) const {
     m_impl->check_layer(layer);
     const auto& cfg = *m_impl->decoder;
@@ -67,7 +71,8 @@ DecoderLayerParameters GgufGraphContext::decoder_layer_parameters(int layer) con
             cfg.layer_kq_scale(layer),
             cfg.layer_rope_config(layer),
             cfg.layer_is_swa(layer),
-            cfg.is_recurrent_layer(layer)};
+            cfg.is_recurrent_layer(layer),
+            cfg.layer_has_rope(layer)};
 }
 
 GgufValue GgufGraphContext::decoder_attention(int layer, const GgufValue& input) {
@@ -125,11 +130,7 @@ GgufValue GgufGraphContext::add_input(const std::string& name, ov::element::Type
 GgufValue GgufGraphContext::add_constant(const std::string& name, const ov::Tensor& value) {
     m_impl->check_open();
     auto& emitter = m_impl->emitter;
-    OPENVINO_ASSERT(
-        !emitter.graph()->values->count(name) && !emitter.has_weight(name) && !emitter.has_model_input(name),
-        "[GGUF] constant name is already used: ",
-        name);
-    emitter.add_extra_input_node(name, std::make_shared<ov::op::v0::Constant>(value));
+    emitter.add_constant(name, value);
     return GgufValue(name, emitter.value(name));
 }
 
@@ -220,6 +221,11 @@ void GgufGraphContext::set_output(const GgufValue& value, const std::string& nam
     // The copy may be the source tensor itself; keep the names it already exposes.
     emitter.value(name).get_tensor().add_names({name});
     emitter.graph()->model_output_names.push_back(name);
+}
+
+void GgufGraphContext::acknowledge_component() {
+    m_impl->check_open();
+    m_impl->emitter.graph()->component = m_impl->build_ctx.component;
 }
 
 void GgufGraphContext::set_sliding_window(int64_t tokens) {

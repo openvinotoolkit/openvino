@@ -113,7 +113,8 @@ OutputVector translate_flatten(const NodeContext& context) {
     auto slice_end = std::make_shared<v8::Slice>(shape, end_dim_next, int_max, one);
     auto new_shape = std::make_shared<v0::Concat>(OutputVector{slice_begin, neg_1_const, slice_end}, 0);
 
-    context.mark_nodes({zero, one, int_max, start_dim_u, end_dim_u, slice_begin, slice_end, neg_1_const, new_shape});
+    context.mark_nodes(
+        {zero, one, int_max, start_dim_u, end_dim_u, slice_begin, end_dim_next, slice_end, neg_1_const, new_shape});
 
     return {context.mark_node(std::make_shared<v1::Reshape>(x, new_shape, true))};
 };

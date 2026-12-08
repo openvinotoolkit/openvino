@@ -5,6 +5,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <utility>
 
 #include "node_context.hpp"
@@ -29,6 +30,10 @@ class ShapeOf;
 
 namespace ov::frontend::gguf {
 
+inline constexpr char genai_soft_cap_removal_key[] = "gguf.allow_attention_soft_cap_removal";
+// IR serialization preserves node user-data strings.
+inline constexpr char genai_soft_cap_removal_rt_key[] = "user_datagguf.allow_attention_soft_cap_removal";
+
 void num_inputs_check(const NodeContext& context, size_t min_inputs, size_t max_inputs);
 
 /// \brief Resolve one combined or two explicit GLU inputs and apply the decoder's swapped flag.
@@ -37,6 +42,10 @@ std::pair<ov::Output<ov::Node>, ov::Output<ov::Node>> get_glu_inputs(const NodeC
 /// \brief Find a Parameter whose friendly name or output tensor names include `name`.
 /// Returns nullptr if the model has no such Parameter.
 std::shared_ptr<ov::op::v0::Parameter> find_parameter(const std::shared_ptr<ov::Model>& model, const std::string& name);
+
+void namespace_model_variables(const std::shared_ptr<ov::Model>& model, const std::string& prefix, bool restore);
+
+void namespace_model_boundaries(const std::shared_ptr<ov::Model>& model, const std::string& prefix, bool restore);
 
 /// \brief Read an integer string attribute from the model's `gguf_mmproj` rt_info; must be >= `minimum`.
 int64_t mmproj_int_metadata(const std::shared_ptr<ov::Model>& model, const std::string& key, int64_t minimum = 1);
@@ -66,7 +75,8 @@ std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, con
 // x / max(sqrt(sum(x^2, -1)), eps), matching ggml's l2_norm.
 ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);
 
-ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input);
+ov::Output<ov::Node> apply_hadamard(const NodeContext& context, ov::Output<ov::Node> input, bool matrix_form = false);
+void decompose_hadamard(ov::Output<ov::Node> input);
 
 /// \brief Give `out`'s producer and its first output tensor the same name.
 void name_output(const ov::Output<ov::Node>& out, const std::string& name);
@@ -74,6 +84,8 @@ void name_output(const ov::Output<ov::Node>& out, const std::string& name);
 // Take ownership of the temporary output vector assembled by translators, rename its producers,
 // then return the same vector without an extra copy.
 OutputVector rename_outputs_with_suffix(OutputVector outputs, const std::string& suffix);
+
+bool has_nonnegative_indices(const ov::Output<ov::Node>& output);
 
 // GGML TOP_K and ARGSORT return I32 indices, which are OpenVINO TopK's second output.
 ov::Output<ov::Node> make_topk_indices(const ov::Output<ov::Node>& input,

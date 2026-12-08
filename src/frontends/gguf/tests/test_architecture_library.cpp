@@ -40,7 +40,9 @@ TEST(GGUFArchitectureLibrary, ExternalModuleMatchesDirectRegistrationAcrossToken
     ov::frontend::gguf::FrontEnd direct;
     direct.add_extension(
         std::make_shared<ov::frontend::gguf::ArchitectureExtension>(example::projector_architecture()));
-    auto from_definition = direct.convert(direct.load(path.string()));
+    ASSERT_TRUE(direct.supported(path.string(), ov::frontend::gguf::LoadOptions{true}, false));
+    ASSERT_TRUE(direct.load(path.string(), ov::frontend::gguf::LoadOptions{true}, false));
+    auto from_definition = direct.convert(direct.load(path.string(), ov::frontend::gguf::LoadOptions{}, false));
     for (size_t tokens : {1u, 3u, 7u}) {
         ov::Tensor data(ov::element::f32, {1, 1, tokens, 2});
         std::iota(data.data<float>(), data.data<float>() + data.get_size(), 1.0f);
@@ -74,6 +76,7 @@ TEST(GGUFArchitectureLibrary, ProjectorAdapterRetainsItsLibraryUntilExecutionCom
     writer.kv_str("clip.vision.projector_type", "example-adapter");
     writer.tensor("projection.weight", {2, 3}, {1, 2, 3, 4, 5, 6});
     ASSERT_TRUE(writer.write(path.string()));
+    std::shared_ptr<ov::frontend::gguf::ModelAdapter> holder;
     std::shared_ptr<ov::Model> model;
     {
         ov::frontend::gguf::FrontEnd frontend;
@@ -81,7 +84,7 @@ TEST(GGUFArchitectureLibrary, ProjectorAdapterRetainsItsLibraryUntilExecutionCom
         static_cast<ov::frontend::FrontEnd&>(frontend).add_extension(library.string());
         model = frontend.convert(frontend.load(path.string()));
     }
-    auto holder = ov::frontend::gguf::get_model_adapter(model->get_results().front());
+    holder = ov::frontend::gguf::get_model_adapter(model->get_results().front());
     ASSERT_NE(holder, nullptr);
     ASSERT_FALSE(holder->lifetime.empty());
     std::weak_ptr<ov::Extension> owner = holder->lifetime.front();
@@ -133,4 +136,38 @@ TEST(GGUFArchitectureLibrary, ProjectorAdapterRetainsItsLibraryUntilExecutionCom
     EXPECT_TRUE(library.expired());
     EXPECT_TRUE(weak.expired());
     weak.reset();
+}
+
+TEST(GGUFArchitectureLibrary, RecommendedSamplingIsExposedAsGenerationConfig) {
+    const auto path =
+        std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_sampling.gguf");
+    struct RemoveFile {
+        std::filesystem::path path;
+        ~RemoveFile() {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+        }
+    } cleanup{path};
+    ov_gguf_test::GgufWriter writer;
+    writer.kv_str("general.architecture", "example-projector");
+    writer.kv_i32("general.sampling.top_k", 1000000);
+    writer.kv_f32("general.sampling.top_p", 0.95f);
+    writer.kv_f32("general.sampling.temp", 0.6f);
+    writer.kv_f32("general.sampling.penalty_repeat", 1.1f);
+    writer.tensor("projection.weight", {2, 3}, {1, 2, 3, 4, 5, 6});
+    ASSERT_TRUE(writer.write(path.string()));
+
+    ov::frontend::gguf::FrontEnd frontend;
+    frontend.add_extension(
+        std::make_shared<ov::frontend::gguf::ArchitectureExtension>(example::projector_architecture()));
+    const auto model = frontend.convert(frontend.load(path.string()));
+    const auto config = model->get_rt_info<ov::AnyMap>("generation_config");
+    const std::map<std::string, std::string> expected{{"do_sample", "true"},
+                                                      {"top_k", "1000000"},
+                                                      {"top_p", "0.95"},
+                                                      {"temperature", "0.6"},
+                                                      {"repetition_penalty", "1.1"}};
+    ASSERT_EQ(config.size(), expected.size());
+    for (const auto& [name, value] : expected)
+        EXPECT_EQ(config.at(name).as<std::string>(), value) << name;
 }
