@@ -104,6 +104,12 @@ TEST_P(GGUFRepackMode, PreservesSharedRawAndIsIdempotent) {
         repack.run_passes(graph);
         auto packed = ov::as_type_ptr<ov::op::v0::Constant>(fc->get_input_node_shared_ptr(1));
         ASSERT_NE(packed, nullptr);
+        if (type == ov::element::gguf_q4_0 || type == ov::element::gguf_q4_1) {
+            EXPECT_EQ(packed, raw);
+            EXPECT_EQ(second_fc->get_input_node_shared_ptr(1), raw);
+            EXPECT_EQ(std::memcmp(raw->get_data_ptr(), payload.data(), payload.size()), 0);
+            continue;
+        }
         EXPECT_NE(packed, raw);
         EXPECT_EQ(packed->get_element_type(), type);
         EXPECT_EQ(packed->get_shape(), shape);

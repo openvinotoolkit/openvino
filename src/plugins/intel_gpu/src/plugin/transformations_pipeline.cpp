@@ -1924,7 +1924,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
-            const bool use_segmented_gguf_weights = runtime == cldnn::runtime_types::ocl && gguf_weight_shuffle_enabled();
+            const bool use_segmented_gguf_weights = runtime == cldnn::runtime_types::ocl;
 #ifdef _WIN32
             // CVS-200876
             const bool evict_folded_weights = false;

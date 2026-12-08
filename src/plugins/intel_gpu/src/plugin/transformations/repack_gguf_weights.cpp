@@ -4,7 +4,6 @@
 
 #include "repack_gguf_weights.hpp"
 
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -18,15 +17,6 @@
 #include "openvino/util/pp.hpp"
 
 namespace ov::intel_gpu {
-
-// Weight-shuffle gate: opt-out via OV_GPU_GGUF_SHUFFLE=0. Default ON. Mirrored by FCGGUFOptImpl so the
-// transform and the impl agree which Q4_K/Q5_K/Q6_K nodes are shuffled.
-bool gguf_weight_shuffle_enabled() {
-    if (const char* env = std::getenv("OV_GPU_GGUF_SHUFFLE")) {
-        return std::atol(env) != 0;
-    }
-    return true;
-}
 
 namespace {
 
@@ -229,9 +219,6 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
             return false;
         }
 
-        if (!gguf_weight_shuffle_enabled()) {
-            return false;
-        }
         // Weight is input(1). Shuffle Q4_K, Q5_K, Q6_K (256-element blocks) and Q8_0
         // (eight 32-element blocks per super-block).
         const auto w_out = fc->input_value(1);

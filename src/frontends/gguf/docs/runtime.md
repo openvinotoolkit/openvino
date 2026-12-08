@@ -305,11 +305,11 @@ default-zero-point schedules,
 other devices/versions, LLMPipeline or general internal-op IR support. The current architecture
 accuracy test does not replay complete-checkpoint IR.
 
-GPU GGUF implementations serialize their execution-selection state with the compiled kernels:
-OCL shuffle flags, prefill threshold and F16/DQ selection.
-Import restores these values rather than using the import process's environment defaults;
-temporary transcode and activation scratch buffers remain lazily allocated. This fixes missing
-derived state also missing in the fixed source, without changing kernels or default routing.
+For newly compiled GPU GGUF models, eligible OCL weights are shuffled and the oneDNN prefill
+fallback uses FP16 weight transcode without activation DQ. GPU GGUF implementations serialize
+their execution-selection state with the compiled kernels, including OCL shuffle flags, prefill
+threshold and F16/DQ selection. Import restores the saved state; temporary transcode and
+activation scratch buffers remain lazily allocated.
 No compatibility with blobs exported before this state was serialized is asserted.
 
 File regressions export and import eleven raw FC formats through a fresh Core after external IR

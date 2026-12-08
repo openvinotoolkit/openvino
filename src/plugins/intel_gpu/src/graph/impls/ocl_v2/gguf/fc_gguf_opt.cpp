@@ -205,42 +205,8 @@ bool gguf_is_small_shuffle_format(element::Type_t t) {
     return t == element::Type_t::gguf_q8_0;
 }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-// Opt-in f16 prefill (OV_GPU_GGUF_PREFILL_F16=1, default on). When on, the prefill transcode kernel
-// fully dequantises the GGUF weight into an f16 scratchpad and the direct dnnl::matmul runs as a plain
-// f16 x f16 GEMM (no WOQ scales) instead of the default i4/i8 weight-only-quantised path. This trades
-// ~2-4x more weight bandwidth for reference-precision compute; useful for numeric comparison against
-// the i8/i4 WOQ path. The transcode generator reads this directly and the
-// impl mirrors it into m_prefill_f16 so both sides agree.
-bool gguf_prefill_f16_enabled() {
-    if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_F16")) {
-        return std::atol(env) != 0;
-    }
-    return true;  // ON by default
-}
-
-// DQ-activation W4A8 prefill (default: ON). The transcode kernel produces i4/i8 weight + scale
-// (already), and now a new fc_gguf_act_dq kernel quantises the FP16 activation to INT8 + per-token
-// f16 scale before the dnnl::matmul. Together this gives W4A8 DP4A on Xe hardware, matching the
-// NNCF FP16-4BIT path. Set OV_GPU_GGUF_PREFILL_DQ_ACT=0 to fall back to WOQ-only (f16 activation).
-bool gguf_prefill_dq_act_enabled() {
-    if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_DQ_ACT")) {
-        return std::atol(env) != 0;
-    }
-    return true;  // ON by default
-}
-
-bool gguf_prefill_dq_act_asymmetric() {
-    if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC"))
-        return std::atol(env) != 0;
-    return false;
-}
-
-void validate_gguf_act_dq_config(size_t K, size_t group, bool asymmetric) {
+void validate_gguf_act_dq_config(size_t K, size_t group) {
     OPENVINO_ASSERT(group >= 32 && group <= K && K % group == 0, "[GPU] GGUF activation DQ requires group size >= 32 dividing K.");
-    // Asymmetric activation DQ is now supported per-group (group=32/64/128) as well as
-    // per-token (group=K): the fc_gguf_act_dq kernel emits one f16 scale + u8 ZP per
-    // [token, group] and the matmul binds them as grouped DNNL_ARG_SRC scales/zero-points.
-    (void)asymmetric;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -494,11 +460,6 @@ protected:
         const bool small_shuffle = shuffled && gguf_is_small_shuffle_format(in1.data_type);
         const int block_elem = small_shuffle ? 256 : static_cast<int>(wt.block_elem_count());
         const int block_bytes = small_shuffle ? static_cast<int>(wt.block_byte_size() * 8) : static_cast<int>(wt.block_byte_size());
-        // TRANSCODE_TO_F16 only when OV_GPU_GGUF_PREFILL_F16=1 (debug/comparison opt-in).
-        // K-block shuffles no longer force f16: they produce u4 (Q4_K) or s8 (Q5_K/Q6_K) via requant.
-        const bool to_f16 = gguf_prefill_f16_enabled();
-        // requant_group=128 matches NNCF FP16-4BIT (4× fewer scale/ZP loads in the matmul vs group=32).
-        // block_elem=256 (shuffled or K-block) allows group=128; block_elem=32 stays at 32.
         const int requant_group = gguf_requant_group(block_elem);
         jit.add({
             make_jit_constant("K_SIZE", static_cast<int>(K)),
@@ -510,7 +471,7 @@ protected:
             make_jit_constant("QMAX", tgt.qmax),                                // 15 (u4 asymmetric) or 127 (s8 symmetric)
             make_jit_constant("TRANSCODE_ASYMMETRIC", tgt.asymmetric ? 1 : 0),  // 0 -> s8 symmetric path
             make_jit_constant("GGUF_SHUFFLE", shuffled ? 1 : 0),
-            make_jit_constant("TRANSCODE_TO_F16", to_f16 ? 1 : 0),
+            make_jit_constant("TRANSCODE_TO_F16", 1),
             make_jit_constant(gguf_type_jit_flag(in1.data_type), 1),
         });
         return jit;
@@ -542,14 +503,13 @@ public:
 protected:
     [[nodiscard]] std::string get_entry_point(const RuntimeParams& params) const override {
         const size_t K = params.input_layouts[1].get_shape()[1];
-        // group size + sym/asym change the JIT body, so they must be part of the cache key.
-        return get_kernel_name() + "_K" + std::to_string(K) + "_G" + std::to_string(K) + (gguf_prefill_dq_act_asymmetric() ? "_asym" : "_sym");
+        return get_kernel_name() + "_K" + std::to_string(K) + "_G" + std::to_string(K) + "_sym";
     }
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_base_jit_constants(params);
         const size_t K = params.input_layouts[1].get_shape()[1];
-        validate_gguf_act_dq_config(K, K, gguf_prefill_dq_act_asymmetric());
+        validate_gguf_act_dq_config(K, K);
         jit.add({
             make_jit_constant("K_SIZE", static_cast<int>(K)),
             make_jit_constant("ACT_DQ_WG_SIZE", GGUF_ACT_DQ_WG_SIZE),
@@ -557,7 +517,7 @@ protected:
             make_jit_constant("ACT_DQ_MIN_VAL", 0.003f),
             make_jit_constant("ACT_DQ_GROUP_SIZE", static_cast<int>(K)),
             make_jit_constant("ACT_DQ_NUM_GROUPS", 1),
-            make_jit_constant("ACT_DQ_ASYMMETRIC", gguf_prefill_dq_act_asymmetric() ? 1 : 0),
+            make_jit_constant("ACT_DQ_ASYMMETRIC", 0),
         });
         return jit;
     }
@@ -773,7 +733,7 @@ private:
 // -------------------------------------------------------------------------------------------------
 std::string gguf_gemm_common_blocker(const RuntimeParams& params, bool shuffled_family, size_t align) {
     if (!shuffled_family) {
-        return "weight is not an eligible shuffled Q4_K/Q5_K/Q6_K/Q8_0 tensor (OV_GPU_GGUF_SHUFFLE=0, N%16 / K%256 misaligned, or no GEMM kernel for the "
+        return "weight is not an eligible shuffled Q4_K/Q5_K/Q6_K/Q8_0 tensor (N%16 / K%256 misaligned, or no GEMM kernel for the "
                "format)";
     }
     const auto& dev = params.get_device_info();
@@ -846,7 +806,7 @@ public:
     // Per-token activation DQ stage (prefill W4A8 path): FP16 -> INT8 + scale.
     Stage::Ptr act_dq_stage = make_stage<FCGGUFActDQGenerator>();
 #endif
-    // Q4_K / Q6_K weight-shuffle decode path (OV_GPU_GGUF_SHUFFLE=1): coalesced sub-group-block-read
+    // Q4_K / Q6_K weight-shuffle decode path: coalesced sub-group-block-read
     // GEMV over the SG-shuffled weight that RepackGGUFWeightsShuffle produced at compile_model. One
     // stage per format (each owns its own kernel entry point).
     Stage::Ptr q4k_sg_stage = make_stage<FCGGUFQ4kSgGenerator>();
@@ -867,7 +827,7 @@ public:
     size_t m_prefill_threshold = 1;
     size_t m_small_m_threshold = 64;
 
-    // Q4_K / Q5_K / Q6_K weight-shuffle decode path (OV_GPU_GGUF_SHUFFLE=1): the weight was reordered into
+    // Q4_K / Q5_K / Q6_K weight-shuffle decode path: the weight was reordered into
     // the SG-transposed plane-separated layout at compile_model (RepackGGUFWeightsShuffle replaced the
     // Constant), so the sub-group-block-read GEMV reads it fully coalesced. m_q4k_shuffle / m_q5k_shuffle /
     // m_q6k_shuffle record whether this node took the path. When set, decode uses the SG GEMV and prefill
@@ -881,13 +841,12 @@ public:
     bool m_q4_1_shuffle = false;
     bool m_q8_0_shuffle = false;
 
-    // Opt-in f16 prefill (OV_GPU_GGUF_PREFILL_F16=1, default on): the prefill transcode fully
-    // dequantises the GGUF weight to an f16 scratchpad and the direct dnnl::matmul runs as a plain
-    // f16 x f16 GEMM (no WOQ scales) instead of the i4/i8 weight-only-quantised path. Mirrors
-    // gguf_prefill_f16_enabled() so the impl and the transcode generator agree.
+    // New compilations use FP16 transcode. Import restores the mode of the saved kernels.
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    bool m_prefill_f16 = true;
+#else
     bool m_prefill_f16 = false;
-    // DQ-activation W4A8 prefill: per-token INT8 activation quantisation + W4A8 DP4A dnnl::matmul.
-    // Enabled by default (OV_GPU_GGUF_PREFILL_DQ_ACT=1); overridden to false when m_prefill_f16=true.
+#endif
     bool m_use_dq_act = false;
     size_t m_act_dq_group = 1;
     bool m_act_dq_asymmetric = false;
@@ -910,12 +869,7 @@ public:
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[1], kOclGemmFormatDefines[1], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[2], kOclGemmFormatDefines[2], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], true)};
-    FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
-        m_prefill_f16 = gguf_prefill_f16_enabled();
-        m_use_dq_act = !m_prefill_f16 && gguf_prefill_dq_act_enabled();
-#endif
-    }
+    FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     FCGGUFOptImpl(const program_node& node, const RuntimeParams& params) : FCGGUFOptImpl() {
         add_stage(gguf_stage, params);
         const auto wet = params.input_layouts[1].data_type;
@@ -926,7 +880,6 @@ public:
         const auto& weight_shape = params.input_layouts[1].get_shape();
         const auto weight_type = static_cast<element::Type_t>(wet);
         m_act_dq_group = weight_shape[1];
-        m_act_dq_asymmetric = gguf_prefill_dq_act_asymmetric();
         const int block_elem = shuffle_applicable && gguf_is_small_shuffle_format(weight_type)
                                    ? 256 : static_cast<int>(element::Type(weight_type).block_elem_count());
         m_requant_group = gguf_requant_group(block_elem);
@@ -1283,7 +1236,7 @@ private:
         const int grouped = (1 << 0) | (1 << 1);  // grouped scale mask for 2-D tensors
 
         if (use_f16) {
-            // f16 prefill (OV_GPU_GGUF_PREFILL_F16=1 or K-block shuffle): the transcode kernel fully
+            // f16 prefill: the transcode kernel fully
             // dequantised the GGUF weight into an f16 scratchpad, so this is a plain f16 x f16 GEMM with
             // NO WOQ scales. Fixed weight layout [K, N] as `ba` -> physical [N, K] (matches the transcode
             // kernel's f16 write).
@@ -1392,11 +1345,7 @@ private:
             m_transcode_arena = get_transcode_arena(&engine);
         }
         const auto tgt = transcode_target(et, static_cast<size_t>(N));
-        // K-block shuffles (Q4_K/Q5_K/Q6_K) no longer force the f16 path: they now go through the
-        // requant path (u4 asymmetric for Q4_K, s8 symmetric for Q5_K/Q6_K), using the shuffle-aware
-        // transcode decoder (GGUF_SHUFFLE=1) for coalesced reads. Only the explicit flag forces f16.
         const bool use_f16 = m_prefill_f16;
-        // requant_group=128 when block_elem=256: matches NNCF group=128, 4x fewer scale/ZP ops in GEMM.
         const int requant_group = m_requant_group;
         const auto w_dt = use_f16           ? data_types::f16
                           : !tgt.asymmetric ? data_types::i8  // s8 symmetric (Q5_K/Q6_K/Q8_0/IQ2*)
@@ -1480,7 +1429,7 @@ private:
                     params.get_input_layout(0).data_type == data_types::f16;
         const bool act_asym = m_act_dq_asymmetric;
         const size_t act_group = m_act_dq_group;
-        validate_gguf_act_dq_config(static_cast<size_t>(K), act_group, act_asym);
+        validate_gguf_act_dq_config(static_cast<size_t>(K), act_group);
         const size_t act_groups = static_cast<size_t>(K) / act_group;
 
         // Optionally grow and fill activation scratch (INT8/UINT8 [M, K] + scale/ZP [M, groups]).

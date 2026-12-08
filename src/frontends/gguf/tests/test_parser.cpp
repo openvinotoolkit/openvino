@@ -4,7 +4,6 @@
 
 #include <array>
 #include <cmath>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -51,42 +50,6 @@
 using namespace ov_gguf_test;
 
 namespace {
-
-#if defined(GGUF_GPU_NATIVE_TESTS) || defined(GGUF_GPU_RAW_OCL_TESTS)
-class GgufScopedEnvironment {
-public:
-    GgufScopedEnvironment(const char* name, const char* value) : name(name) {
-        if (const char* previous = std::getenv(name)) {
-            had_previous = true;
-            previous_value = previous;
-        }
-        set(value);
-    }
-
-    ~GgufScopedEnvironment() {
-        set(had_previous ? previous_value.c_str() : nullptr);
-    }
-
-    GgufScopedEnvironment(const GgufScopedEnvironment&) = delete;
-    GgufScopedEnvironment& operator=(const GgufScopedEnvironment&) = delete;
-
-private:
-    void set(const char* value) {
-#ifdef _WIN32
-        _putenv_s(name, value ? value : "");
-#else
-        if (value)
-            ::setenv(name, value, 1);
-        else
-            ::unsetenv(name);
-#endif
-    }
-
-    const char* name;
-    std::string previous_value;
-    bool had_previous = false;
-};
-#endif
 
 struct GgufRawFormat {
     const char* name;
@@ -684,7 +647,7 @@ TEST_F(GGUFParser, GatedDeltaNetPublicIrRoundTripWithoutExtension) {
     }
 }
 
-TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
+TEST_F(GGUFParser, UnalignedQ5KPrefillPreservesInputPrecision) {
 #ifndef GGUF_GPU_NATIVE_TESTS
     GTEST_SKIP() << "Requires the OCL GPU plugin with oneDNN support";
 #else
@@ -695,13 +658,9 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
         })) {
         GTEST_SKIP() << "GPU device unavailable";
     }
-    GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
-    GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
-    GgufScopedEnvironment dq("OV_GPU_GGUF_PREFILL_DQ_ACT", "1");
-    GgufScopedEnvironment asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", "0");
     constexpr size_t rows = 33;
     constexpr size_t columns = 512;
-    constexpr size_t channels = 64;
+    constexpr size_t channels = 65;
     std::array<uint8_t, 176> block{};
     const ov::float16 scale(0.03125f);
     std::memcpy(block.data(), &scale, sizeof(scale));
@@ -737,33 +696,24 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
             ASSERT_NEAR(actual, 0.5f, 0.001f) << index;
         }
         if (precision == ov::element::f16) {
-            for (const bool compile_asymmetric : {true, false}) {
-                SCOPED_TRACE(compile_asymmetric);
-                GgufScopedEnvironment compile_asym("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC",
-                                                  compile_asymmetric ? "1" : "0");
-                auto cached = core.compile_model(model, "GPU", ov::hint::inference_precision(precision),
-                                                 ov::num_streams(1));
-                std::stringstream blob;
-                cached.export_model(blob);
-                GgufScopedEnvironment import_asym("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC",
-                                                 compile_asymmetric ? "0" : "1");
-                ov::Core import_core;
-                auto imported = import_core.import_model(blob, "GPU", ov::hint::inference_precision(precision),
-                                                          ov::num_streams(1));
-                for (auto* compiled_model : {&cached, &imported}) {
-                    auto restored_request = compiled_model->create_infer_request();
-                    for (size_t index = 0; index < input.get_size(); ++index)
-                        input.data<ov::float16>()[index] = ov::float16(index % 2 == 0 ? 0.f : 0.125f);
-                    restored_request.set_input_tensor(input);
-                    restored_request.infer();
-                    const auto restored_output = restored_request.get_output_tensor();
-                    ASSERT_EQ(restored_output.get_size(), rows * channels);
-                    for (size_t index = 0; index < restored_output.get_size(); ++index) {
-                        const float actual = restored_output.get_element_type() == ov::element::f32
-                            ? restored_output.data<const float>()[index]
-                            : static_cast<float>(restored_output.data<const ov::float16>()[index]);
-                        ASSERT_NEAR(actual, 1.f, 0.001f) << index;
-                    }
+            std::stringstream blob;
+            compiled.export_model(blob);
+            ov::Core import_core;
+            auto imported = import_core.import_model(blob, "GPU", ov::hint::inference_precision(precision),
+                                                     ov::num_streams(1));
+            for (auto* compiled_model : {&compiled, &imported}) {
+                auto restored_request = compiled_model->create_infer_request();
+                for (size_t index = 0; index < input.get_size(); ++index)
+                    input.data<ov::float16>()[index] = ov::float16(index % 2 == 0 ? 0.f : 0.125f);
+                restored_request.set_input_tensor(input);
+                restored_request.infer();
+                const auto restored_output = restored_request.get_output_tensor();
+                ASSERT_EQ(restored_output.get_size(), rows * channels);
+                for (size_t index = 0; index < restored_output.get_size(); ++index) {
+                    const float actual = restored_output.get_element_type() == ov::element::f32
+                        ? restored_output.data<const float>()[index]
+                        : static_cast<float>(restored_output.data<const ov::float16>()[index]);
+                    ASSERT_NEAR(actual, 1.f, 0.001f) << index;
                 }
             }
         }
@@ -782,9 +732,6 @@ TEST_F(GGUFParser, FileQ40FallbackPreservesSingleSignGroups) {
         })) {
         GTEST_SKIP() << "GPU device unavailable";
     }
-    GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
-    GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
-    GgufScopedEnvironment asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", "0");
     constexpr size_t rows = 33;
     constexpr size_t columns = 512;
     constexpr size_t channels = 64;
@@ -806,32 +753,26 @@ TEST_F(GGUFParser, FileQ40FallbackPreservesSingleSignGroups) {
     auto product = std::make_shared<ov::op::v0::MatMul>(input_node, converted, false, true);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input_node});
     model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
-    for (const char* dq_value : {"0", "1"}) {
-        SCOPED_TRACE(dq_value);
-        GgufScopedEnvironment dq("OV_GPU_GGUF_PREFILL_DQ_ACT", dq_value);
-        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16),
-                                           ov::num_streams(1));
-        auto request = compiled.create_infer_request();
-        ov::Tensor input(ov::element::f16, {1, 1, rows, columns});
-        std::fill_n(input.data<ov::float16>(), input.get_size(), scale);
-        request.set_input_tensor(input);
-        request.infer();
-        const auto output = request.get_output_tensor();
-        ASSERT_TRUE(output.get_element_type() == ov::element::f16 ||
-                output.get_element_type() == ov::element::f32);
-        ASSERT_EQ(output.get_size(), rows * channels);
-        std::array<float, 6> max_errors{};
-        for (size_t index = 0; index < output.get_size(); ++index) {
-            const auto pattern = (index % channels) % codes.size();
-            const float actual = output.get_element_type() == ov::element::f32
-                         ? output.data<const float>()[index]
-                         : static_cast<float>(output.data<const ov::float16>()[index]);
-            ASSERT_TRUE(std::isfinite(actual)) << index;
-            max_errors[pattern] = std::max(max_errors[pattern], std::abs(actual - expected[pattern]));
-        }
-        for (size_t pattern = 0; pattern < codes.size(); ++pattern)
-            EXPECT_LE(max_errors[pattern], 0.001f) << "pattern=" << pattern;
+    auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16), ov::num_streams(1));
+    auto request = compiled.create_infer_request();
+    ov::Tensor input(ov::element::f16, {1, 1, rows, columns});
+    std::fill_n(input.data<ov::float16>(), input.get_size(), scale);
+    request.set_input_tensor(input);
+    request.infer();
+    const auto output = request.get_output_tensor();
+    ASSERT_TRUE(output.get_element_type() == ov::element::f16 || output.get_element_type() == ov::element::f32);
+    ASSERT_EQ(output.get_size(), rows * channels);
+    std::array<float, 6> max_errors{};
+    for (size_t index = 0; index < output.get_size(); ++index) {
+        const auto pattern = (index % channels) % codes.size();
+        const float actual = output.get_element_type() == ov::element::f32
+                                 ? output.data<const float>()[index]
+                                 : static_cast<float>(output.data<const ov::float16>()[index]);
+        ASSERT_TRUE(std::isfinite(actual)) << index;
+        max_errors[pattern] = std::max(max_errors[pattern], std::abs(actual - expected[pattern]));
     }
+    for (size_t pattern = 0; pattern < codes.size(); ++pattern)
+        EXPECT_LE(max_errors[pattern], 0.001f) << "pattern=" << pattern;
 #endif
 }
 
@@ -846,7 +787,6 @@ TEST_F(GGUFParser, FileQ40FallbackSwishPreservesBeta) {
         })) {
         GTEST_SKIP() << "GPU device unavailable";
     }
-    GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "1");
     constexpr size_t rows = 33;
     constexpr size_t columns = 512;
     constexpr size_t channels = 64;
@@ -1511,7 +1451,7 @@ TEST_F(GGUFQ8Projection, SharedModelCompilesInEitherDeviceOrder) {
 }
 
 #if defined(GGUF_GPU_NATIVE_TESTS) || defined(GGUF_GPU_RAW_OCL_TESTS)
-enum class DenseLayout { Raw, Shuffled, RawUnaligned, ShuffledGemmUnaligned };
+enum class DenseLayout { Shuffled, RawUnaligned, ShuffledGemmUnaligned };
 
 struct DenseDispatchCase {
     GgufTensorType type;
@@ -1531,9 +1471,6 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
     const std::string kernel_suffix = test_case.kernel_suffix;
     const bool shuffled = layout_case == DenseLayout::Shuffled || layout_case == DenseLayout::ShuffledGemmUnaligned;
     const bool gemm_aligned = layout_case == DenseLayout::Shuffled;
-    GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", layout_case == DenseLayout::Raw ? "0" : "1");
-    GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "1");
-    GgufScopedEnvironment prefill_dq("OV_GPU_GGUF_PREFILL_DQ_ACT", "0");
     ov::Core core;
     const auto devices = core.get_available_devices();
     if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
@@ -1560,14 +1497,11 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
     const auto weights = ov::as_type_ptr<ov::op::internal::GGUFFileWeight>(fc->get_input_node_shared_ptr(1));
     ASSERT_TRUE(weights);
     ASSERT_EQ(weights->packed_bytes()->get_byte_size(), payload.size());
-    const auto restored = layout_case == DenseLayout::Raw ? ov_gguf_test::reload_ir_model(model) : nullptr;
+    const auto restored = layout_case == DenseLayout::RawUnaligned ? ov_gguf_test::reload_ir_model(model) : nullptr;
     auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32), ov::enable_profiling(true));
     std::stringstream blob;
     compiled.export_model(blob);
-    auto imported = [&] {
-        GgufScopedEnvironment opposite_shuffle("OV_GPU_GGUF_SHUFFLE", layout_case == DenseLayout::Raw ? "1" : "0");
-        return core.import_model(blob, "GPU", ov::hint::inference_precision(ov::element::f32), ov::enable_profiling(true));
-    }();
+    auto imported = core.import_model(blob, "GPU", ov::hint::inference_precision(ov::element::f32), ov::enable_profiling(true));
     const auto executed_kernels = [&](const ov::CompiledModel& gpu_model) {
         std::vector<std::string> executed;
         for (const auto& op : gpu_model.get_runtime_model()->get_ordered_ops()) {
@@ -1652,20 +1586,15 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
 INSTANTIATE_TEST_SUITE_P(
     OclLayouts,
     GGUFDenseDispatch,
-    testing::Values(DenseDispatchCase{GGUF_TYPE_Q4_K, "q4_k", "q4k", 144, DenseLayout::Raw},
-                    DenseDispatchCase{GGUF_TYPE_Q4_K, "q4_k", "q4k", 144, DenseLayout::Shuffled},
+    testing::Values(DenseDispatchCase{GGUF_TYPE_Q4_K, "q4_k", "q4k", 144, DenseLayout::Shuffled},
                     DenseDispatchCase{GGUF_TYPE_Q4_K, "q4_k", "q4k", 144, DenseLayout::RawUnaligned},
                     DenseDispatchCase{GGUF_TYPE_Q4_K, "q4_k", "q4k", 144, DenseLayout::ShuffledGemmUnaligned},
-                    DenseDispatchCase{GGUF_TYPE_Q5_K, "q5_k", "q5k", 176, DenseLayout::Raw},
                     DenseDispatchCase{GGUF_TYPE_Q5_K, "q5_k", "q5k", 176, DenseLayout::Shuffled},
-                    DenseDispatchCase{GGUF_TYPE_Q6_K, "q6_k", "q6k", 210, DenseLayout::Raw},
                     DenseDispatchCase{GGUF_TYPE_Q6_K, "q6_k", "q6k", 210, DenseLayout::Shuffled},
-                    DenseDispatchCase{GGUF_TYPE_Q8_0, "q8_0", "q8_0", 272, DenseLayout::Raw},
                     DenseDispatchCase{GGUF_TYPE_Q8_0, "q8_0", "q8_0", 272, DenseLayout::Shuffled}),
     [](const testing::TestParamInfo<DenseDispatchCase>& info) {
         const auto layout = info.param.layout;
-        const char* name = layout == DenseLayout::Raw                 ? "Raw"
-                           : layout == DenseLayout::Shuffled          ? "Shuffled"
+        const char* name = layout == DenseLayout::Shuffled            ? "Shuffled"
                            : layout == DenseLayout::RawUnaligned      ? "RawUnaligned"
                                                                       : "ShuffledGemmUnaligned";
         return std::string(info.param.fixture) + "_" + name;

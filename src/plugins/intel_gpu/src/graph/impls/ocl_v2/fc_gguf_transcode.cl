@@ -434,7 +434,7 @@ KERNEL(fc_gguf_transcode)(
 
     const uint row_base = (uint)n * (uint)K_SIZE;
 #if TRANSCODE_TO_F16
-    // f16 prefill (OV_GPU_GGUF_PREFILL_F16=1): write the decoded block straight to the f16 weight
+    // f16 prefill: write the decoded block straight to the f16 weight
     // scratchpad. No per-group requant, no scale, no zero-point. Weight md [K,N] `ba` -> physical
     // [N,K] f16: element (n,k) at n*K + k. SC and ZP are left untouched.
     __global half* wq_f16 = (__global half*)WQ;
