@@ -17,6 +17,7 @@
 #include "openvino/op/floor_mod.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
@@ -121,22 +122,24 @@ ov::OutputVector tensor_scatter(const ov::frontend::onnx::Node& node) {
             }
         }
 
-        // Fast path: when every batch sample shares the same write offset (no `write_indices`, or a
-        // single-sample batch), the update is a plain v3::ScatterUpdate along `axis` with a 1D index
-        // vector. This is applied directly on `past_cache` (no Transpose) so that plugins can match
-        // the KV-cache pattern (GPU StatelessKV fusion, NPU scatter_update DMA).
-        const bool has_write_indices = common::is_input_valid(inputs, 2);
-        const bool single_batch = past_rank.is_static() && past_cache.get_partial_shape()[0].is_static() &&
-                                  past_cache.get_partial_shape()[0].get_length() == 1;
-        // Zero-size tensors are a no-op that plugins do not handle in ScatterUpdate; keep them on the
-        // ScatterNDUpdate path below.
+        // A zero-size cache or update has nothing to write, so the result is `past_cache` unchanged.
         const auto has_empty_dim = [](const ov::Output<ov::Node>& t) {
             const auto ps = t.get_partial_shape();
             return ps.rank().is_static() && std::any_of(ps.begin(), ps.end(), [](const ov::Dimension& d) {
                        return d.is_static() && d.get_length() == 0;
                    });
         };
-        if ((!has_write_indices || single_batch) && !has_empty_dim(past_cache) && !has_empty_dim(update)) {
+        if (has_empty_dim(past_cache) || has_empty_dim(update)) {
+            return {past_cache};
+        }
+
+        // Fast path: when every batch sample shares the same write offset (no `write_indices`, or a
+        // single-sample batch), the update is a plain v3::ScatterUpdate along `axis` with a 1D index
+        // vector. This is applied directly on `past_cache` (no Transpose).
+        const bool has_write_indices = common::is_input_valid(inputs, 2);
+        const bool single_batch = past_rank.is_static() && past_cache.get_partial_shape()[0].is_static() &&
+                                  past_cache.get_partial_shape()[0].get_length() == 1;
+        if (!has_write_indices || single_batch) {
             const auto axis_const = v0::Constant::create(i64, ov::Shape{1}, {axis});
             const auto axis_scalar = v0::Constant::create(i64, ov::Shape{}, {axis});
             const auto seq_len = std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(update, i64),
@@ -159,7 +162,28 @@ ov::OutputVector tensor_scatter(const ov::frontend::onnx::Node& node) {
                     const auto wraps = std::make_shared<v1::GreaterEqual>(sum, safe_len);
                     positions = std::make_shared<v1::Select>(wraps, std::make_shared<v1::Subtract>(sum, safe_len), sum);
                 } else {
-                    const auto offset = std::make_shared<v8::Gather>(write_indices, zero, zero);  // scalar
+                    ov::Output<ov::Node> offset = std::make_shared<v8::Gather>(write_indices, zero, zero);  // scalar
+                    // A negative offset indexes from the end of the cache (as in the ONNX reference). It is
+                    // normalized on the scalar offset, before the Add, so the ScatterUpdate index stays a plain
+                    // Add(Range, offset). A constant non-negative `write_indices` needs no normalization at all.
+                    const auto write_indices_const = ov::as_type_ptr<v0::Constant>(inputs[2].get_node_shared_ptr());
+                    bool needs_normalization = true;
+                    if (write_indices_const) {
+                        const auto values = write_indices_const->cast_vector<int64_t>();
+                        needs_normalization = std::any_of(values.begin(), values.end(), [](int64_t v) {
+                            return v < 0;
+                        });
+                    }
+                    if (needs_normalization) {
+                        const auto max_len =
+                            std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(past_cache, i64),
+                                                         axis_scalar,
+                                                         zero);
+                        const auto is_negative = std::make_shared<v1::Less>(offset, zero);
+                        offset = std::make_shared<v1::Select>(is_negative,
+                                                              std::make_shared<v1::Add>(offset, max_len),
+                                                              offset);
+                    }
                     positions = std::make_shared<v1::Add>(positions, offset);
                 }
             }

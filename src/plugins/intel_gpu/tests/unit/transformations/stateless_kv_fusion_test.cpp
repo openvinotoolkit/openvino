@@ -26,11 +26,13 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sink.hpp"
 #include "openvino/op/slice.hpp"
@@ -220,6 +222,42 @@ TEST_F(TransformationTestsF, StatelessKVFusion_Update) {
 
         const auto [real_seqlen, position_ids] = make_static_posids(seqlens_k, current_seqlen);
         const auto [sdpa, present_key, present_value] = build_stateless_kv_sdpa(query, past_key, past_value, key, value, real_seqlen, position_ids, 2, true);
+        return ov::OutputVector{sdpa, present_key, present_value};
+    });
+}
+
+// Full static ScatterUpdate whose offset is normalized for negative values (ONNX TensorScatter with runtime
+// write_indices: offset = Select(offset < 0, offset + max_len, offset)). The index stays Add(Range, offset), so the
+// fusion must still apply.
+TEST_F(TransformationTestsF, StatelessKVFusion_Update_NormalizedNegativeOffset) {
+    static constexpr int64_t current_seqlen = 2;
+    static constexpr int64_t max_len = 8;
+    auto make_normalized_offset_and_position_ids = [](const ov::Output<ov::Node>& seqlens_k) {
+        const auto present_seqlen = make_sequence_lengths(seqlens_k).second;
+        auto neg_cur = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-current_seqlen});
+        ov::Output<ov::Node> offset = std::make_shared<ov::op::v1::Add>(present_seqlen, neg_cur);
+        auto zero = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+        auto len = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {max_len});
+        auto is_negative = std::make_shared<ov::op::v1::Less>(offset, zero);
+        offset = std::make_shared<ov::op::v1::Select>(is_negative, std::make_shared<ov::op::v1::Add>(offset, len), offset);
+        std::vector<int64_t> position_values(current_seqlen);
+        std::iota(position_values.begin(), position_values.end(), 0);
+        auto position_base = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{current_seqlen}, position_values);
+        return std::make_pair(offset, ov::Output<ov::Node>(std::make_shared<ov::op::v1::Add>(position_base, offset)));
+    };
+    build_stateless_kv_fusion_test<1>(this, current_seqlen, false, [&](bool is_ref, const auto& parameters) {
+        const auto& [seqlens_k, query, key, value, past_key, past_value] = parameters;
+        const auto [past_seqlen, position_ids] = make_normalized_offset_and_position_ids(seqlens_k);
+        if (!is_ref) {
+            const auto order = ov::intel_gpu::op::SDPA::default_order(4);
+            auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
+            auto present_key = std::make_shared<ov::op::v3::ScatterUpdate>(past_key, position_ids, key, axis);
+            auto present_value = std::make_shared<ov::op::v3::ScatterUpdate>(past_value, position_ids, value, axis);
+            auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(ov::OutputVector{query, present_key, present_value}, true, order, order, order, order);
+            return ov::OutputVector{sdpa, present_key, present_value};
+        }
+        // The offset is not a recognized seqlen pattern, so it is consumed as the past length (is_seq_len_present_len=false).
+        const auto [sdpa, present_key, present_value] = build_stateless_kv_sdpa(query, past_key, past_value, key, value, past_seqlen, position_ids, 2, false);
         return ov::OutputVector{sdpa, present_key, present_value};
     });
 }
