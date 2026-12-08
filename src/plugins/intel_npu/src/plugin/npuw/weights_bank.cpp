@@ -116,10 +116,25 @@ struct TensorToAllocate {
 };
 
 void Bank::evaluate_and_allocate() {
+    evaluate_and_allocate_impl(nullptr);
+}
+
+void Bank::evaluate_and_allocate(const std::set<std::string>& devices) {
+    std::set<std::string> alloc_devices;
+    for (const auto& device : devices) {
+        alloc_devices.insert(m_alloc_device.empty() ? device : m_alloc_device);
+    }
+    evaluate_and_allocate_impl(&alloc_devices);
+}
+
+void Bank::evaluate_and_allocate_impl(const std::set<std::string>* alloc_devices) {
     std::unique_lock guard(m_mutex);
 
     for (auto&& bank : m_device_banks) {
         const auto& device_for_alloc = bank.first;
+        if (alloc_devices && alloc_devices->count(device_for_alloc) == 0) {
+            continue;
+        }
         auto& device_bank = bank.second;
 
         std::vector<LazyTensor> to_process;

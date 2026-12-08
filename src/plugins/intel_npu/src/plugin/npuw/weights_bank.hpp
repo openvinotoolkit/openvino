@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 #include "lazy_tensor.hpp"
@@ -59,6 +60,10 @@ public:
     // Evaluate and allocate all LazyTensors in the bank
     void evaluate_and_allocate();
 
+    // Evaluate and allocate only the LazyTensors stored for `devices` (as passed to registerLT()), so a caller
+    // never triggers allocation on devices that other users added to a shared bank
+    void evaluate_and_allocate(const std::set<std::string>& devices);
+
     bool is_remote(int64_t uid) const;
 
     std::string get_name() const;
@@ -80,6 +85,7 @@ private:
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
 
+    void evaluate_and_allocate_impl(const std::set<std::string>* alloc_devices);
     void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank,
                                          const std::vector<LazyTensor>& to_process,

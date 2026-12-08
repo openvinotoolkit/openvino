@@ -212,40 +212,39 @@ std::set<std::string> device_list_to_set(const std::string& device_list) {
     return result;
 }
 
-void validate_import_device_against_allowlist(const std::string& device, const ov::AnyMap& properties) {
+using ImportDeviceValidator = std::function<void(const std::string&)>;
+
+// Parses the caller's NPUW_DEVICES policy once. The returned validator throws for any device outside it;
+// it is a no-op when the caller provided no policy, to preserve behavior for legitimate heterogeneous caches.
+ImportDeviceValidator make_import_device_validator(const ov::AnyMap& properties) {
     const auto it = properties.find(ov::intel_npu::npuw::devices.name());
     if (it == properties.end()) {
-        return;
+        return [](const std::string&) {};
     }
 
-    const auto allowed_devices = device_list_to_set(it->second.as<std::string>());
-    // An ID-specific allowlist entry matches only the exact device; an ID-less entry is a wildcard.
-    if (allowed_devices.count(device) == 0 && allowed_devices.count(canonical_device_name(device)) == 0) {
-        OPENVINO_THROW("NPUW ORC import: device \"",
-                       device,
-                       "\" embedded in the imported blob is not authorized by the caller-provided NPUW_DEVICES list");
-    }
+    return [allowed_devices = device_list_to_set(it->second.as<std::string>())](const std::string& device) {
+        // An ID-specific allowlist entry matches only the exact device; an ID-less entry is a wildcard.
+        if (allowed_devices.count(device) == 0 && allowed_devices.count(canonical_device_name(device)) == 0) {
+            OPENVINO_THROW("NPUW ORC import: device \"",
+                           device,
+                           "\" is not authorized by the caller-provided NPUW_DEVICES list");
+        }
+    };
 }
 
-// The blob's own m_dev_list is untrusted (attacker-controlled ORC metadata) and directly
-// selects which OpenVINO backend/device importer is invoked for every nested submodel.
 // The blob's m_dev_list and NPUW_WEIGHTS_BANK_ALLOC are untrusted and can select
 // backends used for nested import and memory allocation. Authorize them only against
 // the caller's NPUW_DEVICES value, never the value serialized in the blob's m_cfg.
 void validate_import_devices_against_allowlist(const std::vector<std::string>& dev_list,
                                                const ::intel_npu::Config& blob_config,
-                                               const ov::AnyMap& properties) {
-    const auto it = properties.find(ov::intel_npu::npuw::devices.name());
-    if (it == properties.end()) {
-        return;  // No caller-provided policy: preserve behavior for legitimate heterogeneous caches
-    }
+                                               const ImportDeviceValidator& validate_device) {
     if (blob_config.has<::intel_npu::NPUW_WEIGHTS_BANK_ALLOC>() &&
         !blob_config.get<::intel_npu::NPUW_WEIGHTS_BANK_ALLOC>().empty()) {
-        validate_import_device_against_allowlist(blob_config.get<::intel_npu::NPUW_WEIGHTS_BANK_ALLOC>(), properties);
+        validate_device(blob_config.get<::intel_npu::NPUW_WEIGHTS_BANK_ALLOC>());
     }
 
     for (const auto& device : dev_list) {
-        validate_import_device_against_allowlist(device, properties);
+        validate_device(device);
     }
 }
 
@@ -1665,9 +1664,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     return deserialize_orc_container(stream, plugin, properties, true, {});
 }
 
-void ov::npuw::CompiledModel::validate_import_device_against_allowlist(const std::string& device,
-                                                                       const ov::AnyMap& properties) {
-    ::validate_import_device_against_allowlist(device, properties);
+std::function<void(const std::string&)> ov::npuw::CompiledModel::make_import_device_validator(
+    const ov::AnyMap& properties) {
+    return ::make_import_device_validator(properties);
 }
 
 std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_orc_container(
@@ -1739,7 +1738,8 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     // Must run before any submodel/device consumption below: m_dev_list is untrusted blob
     // metadata and directly selects the backend Core::import_model() will invoke per submodel.
-    validate_import_devices_against_allowlist(compiled->m_dev_list, compiled->m_cfg, properties);
+    const auto validate_import_device = make_import_device_validator(properties);
+    validate_import_devices_against_allowlist(compiled->m_dev_list, compiled->m_cfg, validate_import_device);
 
     compiled->m_import_weights_ctx = make_import_weights_ctx(properties, is_weightless, compiled->m_bf16_consts);
     bool have_weights = false;
@@ -1791,14 +1791,10 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         compiled->m_weights_bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
         if (is_weightless) {
             child.expect_end();
-            compiled->m_weights_bank->validate_devices([&](const std::string& device) {
-                validate_import_devices_against_allowlist({device}, compiled->m_cfg, properties);
-            });
+            compiled->m_weights_bank->validate_devices(validate_import_device);
             compiled->finalize_weights_bank();
         } else {
-            compiled->m_weights_bank->deserialize(child_stream, [&](const std::string& device) {
-                validate_import_devices_against_allowlist({device}, compiled->m_cfg, properties);
-            });
+            compiled->m_weights_bank->deserialize(child_stream, validate_import_device);
             child.expect_end();
             compiled->reconstruct_closure();
         }
@@ -2076,6 +2072,9 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
     auto finalize_weights = [&]() {
+        // Devices this model registered into the (possibly shared) bank
+        std::set<std::string> registered_devices;
+
         // Register lazy tensors
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
             auto& comp_model_desc = m_compiled_submodels[idx];
@@ -2098,13 +2097,16 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
                 }
+                const auto device = submodel_device(real_idx);
+                registered_devices.insert(device);
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
-                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], submodel_device(real_idx));
+                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], device);
             }
         }
 
-        // Evaluate and allocate all LazyTensors inside the bank
-        m_weights_bank->evaluate_and_allocate();
+        // Evaluate and allocate only the LazyTensors on devices registered above: a shared bank may have
+        // gained devices from other users since the import-time device check.
+        m_weights_bank->evaluate_and_allocate(registered_devices);
 
         // Set evaluated and allocated ov::Tensors to closures
         for (size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
