@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../logging.hpp"
+#include "../partitioning/traits.hpp"
 #include "cut_lm_head.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -100,9 +101,14 @@ struct AsymVocabDQ {
     }
 
     // A scalar or broadcast zero point is not a candidate of CollectVocabCandidates, so the scale
-    // guard never sees it: such a vocabulary must not be shifted either.
+    // guard never sees it: such a vocabulary must not be shifted either. Partitioning keeps tiny constants
+    // in the function body instead of making them closures, so ConvertDQVocab would not see an i8 vocabulary.
     bool per_row(const opp::PatternValueMap& values) const {
-        return values.at(zerop).get_shape()[0] == values.at(weight).get_shape()[0];
+        using ov::npuw::partitioning::traits::is_tiny_shape;
+        const auto& weight_shape = values.at(weight).get_shape();
+        const auto& zerop_shape = values.at(zerop).get_shape();
+        return zerop_shape[0] == weight_shape[0] && !is_tiny_shape(weight_shape) && !is_tiny_shape(zerop_shape) &&
+               !is_tiny_shape(values.at(scale).get_shape());
     }
 
     Vocab vocab(const opp::PatternValueMap& values) const {

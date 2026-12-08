@@ -364,19 +364,34 @@ bool vocab_is_closure(const ov::AnyMap& stage_config) {
 }
 
 // The LM head can read its u8 asymmetric vocabulary as an i8 weights-as-inputs closure, with the zero point and the
-// scale as inputs too. Otherwise it becomes several times slower. The compiler is the one selected by the final LM
-// head config, which can differ from the top-level one.
+// scale as inputs too. Otherwise it becomes several times slower. The target platform and the compiler are the ones
+// selected by the final LM head config (NPU_PLATFORM, DEVICE_ID, NPU_COMPILER_TYPE), which can differ from the
+// top-level ones.
 bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
                                const std::optional<NPUDesc>& npudesc,
                                const ov::AnyMap& lm_head_config) {
     if (!npudesc.has_value()) {
         return true;
     }
-    if (!platform_supports_asym_wai(npudesc->arch)) {
+    ov::AnyMap target;
+    for (const auto& key :
+         {ov::intel_npu::compiler_type.name(), ov::intel_npu::platform.name(), ov::device::id.name()}) {
+        if (const auto it = lm_head_config.find(key); it != lm_head_config.end()) {
+            target.emplace(key, it->second.as<std::string>());
+        }
+    }
+    auto arch = npudesc->arch;
+    const auto platform_it = target.find(ov::intel_npu::platform.name());
+    if (platform_it != target.end() && platform_it->second.as<std::string>() != ov::intel_npu::Platform::AUTO_DETECT) {
+        arch = platform_it->second.as<std::string>();
+    } else if (const auto device_it = target.find(ov::device::id.name()); device_it != target.end()) {
+        arch = plugin->get_property(ov::device::architecture.name(), ov::AnyMap{*device_it}).as<std::string>();
+    }
+    if (!platform_supports_asym_wai(arch)) {
         LOG_INFO("LM head weights-as-inputs is off: the NPU37XX compiler keeps its dequantization on SHAVE.");
         return false;
     }
-    const auto compiler_ver = query_compiler_version(plugin, lm_head_config);
+    const auto compiler_ver = plugin->get_property(ov::intel_npu::compiler_version.name(), target).as<int64_t>();
     if (!compiler_supports_dynamic_zp_decomposition(compiler_ver)) {
         LOG_INFO("LM head weights-as-inputs is off: it needs NPU compiler 8.5 or newer, the compiler is "
                  << ONEAPI_VERSION_MAJOR(compiler_ver) << "." << ONEAPI_VERSION_MINOR(compiler_ver) << ".");
@@ -1646,13 +1661,15 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // from coherent memory on every token. A shared vocabulary needs it: then the embedding Gather in the prefill
     // and generate models is shifted too, so that all of them read one i8 table.
     // An explicit NPUW_LLM_LM_HEAD_ASYM_WAI skips the compiler and platform checks. Without it, an explicit
-    // NPUW_LLM_VOCAB_ASYM_SHARED=YES on a detected shared vocabulary skips them too, as before this option.
+    // NPUW_LLM_VOCAB_ASYM_SHARED=YES on a detected shared vocabulary skips them too, as before this option, but only
+    // when the embedding can be shifted as well: otherwise the head alone would bypass the checks.
     const auto set_by_user = [&npuw_llm_props](const std::string& key) {
         return npuw_llm_props.count(key) > 0;
     };
     const bool lm_head_wai_by_user = set_by_user(std::string(::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI::key()));
     const bool shared_vocab_by_user = !lm_head_wai_by_user && embedding_shares_lm_head_vocab &&
-                                      set_by_user(std::string(::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED::key()));
+                                      set_by_user(std::string(::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED::key())) &&
+                                      vocab_is_closure(prefill_config) && vocab_is_closure(generate_config);
     const bool lm_head_wai =
         lm_head_model && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>() && vocab_is_closure(lm_head_config) &&
         (lm_head_wai_by_user || shared_vocab_by_user || lm_head_supports_asym_wai(plugin, npudesc, lm_head_config)) &&

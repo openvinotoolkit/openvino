@@ -27,8 +27,9 @@ namespace {
 
 using namespace ov;
 
-constexpr size_t kVocab = 4;
-constexpr size_t kHidden = 2;
+// More rows than the tiny-constant threshold of partitioning, so the zero point becomes a closure.
+constexpr size_t kVocab = 32;
+constexpr size_t kHidden = 4;
 
 // A u8 asymmetric [V, H] vocabulary with a per-row zero point and scale.
 npuw::Vocab make_vocab(uint8_t weight_value = 200) {
@@ -206,6 +207,20 @@ TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithBroadcastZeroPoint) {
 TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithScalarZeroPoint) {
     auto vocab = make_vocab();
     vocab.zerop = op::v0::Constant::create(element::u8, Shape{}, {128});
+    std::vector<npuw::Vocab> shifted;
+
+    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));
+    EXPECT_TRUE(shifted.empty());
+}
+
+// Partitioning keeps tiny constants in the function body, so ConvertDQVocab would get no i8 closure
+// for a vocabulary with a few rows, even if the weight itself is not tiny. It is not shifted.
+TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithTinyZeroPoint) {
+    constexpr size_t rows = 8;
+    const npuw::Vocab vocab{
+        op::v0::Constant::create(element::u8, Shape{rows, kHidden}, std::vector<uint8_t>(rows * kHidden, 200)),
+        op::v0::Constant::create(element::u8, Shape{rows, 1}, std::vector<uint8_t>(rows, 128)),
+        op::v0::Constant::create(element::f16, Shape{rows, 1}, std::vector<float>(rows, 0.5f))};
     std::vector<npuw::Vocab> shifted;
 
     EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));

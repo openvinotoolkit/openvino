@@ -232,7 +232,7 @@ enum class VocabMatMulTerminal { Add, Transpose, Convert, Gated, Divide };
 
 std::shared_ptr<ov::Model> make_vocab_matmul_model(bool convert_before_matmul,
                                                    std::optional<VocabMatMulTerminal> terminal = std::nullopt,
-                                                   std::size_t vocab_size = 4) {
+                                                   std::size_t vocab_size = 32) {
     auto hidden = std::make_shared<ov::opset10::Parameter>(ov::element::f32, ov::Shape{1, 2});
     auto weights = ov::opset10::Constant::create(ov::element::u8,
                                                  ov::Shape{vocab_size, 2},
@@ -278,7 +278,7 @@ std::shared_ptr<ov::Model> make_vocab_matmul_model(bool convert_before_matmul,
 }
 
 std::shared_ptr<ov::Model> make_pretransposed_vocab_matmul_model(bool convert_before_matmul,
-                                                                 std::size_t vocab_size = 4) {
+                                                                 std::size_t vocab_size = 32) {
     auto hidden = std::make_shared<ov::opset10::Parameter>(ov::element::f32, ov::Shape{1, 2});
     auto weights = ov::opset10::Constant::create(ov::element::u8,
                                                  ov::Shape{2, vocab_size},
@@ -362,32 +362,42 @@ TwoLmHeadModel make_two_lm_head_model(bool tied_u8, bool extra_pretransposed = f
     auto ids = std::make_shared<ov::opset10::Parameter>(ov::element::i32, ov::Shape{1});
     auto hidden = std::make_shared<ov::opset10::Parameter>(ov::element::f32, ov::Shape{1, 2});
     auto axis = ov::opset10::Constant::create(ov::element::i32, ov::Shape{}, {0});
+    // More than 16 rows: InsertVocabSub128 skips tiny vocabularies.
+    constexpr std::size_t vocab_size = 32;
 
     std::shared_ptr<ov::Node> tied_weight;
     std::shared_ptr<ov::Node> tied_zero_point;
     ov::Output<ov::Node> embedding_vocab;
     ov::Output<ov::Node> main_head_vocab;
     if (tied_u8) {
-        tied_weight = ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 2}, std::vector<uint8_t>(8, 200));
-        tied_zero_point = ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 1}, std::vector<uint8_t>(4, 128));
-        auto scale = ov::opset10::Constant::create(ov::element::f32, ov::Shape{4, 1}, std::vector<float>(4, 1.0f));
+        tied_weight = ov::opset10::Constant::create(ov::element::u8,
+                                                    ov::Shape{vocab_size, 2},
+                                                    std::vector<uint8_t>(vocab_size * 2, 200));
+        tied_zero_point = ov::opset10::Constant::create(ov::element::u8,
+                                                        ov::Shape{vocab_size, 1},
+                                                        std::vector<uint8_t>(vocab_size, 128));
+        auto scale = ov::opset10::Constant::create(ov::element::f32,
+                                                   ov::Shape{vocab_size, 1},
+                                                   std::vector<float>(vocab_size, 1.0f));
         embedding_vocab = make_u8_dequantization(tied_weight, tied_zero_point, scale);
         main_head_vocab = make_u8_dequantization(tied_weight, tied_zero_point, scale);
     } else {
-        tied_weight = ov::opset10::Constant::create(ov::element::f16, ov::Shape{4, 2}, std::vector<float>(8, 1.0f));
+        tied_weight = ov::opset10::Constant::create(ov::element::f16,
+                                                    ov::Shape{vocab_size, 2},
+                                                    std::vector<float>(vocab_size * 2, 1.0f));
         embedding_vocab = std::make_shared<ov::opset10::Convert>(tied_weight, ov::element::f32);
         main_head_vocab = std::make_shared<ov::opset10::Convert>(tied_weight, ov::element::f32);
     }
 
     // Pretransposed extra head: weight [H, V], zero point and scale [1, V], MatMul without transpose_b.
-    const auto extra_weight_shape = extra_pretransposed ? ov::Shape{2, 4} : ov::Shape{4, 2};
-    const auto extra_channel_shape = extra_pretransposed ? ov::Shape{1, 4} : ov::Shape{4, 1};
+    const auto extra_weight_shape = extra_pretransposed ? ov::Shape{2, vocab_size} : ov::Shape{vocab_size, 2};
+    const auto extra_channel_shape = extra_pretransposed ? ov::Shape{1, vocab_size} : ov::Shape{vocab_size, 1};
     auto extra_weight =
-        ov::opset10::Constant::create(ov::element::u8, extra_weight_shape, std::vector<uint8_t>(8, 100));
+        ov::opset10::Constant::create(ov::element::u8, extra_weight_shape, std::vector<uint8_t>(vocab_size * 2, 100));
     auto extra_zero_point =
-        ov::opset10::Constant::create(ov::element::u8, extra_channel_shape, std::vector<uint8_t>(4, 120));
+        ov::opset10::Constant::create(ov::element::u8, extra_channel_shape, std::vector<uint8_t>(vocab_size, 120));
     auto extra_scale =
-        ov::opset10::Constant::create(ov::element::f32, extra_channel_shape, std::vector<float>(4, 0.5f));
+        ov::opset10::Constant::create(ov::element::f32, extra_channel_shape, std::vector<float>(vocab_size, 0.5f));
     auto extra_head_vocab = make_u8_dequantization(extra_weight, extra_zero_point, extra_scale);
 
     auto embedding = std::make_shared<ov::opset10::Gather>(embedding_vocab, ids, axis);
@@ -1035,7 +1045,7 @@ struct SharedVocab {
 };
 
 SharedVocab make_shared_vocab() {
-    constexpr std::size_t vocab_size = 4;
+    constexpr std::size_t vocab_size = 32;
     constexpr std::size_t hidden_size = 2048;
     return {
         ov::opset10::Constant::create(ov::element::u8,

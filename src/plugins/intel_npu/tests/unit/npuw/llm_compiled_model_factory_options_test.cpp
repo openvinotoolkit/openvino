@@ -1610,6 +1610,18 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithO
     }
 }
 
+// The explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES skips the checks only if the embedding is shifted too. If the
+// embedding is not a closure in one stage, the LM head alone follows the compiler and platform checks.
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyDoesNotBypassChecksWithoutEmbeddingClosure) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"},
+                                     {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
+    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
+
 TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiOffWinsOverExplicitSharedVocabulary) {
     const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "NO"}, {"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
     EXPECT_EQ(shifts.lm_head, 0u);
@@ -1700,8 +1712,8 @@ public:
 // closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
 // LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
 // of the prefill and generate models, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. The LM head is
-// shifted (weights-as-inputs) whenever its own config allows it.
-TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
+// not part of this all-or-none rule: it is shifted (weights-as-inputs) whenever its own config allows it.
+TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsEmbeddingInAllStagesOrNone) {
     const auto opts = options(GetParam());
     const auto yes_no = [](bool value) {
         return value ? "YES" : "NO";
@@ -1797,6 +1809,15 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedOnNpu37xx) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
     EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
+// The platform that matters is the one of the final LM head config: the device is NPU5020, the head is
+// compiled for NPU3720.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadTargetsNpu37xx) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 2u);
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}).lm_head, 0u);
 }
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
