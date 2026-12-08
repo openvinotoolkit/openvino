@@ -7,8 +7,10 @@
 #include "reorder/reorder_kernel_selector.h"
 #include "reorder/reorder_kernel_base.h"
 #include "convolution/convolution_params.h"
+#include <array>
 #include <vector>
 #include <memory>
+#include <utility>
 
 namespace kernel_selector {
 
@@ -206,9 +208,12 @@ std::vector<size_t> GetTensorFriendlyWorkGroups(const DataTensor& t) {
     return sizes;
 }
 
-std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const EngineInfo& info,
-                                                  DataLayout input_layout, DataLayout output_layout,
-                                                  std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws) {
+namespace {
+// max_lws_by_dim[i] is the largest local size allowed for gws[i] (each value is at least 1).
+std::vector<size_t> GetOptimalLocalWorkGroupSizesImpl(std::vector<size_t> gws, const EngineInfo& info,
+                                                      const std::array<size_t, 3>& max_lws_by_dim,
+                                                      DataLayout input_layout, DataLayout output_layout,
+                                                      std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws) {
     enum axis { x, y, z, w, u, v, f, b, unused_axis };
 
     // GWS/LWS priority order should be considered for better local WGS setting
@@ -354,10 +359,8 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
 
     size_t lws_max = info.maxWorkGroupSize;
     // Some devices limit each work-group dimension separately (CUDA allows at most 64 along z), so a local size
-    // that fits lws_max can still be unlaunchable; the lookup tables below end with 1, so a value always fits.
-    auto max_lws_by_dim = [&info](size_t dim) -> size_t {
-        return std::max<size_t>(1, info.GetMaxWorkItemSize(dim));
-    };
+    // that fits lws_max can still be unlaunchable; max_lws_by_dim holds those limits, and the lookup tables
+    // below end with 1, so a value within them is always found.
     const size_t optimal_lws_values[] = { 1024, 960, 896, 832, 768, 704, 640, 576,
                                           512, 480, 448, 416, 384, 352, 320, 288,
                                           256, 227, 224, 192, 160, 128, 96, 64, 32, 16, 8, 7, 6, 5, 4, 2, 1 };
@@ -424,7 +427,7 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
                                    optimal_lws_values;
 
         while (rest_lws < lws_values[lws_idx]) lws_idx++;
-        while (lws_values[lws_idx] > max_lws_by_dim(priority_order[i])) lws_idx++;
+        while (lws_values[lws_idx] > max_lws_by_dim[priority_order[i]]) lws_idx++;
         if (i == 0) {
             while (lws_values[lws_idx] > max_optimal_lws0_value) lws_idx++;
         }
@@ -454,7 +457,7 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
             const size_t* lws_values = suboptimal_lws_values;
 
             while (rest_lws < lws_values[lws_idx]) lws_idx++;
-            while (lws_values[lws_idx] > max_lws_by_dim(priority_order[i])) lws_idx++;
+            while (lws_values[lws_idx] > max_lws_by_dim[priority_order[i]]) lws_idx++;
             while (gws[priority_order[i]] % lws_values[lws_idx]) lws_idx++;
 
             lws[priority_order[i]] = lws_values[lws_idx];
@@ -465,14 +468,37 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
 
     return lws;
 }
+}  // namespace
 
-EngineInfo PermuteWorkItemLimits(const EngineInfo& info, const std::vector<size_t>& order) {
-    EngineInfo permuted = info;
-    permuted.maxWorkItemSizes.assign(order.size(), 0);
-    for (size_t i = 0; i < order.size(); ++i) {
-        permuted.maxWorkItemSizes[i] = info.GetMaxWorkItemSize(order[i]);
+std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const EngineInfo& info,
+                                                  DataLayout input_layout, DataLayout output_layout,
+                                                  std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws) {
+    const std::array<size_t, 3> max_lws_by_dim = {info.GetMaxWorkItemSize(0), info.GetMaxWorkItemSize(1), info.GetMaxWorkItemSize(2)};
+    return GetOptimalLocalWorkGroupSizesImpl(std::move(gws), info, max_lws_by_dim, input_layout, output_layout, std::move(dims_by_gws));
+}
+
+std::vector<size_t> GetOptimalLocalWorkGroupSizesPermuted(const std::vector<size_t>& gws, const std::array<size_t, 3>& order,
+                                                          const EngineInfo& info, DataLayout input_layout, DataLayout output_layout,
+                                                          std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws) {
+    OPENVINO_ASSERT(gws.size() == 3, "[GPU] GetOptimalLocalWorkGroupSizesPermuted expects 3 GWS dimensions, got ", gws.size());
+    OPENVINO_ASSERT(order[0] < 3 && order[1] < 3 && order[2] < 3 && order[0] != order[1] && order[0] != order[2] && order[1] != order[2],
+                    "[GPU] GetOptimalLocalWorkGroupSizesPermuted expects a permutation of {0, 1, 2}");
+
+    std::vector<size_t> permuted_gws(3);
+    std::array<size_t, 3> permuted_max_lws{};
+    for (size_t i = 0; i < 3; ++i) {
+        permuted_gws[i] = gws[order[i]];
+        permuted_max_lws[i] = info.GetMaxWorkItemSize(order[i]);
     }
-    return permuted;
+
+    const auto permuted_lws =
+        GetOptimalLocalWorkGroupSizesImpl(std::move(permuted_gws), info, permuted_max_lws, input_layout, output_layout, std::move(dims_by_gws));
+
+    std::vector<size_t> lws(3);
+    for (size_t i = 0; i < 3; ++i) {
+        lws[order[i]] = permuted_lws[i];
+    }
+    return lws;
 }
 
 bool CheckInputsOutputNoPitchSameDims(const base_params& params) {

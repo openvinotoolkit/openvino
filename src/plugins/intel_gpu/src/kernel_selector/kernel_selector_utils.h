@@ -5,6 +5,7 @@
 #pragma once
 
 #include "jitter.h"
+#include <array>
 #include <vector>
 
 namespace kernel_selector {
@@ -97,9 +98,16 @@ std::vector<size_t> GetOptimalLocalWorkGroupSizes(std::vector<size_t> gws, const
                                                       {{ Tensor::DataChannelName::X, Tensor::DataChannelName::Y },
                                                        { Tensor::DataChannelName::FEATURE },
                                                        { Tensor::DataChannelName::BATCH }});
-// Copy of info whose per-dimension work-group limits follow a permuted gws: lws computed for
-// {gws[order[0]], gws[order[1]], ...} then respects the limit of the dimension each value is assigned back to.
-// Use it whenever a kernel permutes gws before choosing a local size and permutes the result back.
-EngineInfo PermuteWorkItemLimits(const EngineInfo& info, const std::vector<size_t>& order);
+// Same as GetOptimalLocalWorkGroupSizes, but chooses the local size as if gws were laid out as
+// {gws[order[0]], gws[order[1]], gws[order[2]]} and returns it in the original dimension order, so that each value
+// respects the per-dimension limit of the dimension it ends up in. input_layout, output_layout and dims_by_gws are
+// passed through unchanged, so they describe the permuted gws. order must be a permutation of {0, 1, 2}.
+std::vector<size_t> GetOptimalLocalWorkGroupSizesPermuted(const std::vector<size_t>& gws, const std::array<size_t, 3>& order,
+                                                          const EngineInfo& info,
+                                                          DataLayout input_layout = DataLayout::bfyx, DataLayout output_layout = DataLayout::bfyx,
+                                                          std::vector<std::vector<Tensor::DataChannelName>> dims_by_gws =
+                                                              {{ Tensor::DataChannelName::X, Tensor::DataChannelName::Y },
+                                                               { Tensor::DataChannelName::FEATURE },
+                                                               { Tensor::DataChannelName::BATCH }});
 bool CheckInputsOutputNoPitchSameDims(const base_params& params);
 }  // namespace kernel_selector
