@@ -50,10 +50,14 @@ std::optional<BufferHandle> intel_npu::vm::extractMemRef(
                          memRef.data);
         return std::nullopt;
     }
-    if (memRef.dimsCount == 0 || bufferType.rank != memRef.dimsCount) {
-        NPU_VM_LOG_ERROR(
-                "Invalid memref argument: dimsCount is 0 or does not match bufferType rank (dimsCount: {}, rank: {})",
-                memRef.dimsCount, bufferType.rank);
+    // The compiler imports a rank-0 network IO as a [1] buffer (NGraphImporter::importTensor), and the caller describes
+    // the user tensor with rank 0. Both hold one element, so the argument is read as [1].
+    const auto isRankZeroOfOneElementBuffer =
+        memRef.dimsCount == 0 && bufferType.rank == 1 && bufferType.shape.size() == 1 && bufferType.shape.front() == 1;
+    if (bufferType.rank != memRef.dimsCount && !isRankZeroOfOneElementBuffer) {
+        NPU_VM_LOG_ERROR("Invalid memref argument: dimsCount does not match bufferType rank (dimsCount: {}, rank: {})",
+                         memRef.dimsCount,
+                         static_cast<int64_t>(bufferType.rank));
         return std::nullopt;
     }
     if (memRef.dimsCount > static_cast<int64_t>(memRef.sizes.size()) ||
@@ -63,9 +67,12 @@ std::optional<BufferHandle> intel_npu::vm::extractMemRef(
                          memRef.dimsCount, memRef.sizes.size(), memRef.strides.size());
         return std::nullopt;
     }
+    // The buffer spans the outermost dim: sizes[0] * strides[0] elements. A rank-0 buffer holds one element.
+    int64_t bufferElements = 1;
     int64_t bufferByteSize = 0;
-    if (!checkedMultiplyNonNegative(memRef.sizes.at(0), memRef.strides.at(0), bufferByteSize) ||
-        !checkedMultiplyNonNegative(bufferByteSize, elemByteSize, bufferByteSize)) {
+    const auto isOuterSpanValid =
+        memRef.dimsCount == 0 || checkedMultiplyNonNegative(memRef.sizes.at(0), memRef.strides.at(0), bufferElements);
+    if (!isOuterSpanValid || !checkedMultiplyNonNegative(bufferElements, elemByteSize, bufferByteSize)) {
         NPU_VM_LOG_ERROR(
                 "Buffer byte size calculation overflow for memref argument with sizes {}, strides {}, elemByteSize {}",
                 formatVector(memRef.sizes), formatVector(memRef.strides), elemByteSize);
@@ -75,7 +82,10 @@ std::optional<BufferHandle> intel_npu::vm::extractMemRef(
     auto* address = static_cast<uint8_t*>(const_cast<void*>(memRef.data));
     auto bufferHandle = bufferManager.createFromMemory(address, static_cast<size_t>(bufferByteSize), permission);
 
-    BufferMetadata metadata{static_cast<int64_t>(bufferType.dataTypeIndex), memRef.sizes, memRef.strides, elemByteSize};
+    BufferMetadata metadata{static_cast<int64_t>(bufferType.dataTypeIndex),
+                            isRankZeroOfOneElementBuffer ? std::vector<int64_t>{1} : memRef.sizes,
+                            isRankZeroOfOneElementBuffer ? std::vector<int64_t>{1} : memRef.strides,
+                            elemByteSize};
     bufferMetadata.emplace(bufferHandle, metadata);
 
     return bufferHandle;
