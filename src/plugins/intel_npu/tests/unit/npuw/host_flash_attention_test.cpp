@@ -2665,7 +2665,8 @@ ov::SoPtr<ov::ITensor> read_host_region(const ov::SoPtr<ov::ITensor>& mask, size
     auto shape = mask->get_shape();
     shape[3] = length;
     auto tile = ov::make_tensor(mask->get_element_type(), shape);
-    ov::npuw::util::make_tensor_slice(mask, 3, offset, offset + length)->copy_to(tile);
+    ov::npuw::util::make_tensor_slice(mask, 3, static_cast<uint32_t>(offset), static_cast<uint32_t>(offset + length))
+        ->copy_to(tile);
     return tile;
 }
 
@@ -4493,7 +4494,10 @@ void check_virtual_mask_regions() {
                                                   reference[r * context + offset + c]);
                             }
                         if (rows == query) {
-                            auto last_row = ov::npuw::util::make_tensor_slice(mask, 2, rows - 1, rows);
+                            auto last_row = ov::npuw::util::make_tensor_slice(mask,
+                                                                              2,
+                                                                              static_cast<uint32_t>(rows - 1),
+                                                                              static_cast<uint32_t>(rows));
                             auto dst = ov::make_tensor(dtype, last_row->get_shape());
                             last_row->copy_to(dst);
                             for (size_t c = 0; c < context; ++c)
