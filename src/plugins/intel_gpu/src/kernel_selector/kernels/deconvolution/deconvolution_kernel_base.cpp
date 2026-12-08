@@ -50,6 +50,11 @@ bool DeconvolutionKernelBase::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
+    // Shape-agnostic kernels use preprocessor checks on the Z size, so it must be static.
+    if (params.has_dynamic_tensors() && params.outputs[0].Dimentions() > 4) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
     return true;
 }
 
@@ -75,10 +80,16 @@ JitConstants DeconvolutionKernelBase::GetJitConstants(const deconvolution_params
 }
 
 DeconvolutionKernelBase::DispatchData DeconvolutionKernelBase::SetDefault(const deconvolution_params& params) const {
+    DispatchData dispatchData;
+    if (params.has_dynamic_tensors()) {
+        // Real work sizes are set by the update_dispatch_data_func once shapes are known.
+        dispatchData.gws = {1, 1, 1};
+        dispatchData.lws = {1, 1, 1};
+        return dispatchData;
+    }
+
     auto batch_size = params.outputs[0].Batch().v;
     auto output_features = params.outputs[0].Feature().v;
-
-    DispatchData dispatchData;
 
     size_t gws0 = output_features * batch_size;
     size_t lws0 = std::min(gws0, static_cast<size_t>(32));
@@ -95,6 +106,17 @@ DeconvolutionKernelBase::DispatchData DeconvolutionKernelBase::SetDefault(const 
     dispatchData.lws[2] = 1;
 
     return dispatchData;
+}
+
+void DeconvolutionKernelBase::GetUpdateDispatchDataFunc(KernelData& kd) const {
+    kd.update_dispatch_data_func = [this](const Params& params, KernelData& kd) {
+        const auto& prim_params = static_cast<const deconvolution_params&>(params);
+        auto dispatchData = SetDefault(prim_params);
+        OPENVINO_ASSERT(kd.kernels.size() == 1, "[GPU] Invalid kernels size for update dispatch data func");
+        kd.kernels[0].params.workGroups.global = dispatchData.gws;
+        kd.kernels[0].params.workGroups.local = dispatchData.lws;
+        kd.kernels[0].skip_execution = KernelData::SkipKernelExecution(prim_params);
+    };
 }
 
 KernelsData DeconvolutionKernelBase::GetKernelsData(const Params& params) const {
@@ -115,6 +137,8 @@ KernelsData DeconvolutionKernelBase::GetKernelsData(const Params& params) const 
         return {};
     }
 
+    GetUpdateDispatchDataFunc(kd);
+
     auto cldnn_jit = GetJitConstants(newParams);
     auto entry_point = GetEntryPoint(kernelName, newParams.layerID, params);
     auto jit = CreateJit(kernelName, cldnn_jit, entry_point);
@@ -130,7 +154,9 @@ KernelsData DeconvolutionKernelBase::GetKernelsData(const Params& params) const 
                      true,
                      !newParams.bias.empty(),
                      1,
-                     GetFusedPrimitiveInputsCount(params));
+                     GetFusedPrimitiveInputsCount(params),
+                     1,
+                     newParams.is_shape_agnostic);
 
     return {kd};
 }
