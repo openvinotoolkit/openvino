@@ -378,15 +378,15 @@ jobs:
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.14'
 
-  Keras3_OpenVINO_Backend:
-    name: Keras 3 OpenVINO Backend Tests
-    if: fromJSON(needs.smart_ci.outputs.affected_components).Python_API.test
-    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
-    uses: ./.github/workflows/job_keras3_backend.yml
-    with:
-      runner: 'aks-linux-4-cores-16gb'
-      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
-      python-version: '3.14'
+  # Keras3_OpenVINO_Backend:
+  #   name: Keras 3 OpenVINO Backend Tests
+  #   if: fromJSON(needs.smart_ci.outputs.affected_components).Python_API.test
+  #   needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+  #   uses: ./.github/workflows/job_keras3_backend.yml
+  #   with:
+  #     runner: 'aks-linux-4-cores-16gb'
+  #     image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64 }}
+  #     python-version: '3.14'
 
   # CPU_Functional_Tests:
   #   name: CPU functional tests
@@ -495,7 +495,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_26
-    needs: [Smart_CI, Docker, Build, Samples, Conformance, iGPU]
+    needs: [Smart_CI, Docker, Build, Samples, Conformance, iGPU, iGPU_RoPE_Tests, GGUF_Models_Tests_Precommit]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

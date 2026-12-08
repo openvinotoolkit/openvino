@@ -5,7 +5,8 @@
 # test ovc with NumPy 2.x on Ubuntu 24 with default Python 3.12
 # test against NumPy 1.x with older Python versions
 numpy==1.26.4; python_version < "3.12"
-numpy==2.1.1; python_version >= "3.12"
+numpy==2.1.1; python_version >= "3.12" and python_version < "3.14"
+numpy==2.3.5; python_version >= "3.14"
 
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.14.0
