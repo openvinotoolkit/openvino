@@ -166,40 +166,23 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
     }
 
     std::optional<int64_t> copy_from_uid;
-    const auto find_duplicate = [&](auto first, auto last) -> std::optional<int64_t> {
-        for (auto iter = first; iter != last; ++iter) {
-            auto& stored = device_bank.storage.at(iter->second);
-            if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
-                continue;
-            }
-            if (stored.is_evaluated() && !compatible_with_consumer(stored.write_combined, params, device)) {
-                copy_from_uid = iter->second;
-                continue;
-            }
-            merge_tensor_params(stored.params, params, device, stored.is_evaluated());
-            return iter->second;
+    const auto range = device_bank.registered_tensors.equal_range(tensor);
+    for (auto iter = range.first; iter != range.second; ++iter) {
+        auto& stored = device_bank.storage.at(iter->second);
+        if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
+            continue;
         }
-        return std::nullopt;
-    };
-    const auto fingerprint = tensor.embedded_fingerprint();
-    std::optional<int64_t> duplicate;
-    if (fingerprint) {
-        const auto range = device_bank.embedded_tensors.equal_range(*fingerprint);
-        duplicate = find_duplicate(range.first, range.second);
-    } else {
-        const auto range = device_bank.registered_tensors.equal_range(tensor);
-        duplicate = find_duplicate(range.first, range.second);
-    }
-    if (duplicate) {
+        if (stored.is_evaluated() && !compatible_with_consumer(stored.write_combined, params, device)) {
+            copy_from_uid = iter->second;
+            continue;
+        }
+        merge_tensor_params(stored.params, params, device, stored.is_evaluated());
         device_bank.duplicates.push_back(tensor);
-        return *duplicate;
+        return iter->second;
     }
     NPUW_ASSERT(uid_count < std::numeric_limits<int64_t>::max() && "Weights bank uid space exhausted");
     const auto uid = uid_count++;
     device_bank.registered_tensors.emplace(tensor, uid);
-    if (fingerprint) {
-        device_bank.embedded_tensors.emplace(*fingerprint, uid);
-    }
     auto& stored = device_bank.storage[uid];
     stored = {tensor, ov::Tensor(), owner_uid, std::nullopt, copy_from_uid, false};
     merge_tensor_params(stored.params, params, device, false);
@@ -262,7 +245,7 @@ bool same_buffer_layout(const LazyTensor::Meta& a, const LazyTensor::Meta& b) {
 // The source buffer of an earlier owner may have been freed and its address reused by different data, so a hit is
 // only taken after comparing the bytes: the candidate's own source is alive here, the owner's copy is host-accessible.
 Bank::Views Bank::find_earlier_owners(const DeviceBank& device_bank,
-                                      const Candidates& candidates,
+                                      const Pending& candidates,
                                       const std::string& device) {
     struct Match {
         int64_t uid;
@@ -315,7 +298,9 @@ Bank::Views Bank::find_earlier_owners(const DeviceBank& device_bank,
 
 // Within one pass every source buffer is alive, so equal pointers mean the same buffer: the lowest uid owns it and
 // the rest become views of it. Returns the new owners.
-Bank::BufferOwners Bank::split_owners_and_views(const Candidates& candidates, Views& views) {
+Bank::BufferOwners Bank::split_owners_and_views(const DeviceBank& device_bank,
+                                                const Pending& candidates,
+                                                Views& views) {
     BufferOwners owners;
     for (const auto& [uid, lt] : candidates) {
         if (views.count(uid) != 0) {
@@ -328,7 +313,7 @@ Bank::BufferOwners Bank::split_owners_and_views(const Candidates& candidates, Vi
         auto& source_owners = owners[source];
         const auto meta = lt.eval_meta();
         const auto iter_owner = std::find_if(source_owners.begin(), source_owners.end(), [&](int64_t owner_uid) {
-            return same_buffer_layout(meta, candidates.at(owner_uid).eval_meta());
+            return same_buffer_layout(meta, device_bank.storage.at(owner_uid).lt.eval_meta());
         });
         if (iter_owner == source_owners.end()) {
             source_owners.push_back(uid);
@@ -405,7 +390,7 @@ void Bank::evaluate_and_allocate() {
         if (device_for_alloc == "CPU") {
             evaluate_cpu(device_bank, to_process);
         } else {
-            evaluate_and_allocate_on_device(device_bank, to_process, device_for_alloc);
+            evaluate_and_allocate_on_device(device_bank, std::move(to_process), device_for_alloc);
         }
     }  // for (m_device_banks)
     for (auto& tensor : to_detach) {
@@ -463,27 +448,26 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const Pending& to_process
 // processing from different threads. We could separate LazyTensors
 // evaluation and the bank access. But it requires additional rework.
 void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
-                                           const Pending& to_process,
+                                           Pending to_process,
                                            const std::string& device) {
     // Note: not locking here. This is a private function, so Bank should handle the locks around it
     // as we lock in evaluate_and_allocate() now.
-    Candidates candidates;
-    for (const auto& [uid, lt] : to_process) {
-        candidates.emplace(uid, lt);
-    }
+    std::sort(to_process.begin(), to_process.end(), [](const auto& left, const auto& right) {
+        return left.first < right.first;
+    });
 
     // Tensors which only differ by shape from an already allocated one are views of it, not new allocations
     Views views;
     BufferOwners owners;
     if (m_version >= 1u) {
-        views = find_earlier_owners(device_bank, candidates, device);
-        for (const auto& [uid, lt] : candidates) {
+        views = find_earlier_owners(device_bank, to_process, device);
+        for (const auto& [uid, lt] : to_process) {
             const auto& owner_uid = device_bank.storage.at(uid).owner_uid;
             if (owner_uid) {
                 views.emplace(uid, *owner_uid);
             }
         }
-        owners = split_owners_and_views(candidates, views);
+        owners = split_owners_and_views(device_bank, to_process, views);
     }
 
     for (auto iter = views.rbegin(); iter != views.rend(); ++iter) {
@@ -493,8 +477,8 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
     }
 
     std::vector<TensorToAllocate> uids_to_allocated;
-    uids_to_allocated.reserve(candidates.size() - views.size());
-    for (const auto& [uid, lt] : candidates) {
+    uids_to_allocated.reserve(to_process.size() - views.size());
+    for (const auto& [uid, lt] : to_process) {
         if (views.count(uid) == 0) {
             uids_to_allocated.push_back(
                 {lt.eval_meta(), ov::Tensor(), uid, device_bank.storage.at(uid).params.value_or(ov::AnyMap{})});
@@ -730,8 +714,8 @@ LazyTensor Bank::prepare_tensor(const LazyTensor& tensor, const std::string& dev
     if (m_version == 0u) {
         return tensor;
     }
-    const auto prepared = tensor.prepare_weight_source_types();
-    return supports_reshape_views(device) ? prepared.canonicalize_constant_shape() : prepared;
+    const auto prepared = supports_reshape_views(device) ? tensor.canonicalize_constant_shape() : tensor;
+    return prepared.prepare_weight_source_types();
 }
 
 void Bank::deserialize_section(ov::npuw::orc::Stream& stream) {

@@ -87,7 +87,6 @@ public:
     // Data pointer of the Constant behind a plain Constant-backed tensor. nullptr for tensors with
     // transformations, detached tensors and imported (weightless) ones.
     const void* const_data_ptr() const;
-    std::optional<std::size_t> embedded_fingerprint() const;
     // Checks identity and, where available, source bytes against the registered allocation.
     bool is_duplicate_of(const LazyTensor& other, const ov::Tensor& allocated) const;
 
@@ -109,7 +108,6 @@ namespace op {
 // instead of changing the existing v0 layout.
 class Const {
     friend struct ov::npuw::weights::LazyTensorImpl;
-    friend class ov::npuw::weights::LazyTensor;
 
 public:
     static constexpr std::uint16_t kVersion = 0u;

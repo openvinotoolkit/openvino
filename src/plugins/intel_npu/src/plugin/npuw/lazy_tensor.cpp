@@ -615,11 +615,30 @@ struct LazyTensorImpl {
     LazyTensor canonicalize_constant_shape() const;
     LazyTensor prepare_weight_source_types() const;
     void get_transformations(std::vector<LazyTensor::Transform>& vec) const;
+    void validate_weightless_serialization(const ov::npuw::s11n::BF16Cache& bf16_consts) const;
 
     void detach();
 
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     void serialize(ov::npuw::orc::Stream& stream);
+
+    template <typename Op, typename Fn>
+    static void visit_children(Op& operation, Fn&& fn) {
+        using T = std::decay_t<Op>;
+        if constexpr (std::is_same_v<T, op::Concat>) {
+            for (auto& tensor : operation.tensors) {
+                fn(tensor);
+            }
+        } else if constexpr (std::is_same_v<T, op::Unpack>) {
+            fn(operation.w);
+            fn(operation.z);
+            fn(operation.s);
+        } else if constexpr (std::is_same_v<T, op::Gather>) {
+            fn(operation.w);
+        } else if constexpr (!std::is_same_v<T, op::Const>) {
+            fn(operation.tensor);
+        }
+    }
 
     LazyTensor::Transform m_transform;
     std::size_t m_hash = 0;
@@ -957,12 +976,22 @@ ov::Tensor LazyTensorImpl::imported_const_for_comparison() const {
 }
 
 bool LazyTensorImpl::has_embedded_source() const {
-    std::vector<LazyTensor::Transform> transformations;
-    get_transformations(transformations);
-    return std::any_of(transformations.begin(), transformations.end(), [](const auto& transform) {
-        const auto* constant = std::get_if<op::Const>(&transform);
-        return constant && constant->m_embedded_fingerprint.has_value();
-    });
+    return std::visit(
+        [](const auto& operation) {
+            using T = std::decay_t<decltype(operation)>;
+            if constexpr (std::is_same_v<T, op::Const>) {
+                return operation.m_embedded_fingerprint.has_value();
+            } else {
+                bool found = false;
+                visit_children(operation, [&](const LazyTensor& child) {
+                    if (!found && child.m_impl) {
+                        found = child.m_impl->has_embedded_source();
+                    }
+                });
+                return found;
+            }
+        },
+        m_transform);
 }
 
 bool LazyTensorImpl::has_same_sources(const LazyTensorImpl& other) const {
@@ -1035,7 +1064,7 @@ LazyTensor LazyTensorImpl::canonicalize_constant_shape() const {
 }
 
 LazyTensor LazyTensorImpl::prepare_weight_source_types() const {
-    auto prepared = std::make_shared<LazyTensorImpl>(*this);
+    auto transform = m_transform;
     auto prepare_child = [](LazyTensor& child) {
         if (!child.m_impl) {
             return false;
@@ -1047,95 +1076,70 @@ LazyTensor LazyTensorImpl::prepare_weight_source_types() const {
         child = std::move(typed);
         return true;
     };
-    const bool changed = std::visit(overloaded{
-                                        [](op::Const& constant) {
-                                            if (!constant.m_has_offset || constant.m_cached_type != ov::element::f16 ||
-                                                !constant.m_original_type.is_static() || constant.m_canonical_offset ||
-                                                constant.m_record_original_type) {
-                                                return false;
-                                            }
-                                            constant.m_record_original_type = true;
-                                            return true;
-                                        },
-                                        [&prepare_child](op::Concat& op) {
-                                            bool result = false;
-                                            for (auto& tensor : op.tensors) {
-                                                result = prepare_child(tensor) || result;
-                                            }
-                                            return result;
-                                        },
-                                        [&prepare_child](op::Unpack& op) {
-                                            bool result = prepare_child(op.w);
-                                            result = prepare_child(op.z) || result;
-                                            return prepare_child(op.s) || result;
-                                        },
-                                        [&prepare_child](op::Permute& op) {
-                                            return prepare_child(op.tensor);
-                                        },
-                                        [&prepare_child](op::Convert& op) {
-                                            return prepare_child(op.tensor);
-                                        },
-                                        [&prepare_child](op::Subtract128& op) {
-                                            return prepare_child(op.tensor);
-                                        },
-                                        [&prepare_child](op::Reshape& op) {
-                                            return prepare_child(op.tensor);
-                                        },
-                                        [&prepare_child](op::Gather& op) {
-                                            return prepare_child(op.w);
-                                        },
-                                    },
-                                    prepared->m_transform);
+    const bool changed = std::visit(
+        [&prepare_child](auto& operation) {
+            using T = std::decay_t<decltype(operation)>;
+            if constexpr (std::is_same_v<T, op::Const>) {
+                if (!operation.m_has_offset || operation.m_cached_type != ov::element::f16 ||
+                    !operation.m_original_type.is_static() || operation.m_canonical_offset ||
+                    operation.m_record_original_type) {
+                    return false;
+                }
+                operation.m_record_original_type = true;
+                return true;
+            } else {
+                bool result = false;
+                visit_children(operation, [&](LazyTensor& child) {
+                    result = prepare_child(child) || result;
+                });
+                return result;
+            }
+        },
+        transform);
     if (!changed) {
         return LazyTensor();
     }
     LazyTensor result;
-    result.m_impl = std::move(prepared);
+    result.m_impl = std::make_shared<LazyTensorImpl>(*this);
+    result.m_impl->m_transform = std::move(transform);
     return result;
 }
 
 void LazyTensorImpl::get_transformations(std::vector<LazyTensor::Transform>& vec) const {
     vec.push_back(m_transform);
-    std::visit(overloaded{
-                   [&vec](const op::Concat& op) {
-                       for (const auto& lt : op.tensors) {
-                           auto next_tr = lt.get_transformations();
-                           vec.insert(vec.end(), next_tr.begin(), next_tr.end());
-                       }
-                   },
-                   [](const op::Const& op) {
-                       // do nothing
-                   },
-                   [&vec](const op::Convert& op) {
-                       auto next_tr = op.tensor.get_transformations();
-                       vec.insert(vec.end(), next_tr.begin(), next_tr.end());
-                   },
-                   [&vec](const op::Subtract128& op) {
-                       auto next_tr = op.tensor.get_transformations();
-                       vec.insert(vec.end(), next_tr.begin(), next_tr.end());
-                   },
-                   [&vec](const op::Reshape& op) {
-                       auto next_tr = op.tensor.get_transformations();
-                       vec.insert(vec.end(), next_tr.begin(), next_tr.end());
-                   },
-                   [&vec](const op::Permute& op) {
-                       auto next_tr = op.tensor.get_transformations();
-                       vec.insert(vec.end(), next_tr.begin(), next_tr.end());
-                   },
-                   [&vec](const op::Unpack& op) {
-                       auto next_w_tr = op.w.get_transformations();
-                       vec.insert(vec.end(), next_w_tr.begin(), next_w_tr.end());
-                       auto next_z_tr = op.z.get_transformations();
-                       vec.insert(vec.end(), next_z_tr.begin(), next_z_tr.end());
-                       auto next_s_tr = op.s.get_transformations();
-                       vec.insert(vec.end(), next_s_tr.begin(), next_s_tr.end());
-                   },
-                   [&vec](const op::Gather& op) {
-                       auto next_tr = op.w.get_transformations();
-                       vec.insert(vec.end(), next_tr.begin(), next_tr.end());
-                   },
-               },
-               m_transform);
+    std::visit(
+        [&vec](const auto& operation) {
+            visit_children(operation, [&](const LazyTensor& child) {
+                if (child.m_impl) {
+                    child.m_impl->get_transformations(vec);
+                }
+            });
+        },
+        m_transform);
+}
+
+void LazyTensorImpl::validate_weightless_serialization(const ov::npuw::s11n::BF16Cache& bf16_consts) const {
+    std::visit(
+        [&](const auto& operation) {
+            using T = std::decay_t<decltype(operation)>;
+            if constexpr (std::is_same_v<T, op::Const>) {
+                if (!operation.m_has_offset || operation.m_cached_type != ov::element::f16) {
+                    return;
+                }
+                const bool records_original_type = (operation.m_canonical_offset || operation.m_record_original_type) &&
+                                                   operation.m_original_type.is_static();
+                OPENVINO_ASSERT(
+                    records_original_type || bf16_consts.count({operation.m_offset, operation.m_byte_size}) == 0,
+                    "Weightless f16 Const cannot record its original type in the legacy format; use a full cache");
+            } else {
+                visit_children(operation, [&](const LazyTensor& child) {
+                    if (child.m_impl) {
+                        child.m_impl->validate_weightless_serialization(bf16_consts);
+                    }
+                });
+            }
+        },
+        m_transform);
 }
 
 void LazyTensorImpl::detach() {
@@ -1273,24 +1277,8 @@ const void* LazyTensor::const_data_ptr() const {
     return m_impl->const_data_ptr();
 }
 
-std::optional<std::size_t> LazyTensor::embedded_fingerprint() const {
-    if (!m_impl) {
-        return std::nullopt;
-    }
-    const auto* constant = std::get_if<op::Const>(&m_impl->m_transform);
-    return constant ? constant->m_embedded_fingerprint : std::nullopt;
-}
-
 bool LazyTensor::is_duplicate_of(const LazyTensor& other, const ov::Tensor& allocated) const {
-    const auto fingerprint = embedded_fingerprint();
-    const auto other_fingerprint = other.embedded_fingerprint();
-    if (fingerprint && other_fingerprint) {
-        const auto meta = eval_meta();
-        const auto other_meta = other.eval_meta();
-        if (*fingerprint != *other_fingerprint || meta.type != other_meta.type || meta.shape != other_meta.shape) {
-            return false;
-        }
-    } else if (*this != other) {
+    if (*this != other) {
         return false;
     }
     if (m_impl && m_impl != other.m_impl && !std::holds_alternative<op::Const>(m_impl->m_transform) &&
@@ -1355,15 +1343,8 @@ std::vector<LazyTensor::Transform> LazyTensor::get_transformations() const {
 }
 
 void LazyTensor::validate_weightless_serialization(const ov::npuw::s11n::BF16Cache& bf16_consts) const {
-    for (const auto& transform : get_transformations()) {
-        const auto* constant = std::get_if<op::Const>(&transform);
-        if (!constant || !constant->m_has_offset || constant->m_cached_type != ov::element::f16) {
-            continue;
-        }
-        const bool records_original_type =
-            (constant->m_canonical_offset || constant->m_record_original_type) && constant->m_original_type.is_static();
-        OPENVINO_ASSERT(records_original_type || bf16_consts.count({constant->m_offset, constant->m_byte_size}) == 0,
-                        "Weightless f16 Const cannot record its original type in the legacy format; use a full cache");
+    if (m_impl) {
+        m_impl->validate_weightless_serialization(bf16_consts);
     }
 }
 

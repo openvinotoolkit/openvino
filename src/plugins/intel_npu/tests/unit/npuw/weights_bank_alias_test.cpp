@@ -478,6 +478,65 @@ TEST_F(WeightsBankAliasTest, ReshapedViewsShareOneAllocation) {
     EXPECT_EQ(view_impl->owner()->data(), base_tensor.data());
 }
 
+TEST_F(WeightsBankAliasTest, RawViewReregistersAndSurvivesFullBankRoundTrip) {
+    const auto base = make_u8_const({4, 8});
+    const auto view = reshape_const(base, {2, 16});
+    const auto owner_uid = m_bank->registerLT(LazyTensor(base), "NPU");
+    const auto view_uid = m_bank->registerLT(LazyTensor(view), "NPU");
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_bank->registerLT(LazyTensor(view), "NPU"), view_uid);
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 1u);
+
+    std::stringstream serialized;
+    ov::npuw::s11n::write(serialized, *m_bank);
+    Bank restored(m_core, "", "raw-view-restored");
+    ov::npuw::s11n::read(serialized, restored);
+    EXPECT_EQ(restored.get(owner_uid, "NPU").data(), restored.get(view_uid, "NPU").data());
+    EXPECT_EQ(restored.get(view_uid, "NPU").get_shape(), (ov::Shape{2, 16}));
+}
+
+TEST_F(WeightsBankAliasTest, ResizedViewIsSerializedIndependently) {
+    const auto base = make_u8_const({4, 8});
+    const auto owner_uid = m_bank->registerLT(LazyTensor(base), "NPU");
+    const auto view_uid = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+    m_bank->evaluate_and_allocate();
+    auto view = m_bank->get(view_uid, "NPU");
+    view.set_shape({16});
+
+    std::stringstream serialized;
+    ov::npuw::s11n::write(serialized, *m_bank);
+    Bank restored(m_core, "", "resized-view-restored");
+    ov::npuw::s11n::read(serialized, restored);
+    const auto owner = restored.get(owner_uid, "NPU");
+    const auto resized = restored.get(view_uid, "NPU");
+    EXPECT_EQ(resized.get_shape(), (ov::Shape{16}));
+    EXPECT_NE(resized.data(), owner.data());
+    EXPECT_EQ(std::memcmp(resized.data(), owner.data(), resized.get_byte_size()), 0);
+}
+
+TEST_F(WeightsBankAliasTest, ResizedOwnerPreservesSharingAmongViewsAfterRoundTrip) {
+    const auto base = make_u8_const({4, 8});
+    const auto owner_uid = m_bank->registerLT(LazyTensor(base), "NPU");
+    const auto first_uid = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+    const auto second_uid = m_bank->registerLT(LazyTensor(reshape_const(base, {8, 4})), "NPU");
+    m_bank->evaluate_and_allocate();
+    auto owner = m_bank->get(owner_uid, "NPU");
+    owner.set_shape({16});
+
+    std::stringstream serialized;
+    ov::npuw::s11n::write(serialized, *m_bank);
+    Bank restored(m_core, "", "resized-owner-restored");
+    ov::npuw::s11n::read(serialized, restored);
+    const auto first = restored.get(first_uid, "NPU");
+    const auto second = restored.get(second_uid, "NPU");
+    EXPECT_EQ(first.get_shape(), (ov::Shape{2, 16}));
+    EXPECT_EQ(second.get_shape(), (ov::Shape{8, 4}));
+    EXPECT_EQ(first.data(), second.data());
+    const auto expected = make_bytes({4, 8});
+    EXPECT_EQ(std::memcmp(first.data(), expected.data(), expected.size()), 0);
+}
+
 TEST_F(WeightsBankAliasTest, RankOneOwnerHasOneUidAndLaterReshapeSharesIt) {
     for (const bool with_offset : {false, true}) {
         SCOPED_TRACE(with_offset ? "with offset" : "without offset");
@@ -1018,9 +1077,7 @@ TEST_F(WeightsBankAliasTest, EmbeddedFingerprintsIndexDistinctWeightsAndFindDupl
         std::stringstream stream(serialized);
         LazyTensor restored;
         ov::npuw::s11n::read(stream, restored);
-        const auto fingerprint = restored.embedded_fingerprint();
-        ASSERT_TRUE(fingerprint);
-        fingerprints.insert(*fingerprint);
+        fingerprints.insert(restored.get_hash());
         uids.push_back(m_bank->registerLT(restored, "NPU"));
     }
     EXPECT_EQ(fingerprints.size(), count);

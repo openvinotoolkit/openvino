@@ -3238,6 +3238,47 @@ TEST(SerializationTest, BankV1WeightlessPermutePreservesBf16AndRawF16Sources) {
     }
 }
 
+TEST(SerializationTest, BankV1PreparesNestedBf16SourcesWithoutChangingLegacy) {
+    using namespace ov::npuw::s11n;
+    auto source = make_weightless_constant<ov::float16>(
+        ov::element::f16,
+        {1, 2, 2},
+        {ov::float16(1.0f), ov::float16(2.0f), ov::float16(3.0f), ov::float16(4.0f)},
+        0);
+    source->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(source->get_byte_size(), 0, ov::element::bf16);
+    const ov::npuw::weights::LazyTensor first(source);
+    ov::npuw::weights::LazyTensor concat(std::vector<ov::npuw::weights::LazyTensor>{first, first}, 0);
+    auto original = concat.permute({0, 2, 1}).reshape({8});
+    const auto transforms = original.get_transformations();
+    ASSERT_EQ(transforms.size(), 5u);
+    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Reshape>(transforms[0]));
+    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Permute>(transforms[1]));
+    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Concat>(transforms[2]));
+    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Const>(transforms[3]));
+    EXPECT_TRUE(std::holds_alternative<ov::npuw::weights::op::Const>(transforms[4]));
+    const auto expected = original.eval();
+    const BF16Cache bf16_offsets{{0, source->get_byte_size()}};
+    ov::npuw::weights::Bank current(nullptr, "", "nested-current");
+    ov::npuw::weights::Bank legacy(nullptr, "", "nested-legacy", nullptr, 0);
+    auto prepared = current.prepare_tensor(original, "NPU");
+    EXPECT_EQ(prepared, original);
+    EXPECT_EQ(prepared.get_hash(), original.get_hash());
+    EXPECT_NO_THROW(prepared.validate_weightless_serialization(bf16_offsets));
+    EXPECT_THROW(legacy.prepare_tensor(original, "NPU").validate_weightless_serialization(bf16_offsets), ov::Exception);
+
+    std::stringstream serialized;
+    write(serialized, prepared);
+    ov::npuw::weights::LazyTensor restored;
+    read(serialized, restored);
+    WeightsContext::ConstsCache cache;
+    cache[{0, source->get_byte_size()}] = {source};
+    WeightsContext ctx(nullptr, "", cache, bf16_offsets);
+    restored.read_weight(ctx);
+    expect_tensors_equal(expected, restored.eval());
+    expect_lazy_tensor_transform_types_equal(original, restored);
+}
+
 TEST(SerializationTest, OVTypes_LazyTensor_legacy_canonical_bf16_requires_reexport) {
     using namespace ov::npuw::s11n;
     struct LegacyConstPayload {

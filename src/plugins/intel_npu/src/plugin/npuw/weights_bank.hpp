@@ -93,23 +93,20 @@ private:
     struct DeviceBank {
         std::unordered_map<int64_t, StoredTensor> storage;
         std::unordered_multimap<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
-        std::unordered_multimap<std::size_t, int64_t> embedded_tensors;
         std::vector<LazyTensor> duplicates;
         // The source buffer may be gone or its address reused, so a hit is only trusted after comparing the bytes
         BufferOwners aliases;
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
 
-    // uid -> tensor to evaluate, ordered by uid
-    using Candidates = std::map<int64_t, LazyTensor>;
     using Pending = std::vector<std::pair<int64_t, LazyTensor>>;
     // view uid -> uid of the allocation it shares
     using Views = std::map<int64_t, int64_t>;
 
     static Views find_earlier_owners(const DeviceBank& device_bank,
-                                     const Candidates& candidates,
+                                     const Pending& candidates,
                                      const std::string& device);
-    static BufferOwners split_owners_and_views(const Candidates& candidates, Views& views);
+    static BufferOwners split_owners_and_views(const DeviceBank& device_bank, const Pending& candidates, Views& views);
     void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
 
     int64_t register_tensor(DeviceBank& device_bank,
@@ -119,7 +116,7 @@ private:
                             const ov::AnyMap& params);
     const std::string& allocation_device(const std::string& device) const;
     void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process);
-    void evaluate_and_allocate_on_device(DeviceBank& device_bank, const Pending& to_process, const std::string& device);
+    void evaluate_and_allocate_on_device(DeviceBank& device_bank, Pending to_process, const std::string& device);
 
     void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::orc::Version> expected_version = {});
