@@ -249,7 +249,7 @@ bool SDPAOpt::has_bf16_compressed_kv_zero_point(const kernel_impl_params& params
     const auto data_inputs_num = get_data_inputs_num(*desc);
     return params.get_input_layout(data_inputs_num + 2).data_type == ov::element::bf16;
 #else
-    UNUSED(params);
+    (void)params;
     return false;
 #endif
 }
