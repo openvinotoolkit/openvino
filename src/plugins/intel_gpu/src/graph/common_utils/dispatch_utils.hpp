@@ -16,7 +16,8 @@ enum class ChannelName : uint8_t { X = 0, Y = 1, Z = 2, W = 3, U = 4, V = 5, FEA
 
 // Maximum number of work-items along dimension `dim` (0, 1 or 2) of a work-group. Some devices limit each dimension
 // separately (CUDA allows at most 64 along z), so a local size within max_work_group_size can still be unlaunchable.
-// Falls back to max_work_group_size when the per-dimension limit is unknown, and is never below 1.
+// Returns the per-dimension limit capped by max_work_group_size, or max_work_group_size alone when the per-dimension
+// limit is unknown, and is never below 1 (the same as kernel_selector's EngineInfo::GetMaxWorkItemSize()).
 size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim);
 
 std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,

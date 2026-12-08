@@ -14,8 +14,9 @@ namespace ov::intel_gpu {
 using cldnn::format;
 
 size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim) {
-    const uint64_t limit = dim < info.max_work_item_sizes.size() && info.max_work_item_sizes[dim] != 0 ? info.max_work_item_sizes[dim]
-                                                                                                        : info.max_work_group_size;
+    const uint64_t limit = dim < info.max_work_item_sizes.size() && info.max_work_item_sizes[dim] != 0
+                               ? std::min(info.max_work_item_sizes[dim], info.max_work_group_size)
+                               : info.max_work_group_size;
     return std::max<size_t>(1, static_cast<size_t>(limit));
 }
 
