@@ -190,6 +190,36 @@ TEST(InsertVocabSub128ReportTest, ReportsNothingForAShiftedVocabulary) {
     EXPECT_TRUE(shifted.empty());
 }
 
+// A zero point that is not per vocabulary row is not checked by the scale guard, so it is not shifted.
+TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithBroadcastZeroPoint) {
+    for (const auto& zerop_shape : {Shape{1, 1}, Shape{1, kHidden}}) {
+        auto vocab = make_vocab();
+        vocab.zerop =
+            op::v0::Constant::create(element::u8, zerop_shape, std::vector<uint8_t>(shape_size(zerop_shape), 128));
+        std::vector<npuw::Vocab> shifted;
+
+        EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false))) << zerop_shape;
+        EXPECT_TRUE(shifted.empty()) << zerop_shape;
+    }
+}
+
+TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithScalarZeroPoint) {
+    auto vocab = make_vocab();
+    vocab.zerop = op::v0::Constant::create(element::u8, Shape{}, {128});
+    std::vector<npuw::Vocab> shifted;
+
+    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));
+    EXPECT_TRUE(shifted.empty());
+}
+
+TEST(InsertVocabSub128ReportTest, KeepsEmbeddingWithBroadcastZeroPoint) {
+    auto vocab = make_vocab();
+    vocab.zerop = op::v0::Constant::create(element::u8, Shape{1, 1}, {128});
+
+    EXPECT_FALSE(
+        npuw::InsertEmbeddingSub128(std::vector<npuw::Vocab>{vocab}).run_on_model(make_embedding_model(vocab, false)));
+}
+
 // The sequence of LLMCompiledModel: the LM head model is shifted first, then the embedding of the other
 // models with the vocabulary that was reported. Both readers end up with the same shifted graph.
 TEST(InsertVocabSub128ReportTest, EmbeddingAndLmHeadAreShiftedTogether) {

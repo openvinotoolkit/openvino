@@ -1596,6 +1596,27 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiIsUsedOnNpu37xx) {
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
+// An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES on a shared vocabulary skips the compiler and platform checks
+// as before NPUW_LLM_LM_HEAD_ASYM_WAI, unless NPUW_LLM_LM_HEAD_ASYM_WAI is set explicitly too.
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithOldCompilerAndOnNpu37xx) {
+    for (const auto& [platform, compiler] :
+         {std::pair{"5020", ONEAPI_MAKE_VERSION(8, 2)}, std::pair{"3720", ONEAPI_MAKE_VERSION(8, 6)}}) {
+        m_plugin = std::make_shared<ArchAwarePlugin>(platform, 1, compiler);
+        const auto core = attach_mock_core_with_npu_device(m_plugin);
+        const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+        EXPECT_EQ(shifts.lm_head, 2u) << platform;
+        EXPECT_EQ(shifts.prefill, 2u) << platform;
+        EXPECT_EQ(shifts.generate, 2u * shifts.generate_models) << platform;
+    }
+}
+
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiOffWinsOverExplicitSharedVocabulary) {
+    const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "NO"}, {"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
+    EXPECT_EQ(shifts.lm_head, 0u);
+    EXPECT_EQ(shifts.prefill, 0u);
+    EXPECT_EQ(shifts.generate, 0u);
+}
+
 // The compiler that matters is the one of the final LM head config, not the top-level one: the plugin
 // compiler is new (8.5), the driver compiler is old (8.2).
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfHeadOverridesCompilerWithOldOne) {

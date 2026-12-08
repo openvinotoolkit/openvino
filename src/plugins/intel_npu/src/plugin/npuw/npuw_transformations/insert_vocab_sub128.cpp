@@ -84,18 +84,25 @@ void insert_sub128_shifts(const std::shared_ptr<ov::op::v1::Subtract>& subtract)
 
 // Dequantization of a u8 asymmetric vocabulary, shared by the LM head and the embedding matchers:
 //   (Convert(W) - Convert(Z)) * S [-> Convert]
-// W is a 2D u8 table, Z is u8, S is per row ([V, 1]). A vocabulary that is already shifted does not
+// W is a 2D u8 table, Z is a 2D u8 tensor with one row per vocabulary row (as CollectVocabCandidates
+// requires), S is per row ([V, 1]). A vocabulary that is already shifted does not
 // match: the shifts sit between the Converts and the Subtract.
 struct AsymVocabDQ {
     AsymVocabDQ() {
         weight = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8) && opp::rank_equals(2));
-        zerop = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8));
+        zerop = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8) && opp::rank_equals(2));
         scale = opp::wrap_type<ov::op::v0::Constant>(opp::shape_matches("?, 1"));
         const auto weight_convert = opp::wrap_type<ov::op::v0::Convert>({weight});
         const auto zerop_convert = opp::wrap_type<ov::op::v0::Convert>({zerop});
         subtract = opp::wrap_type<ov::op::v1::Subtract>({weight_convert, zerop_convert});
         const auto scaled = opp::wrap_type<ov::op::v1::Multiply>({subtract, scale});
         output = opp::optional<ov::op::v0::Convert>({scaled});
+    }
+
+    // A scalar or broadcast zero point is not a candidate of CollectVocabCandidates, so the scale
+    // guard never sees it: such a vocabulary must not be shifted either.
+    bool per_row(const opp::PatternValueMap& values) const {
+        return values.at(zerop).get_shape()[0] == values.at(weight).get_shape()[0];
     }
 
     Vocab vocab(const opp::PatternValueMap& values) const {
@@ -144,6 +151,9 @@ public:
 
         auto callback = [=](opp::Matcher& matcher) {
             const auto& values = matcher.get_pattern_value_map();
+            if (!dq.per_row(values)) {
+                return false;
+            }
             dq.shift(values);
             if (shifted) {
                 shifted->push_back(dq.vocab(values));
@@ -167,6 +177,9 @@ public:
 
         auto callback = [=](opp::Matcher& matcher) {
             const auto& values = matcher.get_pattern_value_map();
+            if (!dq.per_row(values)) {
+                return false;
+            }
             // Only the Gather over the vocabulary of the LM head: other u8 tables (for example, per-layer
             // embeddings) are not shared with it.
             const auto vocab = dq.vocab(values);
@@ -331,8 +344,7 @@ bool ov::npuw::DetectVocabSharing::run_on_model(const std::shared_ptr<ov::Model>
     // that does not share the embedding vocabulary would be marked too, so detection stops here.
     if (lm_head_count > 1) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but the model has "
-                 << lm_head_count
-                 << " LM-head outputs. Only one LM head is supported. Sub128 graph transformations are skipped.");
+                 << lm_head_count << " LM-head outputs. Only one LM head is supported. Vocabulary sharing is skipped.");
         return false;
     }
 
@@ -348,18 +360,18 @@ bool ov::npuw::DetectVocabSharing::run_on_model(const std::shared_ptr<ov::Model>
 
     if (embedding_vocabs.empty() && lm_head_vocabs.empty()) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but no embedding Gather or LM-head MatMul "
-                 "vocabulary was detected. Sub128 graph transformations are skipped.");
+                 "vocabulary was detected. Vocabulary sharing is skipped.");
     } else if (embedding_vocabs.empty()) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but no embedding Gather vocabulary was detected. "
-                 "Sub128 graph transformations are skipped.");
+                 "Vocabulary sharing is skipped.");
         log_vocab_names("LM-head candidate:", lm_head_vocabs.front());
     } else if (lm_head_vocabs.empty()) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but no LM-head MatMul vocabulary was detected. "
-                 "Sub128 graph transformations are skipped.");
+                 "Vocabulary sharing is skipped.");
         log_vocab_names("Embedding candidate:", embedding_vocabs.front());
     } else {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but embedding and LM-head vocabularies are "
-                 "not backed by the same storage. Sub128 graph transformations are skipped.");
+                 "not backed by the same storage. Vocabulary sharing is skipped.");
         log_vocab_names("Embedding candidate:", embedding_vocabs.front());
         log_vocab_names("LM-head candidate:", lm_head_vocabs.front());
     }

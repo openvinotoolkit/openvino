@@ -1645,12 +1645,18 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     // weights-as-inputs closure in the weights bank, instead of a constant in the LM head blob that the NPU reads
     // from coherent memory on every token. A shared vocabulary needs it: then the embedding Gather in the prefill
     // and generate models is shifted too, so that all of them read one i8 table.
-    const bool lm_head_wai_by_user =
-        npuw_llm_props.count(std::string(::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI::key())) > 0;
-    const bool lm_head_wai = lm_head_model && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>() &&
-                             vocab_is_closure(lm_head_config) &&
-                             (lm_head_wai_by_user || lm_head_supports_asym_wai(plugin, npudesc, lm_head_config)) &&
-                             !lm_head_has_f16_subnormal_scale(lm_head_model);
+    // An explicit NPUW_LLM_LM_HEAD_ASYM_WAI skips the compiler and platform checks. Without it, an explicit
+    // NPUW_LLM_VOCAB_ASYM_SHARED=YES on a detected shared vocabulary skips them too, as before this option.
+    const auto set_by_user = [&npuw_llm_props](const std::string& key) {
+        return npuw_llm_props.count(key) > 0;
+    };
+    const bool lm_head_wai_by_user = set_by_user(std::string(::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI::key()));
+    const bool shared_vocab_by_user = !lm_head_wai_by_user && embedding_shares_lm_head_vocab &&
+                                      set_by_user(std::string(::intel_npu::NPUW_LLM_VOCAB_ASYM_SHARED::key()));
+    const bool lm_head_wai =
+        lm_head_model && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>() && vocab_is_closure(lm_head_config) &&
+        (lm_head_wai_by_user || shared_vocab_by_user || lm_head_supports_asym_wai(plugin, npudesc, lm_head_config)) &&
+        !lm_head_has_f16_subnormal_scale(lm_head_model);
     // The embedding Gather in the prefill and generate models is shifted only if it reads the LM head vocabulary.
     const bool shift_embeddings = lm_head_wai && embedding_shares_lm_head_vocab && vocab_is_closure(prefill_config) &&
                                   vocab_is_closure(generate_config);
@@ -1661,7 +1667,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
     if (lm_head_wai) {
         std::vector<ov::npuw::Vocab> lm_head_vocabs;
-        ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model);
+        if (ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model)) {
+            LOG_INFO("LM head u8 asymmetric vocabulary is shifted by 128 and becomes weights-as-inputs.");
+        } else {
+            LOG_INFO("LM head has no u8 asymmetric vocabulary - Sub128 insertion is skipped.");
+        }
         if (shift_embeddings) {
             // InsertEmbeddingSub128 shifts only a Gather that reads one of the shifted LM head vocabularies.
             for (const auto& embedding_model : generate_model_variants) {
