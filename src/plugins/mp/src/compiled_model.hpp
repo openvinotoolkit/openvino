@@ -16,8 +16,7 @@
 #include "mp/mp_config.hpp"
 #include "mp_blob.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 /// The model-level ports of a compiled model restored from a blob.
 struct ImportedPorts {
@@ -129,5 +128,4 @@ private:
     mutable std::unique_ptr<RankWorkers> m_rank_workers;
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

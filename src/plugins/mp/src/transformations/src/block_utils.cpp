@@ -20,10 +20,7 @@
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "transformations/utils/utils.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
-namespace blocks {
+namespace ov::mp::tp::blocks {
 
 bool is_transparent(const ov::Node* node) {
     return ov::is_type_any_of<
@@ -551,7 +548,4 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
     }
 }
 
-}  // namespace blocks
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp::blocks

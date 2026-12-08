@@ -12,13 +12,7 @@
 
 #include "openvino/itt.hpp"
 
-namespace ov {
-namespace mp {
-namespace itt {
-namespace domains {
+namespace ov::mp::itt::domains {
 OV_ITT_DOMAIN(mp_plugin, "ov::mp::plugin");
 OV_ITT_DOMAIN(mp_inference, "ov::mp::inference");
-}  // namespace domains
-}  // namespace itt
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::itt::domains

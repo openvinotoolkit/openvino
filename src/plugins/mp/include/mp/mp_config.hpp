@@ -20,8 +20,7 @@
 #    define OV_CONFIG_MP_DEBUG_GLOBAL_OPTION(...)
 #endif
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 struct MPConfig : public ov::PluginConfig {
     MPConfig() = default;
@@ -112,8 +111,7 @@ private:
 #include "mp/options.inl"
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp
 
 #undef OV_CONFIG_MP_DEBUG_OPTION
 #undef OV_CONFIG_MP_DEBUG_GLOBAL_OPTION

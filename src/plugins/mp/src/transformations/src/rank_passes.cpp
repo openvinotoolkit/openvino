@@ -21,9 +21,7 @@
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 namespace {
 
@@ -244,6 +242,4 @@ bool TPInsertCollectives::run_on_model(const std::shared_ptr<ov::Model>& model) 
     return inserted;
 }
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

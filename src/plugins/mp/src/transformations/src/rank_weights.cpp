@@ -10,9 +10,7 @@
 #include "openvino/op/constant.hpp"
 #include "mp_transformations/annotations.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 namespace {
 
 size_t device_bytes(const ov::op::v0::Constant& constant) {
@@ -68,6 +66,4 @@ size_t min_world_size(const RankWeights& weights, size_t free_bytes) {
     return std::max<size_t>(1, (weights.split + room - 1) / room);
 }
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

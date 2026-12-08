@@ -9,8 +9,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/properties.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 RemoteContext::RemoteContext(std::vector<std::string> device_names, ov::SoPtr<ov::IRemoteContext> rank0_context)
     : m_properties{{ov::execution_devices.name(), std::move(device_names)}},
@@ -38,5 +37,4 @@ ov::SoPtr<ov::ITensor> RemoteContext::create_host_tensor(const ov::element::Type
     return m_rank0_context->create_host_tensor(type, shape);
 }
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

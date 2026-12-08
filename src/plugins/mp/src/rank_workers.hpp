@@ -13,8 +13,7 @@
 #include <thread>
 #include <vector>
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 /// Runs one function per rank on threads that live as long as the compiled model.
 /// Every rank has its own thread, rank 0 included, and the caller only hands the
@@ -136,5 +135,4 @@ private:
     const std::function<void(std::size_t)>* m_body{nullptr};
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

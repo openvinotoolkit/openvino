@@ -10,9 +10,7 @@
 
 #include "openvino/pass/pass.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 /// Proves the tp_shard / tp_role annotations of an analyzed model (global shapes) or throws naming the node.
 ///
@@ -36,6 +34,4 @@ private:
     std::ostream* m_dump;
 };
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

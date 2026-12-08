@@ -15,9 +15,7 @@
 #include "mp_transformations/verifier.hpp"
 #include "transformations/utils/utils.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 namespace {
 
@@ -106,6 +104,4 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     return true;
 }
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

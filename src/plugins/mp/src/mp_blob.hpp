@@ -17,8 +17,7 @@
 #include "openvino/core/partial_shape.hpp"
 #include "openvino/core/type/element_type.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 /// \brief On-stream layout of an MP compiled blob.
 ///
@@ -151,5 +150,4 @@ inline Port read_port(std::istream& s) {
 }
 
 }  // namespace mp_blob
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

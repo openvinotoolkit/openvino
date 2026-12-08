@@ -12,9 +12,7 @@
 
 #include "openvino/pass/pass.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 struct TPAnalyzerConfig {
     uint32_t world_size = 2;
@@ -201,6 +199,4 @@ public:
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

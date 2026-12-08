@@ -16,8 +16,7 @@
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/util/common_util.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 void write_log(const std::string& message) {
     static std::mutex mutex;
@@ -86,5 +85,4 @@ std::vector<ov::PropertyName> MPConfig::supported_properties() const {
     return properties;
 }
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

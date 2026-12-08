@@ -20,8 +20,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "mp/itt.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 namespace {
 
@@ -474,5 +473,4 @@ std::vector<ov::ProfilingInfo> InferRequest::get_profiling_info() const {
     return m_rank_requests[0]->get_profiling_info();
 }
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

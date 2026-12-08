@@ -9,9 +9,7 @@
 
 #include "openvino/pass/pass.hpp"
 
-namespace ov {
-namespace mp {
-namespace tp {
+namespace ov::mp::tp {
 
 /// How TPWeightShardingPass cut one rank's weights.
 struct TPShardingStats {
@@ -67,6 +65,4 @@ private:
     uint32_t m_world_size;
 };
 
-}  // namespace tp
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp::tp

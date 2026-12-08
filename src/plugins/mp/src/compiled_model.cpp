@@ -14,8 +14,7 @@
 #include "mp/itt.hpp"
 #include "mp_blob.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 namespace {
 ov::SoPtr<ov::IRemoteContext> make_context(const std::vector<ov::SoPtr<ov::ICompiledModel>>& rank_compiled,
@@ -206,5 +205,4 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     return m_rank_compiled.front()->get_property(name);
 }
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp

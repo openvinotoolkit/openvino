@@ -11,8 +11,7 @@
 #include "openvino/runtime/iplugin.hpp"
 #include "mp/mp_config.hpp"
 
-namespace ov {
-namespace mp {
+namespace ov::mp {
 
 class Plugin : public ov::IPlugin {
 public:
@@ -104,5 +103,4 @@ private:
     ov::AnyMap m_device_config;
 };
 
-}  // namespace mp
-}  // namespace ov
+}  // namespace ov::mp
