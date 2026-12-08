@@ -259,10 +259,10 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     call.kv_padded = m_compiled_model->kv_bucket(std::max<std::size_t>(call.kv, 1));
     const auto S = call.seq, Sb = call.seq_padded, P = call.kv, Pb = call.kv_padded;
 
-    // Generation variants fold the mask into the attention when that keeps its probabilities, otherwise the
-    // variant with the mask input is used
-    const bool fold =
-        m_compiled_model->folds_mask(n_gen) && ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
+    // Generation variants fold the mask into the attention only when that is exact: the padded KV slots are
+    // masked out with the fp16 lowest, which folding would clamp, so the KV length must fill its bucket
+    const bool fold = m_compiled_model->folds_mask(n_gen) && Pb == P &&
+                      ov::npuw::bagel::mask_can_be_folded(mask->data<const float>(), S, P + S);
     auto& variant = variant_for(m_compiled_model->lm_variant({Sb, n_gen, Pb, fold}));
 
     const auto zero = [](const ov::SoPtr<ov::ITensor>& t) {
@@ -293,11 +293,14 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         for (std::size_t r = 0; r < S; ++r) {
             const auto* s = src + r * src_cols;
             auto* d = dst + r * dst_cols;
-            std::transform(s, s + P, d, [](float v) {
-                return std::max(v, kMaskedOut);
+            // A folded variant is only given masks that need no change, the others get rows shifted to a maximum
+            // of 0 so that clamping to the fp16 range keeps the differences between large finite biases
+            const auto shift = fold ? 0.0f : ov::npuw::bagel::mask_row_shift(s, src_cols);
+            std::transform(s, s + P, d, [shift](float v) {
+                return ov::npuw::bagel::to_variant_bias(v, shift);
             });
-            std::transform(s + P, s + P + S, d + Pb, [](float v) {
-                return std::max(v, kMaskedOut);
+            std::transform(s + P, s + P + S, d + Pb, [shift](float v) {
+                return ov::npuw::bagel::to_variant_bias(v, shift);
             });
         }
         for (std::size_t r = S; r < Sb; ++r) {

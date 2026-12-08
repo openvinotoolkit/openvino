@@ -84,12 +84,13 @@ std::shared_ptr<ov::Model> make_attention_model() {
                                        "bagel_attention");
 }
 
-// Runs a static variant on the CPU plugin with a mask whose rows all equal `mask_row`. q, k and v are fixed values,
-// or with `mask_decides` q = k = 0 and v is 0 for the first key and 1 for the others, so the output is the share of
-// attention that does not go to the first key
+// q, k and v values for run_attention(): the flat index of the element in the input of that name
+using AttentionFill = std::function<float(const std::string&, std::size_t)>;
+
+// Runs a static variant on the CPU plugin with a mask whose rows all equal `mask_row`
 std::vector<float> run_attention(const std::shared_ptr<ov::Model>& model,
                                  const std::vector<float>& mask_row,
-                                 bool mask_decides = false) {
+                                 const AttentionFill& fill = nullptr) {
     ov::Core core;
     auto request =
         core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
@@ -103,16 +104,22 @@ std::vector<float> run_attention(const std::shared_ptr<ov::Model>& model,
             }
         } else if (name == "q" || name == "k" || name == "v") {
             for (std::size_t i = 0; i < tensor.get_size(); ++i) {
-                const bool first_key = (i / 4) % 8 == 0;
-                tensor.data<float>()[i] = mask_decides
-                                              ? (name == "v" && !first_key ? 1.f : 0.f)
-                                              : std::sin(0.37f * static_cast<float>(i) + (name == "v" ? 1.f : 0.f));
+                tensor.data<float>()[i] =
+                    fill ? fill(name, i) : std::sin(0.37f * static_cast<float>(i) + (name == "v" ? 1.f : 0.f));
             }
         }
     }
     request.infer();
     const auto out = request.get_output_tensor();
     return std::vector<float>(out.data<float>(), out.data<float>() + out.get_size());
+}
+
+std::vector<float> repeat_rows(const std::vector<float>& row, std::size_t rows) {
+    std::vector<float> mask;
+    for (std::size_t r = 0; r < rows; ++r) {
+        mask.insert(mask.end(), row.begin(), row.end());
+    }
+    return mask;
 }
 
 // Without und_index and gen_index the model is compiled once per input shape
@@ -343,18 +350,35 @@ TEST_F(BagelCompiledModelTest, MaskFoldingNeedsSeveralGenerationTokens) {
     EXPECT_FALSE(disabled->folds_mask(2));
 }
 
-TEST_F(BagelCompiledModelTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
-    const auto devices = ov::Core().get_available_devices();
-    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
-        GTEST_SKIP() << "the CPU plugin is needed to evaluate the variants";
+// The attention model compiled twice: with the mask as an SDPA input, and with the mask folded into Q.K^T
+class BagelMaskFoldingTest : public BagelCompiledModelTest {
+protected:
+    void SetUp() override {
+        BagelCompiledModelTest::SetUp();
+        const auto devices = ov::Core().get_available_devices();
+        if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+            GTEST_SKIP() << "the CPU plugin is needed to evaluate the variants";
+        }
+        m_compiled = create_compiled_model(make_attention_model(), {}, m_recorder);
+        m_compiled->lm_variant({4, 2, 4});
+        m_compiled->lm_variant({4, 2, 4, true});
+        ASSERT_EQ(m_recorder.calls().size(), 2u);
     }
-    RecordingFactory recorder;
-    const auto compiled = create_compiled_model(make_attention_model(), {}, recorder);
 
-    compiled->lm_variant({4, 1, 4});        // one generation token: the mask stays an SDPA input
-    compiled->lm_variant({4, 2, 4, true});  // several generation tokens: the mask is folded into Q.K^T
-    ASSERT_EQ(recorder.calls().size(), 2u);
-    const auto count_sdpa_inputs = [](const std::shared_ptr<ov::Model>& model) {
+    std::vector<float> run_with_mask_input(const std::vector<float>& mask_row, const AttentionFill& fill = nullptr) {
+        return run_attention(m_recorder.calls()[0].model, mask_row, fill);
+    }
+
+    std::vector<float> run_folded(const std::vector<float>& mask_row, const AttentionFill& fill = nullptr) {
+        return run_attention(m_recorder.calls()[1].model, mask_row, fill);
+    }
+
+    RecordingFactory m_recorder;
+    std::unique_ptr<ov::npuw::BagelCompiledModel> m_compiled;
+};
+
+TEST_F(BagelMaskFoldingTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
+    const auto sdpa_inputs = [](const std::shared_ptr<ov::Model>& model) {
         for (const auto& op : model->get_ordered_ops()) {
             if (const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
                 return sdpa->get_input_size();
@@ -362,78 +386,133 @@ TEST_F(BagelCompiledModelTest, FoldedMaskGivesTheSameAttentionAsTheMaskInput) {
         }
         return std::size_t{0};
     };
-    ASSERT_EQ(count_sdpa_inputs(recorder.calls()[0].model), 4u);
-    ASSERT_EQ(count_sdpa_inputs(recorder.calls()[1].model), 3u);
+    ASSERT_EQ(sdpa_inputs(m_recorder.calls()[0].model), 4u);
+    ASSERT_EQ(sdpa_inputs(m_recorder.calls()[1].model), 3u);
 
-    // Finite non-zero values must act as additive biases, not only 0 and "masked out"
-    const std::vector<float> mask_row{0.f, -1.5f, 2.f, 300.f, -400.f, -20000.f, -65504.f, 0.f};
-    std::vector<float> rows;
-    for (int r = 0; r < 4; ++r) {
-        rows.insert(rows.end(), mask_row.begin(), mask_row.end());
-    }
-    ASSERT_TRUE(bagel::mask_can_be_folded(rows.data(), 4, mask_row.size()));
-    const auto expected = run_attention(recorder.calls()[0].model, mask_row);
-    const auto folded = run_attention(recorder.calls()[1].model, mask_row);
+    // Finite biases of either sign act as additive biases, not only 0 and "masked out"
+    const std::vector<float> mask_row{0.f, -1.5f, 2.f, 300.f, -400.f, 0.f, -3.f, 0.5f};
+    ASSERT_TRUE(bagel::mask_can_be_folded(repeat_rows(mask_row, 4).data(), 4, mask_row.size()));
 
+    const auto expected = run_with_mask_input(mask_row);
+    const auto folded = run_folded(mask_row);
     ASSERT_EQ(folded.size(), expected.size());
     for (std::size_t i = 0; i < expected.size(); ++i) {
         EXPECT_NEAR(folded[i], expected[i], 1e-4f) << "element " << i;
     }
 }
 
-// A bias below the clamp is only safe when the row has an entry far above it: -20000 and -30000 differ by 10000,
-// but both would be clamped to the same value
-TEST(BagelMaskFolding, DecidesFromTheMaskValues) {
-    const auto foldable = [](const std::vector<float>& row, std::size_t rows = 4) {
-        std::vector<float> mask;
-        for (std::size_t r = 0; r < rows; ++r) {
-            mask.insert(mask.end(), row.begin(), row.end());
-        }
-        return bagel::mask_can_be_folded(mask.data(), rows, row.size());
+// Folding clamps the biases, which is only exact if no bias is clamped. These masks would change the attention
+// probabilities when folded, so they are not folded
+TEST_F(BagelMaskFoldingTest, MasksThatNeedClampingKeepTheirProbabilities) {
+    const auto share_of_attention_not_on_the_first_key = [](const std::string& name, std::size_t i) {
+        return name == "v" && (i / 4) % 8 != 0 ? 1.f : 0.f;  // q = k = 0, so only the mask decides
     };
-    const auto inf = std::numeric_limits<float>::infinity();
 
-    EXPECT_TRUE(foldable({0.f, 0.f, -65504.f, -65504.f}));  // the usual padding mask
-    EXPECT_TRUE(foldable({0.f, -inf, 2.f, -300.f}));        // biases within the limit, a masked-out entry
-    EXPECT_TRUE(foldable({0.f, -20000.f, -30000.f}));       // far below the best entry: weight is zero anyway
-    EXPECT_TRUE(foldable({-100.f, -65504.f}));              // best entry is within the limit's half
-    EXPECT_FALSE(foldable({-20000.f, -30000.f}));           // the difference between them matters
-    EXPECT_FALSE(foldable({-600.f, -65504.f}));             // best entry is clamped itself
-    EXPECT_FALSE(foldable({-inf, -inf}));                   // nothing to attend to
-    EXPECT_FALSE(foldable({0.f, 600.f}));                   // a large positive bias is clamped
-    EXPECT_FALSE(foldable({0.f, std::nanf("")}));
-    EXPECT_FALSE(foldable({0.f, 1.f}, 0));  // no rows
-
-    std::vector<float> unequal_rows{0.f, 0.f, 0.f, -65504.f};
-    EXPECT_FALSE(bagel::mask_can_be_folded(unequal_rows.data(), 2, 2));
-}
-
-TEST_F(BagelCompiledModelTest, LargeFiniteBiasesAreNotFoldedAndKeepTheirProbabilities) {
-    const auto devices = ov::Core().get_available_devices();
-    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
-        GTEST_SKIP() << "the CPU plugin is needed to evaluate the variants";
-    }
-    RecordingFactory recorder;
-    const auto compiled = create_compiled_model(make_attention_model(), {}, recorder);
-    compiled->lm_variant({4, 2, 4});
-    compiled->lm_variant({4, 2, 4, true});
-    ASSERT_EQ(recorder.calls().size(), 2u);
-
-    // q = k = 0, so only the mask decides: the first key wins by 10000 and takes all of the attention
-    const std::vector<float> mask_row{-20000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f};
-    std::vector<float> rows;
-    for (int r = 0; r < 4; ++r) {
-        rows.insert(rows.end(), mask_row.begin(), mask_row.end());
-    }
-    EXPECT_FALSE(bagel::mask_can_be_folded(rows.data(), 4, mask_row.size()));
-
-    for (const auto value : run_attention(recorder.calls()[0].model, mask_row, true)) {
+    // Key 0 wins by 10000 over the others and takes all of the attention, but both biases would clamp to one value
+    const std::vector<float>
+        large_biases{-20000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f, -30000.f};
+    EXPECT_FALSE(bagel::mask_can_be_folded(repeat_rows(large_biases, 4).data(), 4, large_biases.size()));
+    for (const auto value : run_with_mask_input(large_biases, share_of_attention_not_on_the_first_key)) {
         EXPECT_NEAR(value, 0.f, 1e-4f);
     }
-    // Folding would clamp every bias to the same value and spread the attention evenly over the 8 keys
-    for (const auto value : run_attention(recorder.calls()[1].model, mask_row, true)) {
+    for (const auto value : run_folded(large_biases, share_of_attention_not_on_the_first_key)) {
         EXPECT_NEAR(value, 7.f / 8.f, 1e-3f);
     }
+
+    // The scores are added before the softmax: here key 1 scores 600 and its bias is -600, so both keys get half of
+    // the attention (the others are masked out); clamping -600 to -512 gives key 1 all of it
+    const std::vector<float>
+        bias_against_a_high_score{0.f, -600.f, -65504.f, -65504.f, -65504.f, -65504.f, -65504.f, -65504.f};
+    const auto score_of_key_1_is_600 = [](const std::string& name, std::size_t i) {
+        const auto key = (i / 4) % 8;
+        if (name == "q") {
+            return i % 4 == 0 ? 1.f : 0.f;
+        }
+        if (name == "k") {
+            return key == 1 && i % 4 == 0 ? 1200.f : 0.f;  // q.k / sqrt(4) = 600
+        }
+        return key == 1 ? 1.f : 0.f;  // v
+    };
+    EXPECT_FALSE(bagel::mask_can_be_folded(repeat_rows(bias_against_a_high_score, 4).data(),
+                                           4,
+                                           bias_against_a_high_score.size()));
+    for (const auto value : run_with_mask_input(bias_against_a_high_score, score_of_key_1_is_600)) {
+        EXPECT_NEAR(value, 0.5f, 1e-3f);
+    }
+    for (const auto value : run_folded(bias_against_a_high_score, score_of_key_1_is_600)) {
+        EXPECT_NEAR(value, 1.f, 1e-3f);
+    }
+}
+
+// The mask a variant with the mask input gets must keep the probabilities of the original one, also for biases
+// beyond the fp16 range: the second key has to get exp(-1) / (1 + exp(-1)) = 0.2689 of the attention
+TEST_F(BagelMaskFoldingTest, LargeFiniteBiasesKeepTheirDifferencesInTheMaskInput) {
+    const auto second_key_only = [](const std::string& name, std::size_t i) {
+        return name == "v" && (i / 4) % 8 == 1 ? 1.f : 0.f;  // q = k = 0, so only the mask decides
+    };
+    const std::vector<float> row{-70000.f, -70001.f, -80000.f, -80000.f, -80000.f, -80000.f, -80000.f, -80000.f};
+    const auto variant_row = [&](const std::function<float(float)>& bias) {
+        std::vector<float> result;
+        for (const auto value : row) {
+            result.push_back(bias(value));
+        }
+        return result;
+    };
+
+    const auto shift = bagel::mask_row_shift(row.data(), row.size());
+    EXPECT_EQ(shift, -70000.f);
+    const auto shifted = variant_row([&](float v) {
+        return bagel::to_variant_bias(v, shift);
+    });
+    EXPECT_EQ(shifted[0], 0.f);
+    EXPECT_EQ(shifted[1], -1.f);
+    for (const auto value : run_with_mask_input(shifted, second_key_only)) {
+        EXPECT_NEAR(value, 0.2689f, 1e-3f);
+    }
+
+    // Clamping each entry on its own makes all keys equal
+    const auto clamped = variant_row([](float v) {
+        return std::max(v, bagel::kMaskedOut);
+    });
+    for (const auto value : run_with_mask_input(clamped, second_key_only)) {
+        EXPECT_NEAR(value, 0.125f, 1e-3f);
+    }
+}
+
+TEST(BagelMaskFolding, ShiftsRowsToAMaximumOfZeroWithoutMovingMaskedOutEntries) {
+    const auto inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> row{-5.f, 3.f, -inf, 1.f};
+    const auto shift = bagel::mask_row_shift(row.data(), row.size());
+
+    EXPECT_EQ(shift, 3.f);
+    EXPECT_EQ(bagel::to_variant_bias(row[0], shift), -8.f);
+    EXPECT_EQ(bagel::to_variant_bias(row[1], shift), 0.f);
+    EXPECT_EQ(bagel::to_variant_bias(row[2], shift), bagel::kMaskedOut);  // masked out stays masked out
+    EXPECT_EQ(bagel::to_variant_bias(row[3], shift), -2.f);
+
+    const std::vector<float> all_masked_out{-inf, -inf};
+    EXPECT_EQ(bagel::mask_row_shift(all_masked_out.data(), all_masked_out.size()), 0.f);
+}
+
+TEST(BagelMaskFolding, OnlyAdmitsEqualRowsOfBiasesThatNeedNoClamping) {
+    const auto foldable = [](const std::vector<float>& row, std::size_t rows = 4) {
+        return bagel::mask_can_be_folded(repeat_rows(row, rows).data(), rows, row.size());
+    };
+    const auto inf = std::numeric_limits<float>::infinity();
+    const auto limit = bagel::kFoldedMaskBiasLimit;
+
+    EXPECT_TRUE(foldable({0.f, 0.f, 0.f, 0.f}));
+    EXPECT_TRUE(foldable({0.f, -1.5f, 2.f, 300.f, -400.f}));
+    EXPECT_TRUE(foldable({limit, -limit}));
+    EXPECT_FALSE(foldable({0.f, -65504.f}));  // the padding of the KV slots
+    EXPECT_FALSE(foldable({0.f, -inf}));
+    EXPECT_FALSE(foldable({0.f, limit + 1.f}));
+    EXPECT_FALSE(foldable({-600.f, 0.f}));
+    EXPECT_FALSE(foldable({0.f, std::nanf("")}));
+    EXPECT_FALSE(foldable({0.f, 1.f}, 0));
+
+    const std::vector<float> unequal_rows{0.f, 0.f, 0.f, 1.f};
+    EXPECT_FALSE(bagel::mask_can_be_folded(unequal_rows.data(), 2, 2));
 }
 
 // --- Per-shape variants -----------------------------------------------------

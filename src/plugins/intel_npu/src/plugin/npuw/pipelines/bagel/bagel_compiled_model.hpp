@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -37,12 +38,32 @@ inline bool port_has_prefix(const ov::Output<const ov::Node>& port, const std::s
 // fp16 lowest: the request clamps masks to it before they reach a variant
 constexpr float kMaskedOut = -65504.0f;
 
-// A folded variant adds one mask row to every score row, as a column of K scaled by sqrt(E + 1). Biases are
+// The softmax does not change when a constant is added to a whole row of the mask, so variants get rows shifted
+// to a maximum of 0. Clamping to the fp16 lowest alone would erase the differences between large finite biases
+// such as -70000 and -70001. The shift is the largest finite value of the row, or 0 if it has none
+inline float mask_row_shift(const float* row, std::size_t cols) {
+    float shift = -std::numeric_limits<float>::infinity();
+    for (std::size_t c = 0; c < cols; ++c) {
+        if (std::isfinite(row[c]) && row[c] > shift) {
+            shift = row[c];
+        }
+    }
+    return std::isfinite(shift) ? shift : 0.0f;
+}
+
+// A mask value as a variant sees it: shifted by its row's shift and limited to the fp16 range. Only differences
+// beyond that range are lost, and those are masked out anyway
+inline float to_variant_bias(float value, float shift) {
+    return std::max(value - shift, kMaskedOut);
+}
+
+// A folded variant adds one mask row to every score row, as a column of K scaled by sqrt(E + 1). The bias is
 // clamped to +-kFoldedMaskBiasLimit there, which keeps that column within fp16 range for E up to ~4000
 constexpr float kFoldedMaskBiasLimit = 512.0f;
 
-// Folding keeps the attention probabilities only if all rows are equal and the clamp cannot change a probability:
-// every bias is within the limit, or below it and so far under the row maximum that its weight is zero either way
+// Folding is exact only if nothing is clamped: the attention scores are added to the biases before the softmax and
+// are not bounded, so a clamped bias can change the probabilities. Masks with such entries, including the -inf
+// like padding of KV slots, keep the variant with the mask input. All rows must also be equal
 inline bool mask_can_be_folded(const float* mask, std::size_t rows, std::size_t cols) {
     if (rows == 0 || cols == 0) {
         return false;
@@ -52,16 +73,8 @@ inline bool mask_can_be_folded(const float* mask, std::size_t rows, std::size_t 
             return false;
         }
     }
-    float highest = -std::numeric_limits<float>::infinity();
     for (std::size_t c = 0; c < cols; ++c) {
-        highest = std::max(highest, std::max(mask[c], kMaskedOut));
-    }
-    for (std::size_t c = 0; c < cols; ++c) {
-        const auto bias = std::max(mask[c], kMaskedOut);
-        if (!(bias <= kFoldedMaskBiasLimit)) {  // also rejects NaN
-            return false;
-        }
-        if (bias < -kFoldedMaskBiasLimit && !(highest >= -kFoldedMaskBiasLimit / 2)) {
+        if (!(std::fabs(mask[c]) <= kFoldedMaskBiasLimit)) {  // also rejects NaN and infinities
             return false;
         }
     }

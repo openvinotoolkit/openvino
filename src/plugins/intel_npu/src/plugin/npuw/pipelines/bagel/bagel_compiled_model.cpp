@@ -182,7 +182,7 @@ std::size_t fold_key_padding_mask(const std::shared_ptr<ov::Model>& model) {
             ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
         }
         // The column is multiplied by sqrt(E + 1) to undo SDPA's scale. It is clamped first so that the product stays
-        // within fp16 range; mask_can_be_folded() only admits masks for which the clamp changes no probability
+        // within fp16 range; mask_can_be_folded() only admits masks the clamp leaves unchanged
         const auto limit = ov::npuw::bagel::kFoldedMaskBiasLimit;
         column = std::make_shared<ov::op::v0::Clamp>(column, -limit, limit);
         ov::copy_runtime_info(sdpa, column.get_node_shared_ptr());
