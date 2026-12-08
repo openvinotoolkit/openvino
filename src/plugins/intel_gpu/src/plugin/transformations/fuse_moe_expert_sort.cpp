@@ -11,19 +11,19 @@
 #include "intel_gpu/op/moe_expert_sort.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/symbol.hpp"
-#include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/cum_sum.hpp"
-#include "openvino/op/gather.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
-#include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
-#include "openvino/op/squeeze.hpp"
-#include "openvino/op/topk.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/broadcast_base.hpp"
+#include "openvino/op/util/gather_base.hpp"
+#include "openvino/op/util/shape_of_base.hpp"
+#include "openvino/op/util/squeeze_base.hpp"
+#include "openvino/op/util/topk_base.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
@@ -42,9 +42,9 @@ namespace {
 // Ascending argsort of the 1D `data`: TopK with k = number of elements of data
 std::shared_ptr<Node> argsort_pattern(const Output<Node>& data) {
     auto data_cvt = optional<v0::Convert>({data});
-    auto shape_of = wrap_type<v0::ShapeOf, v3::ShapeOf>({data_cvt});
-    auto k = wrap_type<v0::Squeeze, v15::Squeeze>({shape_of, any_input()}) | wrap_type<v0::Squeeze, v15::Squeeze>({shape_of});
-    return wrap_type_strict_index<v1::TopK, v3::TopK, v11::TopK>({data, k}, {{"mode", "min"}, {"sort", "value"}});
+    auto shape_of = wrap_type<ov::op::util::ShapeOfBase>({data_cvt});
+    auto k = wrap_type<ov::op::util::SqueezeBase>({shape_of, any_input()}) | wrap_type<ov::op::util::SqueezeBase>({shape_of});
+    return wrap_type_strict_index<ov::op::util::TopKBase>({data, k}, {{"mode", "min"}, {"sort", "value"}});
 }
 
 }  // namespace
@@ -54,7 +54,7 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
     auto flat_ids_m = wrap_type<v1::Reshape>({topk_ids_m, any_input()}, rank_equals(1));
     auto argsort_m = argsort_pattern(flat_ids_m);
     auto perm_m = optional<v0::Convert>({argsort_m->output(1)});
-    auto sorted_ids_m = wrap_type<v7::Gather, v8::Gather>({flat_ids_m, perm_m, 0}, {{"batch_dims", 0}});
+    auto sorted_ids_m = wrap_type<ov::op::util::GatherBase>({flat_ids_m, perm_m, 0}, {{"batch_dims", 0}});
     auto sorted_ids_cvt_m = optional<v0::Convert>({sorted_ids_m});
     auto zeros_m = any_input(
         rank_equals(1) && has_static_shape() &&
@@ -65,7 +65,7 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
         [](const Output<Node>& output) {
             return ov::op::util::is_constant_and_all_values_equal_int(output, 0);
         });
-    auto ones_m = wrap_type<v1::Broadcast, v3::Broadcast>({wrap_type<v0::Constant>(value_matches("1")), any_input()});
+    auto ones_m = wrap_type<ov::op::util::BroadcastBase>({wrap_type<v0::Constant>(value_matches("1")), any_input()});
     auto updates_m = optional<v8::Slice>({ones_m, any_input(), any_input(), any_input(), any_input()});
     auto counts_m = wrap_type<v12::ScatterElementsUpdate>({zeros_m, sorted_ids_cvt_m, updates_m, 0}, {{"reduction", "sum"}, {"use_init_val", true}});
     auto offsets_m = wrap_type<v0::CumSum>({counts_m, 0}, {{"exclusive", false}, {"reverse", false}});
@@ -74,9 +74,9 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
     // optional: matched separately in the callback, on the consumers of the permutation.
     auto extra_range_m = wrap_type<v4::Range>({0, any_input(), 1});
     auto extra_unsqueeze_m = wrap_type<v0::Unsqueeze>({extra_range_m, any_input()}, shape_matches("?, 1"));
-    auto extra_expand_m = wrap_type<v1::Broadcast, v3::Broadcast>({extra_unsqueeze_m, any_input()}, rank_equals(2) && has_static_dim(1));
+    auto extra_expand_m = wrap_type<ov::op::util::BroadcastBase>({extra_unsqueeze_m, any_input()}, rank_equals(2) && has_static_dim(1));
     auto extra_token_src_m = wrap_type<v1::Reshape>({extra_expand_m, any_input()}, rank_equals(1));
-    auto extra_token_m = wrap_type<v7::Gather, v8::Gather>({extra_token_src_m, perm_m, 0}, {{"batch_dims", 0}});
+    auto extra_token_m = wrap_type<ov::op::util::GatherBase>({extra_token_src_m, perm_m, 0}, {{"batch_dims", 0}});
     // Inverse permutation: argsort of the permutation
     auto extra_inv_argsort_m = argsort_pattern(argsort_m->output(1));
 
@@ -145,7 +145,7 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
             const auto users = permutation.get_target_inputs();
             return std::any_of(users.begin(), users.end(), [&](const Input<Node>& user) {
                 const auto* node = user.get_node();
-                return replaced_users.count(node) == 0U && !ov::is_type_any_of<v0::ShapeOf, v3::ShapeOf>(node);
+                return replaced_users.count(node) == 0U && !ov::is_type<ov::op::util::ShapeOfBase>(node);
             });
         };
         if (has_unreplaced_user(perm_out) || has_unreplaced_user(perm)) {
