@@ -43,6 +43,11 @@ constexpr std::array<ov::element::Type_t, 4> kWeightTypes{ov::element::u4, ov::e
 // Gate / up / down weight inputs of the routed experts of MOECompressed
 constexpr std::array<size_t, 3> kRoutedWeightInputs{3, 6, 9};
 
+bool valid_zero_point(ov::element::Type weight, ov::element::Type zp) {
+    // GEMV reads bytes and nibbles as unsigned, independently of the weight signedness.
+    return zp == ov::element::dynamic || zp == ov::element::u8 || (weight.bitwidth() == 4 && zp == ov::element::u4);
+}
+
 }  // namespace
 
 FuseMOEUncompressedSharedExpert::FuseMOEUncompressedSharedExpert() {
@@ -146,11 +151,21 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     using ov::pass::pattern::op::CompressedWeightsBlock;
 
     // Routed u3 experts decode on a GEMV that takes a shared expert of their own layout only: only 4 and 8-bit ones are fused.
-    const auto routed_weight_types = [](const ov::Output<ov::Node>& output) {
+    const auto routed_compression_matches = [](const ov::Output<ov::Node>& output) {
         const auto* moe = output.get_node();
+        if (moe->get_input_size() != kRoutedWeightInputs.back() + 3) {
+            return false;
+        }
+        const auto gate = kRoutedWeightInputs.front();
+        const auto weight = moe->get_input_element_type(gate);
+        const auto scale = moe->get_input_element_type(gate + 1);
+        const auto zp = moe->get_input_element_type(gate + 2);
+        if (std::find(kWeightTypes.begin(), kWeightTypes.end(), weight) == kWeightTypes.end() || !valid_zero_point(weight, zp)) {
+            return false;
+        }
+        // MOECompressed has one configured group size for all three routed projections.
         return std::all_of(kRoutedWeightInputs.begin(), kRoutedWeightInputs.end(), [&](size_t idx) {
-            const auto type = moe->get_input_element_type(idx);
-            return std::find(kWeightTypes.begin(), kWeightTypes.end(), type) != kWeightTypes.end();
+            return moe->get_input_element_type(idx) == weight && moe->get_input_element_type(idx + 1) == scale && moe->get_input_element_type(idx + 2) == zp;
         });
     };
     // The fused node feeds its input 0 to the shared expert, so both read the same tensor (H: the hidden size).
@@ -168,7 +183,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                                                     any_input(),
                                                     any_input(),
                                                     any_input()},
-                                                   consumers_count(1) && routed_weight_types,
+                                                   consumers_count(1) && routed_compression_matches,
                                                    {{"expert_type", "gemm3_swiglu"}, {"activation_type", "swiglu"}, {"num_shared_expert", int64_t{0}}});
     // MoeOpFusion may restore the precision and the layout of the routed output; both stay in the graph.
     auto moe_converted_m = optional<ov::op::v0::Convert>({moe_m}, consumers_count(1));
@@ -241,8 +256,10 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
         const std::array<SharedWeight, 3> shared_weights = {SharedWeight{shared_gate_block, kRoutedWeightInputs[0], config.inter_size, config.hidden_size},
                                                             SharedWeight{shared_up_block, kRoutedWeightInputs[1], config.inter_size, config.hidden_size},
                                                             SharedWeight{shared_down_block, kRoutedWeightInputs[2], config.hidden_size, config.inter_size}};
-        // Weight type, zero point type (dynamic without zero point) and group size of each shared GEMM
-        std::array<std::tuple<ov::element::Type, ov::element::Type, size_t>, 3> compression;
+        // Weight, scale and zero point types (dynamic without zero point), and group size of each shared GEMM.
+        std::array<std::tuple<ov::element::Type, ov::element::Type, ov::element::Type, size_t>, 3> compression;
+        const auto routed_type = moe->get_input_element_type(kRoutedWeightInputs.front());
+        bool mixed_precision = false;
         for (size_t i = 0; i < shared_weights.size(); ++i) {
             const auto& shared = shared_weights[i];
             // A Transpose would change the [N, groups, group_size] layout.
@@ -264,17 +281,21 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             // The routed group size, or one group per row whose K the GEMV kernels split into iterations of 128
             const bool group_ok = layout_ok && (w_shape[2] == config.group_size || (w_shape[1] == 1 && w_shape[2] % 128 == 0));
             const auto weight_type = weights->get_output_element_type(0);
+            const auto scale_type = scale->get_output_element_type(0);
             const auto zp_type = zp->get_output_element_type(0);
-            // A symmetric GEMM has a dynamic-typed placeholder instead of the zero point. The kernels read zero points of
-            // the weight width, or u8 ones next to 4-bit weights.
+            if (i == 0) {
+                mixed_precision = weight_type != routed_type;
+            }
+            // Only the 4-bit routed / 8-bit shared direction is supported.
+            const bool precision_ok = mixed_precision ? routed_type.bitwidth() == 4 && weight_type.bitwidth() == 8 : weight_type == routed_type;
+            // A symmetric GEMM has a dynamic-typed placeholder instead of the zero point.
             const bool has_zp = zp_type != ov::element::dynamic;
-            const bool zp_ok = !has_zp || (zp->get_output_shape(0) == scale->get_output_shape(0) &&
-                                           (zp_type.bitwidth() == weight_type.bitwidth() || (weight_type.bitwidth() == 4 && zp_type == ov::element::u8)));
-            const bool scale_ok = scale->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx + 1);
-            if (!group_ok || !zp_ok || !scale_ok) {
+            const bool zp_ok = valid_zero_point(weight_type, zp_type) && (!has_zp || zp->get_output_shape(0) == scale->get_output_shape(0));
+            const bool scale_ok = scale_type == moe->get_input_element_type(shared.routed_idx + 1);
+            if (!group_ok || !precision_ok || !zp_ok || !scale_ok) {
                 return false;
             }
-            compression[i] = {weight_type, zp_type, w_shape[2]};
+            compression[i] = {weight_type, scale_type, zp_type, w_shape[2]};
             config.has_zp = config.has_zp || has_zp;
             new_inputs.push_back(view(weights, w_shape));
             new_inputs.push_back(view(scale, s_shape));

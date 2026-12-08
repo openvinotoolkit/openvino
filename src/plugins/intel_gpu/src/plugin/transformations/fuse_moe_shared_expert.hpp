@@ -67,10 +67,12 @@ public:
  *    MOE alive and compute the experts twice, or would receive the shared expert contribution);
  *  - the routed experts are 4 or 8-bit SwiGLU experts without a shared expert (the kernels apply the routed activation
  *    to the shared expert, and the u3 decode kernel takes a shared expert of the u3 layout only);
- *  - each shared GEMM has the shape and scale type of the routed GEMM, 4 or 8-bit weights with zero points of the
- *    weight width (u8 also next to 4-bit weights) or none, and the routed group size or a single group of a multiple
- *    of 128 (the GEMV iteration); its weight type and zero point form may differ from the routed GEMM's;
- *  - the shared gate and up GEMMs have the same compression, as one kernel computes both;
+ *  - routed gate, up and down use the same weight, scale and zero point types and the configured grouping;
+ *  - each shared GEMM has the shape and scale type of the routed GEMM, and uses the routed group size or a single
+ *    group of a multiple of 128 (the GEMV iteration). Present zero points are unsigned integers: u4 or u8 for
+ *    4-bit weights, u8 for 8-bit weights;
+ *  - shared gate and up have the same weight, scale and zero point types and group size, as one kernel computes both;
+ *  - shared weight types match the routed type, unless the routed weights are all 4-bit and shared weights all 8-bit;
  *  - the shared expert is scaled by the sigmoid gate, one value per token, which the kernels always apply.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {

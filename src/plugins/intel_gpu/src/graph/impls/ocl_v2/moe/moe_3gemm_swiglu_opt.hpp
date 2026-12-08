@@ -78,29 +78,66 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
 
         // The routed experts, then the shared expert, whose compression may differ (it has GEMV kernels of its own then)
         const bool has_shared = config.num_shared_expert > 0 && node.get_dependencies().size() > static_cast<size_t>(Idx::SHARED_GATE_WEIGHT);
+        const auto input = [](bool shared, size_t gemm, size_t offset) {
+            const auto first = static_cast<size_t>(shared ? Idx::SHARED_GATE_WEIGHT : Idx::WEIGHT_0);
+            return static_cast<Idx>(first + 3 * gemm + offset);
+        };
+        const auto layout_of = [&](Idx idx) {
+            return node.get_input_layout(static_cast<size_t>(idx));
+        };
+        const auto has_zp_of = [&](Idx idx) {
+            return gemm_has_zp(config.has_zp, layout_of(idx));
+        };
+        const auto zp_type = [&](bool shared, size_t gemm) {
+            const auto idx = input(shared, gemm, 2);
+            return has_zp_of(idx) ? dt_of(idx) : ov::element::Type{ov::element::dynamic};
+        };
+        // Leave the existing u3 implementation and the routed-only MoE contract unchanged.
+        const bool check_shared_compression = has_shared && dt_of(Idx::WEIGHT_0) != ov::element::u3;
+        const auto routed_type = dt_of(Idx::WEIGHT_0);
+        const auto shared_gate_type = has_shared ? dt_of(Idx::SHARED_GATE_WEIGHT) : routed_type;
+        const bool mixed_precision = shared_gate_type != routed_type;
         for (const bool shared : {false, true}) {
             if (shared && !has_shared) {
                 continue;
             }
-            const auto input = [&](size_t gemm, size_t offset) {
-                const auto first = static_cast<size_t>(shared ? Idx::SHARED_GATE_WEIGHT : Idx::WEIGHT_0);
-                return static_cast<Idx>(first + 3 * gemm + offset);
-            };
             for (size_t i = 0; i < 3; ++i) {
-                const auto wei_dt = dt_of(input(i, 0));
-                if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(input(i, 1)), supported_scale_type)) {
+                const auto wei_dt = dt_of(input(shared, i, 0));
+                if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(input(shared, i, 1)), supported_scale_type)) {
                     return false;
                 }
+                if (check_shared_compression) {
+                    const auto zp_dt = zp_type(shared, i);
+                    if (zp_dt != ov::element::dynamic && zp_dt != ov::element::u4 && zp_dt != ov::element::u8) {
+                        return false;
+                    }
+                    if (!shared && (wei_dt != routed_type || zp_dt != zp_type(false, 0))) {
+                        return false;
+                    }
+                    if (!shared) {
+                        const auto k = i == 2 ? config.inter_size : config.hidden_size;
+                        const auto n = i == 2 ? config.hidden_size : config.inter_size;
+                        const auto group_size = get_group_size(config, k);
+                        if (group_size == 0 || k % group_size != 0 || layout_of(input(false, i, 1)).count() != config.num_expert * n * (k / group_size)) {
+                            return false;
+                        }
+                    }
+                    if (shared && (mixed_precision ? (routed_type.bitwidth() != 4 || wei_dt.bitwidth() != 8) : wei_dt != routed_type)) {
+                        return false;
+                    }
+                    if (shared && i == 1 &&
+                        (wei_dt != shared_gate_type || zp_dt != zp_type(true, 0) ||
+                         layout_of(input(true, 1, 1)).get_partial_shape() != layout_of(input(true, 0, 1)).get_partial_shape())) {
+                        return false;
+                    }
+                }
                 // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
-                const auto has_zp_of = [&](Idx idx) {
-                    return gemm_has_zp(config.has_zp, node.get_input_layout(static_cast<size_t>(idx)));
-                };
-                const bool has_zp = has_zp_of(input(i, 2));
-                if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(input(0, 0))) || has_zp != has_zp_of(input(0, 2)))) {
+                const bool has_zp = has_zp_of(input(shared, i, 2));
+                if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(input(shared, 0, 0))) || has_zp != has_zp_of(input(shared, 0, 2)))) {
                     return false;
                 }
                 if (has_zp) {
-                    const auto zp_dt = dt_of(input(i, 2));
+                    const auto zp_dt = dt_of(input(shared, i, 2));
                     // The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked, but only the 4-bit GEMV
                     // takes both: 4-bit weights accept 4-bit or u8 zero points (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.
                     // u3 never runs it (OneDNN grouped GEMM) and its zp is u8, so it is exempt.
