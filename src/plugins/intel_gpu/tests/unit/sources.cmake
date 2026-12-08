@@ -243,6 +243,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/non_zero_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/normalizel2_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/one_hot_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/onednn_post_ops_cache_load_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/pa_kv_reorder_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_attention_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_attention_gpu_test.h
