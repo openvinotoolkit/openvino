@@ -18,7 +18,7 @@ public:
     /**
      * @note The "inline" flag is set to "true", since the serialized payload is shorter than the 24 bytes threshold.
      */
-    EncryptedSchedulesFlagSection(const bool applied_encryption);
+    explicit EncryptedSchedulesFlagSection(const bool applied_encryption);
 
     /**
      * @brief Returns its own section type as CRE token only when the value of the flag is "true".

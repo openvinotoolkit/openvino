@@ -89,7 +89,7 @@ private:
  */
 class RuntimeRequirementsSection final : public ISection {
 public:
-    RuntimeRequirementsSection(const RuntimeRequirements& runtime_requirements);
+    explicit RuntimeRequirementsSection(const RuntimeRequirements& runtime_requirements);
 
     RuntimeRequirements get_runtime_requirements() const;
 

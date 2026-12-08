@@ -24,8 +24,9 @@ public:
      * @note A page alignment value is stored as attribute. This value will be handed over to the HSM writer, and this
      * writer will take care of adding the necessary padding.
      */
-    ELFMainScheduleSection(const std::shared_ptr<IGraph>& graph,
-                           const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+    explicit ELFMainScheduleSection(
+        const std::shared_ptr<IGraph>& graph,
+        const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
      * @note Intended to be used on the import path. A "graph" object is not immediately available after parsing the
@@ -33,8 +34,9 @@ public:
      * @note A page alignment value is stored as attribute. This value will be handed over to the HSM writer, and this
      * writer will take care of adding the necessary padding.
      */
-    ELFMainScheduleSection(ov::Tensor&& main_schedule,
-                           const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+    explicit ELFMainScheduleSection(
+        ov::Tensor&& main_schedule,
+        const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
      * @details The plugin importer needs to know how to handle ELF schedules to properly work with the content of this
@@ -117,8 +119,9 @@ public:
      * @note A page alignment value is stored as attribute. This value will be handed over to the HSM writer, and this
      * writer will take care of adding the necessary padding.
      */
-    ELFInitSchedulesSection(const std::shared_ptr<IGraph>& weightless_graph,
-                            const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+    explicit ELFInitSchedulesSection(
+        const std::shared_ptr<IGraph>& weightless_graph,
+        const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
      * @note Intended to be used on the import path. A "graph" object is not immediately available after parsing the
@@ -126,8 +129,9 @@ public:
      * @note A page alignment value is stored as attribute. This value will be handed over to the HSM writer, and this
      * writer will take care of adding the necessary padding.
      */
-    ELFInitSchedulesSection(std::vector<ov::Tensor>&& init_schedules,
-                            const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+    explicit ELFInitSchedulesSection(
+        std::vector<ov::Tensor>&& init_schedules,
+        const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
      * @details The plugin importer needs to know how to handle ELF init schedules to properly work with the content of
@@ -212,8 +216,9 @@ public:
      * @note A page alignment value is stored as attribute. This value will be handed over to the HSM writer, and this
      * writer will take care of adding the necessary padding.
      */
-    DynamicScheduleSection(const std::shared_ptr<IGraph>& graph,
-                           const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+    explicit DynamicScheduleSection(
+        const std::shared_ptr<IGraph>& graph,
+        const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
      * @note Intended to be used on the import path. A "graph" object is not immediately available after parsing the
@@ -221,8 +226,9 @@ public:
      * @note A page alignment value is stored as attribute. This value will be handed over to the HSM writer, and this
      * writer will take care of adding the necessary padding.
      */
-    DynamicScheduleSection(ov::Tensor&& main_schedule,
-                           const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
+    explicit DynamicScheduleSection(
+        ov::Tensor&& main_schedule,
+        const std::function<std::string(const std::string&)>& encryption_callback = nullptr);
 
     /**
      * @details The plugin importer needs to know how to handle dynamic schedules to properly work with the content of

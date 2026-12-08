@@ -14,7 +14,7 @@ public:
     /**
      * @note The "inline" flag is set to "true", since the serialized payload is shorter than the 24 bytes threshold.
      */
-    CompilerVersionSection(const int32_t version);
+    explicit CompilerVersionSection(const int32_t version);
 
     int32_t get_compiler_version() const;
 

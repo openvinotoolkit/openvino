@@ -17,7 +17,7 @@ public:
     /**
      * @note The "inline" flag is set to "true", since the serialized payload is shorter than the 24 bytes threshold.
      */
-    BatchSizeSection(const int64_t batch_size);
+    explicit BatchSizeSection(const int64_t batch_size);
 
     /**
      * @brief Returns its own section type as CRE token. A plugin importer has to known how to handle plugin batching if

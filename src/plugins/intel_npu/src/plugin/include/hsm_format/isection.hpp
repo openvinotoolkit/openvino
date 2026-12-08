@@ -94,9 +94,9 @@ public:
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const;
 
 protected:
-    ISection(const SectionType type,
-             const ov::runtime::hsm::SectionAlignment alignment = {},
-             const bool is_inline = false);
+    explicit ISection(const SectionType type,
+                      const ov::runtime::hsm::SectionAlignment alignment = {},
+                      const bool is_inline = false);
 
 private:
     // Access required to set the section ID
