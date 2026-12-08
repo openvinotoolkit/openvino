@@ -101,8 +101,19 @@ void Tensor::update_strides() const {
         OPENVINO_ASSERT(byte_stride, "Tensor::update_strides: stride to bytes conversion overflow");
         return *byte_stride;
     });
-    if (!m_strides.empty() && m_element_type.bitwidth() < CHAR_BIT && strides.back() != 0) {
-        m_strides.back() = m_element_type.size();
+    if (!m_strides.empty() && m_element_type.bitwidth() < CHAR_BIT) {
+        const auto ov_shape = ov::Shape{m_memptr->getDescPtr()->getShape().getStaticDims()};
+        OPENVINO_ASSERT(m_strides.size() == 1 || ov::util::can_compute_byte_strides(m_element_type, ov_shape),
+                        "Byte strides are not representable for sub-byte type ",
+                        m_element_type,
+                        " and shape ",
+                        ov_shape);
+        if (strides.back() != 0) {
+            OPENVINO_ASSERT(strides.back() == 1,
+                            "Sub-byte tensor must have a dense innermost dimension, got element stride ",
+                            strides.back());
+            m_strides.back() = m_element_type.size();
+        }
     }
 }
 
