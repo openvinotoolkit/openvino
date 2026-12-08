@@ -254,6 +254,11 @@ private:
     engine& _engine;
     stream::ptr _stream;
     record_replay_session::ptr _record_replay_session = nullptr;
+    dynamic_replay_session::ptr _dynamic_replay_session = nullptr;
+    uint64_t _dynamic_replay_iter = 0;
+    // Iterations to execute without recording after a fragmented recording
+    static constexpr uint32_t dynamic_replay_backoff_iterations = 64;
+    uint32_t _dynamic_replay_backoff = 0;
     std::unique_ptr<memory_pool> _memory_pool;
     bool _internal;
     bool _is_primary_stream;
@@ -301,6 +306,8 @@ private:
     /// @brief Prepares record and replay session
     /// @note expects that exec_order is constructed
     void prepare_record_replay();
+    /// @brief execute_impl() loop with dynamic record & replay (see dynamic_replay_session)
+    void execute_dynamic_replay(const std::vector<event::ptr>& events);
     void build_exec_order();
     void allocate_primitive_instance(program_node const& node);
     // A temporary instance of a node that may belong to another program, outside the execution order, and its removal.

@@ -324,6 +324,10 @@ public:
     // prepare_primitive_skipped() replaces prepare_primitive().
     bool can_skip_prepare() const;
     void prepare_primitive_skipped();
+    // Dynamic record & replay: whether an execution of this primitive that skips prepare (can_skip_prepare()) enqueues
+    // the same commands as its previous one and does nothing else, so that a recording of those commands can be
+    // submitted instead of calling execute()
+    bool is_replayable() const;
     void execute();
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);

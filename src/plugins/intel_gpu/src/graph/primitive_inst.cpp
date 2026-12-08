@@ -2998,6 +2998,23 @@ void primitive_inst::prepare_primitive_skipped() {
     }
 }
 
+bool primitive_inst::is_replayable() const {
+    // A skipped shape_of subgraph primitive executes nothing
+    if (shape_of_subgraph_skip_allowed()) {
+        return true;
+    }
+    if (_impl == nullptr || !_impl->supports_replay() || _use_unfused_subgraph || has_inner_networks()) {
+        return false;
+    }
+    // Inputs and variables are rebound by the host between executions
+    if (is_input() || get_node().is_type<read_value>() || get_node().is_type<assign>() || get_node().is_type<kv_cache>()) {
+        return false;
+    }
+    // Host-side consumers (CPU implementations, shape inference, network outputs) wait for out_event, which a replayed
+    // command list does not provide per primitive
+    return !needs_completion_event();
+}
+
 void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);

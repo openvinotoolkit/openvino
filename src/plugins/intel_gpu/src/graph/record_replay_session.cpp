@@ -53,4 +53,64 @@ bool record_replay_session::replay(const std::vector<std::shared_ptr<event>>& de
     return true;
 }
 
+dynamic_replay_session::dynamic_replay_session(stream& s) : _stream(s), _recorder(*s.get_recorder()) {}
+
+void dynamic_replay_session::start_recording() {
+    OPENVINO_ASSERT(!_in_segment, "[GPU] Dynamic replay: recording started inside a segment");
+    _valid = false;
+    _fragmented = false;
+    _recording_failed = false;
+    _segments.clear();
+}
+
+void dynamic_replay_session::begin_segment(size_t pos) {
+    OPENVINO_ASSERT(!_in_segment, "[GPU] Dynamic replay: nested segment");
+    const size_t idx = _segments.size();
+    if (idx == _cmd_lists.size()) {
+        _cmd_lists.push_back(_recorder.create_command_list());
+    }
+    auto& cmd_list = _cmd_lists[idx];
+    if (cmd_list->get_status() != command_list_status::open) {
+        // Waits for its previous submission
+        cmd_list->reset();
+    }
+    _recorder.start_recording(cmd_list);
+    _segments.push_back({pos, pos, cmd_list});
+    _in_segment = true;
+}
+
+void dynamic_replay_session::end_segment(size_t pos) {
+    OPENVINO_ASSERT(_in_segment, "[GPU] Dynamic replay: no segment to end");
+    _in_segment = false;
+    auto& seg = _segments.back();
+    seg.end = pos;
+    // stop_recording() closes and submits the list. Anything that synchronized with the stream in between (finish())
+    // already submitted it and ended the recording, so the list misses the commands enqueued afterwards.
+    auto finished = _recorder.stop_recording();
+    if (finished != seg.cmd_list) {
+        _recording_failed = true;
+    }
+}
+
+void dynamic_replay_session::finish_recording(size_t exec_order_size) {
+    if (_in_segment) {
+        end_segment(exec_order_size);
+    }
+    size_t recorded_prims = 0;
+    for (const auto& seg : _segments) {
+        recorded_prims += seg.end - seg.begin;
+    }
+    // Each submitted command list costs a driver call and a batch buffer jump on the GPU, which short segments do not
+    // pay back
+    _fragmented = _segments.size() >= min_fragmented_segments && recorded_prims < min_prims_per_segment * _segments.size();
+    _valid = !_recording_failed && !_segments.empty() && recorded_prims >= min_prims_per_segment * _segments.size();
+    GPU_DEBUG_TRACE_DETAIL << "[REC] Dynamic replay recording " << (_valid ? "succeeded" : "failed") << ", " << _segments.size() << " segments, "
+                           << recorded_prims << " primitives" << std::endl;
+}
+
+void dynamic_replay_session::replay(const segment& seg) {
+    // A command list is submitted again only after its previous submission completed
+    seg.cmd_list->enqueue();
+}
+
 }  // namespace cldnn
