@@ -15,6 +15,7 @@
 //
 // Minimum compute capability: sm_53. The prelude emits fma.rn.f16 (sm_53+, PTX ISA "Half Precision Floating Point
 // Instructions: fma"); everything else it emits (shfl.sync, bar.sync, %laneid) is older.
+// sycl_device_detector.cpp does not list devices that cannot run it: update both together.
 //
 // Driver workarounds: the half8 -> float8 conversion and pow (compat_half.cl), half fma (compat_half.cl) and
 // work_group_reduce_max / min (compat_wg.cl) work around behaviour seen on A100 (sm_80) with driver 590.48.01. No public
