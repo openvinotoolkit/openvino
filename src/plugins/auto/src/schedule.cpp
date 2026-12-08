@@ -10,6 +10,7 @@ thread_local WorkerInferRequest* Schedule::m_this_worker_infer_request = nullptr
 // TODO: revert to the plain variable (see header file), when we moved to the next CentOS 8.x in our support matrix
 thread_local const char* Schedule::m_this_preferred_device_name = "";
 thread_local std::exception_ptr Schedule::m_this_scheduling_exception = nullptr;
+thread_local bool m_this_dispatch_failed = false;
 
 void Schedule::launch(const ScheduleContext::Ptr& context) {
     m_context = context;
@@ -66,9 +67,19 @@ bool Schedule::run_pipeline_task(ov::threading::Task& pipeline_task, WorkerPool&
         return false;
     }
     m_this_worker_infer_request = lease.get();
+    m_this_dispatch_failed = false;
     {
         auto captured_task = std::move(pipeline_task);
         captured_task();
+    }
+    if (m_this_dispatch_failed) {
+        // the pipeline swallowed a failure to start the inference, so no completion callback gives the worker
+        // back; the lease returns it, together with the start its final stage never recorded an end for
+        auto* worker = lease.get();
+        if (worker->m_start_times.size() > worker->m_end_times.size()) {
+            worker->m_start_times.pop_back();
+        }
+        return true;
     }
     // the inference has been started, its completion callback gives the worker back
     lease.detach();
@@ -350,7 +361,7 @@ Pipeline Schedule::get_async_pipeline(const ISyncInferPtr& infer_request, Worker
                     }
                     *worker_infer_request = m_this_worker_infer_request;
                     auto auto_request = std::dynamic_pointer_cast<InferRequest>(infer_request);
-                    DispatchFailureGuard guard{m_this_worker_infer_request};
+                    DispatchFailureGuard guard{};
                     auto_request->set_tensors_to_another_request(m_this_worker_infer_request->m_inferrequest);
                     guard.m_dismissed = true;
                     INFO_RUN([worker_infer_request]() {

@@ -689,18 +689,9 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
         const bool dispatched =
             run_pipeline_task(pipeline_task, get_device_context(device_name).pool());
         OPENVINO_ASSERT(dispatched, get_log_tag(), ": no idle infer request available on device ", device_name);
-        // a failure to start the request is swallowed by the pipeline and no callback returns the worker, so give
-        // it back here and open the gate
-        if (m_this_worker_infer_request && m_this_worker_infer_request->m_dispatch_failed) {
-            auto* worker = m_this_worker_infer_request;
-            worker->m_dispatch_failed = false;
-            // the start was recorded but the final stage never runs to record its end
-            INFO_RUN([worker]() {
-                if (worker->m_start_times.size() > worker->m_end_times.size()) {
-                    worker->m_start_times.pop_back();
-                }
-            });
-            get_device_context(device_name).pool().adopt(worker).give_back();
+        // a failure to start the request is swallowed by the pipeline: run_pipeline_task() returned the worker
+        // already, only the execution slot its callback would have freed must be opened here
+        if (m_this_dispatch_failed) {
             release_execution_slot();
         }
         // off the critical path: the next dispatch runs on this single stream executor, so it waits for the release
@@ -727,8 +718,13 @@ DeviceInformation AutoSchedule::select_dynamic_device() {
     DeviceInformation device;
     {
         std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
-        const auto low_power_device =
-            m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device;
+        // a device the failure policy still backs off is not selected, the low power override included
+        const auto low_power_available =
+            !m_context->m_low_power_device_unavailable &&
+            (!m_context->m_low_power_device ||
+             m_failure_policy.is_available(m_context->m_low_power_device->device_name,
+                                           std::chrono::steady_clock::now()));
+        const auto low_power_device = low_power_available ? m_context->m_low_power_device : std::nullopt;
         // the low power device can run on its own once every other candidate has been excluded
         OPENVINO_ASSERT(!m_context->m_device_priorities.empty() ||
                             (low_power_device && m_plugin->get_low_power_mode().value_or(false)),
@@ -833,9 +829,19 @@ bool AutoSchedule::ensure_device_ready(DeviceInformation& device) {
                       device.device_name.c_str());
     }
     m_failure_policy.record_success(device.device_name);
-    LOG_INFO_TAG("[dynamic] device:%s is ready in %lf ms",
-                 device.device_name.c_str(),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count());
+    const auto ready_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count();
+    LOG_INFO_TAG("[dynamic] device:%s is ready in %lf ms", device.device_name.c_str(), ready_ms);
+    // a reload that missed the cache is the freeze the two-model bound accepts, so it is reported where it costs;
+    // devices not reporting ov::loaded_from_cache are left alone
+    if (state == DeviceExecutionContext::State::Released && device.device_name == requested_device_name) {
+        const auto stats = m_compile_service->stats(device.device_name);
+        if (stats && stats->last_loaded_from_cache == false) {
+            LOG_WARNING_TAG("[dynamic] device:%s has no usable cache blob, switching back to it cost %lf ms",
+                            device.device_name.c_str(),
+                            ready_ms);
+        }
+    }
     return true;
 }
 
@@ -857,8 +863,6 @@ void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
         }
         InstanceUsage usage;
         usage.instance = context.key();
-        usage.reloadable = is_reloadable(context.name());
-        usage.stats = m_compile_service->stats(context.name());
         usage.last_used = context.last_used();
         inactive.push_back(std::move(usage));
     });
@@ -866,28 +870,14 @@ void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
         return;
     }
     const auto decision = m_eviction_policy->decide(inactive, std::chrono::steady_clock::now());
-    for (const auto& instance : decision.keep_resident) {
-        LOG_INFO_TAG("[dynamic] device:%s cannot be reloaded from a cache, keeping its compiled model",
-                     instance.to_string().c_str());
-        get_device_context(instance).keep_alive();
-    }
+    // the two-model bound is hard: every inactive device releases its model, one without a cache blob pays a
+    // full recompilation when it is selected again
     for (const auto& instance : decision.release) {
         if (get_device_context(instance).try_release()) {
             LOG_INFO_TAG("[dynamic] device:%s is inactive, its compiled model is released",
                          instance.to_string().c_str());
         }
     }
-}
-
-bool AutoSchedule::is_reloadable(const DeviceName& device_name) {
-    const auto& candidates = m_context->m_device_priorities_initial;
-    const auto device = std::find_if(candidates.begin(), candidates.end(), [&](const DeviceInformation& info) {
-        return info.device_name == device_name;
-    });
-    if (device == candidates.end()) {
-        return false;
-    }
-    return m_compile_service->has_cache_blob(device_name, m_dynamic_model);
 }
 
 std::vector<DeviceInformation> AutoSchedule::available_candidates() const {
@@ -916,6 +906,8 @@ void AutoSchedule::handle_compile_failures(const std::vector<DeviceName>& device
             LOG_WARNING_TAG("[dynamic] device:%s failed to compile too many times, excluding it from future selection",
                             name.c_str());
         }
+        // the low power device is selected outside the priorities list, so exclude it from that role as well
+        check_and_disable_if_low_power_device_failed(name);
     }
 }
 
