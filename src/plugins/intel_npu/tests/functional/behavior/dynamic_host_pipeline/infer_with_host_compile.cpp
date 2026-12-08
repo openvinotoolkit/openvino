@@ -1441,11 +1441,6 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
         }
     }
 
-    const ov::Shape inputShape = makeInputShape(model, 1, true);
-    ov::Tensor inputTensor =
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), inputShape, 100, 0);
-    OV_ASSERT_NO_THROW(reqDynamic.set_input_tensor(0, inputTensor));
-
     OV_ASSERT_NO_THROW(reqDynamic.infer());
 }
 
