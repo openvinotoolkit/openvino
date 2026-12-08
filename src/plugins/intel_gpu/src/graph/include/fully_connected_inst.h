@@ -77,31 +77,38 @@ inline bool fc_has_scalar_zero_point(const fully_connected& prim, const layout& 
 
 // Whether an FC with f32 activations and compressed weights computes the same on the optimized OCL FC kernels (all but
 // fully_connected_gpu_bfyx_ref, mainly bf_tiled) as on oneDNN and on the reference OCL kernel, so that it may run on them. Only
-// FCs that all three read alike qualify: 2D weights in the transposed layout (OCL flattens 3D weights but not their scales), an
-// f16 or f32 bias and scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without bf16 decoding or
-// sub-byte unpacking), a bias of one unpadded vector (oneDNN also takes one per row, OCL adds the same vector to every row), a
-// scale and zero point without padding (the optimized kernels and oneDNN read them from their first element, only the reference
-// kernel honors the padding) that OCL and oneDNN read the same way, no more than four input dims with the legacy shape
-// inference (OCL takes the feature size from the fourth dim), and an f32 or f16 output (an integer output may be rounded and
-// saturated differently). input_layout(i) returns the layout of input i: the activations, the weights, then the optional bias,
-// decompression scale and zero point.
+// FCs that all three read alike qualify: 2D weights without padding in the transposed layout (OCL flattens 3D weights but not
+// their scales, and its weights reorder cannot read padded ones), an f16 or f32 bias and scales and a scalar or 8-bit zero point
+// (OCL reads them as plain numbers, without bf16 decoding or sub-byte unpacking), a bias of one unpadded vector (oneDNN also takes
+// one per row, OCL adds the same vector to every row), a scale and zero point without padding (the optimized kernels and oneDNN
+// read them from their first element, only the reference kernel honors the padding) that OCL and oneDNN read the same way, no more
+// than three input dims (OCL flattens more dims to [rows, K] but keeps their padding, and takes the feature size from the fourth
+// dim with the legacy shape inference), and an f32 or f16 output (an integer output may be rounded and saturated differently).
+// input_layout(i) returns the layout of input i: the activations, the weights, then the optional bias, decompression scale and
+// zero point.
 template <typename InputLayout>
-bool fc_f32_compressed_fits_ocl(const fully_connected& prim, bool new_shape_infer, data_types output_type, const InputLayout& input_layout) {
+bool fc_f32_compressed_fits_ocl(const fully_connected& prim, data_types output_type, const InputLayout& input_layout) {
     const auto& weights = input_layout(1);
-    if (!prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || input_layout(0).data_type != data_types::f32 ||
-        (!new_shape_infer && prim.input_size > 4) || !one_of(output_type, {data_types::f32, data_types::f16}) ||
+    // update_impl_params() in impls/ocl/fully_connected.cpp flattens an input of more than three dims to [rows, K] but keeps its
+    // padding, so the padding of one dim then applies to another one. A padded input can't be recognized when the impl type is
+    // chosen: the padding of the inputs is dropped then, and a padded input is made fit for oneDNN only afterwards (see
+    // eliminate_pad_for_onednn_impl in add_required_reorders.cpp). So every such input stays on oneDNN.
+    if (prim.input_size > 3 || !prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || input_layout(0).data_type != data_types::f32 ||
+        !one_of(output_type, {data_types::f32, data_types::f16}) ||
         !one_of(weights.data_type, {data_types::u4, data_types::i4, data_types::u8, data_types::i8})) {
         return false;
     }
+    const auto unpadded = [](const layout& param) {
+        return param.is_static() && !param.data_padding && !param.data_padding.is_dynamic();
+    };
+    // The weights reorder of the OCL FC cannot read padded weights: no impl is found for it when the network is built.
     const auto& weights_shape = weights.get_partial_shape();
-    if (weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() || weights_shape[1].is_dynamic()) {
+    if (!unpadded(weights) || weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() ||
+        weights_shape[1].is_dynamic()) {
         return false;
     }
     const auto channels = weights_shape[0].get_length();
     const auto k_size = weights_shape[1].get_length();
-    const auto unpadded = [](const layout& param) {
-        return param.is_static() && !param.data_padding && !param.data_padding.is_dynamic();
-    };
     // OCL reads a non-scalar scale or zero point of rank 2 to 4 from its first two dims, as [N, groups] when transpose_b_scale
     // or transpose_b_zp is set and as [groups, N] otherwise, so any other dims must be 1 and the dim of the channels must be N.
     // oneDNN reads the last two dims when the dims before them are all 1, e.g. [1, N, 1] as N channels where OCL reads N

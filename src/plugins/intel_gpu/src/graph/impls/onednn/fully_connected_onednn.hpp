@@ -38,8 +38,8 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     // 8-bit weights. Only an FC that OCL computes as oneDNN does qualifies (fc_f32_compressed_fits_ocl). input_layout(i) returns
     // the layout of input i.
     template <typename InputLayout>
-    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, bool new_shape_infer, const layout& out_layout, const InputLayout& input_layout) {
-        if (!fc_f32_compressed_fits_ocl(prim, new_shape_infer, out_layout.data_type, input_layout)) {
+    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& out_layout, const InputLayout& input_layout) {
+        if (!fc_f32_compressed_fits_ocl(prim, out_layout.data_type, input_layout)) {
             return false;
         }
         if (one_of(input_layout(1).data_type, {data_types::u4, data_types::i4})) {
@@ -69,7 +69,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         if (forced != forcing.end() && forced->second.impl_type == impl_types::onednn) {
             return true;
         }
-        return !prefer_ocl_for_f32_compressed(*prim, params.get_program().is_new_shape_infer(), params.get_output_layout(0), [&](size_t idx) -> const layout& {
+        return !prefer_ocl_for_f32_compressed(*prim, params.get_output_layout(0), [&](size_t idx) -> const layout& {
             return params.get_input_layout(idx);
         });
     }
@@ -117,8 +117,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         bool u8s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) &&
                          one_of(wei_dt, {data_types::i8, data_types::u8}) &&
                          one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i32, data_types::i8, data_types::u8});
-        if (info.vendor_id == INTEL_VENDOR_ID &&
-            prefer_ocl_for_f32_compressed(*fc_prim, node.get_program().is_new_shape_infer(), out_layout, [&](size_t idx) -> const layout& {
+        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, out_layout, [&](size_t idx) -> const layout& {
                 return idx == 1 ? fc_node.weights().get_output_layout(false) : fc_node.get_input_layout(idx);
             })) {
             LOG_AND_RETURN_FALSE(node);

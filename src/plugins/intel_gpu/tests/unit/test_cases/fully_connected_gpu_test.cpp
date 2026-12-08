@@ -8,6 +8,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/runtime/utils.hpp>
+#include <numeric>
 #include <optional>
 
 #include "fully_connected_inst.h"
@@ -7512,16 +7513,17 @@ TEST(fully_connected_onednn_gpu, f32_compressed_u8_non_bfyx_params_onednn) {
     });
 }
 
-// With the legacy shape inference, OCL takes the feature size of an input with more than four dims from its fourth dim, but
-// the FC output layout takes it from the last dim on Intel GPUs with XMX. Such an FC with f32 activations stays on oneDNN,
-// while the same FC with three or four input dims still runs on OCL.
+// OCL flattens an input with more than three dims to [rows, K], keeping its padding, and with the legacy shape inference it takes
+// the feature size of an input with more than four dims from its fourth dim, while the FC output layout takes it from the last
+// dim on Intel GPUs with XMX. Such an FC with f32 activations stays on oneDNN, while the same FC with three input dims still runs
+// on OCL.
 TEST(fully_connected_onednn_gpu, f32_compressed_i8_legacy_shape_infer_high_rank_onednn) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
         GTEST_SKIP();
 
     const int64_t ifm = 128, ofm = 64;
-    for (const auto& [rank, expect_onednn] : std::vector<std::pair<size_t, bool>>{{3, false}, {4, false}, {5, true}, {6, true}}) {
+    for (const auto& [rank, expect_onednn] : std::vector<std::pair<size_t, bool>>{{3, false}, {4, true}, {5, true}, {6, true}}) {
         SCOPED_TRACE(::testing::Message() << "input rank " << rank);
         ov::Shape input_shape(rank - 1, 1);
         input_shape.push_back(ifm);
@@ -7757,6 +7759,189 @@ TEST(fully_connected_onednn_gpu, f32_compressed_padded_params_onednn) {
                 EXPECT_NEAR(expected, output[r * ofm + o], 1e-2f) << "row " << r << " ofm " << o;
             }
         }
+    }
+}
+
+// The OCL FC flattens an input with more than three dims to [rows, K] but keeps its padding, so the padding of one dim applies to
+// another one and the kernels read the rows with a wrong pitch or offset, e.g. a pitch of 129 instead of 128 for an upper padding
+// of 1 on dim 1 of [1, 2, 2, 128]. Whether the input is padded is not known when the impl type is chosen, so an f32 FC with i8
+// weights and a few rows stays on oneDNN if its input has more than three dims, padded or not and with either shape inference,
+// while one with a padded input of two or three dims runs on OCL. The padding is filled with a large value to show that it is not
+// read.
+TEST(fully_connected_onednn_gpu, f32_compressed_padded_high_rank_input_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
+        GTEST_SKIP();
+
+    const int64_t ifm = 128, ofm = 64;
+    struct padded_input_case {
+        std::string name;
+        ov::PartialShape shape;
+        std::vector<int64_t> lower, upper;
+        bool expect_onednn;
+        bool new_shape_infer;
+    };
+    const std::vector<padded_input_case> cases = {
+        {"4D without padding", ov::PartialShape{1, 2, 2, ifm}, {0, 0, 0, 0}, {0, 0, 0, 0}, true, true},
+        {"4D with upper padding of dim 1", ov::PartialShape{1, 2, 2, ifm}, {0, 0, 0, 0}, {0, 1, 0, 0}, true, true},
+        {"4D with padding of dim 2", ov::PartialShape{1, 2, 2, ifm}, {0, 0, 1, 0}, {0, 0, 2, 0}, true, true},
+        {"4D with padding of the last dim", ov::PartialShape{1, 2, 2, ifm}, {0, 0, 0, 1}, {0, 0, 0, 3}, true, true},
+        {"3D with padding of dim 1", ov::PartialShape{2, 2, ifm}, {0, 1, 0}, {0, 2, 0}, false, true},
+        {"2D with padding of the last dim", ov::PartialShape{4, ifm}, {1, 0}, {0, 3}, false, true},
+        {"4D without padding, legacy shape inference", ov::PartialShape{8, 1, 1, ifm}, {0, 0, 0, 0}, {0, 0, 0, 0}, true, false},
+        {"4D with padding of dim 1, legacy shape inference", ov::PartialShape{8, 1, 1, ifm}, {0, 1, 0, 0}, {0, 2, 0, 0}, true, false},
+    };
+    // Activations in [-1, 1] with steps of 0.25, weights in [-3, 3], scales 0.25 to 1: the products and sums are exact
+    const auto activation = [](int64_t r, int64_t k) {
+        return 0.25f * static_cast<float>((r * 7 + k * 3) % 9 - 4);
+    };
+    const auto weight = [](int64_t o, int64_t k) {
+        return static_cast<float>((o * 3 + k) % 7 - 3);
+    };
+    const auto scale_of = [](int64_t o) {
+        return 0.25f * static_cast<float>(1 + o % 4);
+    };
+    std::vector<int8_t> weight_values;
+    std::vector<ov::float16> scale_values;
+    for (int64_t o = 0; o < ofm; ++o) {
+        scale_values.emplace_back(scale_of(o));
+        for (int64_t k = 0; k < ifm; ++k)
+            weight_values.push_back(static_cast<int8_t>(weight(o, k)));
+    }
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const size_t rank = c.shape.size();
+        std::vector<int64_t> dims;
+        for (const auto& dim : c.shape)
+            dims.push_back(dim.get_length());
+        const int64_t rows = std::accumulate(dims.begin(), dims.end() - 1, int64_t{1}, std::multiplies<int64_t>());
+        // bfyx pitches of the padded input, in the order of the dims
+        std::vector<int64_t> pitch(rank, 1);
+        for (size_t i = rank - 1; i > 0; --i)
+            pitch[i - 1] = pitch[i] * (dims[i] + c.lower[i] + c.upper[i]);
+        std::vector<float> padded(static_cast<size_t>(pitch[0] * (dims[0] + c.lower[0] + c.upper[0])), 100.f);
+        for (int64_t r = 0; r < rows; ++r) {
+            int64_t offset = c.lower[rank - 1], rest = r;
+            for (size_t i = rank - 1; i-- > 0;) {
+                offset += (rest % dims[i] + c.lower[i]) * pitch[i];
+                rest /= dims[i];
+            }
+            for (int64_t k = 0; k < ifm; ++k)
+                padded[static_cast<size_t>(offset + k)] = activation(r, k);
+        }
+
+        auto input = engine.allocate_memory({c.shape, data_types::f32, format::bfyx, padding(c.lower, c.upper)});
+        set_values(input, padded);
+        auto weights = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::i8, format::bfyx});
+        set_values(weights, weight_values);
+        auto scale = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f16, format::bfyx});
+        set_values(scale, scale_values);
+        topology topology(input_layout("input", input->get_layout()),
+                          data("weights", weights),
+                          data("scale", scale),
+                          fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f32, rank, 2));
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(c.new_shape_infer));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        auto outputs = network.execute();
+
+        EXPECT_EQ(c.expect_onednn, network.get_primitive("fc")->get_impl()->is_onednn());
+        const auto output_memory = outputs.at("fc").get_memory();
+        // yxfb has the row index running fastest
+        const bool row_fastest = output_memory->get_layout().format == format::yxfb;
+        cldnn::mem_lock<float> output(output_memory, get_test_stream());
+        ASSERT_EQ(static_cast<size_t>(rows * ofm), output.size());
+        size_t wrong = 0;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t o = 0; o < ofm; ++o) {
+                float expected = 0.f;
+                for (int64_t k = 0; k < ifm; ++k)
+                    expected += activation(r, k) * weight(o, k);
+                expected *= scale_of(o);
+                const float actual = output[static_cast<size_t>(row_fastest ? o * rows + r : r * ofm + o)];
+                if (std::abs(expected - actual) > 2e-2f) {
+                    if (wrong++ == 0) {
+                        ADD_FAILURE() << "first wrong value at row " << r << " ofm " << o << ": expected " << expected << ", got " << actual;
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(0u, wrong) << "values that differ from the reference";
+    }
+}
+
+// The weights reorder of the OCL FC cannot read padded weights: no impl is found for it, so the network does not build. An f32 FC
+// with a few rows and i8 weights padded in the output channels stays on oneDNN, which reads them correctly, while the same FC with
+// unpadded weights runs on OCL.
+TEST(fully_connected_onednn_gpu, f32_compressed_padded_weights_onednn) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
+        GTEST_SKIP();
+
+    const int64_t rows = 4, ifm = 128, ofm = 64;
+    const auto activation = [](int64_t r, int64_t k) {
+        return 0.25f * static_cast<float>((r * 7 + k * 3) % 9 - 4);
+    };
+    const auto weight = [](int64_t o, int64_t k) {
+        return static_cast<float>((o * 3 + k) % 7 - 3);
+    };
+    const auto scale_of = [](int64_t o) {
+        return 0.25f * static_cast<float>(1 + o % 4);
+    };
+    struct padded_weights_case {
+        std::string name;
+        std::vector<int64_t> lower, upper;
+        bool expect_onednn;
+    };
+    const std::vector<padded_weights_case> cases = {
+        {"unpadded", {0, 0}, {0, 0}, false},
+        {"lower padding of the output channels", {1, 0}, {0, 0}, true},
+        {"lower and upper padding of the output channels", {1, 0}, {2, 0}, true},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto input = engine.allocate_memory({ov::PartialShape{rows, ifm}, data_types::f32, format::bfyx});
+        std::vector<float> input_values;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t k = 0; k < ifm; ++k)
+                input_values.push_back(activation(r, k));
+        }
+        set_values(input, input_values);
+        auto weights = make_padded_2d(engine, ofm, ifm, data_types::i8, c.lower, c.upper, weight, 100.f);
+        auto scale = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f16, format::bfyx});
+        std::vector<ov::float16> scale_values;
+        for (int64_t o = 0; o < ofm; ++o)
+            scale_values.emplace_back(scale_of(o));
+        set_values(scale, scale_values);
+        topology topology(input_layout("input", input->get_layout()),
+                          data("weights", weights),
+                          data("scale", scale),
+                          fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f32, 2, 2));
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network network(engine, topology, config);
+        network.set_input_data("input", input);
+        auto outputs = network.execute();
+
+        EXPECT_EQ(c.expect_onednn, network.get_primitive("fc")->get_impl()->is_onednn());
+        cldnn::mem_lock<float> output(outputs.at("fc").get_memory(), get_test_stream());
+        ASSERT_EQ(static_cast<size_t>(rows * ofm), output.size());
+        size_t wrong = 0;
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t o = 0; o < ofm; ++o) {
+                float expected = 0.f;
+                for (int64_t k = 0; k < ifm; ++k)
+                    expected += activation(r, k) * weight(o, k);
+                expected *= scale_of(o);
+                if (std::abs(expected - output[static_cast<size_t>(r * ofm + o)]) > 2e-2f)
+                    ++wrong;
+            }
+        }
+        EXPECT_EQ(0u, wrong) << "values that differ from the reference";
     }
 }
 
