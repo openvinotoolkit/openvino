@@ -4,17 +4,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/select.hpp>
 #include <limits>
 
+#include "activation/activation_kernel_opt.h"
 #include "activation_inst.h"
 #include "graph/impls/ocl/primitive_base.hpp"
 #include "intel_gpu/op/swoosh.hpp"
@@ -2863,4 +2867,875 @@ TEST(activation_f16_fw_gpu, softplus_fsv16_opt_large_input_finite) {
         // softplus(15) ~= 15.0
         ASSERT_NEAR(v, 15.0f, 0.02f) << "at i=" << i;
     }
+}
+
+namespace {
+
+class activation_kernel_opt_for_test : public kernel_selector::ActivationKernelOpt {
+public:
+    using kernel_selector::ActivationKernelOpt::GetJitConstants;
+    using kernel_selector::ActivationKernelOpt::SetDefault;
+    using kernel_selector::ActivationKernelOpt::Validate;
+};
+
+template <typename T>
+void compare_dynamic_activation_outputs(const network_output& opt_out, const network_output& ref_out, float tol) {
+    const auto opt_layout = opt_out.get_layout();
+    const auto ref_layout = ref_out.get_layout();
+    ASSERT_EQ(opt_layout.count(), ref_layout.count());
+    ASSERT_EQ(opt_layout.get_shape(), ref_layout.get_shape());
+    ASSERT_FALSE(static_cast<bool>(opt_layout.data_padding));
+    ASSERT_FALSE(static_cast<bool>(ref_layout.data_padding));
+
+    auto opt_mem = opt_out.get_memory();
+    auto ref_mem = ref_out.get_memory();
+    ASSERT_GE(opt_mem->count(), opt_layout.count());
+    ASSERT_GE(ref_mem->count(), ref_layout.count());
+
+    mem_lock<T, mem_lock_type::read> opt_ptr(opt_mem, get_test_stream());
+    mem_lock<T, mem_lock_type::read> ref_ptr(ref_mem, get_test_stream());
+    for (size_t i = 0; i < opt_layout.count(); ++i) {
+        if constexpr (std::is_integral_v<T>) {
+            ASSERT_EQ(opt_ptr[i], ref_ptr[i]) << "at i=" << i;
+        } else {
+            ASSERT_NEAR(static_cast<float>(opt_ptr[i]), static_cast<float>(ref_ptr[i]), tol) << "at i=" << i;
+        }
+    }
+}
+
+}  // namespace
+
+TEST(activation_opt_dynamic_gpu, validate_dynamic_and_dispatch_lws) {
+    namespace ks = kernel_selector;
+    activation_kernel_opt_for_test kernel;
+
+    auto make_params = [](const std::vector<size_t>& dims_xyfb,
+                          ks::Datatype in_dt,
+                          ks::Datatype out_dt,
+                          ks::DataLayout layout,
+                          ks::ActivationFunction func,
+                          bool is_shape_agnostic) {
+        ks::activation_params params;
+        params.is_shape_agnostic = is_shape_agnostic;
+        params.engineInfo.maxWorkGroupSize = 1024;
+        params.engineInfo.computeUnitsCount = 256;
+        params.engineInfo.supports_intel_subgroups = true;
+        params.engineInfo.supports_intel_subgroups_short = true;
+        params.engineInfo.supports_intel_subgroups_char = true;
+        params.engineInfo.supports_intel_required_subgroup_size = true;
+        params.engineInfo.supportedSimdSizes = {16, 32};
+        params.inputs = {ks::DataTensor(dims_xyfb, in_dt, layout)};
+        params.outputs = {ks::DataTensor(dims_xyfb, out_dt, layout)};
+        params.activations.push_back({func, 1.0f, 0.0f});
+        return params;
+    };
+
+    // Valid dynamic bfyx and bfzyx across supported dtypes.
+    for (auto dt : {ks::Datatype::F16, ks::Datatype::BF16, ks::Datatype::F32, ks::Datatype::INT32, ks::Datatype::INT8, ks::Datatype::UINT8}) {
+        ASSERT_TRUE(kernel.Validate(make_params({1, 1, 128, 4}, dt, dt, ks::DataLayout::bfyx, ks::ActivationFunction::RELU, true)));
+        ASSERT_TRUE(kernel.Validate(make_params({8, 4, 2, 3, 2}, dt, dt, ks::DataLayout::bfzyx, ks::ActivationFunction::RELU, true)));
+    }
+
+    // Reject blocked / non-planar layouts on dynamic path.
+    ASSERT_FALSE(kernel.Validate(make_params({4, 4, 16, 1}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::b_fs_yx_fsv16, ks::ActivationFunction::SWISH, true)));
+    ASSERT_FALSE(kernel.Validate(make_params({4, 4, 16, 1}, ks::Datatype::F32, ks::Datatype::F32, ks::DataLayout::byxf, ks::ActivationFunction::RELU, true)));
+
+    // Reject parameterized activation (slope buffer -> ActivationKernelRef).
+    auto prelu_params = make_params({4, 4, 16, 1}, ks::Datatype::F32, ks::Datatype::F32, ks::DataLayout::bfyx, ks::ActivationFunction::RELU_NEGATIVE_SLOPE, true);
+    prelu_params.inputActivationParams.push_back(ks::DataTensor(std::vector<size_t>{1, 1, 16, 1}, ks::Datatype::F32, ks::DataLayout::bfyx));
+    ASSERT_FALSE(kernel.Validate(prelu_params));
+
+    // Reject ABS on signed integer types.
+    ASSERT_FALSE(kernel.Validate(make_params({16, 1, 1, 1}, ks::Datatype::INT8, ks::Datatype::INT8, ks::DataLayout::bfyx, ks::ActivationFunction::ABS, true)));
+    ASSERT_FALSE(kernel.Validate(make_params({16, 1, 1, 1}, ks::Datatype::INT32, ks::Datatype::INT32, ks::DataLayout::bfyx, ks::ActivationFunction::ABS, true)));
+
+    // Reject BF16 with fused ops.
+    auto bf16_fused = make_params({1, 1, 128, 4}, ks::Datatype::BF16, ks::Datatype::BF16, ks::DataLayout::bfyx, ks::ActivationFunction::SWISH, true);
+    ks::fused_operation_desc fused_act;
+    fused_act.op_params = std::make_shared<ks::activation_fuse_params>(ks::base_activation_params{ks::ActivationFunction::CLAMP, -1.0f, 1.0f});
+    fused_act.op_id = 0;
+    fused_act.output_tensors = {ks::DataTensor(std::vector<size_t>{1, 1, 128, 4}, ks::Datatype::BF16, ks::DataLayout::bfyx)};
+    bf16_fused.fused_ops.push_back(fused_act);
+    ASSERT_FALSE(kernel.Validate(bf16_fused));
+
+    // Preserve exact legacy static path rejection when pitches differ from logical dims.
+    auto static_padded = make_params({16, 2, 1, 1}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::RELU, false);
+    ks::Tensor::NDims padded_dims = static_padded.inputs[0].GetDims();
+    padded_dims[0].pad = {1, 1};
+    size_t pitch = 1;
+    for (auto& d : padded_dims) {
+        d.pitch = pitch;
+        pitch *= d.LogicalDimPadded();
+    }
+    static_padded.inputs[0] = ks::DataTensor(padded_dims, ks::Datatype::F16, ks::DataLayout::bfyx);
+    ASSERT_TRUE(static_padded.inputs[0].PitchesDifferFromLogicalDims());
+    ASSERT_FALSE(kernel.Validate(static_padded));
+
+    // Verify occupancy-aware SIMD16 subgroup-pinned SetDefault dispatch on wide GPUs.
+    {
+        // 16k prefill Swish [16384, 8192, 1, 1]: 8 SIMD16 subgroups/WG = 128 WIs.
+        auto p = make_params({1, 1, 8192, 16384}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SWISH, true);
+        ASSERT_EQ(p.outputs[0].Batch().v, 16384u);
+        ASSERT_EQ(p.outputs[0].Feature().v, 8192u);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{1024, 16384, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{128, 1, 1}));
+    }
+    {
+        // 16k prefill Swish [524288, 128, 1, 1]: lws = {16, 8, 1} (128 WIs, 8 SIMD16 subgroups/WG).
+        auto p = make_params({1, 1, 128, 524288}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SWISH, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{16, 524288, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{16, 8, 1}));
+    }
+    {
+        // 16k prefill SoftPlus [16384, 1, 32, 1]: lws0 = 16 (full SIMD16 subgroup), lws2 = 8.
+        auto p = make_params({1, 32, 1, 16384}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SOFTPLUS, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{16, 1, 16384}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{16, 1, 8}));
+    }
+    {
+        // 16k real prompt SoftPlus [16394, 1, 32, 1] (16394 = 2 * 8197): lws = {16, 1, 2}.
+        auto p = make_params({1, 32, 1, 16394}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SOFTPLUS, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{16, 1, 16394}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{16, 1, 2}));
+    }
+    {
+        // 1-token decode Swish [1, 8192, 1, 1]: adaptive_wg = 16 -> 64 WGs for high occupancy.
+        auto p = make_params({1, 1, 8192, 1}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SWISH, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{1024, 1, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{16, 1, 1}));
+    }
+    {
+        // 1-token decode Swish [32, 128, 1, 1]: adaptive_wg = 16 -> 32 WGs for high occupancy.
+        auto p = make_params({1, 1, 128, 32}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SWISH, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{16, 32, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{16, 1, 1}));
+    }
+    {
+        // 1-token decode SoftPlus [1, 1, 32, 1]: 1 full SIMD16 subgroup (2 coalesced elems/lane).
+        auto p = make_params({1, 32, 1, 1}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SOFTPLUS, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{16, 1, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{16, 1, 1}));
+    }
+    {
+        // Non-subgroup fallback (e.g., when subgroups are disabled): exact inner_vecs = 4.
+        auto p = make_params({1, 32, 1, 1}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SOFTPLUS, true);
+        p.engineInfo.supports_intel_subgroups = false;
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{4, 1, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{4, 1, 1}));
+    }
+    {
+        // 0-element dynamic tensor guard.
+        auto p = make_params({1, 32, 1, 0}, ks::Datatype::F16, ks::Datatype::F16, ks::DataLayout::bfyx, ks::ActivationFunction::SWISH, true);
+        auto d = kernel.SetDefault(p);
+        EXPECT_EQ(d.gws, (std::vector<size_t>{1, 1, 1}));
+        EXPECT_EQ(d.lws, (std::vector<size_t>{1, 1, 1}));
+    }
+}
+
+TEST(activation_opt_dynamic_gpu, qwen35_llm_shapes_swish_softplus_f16) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP();
+    }
+
+    struct LlmActCase {
+        ov::PartialShape dyn_shape;
+        std::vector<ov::Shape> runtime_shapes;
+        activation_func func;
+        activation_additional_params params;
+        float scale;
+    };
+
+    const std::vector<LlmActCase> cases = {
+        // qwen3.5-9b linear_attn/aten::silu/Swish: [?, 8192, 1] -> FEATURE stride-1 axis (decode + prefill)
+        {{ov::Dimension::dynamic(), 8192, 1}, {{1, 8192, 1}, {17, 8192, 1}}, activation_func::swish, {1.0f, 0.0f}, 0.125f},
+        // qwen3.5-9b linear_attn.norm/aten::silu/Swish: [?, 128] -> FEATURE stride-1 axis (decode + prefill)
+        {{ov::Dimension::dynamic(), 128}, {{32, 128}, {544, 128}}, activation_func::swish, {1.0f, 0.0f}, 0.25f},
+        // qwen3.5-9b linear_attn/aten::softplus/SoftPlus: [?, 1, 32] -> Y stride-1 axis (including large x >= 15)
+        {{ov::Dimension::dynamic(), 1, 32}, {{1, 1, 32}, {19, 1, 32}}, activation_func::softplus, {0.0f, 0.0f}, 1.0f},
+        // Non-128-divisible inner tails (32, 37, 96, 131) across single and multi-row batches (also unaligned row base at 131*2B)
+        {{ov::Dimension::dynamic(), 1, ov::Dimension::dynamic()},
+         {{1, 1, 32}, {3, 1, 37}, {3, 1, 96}, {1, 1, 131}, {3, 1, 131}},
+         activation_func::swish,
+         {1.0f, 0.0f},
+         0.25f},
+    };
+
+    for (const auto& tc : cases) {
+        const layout dyn_layout{tc.dyn_shape, data_types::f16, format::bfyx};
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_layout));
+            topo.add(activation("act", input_info("in"), tc.func, tc.params));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        const auto act_inst = opt_net.get_primitive("act");
+        ASSERT_NE(act_inst->get_impl(), nullptr);
+        ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+        ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+
+        for (const auto& shape : tc.runtime_shapes) {
+            const layout mem_layout{ov::PartialShape(shape), data_types::f16, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<ov::float16> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = ov::float16((static_cast<int>(i % 35) - 16) * tc.scale);
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act"), ref_outs.at("act"), 1e-2f);
+        }
+    }
+}
+
+TEST(activation_opt_dynamic_gpu, rotary_sin_cos_and_gelu_logistic_f32_and_tails) {
+    auto& engine = get_test_engine();
+
+    const std::vector<std::pair<activation_func, activation_additional_params>> funcs = {
+        {activation_func::sin, {0.0f, 0.0f}},
+        {activation_func::cos, {0.0f, 0.0f}},
+        {activation_func::gelu, {0.0f, 0.0f}},
+        {activation_func::logistic, {0.0f, 0.0f}},
+        {activation_func::swish, {1.0f, 0.0f}},
+    };
+
+    const layout dyn_4d{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx};
+
+    // Exercises all 4 runtime axes (X, Y, F, B) with full float4 vectors and scalar inner tails.
+    const std::vector<ov::Shape> runtime_shapes = {
+        {1, 1, 64, 1},   // Y axis, aligned (qwen3.5 rotary_emb)
+        {5, 1, 96, 1},   // Y axis, aligned (phi-4-mini rotary_emb)
+        {2, 3, 4, 19},   // X axis, non-multiple-of-4 tail (3)
+        {2, 3, 13, 1},   // Y axis, non-multiple-of-4 tail (1)
+        {3, 15, 1, 1},   // F axis, non-multiple-of-4 tail (3)
+        {11, 1, 1, 1},   // B axis, non-multiple-of-4 tail (3)
+        {1, 1, 1, 1},    // scalar edge case
+    };
+
+    for (const auto& [func, act_params] : funcs) {
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_4d));
+            topo.add(activation("act", input_info("in"), func, act_params));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        const auto act_inst = opt_net.get_primitive("act");
+        ASSERT_NE(act_inst->get_impl(), nullptr);
+        ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+        ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+
+        for (const auto& shape : runtime_shapes) {
+            const layout mem_layout{ov::PartialShape(shape), data_types::f32, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<float> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = (static_cast<int>(i % 29) - 14) * 0.25f;
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<float>(opt_outs.at("act"), ref_outs.at("act"), 1e-5f);
+        }
+    }
+}
+
+TEST(activation_opt_dynamic_gpu, dynamic_5d_bfzyx_all_axes_and_tails_f16) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP();
+    }
+
+    const layout dyn_5d{ov::PartialShape::dynamic(5), data_types::f16, format::bfzyx};
+
+    auto make_topo = [&]() {
+        topology topo;
+        topo.add(input_layout("in", dyn_5d));
+        topo.add(activation("act5d", input_info("in"), activation_func::swish, {1.0f, 0.0f}));
+        return topo;
+    };
+
+    ExecutionConfig opt_cfg = get_test_default_config(engine);
+    opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network opt_net(engine, make_topo(), opt_cfg);
+
+    ExecutionConfig ref_cfg = opt_cfg;
+    ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"act5d", {format::bfzyx, "activation_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, make_topo(), ref_cfg);
+
+    const auto act_inst = opt_net.get_primitive("act5d");
+    ASSERT_NE(act_inst->get_impl(), nullptr);
+    ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+    ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+
+    // Exercises all 5 runtime axes in bfzyx: X, Y, Z, F, B (both aligned and tail sizes, including ShapePredictor preallocation).
+    const std::vector<ov::Shape> shapes = {
+        {2, 2, 2, 3, 19},  // X axis with tail (3)
+        {2, 3, 2, 13, 1},  // Y axis with tail (5)
+        {2, 3, 11, 1, 1},  // Z axis with tail (3)
+        {1, 2, 24, 1, 1},  // Z axis aligned
+        {3, 17, 1, 1, 1},  // F axis with tail (1)
+        {19, 1, 1, 1, 1},  // B axis with tail (3)
+        {2, 3, 2, 4, 16},  // X axis aligned (triggers ShapePredictor preallocation > 768)
+        {2, 3, 2, 5, 16},  // X axis aligned (reuses preallocated buffer)
+    };
+
+    for (const auto& shape : shapes) {
+        const layout mem_layout{ov::PartialShape(shape), data_types::f16, format::bfzyx};
+        auto in_mem = engine.allocate_memory(mem_layout);
+        VF<ov::float16> in_data(mem_layout.count());
+        for (size_t i = 0; i < in_data.size(); ++i) {
+            in_data[i] = ov::float16((static_cast<int>(i % 25) - 12) * 0.125f);
+        }
+        set_values(in_mem, in_data);
+
+        opt_net.set_input_data("in", in_mem);
+        auto opt_outs = opt_net.execute();
+
+        ref_net.set_input_data("in", in_mem);
+        auto ref_outs = ref_net.execute();
+
+        compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act5d"), ref_outs.at("act5d"), 1e-3f);
+    }
+}
+
+TEST(activation_opt_dynamic_gpu, dynamic_padding_input_and_output_f16_and_f32) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP();
+    }
+
+    // 1) Dynamic input padding via VariadicSplit with odd split offsets (unaligned input offset + inner tail).
+    {
+        const layout dyn_in{ov::PartialShape{ov::Dimension::dynamic(), 1, 32}, data_types::f16, format::bfyx};
+        auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+        auto splits_mem = engine.allocate_memory({{2}, data_types::i64, format::bfyx});
+        set_values<int64_t>(axis_mem, {2});
+        set_values<int64_t>(splits_mem, {13, 19});
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_in));
+            topo.add(data("split_axis", axis_mem));
+            topo.add(data("splits", splits_mem));
+            const auto op_mode = crop_ngraph_op_mode::variadic_split;
+            topo.add(crop("split.0", {input_info("in"), input_info("split_axis"), input_info("splits")}, tensor(1), tensor(0), op_mode, 0, 2));
+            topo.add(crop("split.1", {input_info("in"), input_info("split_axis"), input_info("splits")}, tensor(1), tensor(0), op_mode, 1, 2));
+            topo.add(activation("act_0", input_info("split.0"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(activation("act_1", input_info("split.1"), activation_func::softplus));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+        opt_cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"act_0", "act_1"}));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act_0", {format::bfyx, "activation_ref", impl_types::ocl}},
+            {"act_1", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        ASSERT_EQ(opt_net.get_primitive("act_0")->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_EQ(opt_net.get_primitive("act_1")->get_impl()->get_kernel_name(), "activation_opt");
+
+        for (size_t seq_len : {size_t{1}, size_t{9}}) {
+            const layout mem_layout{ov::PartialShape{static_cast<int64_t>(seq_len), 1, 32}, data_types::f16, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<ov::float16> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = ov::float16((static_cast<int>(i % 27) - 13) * 0.25f);
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act_0"), ref_outs.at("act_0"), 1e-3f);
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act_1"), ref_outs.at("act_1"), 1e-2f);
+        }
+    }
+
+    // 2) Dynamic input padding via VariadicSplit with odd split offsets (offset = 1, 3, 7 elements on F16)
+    //    and split.3 = 393 (>= 3 * 128) to exercise unaligned full-block SoA fallback + aligned BLOCK_WRITE8 + partial tail.
+    {
+        const layout dyn_in{ov::PartialShape{ov::Dimension::dynamic(), 1, 400}, data_types::f16, format::bfyx};
+        auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+        auto splits_mem = engine.allocate_memory({{4}, data_types::i64, format::bfyx});
+        set_values<int64_t>(axis_mem, {2});
+        set_values<int64_t>(splits_mem, {1, 2, 4, 393});
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_in));
+            topo.add(data("split_axis", axis_mem));
+            topo.add(data("splits", splits_mem));
+            const auto op_mode = crop_ngraph_op_mode::variadic_split;
+            topo.add(crop("split.0", {input_info("in"), input_info("split_axis"), input_info("splits")}, tensor(1), tensor(0), op_mode, 0, 2));
+            topo.add(crop("split.1", {input_info("in"), input_info("split_axis"), input_info("splits")}, tensor(1), tensor(0), op_mode, 1, 2));
+            topo.add(crop("split.2", {input_info("in"), input_info("split_axis"), input_info("splits")}, tensor(1), tensor(0), op_mode, 2, 2));
+            topo.add(crop("split.3", {input_info("in"), input_info("split_axis"), input_info("splits")}, tensor(1), tensor(0), op_mode, 3, 2));
+            topo.add(activation("act_0", input_info("split.0"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(activation("act_1", input_info("split.1"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(activation("act_2", input_info("split.2"), activation_func::softplus));
+            topo.add(activation("act_3", input_info("split.3"), activation_func::swish, {1.0f, 0.0f}));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+        opt_cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"act_0", "act_1", "act_2", "act_3"}));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act_0", {format::bfyx, "activation_ref", impl_types::ocl}},
+            {"act_1", {format::bfyx, "activation_ref", impl_types::ocl}},
+            {"act_2", {format::bfyx, "activation_ref", impl_types::ocl}},
+            {"act_3", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        ASSERT_EQ(opt_net.get_primitive("act_1")->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_EQ(opt_net.get_primitive("act_2")->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_EQ(opt_net.get_primitive("act_3")->get_impl()->get_kernel_name(), "activation_opt");
+
+        for (size_t seq_len : {size_t{1}, size_t{5}}) {
+            const layout mem_layout{ov::PartialShape{static_cast<int64_t>(seq_len), 1, 400}, data_types::f16, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<ov::float16> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = ov::float16((static_cast<int>(i % 29) - 14) * 0.25f);
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act_0"), ref_outs.at("act_0"), 1e-3f);
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act_1"), ref_outs.at("act_1"), 1e-3f);
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act_2"), ref_outs.at("act_2"), 1e-2f);
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("act_3"), ref_outs.at("act_3"), 1e-3f);
+        }
+    }
+
+    // 3) Dynamic output padding via Concatenation buffer fusing (mirrors sd-3.5-large-turbo time_proj sin/cos [?, 128]).
+    {
+        const layout dyn_in{ov::PartialShape{ov::Dimension::dynamic(), 128}, data_types::f32, format::bfyx};
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_in));
+            topo.add(activation("act_sin", input_info("in"), activation_func::sin));
+            topo.add(activation("act_cos", input_info("in"), activation_func::cos));
+            topo.add(concatenation("concat", {input_info("act_sin"), input_info("act_cos")}, 1));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act_sin", {format::bfyx, "activation_ref", impl_types::ocl}},
+            {"act_cos", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        ASSERT_EQ(opt_net.get_primitive("act_sin")->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_EQ(opt_net.get_primitive("act_cos")->get_impl()->get_kernel_name(), "activation_opt");
+
+        for (size_t batch_size : {size_t{1}, size_t{7}}) {
+            const layout mem_layout{ov::PartialShape{static_cast<int64_t>(batch_size), 128}, data_types::f32, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<float> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = (static_cast<int>(i % 31) - 15) * 0.2f;
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<float>(opt_outs.at("concat"), ref_outs.at("concat"), 1e-5f);
+        }
+    }
+
+    // 4) Unaligned dynamic output offset via Concatenation buffer fusing ([?, 3] + [?, 135] on F16):
+    //    exercises aligned DT_INPUT_BLOCK_READ8 + unaligned full-block SoA output store + partial tail.
+    {
+        const layout dyn_in0{ov::PartialShape{ov::Dimension::dynamic(), 3}, data_types::f16, format::bfyx};
+        const layout dyn_in1{ov::PartialShape{ov::Dimension::dynamic(), 135}, data_types::f16, format::bfyx};
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in0", dyn_in0));
+            topo.add(input_layout("in1", dyn_in1));
+            topo.add(activation("act0", input_info("in0"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(activation("act1", input_info("in1"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(concatenation("concat_f16", {input_info("act0"), input_info("act1")}, 1));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act0", {format::bfyx, "activation_ref", impl_types::ocl}},
+            {"act1", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        ASSERT_EQ(opt_net.get_primitive("act0")->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_EQ(opt_net.get_primitive("act1")->get_impl()->get_kernel_name(), "activation_opt");
+
+        for (size_t batch_size : {size_t{1}, size_t{4}}) {
+            const layout l0{ov::PartialShape{static_cast<int64_t>(batch_size), 3}, data_types::f16, format::bfyx};
+            const layout l1{ov::PartialShape{static_cast<int64_t>(batch_size), 135}, data_types::f16, format::bfyx};
+            auto m0 = engine.allocate_memory(l0);
+            auto m1 = engine.allocate_memory(l1);
+            VF<ov::float16> d0(l0.count()), d1(l1.count());
+            for (size_t i = 0; i < d0.size(); ++i) {
+                d0[i] = ov::float16((static_cast<int>(i % 19) - 9) * 0.25f);
+            }
+            for (size_t i = 0; i < d1.size(); ++i) {
+                d1[i] = ov::float16((static_cast<int>(i % 23) - 11) * 0.25f);
+            }
+            set_values(m0, d0);
+            set_values(m1, d1);
+
+            opt_net.set_input_data("in0", m0);
+            opt_net.set_input_data("in1", m1);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in0", m0);
+            ref_net.set_input_data("in1", m1);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<ov::float16>(opt_outs.at("concat_f16"), ref_outs.at("concat_f16"), 1e-3f);
+        }
+    }
+}
+
+TEST(activation_opt_dynamic_gpu, fused_post_ops_activation_and_quantize_dynamic) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP();
+    }
+
+    // 1) Fused tensor-free ACTIVATION (Swish + Clamp) on dynamic F16 with full vectors and scalar tail.
+    {
+        const layout dyn_layout{ov::PartialShape::dynamic(4), data_types::f16, format::bfyx};
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_layout));
+            topo.add(activation("act1", input_info("in"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(activation("act2", input_info("act1"), activation_func::clamp, {-0.5f, 1.5f}));
+            topo.add(reorder("out", input_info("act2"), format::bfyx, data_types::f32));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act1", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        const auto act_inst = opt_net.get_primitive("act1");
+        ASSERT_NE(act_inst->get_impl(), nullptr);
+        ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+        ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_GE(act_inst->get_node().get_fused_primitives().size(), size_t{1});
+
+        for (const ov::Shape& shape : {ov::Shape{2, 16, 1, 1}, ov::Shape{2, 3, 1, 19}, ov::Shape{1, 1, 13, 1}}) {
+            const layout mem_layout{ov::PartialShape(shape), data_types::f16, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<ov::float16> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = ov::float16((static_cast<int>(i % 23) - 11) * 0.25f);
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<float>(opt_outs.at("out"), ref_outs.at("out"), 1e-3f);
+        }
+    }
+
+    // 2) Fused per-channel QUANTIZE (F32 -> U8) with fused tensor alignment and broadcast checks.
+    {
+        const size_t channels = 16;
+        const layout dyn_layout{ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(channels), ov::Dimension::dynamic(), ov::Dimension::dynamic()},
+                                data_types::f32,
+                                format::bfyx};
+        const layout q_param_layout{ov::PartialShape{1, static_cast<int64_t>(channels), 1, 1}, data_types::f32, format::bfyx};
+        auto in_lo = engine.allocate_memory(q_param_layout);
+        auto in_hi = engine.allocate_memory(q_param_layout);
+        auto out_lo = engine.allocate_memory({ov::PartialShape{1, 1, 1, 1}, data_types::f32, format::bfyx});
+        auto out_hi = engine.allocate_memory({ov::PartialShape{1, 1, 1, 1}, data_types::f32, format::bfyx});
+
+        VF<float> lo_vals(channels), hi_vals(channels);
+        for (size_t c = 0; c < channels; ++c) {
+            lo_vals[c] = -2.0f - static_cast<float>(c) * 0.1f;
+            hi_vals[c] = 2.0f + static_cast<float>(c) * 0.1f;
+        }
+        set_values(in_lo, lo_vals);
+        set_values(in_hi, hi_vals);
+        set_values(out_lo, {0.0f});
+        set_values(out_hi, {255.0f});
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_layout));
+            topo.add(data("in_lo", in_lo));
+            topo.add(data("in_hi", in_hi));
+            topo.add(data("out_lo", out_lo));
+            topo.add(data("out_hi", out_hi));
+            topo.add(activation("act_q", input_info("in"), activation_func::swish, {1.0f, 0.0f}));
+            topo.add(quantize("quant",
+                              input_info("act_q"),
+                              input_info("in_lo"),
+                              input_info("in_hi"),
+                              input_info("out_lo"),
+                              input_info("out_hi"),
+                              256,
+                              data_types::u8));
+            topo.add(reorder("out", input_info("quant"), format::bfyx, data_types::f32));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act_q", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        const auto act_inst = opt_net.get_primitive("act_q");
+        ASSERT_NE(act_inst->get_impl(), nullptr);
+        ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+        ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+        ASSERT_GE(act_inst->get_node().get_fused_primitives().size(), size_t{1});
+
+        for (const ov::Shape& shape : {ov::Shape{2, channels, 1, 1}, ov::Shape{1, channels, 3, 10}, ov::Shape{2, channels, 5, 1}}) {
+            const layout mem_layout{ov::PartialShape(shape), data_types::f32, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            VF<float> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                in_data[i] = (static_cast<int>(i % 25) - 12) * 0.25f;
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<float>(opt_outs.at("out"), ref_outs.at("out"), 1.0f);
+        }
+    }
+}
+
+TEST(activation_opt_dynamic_gpu, dynamic_bf16_and_model_caching) {
+    auto& engine = get_test_engine();
+    const layout dyn_layout{ov::PartialShape::dynamic(4), data_types::bf16, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("in", dyn_layout));
+    topo.add(activation("act_cached", input_info("in"), activation_func::swish, {1.0f, 0.0f}));
+
+    ExecutionConfig opt_cfg = get_test_default_config(engine);
+    opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    opt_cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"act_cached"}));
+
+    auto opt_net = get_network(engine, topo, opt_cfg, get_test_stream_ptr(), true /* is_caching_test */);
+
+    ExecutionConfig ref_cfg = opt_cfg;
+    ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"act_cached", {format::bfyx, "activation_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, topo, ref_cfg);
+
+    const auto act_inst = opt_net->get_primitive("act_cached");
+    ASSERT_NE(act_inst->get_impl(), nullptr);
+    ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+    ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+
+    const std::vector<ov::Shape> shapes = {
+        {1, 8192, 1, 1}, // F axis aligned (BLOCK_READ8 / BLOCK_WRITE8 decode)
+        {32, 128, 1, 1}, // F axis aligned (BLOCK_READ8 / BLOCK_WRITE8 decode)
+        {3, 131, 1, 1},  // F axis non-128-divisible tail + unaligned row 1/2
+        {1, 1, 64, 1},   // Y axis
+        {4, 24, 1, 1},   // F axis
+        {3, 2, 4, 21},   // X axis with tail
+    };
+
+    for (const auto& shape : shapes) {
+        const layout mem_layout{ov::PartialShape(shape), data_types::bf16, format::bfyx};
+        auto in_mem = engine.allocate_memory(mem_layout);
+        VF<ov::bfloat16> in_data(mem_layout.count());
+        for (size_t i = 0; i < in_data.size(); ++i) {
+            in_data[i] = ov::bfloat16((static_cast<int>(i % 21) - 10) * 0.25f);
+        }
+        set_values(in_mem, in_data);
+
+        opt_net->set_input_data("in", in_mem);
+        auto opt_outs = opt_net->execute();
+
+        ref_net.set_input_data("in", in_mem);
+        auto ref_outs = ref_net.execute();
+
+        compare_dynamic_activation_outputs<ov::bfloat16>(opt_outs.at("act_cached"), ref_outs.at("act_cached"), 1e-2f);
+    }
+}
+
+namespace {
+
+template <typename T>
+void run_dynamic_aligned_block_io_dtype_test(data_types dt,
+                                             activation_func func,
+                                             activation_additional_params params,
+                                             float tol) {
+    auto& engine = get_test_engine();
+    if (dt == data_types::f16 && !engine.get_device_info().supports_fp16) {
+        return;
+    }
+
+    for (int64_t feat : {int64_t{128}, int64_t{8192}}) {
+        const layout dyn_layout{ov::PartialShape{ov::Dimension::dynamic(), feat, 1, 1}, dt, format::bfyx};
+
+        auto make_topo = [&]() {
+            topology topo;
+            topo.add(input_layout("in", dyn_layout));
+            topo.add(activation("act", input_info("in"), func, params));
+            return topo;
+        };
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        ExecutionConfig ref_cfg = opt_cfg;
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"act", {format::bfyx, "activation_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        const auto act_inst = opt_net.get_primitive("act");
+        ASSERT_NE(act_inst->get_impl(), nullptr);
+        ASSERT_TRUE(act_inst->get_impl()->is_dynamic());
+        ASSERT_EQ(act_inst->get_impl()->get_kernel_name(), "activation_opt");
+
+        const std::vector<int64_t> batches = (feat == 8192) ? std::vector<int64_t>{1, 3} : std::vector<int64_t>{1, 32, 65};
+        for (int64_t b : batches) {
+            const layout mem_layout{ov::PartialShape{b, feat, 1, 1}, dt, format::bfyx};
+            auto in_mem = engine.allocate_memory(mem_layout);
+            std::vector<T> in_data(mem_layout.count());
+            for (size_t i = 0; i < in_data.size(); ++i) {
+                if constexpr (std::is_same_v<T, uint8_t>) {
+                    in_data[i] = static_cast<uint8_t>((i * 7 + 13) % 251);
+                } else if constexpr (std::is_integral_v<T>) {
+                    in_data[i] = static_cast<T>(static_cast<int>(i % 199) - 99);
+                } else {
+                    in_data[i] = T((static_cast<int>(i % 33) - 16) * 0.25f);
+                }
+            }
+            set_values(in_mem, in_data);
+
+            opt_net.set_input_data("in", in_mem);
+            auto opt_outs = opt_net.execute();
+
+            ref_net.set_input_data("in", in_mem);
+            auto ref_outs = ref_net.execute();
+
+            compare_dynamic_activation_outputs<T>(opt_outs.at("act"), ref_outs.at("act"), tol);
+        }
+    }
+}
+
+}  // namespace
+
+TEST(activation_opt_dynamic_gpu, aligned_block_io_all_dtypes_and_decode_shapes) {
+    run_dynamic_aligned_block_io_dtype_test<ov::float16>(data_types::f16, activation_func::swish, {1.0f, 0.0f}, 1e-2f);
+    run_dynamic_aligned_block_io_dtype_test<ov::bfloat16>(data_types::bf16, activation_func::swish, {1.0f, 0.0f}, 1e-2f);
+    run_dynamic_aligned_block_io_dtype_test<float>(data_types::f32, activation_func::swish, {1.0f, 0.0f}, 1e-5f);
+    run_dynamic_aligned_block_io_dtype_test<int32_t>(data_types::i32, activation_func::clamp, {-40.0f, 45.0f}, 0.0f);
+    run_dynamic_aligned_block_io_dtype_test<int8_t>(data_types::i8, activation_func::clamp, {-40.0f, 45.0f}, 0.0f);
+    run_dynamic_aligned_block_io_dtype_test<uint8_t>(data_types::u8, activation_func::clamp, {15.0f, 210.0f}, 0.0f);
 }
