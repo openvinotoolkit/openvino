@@ -218,6 +218,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/grid_sample_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/group_normalization_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/internal_buffer_zero_size_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_input_rebind_test.cpp

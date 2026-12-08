@@ -3338,16 +3338,17 @@ void primitive_inst::allocate_internal_buffers(bool reset) {
         return;
     }
 
-    // allocate intermediate memory for the updated layout of buffer
+    // allocate intermediate memory for the updated layout of buffer. Zero-size descriptors are not skipped: the vector is indexed by the
+    // descriptor index (here and in realloc_intermediates()), so skipping an entry shifts every following buffer.
     std::vector<memory::ptr> intermediates_memory;
+    intermediates_memory.reserve(buffer_descs.size());
+    _max_intermediates_memory_sizes.clear();
+    _max_intermediates_memory_sizes.reserve(buffer_descs.size());
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
-        if (buffer_descs[i].m_layout.get_linear_size() == 0) {
-            continue;
-        }
         intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, reset, buffer_descs[i].m_lockable, buffer_descs[i].m_shareable));
         _max_intermediates_memory_sizes.push_back(intermediates_memory[i]->size());
     }
-    _intermediates_memory = intermediates_memory;
+    _intermediates_memory = std::move(intermediates_memory);
 }
 
 void primitive_inst::update_weights() {
