@@ -41,27 +41,42 @@ namespace ov::intel_gpu {
  *  - N / 8 <= max_work_group_size, the limit RMSFusion applies on GPU (one work group per row);
  *  - gamma has a static shape {..., 1, N} with no more dims than x, so it scales the normalized axis only;
  *  - eps is a uniform Constant within the finite f32 range and every binary eltwise op uses numpy auto_broadcast.
- *
- * With before_convert_precision, as the GPU pipeline registers it before ConvertPrecision (see
- * L2NormToRMSBeforeConvertPrecision), only a norm that can run in f16 is fused, without precision marks:
- *  - x is a projection output: a MatMul output, possibly behind ops that only move or select elements (Reshape,
- *    Squeeze, Unsqueeze, Transpose, Gather, Split, VariadicSplit, StridedSlice, Slice), e.g. a q/k norm, and none of
- *    these nodes is marked to stay in FP32. x, the scaled gamma and the output are then f16 under an f16 inference
- *    precision; the GPU RMS kernels compute the reduction and the scaling in f32;
- *  - gamma is known at compile time (a Constant, possibly dequantized), every value is within half the f16 maximum
- *    (|output| <= |gamma| for eps >= 0, with room for rounding), and eps >= 0. The RMS takes gamma / sqrt(N) folded
- *    from that value;
- *  - no node that the fusion removes is marked to stay in FP32 (e.g. by the model's rt_info): copy_runtime_info would
- *    not copy that mark to the RMS.
- * Any other norm, e.g. of a residual stream, which may exceed the f16 range, is not rewritten and is left to the run
- * after ConvertPrecision, as without the early run: MarkDivWithEps keeps a norm with a small eps and, through
- * propagation, the residual stream in FP32. A norm fused early still hands its f16 output to its consumers, e.g. a
- * residual Add, as an RMS fused by RMSFusion does.
  */
 class L2NormToRMSLastAxis : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("L2NormToRMSLastAxis");
-    explicit L2NormToRMSLastAxis(size_t max_work_group_size, bool before_convert_precision = false);
+    explicit L2NormToRMSLastAxis(size_t max_work_group_size);
+};
+
+/**
+ * @brief Fuses, as L2NormToRMSLastAxis does, a last-axis L2 normalization of a q/k projection, so that it runs in f16.
+ *
+ * Registered before ConvertPrecision (see L2NormToRMSBeforeConvertPrecision). Otherwise MarkDivWithEps marks the
+ * decomposed norm, which has a small eps, to stay in FP32, and so does the RMS that L2NormToRMSLastAxis fuses later.
+ * Same subgraph scheme as L2NormToRMSLastAxis, with x matched as
+ *     MatMul -> [VariadicSplit] -> [Reshape | Squeeze | Unsqueeze] -> [Transpose] -> [Gather]
+ * ([..] optional; Squeeze and Unsqueeze with an axes input)
+ *
+ * Applied when the L2NormToRMSLastAxis conditions hold and:
+ *  - x matches the layout above. The MatMul computes x in f16 anyway; a residual stream (an Add or a model input) does
+ *    not match. The layout is fixed on purpose: the q/k norm is the case known to be accurate in f16;
+ *  - gamma is known at compile time (a Constant, possibly dequantized), every |gamma_i| <= f16 max / 2, and eps >= 0,
+ *    so |output_i| <= |gamma_i| with room for rounding; gamma / sqrt(N), computed in f32 and rounded once for an f32
+ *    or f16 gamma (as in L2NormToRMSChannelAxis; a bf16 gamma is rounded to bf16, then to f16), is an f16 normal number
+ *    wherever gamma is not zero, so it keeps its precision. The RMS takes that value;
+ *  - no node of x's layout is marked to stay in FP32 (x would be computed in FP32), and no node of the norm is: the
+ *    fusion would remove it, and the mark is not copied to the RMS. A marked trailing Convert is not absorbed and keeps
+ *    its mark. For the same reason x^2 has no other consumer: it would stay, without the mark;
+ *  - the ops after the norm that MarkDivWithEps would also keep in FP32 (down to the first MatMul, Transpose, Gather,
+ *    Convert, ...) only move elements or multiply by a constant within [-1, 1], so they cannot overflow in f16. A
+ *    residual Add, for example, keeps the norm decomposed.
+ * The RMS sets no precision marks; the GPU RMS kernels accumulate in f32. Any other norm is left to L2NormToRMS after
+ * ConvertPrecision.
+ */
+class L2NormToRMSProjection : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("L2NormToRMSProjection");
+    explicit L2NormToRMSProjection(size_t max_work_group_size);
 };
 
 /**
@@ -128,8 +143,8 @@ public:
 };
 
 /**
- * @brief Runs L2NormToRMSLastAxis with before_convert_precision bottom-up, as L2NormToRMS does. The GPU pipeline
- * registers it before ConvertPrecision, so the norms of projection outputs run in f16 (see L2NormToRMSLastAxis).
+ * @brief Runs L2NormToRMSProjection bottom-up, as L2NormToRMS does. The GPU pipeline registers it before
+ * ConvertPrecision, so the norms of projection outputs run in f16 (see L2NormToRMSProjection).
  * L2NormToRMSChannelAxis is left to the later L2NormToRMS: its eps check depends on the element type and accepts the
  * usual 1e-12 in f16 only.
  */
@@ -137,7 +152,7 @@ class L2NormToRMSBeforeConvertPrecision : public ov::pass::BackwardGraphRewrite 
 public:
     OPENVINO_GRAPH_REWRITE_RTTI("L2NormToRMSBeforeConvertPrecision");
     explicit L2NormToRMSBeforeConvertPrecision(size_t max_work_group_size) {
-        add_matcher<L2NormToRMSLastAxis>(max_work_group_size, true);
+        add_matcher<L2NormToRMSProjection>(max_work_group_size);
     }
 };
 

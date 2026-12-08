@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "openvino/core/graph_util.hpp"
@@ -18,6 +19,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/clamp.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
@@ -25,8 +27,11 @@
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/mvn.hpp"
+#include "openvino/op/normalize_l2.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_l2.hpp"
+#include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -35,11 +40,16 @@
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/strided_slice.hpp"
+#include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/util/binary_elementwise_arithmetic.hpp"
+#include "openvino/op/util/broadcast_base.hpp"
 #include "openvino/op/util/gather_base.hpp"
 #include "openvino/op/util/reduction_base.hpp"
+#include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
@@ -56,6 +66,8 @@ namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace v3 = ov::op::v3;
 namespace v4 = ov::op::v4;
+namespace v6 = ov::op::v6;
+namespace v8 = ov::op::v8;
 using ov::pass::pattern::op::Predicate;
 
 std::optional<double> max_finite(const ov::element::Type& type) {
@@ -220,47 +232,161 @@ bool is_kept_in_fp32(const ov::Node* node) {
     return ov::is_conversion_disabled(node->shared_from_this(), node->get_output_element_type(0), ov::element::f16);
 }
 
-// Whether x is a projection output: a MatMul, possibly behind ops that only move or select elements, e.g. a q/k head
-// split, none of them marked to stay in FP32. The MatMul then computes x in f16 anyway, so its norm can run in f16 too.
-// A residual stream is not a projection output: it is the output of an Add or a model input.
-bool is_projection_output(const ov::Output<ov::Node>& x) {
-    const ov::Node* node = x.get_node();
-    while (ov::is_type_any_of<ov::op::v1::Reshape,
-                              ov::op::v0::Squeeze,
-                              ov::op::v0::Unsqueeze,
-                              ov::op::v1::Transpose,
-                              ov::op::util::GatherBase,
-                              ov::op::v1::Split,
-                              ov::op::v1::VariadicSplit,
-                              ov::op::v1::StridedSlice,
-                              ov::op::v8::Slice>(node)) {
-        if (is_kept_in_fp32(node)) {
-            return false;
-        }
-        node = node->get_input_node_ptr(0);
-    }
-    return ov::is_type<ov::op::v0::MatMul>(node) && !is_kept_in_fp32(node);
+Predicate not_kept_in_fp32() {
+    return Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            return !is_kept_in_fp32(out.get_node());
+        },
+        "not_kept_in_fp32");
 }
 
-// The value of gamma if it is known at compile time (a Constant, possibly dequantized, e.g. from u16) and an f16 RMS
-// can take it, else nullptr (e.g. a gamma fed by a model input). For eps >= 0, |output_i| <= sqrt(N) * |gamma_i / sqrt(N)|
-// = |gamma_i|, up to the f16 rounding of the scaled gamma (2^-11 relative): half of the f16 maximum leaves ample room.
-std::shared_ptr<ov::op::v0::Constant> f16_safe_gamma(const ov::Output<ov::Node>& gamma) {
-    auto value = ov::util::get_constant_from_source(gamma);
-    if (!value) {
-        return nullptr;
-    }
-    const auto limit = static_cast<float>(std::numeric_limits<ov::float16>::max()) / 2;
-    const auto values = value->cast_vector<float>();
-    const bool fits = std::all_of(values.begin(), values.end(), [&](float v) {
-        return std::isfinite(v) && std::abs(v) <= limit;
-    });
-    return fits ? value : nullptr;
+// The input of a q/k norm: a MatMul output, optionally split (q, k and v of a fused projection), viewed as heads,
+// transposed and with one part selected (q or k of a packed tensor). Every node must satisfy pred.
+std::shared_ptr<ov::Node> projection_output(const Predicate& pred) {
+    using namespace ov::pass::pattern;
+    auto matmul_m = wrap_type<v0::MatMul>(pred);
+    auto split_m = optional<v1::VariadicSplit>({matmul_m, any_input(), any_input()}, pred);
+    auto view_m = optional<v1::Reshape, v0::Squeeze, v0::Unsqueeze>({split_m, any_input()}, pred);
+    auto transpose_m = optional<v1::Transpose>({view_m, any_input()}, pred);
+    auto select_m = optional<ov::op::util::GatherBase>({transpose_m, any_input(), any_input()}, pred);
+    // A Label binds the matched output of the whole chain, whichever optional node it ends with.
+    return std::make_shared<ov::pass::pattern::op::Label>(ov::element::dynamic, ov::PartialShape::dynamic(), nullptr, ov::OutputVector{select_m});
 }
 
-}  // namespace
+// The norm output reaches only ops that an f16 input cannot overflow. The FP32 mark that MarkDivWithEps puts on the
+// decomposed norm spreads down to the ops listed in propagate_through_ops (mark_subgraphs_to_keep_in_mixed_precision.cpp)
+// up to the first other op (e.g. MatMul, Transpose, Gather, Convert), so without the norm, those ops run in f16 instead.
+// Accepted among them: ops that only move or copy elements, and a Multiply by a compile-time constant with every
+// |c| <= 1. Any other arithmetic among them (e.g. a residual Add) keeps the norm decomposed.
+Predicate feeds_only_f16_safe_ops() {
+    return Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            const auto is_scale_up_to_one = [](const ov::Node* node, size_t input_index) {
+                const auto scale = ov::is_type<v1::Multiply>(node) ? ov::util::get_constant_from_source(node->input_value(1 - input_index)) : nullptr;
+                if (!scale) {
+                    return false;
+                }
+                const auto values = scale->cast_vector<float>();
+                return std::all_of(values.begin(), values.end(), [](float c) {
+                    return std::abs(c) <= 1.F;
+                });
+            };
+            std::vector<ov::Output<ov::Node>> outputs{out};
+            std::unordered_set<const ov::Node*> visited;
+            while (!outputs.empty()) {
+                const auto output = outputs.back();
+                outputs.pop_back();
+                for (const auto& input : output.get_target_inputs()) {
+                    auto* const node = input.get_node();
+                    if (!visited.insert(node).second) {
+                        continue;
+                    }
+                    const bool moves_data = ov::is_type_any_of<v0::Squeeze,
+                                                               v0::Unsqueeze,
+                                                               v1::Reshape,
+                                                               ov::op::util::BroadcastBase,
+                                                               v1::StridedSlice,
+                                                               v8::Slice,
+                                                               v1::VariadicSplit,
+                                                               v1::Split,
+                                                               v0::Concat,
+                                                               v0::Tile>(node);
+                    if (moves_data || is_scale_up_to_one(node, input.get_index())) {
+                        const auto node_outputs = node->outputs();
+                        outputs.insert(outputs.end(), node_outputs.begin(), node_outputs.end());
+                    } else if (ov::is_type_any_of<ov::op::util::BinaryElementwiseArithmetic,
+                                                  ov::op::util::UnaryElementwiseArithmetic,
+                                                  v0::MVN,
+                                                  v6::MVN,
+                                                  v0::NormalizeL2,
+                                                  v1::ReduceSum,
+                                                  v1::ReduceMean>(node)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        "feeds_only_f16_safe_ops");
+}
 
-L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, bool before_convert_precision) {
+// A uniform Constant that is not negative.
+Predicate is_non_negative_constant() {
+    return Predicate(
+        [](const ov::Output<ov::Node>& out) {
+            float value = 0.F;
+            const auto constant = ov::as_type_ptr<v0::Constant>(out.get_node_shared_ptr());
+            return constant && ov::op::util::get_single_value(constant, value) && value >= 0.F;
+        },
+        "is_non_negative_constant");
+}
+
+// gamma / sqrt(N), N = the last dimension of gamma, folded in f32 from a Constant gamma, as L2NormToRMSChannelAxis
+// builds its gamma: it is rounded once, when converted to a lower precision.
+std::shared_ptr<v0::Constant> scale_gamma_f32(const std::shared_ptr<v0::Constant>& gamma) {
+    const auto n = static_cast<double>(gamma->get_shape().back());
+    const auto gamma_f32 = ov::op::util::make_try_fold<v0::Convert>(gamma, ov::element::f32);
+    const auto inv_sqrt = v0::Constant::create(ov::element::f32, {}, {1.0 / std::sqrt(n)});
+    return ov::as_type_ptr<v0::Constant>(ov::op::util::make_try_fold<v1::Multiply>(gamma_f32, inv_sqrt));
+}
+
+// gamma is known at compile time (a Constant, possibly dequantized, e.g. from u16), and the RMS can take
+// gamma / sqrt(N) in f16, N = the last dimension of gamma:
+//  - every |gamma_i| <= f16 max / 2: for eps >= 0, |output_i| <= sqrt(N) * |gamma_i / sqrt(N)| = |gamma_i|, up to the
+//    f16 rounding of the scaled gamma (2^-11 relative), and half of the f16 maximum leaves ample room;
+//  - every non-zero gamma_i has |gamma_i / sqrt(N)| >= the f16 min normal: a subnormal scaled gamma loses relative
+//    precision, down to 0 for a non-zero gamma. The value checked is the one the RMS takes (scale_gamma_f32), and its
+//    single rounding to f16 keeps it >= the min normal, which f16 represents exactly.
+// NaN and inf fail the comparisons. Expects a static shape.
+Predicate fits_f16_rms() {
+    return Predicate(
+        [](const ov::Output<ov::Node>& gamma) {
+            const auto value = ov::util::get_constant_from_source(gamma);
+            const auto scaled = value ? scale_gamma_f32(value) : nullptr;
+            if (!scaled) {
+                return false;
+            }
+            const auto max_value = static_cast<float>(std::numeric_limits<ov::float16>::max()) / 2;
+            // 2^-14 is the f16 min normal (numeric_limits<ov::float16>::min() returns a subnormal value).
+            const auto min_normal = std::ldexp(1.F, -14);
+            const auto gamma_values = value->cast_vector<float>();
+            const auto scaled_values = scaled->cast_vector<float>();
+            for (size_t i = 0; i < gamma_values.size(); ++i) {
+                if (!(std::abs(gamma_values[i]) <= max_value) || (gamma_values[i] != 0.F && !(std::abs(scaled_values[i]) >= min_normal))) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        "fits_f16_rms");
+}
+
+// The pattern of L2NormToRMSLastAxis (see its description) on the input pattern x. eps and gamma are restricted by
+// eps_pred and gamma_pred, every node that the fusion removes by removed_pred, Power(x, 2) by power_pred, and the norm
+// output by output_pred.
+struct LastAxisPattern {
+    std::shared_ptr<ov::Node> x;
+    std::shared_ptr<ov::Node> eps;
+    std::shared_ptr<ov::Node> div;
+    std::shared_ptr<ov::Node> gamma;
+    std::shared_ptr<ov::Node> mul;
+    std::shared_ptr<ov::Node> root;
+};
+
+// Whether gamma scales the normalized x without broadcasting it to a larger shape. Checked after matching: Multiply is
+// commutative, so either of its inputs may be the matched Divide.
+bool keeps_x_shape(ov::pass::pattern::Matcher& m, const LastAxisPattern& p) {
+    const auto& pm = m.get_pattern_value_map();
+    return pm.at(p.mul).get_partial_shape() == pm.at(p.div).get_partial_shape();
+}
+
+LastAxisPattern last_axis_pattern(size_t max_work_group_size,
+                                  const std::shared_ptr<ov::Node>& x,
+                                  const Predicate& eps_pred,
+                                  const Predicate& gamma_pred,
+                                  const Predicate& removed_pred,
+                                  const Predicate& power_pred,
+                                  const Predicate& output_pred) {
     using namespace ov::pass::pattern;
 
     // The GPU RMS kernel has bfyx and bfzyx implementations only, so rank <= 5; N goes into the rewritten gamma and eps,
@@ -291,74 +417,91 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size, bool before
         },
         "converts_sole_consumer");
 
-    auto x_m = any_input();
-    auto x_convert_m = optional<v0::Convert>({x_m});
+    LastAxisPattern p;
+    p.x = x;
+    auto x_convert_m = optional<v0::Convert>({p.x}, removed_pred);
     const Attributes numpy{{"auto_broadcast", "numpy"}};
     // "N" binds the normalized dimension, so gamma can be matched against it.
-    auto power_m = wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))}, shape_matches("..., N"), numpy);
-    auto sum_m =
-        wrap_type<v1::ReduceSum>({power_m, wrap_type<v0::Constant>()}, consumers_count(1) && reduces_single_axis(-1) && fits_rms_kernel, {{"keep_dims", true}});
-    auto eps_m = wrap_type<v0::Constant>(is_uniform_constant(false));
-    auto add_eps_m = wrap_type<v1::Add>({sum_m, eps_m}, consumers_count(1), numpy);
-    auto sqrt_m = wrap_type<v0::Sqrt>({add_eps_m}, consumers_count(1));
-    auto div_m = wrap_type<v1::Divide>({x_convert_m, sqrt_m}, consumers_count(1), numpy);
-    auto gamma_m = any_input(has_static_shape() && shape_matches("..., N") && is_last_axis_vector);
-    auto mul_m = wrap_type<v1::Multiply>({div_m, gamma_m}, numpy);
-    auto root_m = optional<v0::Convert>({mul_m}, converts_sole_consumer);
+    auto power_m =
+        wrap_type<v1::Power>({x_convert_m, wrap_type<v0::Constant>(value_matches("2"))}, shape_matches("..., N") && removed_pred && power_pred, numpy);
+    auto sum_m = wrap_type<v1::ReduceSum>({power_m, wrap_type<v0::Constant>()},
+                                          consumers_count(1) && reduces_single_axis(-1) && fits_rms_kernel && removed_pred,
+                                          {{"keep_dims", true}});
+    p.eps = wrap_type<v0::Constant>(is_uniform_constant(false) && eps_pred);
+    auto add_eps_m = wrap_type<v1::Add>({sum_m, p.eps}, consumers_count(1) && removed_pred, numpy);
+    auto sqrt_m = wrap_type<v0::Sqrt>({add_eps_m}, consumers_count(1) && removed_pred);
+    p.div = wrap_type<v1::Divide>({x_convert_m, sqrt_m}, consumers_count(1) && removed_pred, numpy);
+    p.gamma = any_input(has_static_shape() && shape_matches("..., N") && is_last_axis_vector && gamma_pred);
+    p.mul = wrap_type<v1::Multiply>({p.div, p.gamma}, removed_pred && output_pred, numpy);
+    p.root = optional<v0::Convert>({p.mul}, converts_sole_consumer && removed_pred);
+    return p;
+}
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
-        const auto& pm = m.get_pattern_value_map();
-        const auto root = m.get_match_root();
-        if (transformation_callback(root)) {
+// 1 / sqrt(N) for the norm matched by last_axis_pattern.
+std::shared_ptr<v0::Constant> inv_sqrt_n(ov::pass::pattern::Matcher& m, const ov::element::Type& type) {
+    const auto n = static_cast<double>(m.get_symbols().at("N").i());
+    return v0::Constant::create(type, {}, {1.0 / std::sqrt(n)});
+}
+
+// Replaces the norm matched by last_axis_pattern with RMS(x, scaled_gamma, eps / N), scaled_gamma = gamma / sqrt(N):
+// x / sqrt(sum + eps) * gamma == x / sqrt(mean + eps / N) * (gamma / sqrt(N)).
+void fuse_last_axis(ov::pass::pattern::Matcher& m, const LastAxisPattern& p, const ov::Output<ov::Node>& scaled_gamma) {
+    const auto& pm = m.get_pattern_value_map();
+    const auto root = m.get_match_root();
+    float eps = 0.F;
+    OPENVINO_ASSERT(ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(p.eps).get_node_shared_ptr()), eps),
+                    "L2NormToRMSLastAxis: eps is expected to be a uniform Constant");
+    const auto n = static_cast<float>(m.get_symbols().at("N").i());
+    auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(p.x), scaled_gamma, eps / n, root->get_output_element_type(0));
+
+    rms->set_friendly_name(root->get_friendly_name());
+    ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma.get_node_shared_ptr(), rms});
+    ov::replace_node(root, rms);
+}
+
+}  // namespace
+
+L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
+    const auto p = last_axis_pattern(max_work_group_size, ov::pass::pattern::any_input(), Predicate(), Predicate(), Predicate(), Predicate(), Predicate());
+
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        if (transformation_callback(m.get_match_root()) || !keeps_x_shape(m, p)) {
             return false;
         }
-        if (pm.at(mul_m).get_partial_shape() != pm.at(div_m).get_partial_shape()) {
-            return false;
-        }
-
-        float eps = 0.F;
-        OPENVINO_ASSERT(ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(eps_m).get_node_shared_ptr()), eps),
-                        "L2NormToRMSLastAxis: eps is expected to be a uniform Constant");
-        const auto n = static_cast<double>(m.get_symbols().at("N").i());
-        const auto& gamma = pm.at(gamma_m);
-
-        ov::Output<ov::Node> gamma_value = gamma;
-        if (before_convert_precision) {
-            // Before ConvertPrecision only a norm that can run in f16 is fused: x is a projection output and gamma is
-            // known at compile time and keeps the output within the f16 range (which needs eps >= 0). Any other norm,
-            // e.g. of a residual stream, which may exceed the f16 range, is not rewritten and is left to the
-            // L2NormToRMS run after ConvertPrecision, as without the early run (MarkDivWithEps keeps a norm with a
-            // small eps, and through propagation the residual stream, in FP32). So is a norm with a node that is
-            // already marked to stay in FP32: copy_runtime_info does not copy that mark to the RMS.
-            if (eps < 0.F || !is_projection_output(pm.at(x_m))) {
-                return false;
-            }
-            for (const auto& label : {x_convert_m, power_m, sum_m, add_eps_m, sqrt_m, div_m, mul_m, root_m}) {
-                const auto it = pm.find(label);
-                if (it != pm.end() && is_kept_in_fp32(it->second.get_node())) {
-                    return false;
-                }
-            }
-            // The RMS takes gamma / sqrt(N) folded from the checked value, so ConvertPrecision only rounds it to f16.
-            const auto value = f16_safe_gamma(gamma);
-            if (!value) {
-                return false;
-            }
-            gamma_value = value;
-        }
-
-        // x / sqrt(sum + eps) * gamma == x / sqrt(mean + eps / n) * (gamma / sqrt(n))
-        auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(n)});
-        auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma_value, inv_sqrt_n);
-        auto rms = std::make_shared<ov::op::internal::RMS>(pm.at(x_m), scaled_gamma, eps / static_cast<float>(n), root->get_output_element_type(0));
-
-        rms->set_friendly_name(root->get_friendly_name());
-        ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma, rms});
-        ov::replace_node(root, rms);
+        const auto& gamma = m.get_pattern_value_map().at(p.gamma);
+        fuse_last_axis(m, p, ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n(m, gamma.get_element_type())));
         return true;
     };
 
-    auto m = std::make_shared<Matcher>(root_m, "L2NormToRMSLastAxis");
+    auto m = std::make_shared<ov::pass::pattern::Matcher>(p.root, "L2NormToRMSLastAxis");
+    register_matcher(m, callback);
+}
+
+L2NormToRMSProjection::L2NormToRMSProjection(size_t max_work_group_size) {
+    const auto p = last_axis_pattern(max_work_group_size,
+                                     projection_output(not_kept_in_fp32()),
+                                     is_non_negative_constant(),
+                                     fits_f16_rms(),
+                                     not_kept_in_fp32(),
+                                     // Another consumer of x^2 would keep Power alive, without the FP32 mark that
+                                     // MarkDivWithEps would spread to it.
+                                     ov::pass::pattern::consumers_count(1),
+                                     feeds_only_f16_safe_ops());
+
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+        if (transformation_callback(m.get_match_root()) || !keeps_x_shape(m, p)) {
+            return false;
+        }
+        // The RMS takes the scaled gamma that fits_f16_rms checked, rounded once: to gamma's type here, or to f16 by
+        // ConvertPrecision (a bf16 gamma both).
+        const auto gamma = ov::util::get_constant_from_source(m.get_pattern_value_map().at(p.gamma));
+        const auto scaled = gamma ? scale_gamma_f32(gamma) : nullptr;
+        OPENVINO_ASSERT(scaled, "L2NormToRMSProjection: gamma is expected to be known at compile time");
+        fuse_last_axis(m, p, ov::op::util::make_try_fold<v0::Convert>(scaled, gamma->get_element_type()));
+        return true;
+    };
+
+    auto m = std::make_shared<ov::pass::pattern::Matcher>(p.root, "L2NormToRMSProjection");
     register_matcher(m, callback);
 }
 

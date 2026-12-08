@@ -219,95 +219,60 @@ INSTANTIATE_TEST_SUITE_P(smoke_L2NormToRMS_rank_six,
                                             ::testing::Values(ov::element::f32)),
                          L2NormToRMS::getTestCaseName);
 
-// Finds the single rms layer in the runtime model. Comparing outputs alone also passes when the norm is not fused,
-// so the tests check the fusion too.
-void get_single_rms_layer(const ov::CompiledModel& compiled_model, std::shared_ptr<ov::Node>& rms) {
-    const auto runtime_model = compiled_model.get_runtime_model();
-    ASSERT_NE(runtime_model, nullptr);
-    std::ostringstream layers;
-    rms = nullptr;
-    for (const auto& op : runtime_model->get_ordered_ops()) {
-        const auto layer_type = op->get_rt_info().at("layerType").as<std::string>();
-        layers << layer_type << " " << op->get_friendly_name() << " -> " << op->get_output_element_type(0) << "\n";
-        if (layer_type == "rms") {
-            ASSERT_EQ(rms, nullptr) << "expected a single rms layer";
-            rms = op;
-        }
+// The ONNX LpNormalization(p=2) lowering with FLT_EPSILON, as the ONNX frontend produces it, followed by a gamma.
+std::shared_ptr<ov::Node> onnx_l2_norm(const ov::Output<ov::Node>& x) {
+    const auto width = x.get_shape().back();
+    auto power = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+    auto sum = std::make_shared<ov::op::v1::ReduceSum>(power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(sum, ov::op::v0::Constant::create(ov::element::f32, {}, {1.1920928955078125e-07f}));
+    auto div = std::make_shared<ov::op::v1::Divide>(x, std::make_shared<ov::op::v0::Sqrt>(add_eps));
+    std::vector<float> gamma_values(width);
+    for (size_t i = 0; i < width; ++i) {
+        gamma_values[i] = 0.5f + 2.0f * static_cast<float>(i) / static_cast<float>(width);
     }
-    ASSERT_NE(rms, nullptr) << "the L2 norm is not fused into RMS; runtime model:\n" << layers.str();
+    return std::make_shared<ov::op::v1::Multiply>(div, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{width}, gamma_values));
 }
 
-// Residual stream x0 + x1 + x2 + x3 feeding an L2 norm, f16 inference. With Overflow inputs the sum (~100000)
-// exceeds f16, so the residual stream must stay FP32: the norm is not a projection output, so it is fused only after
+// Residual stream x0 + x1 + x2 + x3 feeding an L2 norm, f16 inference, with inputs in [20000, 30000): the sum (~100000)
+// exceeds f16, so the residual stream must stay FP32. The norm is not a projection output, so it is fused only after
 // ConvertPrecision, which keeps it and the residual stream in FP32.
-enum class ResidualRange {
-    InRange,   // inputs in [0, 1)
-    Overflow,  // inputs in [20000, 30000)
-};
-
-class L2NormToRMSResidualOverflow : public testing::WithParamInterface<ResidualRange>,
-                                    virtual public ov::test::SubgraphBaseTest {
-public:
-    static std::string getTestCaseName(const testing::TestParamInfo<ResidualRange>& obj) {
-        return obj.param == ResidualRange::Overflow ? "Overflow" : "InRange";
-    }
-
+class L2NormToRMSResidualOverflow : public ov::test::SubgraphBaseStaticTest {
 protected:
     static constexpr size_t num_inputs = 4;
 
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        // The InRange and Overflow cases compile the same model (also as the TEMPLATE reference). With a cache_dir left
-        // on the shared core by an earlier test, the second compile imports the first's blob, whose inputs are other
-        // Parameter nodes, and set_tensor fails. Restore the default (no model cache).
+        // A cache_dir left on the shared core by an earlier test can hold a blob of this model, whose inputs are other
+        // Parameter nodes, so set_tensor fails. Restore the default (no model cache).
         core->set_property(ov::cache_dir(""));
         inType = outType = ov::element::f32;
         abs_threshold = 5e-3;
         rel_threshold = 1e-2;
 
-        const ov::Shape shape{1, 16, 64};
-        init_input_shapes(std::vector<InputShape>(num_inputs, {shape, {shape}}));
-
         // Each branch is a MatMul (identity weight, so the values stay those of the inputs and fit in f16): only the
         // residual Adds, not a model input, make the norm residual-fed.
+        const ov::Shape shape{1, 16, 64};
         std::vector<float> identity(shape.back() * shape.back(), 0.f);
         for (size_t i = 0; i < shape.back(); ++i) {
             identity[i * shape.back() + i] = 1.f;
         }
         auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{shape.back(), shape.back()}, identity);
         ov::ParameterVector params;
-        ov::OutputVector branches;
+        ov::Output<ov::Node> residual;
         for (size_t i = 0; i < num_inputs; ++i) {
             params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape));
-            branches.push_back(std::make_shared<ov::op::v0::MatMul>(params.back(), weight));
+            auto branch = std::make_shared<ov::op::v0::MatMul>(params.back(), weight);
+            residual = i == 0 ? branch->output(0) : std::make_shared<ov::op::v1::Add>(residual, branch)->output(0);
         }
-        ov::Output<ov::Node> residual = branches[0];
-        for (size_t i = 1; i < num_inputs; ++i) {
-            residual = std::make_shared<ov::op::v1::Add>(residual, branches[i]);
-        }
-
-        // ONNX LpNormalization(p=2) lowering with FLT_EPSILON, as the ONNX frontend produces it
-        auto power = std::make_shared<ov::op::v1::Power>(residual, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
-        auto sum = std::make_shared<ov::op::v1::ReduceSum>(power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
-        auto add_eps = std::make_shared<ov::op::v1::Add>(sum, ov::op::v0::Constant::create(ov::element::f32, {}, {1.1920928955078125e-07f}));
-        auto div = std::make_shared<ov::op::v1::Divide>(residual, std::make_shared<ov::op::v0::Sqrt>(add_eps));
-        std::vector<float> gamma_values(shape.back());
-        for (size_t i = 0; i < gamma_values.size(); ++i) {
-            gamma_values[i] = 0.5f + 2.0f * static_cast<float>(i) / static_cast<float>(gamma_values.size());
-        }
-        auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{shape.back()}, gamma_values);
-        auto mul = std::make_shared<ov::op::v1::Multiply>(div, gamma);
-        function = std::make_shared<ov::Model>(ov::OutputVector{mul}, params, "L2NormToRMSResidualOverflow");
+        function = std::make_shared<ov::Model>(ov::OutputVector{onnx_l2_norm(residual)}, params, "L2NormToRMSResidualOverflow");
     }
 
     void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
         inputs.clear();
         const auto& func_inputs = function->inputs();
         for (size_t i = 0; i < func_inputs.size(); ++i) {
-            const auto seed = static_cast<int32_t>(i + 1);
-            const auto gen = GetParam() == ResidualRange::Overflow ? ov::test::utils::InputGenerateData(20000, 10000, 1, seed)
-                                                                   : ov::test::utils::InputGenerateData(0, 1, 1000, seed);
+            const ov::test::utils::InputGenerateData gen(20000, 10000, 1, static_cast<int32_t>(i + 1));
             inputs.insert({func_inputs[i].get_node_shared_ptr(),
                            ov::test::utils::create_and_fill_tensor(func_inputs[i].get_element_type(), target_input_static_shapes[i], gen)});
         }
@@ -315,21 +280,17 @@ protected:
 
     // The norm is fused, and the RMS reads the residual stream in FP32.
     void validate() override {
-        ov::test::SubgraphBaseTest::validate();
-        std::shared_ptr<ov::Node> rms;
-        ASSERT_NO_FATAL_FAILURE(get_single_rms_layer(compiledModel, rms));
-        EXPECT_EQ(rms->get_input_element_type(0), ov::element::f32);
+        ov::test::SubgraphBaseStaticTest::validate();
+        // Comparing outputs alone also passes when the norm is not fused, so the fusion is checked too.
+        const auto rms = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"rms"});
+        ASSERT_EQ(rms.size(), 1);
+        EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f32);
     }
 };
 
-TEST_P(L2NormToRMSResidualOverflow, Inference) {
+TEST_F(L2NormToRMSResidualOverflow, smoke_Inference) {
     run();
 }
-
-INSTANTIATE_TEST_SUITE_P(smoke_L2NormToRMS_residual_overflow,
-                         L2NormToRMSResidualOverflow,
-                         ::testing::Values(ResidualRange::InRange, ResidualRange::Overflow),
-                         L2NormToRMSResidualOverflow::getTestCaseName);
 
 // q/k-norm-like L2 norm fed by a MatMul (not a residual Add), f16 inference: the norm runs as RMS in f16. If it is
 // left in FP32 (e.g. fused only after ConvertPrecision kept the L2-norm chain in FP32), the f16 latency gain is lost.
@@ -350,27 +311,15 @@ protected:
         }
         auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{shape.back(), shape.back()}, weight_values);
         auto q = std::make_shared<ov::op::v0::MatMul>(x, weight);
-
-        // ONNX LpNormalization(p=2) lowering with FLT_EPSILON, as the ONNX frontend produces it
-        auto power = std::make_shared<ov::op::v1::Power>(q, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
-        auto sum = std::make_shared<ov::op::v1::ReduceSum>(power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), true);
-        auto add_eps = std::make_shared<ov::op::v1::Add>(sum, ov::op::v0::Constant::create(ov::element::f32, {}, {1.1920928955078125e-07f}));
-        auto div = std::make_shared<ov::op::v1::Divide>(q, std::make_shared<ov::op::v0::Sqrt>(add_eps));
-        std::vector<float> gamma_values(shape.back());
-        for (size_t i = 0; i < gamma_values.size(); ++i) {
-            gamma_values[i] = 0.5f + 2.0f * static_cast<float>(i) / static_cast<float>(gamma_values.size());
-        }
-        auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{shape.back()}, gamma_values);
-        auto mul = std::make_shared<ov::op::v1::Multiply>(div, gamma);
-        function = std::make_shared<ov::Model>(ov::OutputVector{mul}, ov::ParameterVector{x}, "L2NormToRMSNonResidualF16");
+        function = std::make_shared<ov::Model>(ov::OutputVector{onnx_l2_norm(q)}, ov::ParameterVector{x}, "L2NormToRMSNonResidualF16");
     }
 
     void validate() override {
         ov::test::SubgraphBaseStaticTest::validate();
-        std::shared_ptr<ov::Node> rms;
-        ASSERT_NO_FATAL_FAILURE(get_single_rms_layer(compiledModel, rms));
-        EXPECT_EQ(rms->get_input_element_type(0), ov::element::f16);
-        EXPECT_EQ(rms->get_output_element_type(0), ov::element::f16);
+        const auto rms = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"rms"});
+        ASSERT_EQ(rms.size(), 1);
+        EXPECT_EQ(rms[0]->get_input_element_type(0), ov::element::f16);
+        EXPECT_EQ(rms[0]->get_output_element_type(0), ov::element::f16);
     }
 };
 

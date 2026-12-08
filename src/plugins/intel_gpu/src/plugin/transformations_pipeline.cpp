@@ -1204,7 +1204,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
         // Fuses the norms of projection outputs (e.g. q/k norms), so they run in f16. The other norms, e.g. of a residual
         // stream, are left to the L2NormToRMS run after ConvertPrecision, as without this pass.
-        manager.register_pass<ov::intel_gpu::L2NormToRMSBeforeConvertPrecision>(device_info.max_work_group_size);
+        // Only for f16 inference; not with MLIR: its RMS lowering accumulates in the input type, so f16 RMS could overflow
+        // there.
+        if (infer_precision == ov::element::f16 && !config.get_enable_mlir()) {
+            manager.register_pass<ov::intel_gpu::L2NormToRMSBeforeConvertPrecision>(device_info.max_work_group_size);
+        }
         manager.register_pass<ov::intel_gpu::FoldRMSTransposes>();
         manager.register_pass<DisableFP16CompForGemma3RMSPattern>();
         const bool fp16_activation_scaling_enabled =
