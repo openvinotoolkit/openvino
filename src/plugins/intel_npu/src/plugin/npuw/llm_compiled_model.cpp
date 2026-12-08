@@ -385,6 +385,17 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
     return true;
 }
 
+// The LM head reading its vocabulary as inputs computes the rows with an f16-subnormal scale as zero when the
+// compiler dynamic quantization is off (e.g. Mistral-7B v0.2, gpt-oss-20b).
+bool lm_head_has_f16_subnormal_scale(const std::shared_ptr<ov::Model>& lm_head_model) {
+    const auto vocabs = ov::npuw::find_lm_head_vocabs(lm_head_model);
+    if (std::any_of(vocabs.begin(), vocabs.end(), ov::npuw::has_f16_subnormal_scale)) {
+        LOG_INFO("LM head weights-as-inputs is off: the LM head has f16-subnormal scales.");
+        return true;
+    }
+    return false;
+}
+
 // Detect Gemma-4 E2B/E4B by a consumed "per_layer_inputs" input with nonzero PLE dim.
 // Gemma4 26B A4B (MoE) also has this input, but dangling (proj_dim==0, unconsumed).
 bool has_per_layer_inputs(const std::shared_ptr<ov::Model>& model) {
@@ -1638,7 +1649,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         npuw_llm_props.count(std::string(::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI::key())) > 0;
     const bool lm_head_wai = lm_head_model && m_cfg.get<::intel_npu::NPUW_LLM_LM_HEAD_ASYM_WAI>() &&
                              vocab_is_closure(lm_head_config) &&
-                             (lm_head_wai_by_user || lm_head_supports_asym_wai(plugin, npudesc, lm_head_config));
+                             (lm_head_wai_by_user || lm_head_supports_asym_wai(plugin, npudesc, lm_head_config)) &&
+                             !lm_head_has_f16_subnormal_scale(lm_head_model);
     // The embedding Gather in the prefill and generate models is shifted only if it reads the LM head vocabulary.
     const bool shift_embeddings = lm_head_wai && embedding_shares_lm_head_vocab && vocab_is_closure(prefill_config) &&
                                   vocab_is_closure(generate_config);
@@ -1648,11 +1660,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
     }
     if (lm_head_wai) {
-        // Without the compiler dynamic quantization, the rows with an f16-subnormal scale come out as zero.
         std::vector<ov::npuw::Vocab> lm_head_vocabs;
-        ov::npuw::InsertVocabSub128(lm_head_vocabs, [](const ov::npuw::Vocab& vocab) {
-            return !ov::npuw::has_f16_subnormal_scale(vocab);
-        }).run_on_model(lm_head_model);
+        ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model);
         if (shift_embeddings) {
             // InsertEmbeddingSub128 shifts only a Gather that reads one of the shifted LM head vocabularies.
             for (const auto& embedding_model : generate_model_variants) {

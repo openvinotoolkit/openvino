@@ -126,7 +126,7 @@ class InsertVocabSub128Matcher final : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ov::npuw::InsertVocabSub128Matcher");
 
-    InsertVocabSub128Matcher(std::vector<Vocab>* shifted, ov::npuw::VocabFilter accept) {
+    explicit InsertVocabSub128Matcher(std::vector<Vocab>* shifted) {
         MATCHER_SCOPE(InsertVocabSub128);
 
         const AsymVocabDQ dq;
@@ -145,9 +145,6 @@ public:
         auto callback = [=](opp::Matcher& matcher) {
             const auto& values = matcher.get_pattern_value_map();
             const auto vocab = dq.vocab(values);
-            if (accept && !accept(vocab)) {
-                return false;
-            }
             dq.shift(values);
             if (shifted) {
                 shifted->push_back(vocab);
@@ -196,23 +193,11 @@ public:
 }  // namespace
 
 ov::npuw::InsertVocabSub128::InsertVocabSub128() {
-    add_matcher<InsertVocabSub128Matcher>(nullptr, VocabFilter{});
+    add_matcher<InsertVocabSub128Matcher>(nullptr);
 }
 
-ov::npuw::InsertVocabSub128::InsertVocabSub128(std::vector<Vocab>& shifted, VocabFilter accept) {
-    add_matcher<InsertVocabSub128Matcher>(&shifted, std::move(accept));
-}
-
-bool ov::npuw::has_f16_subnormal_scale(const Vocab& vocab) {
-    if (!vocab.scale) {
-        return false;
-    }
-    constexpr float f16_min_normal = 6.103515625e-05f;  // 2^-14
-    const auto values = vocab.scale->cast_vector<float>();
-    return std::any_of(values.begin(), values.end(), [](float value) {
-        const float magnitude = std::fabs(value);
-        return magnitude != 0.0f && magnitude < f16_min_normal;
-    });
+ov::npuw::InsertVocabSub128::InsertVocabSub128(std::vector<Vocab>& shifted) {
+    add_matcher<InsertVocabSub128Matcher>(&shifted);
 }
 
 ov::npuw::InsertEmbeddingSub128::InsertEmbeddingSub128(const std::vector<Vocab>& lm_head_vocabs) {
@@ -307,6 +292,27 @@ void log_vocab_names(const char* label, const Vocab& vocab) {
 }
 
 }  // namespace
+
+std::vector<ov::npuw::Vocab> ov::npuw::find_lm_head_vocabs(const std::shared_ptr<ov::Model>& model) {
+    std::vector<Vocab> vocabs;
+    std::size_t matched = 0;
+    ov::pass::GraphRewrite rewrite;
+    rewrite.add_matcher<CollectVocabCandidates>(vocabs, matched, true);
+    rewrite.run_on_model(model);
+    return vocabs;
+}
+
+bool ov::npuw::has_f16_subnormal_scale(const Vocab& vocab) {
+    if (!vocab.scale) {
+        return false;
+    }
+    constexpr float f16_min_normal = 6.103515625e-05f;  // 2^-14
+    const auto values = vocab.scale->cast_vector<float>();
+    return std::any_of(values.begin(), values.end(), [](float value) {
+        const float magnitude = std::fabs(value);
+        return magnitude != 0.0f && magnitude < f16_min_normal;
+    });
+}
 
 ov::npuw::DetectVocabSharing::DetectVocabSharing(bool& shared) : m_shared(shared) {}
 
