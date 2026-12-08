@@ -17,7 +17,7 @@
 #include <memory>
 #include <atomic>
 #include <string>
-#include <utility>
+#include <string_view>
 
 #include "intel_gpu/runtime/kernel_args.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
@@ -27,6 +27,9 @@ namespace cldnn {
 
 class kernels_cache {
 public:
+    // Key prefix of the NVIDIA compatibility headers in the primitive DB's batch headers ("nvidia/compat_wg", ...).
+    static constexpr std::string_view nvidia_compat_header_prefix = "nvidia/";
+
     struct kernel_code {
         std::vector<std::shared_ptr<kernel_string>> kernel_strings;
         kernel_impl_params params;
@@ -87,7 +90,7 @@ public:
                     // Skip the NVIDIA compatibility headers: get_program_source() adds all of them to every batch of the
                     // NVIDIA SYCL backend itself, laid out as prelude | batch headers | kernels, which the alphabetical
                     // order of batch_headers would not give.
-                    if (kv.first.rfind("nvidia/", 0) == 0) {
+                    if (kv.first.rfind(nvidia_compat_header_prefix, 0) == 0) {
                         continue;
                     }
                     if (std::find(micro_kernel_include_names.begin(), micro_kernel_include_names.end(), kv.first) == micro_kernel_include_names.end()) {

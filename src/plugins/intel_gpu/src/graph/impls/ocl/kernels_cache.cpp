@@ -291,7 +291,10 @@ kernels_cache::kernels_cache(engine& engine,
     , _config(config)
     , _prog_id(prog_id)
     , batch_headers(std::move(batch_headers)) {
+#ifdef OV_GPU_VENDOR_NVIDIA
+    // Only NVIDIA builds embed the compatibility headers in the primitive DB, so only they can target NVIDIA.
     _targets_nvidia = engine.runtime_type() == runtime_types::sycl && _device->get_info().vendor_id == NVIDIA_VENDOR_ID;
+#endif
 }
 
 std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
@@ -301,7 +304,7 @@ std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
     }
 
     // Every batch gets all three, so each one is required here.
-    auto get_header = [this](const char* name) -> const std::string& {
+    auto get_header = [this](const std::string& name) -> const std::string& {
         auto it = batch_headers.find(name);
         OPENVINO_ASSERT(it != batch_headers.end(), "[GPU] NVIDIA compatibility header '", name,
                         "' is missing from the primitive DB. It must be generated with GPU_VENDOR=NVIDIA "
@@ -312,13 +315,13 @@ std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
     // The NVIDIA compatibility prelude, split by feature. Emitted in this order: each header relies only
     // on the ones listed before it (see the "Depends on" notes at the top of each file).
     static const char* const nvidia_prelude_names[] = {
-        "nvidia/compat_common",  // extension pragmas, feature macros, linear ids
-        "nvidia/compat_half",    // half limits, math, conversions, reinterprets, relational
-        "nvidia/compat_wg",      // work-group collectives
+        "compat_common",  // extension pragmas, feature macros, linear ids
+        "compat_half",    // half limits, math, conversions, reinterprets, relational
+        "compat_wg",      // work-group collectives
     };
     std::vector<std::string> prelude;
     for (const char* name : nvidia_prelude_names) {
-        prelude.push_back(get_header(name));
+        prelude.push_back(get_header(std::string(nvidia_compat_header_prefix) + name));
     }
     return prelude;
 }
