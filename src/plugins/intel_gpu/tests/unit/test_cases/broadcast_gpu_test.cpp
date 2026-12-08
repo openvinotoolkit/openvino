@@ -2955,7 +2955,7 @@ TEST(broadcast_gpu_opt, bfyx_fp16_x_broadcast_x256_block_write) {
     start_x_broadcast_test<ov::float16>(data_types::f16, {1,64,128,1}, {1,64,128,256}, "broadcast_gpu_opt");
 }
 
-// FP16 X-broadcast with ODD X=129 (>=128 but row byte-width 129*2=258 not %4). block_write
+// FP16 X-broadcast with ODD X=129 (>=128 but row byte-width 129*2=258 not %16). block_write
 // would misalign consecutive rows and silently corrupt, so the alignment guard must fall
 // back to the vstore8 splat path. Still opt kernel, just not the block-write path.
 // (Correctness of the fallback output is the key check here.)
@@ -2964,18 +2964,18 @@ TEST(broadcast_gpu_opt, bfyx_fp16_x_broadcast_x129_odd_falls_back_to_splat) {
 }
 
 // INT8 X-broadcast block-write (verifies block_write_uc8 for 1-byte types). X=256, row width
-// 256*1=256 %4==0 -> block-write. This is the quantized-model path; distinct 1-byte intrinsic.
+// 256*1=256 %16==0 -> block-write. This is the quantized-model path; distinct 1-byte intrinsic.
 TEST(broadcast_gpu_opt, bfyx_int8_x_broadcast_x256_block_write) {
     start_x_broadcast_test<int8_t>(data_types::i8, {1,64,128,1}, {1,64,128,256}, "broadcast_gpu_opt");
 }
 
-// INT8 X-broadcast, X=130: row width 130*1=130 %4==2 -> alignment guard fails -> splat fallback.
-// i8's alignment condition (X%4==0) differs from f16's (even X); exercises that boundary.
+// INT8 X-broadcast, X=130: row width 130*1=130 %16==2 -> alignment guard fails -> splat fallback.
+// i8's alignment condition (X%16==0) differs from f16's (X%8==0); exercises that boundary.
 TEST(broadcast_gpu_opt, bfyx_int8_x_broadcast_x130_unaligned_falls_back_to_splat) {
     start_x_broadcast_test<int8_t>(data_types::i8, {1,64,128,1}, {1,64,128,130}, "broadcast_gpu_opt");
 }
 
-// FP16 X-broadcast block-write WITH tail: X=192 (>=128, %128=64, even so 192*2=384 %4==0 ->
+// FP16 X-broadcast block-write WITH tail: X=192 (>=128, %128=64, 192*2=384 %16==0 ->
 // block-write eligible). Exercises the 2-byte block-write + scalar-tail combination.
 TEST(broadcast_gpu_opt, bfyx_fp16_x_broadcast_x192_block_write_with_tail) {
     start_x_broadcast_test<ov::float16>(data_types::f16, {1,64,128,1}, {1,64,128,192}, "broadcast_gpu_opt");
@@ -2983,13 +2983,18 @@ TEST(broadcast_gpu_opt, bfyx_fp16_x_broadcast_x192_block_write_with_tail) {
 
 // Rank-3 last-axis expand [M,N,1] -> [M,N,K] maps to bfyx as a Y-broadcast with X == 1 on both
 // sides. The opt kernel swaps Y/X and handles it as an X-broadcast only when rows >= compute units,
-// K >= 256 and the row byte-width is 4-byte aligned (block-write path).
+// K >= 256 and the row byte-width is 16-byte aligned (block-write path).
 TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k256_block_write) {
     start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 256}, "broadcast_gpu_opt");
 }
 
-TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k257_block_write_with_tail) {
-    start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 257}, "broadcast_gpu_opt");
+TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k260_block_write_with_tail) {
+    start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 260}, "broadcast_gpu_opt");
+}
+
+// FP32 K=257 rows are 1028 bytes, so most row starts are not 16-byte aligned for block writes; ref must be kept.
+TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k257_unaligned_uses_ref) {
+    start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 257}, "broadcast_gpu_ref");
 }
 
 // Block-write eligible but K < 256: the scalar tail dominates, so ref must be kept.
@@ -2997,17 +3002,17 @@ TEST(broadcast_gpu_opt, bfyx_f32_last_axis_y_broadcast_k192_uses_ref) {
     start_x_broadcast_test<float>(data_types::f32, {32, 64, 1}, {32, 64, 192}, "broadcast_gpu_ref");
 }
 
-// After the Y/X swap the output X is below the opt kernel's minimum, so ref must be kept.
+// K < 256, so the Y/X swap is not taken and ref must be kept.
 TEST(broadcast_gpu_opt, bfyx_fp16_last_axis_y_broadcast_k16_uses_ref) {
     start_x_broadcast_test<ov::float16>(data_types::f16, {32, 64, 1}, {32, 64, 16}, "broadcast_gpu_ref");
 }
 
-// Rows shorter than the block-write width would use the vector-store fallback, which is slower than ref.
+// K < 256, so the Y/X swap is not taken and ref must be kept.
 TEST(broadcast_gpu_opt, bfyx_fp16_last_axis_y_broadcast_k64_uses_ref) {
     start_x_broadcast_test<ov::float16>(data_types::f16, {32, 64, 1}, {32, 64, 64}, "broadcast_gpu_ref");
 }
 
-// An odd f16 row is not 4-byte aligned, so it would miss the block-write path; ref must be kept.
+// An odd f16 row is not 16-byte aligned, so it would miss the block-write path; ref must be kept.
 TEST(broadcast_gpu_opt, bfyx_fp16_last_axis_y_broadcast_k257_unaligned_uses_ref) {
     start_x_broadcast_test<ov::float16>(data_types::f16, {32, 64, 1}, {32, 64, 257}, "broadcast_gpu_ref");
 }
