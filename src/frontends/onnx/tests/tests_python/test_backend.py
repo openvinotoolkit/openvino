@@ -75,7 +75,6 @@ from tests import (
     xfail_issue_onnx123_bitshift,
     xfail_issue_onnx123_bfloat16,
     xfail_issue_onnx123_attention,
-    xfail_issue_onnx123_spacetodepth,
 )
 from tests.tests_python.utils.onnx_backend import OpenVinoTestBackend
 
@@ -801,11 +800,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_attention_local_window_gqa_rank4_mask_expanded_cpu",
         "OnnxBackendNodeModelTest.test_attention_local_window_rank1_boolean_mask_cpu",
         "OnnxBackendNodeModelTest.test_attention_local_window_with_past_cpu",
-    ),
-    (
-        xfail_issue_onnx123_spacetodepth,
-        # SpaceToDepth CRD mode reference-data mismatch.
-        "OnnxBackendNodeModelTest.test_spacetodepth_crd_mode_example_cpu",
     ),
 ]
 
