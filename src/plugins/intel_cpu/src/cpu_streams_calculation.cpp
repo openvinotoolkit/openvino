@@ -1386,18 +1386,57 @@ int get_model_prefer_threads(const int num_streams,
     return config.modelPreferThreads;
 }
 
-// Rewrites every row's threads-per-stream, since IStreamsExecutor::Config reads it from the table.
-// Rows with NUMBER_OF_STREAMS == 0 only describe splitting a multi-core-type stream and are dropped.
-static void force_single_thread_per_stream(std::vector<std::vector<int>>& streams_info_table) {
-    streams_info_table.erase(std::remove_if(streams_info_table.begin(),
-                                            streams_info_table.end(),
-                                            [](const std::vector<int>& row) {
-                                                return row[NUMBER_OF_STREAMS] == 0;
-                                            }),
-                             streams_info_table.end());
-    for (auto& row : streams_info_table) {
-        row[THREADS_PER_STREAM] = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+// Planner thread budget for caller-thread sync, so get_streams_info_table() natively emits 1-thread streams with
+// accurate PROC_TYPE / NUMA / socket ids and the full stream count (no post-hoc rewriting of multi-thread rows).
+static int get_caller_thread_sync_planner_threads(const Config& config) {
+    const bool latency_mode = (!config.streamsChanged && config.hintPerfMode == ov::hint::PerformanceMode::LATENCY) ||
+                              (config.streamsChanged && config.streams == 1);
+    if (latency_mode) {
+        return MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
     }
+    if (config.streamsChanged && config.streams > 0) {
+        int threads = config.streams * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        if (config.hintNumRequests > 0) {
+            threads =
+                std::min(threads, static_cast<int>(config.hintNumRequests) * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM);
+        }
+        return config.threads > 0 ? std::min(threads, config.threads) : threads;
+    }
+    // THROUGHPUT without explicit streams: model_prefer_threads = 1 makes the planner size the stream count.
+    return config.threads;
+}
+
+// Splits every stream into MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM-thread streams on the same cores. The planner
+// already emits 1-thread rows for most topologies; this covers the rest (e.g. hybrid E-core pairs) without dropping
+// cores or leaving an orphaned ALL_PROC parent: a mixed stream is replaced by its per-core-type child rows, so
+// PROC_TYPE / NUMA / socket ids stay accurate for core-type selection and CPU reservation.
+static void force_single_thread_per_stream(std::vector<std::vector<int>>& streams_info_table) {
+    std::vector<std::vector<int>> result;
+    result.reserve(streams_info_table.size());
+    auto add_rows = [&](const std::vector<int>& row, const int num_streams) {
+        auto out = row;
+        out[NUMBER_OF_STREAMS] = num_streams * row[THREADS_PER_STREAM] / MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        out[THREADS_PER_STREAM] = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        if (out[NUMBER_OF_STREAMS] > 0) {
+            result.push_back(std::move(out));
+        }
+    };
+    for (size_t i = 0; i < streams_info_table.size(); i++) {
+        const auto& row = streams_info_table[i];
+        if (row[NUMBER_OF_STREAMS] <= 0) {
+            continue;  // child rows are handled with their parent; sub-streams never reach caller-thread mode
+        }
+        const bool has_children =
+            i + 1 < streams_info_table.size() && streams_info_table[i + 1][NUMBER_OF_STREAMS] == 0;
+        if (!has_children) {
+            add_rows(row, row[NUMBER_OF_STREAMS]);
+            continue;
+        }
+        for (size_t j = i + 1; j < streams_info_table.size() && streams_info_table[j][NUMBER_OF_STREAMS] == 0; j++) {
+            add_rows(streams_info_table[j], row[NUMBER_OF_STREAMS]);
+        }
+    }
+    streams_info_table = std::move(result);
 }
 
 bool resolve_caller_thread_sync_pinning(Config& config, const bool run_sync_in_caller_thread) {
@@ -1441,9 +1480,19 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
     }
     OPENVINO_ASSERT(!proc_type_table.empty() && proc_type_table[0][ALL_PROC] != 0,
                     "proc_type_table is empty. No valid CPU resources available!");
+    // Caller-thread sync needs 1-thread streams; tensor parallel keeps its sub-stream layout and the regular path.
+    const bool plan_caller_thread_sync =
+        config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests &&
+        config.modelDistributionPolicy.find(ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL) ==
+            config.modelDistributionPolicy.end();
+    int planner_threads = config.threads;
+    if (plan_caller_thread_sync) {
+        planner_threads = get_caller_thread_sync_planner_threads(config);
+        model_prefer_threads = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+    }
     auto streams_info_table = get_streams_info_table(config.streams,
                                                      config.streamsChanged,
-                                                     config.threads,
+                                                     planner_threads,
                                                      config.hintNumRequests,
                                                      model_prefer_threads,
                                                      config.enableTensorParallel,
