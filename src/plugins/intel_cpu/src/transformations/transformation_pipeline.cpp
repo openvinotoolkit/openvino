@@ -45,6 +45,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/gated_residual.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
@@ -86,7 +87,6 @@
 #include "transformations/common_optimizations/reshape_prelu.hpp"
 #include "transformations/common_optimizations/rms_fusion.hpp"
 #include "transformations/common_optimizations/sdpa_fusion.hpp"
-#include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/transpose_sinking.hpp"
 #include "transformations/common_optimizations/weights_dequantize_to_fake_quantize.hpp"
 #include "transformations/common_optimizations/wrap_interpolate_into_transposes.hpp"
@@ -159,6 +159,7 @@
 // CPU specific transformations
 #include "transformations/cpu_opset/common/pass/clamp_bf16_scalar_constants.hpp"
 #include "transformations/cpu_opset/common/pass/disable_bf16_comp_cumsum_sin_gen.hpp"
+#include "transformations/cpu_opset/common/pass/disable_bf16_comp_sin_cos_embedding.hpp"
 #include "transformations/cpu_opset/common/pass/insert_convert_after_extension.hpp"
 #include "transformations/cpu_opset/common/pass/ngram_fusion.hpp"
 #include "transformations/cpu_opset/common/pass/permute_slice_n_interpolation.hpp"
@@ -207,6 +208,7 @@
 #    include "low_precision/fold_convert.hpp"
 #    include "low_precision/fuse_convert.hpp"
 #    include "low_precision/weightable_layer_transformation.hpp"
+#    include "nodes/gated_residual.h"
 #    include "nodes/llm_mlp.h"
 #    include "nodes/qkv_proj.h"
 #    include "onednn/dnnl.h"
@@ -217,6 +219,7 @@
 #    include "openvino/op/subtract.hpp"
 #    include "snippets/lowered/pass/mha_parallel_wa_optimizer.hpp"
 #    include "snippets/pass/common_optimizations.hpp"
+#    include "transformations/common_optimizations/gated_residual_fusion.hpp"
 #    include "transformations/common_optimizations/strided_slice_reshape_concat_fusion.hpp"
 #    include "transformations/cpu_opset/common/op/sdpa.hpp"
 #    include "transformations/cpu_opset/common/pass/causal_mask_preprocess_fusion.hpp"
@@ -261,7 +264,7 @@
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_multi_axis.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp"
 #    include "transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp"
-#    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.hpp"
+#    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv.hpp"
 #    include "transformations/cpu_opset/arm/pass/grid_sample_decomposition.hpp"
 #    include "transformations/cpu_opset/common/op/sdpa.hpp"
 #    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
@@ -322,7 +325,8 @@ bool Transformations::is_decompression_multiply(const_node_ptr& node) {
         return all_has_type(consumers, ov::op::v0::MatMul::get_type_info_static()) ||
                all_has_type(consumers, ov::op::v1::Convolution::get_type_info_static()) ||
                all_has_type(consumers, ov::op::v17::GroupedMatMul::get_type_info_static()) ||
-               all_has_type(consumers, ov::op::internal::GatherMatmul::get_type_info_static());
+               all_has_type(consumers, ov::op::internal::GatherMatmul::get_type_info_static()) ||
+               all_has_type(consumers, ov::op::internal::GatedResidual::get_type_info_static());
     };
 
     const auto consumers = node->get_output_target_inputs(0);
@@ -523,13 +527,10 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         if (enableQDQStripping) {
             ov::pass::Manager qdq_stripping_manager("Plugin:CPU:QDQ_Stripping");
             using namespace ov::element;
-            // QDQ stripping pipeline
-            // 0. Deduplicate identical DQ subgraphs sharing a common Convert node
-            qdq_stripping_manager.register_pass<ov::pass::SharedOpOptimization>();
-            // 1. Fuse FQ->Convert->DQ to a single FQ
-            qdq_stripping_manager.register_pass<ov::pass::ConvertQuantizeDequantize>(TypeVector{i16, u16});
-            // 2. Strip FQ layers with unsupported levels
-            qdq_stripping_manager.register_pass<FQStrippingTransformation>(std::set<size_t>{levels::int16}, false);
+            const bool need_weights_adjustment = config.inferencePrecision == ov::element::f16;
+            qdq_stripping_manager.register_pass<QDQStripping>(TypeVector{i16, u16},
+                                                              std::set<size_t>{levels::int16},
+                                                              need_weights_adjustment);
             qdq_stripping_manager.run_passes(model);
         }
     }
@@ -602,6 +603,16 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::FuseQSAIndexer, false);
     CPU_REGISTER_PASS_X64(manager, SparseAttentionKVCacheFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::GatedDeltaNetFusion);
+    // Before CommonOptimizations, which folds the 1/C scalings of the READ pattern into the weights. The WRITE pattern
+    // stays eltwise (its Add is moved next to the Multiply), so the CPU Eltwise fusion can take it.
+    CPU_REGISTER_PASS_X64(manager, ov::pass::GatedResidualFusion, false /* fuse_write */);
+    CPU_SET_CALLBACK_X64(
+        manager,
+        [](const_node_ptr& node) -> bool {
+            std::string errorMsg;
+            return !node::GatedResidual::isSupportedOperation(node, errorMsg);
+        },
+        ov::pass::GatedResidualReadFusion);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::CommonOptimizations);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::KeepConstPrecision, decompression_precisions, false, true);
     CPU_SET_CALLBACK_COMMON(
@@ -989,9 +1000,15 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
     lowPrecPass->add_markup<AlignUnsupportedLPConvFQPrecision>();
 #endif
+    // Gathers that GatherTransformation can't handle (e.g. a per-row scale with non-constant indices) are converted to
+    // GatherCompressed here, otherwise the final ConstantFolding of LPT would decompress the u8/i8 weights.
+    lowPrecPass->add_main<ov::pass::ConvertGatherToGatherCompressed>(
+        std::vector<ov::element::Type>{ov::element::u8, ov::element::i8});
     CPU_REGISTER_PASS_ARM(lptManager, ConvertConvolutionBias);
     CPU_REGISTER_PASS_ARM(lptManager, ConvertFullyConnectedBias);
-    CPU_REGISTER_PASS_ARM(lptManager, FallbackUnsupportedLPConvToFP16);
+    CPU_REGISTER_PASS_ARM(lptManager,
+                          FallbackUnsupportedLPConv,
+                          hasHardwareSupport(element::f16) ? element::f16 : element::f32);
     CPU_SET_CALLBACK_ARM(
         lptManager,
         [](const_node_ptr& node) -> bool {
@@ -1235,6 +1252,7 @@ void Transformations::PostLpt() {
     if (config.inferencePrecision == ov::element::bf16) {
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableBF16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompCumSumSinGen);
+        CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompSinCosEmbedding);
         // Must be before Snippets tokenization and ConvertToPowerStatic (CpuSpecificOpSet)
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::ClampBF16ScalarConstants);
     }
