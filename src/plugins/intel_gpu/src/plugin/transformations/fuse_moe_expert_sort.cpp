@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <tuple>
 #include <unordered_set>
 
 #include "intel_gpu/op/moe_expert_sort.hpp"
@@ -47,16 +48,11 @@ std::shared_ptr<Node> argsort_pattern(const Output<Node>& data) {
     return wrap_type_strict_index<ov::op::util::TopKBase>({data, k}, {{"mode", "min"}, {"sort", "value"}});
 }
 
-}  // namespace
-
-FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
-    auto topk_ids_m = any_input(rank_equals(2) && has_static_dim(1));
-    auto flat_ids_m = wrap_type<v1::Reshape>({topk_ids_m, any_input()}, rank_equals(1));
-    auto argsort_m = argsort_pattern(flat_ids_m);
-    auto perm_m = optional<v0::Convert>({argsort_m->output(1)});
-    auto sorted_ids_m = wrap_type<ov::op::util::GatherBase>({flat_ids_m, perm_m, 0}, {{"batch_dims", 0}});
-    auto sorted_ids_cvt_m = optional<v0::Convert>({sorted_ids_m});
-    auto zeros_m = any_input(
+// Inclusive end offsets of the rows of every expert: CumSum of the per-expert counts, which are the sum of ones scattered
+// by the sorted ids into zeros[num_experts]. Returns {offsets, zeros}
+std::tuple<std::shared_ptr<Node>, std::shared_ptr<Node>> expert_offsets_pattern(const Output<Node>& sorted_ids, size_t max_num_experts) {
+    auto sorted_ids_cvt = optional<v0::Convert>({sorted_ids});
+    auto zeros = any_input(
         rank_equals(1) && has_static_shape() &&
         // moe_mask_gen runs a single work-group with a work-item per expert
         [max_num_experts](const Output<Node>& output) {
@@ -65,18 +61,36 @@ FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
         [](const Output<Node>& output) {
             return ov::op::util::is_constant_and_all_values_equal_int(output, 0);
         });
-    auto ones_m = wrap_type<ov::op::util::BroadcastBase>({wrap_type<v0::Constant>(value_matches("1")), any_input()});
-    auto updates_m = optional<v8::Slice>({ones_m, any_input(), any_input(), any_input(), any_input()});
-    auto counts_m = wrap_type<v12::ScatterElementsUpdate>({zeros_m, sorted_ids_cvt_m, updates_m, 0}, {{"reduction", "sum"}, {"use_init_val", true}});
-    auto offsets_m = wrap_type<v0::CumSum>({counts_m, 0}, {{"exclusive", false}, {"reverse", false}});
+    auto ones = wrap_type<ov::op::util::BroadcastBase>({wrap_type<v0::Constant>(value_matches("1")), any_input()});
+    auto updates = optional<v8::Slice>({ones, any_input(), any_input(), any_input(), any_input()});
+    auto counts = wrap_type<v12::ScatterElementsUpdate>({zeros, sorted_ids_cvt, updates, 0}, {{"reduction", "sum"}, {"use_init_val", true}});
+    auto offsets = wrap_type<v0::CumSum>({counts, 0}, {{"exclusive", false}, {"reverse", false}});
+    return {offsets, zeros};
+}
+
+// Token index of every row of the permuted rows: Range(0, T) is expanded to [T, top_k], flattened and permuted. Returns {token, expand}
+std::tuple<std::shared_ptr<Node>, std::shared_ptr<Node>> token_index_pattern(const Output<Node>& perm) {
+    auto range = wrap_type<v4::Range>({0, any_input(), 1});
+    auto unsqueeze = wrap_type<v0::Unsqueeze>({range, any_input()}, shape_matches("?, 1"));
+    auto expand = wrap_type<ov::op::util::BroadcastBase>({unsqueeze, any_input()}, rank_equals(2) && has_static_dim(1));
+    auto token_src = wrap_type<v1::Reshape>({expand, any_input()}, rank_equals(1));
+    auto token = wrap_type<ov::op::util::GatherBase>({token_src, perm, 0}, {{"batch_dims", 0}});
+    return {token, expand};
+}
+
+}  // namespace
+
+FuseMoEExpertSort::FuseMoEExpertSort(size_t max_num_experts) {
+    auto topk_ids_m = any_input(rank_equals(2) && has_static_dim(1));
+    auto flat_ids_m = wrap_type<v1::Reshape>({topk_ids_m, any_input()}, rank_equals(1));
+    auto argsort_m = argsort_pattern(flat_ids_m);
+    auto perm_m = optional<v0::Convert>({argsort_m->output(1)});
+    auto sorted_ids_m = wrap_type<ov::op::util::GatherBase>({flat_ids_m, perm_m, 0}, {{"batch_dims", 0}});
+    auto [offsets_m, zeros_m] = expert_offsets_pattern(sorted_ids_m, max_num_experts);
 
     // Extra parts of the pattern. They only consume the permutation, so they are not reachable from the root (offsets) and are
     // optional: matched separately in the callback, on the consumers of the permutation.
-    auto extra_range_m = wrap_type<v4::Range>({0, any_input(), 1});
-    auto extra_unsqueeze_m = wrap_type<v0::Unsqueeze>({extra_range_m, any_input()}, shape_matches("?, 1"));
-    auto extra_expand_m = wrap_type<ov::op::util::BroadcastBase>({extra_unsqueeze_m, any_input()}, rank_equals(2) && has_static_dim(1));
-    auto extra_token_src_m = wrap_type<v1::Reshape>({extra_expand_m, any_input()}, rank_equals(1));
-    auto extra_token_m = wrap_type<ov::op::util::GatherBase>({extra_token_src_m, perm_m, 0}, {{"batch_dims", 0}});
+    auto [extra_token_m, extra_expand_m] = token_index_pattern(perm_m);
     // Inverse permutation: argsort of the permutation
     auto extra_inv_argsort_m = argsort_pattern(argsort_m->output(1));
 
