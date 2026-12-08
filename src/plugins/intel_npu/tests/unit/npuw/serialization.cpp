@@ -834,6 +834,7 @@ void expect_weightless_import_finalization_failure(bool encrypted) {
 
     auto desc = ov::npuw::CompiledModelDescTestAccessor::make();
     ov::npuw::CompiledModelDescTestAccessor::compiled_model(desc) = {submodel, {}};
+    desc.replaced_by = 0;  // a function body with a closure refers to itself; is_read_by_host() requires it
     auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc).get();
     closure.closure.resize(1);
     closure.closure_uid = {0};
@@ -2581,12 +2582,11 @@ TEST(SerializationTest, FuncallSubmodelClosureOverflowFails) {
     EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels), ov::Exception);
 }
 
-// Regression test for the CVS security report on IBaseInferRequest::unpack_closure /
-// reconstruct_closure OOB access: a blob-supplied replaced_by must be range-checked before any
-// code (closure reconstruction included) treats it as a m_compiled_submodels index. Goes through
-// the real production entry point so a future regression that moves validate_submodels() back
-// after weights-bank consumption is actually caught (a direct call to validate_submodels() or to
-// reconstruct_closure() alone would not prove the two run in the right order).
+// Ordering test: a blob-supplied replaced_by must be rejected by validate_submodels() (a
+// "replaced_by" error) before weights-bank consumption. Later code is already bounds-checked, so
+// without that ordering the same blob fails less precisely, in submodel_device(), with
+// "Invalid NPUW replacement submodel index". Goes through the real import entry point, since a
+// direct call to validate_submodels() cannot prove the order.
 TEST(SerializationTest, ImportRejectsOutOfRangeReplacedByBeforeWeightsBankConsumption) {
     auto plugin = std::make_shared<NullPlugin>();
     const auto blob = build_blob_with_out_of_range_replaced_by(/*out_of_range_index=*/42u);
