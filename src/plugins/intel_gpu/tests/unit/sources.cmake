@@ -251,6 +251,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/paged_selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/permute_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/pooling_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/port_fixes_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/prior_box_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/propagate_constants_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/proposal_cpu_test.cpp
