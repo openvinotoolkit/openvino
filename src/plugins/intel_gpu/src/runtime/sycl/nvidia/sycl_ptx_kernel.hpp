@@ -46,9 +46,12 @@ struct cuda_function {
     std::shared_ptr<cuda_module> module;
     CUfunc_st* cu_function{nullptr};
     int max_threads_per_block{0};  // CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK
-    // CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: the static .shared variables, which sit ahead of the dynamic shared memory
-    // the __local arguments are placed in.
+    // CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: the static .shared variables, which count against the same limit as the
+    // dynamic shared memory the __local arguments are placed in.
     int static_shared_bytes{0};
+    // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, raised to what the device allows next to the static variables:
+    // the most dynamic shared memory a launch can request.
+    int max_dynamic_shared_bytes{0};
 };
 
 // The PTX of one compiled batch and the CUDA modules loaded from it, shared by every entry point of the batch and by
@@ -59,12 +62,9 @@ public:
     // each layout a kernel is launched through needs its own rewritten module.
     static constexpr size_t layout_count = 3;
 
-    // The largest alignment an OpenCL type needs (double16, long16), used for a __local parameter whose alignment
-    // the PTX does not record: binaries cached before patch_ptx_local kept it.
-    static constexpr uint32_t default_local_alignment = 128;
-
     explicit ptx_program(std::string ptx);
 
+    // The PTX as compiled and patched by the kernel builder, which is what the kernel cache stores.
     const std::string& source() const { return _ptx; }
 
     // The entry points of the PTX, in the order they appear: every kernel of the program.
@@ -72,7 +72,9 @@ public:
 
     // Alignment, by parameter index, that each __local pointer parameter of entry point `kernel_name` needs: the
     // N of the '.align N' NVVM declares, which patch_ptx_local keeps as a comment. Entries for other parameters are
-    // 0, and the vector is empty for an entry point the PTX does not have.
+    // 0, and the vector is empty for an entry point the PTX does not have. A __local argument is passed as its offset
+    // into the dynamic shared memory, to which the entry point adds the start of that memory (see
+    // add_dynamic_shared_base in sycl_ptx_kernel.cpp), so the offset only has to be a multiple of this alignment.
     const std::vector<uint32_t>& local_param_alignments(const std::string& kernel_name) const;
 
     // Whether entry point `kernel_name` calls get_work_dim(), which reports 3 (see sycl_ptx_kernel.cpp).
@@ -89,6 +91,9 @@ public:
 
 private:
     const std::string _ptx;
+    // _ptx with the start of the dynamic shared memory added to every __local parameter (add_dynamic_shared_base):
+    // the text the modules are loaded from. The cache keeps _ptx, so the rewrite is never applied twice.
+    std::string _load_ptx;
     // The entry points, the local_param_alignments of each and those that call get_work_dim(), read from the PTX
     // once.
     std::vector<std::string> _entry_points;

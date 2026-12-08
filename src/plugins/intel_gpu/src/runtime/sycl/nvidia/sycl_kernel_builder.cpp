@@ -26,14 +26,25 @@ namespace {
 // before the PTX is cached, so a cached binary needs none of them.
 
 // NVVM decorates __local pointer parameters as '.param .u64 .ptr .shared .align N', which cuModuleLoadData rejects with
-// CUDA_ERROR_INVALID_IMAGE. Turn the decoration into a comment, leaving a plain .u64 parameter. The comment keeps N -
-// the alignment the kernel assumes for that argument (16, or more for wide vector types) - in the PTX, cached binaries
-// included, so the launch can place the argument at an offset into shared memory that honours it (see ptx_program in
-// sycl_ptx_kernel.hpp).
+// CUDA_ERROR_INVALID_IMAGE. Turn the decoration into a comment, leaving a plain .u64 parameter. The comment keeps the
+// PTX, cached binaries included, telling which parameters are __local and the alignment N the kernel assumes for each
+// (16, or more for wide vector types): ptx_program relocates exactly those parameters into the dynamic shared memory
+// and the launch places each argument at an offset that honours N (see sycl_ptx_kernel.hpp). A decoration without
+// .align is recorded with 128, the largest alignment an OpenCL type needs (double16, long16).
 void patch_ptx_local(std::string& ptx) {
-    static const std::regex shared_param_re(
-        R"(\.param \.u64 \.ptr \.shared \.align (\d+))");
-    ptx = std::regex_replace(ptx, shared_param_re, ".param .u64 /* .ptr .shared .align $1 */");
+    static const std::regex shared_param_re(R"(\.param \.u64 \.ptr \.shared(?: \.align (\d+))?)");
+    std::string out;
+    out.reserve(ptx.size());
+    auto last = ptx.cbegin();
+    for (std::sregex_iterator it(ptx.cbegin(), ptx.cend(), shared_param_re), end; it != end; ++it) {
+        out.append(last, (*it)[0].first);
+        out += ".param .u64 /* .ptr .shared .align ";
+        out += (*it)[1].matched ? (*it)[1].str() : std::string("128");
+        out += " */";
+        last = (*it)[0].second;
+    }
+    out.append(last, ptx.cend());
+    ptx = std::move(out);
 }
 
 // NVVM maps OpenCL work-item functions to %envreg special registers that the OpenCL runtime sets up before a launch.

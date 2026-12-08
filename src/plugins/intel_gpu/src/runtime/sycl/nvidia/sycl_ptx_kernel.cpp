@@ -261,11 +261,32 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
         throw_cuda_error(r, "cuFuncGetAttribute(SHARED_SIZE_BYTES) for '" + kernel_name + "'");
     }
 
+    // A launch can request only up to 48 KB of shared memory, static and dynamic together, unless the function opts in
+    // to more. Opt in to all the device allows (163 KB on A100), so that a launch fails only when the device cannot
+    // hold its __local arguments at all.
+    int max_dynamic_shared_bytes = 0;
+    r = cuFuncGetAttribute(&max_dynamic_shared_bytes, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, func);
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuFuncGetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) for '" + kernel_name + "'");
+    }
+    CUdevice device = 0;
+    int optin_shared_bytes = 0;
+    if (cuCtxGetDevice(&device) == CUDA_SUCCESS &&
+        cuDeviceGetAttribute(&optin_shared_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device) == CUDA_SUCCESS &&
+        optin_shared_bytes - static_shared_bytes > max_dynamic_shared_bytes) {
+        r = cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, optin_shared_bytes - static_shared_bytes);
+        if (r != CUDA_SUCCESS) {
+            throw_cuda_error(r, "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) for '" + kernel_name + "'");
+        }
+        max_dynamic_shared_bytes = optin_shared_bytes - static_shared_bytes;
+    }
+
     auto function = std::make_shared<cuda_function>();
     function->module = module;
     function->cu_function = func;
     function->max_threads_per_block = max_threads;
     function->static_shared_bytes = static_shared_bytes;
+    function->max_dynamic_shared_bytes = max_dynamic_shared_bytes;
     return function;
 }
 
@@ -281,31 +302,156 @@ bool ptx_reads_work_dim(const std::string& ptx, size_t first, size_t last) {
     return false;
 }
 
-}  // anonymous namespace
+// `text` with every character that is special in a regular expression escaped.
+std::string regex_escape(const std::string& text) {
+    static const std::regex special(R"([.^$|()\[\]{}*+?\\])");
+    return std::regex_replace(text, special, R"(\$&)");
+}
 
-ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
-    // A parameter list holds no ')', so it ends at the first one after '.entry name('; parameters are separated by
-    // ',', which neither a declaration nor the comment patch_ptx_local leaves contains.
+// A .entry definition of the PTX: its name, its parameter list and where its body is.
+struct ptx_entry {
+    std::string name;
+    std::vector<std::string> params;  // one declaration per parameter, in order
+    size_t body_open = 0;             // index of the '{' that opens the body
+    size_t body_close = 0;            // index of the '}' that closes it
+};
+
+// The .entry definitions of `ptx`, in order. A parameter list holds no ')', so it ends at the first one after
+// '.entry name('; parameters are separated by ',', which neither a declaration nor the comment patch_ptx_local leaves
+// contains. A body can hold nested blocks (call sequences), so it ends at the brace that balances its opening one.
+std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
     static const std::regex entry_re(R"(\.entry\s+([\w.$]+)\s*\(([^)]*)\))");
-    static const std::regex local_align_re(R"(/\*\s*\.ptr\s+\.shared\s+\.align\s+(\d+)\s*\*/)");
-    for (std::sregex_iterator it(_ptx.begin(), _ptx.end(), entry_re), end; it != end; ++it) {
-        _entry_points.push_back((*it)[1].str());
-        auto& alignments = _local_alignments[_entry_points.back()];
+    std::vector<ptx_entry> entries;
+    for (std::sregex_iterator it(ptx.begin(), ptx.end(), entry_re), end; it != end; ++it) {
+        ptx_entry entry;
+        entry.name = (*it)[1].str();
         const std::string params = (*it)[2].str();
         size_t start = 0;
         while (true) {
             const size_t comma = params.find(',', start);
-            const std::string param = params.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-            std::smatch m;
-            alignments.push_back(std::regex_search(param, m, local_align_re)
-                                     ? static_cast<uint32_t>(std::stoul(m[1].str()))
-                                     : 0U);
+            entry.params.push_back(params.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
             if (comma == std::string::npos) {
                 break;
             }
             start = comma + 1;
         }
+        entry.body_open = ptx.find('{', static_cast<size_t>(it->position() + it->length()));
+        OPENVINO_ASSERT(entry.body_open != std::string::npos, "[GPU] PTX entry point '", entry.name, "' has no body");
+        int depth = 0;
+        for (entry.body_close = entry.body_open; entry.body_close < ptx.size(); ++entry.body_close) {
+            if (ptx[entry.body_close] == '{') {
+                ++depth;
+            } else if (ptx[entry.body_close] == '}' && --depth == 0) {
+                break;
+            }
+        }
+        OPENVINO_ASSERT(entry.body_close < ptx.size(), "[GPU] PTX entry point '", entry.name, "' has an unterminated body");
+        entries.push_back(std::move(entry));
     }
+    return entries;
+}
+
+// The alignment patch_ptx_local recorded for a parameter declaration, or 0 if it is not a __local pointer.
+uint32_t local_param_alignment(const std::string& param) {
+    static const std::regex local_align_re(R"(/\*\s*\.ptr\s+\.shared\s+\.align\s+(\d+)\s*\*/)");
+    std::smatch m;
+    return std::regex_search(param, m, local_align_re) ? static_cast<uint32_t>(std::stoul(m[1].str())) : 0U;
+}
+
+// Name of the dynamic shared memory that add_dynamic_shared_base declares, and of the registers that hold its address.
+constexpr char dynamic_shared_symbol[] = "ov_nv_dyn_smem";
+constexpr char dynamic_shared_reg64[] = "%ov_nv_dsm";
+constexpr char dynamic_shared_reg32[] = "%ov_nv_dsm32";
+
+// Makes the __local parameters of every entry point offsets into the dynamic shared memory. NVVM reads a __local
+// parameter as an address in the .shared window, and which address the dynamic shared memory starts at is not
+// specified by CUDA (in practice right after the static .shared variables). So the PTX declares the dynamic shared
+// memory as an .extern .shared array, aligned for every __local parameter, and each entry point adds its address to
+// the value of each __local parameter right where it loads it; the launch then passes offsets from 0
+// (build_kernel_params). NVVM loads a parameter only with ld.param; any other reference to a __local parameter is
+// refused rather than left to read a wrong address.
+std::string add_dynamic_shared_base(const std::string& ptx) {
+    const auto entries = parse_ptx_entries(ptx);
+    uint32_t max_alignment = 0;
+    std::string out;
+    size_t copied = 0;
+    for (const auto& entry : entries) {
+        static const std::regex param_name_re(R"(([\w.$]+)\s*$)");
+        std::vector<std::string> local_names;
+        for (const auto& param : entry.params) {
+            const uint32_t alignment = local_param_alignment(param);
+            if (alignment == 0) {
+                continue;
+            }
+            max_alignment = std::max(max_alignment, alignment);
+            std::smatch m;
+            OPENVINO_ASSERT(std::regex_search(param, m, param_name_re),
+                            "[GPU] PTX entry point '", entry.name, "' has a __local parameter without a name: ", param);
+            local_names.push_back(m[1].str());
+        }
+        if (local_names.empty()) {
+            continue;
+        }
+
+        std::string body = ptx.substr(entry.body_open + 1, entry.body_close - entry.body_open - 1);
+        for (const auto& name : local_names) {
+            const std::string escaped = regex_escape(name);
+            const std::regex load_re(R"(ld\.param\.[usb](32|64)\s+(%[\w$]+)\s*,\s*\[)" + escaped + R"(\]\s*;)");
+            const std::regex use_re(escaped + R"((?![\w$]))");
+            const auto uses = std::distance(std::sregex_iterator(body.begin(), body.end(), use_re), std::sregex_iterator());
+            std::string rewritten;
+            size_t last = 0;
+            std::ptrdiff_t loads = 0;
+            for (std::sregex_iterator it(body.begin(), body.end(), load_re), end; it != end; ++it, ++loads) {
+                const size_t load_end = static_cast<size_t>(it->position() + it->length());
+                rewritten.append(body, last, load_end - last);
+                const std::string reg = (*it)[2].str();
+                if ((*it)[1].str() == "64") {
+                    rewritten += "\n\tadd.s64 \t" + reg + ", " + reg + ", " + dynamic_shared_reg64 + ";";
+                } else {
+                    rewritten += "\n\tadd.s32 \t" + reg + ", " + reg + ", " + dynamic_shared_reg32 + ";";
+                }
+                last = load_end;
+            }
+            rewritten.append(body, last, std::string::npos);
+            OPENVINO_ASSERT(loads == uses,
+                            "[GPU] PTX entry point '", entry.name, "' uses its __local parameter ", name,
+                            " other than through ld.param, which the NVIDIA launch cannot relocate");
+            body = std::move(rewritten);
+        }
+
+        out.append(ptx, copied, entry.body_open + 1 - copied);
+        out += std::string("\n\t.reg .b64 \t") + dynamic_shared_reg64 + ";\n\t.reg .b32 \t" + dynamic_shared_reg32 +
+               ";\n\tmov.u64 \t" + dynamic_shared_reg64 + ", " + dynamic_shared_symbol + ";\n\tcvt.u32.u64 \t" +
+               dynamic_shared_reg32 + ", " + dynamic_shared_reg64 + ";";
+        out += body;
+        copied = entry.body_close;
+    }
+    if (max_alignment == 0) {
+        return ptx;
+    }
+    out.append(ptx, copied, std::string::npos);
+
+    // Declared at module scope, after the header directives that have to come first.
+    const size_t address_size = out.find(".address_size");
+    const size_t line_end = address_size == std::string::npos ? std::string::npos : out.find('\n', address_size);
+    OPENVINO_ASSERT(line_end != std::string::npos, "[GPU] PTX has no .address_size directive");
+    out.insert(line_end + 1, std::string("\n.extern .shared .align ") + std::to_string(std::max<uint32_t>(max_alignment, 16)) +
+                                 " .b8 " + dynamic_shared_symbol + "[];\n");
+    return out;
+}
+
+}  // anonymous namespace
+
+ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
+    for (const auto& entry : parse_ptx_entries(_ptx)) {
+        _entry_points.push_back(entry.name);
+        auto& alignments = _local_alignments[entry.name];
+        for (const auto& param : entry.params) {
+            alignments.push_back(local_param_alignment(param));
+        }
+    }
+    _load_ptx = add_dynamic_shared_base(_ptx);
 
     // The entry points that read %envreg9 (get_work_dim(), see work_dim_register), which sycl_ptx_kernel::launch
     // runs with three-dimensional NDRanges only. The text from one .entry or .func to the next is one definition; a
@@ -350,7 +496,7 @@ std::shared_ptr<cuda_module> ptx_program::module(size_t layout_idx, const std::s
                     "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", requested_by, "'");
     std::call_once(_module_once[layout_idx], [&]() {
         _modules[layout_idx] =
-            load_cuda_module(apply_grid_layout(_ptx, static_cast<grid_layout>(layout_idx)), 0, requested_by);
+            load_cuda_module(apply_grid_layout(_load_ptx, static_cast<grid_layout>(layout_idx)), 0, requested_by);
     });
     return _modules[layout_idx];
 }
@@ -361,7 +507,7 @@ std::shared_ptr<cuda_module> ptx_program::capped_module(size_t layout_idx,
     std::lock_guard<std::mutex> lock(_capped_mutex);
     auto& capped = _capped_modules[{layout_idx, block_threads}];
     if (!capped) {
-        capped = load_cuda_module(apply_grid_layout(_ptx, static_cast<grid_layout>(layout_idx)),
+        capped = load_cuda_module(apply_grid_layout(_load_ptx, static_cast<grid_layout>(layout_idx)),
                                   block_threads,
                                   requested_by);
     }
@@ -574,21 +720,21 @@ struct kernel_params {
 };
 
 // Builds the parameters of `function` for `args` (inside host_task, where the accessors' addresses are known).
+// launch() has checked that the PTX marks every __local argument's parameter with its alignment.
 kernel_params build_kernel_params(const std::vector<sycl_base_kernel::arg_t>& args,
                                   const std::vector<buffer_arg>& buffers,
                                   const std::vector<rw_accessor>& accessors,
                                   ::sycl::interop_handle& ih,
-                                  const cuda_function& function,
                                   const std::vector<uint32_t>& local_alignments) {
     using kind_t = sycl_base_kernel::arg_t::kind_t;
     kernel_params params;
     params.values.assign(args.size(), 0);
     params.pointers.resize(args.size());
 
-    // __local arguments are .shared addresses. The function's static .shared variables (its __local arrays, the
-    // collectives' buffer of compat_wg.cl) take the start of the window, so the arguments follow them, each at the
-    // alignment it needs.
-    uint64_t smem_offset = static_cast<uint64_t>(function.static_shared_bytes);
+    // __local arguments are offsets into the dynamic shared memory, to which the entry point adds the start of that
+    // memory (add_dynamic_shared_base). Its start is aligned for every __local parameter, so each argument only has
+    // to sit at a multiple of its own alignment.
+    uint64_t smem_offset = 0;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& arg = args[i];
@@ -609,11 +755,7 @@ kernel_params build_kernel_params(const std::vector<sycl_base_kernel::arg_t>& ar
             std::memcpy(slot, &arg.scalar.v, scalar_size(arg.scalar.t));
             break;
         case kind_t::LOCAL_MEM: {
-            // The parameter value is the argument's address in the .shared window, rounded up to the alignment the
-            // kernel was compiled to assume for it.
-            const uint64_t align = (i < local_alignments.size() && local_alignments[i] > 0)
-                                       ? local_alignments[i]
-                                       : ptx_program::default_local_alignment;
+            const uint64_t align = local_alignments[i];
             smem_offset = (smem_offset + align - 1) / align * align;
             std::memcpy(slot, &smem_offset, sizeof(smem_offset));
             smem_offset += static_cast<uint64_t>(arg.local_size);
@@ -622,10 +764,8 @@ kernel_params build_kernel_params(const std::vector<sycl_base_kernel::arg_t>& ar
         }
     }
 
-    // The dynamic shared memory to request: everything past the static variables up to the end of the last
-    // __local argument, alignment padding included.
-    params.shared_mem_bytes =
-        static_cast<unsigned int>(smem_offset - static_cast<uint64_t>(function.static_shared_bytes));
+    // The dynamic shared memory to request: up to the end of the last __local argument, alignment padding included.
+    params.shared_mem_bytes = static_cast<unsigned int>(smem_offset);
     return params;
 }
 
@@ -648,6 +788,14 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
     std::vector<rw_accessor> accessors;
     std::vector<buffer_arg> buffers(args.size());
     for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i].kind == arg_t::kind_t::LOCAL_MEM) {
+            // The entry point relocates only the parameters the PTX marks as __local (add_dynamic_shared_base), so a
+            // __local argument passed to any other parameter would be read as an address it is not.
+            OPENVINO_ASSERT(i < _state->local_alignments.size() && _state->local_alignments[i] > 0,
+                            "[GPU] Kernel '", _state->kernel_name, "' gets a __local buffer as argument ", i,
+                            ", but its PTX does not declare that parameter as one. A PTX binary cached before the "
+                            "parameter was marked has this form: clear the kernel cache directory");
+        }
         if (args[i].kind != arg_t::kind_t::BUFFER) {
             continue;
         }
@@ -675,11 +823,17 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
         }
         const auto function =
             state->function_for_launch(static_cast<size_t>(dispatch.layout), dispatch.block_threads());
-        kernel_params params = build_kernel_params(args, buffers, accessors, ih, *function, state->local_alignments);
+        kernel_params params = build_kernel_params(args, buffers, accessors, ih, state->local_alignments);
         auto cu_stream = ih.get_native_queue<::sycl::backend::ext_oneapi_cuda>();
         const auto launch_shape = [&]() {
             return dispatch.to_string() + ", " + std::to_string(params.shared_mem_bytes) + " bytes of shared memory";
         };
+        if (params.shared_mem_bytes > static_cast<unsigned int>(function->max_dynamic_shared_bytes)) {
+            OPENVINO_THROW("[GPU] Kernel '", state->kernel_name, "' cannot be launched with ", launch_shape(),
+                           ": its __local arguments need more than the ", function->max_dynamic_shared_bytes,
+                           " bytes the device allows next to its ", function->static_shared_bytes,
+                           " bytes of static shared memory");
+        }
 
         CUresult res = cuLaunchKernel(function->cu_function,
                                       dispatch.grid[0], dispatch.grid[1], dispatch.grid[2],
