@@ -316,8 +316,8 @@ TEST_F(SingleFileStorageTest, ContextWeightSourceWrite) {
     weight_sharing::Context test_context;
     const auto buffer = std::make_shared<ov::AlignedBuffer>(1024);
     for (size_t i = 0; i < buffer->size(); i += 2) {
-        buffer->get_ptr<uint8_t>()[i] = 0xAB;
-        buffer->get_ptr<uint8_t>()[i + 1] = 0xCD;
+        buffer->data_as<uint8_t>()[i] = 0xAB;
+        buffer->data_as<uint8_t>()[i + 1] = 0xCD;
     }
     test_context.m_cache_sources[1].m_weights = std::weak_ptr<ov::AlignedBuffer>{buffer};
     m_storage->write_context(test_context);
@@ -349,7 +349,7 @@ TEST_F(SingleFileStorageTest, ContextWeightSourceWrite) {
             ASSERT_EQ(weight_size, buffer->size());
             std::vector<uint8_t> read_data(weight_size);
             stream.read(reinterpret_cast<char*>(read_data.data()), read_data.size());
-            EXPECT_EQ(std::memcmp(read_data.data(), buffer->get_ptr(), buffer->size()), 0);
+            EXPECT_EQ(std::memcmp(read_data.data(), buffer->data(), buffer->size()), 0);
         } else {
             stream.seekg(length, std::ios::cur);
         }

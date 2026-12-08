@@ -509,6 +509,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,
                          testing::ValuesIn(sdotU8Oc16PreluCases),
                          ConvAndFQSdotU8Oc16Prelu::getTestCaseName);
 
+const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
+
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
     void SetUp() override {
@@ -632,7 +634,7 @@ TEST_P(ConvAndFQChainedI8ZeroPoint, CompareWithRefs) {
 const QuantizationParams chainedI8ZeroPointParams{{{-1.45F}, {1.44F}, {-1.45F}, {1.44F}},
                                                   {{0.F}, {2.55F}, {0.F}, {2.55F}},
                                                   {},
-                                                  element::f16,
+                                                  expectedFallbackPrecision,
                                                   true};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
@@ -655,8 +657,8 @@ const element::Type expectedConvPrecBySignedFQRange = element::i8;
 const element::Type expectedConvPrecByUnsignedFQRange = element::u8;
 const element::Type expectedConvPrecZeroPointNoBias = element::i8;
 const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::u8;
-const element::Type expectedConvPrecPerChannelZeroPointWithBias = element::f16;
-const element::Type expected3DConvPrecPerTensorZeroPointWithBias = element::f16;
+const element::Type expectedConvPrecPerChannelZeroPointWithBias = expectedFallbackPrecision;
+const element::Type expected3DConvPrecPerTensorZeroPointWithBias = expectedFallbackPrecision;
 #else
 const element::Type expectedConvPrecBySignedFQRange = element::f32;
 const element::Type expectedConvPrecByUnsignedFQRange = element::f32;

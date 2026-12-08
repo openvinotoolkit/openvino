@@ -2746,7 +2746,7 @@ TEST_F(GQACompiledModelTest, ImportRejectsORCGQARootOverrunningStream) {
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
-                                  "GQA root section claims");
+                                  "ORC section size exceeds available stream data");
 }
 
 TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaOverrunningRoot) {
@@ -2763,11 +2763,12 @@ TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaOverrunningRoot) {
                                         std::fill_n(std::ostreambuf_iterator<char>(stream), 10, 0);
                                     });
                                 });
+    stream.put('\0');
     stream.seekp(pos + static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::TypeId)) +
                      static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::Version)) +
                      static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::SectionFlags)),
                  std::ios::beg);
-    uint64_t altered_meta_size = stream.tellp() + static_cast<std::stringstream::pos_type>(1);
+    uint64_t altered_meta_size = 11u;
     stream.write(reinterpret_cast<const char*>(&altered_meta_size), sizeof(altered_meta_size));
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
