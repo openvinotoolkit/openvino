@@ -992,73 +992,6 @@ TEST_F(ConvertMatMulToFullyConnectedPolicyTestsF,
     }
 }
 
-// Medium f16 matmul near the target range: non-transposed path (transpose_b=false).
-TEST_F(ConvertMatMulToFullyConnectedPolicyTestsF,
-       ConvertMatMulToFullyConnected_MediumF16_NonTransposed_Nearby) {
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{256, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 1280}, {1});
-        auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
-
-        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
-        manager.register_pass<ConvertMatMulToFullyConnected>(true);  // supports_immad=true (XMX available)
-    }
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{256, 4096});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{4096, 1280}, {1});
-        auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-        auto fc = std::make_shared<op::FullyConnected>(input, weights, no_bias, ov::element::f16, false);
-
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
-    }
-}
-
-// Medium f16 language-side shape with small M and small N: transposed path (transpose_b=true).
-TEST_F(ConvertMatMulToFullyConnectedPolicyTestsF,
-       ConvertMatMulToFullyConnected_MediumF16_LanguageShape_Transposed) {
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{92, 3584});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{3584, 512}, {1});
-        auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
-
-        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
-        manager.register_pass<ConvertMatMulToFullyConnected>(true);  // supports_immad=true (XMX available)
-    }
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{92, 3584});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{3584, 512}, {1});
-        auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
-        auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);
-        auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-        auto fc = std::make_shared<op::FullyConnected>(input, transpose, no_bias, ov::element::f16, true);
-
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
-    }
-}
-
-// Medium f16 shape below the M bound: transposed path (transpose_b=true).
-TEST_F(ConvertMatMulToFullyConnectedPolicyTestsF,
-       ConvertMatMulToFullyConnected_MediumF16_LowerM_Transposed) {
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{64, 5120});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{5120, 3584}, {1});
-        auto matmul = std::make_shared<ov::opset1::MatMul>(input, weights, false, false);
-
-        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
-        manager.register_pass<ConvertMatMulToFullyConnected>(true);  // supports_immad=true (XMX available)
-    }
-    {
-        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f16, ov::Shape{64, 5120});
-        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{5120, 3584}, {1});
-        auto transpose_constant = ov::opset1::Constant::create(ov::element::i32, ov::Shape{2}, {1, 0});
-        auto transpose = std::make_shared<ov::opset1::Transpose>(weights, transpose_constant);
-        auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-        auto fc = std::make_shared<op::FullyConnected>(input, transpose, no_bias, ov::element::f16, true);
-
-        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
-    }
-}
-
 // Medium non-f16 matmul matching target dimensions: transposed path (transpose_b=true).
 TEST_F(ConvertMatMulToFullyConnectedPolicyTestsF, ConvertMatMulToFullyConnected_MediumF32_Transposed) {
     {
@@ -1153,7 +1086,8 @@ INSTANTIATE_TEST_SUITE_P(
            MediumF16MatMulPolicyParams{513, 3420, 1280, false, "AboveMUpperBound"},
            MediumF16MatMulPolicyParams{256, 3420, 1023, false, "BelowNLowerBound"},
            MediumF16MatMulPolicyParams{256, 4098, 4097, false, "AboveNUpperBound"},
-           MediumF16MatMulPolicyParams{256, 2048, 2048, false, "KNotGreaterThanN"}),
+           MediumF16MatMulPolicyParams{256, 2048, 2048, false, "KNotGreaterThanN"},
+           MediumF16MatMulPolicyParams{92, 3584, 512, false, "LanguageShapeTransposed"}),
     [](const TestParamInfo<MediumF16MatMulPolicyParams>& info) {
         return info.param.test_name;
     });

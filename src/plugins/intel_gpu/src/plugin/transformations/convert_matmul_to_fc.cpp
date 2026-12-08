@@ -260,15 +260,8 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
              const bool large_k_thin_output = k >= 8192 && (m <= 512 || n <= 4096);
              const bool input_is_f16 = matmul->get_input_element_type(0) == ov::element::f16;
 
-             // Empirical benchdnn and model-level benchmarking showed that
-             // f16 matmuls with a medium reduction dimension and thin output
-             // dimensions can benefit from keeping weights non-transposed.
-             //
-             // This covers the visual MLP-down projection shape observed in
-             // VLA workloads:
-             //   M = 256, K = 3420, N = 1280.
-             //
-             // Keep the condition narrow to avoid changing broad FC behavior.
+             // Also keep weights non-transposed for a narrow range of medium-K thin-output f16 matmuls
+             // (e.g. visual MLP-down M=256, K=3420, N=1280).
              const bool medium_k_thin_output =
                  input_is_f16 &&
                  !is_compressed_weight &&
