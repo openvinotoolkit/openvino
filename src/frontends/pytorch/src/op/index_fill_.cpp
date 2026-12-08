@@ -43,13 +43,12 @@ OutputVector translate_index_fill_(const NodeContext& context) {
     auto index_shape = std::get<0>(get_shape_rank(context, index, false));
     auto const_0 = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {0}));
     auto const_1 = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {1}));
+    auto const_0_scalar = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
     auto index_len = context.mark_node(std::make_shared<v8::Slice>(index_shape, const_0, const_1, const_1));
 
     // [A, B, ..., T, ..., K] --> [A, B, ..., len(index), ..., K]
-    auto target_shape = std::make_shared<v12::ScatterElementsUpdate>(input_shape,
-                                                                     dim_vec,
-                                                                     index_len,
-                                                                     v0::Constant::create(element::i32, Shape{}, {0}));
+    auto target_shape = context.mark_node(
+        std::make_shared<v12::ScatterElementsUpdate>(input_shape, dim_vec, index_len, const_0_scalar));
 
     // broadcast && index fill
     auto broadcasted_value = context.mark_node(std::make_shared<v1::Broadcast>(value_vec, target_shape, dim_vec));

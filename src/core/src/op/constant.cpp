@@ -586,7 +586,7 @@ bool Constant::visit_attributes(AttributeVisitor& visitor) {
             visitor.on_attribute("value", string_aligned_buffer);
         } else if (auto shared_string_tensor = std::dynamic_pointer_cast<ov::SharedBuffer<ov::Tensor>>(m_data)) {
             auto shared_string_buffer =
-                std::make_shared<ov::SharedStringAlignedBuffer>(shared_string_tensor->get_ptr<char>(),
+                std::make_shared<ov::SharedStringAlignedBuffer>(shared_string_tensor->data_as<char>(),
                                                                 shared_string_tensor->size());
             visitor.on_attribute("value", shared_string_buffer);
         } else {
