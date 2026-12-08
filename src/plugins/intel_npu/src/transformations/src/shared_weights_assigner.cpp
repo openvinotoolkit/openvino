@@ -5,7 +5,10 @@
 #include "shared_weights_assigner.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -21,6 +24,7 @@
 #include "openvino/op/util/node_util.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/util/common_util.hpp"
 #include "openvino/util/math_util.hpp"
 #include "openvino/util/mmap_object.hpp"
 
@@ -75,12 +79,27 @@ SharedWeightsAssigner::SharedWeightsAssigner(Options options) : m_options(std::m
             // Reliable cross-model weight sharing requires IDs that are persistent across processes, unique across
             // weight banks in one process, and distinguishable from mmap source IDs.
             static std::atomic<ov::weight_sharing::DataID> source_id_counter{[] {
-                std::random_device random_device;
                 using ov::weight_sharing::DataID;
                 std::uniform_int_distribution<DataID> distribution(1, std::numeric_limits<DataID>::max());
-                return distribution(random_device);
+                try {
+                    std::random_device random_device;
+                    return distribution(random_device);
+                } catch (const std::exception&) {
+                    // std::random_device may throw on some platforms: fall back to a clock-based seed
+                    std::mt19937_64 engine(
+                        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+                    return distribution(engine);
+                }
             }()};
-            return source_id_counter.fetch_add(1, std::memory_order_relaxed);
+            // The counter wraps around on overflow: never hand out the reserved invalid ID.
+            auto next_valid_source_id = []() {
+                ov::weight_sharing::DataID id;
+                do {
+                    id = source_id_counter.fetch_add(1, std::memory_order_relaxed);
+                } while (id == ov::weight_sharing::invalid_source_id);
+                return id;
+            };
+            return next_valid_source_id();
         };
     }
     m_min_relocate_bytes = static_cast<size_t>(::ov::util::get_system_page_size());
@@ -105,8 +124,12 @@ SharedWeightsAssigner::CollectResult SharedWeightsAssigner::collect_and_partitio
 
 SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sharing(
     PartitionedConstants&& partitioned_constants) {
+    // Take ownership: from here on the caller's container is empty and this function holds the only references,
+    // so the original constants are released when this function returns.
+    const PartitionedConstants owned_partitions = std::move(partitioned_constants);
+
     SharedSourcesWithConstants shared_sources;
-    for (const auto& partition : partitioned_constants) {
+    for (const auto& partition : owned_partitions) {
         auto shared_source = make_shared_source(partition);
         // By consideration with ov::Core, the constant ID is a weight offset in the shared source buffer
         // The offset allows distinguishing between different constants within the same shared source buffer.
@@ -163,14 +186,16 @@ bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& c
     for (auto it = m_options.shared_device_contexts.begin();
          !needs_conversion && it != m_options.shared_device_contexts.end();
          ++it) {
-        const auto& device_context = *it;
+        // get_hetero_devices() does not trim whitespace, so "NPU, GPU" yields " GPU"
+        const std::string device_context{ov::util::trim(*it)};
+
         // Reconcile the constant's data type with the requirements of all shared device contexts
         if (ov::DeviceIDParser(device_context).get_device_name() == "GPU") {
             if (constant.get_output_element_type(0) == ov::element::f64 ||
                 constant.get_output_element_type(0) == ov::element::i64 ||
                 constant.get_output_element_type(0) == ov::element::u32 ||
                 constant.get_output_element_type(0) == ov::element::u16 ||
-                constant.get_output_element_type(0) == ov::element::i64 ||
+                constant.get_output_element_type(0) == ov::element::u64 ||
                 constant.get_output_element_type(0) == ov::element::i16) {
                 needs_conversion = true;
             }
@@ -206,7 +231,14 @@ PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(
     for (auto&& constant : constants) {
         size_t constant_size = get_constant_aligned_size(*constant);
         const size_t max_source_size = m_options.single_weight_shared_source_size_max;
-        if (current_partition_size > max_source_size || constant_size > max_source_size - current_partition_size) {
+        // constant_can_be_shared() filters out constants larger than the limit; the subtraction below relies on it
+        OPENVINO_ASSERT(constant_size <= max_source_size,
+                        "Aligned constant size (",
+                        constant_size,
+                        " bytes) exceeds the shared source size limit (",
+                        max_source_size,
+                        " bytes)");
+        if (constant_size > max_source_size - current_partition_size) {
             if (!current_partition.empty()) {
                 partitioned_constants.emplace_back(std::move(current_partition));
                 current_partition.clear();

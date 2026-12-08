@@ -86,6 +86,9 @@ public:
     CollectResult collect_and_partition(const std::shared_ptr<ov::Model>& model);
 
     /// Replaces each partition's constants in the model with constants backed by a shared source buffer.
+    /// Takes ownership of @p partitioned_constants: the caller's container is empty after the call.
+    /// The constants must come from collect_and_partition() on the same model, which must not have been modified
+    /// in between.
     /// @param partitioned_constants Constants grouped by shared source, typically from collect_and_partition().
     /// @return Each allocated source buffer paired with the replacement constants backed by it.
     SharedSourcesWithConstants mutate_model_with_constant_sharing(PartitionedConstants&& partitioned_constants);
