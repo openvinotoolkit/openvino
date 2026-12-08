@@ -550,6 +550,13 @@ ov::npuw::v1::subgraphs::InferContext ov::npuw::JustInferRequest::make_behavior_
         }};
 }
 
+bool ov::npuw::JustInferRequest::subgraph_has_global_input(std::size_t idx, std::size_t input_idx) const {
+    const auto& global_inputs = m_subrequests_gio.at(idx).global_params;
+    return std::any_of(global_inputs.begin(), global_inputs.end(), [input_idx](const auto& entry) {
+        return entry.second == input_idx;
+    });
+}
+
 bool ov::npuw::JustInferRequest::bind_behavior_input(std::size_t idx,
                                                      std::size_t real_idx,
                                                      std::size_t input_idx,

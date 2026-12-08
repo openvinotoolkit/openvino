@@ -509,6 +509,39 @@ TEST_F(FlashAttentionTileTest, AttentionSinkConversionPreservesIntermediateRound
     EXPECT_NEAR(unrounded.output.data<const float>()[0], 0.59539f, 1e-5f);
 }
 
+TEST_F(FlashAttentionTileTest, NegativeInfinitySinkInitializesOnlyDisabledRowsAsEmpty) {
+    for (const auto& state_type : {ov::element::f16, ov::element::f32}) {
+        SCOPED_TRACE(state_type.get_type_name());
+        auto acc = make_filled_tensor(state_type, {1, 2, 2, 1}, 2.0f);
+        auto max = make_filled_tensor(state_type, {1, 2, 2, 1}, 2.0f);
+        auto sum = make_filled_tensor(state_type, {1, 2, 2, 1}, 2.0f);
+        ov::Tensor sink(ov::element::f32, {1, 2, 1, 1});
+        sink.data<float>()[0] = -std::numeric_limits<float>::infinity();
+        sink.data<float>()[1] = 0.5f;
+        auto acc_impl = ov::get_tensor_impl(acc);
+        auto max_impl = ov::get_tensor_impl(max);
+        auto sum_impl = ov::get_tensor_impl(sum);
+        ov::npuw::runtime::host_flash_attention::HFARuntimeContext::initialize_state_tensors(acc_impl,
+                                                                                             max_impl,
+                                                                                             sum_impl,
+                                                                                             ov::get_tensor_impl(sink));
+
+        const auto max_f32 = tensor_to_f32(max);
+        const auto sum_f32 = tensor_to_f32(sum);
+        const float empty_max = state_type == ov::element::f16
+                                    ? static_cast<float>(std::numeric_limits<ov::float16>::lowest())
+                                    : std::numeric_limits<float>::lowest();
+        EXPECT_FLOAT_EQ(max_f32.data<const float>()[0], empty_max);
+        EXPECT_FLOAT_EQ(max_f32.data<const float>()[1], empty_max);
+        EXPECT_FLOAT_EQ(sum_f32.data<const float>()[0], 0.0f);
+        EXPECT_FLOAT_EQ(sum_f32.data<const float>()[1], 0.0f);
+        EXPECT_FLOAT_EQ(max_f32.data<const float>()[2], 0.5f);
+        EXPECT_FLOAT_EQ(max_f32.data<const float>()[3], 0.5f);
+        EXPECT_FLOAT_EQ(sum_f32.data<const float>()[2], 1.0f);
+        EXPECT_FLOAT_EQ(sum_f32.data<const float>()[3], 1.0f);
+    }
+}
+
 TEST_F(FlashAttentionTileTest, AttentionSinkBroadcastMatchesReferenceWithVectorTail) {
     const ov::Shape state_shape{2, 3, 19, 1};
     const std::vector<ov::Shape>

@@ -267,17 +267,15 @@ static void patch_attention_sink_slice_end(const std::shared_ptr<ov::Model>& mod
     if (!sink_slice) {
         return;
     }
-    const auto end = ov::as_type_ptr<ov::op::v0::Constant>(sink_slice->input_value(2).get_node_shared_ptr());
+    const auto end = ov::util::get_constant_from_source(sink_slice->input_value(2));
     if (!end || end->get_shape().size() != 1u || end->get_shape()[0] != 1u) {
         return;
     }
 
-    OPENVINO_ASSERT(end->get_element_type() == ov::element::i32 || end->get_element_type() == ov::element::i64,
-                    "Attention sink Slice end must use i32 or i64");
     if (end->get_element_type() == ov::element::i32) {
         sink_slice->input(2).replace_source_output(
             ov::op::v0::Constant::create(ov::element::i32, end->get_shape(), std::vector<int32_t>{-1}));
-    } else if (end->get_element_type() == ov::element::i64) {
+    } else {
         sink_slice->input(2).replace_source_output(
             ov::op::v0::Constant::create(ov::element::i64, end->get_shape(), std::vector<int64_t>{-1}));
     }

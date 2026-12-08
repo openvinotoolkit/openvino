@@ -1115,7 +1115,11 @@ TEST_F(SubgraphBehaviorInferTest, CustomSinkDecompositionSelectsAttentionModes) 
                 }
             }
         }
-        ASSERT_GE(attention_calls, 2u);
+        if (fused) {
+            EXPECT_EQ(attention_calls, 0u);
+        } else {
+            ASSERT_GE(attention_calls, 2u);
+        }
         auto request = compiled->create_infer_request();
         ov::TensorVector inputs;
         for (const auto& input : compiled->inputs()) {
@@ -1246,10 +1250,12 @@ TEST_P(HfaClosureInferTest, ReadsDistinctSinkClosuresForRepeatedCalls) {
             continue;
         }
         const auto consumers = softmax->output(0).get_target_inputs();
-        auto sink = ov::op::v0::Constant::create(ov::element::f32,
+        auto sink = ov::op::v0::Constant::create(ov::element::f16,
                                                  ov::Shape{1, 4, 4, 1},
                                                  {reference_layer++ == 0 ? -2.0f : 2.0f});
-        auto logits = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{softmax->input_value(0), sink}, -1);
+        auto converted_sink = std::make_shared<ov::op::v0::Convert>(sink, ov::element::f32);
+        auto logits =
+            std::make_shared<ov::op::v0::Concat>(ov::OutputVector{softmax->input_value(0), converted_sink}, -1);
         softmax->input(0).replace_source_output(logits);
         auto probabilities =
             std::make_shared<ov::op::v8::Slice>(softmax,

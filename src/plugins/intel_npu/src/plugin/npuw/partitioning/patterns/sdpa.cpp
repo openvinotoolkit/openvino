@@ -17,6 +17,7 @@
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/pattern/op/label.hpp"  // any_input
 #include "openvino/pass/pattern/op/optional.hpp"
+#include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/common_util.hpp"
 
@@ -228,14 +229,29 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
 
     auto matmul1 = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), reshape1});
     auto add = opp::wrap_type<ov::op::v1::Add>({matmul1, opp::any_input()});
-    // Six-input SDPA appends a sink score before Softmax and removes its
-    // probability before the value MatMul. Both nodes are absent for regular SDPA.
-    auto sink_concat = opp::optional<ov::op::v0::Concat>({add, opp::any_input()});
-    auto softmax = opp::wrap_type<ov::op::v8::Softmax>({sink_concat});
-    auto sink_slice = opp::optional<ov::op::v8::Slice>(
-        {softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()});
+    auto sink_matmul1 =
+        opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), reshape1}, [](const ov::Output<ov::Node>& output) {
+            const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(output.get_node_shared_ptr());
+            return matmul && !matmul->get_transpose_a() && matmul->get_transpose_b();
+        });
+    auto sink_add = opp::wrap_type<ov::op::v1::Add>({sink_matmul1, opp::any_input()});
+    auto sink_concat = opp::wrap_type<ov::op::v0::Concat>({sink_add, opp::any_input()});
+    auto sink_softmax = opp::wrap_type<ov::op::v8::Softmax>({sink_concat});
+    auto sink_slice = opp::wrap_type<ov::op::v8::Slice>(
+        {sink_softmax, opp::any_input(), opp::any_input(), opp::any_input(), opp::any_input()},
+        [](const ov::Output<ov::Node>& output) {
+            const auto slice = output.get_node_shared_ptr();
+            const auto softmax = ov::as_type_ptr<ov::op::v8::Softmax>(slice->get_input_node_shared_ptr(0));
+            if (!softmax) {
+                return false;
+            }
+            const auto concat = softmax->get_input_node_shared_ptr(0);
+            return ov::npuw::util::is_valid_attention_sink_slice(concat, softmax, slice);
+        });
+    auto softmax = opp::wrap_type<ov::op::v8::Softmax>({add});
+    auto probabilities = ov::pass::operator|(sink_slice, softmax);
 
-    auto matmul2 = opp::wrap_type<ov::op::v0::MatMul>({sink_slice, reshape2});
+    auto matmul2 = opp::wrap_type<ov::op::v0::MatMul>({probabilities, reshape2});
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul2, opp::any_input()});
     auto reshape3 = opp::wrap_type<ov::op::v1::Reshape>({transpose, opp::any_input()});
 
@@ -246,26 +262,6 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
         LOG_DEBUG("Decomposed SDPA pattern matched!");
 
         auto& node_to_output = m.get_pattern_value_map();
-
-        const auto sink_concat_match = node_to_output.find(sink_concat);
-        const auto sink_slice_match = node_to_output.find(sink_slice);
-        const bool has_sink_concat = sink_concat_match != node_to_output.end();
-        const bool has_sink_slice = sink_slice_match != node_to_output.end();
-        if (has_sink_concat) {
-            const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(node_to_output.at(matmul1).get_node_shared_ptr());
-            if (matmul->get_transpose_a() || !matmul->get_transpose_b()) {
-                LOG_DEBUG("Attention-sink SDPA requires canonical QK MatMul attributes");
-                return false;
-            }
-        }
-        if (has_sink_concat != has_sink_slice ||
-            (has_sink_concat &&
-             !ov::npuw::util::is_valid_attention_sink_slice(sink_concat_match->second.get_node_shared_ptr(),
-                                                            node_to_output.at(softmax).get_node_shared_ptr(),
-                                                            sink_slice_match->second.get_node_shared_ptr()))) {
-            LOG_DEBUG("Attention-sink SDPA requires a valid sink Concat/Slice pair");
-            return false;
-        }
 
         // Helper lambda to extract and isolate matched nodes
         auto isolate_matched = [&](const auto& pattern) {
@@ -310,7 +306,10 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
 
         isolate_matched(matmul1);
         isolate_matched(add);
+        isolate_matched(sink_matmul1);
+        isolate_matched(sink_add);
         isolate_matched(sink_concat);
+        isolate_matched(sink_softmax);
         isolate_matched(softmax);
         isolate_matched(sink_slice);
         isolate_matched(matmul2);

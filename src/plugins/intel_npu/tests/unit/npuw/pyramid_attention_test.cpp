@@ -22,6 +22,7 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
@@ -442,6 +443,43 @@ TEST(PyramidAttentionTest, AttentionSinkIsPreservedInPyramidVariants) {
             ov::as_type_ptr<ov::op::v0::Constant>(original_slice->input_value(2).get_node_shared_ptr());
         ASSERT_TRUE(original_end);
         EXPECT_EQ(original_end->cast_vector<int64_t>(), std::vector<int64_t>{256});
+    }
+}
+
+TEST(PyramidAttentionTest, AttentionSinkPyramidNormalizesUnsignedAndFoldableSliceEnds) {
+    for (const bool fold_end : {false, true}) {
+        SCOPED_TRACE(fold_end);
+        AttentionModelConfig cfg;
+        cfg.query_len = 128;
+        cfg.past_len = 128;
+        cfg.with_attention_sink = true;
+        auto model = build_isolated_attention_model(cfg);
+        const auto pattern = ov::npuw::util::find_sdpa_pattern_nodes(model);
+        const auto slice = ov::as_type_ptr<ov::op::v8::Slice>(pattern.softmax_slice_node);
+        ASSERT_TRUE(slice);
+        auto unsigned_end = ov::op::v0::Constant::create(ov::element::u32, ov::Shape{1}, {256});
+        ov::Output<ov::Node> end = unsigned_end;
+        if (fold_end) {
+            end = std::make_shared<ov::op::v0::Convert>(unsigned_end, ov::element::i64);
+        }
+        slice->input(2).replace_source_output(end);
+        model->validate_nodes_and_infer_types();
+
+        auto pyramid = ov::npuw::function::PyramidAttention::from(model);
+
+        ASSERT_TRUE(pyramid);
+        ASSERT_EQ(pyramid->_models.size(), 2u);
+        const auto smaller_pattern = ov::npuw::util::find_sdpa_pattern_nodes(pyramid->_models.front());
+        ASSERT_TRUE(smaller_pattern.is_valid());
+        const auto smaller_slice = ov::as_type_ptr<ov::op::v8::Slice>(smaller_pattern.softmax_slice_node);
+        ASSERT_TRUE(smaller_slice);
+        const auto smaller_end =
+            ov::as_type_ptr<ov::op::v0::Constant>(smaller_slice->input_value(2).get_node_shared_ptr());
+        ASSERT_TRUE(smaller_end);
+        EXPECT_EQ(smaller_end->get_element_type(), ov::element::i64);
+        EXPECT_EQ(smaller_end->cast_vector<int64_t>(), std::vector<int64_t>{-1});
+        EXPECT_EQ(smaller_slice->get_output_shape(0).back(), 128u);
+        EXPECT_EQ(slice->input_value(2), end);
     }
 }
 

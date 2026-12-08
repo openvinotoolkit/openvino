@@ -493,6 +493,41 @@ TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsAttentionSinkWithoutSlice) {
         << "SDPADecomposed should reject an attention sink without probability removal";
 }
 
+TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsSinkOnNonLastAxis) {
+    auto model = build_decomposed_sdpa_model(1, false, 2, 2, 16, 64, 64, true);
+    std::shared_ptr<ov::Node> softmax;
+    std::shared_ptr<ov::Node> value_matmul;
+    for (const auto& node : model->get_ops()) {
+        if (node->get_friendly_name() == "softmax.0") {
+            softmax = node;
+        } else if (node->get_friendly_name() == "matmul_sv.0") {
+            value_matmul = node;
+        }
+    }
+    ASSERT_TRUE(softmax);
+    ASSERT_TRUE(value_matmul);
+    auto scores = softmax->get_input_node_shared_ptr(0)->input_value(0);
+    auto old_sink = model->get_parameters().back();
+    auto sink = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 64, 128});
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{scores, sink}, 1);
+    auto head_softmax = std::make_shared<ov::op::v8::Softmax>(concat, 1);
+    auto slice = std::make_shared<ov::op::v8::Slice>(head_softmax,
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}),
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}));
+    value_matmul->input(0).replace_source_output(slice);
+    model->remove_parameter(old_sink);
+    model->add_parameters({sink});
+    softmax.reset();
+    old_sink.reset();
+    model->validate_nodes_and_infer_types();
+
+    auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPADecomposed/attn"}});
+    auto ensemble = ov::npuw::online::buildPartitioning(model, cfg);
+    EXPECT_EQ(count_groups_with_tag(ensemble, "attn"), 0u);
+}
+
 TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsNonCanonicalKeyTranspose) {
     auto model = build_decomposed_sdpa_model(/*num_layers=*/1,
                                              /*with_gqa=*/false,

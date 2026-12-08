@@ -1432,7 +1432,8 @@ bool ov::npuw::util::is_valid_attention_sink_slice(const std::shared_ptr<ov::Nod
 
     const auto concat_axis = normalize_static_axis(sink_concat->get_axis(), sink_concat->get_output_partial_shape(0));
     const auto softmax_axis = normalize_static_axis(softmax->get_axis(), softmax->get_output_partial_shape(0));
-    if (!concat_axis || !softmax_axis || *concat_axis != *softmax_axis) {
+    if (!concat_axis || !softmax_axis || *concat_axis != *softmax_axis ||
+        *concat_axis + 1 != static_cast<std::size_t>(sink_concat->get_output_partial_shape(0).rank().get_length())) {
         return false;
     }
 

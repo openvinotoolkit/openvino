@@ -997,9 +997,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                    hfa_desc->_compiled_final_tile_model->outputs().size());
 
                         OPENVINO_ASSERT(hfa_desc->is_valid(), "HFA configuration must be valid");
-                        if (state.hfa_runtime_ctx) {
-                            state.hfa_runtime_ctx->clear_mask_cache();
-                        }
                         // GENERATE (decoding) is not supported yet: the past-tile math below
                         // assumes past_total_length always divides evenly by past_tile_size --
                         // true for PREFILL chunking, but not for GENERATE, where the actual past
@@ -1044,6 +1041,11 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         auto present_key_tensor = get_hfa_input(sdpa_in.present_key);
                         auto attention_mask_tensor = get_hfa_input(sdpa_in.attention_mask);
                         auto present_value_tensor = get_hfa_input(sdpa_in.present_value);
+                        if (state.hfa_runtime_ctx) {
+                            const bool global_mask =
+                                get_request(ctx).subgraph_has_global_input(ctx.subgraph_idx, sdpa_in.attention_mask);
+                            state.hfa_runtime_ctx->begin_mask_use(attention_mask_tensor, global_mask);
+                        }
                         const uint32_t K_SEQ_DIM = static_cast<uint32_t>(sdpa_info._k_seq_dim);
                         OPENVINO_ASSERT(K_SEQ_DIM < present_key_tensor->get_shape().size(),
                                         "HFA: K sequence dimension is out of range for the present key tensor");

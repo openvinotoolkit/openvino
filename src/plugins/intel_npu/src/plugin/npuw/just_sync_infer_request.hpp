@@ -95,6 +95,7 @@ public:
     int64_t history_size() const;
     bool subgraph_needs_copy(std::size_t idx) const;
     bool attention_no_copy() const;
+    bool subgraph_has_global_input(std::size_t idx, std::size_t input_idx) const;
     const ov::SoPtr<ov::ICompiledModel>& compiled_submodel(size_t idx) const;
     const ov::npuw::v1::subgraphs::CompiledPipeline& subgraph_pipeline(size_t idx) const;
     std::size_t subgraph_param_base(size_t idx) const;

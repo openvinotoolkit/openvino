@@ -770,6 +770,22 @@ TEST(SdpaPatternNodesTest, AttentionSinkSliceMustUseSoftmaxAxis) {
     EXPECT_FALSE(pattern.is_valid());
 }
 
+TEST(SdpaPatternNodesTest, AttentionSinkRejectsMatchingNonLastAxes) {
+    using namespace ov;
+
+    auto scores = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 2, 64, 128});
+    auto sink = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 64, 128});
+    auto concat = std::make_shared<op::v0::Concat>(OutputVector{scores, sink}, 1);
+    auto softmax = std::make_shared<op::v8::Softmax>(concat, 1);
+    auto slice = std::make_shared<op::v8::Slice>(softmax,
+                                                 op::v0::Constant::create(element::i64, Shape{1}, {0}),
+                                                 op::v0::Constant::create(element::i64, Shape{1}, {2}),
+                                                 op::v0::Constant::create(element::i64, Shape{1}, {1}),
+                                                 op::v0::Constant::create(element::i64, Shape{1}, {1}));
+
+    EXPECT_FALSE(ov::npuw::util::is_valid_attention_sink_slice(concat, softmax, slice));
+}
+
 TEST(SdpaPatternNodesTest, AttentionSinkSliceMustPreserveAllScoreElements) {
     const auto model = build_sdpa_model_with_attention_sink(/*slice_begin=*/0, /*slice_end=*/8);
 

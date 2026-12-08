@@ -10,6 +10,7 @@
 #include "host_flash_attention.hpp"
 
 #include <algorithm>
+#include <limits>
 
 #include "intel_npu/ops/flash_attention_tile.hpp"
 #include "logging.hpp"
@@ -203,7 +204,8 @@ static FlashAttentionResults execute_fused_flash_attention(const HFATileF32Nodes
                                                            const std::shared_ptr<ov::Node>& v_input,
                                                            bool is_last_tile = false,
                                                            bool is_first_tile = false,
-                                                           bool v_transposed = true) {
+                                                           bool v_transposed = true,
+                                                           bool protect_fully_masked = false) {
     ov::intel_npu::op::FlashAttentionTile::Config config;
     config.is_head = is_first_tile;
     config.is_tail = is_last_tile;
@@ -268,6 +270,20 @@ static FlashAttentionResults execute_fused_flash_attention(const HFATileF32Nodes
     results.acc = flash_attn_tile->output(0);
     results.maxx = flash_attn_tile->output(1);
     results.d = flash_attn_tile->output(2);
+    if (protect_fully_masked && use_mask) {
+        const auto negative_inf =
+            ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {-std::numeric_limits<float>::infinity()});
+        const auto masked = std::make_shared<ov::op::v1::Equal>(f32_nodes.mask_tile_f32, negative_inf);
+        const auto fully_masked = std::make_shared<ov::op::v1::ReduceLogicalAnd>(masked, squeeze, true);
+        const auto fully_masked_state = std::make_shared<ov::op::v0::Squeeze>(fully_masked, squeeze);
+        ov::Output<ov::Node> previous_acc = f32_nodes.past_acc_f32;
+        if (is_last_tile) {
+            previous_acc = std::make_shared<ov::op::v1::Divide>(previous_acc, f32_nodes.past_d_f32);
+        }
+        results.acc = std::make_shared<ov::op::v1::Select>(fully_masked, previous_acc, results.acc);
+        results.maxx = std::make_shared<ov::op::v1::Select>(fully_masked_state, past_max_squeezed, results.maxx);
+        results.d = std::make_shared<ov::op::v1::Select>(fully_masked_state, past_sum_squeezed, results.d);
+    }
     return results;
 }
 
@@ -644,7 +660,8 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                                         bool fused_flash_attention = false,
                                                         bool enable_mask_skipping = false,
                                                         bool v_transposed = true,
-                                                        const ov::element::Type& output_dtype = ov::element::f16) {
+                                                        const ov::element::Type& output_dtype = ov::element::f16,
+                                                        bool protect_fully_masked = false) {
     LOG_DEBUG("Creating HFA " << (is_final_tile ? "FINAL " : "") << "tile model with tile_size=" << tile_size
                               << ", kv_num_heads=" << kv_num_heads << ", state_dtype=" << state_dtype
                               << ", kv_tile_dtype=" << kv_tile_dtype << ", mask_dtype=" << mask_dtype
@@ -717,7 +734,8 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                                 f32_nodes.v_tile_f32,
                                                 is_final_tile,
                                                 false,  // is_first_tile
-                                                v_transposed);
+                                                v_transposed,
+                                                protect_fully_masked);
     } else {
         // Broadcast K and V tiles from kv_num_heads to num_heads
         auto [k_broadcast, v_broadcast] = broadcast_kv_tiles(f32_nodes.k_tile_f32,
@@ -1045,6 +1063,7 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     }
 
     bool sink_round_to_f16 = false;
+    bool sink_requires_f32_state = false;
     if (pattern_nodes.attention_sink_node) {
         auto sink_source = pattern_nodes.attention_sink_node;
         while (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(sink_source)) {
@@ -1062,6 +1081,7 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
             LOG_WARN("HFA attention sink must originate from an f16 or f32 Parameter");
             return std::nullopt;
         }
+        sink_requires_f32_state = sink_param->get_element_type() == ov::element::f32 && !sink_round_to_f16;
         const auto sink_concat = pattern_nodes.softmax_node->get_input_node_shared_ptr(0);
         const auto sink = sink_concat->get_input_node_shared_ptr(1);
         if (const auto broadcast = ov::as_type_ptr<ov::op::v1::Broadcast>(sink)) {
@@ -1104,6 +1124,11 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     // manager allocates tensors at the underlying storage dtype (f16).
     auto first_kv_node = skip_convert_nodes(k_concat->get_input_node_shared_ptr(0));
     const ov::element::Type block_kv_dtype = first_kv_node->get_output_element_type(0);
+    if (sink_requires_f32_state && fused_flash_attention) {
+        LOG_WARN("Fused HFA cannot preserve an f32 attention sink in f16 state tensors");
+        return std::nullopt;
+    }
+    const ov::element::Type state_dtype = sink_requires_f32_state ? ov::element::f32 : block_kv_dtype;
 
     // present_kv_dtype: dtype of the freshly-computed present-KV tensors that the
     // upstream NPU subgraph passes at runtime (typically f32).
@@ -1202,14 +1227,10 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     // V tensors are pre-transposed (stored as [B,H,head_dim,seq]) only when OptimizeValueTensors
     // succeeded, which is reflected by the V-concat axis being 3 instead of the default 2.
     const bool v_transposed = (v_seq_dim == 3);
-    // Regular tile: state and KV-tile both use block_kv_dtype (f16).
-    //   past_acc/max/d: f16   k_tile/v_tile: f16  (from KV blocks)
-    // Final tile: state still uses block_kv_dtype (f16) for zero-copy with regular
-    //   tile outputs; KV-tile uses present_kv_dtype (f32) matching the upstream graph.
-    //   past_acc/max/d: f16   k_tile/v_tile: f32  (present-KV from upstream)
-    LOG_INFO("Creating HFA tile models: past_tile_size="
-             << past_tile_size << ", final_tile_size=" << final_tile_size << ", v_transposed=" << v_transposed
-             << ", block_kv=" << block_kv_dtype << ", present_kv=" << present_kv_dtype << ", q=" << q_dtype);
+    LOG_INFO("Creating HFA tile models: past_tile_size=" << past_tile_size << ", final_tile_size=" << final_tile_size
+                                                         << ", v_transposed=" << v_transposed
+                                                         << ", state=" << state_dtype << ", block_kv=" << block_kv_dtype
+                                                         << ", present_kv=" << present_kv_dtype << ", q=" << q_dtype);
 
     // Per-SDPA mask-skipping decision
     // DetectAttentionMask (run earlier on the original SDPA node) may have annotated
@@ -1255,7 +1276,7 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
         }
     }
     auto tile_model = create_hfa_tile_model(q_shape_static,
-                                            block_kv_dtype,  // state_dtype
+                                            state_dtype,
                                             block_kv_dtype,  // kv_tile_dtype (past blocks)
                                             q_dtype,
                                             mask_dtype,
@@ -1264,7 +1285,9 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                             false,
                                             fused_flash_attention,
                                             local_enable_mask_skipping,
-                                            v_transposed);
+                                            v_transposed,
+                                            ov::element::f16,
+                                            pattern_nodes.attention_sink_node != nullptr);
     if (!tile_model) {
         LOG_WARN("Failed to create HFA tile model");
         return std::nullopt;
@@ -1273,7 +1296,7 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     std::shared_ptr<ov::Model> masked_tile_model;
     if (fused_flash_attention && local_enable_mask_skipping) {
         masked_tile_model = create_hfa_tile_model(q_shape_static,
-                                                  block_kv_dtype,
+                                                  state_dtype,
                                                   block_kv_dtype,
                                                   q_dtype,
                                                   mask_dtype,
@@ -1282,11 +1305,13 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                                   false,
                                                   fused_flash_attention,
                                                   false,
-                                                  v_transposed);
+                                                  v_transposed,
+                                                  ov::element::f16,
+                                                  pattern_nodes.attention_sink_node != nullptr);
     }
 
     auto final_tile_model = create_hfa_tile_model(q_shape_static,
-                                                  block_kv_dtype,    // state_dtype (consistent with regular tile)
+                                                  state_dtype,
                                                   present_kv_dtype,  // kv_tile_dtype (present-KV, f32)
                                                   q_dtype,
                                                   mask_dtype,
@@ -1296,7 +1321,8 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                                   fused_flash_attention,
                                                   local_enable_mask_skipping,
                                                   v_transposed,
-                                                  output_dtype);
+                                                  output_dtype,
+                                                  pattern_nodes.attention_sink_node != nullptr);
     if (!final_tile_model) {
         LOG_WARN("Failed to create HFA final tile model");
         return std::nullopt;
@@ -1632,6 +1658,7 @@ Selector::Ptr HistorySize::find(std::size_t original_query_length, const ov::ISy
 
 void HFARuntimeContext::reset() {
     m_mask_tile_cache.clear();
+    m_stable_mask_source = {};
     m_mask_tile_buffers.clear();
     m_final_mask_tile_buffer = {};
     m_masked_mask_tile_buffer = {};
@@ -1650,6 +1677,13 @@ ov::SoPtr<ov::ITensor> HFARuntimeContext::find_cached_mask_tile(const ov::SoPtr<
     return {};
 }
 
+void HFARuntimeContext::begin_mask_use(const ov::SoPtr<ov::ITensor>& mask_tensor, bool stable) {
+    if (!stable || m_stable_mask_source._ptr != mask_tensor._ptr) {
+        clear_mask_cache();
+    }
+    m_stable_mask_source = stable ? mask_tensor : ov::SoPtr<ov::ITensor>{};
+}
+
 ov::SoPtr<ov::ITensor> HFARuntimeContext::get_mask_tile_buffer(size_t index) const {
     if (index >= m_mask_tile_buffers.size()) {
         throw std::out_of_range("HFA: mask tile buffer index " + std::to_string(index) + " out of range [0, " +
@@ -1663,11 +1697,19 @@ void HFARuntimeContext::cache_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tenso
                                         int64_t tile_length,
                                         const ov::SoPtr<ov::ITensor>& cached_tile) {
     HFATileMaskKey cache_key{mask_tensor, mask_offset, tile_length};
+    for (auto it = m_mask_tile_cache.begin(); it != m_mask_tile_cache.end();) {
+        if (it->second._ptr == cached_tile._ptr) {
+            it = m_mask_tile_cache.erase(it);
+        } else {
+            ++it;
+        }
+    }
     m_mask_tile_cache[cache_key] = cached_tile;
 }
 
 void HFARuntimeContext::clear_mask_cache() {
     m_mask_tile_cache.clear();
+    m_stable_mask_source = {};
 }
 
 void HFARuntimeContext::initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,
@@ -1711,6 +1753,26 @@ void HFARuntimeContext::initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,
         ov::npuw::util::broadcast_tensor(ov::get_tensor_impl(rounded), max);
     } else {
         ov::npuw::util::broadcast_tensor(attention_sink, max);
+    }
+
+    if (type == ov::element::f16) {
+        auto* max_values = max->data<ov::float16>();
+        auto* sum_values = sum->data<ov::float16>();
+        for (size_t index = 0; index < max->get_size(); ++index) {
+            if (static_cast<float>(max_values[index]) == -std::numeric_limits<float>::infinity()) {
+                max_values[index] = std::numeric_limits<ov::float16>::lowest();
+                sum_values[index] = ov::float16(0.0f);
+            }
+        }
+    } else {
+        auto* max_values = max->data<float>();
+        auto* sum_values = sum->data<float>();
+        for (size_t index = 0; index < max->get_size(); ++index) {
+            if (max_values[index] == -std::numeric_limits<float>::infinity()) {
+                max_values[index] = std::numeric_limits<float>::lowest();
+                sum_values[index] = 0.0f;
+            }
+        }
     }
 }
 

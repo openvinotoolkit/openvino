@@ -319,6 +319,7 @@ struct HFARuntimeContext {
 
     /// Cached mask tiles: (tensor, offset, length) -> tile
     std::map<HFATileMaskKey, ov::SoPtr<ov::ITensor>> m_mask_tile_cache;
+    ov::SoPtr<ov::ITensor> m_stable_mask_source;
 
     /// Pre-allocated buffers for mask extraction on cache miss (REGULAR tiles)
     std::vector<ov::SoPtr<ov::ITensor>> m_mask_tile_buffers;
@@ -408,6 +409,8 @@ struct HFARuntimeContext {
     ov::SoPtr<ov::ITensor> find_cached_mask_tile(const ov::SoPtr<ov::ITensor>& mask_tensor,
                                                  int64_t mask_offset,
                                                  int64_t tile_length) const;
+
+    void begin_mask_use(const ov::SoPtr<ov::ITensor>& mask_tensor, bool stable);
 
     /// Get temporary buffer for mask extraction (throws if out of bounds)
     ov::SoPtr<ov::ITensor> get_mask_tile_buffer(size_t index) const;
