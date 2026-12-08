@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <inttypes.h>
-
 #include "hsm_format/isection.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 

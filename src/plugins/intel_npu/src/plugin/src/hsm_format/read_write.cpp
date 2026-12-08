@@ -105,7 +105,7 @@ void parse_section(
     logger.trace("Parsing the optional section %s", debug_name.data());
     if (!section_readers.contains(section_type)) {
         logger.debug("No section reader found for optional section %s", debug_name.data());
-        logger.warning(OPTIONAL_SECTION_PARSING_FAILED_MESSAGE.data(), debug_name.data());
+        logger.debug(OPTIONAL_SECTION_PARSING_FAILED_MESSAGE.data(), debug_name.data());
         return;
     }
 
@@ -116,7 +116,7 @@ void parse_section(
     if (parsed_section.has_value()) {
         registry.register_section(parsed_section.value(), section_id);
     } else {
-        logger.warning(OPTIONAL_SECTION_PARSING_FAILED_MESSAGE.data(), debug_name.data());
+        logger.debug(OPTIONAL_SECTION_PARSING_FAILED_MESSAGE.data(), debug_name.data());
     }
 }
 

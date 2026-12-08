@@ -4,6 +4,8 @@
 
 #include "hsm_format/batch_size_section.hpp"
 
+#include <inttypes.h>
+
 namespace intel_npu {
 
 BatchSizeSection::BatchSizeSection(const int64_t batch_size)
@@ -43,7 +45,7 @@ std::optional<std::shared_ptr<ISection>> BatchSizeSection::decode(const ov::runt
     // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
     // to be equal
     if (section.size() < sizeof(batch_size)) {
-        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %lu",
+        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %zu",
                        section.size(),
                        sizeof(batch_size));
         return std::nullopt;

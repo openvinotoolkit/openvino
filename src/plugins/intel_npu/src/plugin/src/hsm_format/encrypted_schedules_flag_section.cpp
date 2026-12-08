@@ -4,6 +4,8 @@
 
 #include "hsm_format/encrypted_schedules_flag_section.hpp"
 
+#include <inttypes.h>
+
 namespace {
 
 constexpr uint8_t FLAG_TRUE_VALUE = 1;
@@ -56,7 +58,7 @@ std::optional<std::shared_ptr<ISection>> EncryptedSchedulesFlagSection::decode(
     // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
     // to be equal
     if (section.size() < sizeof(flag)) {
-        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %lu",
+        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %zu",
                        section.size(),
                        sizeof(flag));
         return std::nullopt;

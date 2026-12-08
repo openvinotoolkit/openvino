@@ -305,7 +305,7 @@ std::vector<uint64_t> WeightlessGraph::export_init_blobs(const ov::runtime::hsm:
             }
             hashAllInits = hashAllInits.value() + hash.value();
         }
-        _wgLogger.info("Init part %ld blob size with padding: %zu", initIndex, sizeWithPadding);
+        _wgLogger.info("Init part %zu blob size with padding: %zu", initIndex, sizeWithPadding);
     }
 
     if (hashAllInits.has_value()) {

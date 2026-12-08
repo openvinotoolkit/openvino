@@ -225,7 +225,7 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
     // Go back and write the sizes of the init schedules
     for (const uint64_t init_size : init_sizes) {
         sink({reinterpret_cast<const std::byte*>(&init_size), sizeof(init_size)});
-        m_logger.debug("Init size %lu written", init_size);
+        m_logger.debug("Init size %" PRIu64 " written", init_size);
     }
 
     sink({reinterpret_cast<const std::byte*>(&number_of_inits), sizeof(number_of_inits)});

@@ -4,9 +4,11 @@
 
 #include "hsm_format/compiler_version_section.hpp"
 
+#include <inttypes.h>
+
 namespace intel_npu {
 
-CompilerVersionSection::CompilerVersionSection(const int32_t version)
+CompilerVersionSection::CompilerVersionSection(const uint32_t version)
     : ISection(SectionTypeCode::COMPILER_VERSION, {}, true),
       m_compiler_version(version),
       m_logger("CompilerVersionSection", Logger::global().level()) {
@@ -14,12 +16,12 @@ CompilerVersionSection::CompilerVersionSection(const int32_t version)
 }
 
 ov::util::MemoryView CompilerVersionSection::encode() const {
-    m_logger.debug("Encoding compiler version %" PRId32, m_compiler_version);
+    m_logger.debug("Encoding compiler version %" PRIu32, m_compiler_version);
 
     return ov::util::as_memory_view(m_compiler_version);
 }
 
-int32_t CompilerVersionSection::get_compiler_version() const {
+uint32_t CompilerVersionSection::get_compiler_version() const {
     return m_compiler_version;
 }
 
@@ -28,7 +30,7 @@ std::optional<std::shared_ptr<ISection>> CompilerVersionSection::decode(const ov
     OPENVINO_ASSERT(section.tag().id() == static_cast<uint32_t>(SectionTypeCode::COMPILER_VERSION),
                     "Logic error: the decoder received a section of the wrong type");
 
-    int32_t compiler_version;
+    uint32_t compiler_version;
     if (section.tag().is_pointer()) {
         logger.warning("Malformed section tag: the received tag has pointer type instead of inline");
         return std::nullopt;
@@ -36,7 +38,7 @@ std::optional<std::shared_ptr<ISection>> CompilerVersionSection::decode(const ov
     // Inline sections are expected to have a fixed size of 24 bytes. For this reason, we are not checking the two sides
     // to be equal
     if (section.size() < sizeof(compiler_version)) {
-        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %lu",
+        logger.warning("Malformed payload: received a payload of size %zu. Expected size: %zu",
                        section.size(),
                        sizeof(compiler_version));
         return std::nullopt;
@@ -45,7 +47,7 @@ std::optional<std::shared_ptr<ISection>> CompilerVersionSection::decode(const ov
     if (!section.read(0, sizeof(compiler_version), &compiler_version)) {
         return std::nullopt;
     }
-    logger.debug("Read compiler version %" PRId32, compiler_version);
+    logger.debug("Read compiler version %" PRIu32, compiler_version);
 
     return std::make_shared<CompilerVersionSection>(compiler_version);
 };

@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <inttypes.h>
-
 #include "hsm_format/isection.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 
@@ -16,9 +14,9 @@ public:
     /**
      * @note The "inline" flag is set to "true", since the serialized payload is shorter than the 24 bytes threshold.
      */
-    explicit CompilerVersionSection(const int32_t version);
+    explicit CompilerVersionSection(const uint32_t version);
 
-    int32_t get_compiler_version() const;
+    uint32_t get_compiler_version() const;
 
     /**
      * @returns A view towards the raw compiler version value. This is the payload intended to be written in the blob,
@@ -32,7 +30,7 @@ public:
     static std::optional<std::shared_ptr<ISection>> decode(const ov::runtime::hsm::Section& section);
 
 private:
-    int32_t m_compiler_version;
+    uint32_t m_compiler_version;
 
     Logger m_logger;
 };
