@@ -80,9 +80,10 @@ public:
     const std::vector<std::string>& entry_points() const { return _entry_points; }
 
     // Alignment, by parameter index, that each __local pointer parameter of entry point `kernel_name` needs: the
-    // N of the '.align N' NVVM declares, which patch_ptx_local keeps as a comment. Entries for other parameters are
-    // 0, and the vector is empty for an entry point the PTX does not have. A __local argument is passed as its offset
-    // into the dynamic shared memory, to which the entry point adds the start of that memory (see
+    // N of the '.align N' NVVM declares, which patch_ptx_local keeps as a comment. The vector has one entry per
+    // parameter the entry point declares (none for an empty parameter list), 0 for the parameters that are not
+    // __local pointers, and is empty for an entry point the PTX does not have. A __local argument is passed as its
+    // offset into the dynamic shared memory, to which the entry point adds the start of that memory (see
     // add_dynamic_shared_base in sycl_ptx_kernel.cpp), so the offset only has to be a multiple of this alignment.
     const std::vector<uint32_t>& local_param_alignments(const std::string& kernel_name) const;
 
@@ -135,6 +136,9 @@ struct ptx_kernel_state {
     // ptx_program::local_param_alignments and ptx_program::reads_work_dim for this entry point, looked up once rather
     // than at every launch.
     const std::vector<uint32_t> local_alignments;
+    // The number of parameters the entry point declares (local_alignments has one entry per parameter): cuLaunchKernel
+    // reads that many argument pointers, so launch() refuses a different number of arguments.
+    const size_t param_count;
     const bool reads_work_dim;
 
 private:

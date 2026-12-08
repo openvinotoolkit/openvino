@@ -326,8 +326,9 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
         ptx_entry entry;
         entry.name = (*it)[1].str();
         const std::string params = (*it)[2].str();
+        // An empty list ('.entry name()', possibly with white space) is no parameter, not one empty one.
         size_t start = 0;
-        while (true) {
+        while (params.find_first_not_of(" \t\r\n") != std::string::npos) {
             const size_t comma = params.find(',', start);
             entry.params.push_back(params.substr(start, comma == std::string::npos ? std::string::npos : comma - start));
             if (comma == std::string::npos) {
@@ -533,6 +534,7 @@ ptx_kernel_state::ptx_kernel_state(std::shared_ptr<ptx_program> program, std::st
     : program(std::move(program))
     , kernel_name(std::move(kernel_name))
     , local_alignments(this->program->local_param_alignments(this->kernel_name))
+    , param_count(local_alignments.size())
     , reads_work_dim(this->program->reads_work_dim(this->kernel_name)) {}
 
 std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layout_idx, unsigned int block_threads) {
@@ -794,6 +796,12 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
                        "-dimensional NDRange: it calls get_work_dim(), which reports 3 on NVIDIA");
     }
     auto args = stored_args();
+    // cuLaunchKernel reads one argument pointer per parameter of the entry point, so fewer arguments would make it read
+    // past the array build_kernel_params() fills. As clEnqueueNDRangeKernel does for unset arguments and clSetKernelArg
+    // for an index past the last parameter, refuse any other number of arguments.
+    OPENVINO_ASSERT(args.size() == _state->param_count,
+                    "[GPU] Kernel '", _state->kernel_name, "' has ", _state->param_count,
+                    " parameters in its PTX, but ", args.size(), " arguments were set");
     const cuda_dispatch dispatch =
         choose_cuda_dispatch(args_desc.workGroups.global, args_desc.workGroups.local, _state->kernel_name);
 
