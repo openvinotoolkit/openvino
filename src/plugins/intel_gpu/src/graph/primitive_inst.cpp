@@ -3541,6 +3541,10 @@ cldnn::network::ptr primitive_inst::get_unfused_subgraph() {
                                         ov::intel_gpu::allow_new_shape_infer(true),
                                         ov::enable_profiling(get_network().get_config().get_enable_profiling()),
                                         ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn())};
+        // set_property() doesn't mark the option as set by user, so finalize() would re-enable oneDNN for iGPU/dGPU with immad support
+        // even if it was disabled for the parent network (e.g. due to an external out-of-order queue). The subgraph shares the stream
+        // of the parent network, hence it must not use oneDNN impls if the parent doesn't.
+        subgraph_config.set_user_property({ov::intel_gpu::use_onednn(get_network().get_config().get_use_onednn())});
         auto prog = program::build_program(get_network().get_engine(),
                                            t,
                                            subgraph_config,

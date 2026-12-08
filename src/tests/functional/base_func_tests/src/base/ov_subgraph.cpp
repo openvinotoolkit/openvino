@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <fstream>
+#include <iostream>
 #include <thread>
 
 #ifdef _WIN32
@@ -452,7 +453,48 @@ std::vector<ov::Tensor> SubgraphBaseTest::get_plugin_outputs() {
     infer();
     auto outputs = std::vector<ov::Tensor>{};
     for (const auto& output : function->outputs()) {
-        outputs.push_back(inferRequest.get_tensor(output));
+        try {
+            outputs.push_back(inferRequest.get_tensor(output));
+        } catch (const std::exception&) {
+            // Diagnostics for "Cannot find input tensors for port" failures: dump ports of the original
+            // model and of the compiled model to see which attribute (index/node/names) does not match.
+            auto dump_port = [](const char* tag, const ov::Output<const ov::Node>& port) {
+                std::cout << "[ PORT DUMP   ] " << tag << ": node=" << port.get_node() << " type=" << port.get_node()->get_type_info().name
+                          << " friendly_name=" << port.get_node()->get_friendly_name() << " index=" << port.get_index()
+                          << " type=" << port.get_element_type() << " shape=" << port.get_partial_shape() << " names={";
+                for (const auto& n : port.get_names()) {
+                    std::cout << n << ";";
+                }
+                std::cout << "} node_inputs=" << port.get_node()->get_input_size() << " node_outputs=" << port.get_node()->get_output_size()
+                          << std::endl;
+            };
+            std::cout << "[ PORT DUMP   ] get_tensor failed for a model output. Test: "
+                      << ::testing::UnitTest::GetInstance()->current_test_info()->name() << std::endl;
+            dump_port("requested (original model)", output);
+            for (const auto& o : function->outputs()) {
+                dump_port("original model output", o);
+            }
+            if (compiledModel) {
+                for (const auto& o : compiledModel.outputs()) {
+                    dump_port("compiled model output", o);
+                }
+                try {
+                    for (const auto& o : inferRequest.get_compiled_model().outputs()) {
+                        dump_port("infer request output", o);
+                    }
+                    std::cout << "[ PORT DUMP   ] EXECUTION_DEVICES="
+                              << compiledModel.get_property(ov::execution_devices).front() << std::endl;
+                } catch (const std::exception& e) {
+                    std::cout << "[ PORT DUMP   ] extra properties failed: " << e.what() << std::endl;
+                }
+            }
+            std::cout << "[ PORT DUMP   ] original model results:" << std::endl;
+            for (const auto& r : function->get_results()) {
+                std::cout << "[ PORT DUMP   ]   " << r->get_friendly_name() << " <- " << r->input_value(0).get_node()->get_friendly_name()
+                          << " (" << r->input_value(0).get_node()->get_type_name() << ")" << std::endl;
+            }
+            throw;
+        }
     }
     if (is_report_stages) {
         auto end_time = std::chrono::system_clock::now();
