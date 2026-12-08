@@ -9,6 +9,7 @@
 #include <clocale>
 #include <fstream>
 #include <iterator>
+#include <locale>
 #include <sstream>
 #include <string>
 
@@ -29,33 +30,45 @@
 namespace ov::test {
 namespace {
 
+class DecimalComma : public std::numpunct<char> {
+    char do_decimal_point() const override {
+        return ',';
+    }
+};
+
 class NumericLocaleGuard {
 public:
-    NumericLocaleGuard() : m_previous(std::setlocale(LC_NUMERIC, nullptr)) {}
+    NumericLocaleGuard()
+        : m_previous_c{std::setlocale(LC_NUMERIC, nullptr)},
+          m_previous_cpp{std::locale::global(std::locale{std::locale::classic(), new DecimalComma})} {}
 
     ~NumericLocaleGuard() {
-        std::setlocale(LC_NUMERIC, m_previous.c_str());
+        std::locale::global(m_previous_cpp);
+        std::setlocale(LC_NUMERIC, m_previous_c.c_str());
     }
 
     NumericLocaleGuard(const NumericLocaleGuard&) = delete;
     NumericLocaleGuard& operator=(const NumericLocaleGuard&) = delete;
 
 private:
-    std::string m_previous;
+    std::string m_previous_c;
+    std::locale m_previous_cpp;
 };
 
 TEST(SerializeNumericLocaleTest, writes_decimal_point_for_double_attributes) {
     const NumericLocaleGuard restore_locale;
-    bool has_decimal_comma = false;
+    std::ostringstream locale_probe;
+    locale_probe << 0.125;
+    ASSERT_EQ(locale_probe.str(), "0,125");
+
+    // The original pugixml overload uses the C locale. When one is installed,
+    // cover that path as well, but always exercise serialization.
     for (const auto* name : {"de_DE.UTF-8", "German_Germany.1252"}) {
         if (std::setlocale(LC_NUMERIC, name) && std::string(std::localeconv()->decimal_point) == ",") {
-            has_decimal_comma = true;
             break;
         }
     }
-    if (!has_decimal_comma) {
-        GTEST_SKIP() << "No decimal-comma numeric locale is available";
-    }
+    const std::string decimal_point_before = std::localeconv()->decimal_point;
 
     const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 4});
     const auto axes = op::v0::Constant::create(element::i64, Shape{1}, {1});
@@ -67,7 +80,8 @@ TEST(SerializeNumericLocaleTest, writes_decimal_point_for_double_attributes) {
 
     const auto ir = xml.str();
     EXPECT_NE(ir.find("eps=\"0.125\""), std::string::npos) << ir;
-    EXPECT_STREQ(std::localeconv()->decimal_point, ",");
+    EXPECT_EQ(std::localeconv()->decimal_point, decimal_point_before);
+    EXPECT_EQ(std::use_facet<std::numpunct<char>>(std::locale{}).decimal_point(), ',');
 }
 
 }  // namespace
