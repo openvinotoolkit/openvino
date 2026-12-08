@@ -6,8 +6,10 @@
 # not generated text. The mmproj tests also build the llama.cpp reference encoder with
 # cmake and ninja, using the system C++ compiler and git.
 numpy==1.26.4; python_version < "3.12"
-numpy==2.2.1; python_version >= "3.12"
-pytest==7.0.1
+numpy==2.2.1; python_version >= "3.12" and python_version < "3.14"
+numpy==2.3.5; python_version >= "3.14"
+pytest==7.0.1; python_version < "3.14"
+pytest==8.2.0; python_version >= "3.14"
 pytest-html==4.2.0
 huggingface-hub==0.25.2
 cmake==3.31.6

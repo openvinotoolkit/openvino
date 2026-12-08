@@ -495,7 +495,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_26
-    needs: [Smart_CI, Docker, Build]
+    needs: [Smart_CI, Docker, Build, Samples, Conformance, iGPU]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
