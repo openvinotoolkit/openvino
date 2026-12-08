@@ -77,11 +77,15 @@ struct ParamConfig {
     ov::element::Type step_data_type = ov::element::i64;
     ov::element::Type axes_data_type = ov::element::i64;
     size_t input_rank = 4;
+    // Whether the device can run the opt kernel, which is compiled with a required sub-group size of SIMD_SIZE. The ref
+    // kernel uses no sub-groups, so it serves devices without them (NVIDIA) as it serves a step other than 1.
+    bool opt_kernel_supported = false;
 };
 
 ParamConfig getParamConfig(const program_node& node, const RuntimeParams& params) {
     ParamConfig config;
     config.input_rank = params.get_input_layout(kData).get_partial_shape().size();
+    config.opt_kernel_supported = supports_sub_group_size(node, SIMD_SIZE);
     const auto& deps = node.get_dependencies();
     const auto& strm = node.get_program().get_stream();
 
@@ -335,8 +339,8 @@ public:
 
 private:
     bool canCompileOpt() const {
-        // Opt kernel requires all steps to be compile-time 1
-        if (m_config.compile_time_step.empty()) {
+        // Opt kernel requires a device that runs its sub-group size, and all steps to be compile-time 1
+        if (!m_config.opt_kernel_supported || m_config.compile_time_step.empty()) {
             return false;
         }
         return std::all_of(m_config.compile_time_step.begin(), m_config.compile_time_step.end(), [](auto s) {
