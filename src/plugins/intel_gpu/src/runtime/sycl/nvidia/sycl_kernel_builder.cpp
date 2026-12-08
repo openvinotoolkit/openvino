@@ -78,9 +78,10 @@ void patch_ptx_envreg(std::string& ptx) {
 // their names (copy_with_offset included). The global work offset is not a separate entry point but read from
 // %envreg0-5, which patch_ptx_envreg() replaces with 0. Cached binaries are this same PTX, so the same holds when they
 // are loaded. The kernels share one ptx_program, so the PTX is parsed once and JIT-compiled into a module once for the
-// whole batch.
-void create_ptx_kernels(std::string ptx, std::vector<kernel::ptr>& out) {
-    const auto program = std::make_shared<ptx_program>(std::move(ptx));
+// whole batch, into the primary context of `device`, the context the SYCL CUDA backend runs the device's queues in.
+void create_ptx_kernels(std::string ptx, const ::sycl::device& device, std::vector<kernel::ptr>& out) {
+    const auto cu_device = ::sycl::get_native<::sycl::backend::ext_oneapi_cuda>(device);
+    const auto program = std::make_shared<ptx_program>(std::move(ptx), static_cast<int>(cu_device));
     if (program->entry_points().empty()) {
         OPENVINO_THROW("[GPU] No entry points found in PTX");
     }
@@ -113,7 +114,7 @@ void sycl_kernel_builder::build_kernels(
 
     if (src_format == KernelFormat::NATIVE_BIN) {
         // A cached binary is PTX this function has already patched.
-        create_ptx_kernels(std::string(static_cast<const char*>(src), src_bytes), out);
+        create_ptx_kernels(std::string(static_cast<const char*>(src), src_bytes), _device.get_device(), out);
         return;
     }
 
@@ -130,7 +131,7 @@ void sycl_kernel_builder::build_kernels(
     std::string ptx_str(binary.begin(), binary.end());
     patch_ptx_envreg(ptx_str);
     patch_ptx_local(ptx_str);
-    create_ptx_kernels(std::move(ptx_str), out);
+    create_ptx_kernels(std::move(ptx_str), _device.get_device(), out);
 }
 
 }  // namespace nvidia

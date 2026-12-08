@@ -62,10 +62,19 @@ public:
     // each layout a kernel is launched through needs its own rewritten module.
     static constexpr size_t layout_count = 3;
 
-    explicit ptx_program(std::string ptx);
+    // `ptx` is loaded for the CUDA device `cu_device` (a CUdevice, the native handle of the SYCL device), into its
+    // primary context, which this object retains.
+    ptx_program(std::string ptx, int cu_device);
+    ~ptx_program();
+    ptx_program(const ptx_program&) = delete;
+    ptx_program& operator=(const ptx_program&) = delete;
 
     // The PTX as compiled and patched by the kernel builder, which is what the kernel cache stores.
     const std::string& source() const { return _ptx; }
+
+    // The context the modules are loaded into: the device's primary context, which the SYCL CUDA backend runs the
+    // device's queues in. The caller of module() and capped_module() makes it current.
+    CUctx_st* context() const { return _cu_context; }
 
     // The entry points of the PTX, in the order they appear: every kernel of the program.
     const std::vector<std::string>& entry_points() const { return _entry_points; }
@@ -80,17 +89,19 @@ public:
     // Whether entry point `kernel_name` calls get_work_dim(), which reports 3 (see sycl_ptx_kernel.cpp).
     bool reads_work_dim(const std::string& kernel_name) const;
 
-    // Module for the given grid layout, loaded on first use (inside host_task). requested_by names the kernel that
-    // asked for it in error messages.
+    // Module for the given grid layout, loaded on first use (by the launch that first needs it, with context()
+    // current). requested_by names the kernel that asked for it in error messages.
     std::shared_ptr<cuda_module> module(size_t layout_idx, const std::string& requested_by);
 
-    // The same module compiled with CU_JIT_THREADS_PER_BLOCK = block_threads (inside host_task).
+    // The same module compiled with CU_JIT_THREADS_PER_BLOCK = block_threads (with context() current).
     std::shared_ptr<cuda_module> capped_module(size_t layout_idx,
                                                unsigned int block_threads,
                                                const std::string& requested_by);
 
 private:
     const std::string _ptx;
+    const int _cu_device;
+    CUctx_st* _cu_context{nullptr};
     // _ptx with the start of the dynamic shared memory added to every __local parameter (add_dynamic_shared_base):
     // the text the modules are loaded from. The cache keeps _ptx, so the rewrite is never applied twice.
     std::string _load_ptx;
@@ -108,12 +119,13 @@ private:
     std::map<std::pair<size_t, unsigned int>, std::shared_ptr<cuda_module>> _capped_modules;
 };
 
-// One entry point of a ptx_program and the functions looked up for it. The host_task of a launch can run after the
-// caller has released the kernel, so the task holds this state rather than the kernel.
+// One entry point of a ptx_program and the functions looked up for it. The native command of a launch can run after
+// the caller has released the kernel, so the command holds this state rather than the kernel.
 struct ptx_kernel_state {
     ptx_kernel_state(std::shared_ptr<ptx_program> program, std::string kernel_name);
 
-    // Function to launch a block of `block_threads` work-items through the given grid layout (inside host_task).
+    // Function to launch a block of `block_threads` work-items through the given grid layout, looked up (and its
+    // module loaded) on first use by launch(), on the submitting thread, so that a failure reaches the caller.
     // The JIT sizes registers without knowing the block size, so a register-heavy kernel may not launch with a large
     // block; such a block gets the function from a module compiled with CU_JIT_THREADS_PER_BLOCK.
     std::shared_ptr<cuda_function> function_for_launch(size_t layout_idx, unsigned int block_threads);
@@ -135,7 +147,7 @@ private:
 };
 
 // A compiled PTX kernel with stored argument state.
-// CUmodule/CUfunction are loaded lazily on first use inside a SYCL host_task.
+// CUmodule/CUfunction are loaded lazily, by the first launch that needs them.
 class sycl_ptx_kernel : public sycl_base_kernel {
 public:
     // A kernel for the entry point `kernel_name` of `program`.

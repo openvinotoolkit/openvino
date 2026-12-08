@@ -221,9 +221,9 @@ std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
     auto module = std::make_shared<cuda_module>();
     module->cu_module = mod;
 
-    // The module is unloaded from the context current here (the SYCL device's, inside a host_task). A primary
-    // context is retained so that it outlives the module even if the SYCL runtime releases it first; unloading from
-    // a released primary context fails with CUDA_ERROR_CONTEXT_IS_DESTROYED. Other contexts cannot be retained.
+    // The module is unloaded from the context current here (ptx_program::context(), which the caller makes current). A
+    // primary context is retained so that it outlives the module even if the SYCL runtime releases it first; unloading
+    // from a released primary context fails with CUDA_ERROR_CONTEXT_IS_DESTROYED. Other contexts cannot be retained.
     CUcontext ctx = nullptr;
     if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx != nullptr) {
         module->cu_context = ctx;
@@ -443,7 +443,7 @@ std::string add_dynamic_shared_base(const std::string& ptx) {
 
 }  // anonymous namespace
 
-ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
+ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)), _cu_device(cu_device) {
     for (const auto& entry : parse_ptx_entries(_ptx)) {
         _entry_points.push_back(entry.name);
         auto& alignments = _local_alignments[entry.name];
@@ -479,6 +479,21 @@ ptx_program::ptx_program(std::string ptx) : _ptx(std::move(ptx)) {
     if (func_reads_work_dim) {
         _work_dim_entry_points.insert(_entry_points.begin(), _entry_points.end());
     }
+
+    // The primary context is the one the SYCL CUDA backend runs the device's queues in. Retaining it needs no current
+    // context, and keeps it alive for the modules loaded into it (see context()). Done last, so that nothing after it
+    // can throw and leak the reference.
+    CUcontext context = nullptr;
+    const CUresult r = cuDevicePrimaryCtxRetain(&context, static_cast<CUdevice>(_cu_device));
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuDevicePrimaryCtxRetain for CUDA device " + std::to_string(_cu_device));
+    }
+    _cu_context = context;
+}
+
+ptx_program::~ptx_program() {
+    // The modules are members, destroyed after this body; each retains the primary context itself while it is loaded.
+    (void)cuDevicePrimaryCtxRelease(static_cast<CUdevice>(_cu_device));
 }
 
 const std::vector<uint32_t>& ptx_program::local_param_alignments(const std::string& kernel_name) const {
@@ -523,7 +538,11 @@ ptx_kernel_state::ptx_kernel_state(std::shared_ptr<ptx_program> program, std::st
 std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layout_idx, unsigned int block_threads) {
     OPENVINO_ASSERT(layout_idx < ptx_program::layout_count,
                     "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", kernel_name, "'");
+    // launch() calls this on the submitting thread, which need not have the device's context current, so the module
+    // loads and the function lookups make it current. A launch that finds its function already looked up makes no
+    // CUDA call here.
     std::call_once(_function_once[layout_idx], [&]() {
+        scoped_cuda_context guard(program->context());
         _functions[layout_idx] = get_cuda_function(program->module(layout_idx, kernel_name), kernel_name);
     });
     const auto& plain = _functions[layout_idx];
@@ -535,6 +554,7 @@ std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layo
     std::lock_guard<std::mutex> lock(_capped_mutex);
     auto& capped = _capped_functions[{layout_idx, block_threads}];
     if (!capped) {
+        scoped_cuda_context guard(program->context());
         capped = get_cuda_function(program->capped_module(layout_idx, block_threads, kernel_name), kernel_name);
     }
 
@@ -705,12 +725,11 @@ size_t scalar_size(scalar_desc::Types type) {
 }
 
 // The parameters of one cuLaunchKernel call: one pointer per kernel parameter, each to an 8-byte slot that holds its
-// value (every OpenCL kernel argument value fits in one), and the dynamic shared memory the __local arguments take.
-// The pointers point into `values`, so the struct is moved but never copied.
+// value (every OpenCL kernel argument value fits in one). The pointers point into `values`, so the struct is moved
+// but never copied.
 struct kernel_params {
     std::vector<uint64_t> values;
     std::vector<void*> pointers;
-    unsigned int shared_mem_bytes = 0;
 
     kernel_params() = default;
     kernel_params(const kernel_params&) = delete;
@@ -719,22 +738,17 @@ struct kernel_params {
     kernel_params& operator=(kernel_params&&) = default;
 };
 
-// Builds the parameters of `function` for `args` (inside host_task, where the accessors' addresses are known).
-// launch() has checked that the PTX marks every __local argument's parameter with its alignment.
+// Builds the parameters of a launch for `args` (inside the native command, where the accessors' addresses are known).
+// local_offsets[i] is the offset launch() chose for __local argument i in the dynamic shared memory.
 kernel_params build_kernel_params(const std::vector<sycl_base_kernel::arg_t>& args,
                                   const std::vector<buffer_arg>& buffers,
                                   const std::vector<rw_accessor>& accessors,
                                   ::sycl::interop_handle& ih,
-                                  const std::vector<uint32_t>& local_alignments) {
+                                  const std::vector<uint64_t>& local_offsets) {
     using kind_t = sycl_base_kernel::arg_t::kind_t;
     kernel_params params;
     params.values.assign(args.size(), 0);
     params.pointers.resize(args.size());
-
-    // __local arguments are offsets into the dynamic shared memory, to which the entry point adds the start of that
-    // memory (add_dynamic_shared_base). Its start is aligned for every __local parameter, so each argument only has
-    // to sit at a multiple of its own alignment.
-    uint64_t smem_offset = 0;
 
     for (size_t i = 0; i < args.size(); ++i) {
         const auto& arg = args[i];
@@ -754,18 +768,11 @@ kernel_params build_kernel_params(const std::vector<sycl_base_kernel::arg_t>& ar
         case kind_t::SCALAR:
             std::memcpy(slot, &arg.scalar.v, scalar_size(arg.scalar.t));
             break;
-        case kind_t::LOCAL_MEM: {
-            const uint64_t align = local_alignments[i];
-            smem_offset = (smem_offset + align - 1) / align * align;
-            std::memcpy(slot, &smem_offset, sizeof(smem_offset));
-            smem_offset += static_cast<uint64_t>(arg.local_size);
+        case kind_t::LOCAL_MEM:
+            std::memcpy(slot, &local_offsets[i], sizeof(uint64_t));
             break;
         }
-        }
     }
-
-    // The dynamic shared memory to request: up to the end of the last __local argument, alignment padding included.
-    params.shared_mem_bytes = static_cast<unsigned int>(smem_offset);
     return params;
 }
 
@@ -784,9 +791,15 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
         choose_cuda_dispatch(args_desc.workGroups.global, args_desc.workGroups.local, _state->kernel_name);
 
     // The owning stream has already wired the dependency events onto this command group (handler) and will submit it
-    // and create the resulting event. Here the buffer arguments get their accessors and the dispatch is recorded.
+    // and create the resulting event. Here the buffer arguments get their accessors, the __local arguments their place
+    // in the dynamic shared memory, and the dispatch is recorded.
     std::vector<rw_accessor> accessors;
     std::vector<buffer_arg> buffers(args.size());
+    // __local arguments are offsets into the dynamic shared memory, to which the entry point adds the start of that
+    // memory (add_dynamic_shared_base). Its start is aligned for every __local parameter, so each argument only has
+    // to sit at a multiple of its own alignment.
+    std::vector<uint64_t> local_offsets(args.size(), 0);
+    uint64_t shared_mem_bytes = 0;
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i].kind == arg_t::kind_t::LOCAL_MEM) {
             // The entry point relocates only the parameters the PTX marks as __local (add_dynamic_shared_base), so a
@@ -795,6 +808,9 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
                             "[GPU] Kernel '", _state->kernel_name, "' gets a __local buffer as argument ", i,
                             ", but its PTX does not declare that parameter as one. A PTX binary cached before the "
                             "parameter was marked has this form: clear the kernel cache directory");
+            const uint64_t align = _state->local_alignments[i];
+            local_offsets[i] = (shared_mem_bytes + align - 1) / align * align;
+            shared_mem_bytes = local_offsets[i] + static_cast<uint64_t>(args[i].local_size);
         }
         if (args[i].kind != arg_t::kind_t::BUFFER) {
             continue;
@@ -810,35 +826,47 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
         }
     }
 
-    // The task can run after the caller has released this kernel, so it holds the entry point state, not the kernel.
+    // The function is looked up here rather than in the native command, so that a module that fails to load, a block
+    // the function cannot run or __local arguments the device cannot hold fail the submission with their message: an
+    // exception thrown in the command only reaches the caller as UR_RESULT_ERROR_UNKNOWN, if at all. The command runs
+    // on this thread right after the submission anyway, so nothing moves to a slower path. A command without
+    // work-items launches nothing, so it needs no function.
+    std::shared_ptr<cuda_function> function;
+    if (!dispatch.empty()) {
+        function = _state->function_for_launch(static_cast<size_t>(dispatch.layout), dispatch.block_threads());
+        if (shared_mem_bytes > static_cast<uint64_t>(function->max_dynamic_shared_bytes)) {
+            OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched with ", dispatch.to_string(),
+                           ": its __local arguments need ", shared_mem_bytes, " bytes of shared memory, more than the ",
+                           function->max_dynamic_shared_bytes, " bytes the device allows next to its ",
+                           function->static_shared_bytes, " bytes of static shared memory");
+        }
+    }
+
+    // The command can run after the caller has released this kernel, so it holds the entry point state and the
+    // function (which holds its module), not the kernel.
     cldnn::sycl::host_task(cgh, [accessors = std::move(accessors),
                                  buffers = std::move(buffers),
                                  args = std::move(args),
+                                 local_offsets = std::move(local_offsets),
+                                 shared_mem_bytes = static_cast<unsigned int>(shared_mem_bytes),
                                  state = _state,
+                                 function = std::move(function),
                                  dispatch](::sycl::interop_handle ih) {
         // As clEnqueueNDRangeKernel does since OpenCL 2.1, a command without work-items succeeds without launching
         // anything: cuLaunchKernel would reject the zero grid. The task still runs, so the ordering it was given holds.
         if (dispatch.empty()) {
             return;
         }
-        const auto function =
-            state->function_for_launch(static_cast<size_t>(dispatch.layout), dispatch.block_threads());
-        kernel_params params = build_kernel_params(args, buffers, accessors, ih, state->local_alignments);
+        kernel_params params = build_kernel_params(args, buffers, accessors, ih, local_offsets);
         auto cu_stream = ih.get_native_queue<::sycl::backend::ext_oneapi_cuda>();
         const auto launch_shape = [&]() {
-            return dispatch.to_string() + ", " + std::to_string(params.shared_mem_bytes) + " bytes of shared memory";
+            return dispatch.to_string() + ", " + std::to_string(shared_mem_bytes) + " bytes of shared memory";
         };
-        if (params.shared_mem_bytes > static_cast<unsigned int>(function->max_dynamic_shared_bytes)) {
-            OPENVINO_THROW("[GPU] Kernel '", state->kernel_name, "' cannot be launched with ", launch_shape(),
-                           ": its __local arguments need more than the ", function->max_dynamic_shared_bytes,
-                           " bytes the device allows next to its ", function->static_shared_bytes,
-                           " bytes of static shared memory");
-        }
 
         CUresult res = cuLaunchKernel(function->cu_function,
                                       dispatch.grid[0], dispatch.grid[1], dispatch.grid[2],
                                       dispatch.block[0], dispatch.block[1], dispatch.block[2],
-                                      params.shared_mem_bytes,
+                                      shared_mem_bytes,
                                       cu_stream,
                                       params.pointers.empty() ? nullptr : params.pointers.data(),
                                       nullptr);
