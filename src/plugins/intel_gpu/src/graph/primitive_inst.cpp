@@ -903,7 +903,9 @@ void primitive_inst::realloc_intermediates() {
     GPU_DEBUG_CODE(std::string memalloc_info);
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
         auto need_lockable = buffer_descs[i].m_lockable;
-        auto alloc_type = i < _intermediates_memory.size() ? _intermediates_memory[i]->get_allocation_type() : allocation_type::unknown;
+        // the slot can be empty after a failed reallocation
+        auto alloc_type = (i < _intermediates_memory.size() && _intermediates_memory[i] != nullptr) ? _intermediates_memory[i]->get_allocation_type()
+                                                                                                    : allocation_type::unknown;
         bool can_reuse = true;
         can_reuse &= alloc_type != allocation_type::unknown && buffer_descs[i].m_layout.bytes_count() <= _max_intermediates_memory_sizes[i];
         can_reuse &= (need_lockable && alloc_type != cldnn::allocation_type::usm_device) || (!need_lockable && alloc_type != cldnn::allocation_type::usm_host);
@@ -916,7 +918,15 @@ void primitive_inst::realloc_intermediates() {
             // we'll need additional handle for that purpose like need_reset_output_memory
             const bool need_reset = false;
             if (i < _intermediates_memory.size()) {
-                _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable);
+                try {
+                    _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable);
+                } catch (...) {
+                    // The old block may already be released to the pool when the new request fails: do not keep a buffer the pool no longer
+                    // knows about (a retry sees an empty slot and allocates).
+                    _intermediates_memory[i] = nullptr;
+                    _max_intermediates_memory_sizes[i] = 0;
+                    throw;
+                }
                 _max_intermediates_memory_sizes[i] = _intermediates_memory[i]->size();
             } else {
                 // i-th layout has not been allocated yet
@@ -1688,18 +1698,26 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
             // allocate_output() sizes the buffer from these params, so they must carry the edited layouts
             auto& output_alloc_params = use_fake_aligned_params ? fake_aligned_params : *alloc_params;
             output_alloc_params.output_layouts = updated_output_layouts;
-            _outputs[i] = allocate_output(get_network().get_engine(),
-                                          get_network().get_memory_pool(),
-                                          *_node,
-                                          output_alloc_params,
-                                          _runtime_memory_dependencies,
-                                          get_network_id(),
-                                          get_network().is_internal(),
-                                          i,
-                                          false /* reset */,
-                                          is_output_buffer(this, true),
-                                          output_memory_ptr(i).get(),
-                                          true);
+            try {
+                _outputs[i] = allocate_output(get_network().get_engine(),
+                                              get_network().get_memory_pool(),
+                                              *_node,
+                                              output_alloc_params,
+                                              _runtime_memory_dependencies,
+                                              get_network_id(),
+                                              get_network().is_internal(),
+                                              i,
+                                              false /* reset */,
+                                              is_output_buffer(this, true),
+                                              output_memory_ptr(i).get(),
+                                              true);
+            } catch (...) {
+                // The old block may already be released to the pool when the new request fails: do not keep a buffer the pool no longer
+                // knows about (a retry sees an empty port and allocates).
+                _outputs[i] = nullptr;
+                _max_output_layout_count[i] = 0;
+                throw;
+            }
             _max_output_layout_count[i] = updated_output_layouts[i].get_linear_size();
             set_flag(ExecutionFlags::MEMORY_CHANGED);
             GPU_DEBUG_CODE(std::string memalloc_info);

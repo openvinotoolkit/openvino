@@ -165,6 +165,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_infer/tile_si_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_infer/transpose_si_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/activation_simple_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/alloc_failure_state_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_avg_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/adaptive_max_pooling_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/add_reorders_gpu_test.cpp
