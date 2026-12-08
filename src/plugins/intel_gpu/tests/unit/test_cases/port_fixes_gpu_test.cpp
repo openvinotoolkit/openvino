@@ -235,3 +235,42 @@ TEST(port_fixes_gpu, ocl_v2_update_stages_flags_sticky_until_executed) {
     EXPECT_FALSE(impl._stages[1]->kd.need_args_update);
     EXPECT_FALSE(impl._stages[1]->kd.need_dispatch_data_update);
 }
+
+// A dynamic output buffer of exactly output_reclaim_min_size bytes must be reclaimed when the shape shrinks by more than 10x
+// (the boundary used to be "<=", which kept such a buffer forever).
+TEST(port_fixes_gpu, output_reclaim_boundary_is_strictly_below_min_size) {
+    auto& eng = get_test_engine();
+    const size_t big_bytes = 80 * 32 * sizeof(float);
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::output_reclaim_min_size(big_bytes));
+    auto f32l = [](const ov::PartialShape& s) {
+        return layout{s, data_types::f32, format::bfyx};
+    };
+    auto patterned = [&](const layout& l, int seed) {
+        auto m = eng.allocate_memory(l);
+        std::vector<float> v(m->count());
+        for (size_t i = 0; i < v.size(); ++i) {
+            v[i] = static_cast<float>((static_cast<int>(i) * 7 + seed * 13) % 17) - 8.f;
+        }
+        set_values(m, v);
+        return m;
+    };
+    topology t;
+    t.add(input_layout("in", f32l({-1, 32})));
+    t.add(activation("A", input_info("in"), activation_func::relu));
+    t.add(activation("B", input_info("A"), activation_func::abs));
+    auto net = network::build_network(eng, t, cfg);
+    auto held = [&] {
+        return net->get_primitive("A")->output_memory_ptr()->get_mem_tracker()->size();
+    };
+    net->set_input_data("in", patterned(f32l({80, 32}), 1));
+    net->execute();
+    EXPECT_EQ(held(), big_bytes);
+    net->set_input_data("in", patterned(f32l({4, 32}), 2));
+    auto out = net->execute();
+    EXPECT_LT(held(), big_bytes) << "shrunk by 20x with max_output_bytes == reclaim_min_size: the buffer must be reclaimed";
+    mem_lock<float, mem_lock_type::read> lock(out.at("B").get_memory(), get_test_stream());
+    EXPECT_EQ(lock.size(), 4u * 32u);
+}
