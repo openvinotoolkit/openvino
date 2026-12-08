@@ -35,6 +35,8 @@ public:
 
     Config getConfig() const;
 
+    std::mutex& getMutex() const;
+
 private:
     void registerProperties();
 

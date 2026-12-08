@@ -149,6 +149,9 @@ void CompiledModel::export_model(std::ostream& stream) const {
 
     const Config config = _propertiesManager->getConfig();
     if (!config.get<EXPORT_RAW_BLOB>()) {
+        // set_property(ov::cache_encryption_callbacks) and export_model() called on multiple simultaneous threads leads
+        // to a data race. Thus the need to borrow the mutex.
+        std::lock_guard<std::mutex> lock(_propertiesManager->getMutex());
         hsm::write_to(stream, _hsmSectionsRegistry);
         return;
     }

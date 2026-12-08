@@ -409,4 +409,8 @@ void sync_encryption_callbacks(HSMSectionsRegistry& hsmSectionsRegistry, const C
     }
 }
 
+std::mutex& CompiledModelPropertyManager::getMutex() const {
+    return _mutex;
+}
+
 }  // namespace intel_npu
