@@ -157,6 +157,11 @@ class TestSliceListNegativeStep(PytorchLayerTest):
             def forward(self, x, step):
                 return torch.tensor(x.shape[::int(step)]) + x.sum().to(torch.int64)
 
+        class aten_slice_dynamic_step_from_start(torch.nn.Module):
+            # Only the end is omitted here, so its default is the only bound picked at runtime.
+            def forward(self, x, step):
+                return torch.tensor(x.shape[1::int(step)]) + x.sum().to(torch.int64)
+
         models = {
             "reverse": aten_slice_reverse,
             "reverse_from_start": aten_slice_reverse_from_start,
@@ -164,6 +169,7 @@ class TestSliceListNegativeStep(PytorchLayerTest):
             "reverse_step2": aten_slice_reverse_step2,
             "forward_step2": aten_slice_forward_step2,
             "dynamic_step": aten_slice_dynamic_step,
+            "dynamic_step_from_start": aten_slice_dynamic_step_from_start,
         }
         return models[case](), "aten::slice"
 
@@ -178,14 +184,50 @@ class TestSliceListNegativeStep(PytorchLayerTest):
         self._test(*self.create_model(case), ie_device, precision, ir_version,
                    fx_kind="aten.ones.default")
 
-    # Both signs, so each arm of the runtime Select on the step sign is checked.
+    # Both signs, so each default picked at runtime from the step sign is checked.
+    @pytest.mark.parametrize("case", ["dynamic_step", "dynamic_step_from_start"])
     @pytest.mark.parametrize("step", [-1, -2, 1, 2])
     @pytest.mark.nightly
     @pytest.mark.precommit
-    def test_slice_list_dynamic_step(self, ie_device, precision, ir_version, step):
+    def test_slice_list_dynamic_step(self, ie_device, precision, ir_version, case, step):
         if self.use_torch_export():
             pytest.skip("torch.export cannot trace a list slice by a data-dependent step")
         if ie_device == "GPU" and step != 1:
             pytest.xfail(reason="GPU skips a runtime-strided slice as identity, see openvinotoolkit/openvino#38240")
-        self._test(*self.create_model("dynamic_step"), ie_device, precision, ir_version,
+        self._test(*self.create_model(case), ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"step": step})
+
+
+class TestSliceTensorDynamicStep(PytorchLayerTest):
+    """aten::slice.Tensor with a step known only at runtime and an omitted start or end."""
+
+    def _prepare_input(self, params):
+        return (self.random.randn(8, 6).astype(np.float32), np.array(params, dtype=np.int32))
+
+    def create_model(self, case):
+        class aten_slice_omitted_end(torch.nn.Module):
+            def forward(self, x, params):
+                return x[params[0]::params[1]]
+
+        class aten_slice_omitted_start(torch.nn.Module):
+            def forward(self, x, params):
+                return x[:params[0]:params[1]]
+
+        class aten_slice_omitted_both(torch.nn.Module):
+            def forward(self, x, params):
+                return x[::params[1]]
+
+        models = {
+            "omitted_end": aten_slice_omitted_end,
+            "omitted_start": aten_slice_omitted_start,
+            "omitted_both": aten_slice_omitted_both,
+        }
+        return models[case](), "aten::slice"
+
+    @pytest.mark.parametrize("case", ["omitted_end", "omitted_start", "omitted_both"])
+    @pytest.mark.parametrize("params", [[0, 1], [1, 2], [-3, 2], [2, 3]])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_slice_tensor_dynamic_step(self, ie_device, precision, ir_version, case, params):
+        self._test(*self.create_model(case), ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"params": params})

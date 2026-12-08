@@ -10,10 +10,11 @@
 #include "openvino/frontend/complex_type_mark.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/select.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::pytorch::op {
@@ -29,12 +30,15 @@ Output<Node> default_bound(const NodeContext& context, const Output<Node>& step,
         const bool is_backward = step_values.size() == 1 && step_values[0] < 0;
         return context.mark_node(v0::Constant::create(element::i32, Shape{1}, {is_backward ? backward : forward}));
     }
-    auto forward_const = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {forward}));
-    auto backward_const = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {backward}));
+    // Gather instead of Select: the CPU plugin can fuse Less and Select into one eltwise computed in
+    // f32, where INT_MAX is not exact and comes back as INT_MIN.
+    auto bounds = context.mark_node(v0::Constant::create(element::i32, Shape{2}, {forward, backward}));
     auto zero = context.mark_node(v0::Constant::create(element::i32, Shape{1}, {0}));
     zero = context.mark_node(std::make_shared<v1::ConvertLike>(zero, step));
     auto is_backward = context.mark_node(std::make_shared<v1::Less>(step, zero));
-    return context.mark_node(std::make_shared<v1::Select>(is_backward, backward_const, forward_const));
+    auto index = context.mark_node(std::make_shared<v0::Convert>(is_backward, element::i32));
+    auto axis = context.mark_node(v0::Constant::create(element::i32, Shape{}, {0}));
+    return context.mark_node(std::make_shared<v8::Gather>(bounds, index, axis));
 }
 }  // namespace
 
