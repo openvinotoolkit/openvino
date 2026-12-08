@@ -189,17 +189,10 @@ SG shuffle is lossless repacking. For prefill, eligible shuffled FC nodes use Op
 GEMM; other nodes can use F16 transcode plus oneDNN where available. The default prefill
 threshold is 1 flattened activation row. Model accuracy requires independent validation.
 
-For eligible shuffled FC nodes,
-`OV_GPU_GGUF_PREFILL_THRESHOLD` controls the GEMV-to-GEMM boundary (default 1).
-Rows at or below the prefill threshold use GEMV. On Xe3 or newer, eligible OCL
-GEMM uses the 32-by-32 small-M tile for row counts up to 64 and larger tiles
-above 64. With defaults, the respective ranges are 1, 2-64, and 65 or more.
-The prefill threshold does not bypass format, fusion, shuffle or architecture
-eligibility checks. It is a diagnostic compilation control, not a per-prompt
-runtime API. Set it before compilation and keep it stable through inference,
-including asynchronous shape specialization. Use fresh caches when changing
-the threshold or build; private compiled artifacts are not guaranteed
-to be compatible across builds. The row count is the product of FC activation
+One activation row uses GEMV; above one row, eligible FC nodes try prefill.
+On Xe3 or newer, eligible OCL GEMM uses the 32-by-32 small-M tile for rows
+2-64 and larger tiles from 65. Format, fusion, shuffle and architecture
+eligibility checks still apply. The row count is the product of FC activation
 dimensions except the final input-channel dimension, not necessarily one
 request's token count. Performance-optimal boundaries require device, shape and
 whole-model measurements; the implementation limits alone do not establish them.

@@ -696,7 +696,6 @@ TEST_F(GGUFParser, ActivationDqPreservesFp32Input) {
         GTEST_SKIP() << "GPU device unavailable";
     }
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
-    GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
     GgufScopedEnvironment dq("OV_GPU_GGUF_PREFILL_DQ_ACT", "1");
     GgufScopedEnvironment group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", "0");
@@ -790,7 +789,6 @@ TEST_F(GGUFParser, FileQ40FallbackPreservesSingleSignGroups) {
         GTEST_SKIP() << "GPU device unavailable";
     }
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "0");
-    GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "0");
     GgufScopedEnvironment group("OV_GPU_GGUF_PREFILL_DQ_GROUP_SIZE", "0");
     GgufScopedEnvironment asymmetric("OV_GPU_GGUF_PREFILL_DQ_ASYMMETRIC", "0");
@@ -857,7 +855,6 @@ TEST_F(GGUFParser, FileQ40FallbackSwishPreservesBeta) {
         GTEST_SKIP() << "GPU device unavailable";
     }
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "1");
-    GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     constexpr size_t rows = 33;
     constexpr size_t columns = 512;
     constexpr size_t channels = 64;
@@ -1543,12 +1540,8 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
     const bool shuffled = layout_case == DenseLayout::Shuffled || layout_case == DenseLayout::ShuffledGemmUnaligned;
     const bool gemm_aligned = layout_case == DenseLayout::Shuffled;
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", layout_case == DenseLayout::Raw ? "0" : "1");
-    GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     GgufScopedEnvironment prefill_f16("OV_GPU_GGUF_PREFILL_F16", "1");
     GgufScopedEnvironment prefill_dq("OV_GPU_GGUF_PREFILL_DQ_ACT", "0");
-    const auto* strict_env = std::getenv("OV_GPU_GGUF_PREFILL_GEMM_STRICT");
-    const bool require_gemm = gemm_aligned && strict_env && std::string(strict_env) == "1";
-    GgufScopedEnvironment strict("OV_GPU_GGUF_PREFILL_GEMM_STRICT", require_gemm ? "1" : "0");
     ov::Core core;
     const auto devices = core.get_available_devices();
     if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
@@ -1604,7 +1597,7 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
                                           ov::enable_profiling(true));
         restored_request = restored_gpu.create_infer_request();
     }
-    for (size_t rows : {1u, 33u, 128u, 257u, 1u}) {
+    for (size_t rows : {1u, 2u, 33u, 128u, 257u, 1u}) {
         SCOPED_TRACE(rows);
         ov::Tensor input(ov::element::f32, {rows, width});
         std::fill_n(input.data<float>(), input.get_size(), 0.f);
@@ -1640,8 +1633,7 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
         EXPECT_FALSE(gemm && !gemm_aligned) << kernel;
         const bool transcode = kernel.find("fc_gguf_transcode_" + weight_type + "_") == 0;
     #ifdef GGUF_GPU_NATIVE_TESTS
-        if (rows > 32 && !gemm) {
-            EXPECT_FALSE(require_gemm);
+        if (rows > 1 && !gemm) {
             EXPECT_TRUE(transcode) << kernel;
         } else
     #endif
@@ -1649,8 +1641,6 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
             EXPECT_EQ(kernel.find("fc_gguf_opt_" + weight_type + "_"), 0u);
         } else if (rows == 1) {
             EXPECT_TRUE(sg) << kernel;
-        } else if (require_gemm) {
-            EXPECT_TRUE(gemm) << kernel;
         } else {
             EXPECT_TRUE(gemm || sg) << kernel;
         }

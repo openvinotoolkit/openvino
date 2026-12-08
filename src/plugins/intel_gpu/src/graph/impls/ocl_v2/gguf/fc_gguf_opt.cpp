@@ -661,14 +661,6 @@ constexpr const char* kOclGemmKernels[GGUF_GEMM_FORMATS] =
     {"fc_gguf_gemm_q4k", "fc_gguf_gemm_q5k", "fc_gguf_gemm_q6k", "fc_gguf_gemm_q8_0"};
 // Format-selection define of each entry in fc_gguf_gemm_opt.cl (same order as kOclGemmKernels).
 constexpr const char* kOclGemmFormatDefines[GGUF_GEMM_FORMATS] = {"GG_FMT_Q4_K", "GG_FMT_Q5_K", "GG_FMT_Q6_K", "GG_FMT_Q8_0"};
-// OV_GPU_GGUF_PREFILL_GEMM_STRICT=1: no silent fallback for GEMM-family nodes (test / benchmark aid).
-bool gguf_prefill_gemm_strict() {
-    if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_GEMM_STRICT")) {
-        return std::atol(env) != 0;
-    }
-    return false;
-}
-
 // OCL GEMM tile configuration (fc_gguf_gemm_body.cl JIT constants).
 struct OclGemmConfig {
     int row_groups;    // ROW_GROUPS: 16-column output groups per sub-group
@@ -879,14 +871,13 @@ std::string gguf_ocl_gemm_blocker(const RuntimeParams& params, bool shuffled_fam
 }
 
 
-PrefillKernel gguf_select_prefill_kernel(const RuntimeParams& params, bool shuffled_family, bool family, bool strict) {
+PrefillKernel gguf_select_prefill_kernel(const RuntimeParams& params, bool shuffled, bool family) {
     const std::string node_name = params.desc ? params.desc->id : std::string("<unknown>");
 
+    const bool shuffled_family = shuffled && family;
     const auto blocker = gguf_ocl_gemm_blocker(params, shuffled_family);
     if (blocker.empty())
         return PrefillKernel::ocl;
-    if (family && strict)
-        OPENVINO_THROW("[GPU] FCGGUFOpt: node '", node_name, "' cannot use the requested prefill GEMM kernel 'ocl': ", blocker);
 #ifdef ENABLE_ONEDNN_FOR_GPU
     if (family) {
         OPENVINO_WARN("[GPU] FCGGUFOpt: node '", node_name, "' prefill falls back to transcode + oneDNN (", "ocl GEMM: ", blocker, ").");
@@ -931,12 +922,7 @@ public:
     // Kernel used for prefill (M > threshold) on this node; chosen once in the constructor (see
     // gguf_select_prefill_kernel) and serialized so a cached model behaves the same on load.
     PrefillKernel m_prefill_kernel = PrefillKernel::onednn;
-    // OV_GPU_GGUF_PREFILL_GEMM_STRICT: GEMM-family nodes never silently leave their GEMM kernel.
-    bool m_gemm_strict = false;
-    bool m_gemm_family = false;
-
-    // Activation rows above which the transcode + OneDNN WOQ GEMM path is used (SUMMARY §5,
-    // M_MEM_BOUND_THRESHOLD). Overridable via OV_GPU_GGUF_PREFILL_THRESHOLD for tuning.
+    // Activation rows above which the prefill path is eligible.
     size_t m_prefill_threshold = 1;
     size_t m_small_m_threshold = 64;
 
@@ -984,12 +970,6 @@ public:
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[2], kOclGemmFormatDefines[2], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], true)};
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {
-        if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_THRESHOLD")) {
-            const long v = std::atol(env);
-            if (v >= 0) {
-                m_prefill_threshold = static_cast<size_t>(v);
-            }
-        }
 #ifdef ENABLE_ONEDNN_FOR_GPU
         m_prefill_f16 = gguf_prefill_f16_enabled();
         m_use_dq_act = !m_prefill_f16 && gguf_prefill_dq_act_enabled();
@@ -1027,9 +1007,7 @@ public:
         // Pick the prefill kernel of this node and compile only its stages (the transcode / act-DQ kernels
         // are only needed by the oneDNN fallback).
         const int fmt_idx = gguf_gemm_fmt_index(wet);
-        m_gemm_family = fmt_idx >= 0;
-        m_gemm_strict = gguf_prefill_gemm_strict();
-        m_prefill_kernel = gguf_select_prefill_kernel(params, shuffle_applicable && m_gemm_family, m_gemm_family, m_gemm_strict);
+        m_prefill_kernel = gguf_select_prefill_kernel(params, shuffle_applicable, fmt_idx >= 0);
         switch (m_prefill_kernel) {
         case PrefillKernel::ocl: {
             const auto arch = gguf_ocl_gemm_arch(params.get_device_info());
@@ -1059,7 +1037,7 @@ public:
         ob << m_prefill_threshold << m_q4k_shuffle << m_q5k_shuffle << m_q6k_shuffle << m_q4_0_shuffle << m_q4_1_shuffle << m_q8_0_shuffle << m_prefill_f16
            << m_use_dq_act << m_act_dq_group << m_act_dq_asymmetric << m_requant_group;
         const auto prefill_kernel = static_cast<uint8_t>(m_prefill_kernel);
-        ob << prefill_kernel << m_gemm_strict << m_gemm_family << m_small_m_threshold;
+        ob << prefill_kernel << false << false << m_small_m_threshold;
     }
 
     void load(cldnn::BinaryInputBuffer& ib) override {
@@ -1067,7 +1045,8 @@ public:
         ib >> m_prefill_threshold >> m_q4k_shuffle >> m_q5k_shuffle >> m_q6k_shuffle >> m_q4_0_shuffle >> m_q4_1_shuffle >> m_q8_0_shuffle >> m_prefill_f16 >>
             m_use_dq_act >> m_act_dq_group >> m_act_dq_asymmetric >> m_requant_group;
         uint8_t prefill_kernel = 0;
-        ib >> prefill_kernel >> m_gemm_strict >> m_gemm_family >> m_small_m_threshold;
+        bool legacy_gemm_flag = false;
+        ib >> prefill_kernel >> legacy_gemm_flag >> legacy_gemm_flag >> m_small_m_threshold;
         m_prefill_kernel = static_cast<PrefillKernel>(prefill_kernel);
     }
 
@@ -1088,8 +1067,6 @@ public:
         c->m_act_dq_asymmetric = m_act_dq_asymmetric;
         c->m_requant_group = m_requant_group;
         c->m_prefill_kernel = m_prefill_kernel;
-        c->m_gemm_strict = m_gemm_strict;
-        c->m_gemm_family = m_gemm_family;
         return copy;
     }
 
@@ -1180,11 +1157,6 @@ public:
                 case PrefillKernel::none:
                     break;
                 }
-            }
-            if (M > decode_cutoff && !binary_post_ops_match_output && m_gemm_strict && m_gemm_family) {
-                OPENVINO_THROW("[GPU] FCGGUFOpt: OV_GPU_GGUF_PREFILL_GEMM_STRICT is set but the fused eltwise operand of node '",
-                               params.desc->id,
-                               "' does not match the output layout, so the prefill GEMM cannot be used.");
             }
             // Decode: Q4_K/Q5_K/Q6_K and Q8_0 shuffle nodes run the coalesced
             // sub-group-block-read GEMV.
