@@ -131,8 +131,10 @@ OV_NV_H_BINARY_BCAST(fn,2) OV_NV_H_BINARY_BCAST(fn,3) OV_NV_H_BINARY_BCAST(fn,4)
 
 // pow on the NVIDIA compiler (A100, driver 590.48.01) is not correctly rounded even when the exact result is
 // representable (pow(114.0f, 2.0f) gives 12996.001f), which can round a half result to the wrong neighbour. Integral
-// exponents therefore go through pown and 0.5 through sqrt, both correctly rounded for every half base; -1 and -0.5,
-// common from Divide and from RMS / MVN patterns, take 1 / a and rsqrt, about ten times faster. fabs and the -inf
+// exponents therefore go through pown and 0.5 through sqrt; -1 and -0.5, common from Divide and from RMS / MVN
+// patterns, take 1 / a and rsqrt, about ten times faster. Checked over every half base on that A100: the exponents
+// -15 to 16, 0.5, -0.5 and -1 give the correctly rounded half for all of them (pow alone missed 26 bases for 2, 12 for
+// 3 and 12 for 0.5), -16 misses 2 bases by one ulp, and other exponents keep the accuracy of pow. fabs and the -inf
 // cases keep the results pow gives for -0 and -inf. Half pow is the only caller, and a constant exponent folds the
 // tests away. No public NVIDIA bug report was found; remove once pow(114.0f, 2.0f) returns 12996.0f exactly on the
 // supported drivers.
@@ -386,7 +388,8 @@ OV_NV_H_RELATIONAL(islessequal)
 #undef OV_NV_H_RELATIONAL_VEC
 #undef OV_NV_H_RELATIONAL
 
-static inline bool __attribute__((overloadable)) isinf(half x) {
+// Scalar relational built-ins return int, as the OpenCL C specification requires.
+static inline int __attribute__((overloadable)) isinf(half x) {
     ushort h = as_ushort(x);
     return (h & (ushort)0x7FFF) == (ushort)0x7C00;
 }

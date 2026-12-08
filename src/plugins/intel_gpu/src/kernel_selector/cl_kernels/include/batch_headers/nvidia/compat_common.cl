@@ -24,6 +24,9 @@
 #ifdef __NV_CL_C_VERSION
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+// The NVIDIA compiler accepts half once the pragma enables it, but does not define the cl_khr_fp16 macro, which the
+// common batch headers test to declare their half code (common.cl, int2_utils.cl, int4_utils.cl,
+// sub_group_shuffle.cl); sycl_device_detector.cpp lists only devices with aspect::fp16.
 #ifndef cl_khr_fp16
 #define cl_khr_fp16 1
 #endif
