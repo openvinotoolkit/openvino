@@ -38,14 +38,13 @@ static const CoordinateTransformBasic get_target_shape(const Shape& data_shape,
 static void scatter_update_exact(const char* input_data,
                                  const int64_t* indices,
                                  const char* updates,
-                                 const int64_t axis,
+                                 const size_t axis_pos,
                                  char* out_buf,
                                  const size_t elem_size,
                                  const Shape& data_shape,
                                  const Shape& indices_shape) {
     std::memcpy(out_buf, input_data, elem_size * shape_size(data_shape));
 
-    const auto axis_pos = static_cast<size_t>(axis);
     const size_t outer = shape_size(Shape(data_shape.begin(), data_shape.begin() + axis_pos));
     const size_t inner = shape_size(Shape(data_shape.begin() + axis_pos + 1, data_shape.end()));
     const size_t axis_size = data_shape[axis_pos];
@@ -58,7 +57,7 @@ static void scatter_update_exact(const char* input_data,
                             "ScatterUpdate indices value ",
                             slice_index,
                             " is out of bounds for axis ",
-                            axis,
+                            axis_pos,
                             " of size ",
                             axis_size);
             std::memcpy(out_buf + (o * axis_size + static_cast<size_t>(slice_index)) * run_bytes,
@@ -71,23 +70,30 @@ static void scatter_update_exact(const char* input_data,
 static void scatter_update(const char* input_data,
                            const int64_t* indices,
                            const char* updates,
-                           const int64_t axis,
+                           const int64_t axis_in,
                            char* out_buf,
                            const size_t elem_size,
                            const Shape& data_shape,
                            const Shape& indices_shape,
                            const Shape& updates_shape) {
+    // Normalize axis to [0, rank) once, so that all the iterator arithmetic and indexing below is valid.
+    const auto rank = static_cast<int64_t>(data_shape.size());
+    OPENVINO_ASSERT(rank > 0, "ScatterUpdate data rank must be > 0");
+    const int64_t axis = axis_in < 0 ? axis_in + rank : axis_in;
+    OPENVINO_ASSERT(axis >= 0 && axis < rank, "ScatterUpdate axis ", axis_in, " is out of bounds for data rank ", rank);
+    const auto axis_pos = static_cast<size_t>(axis);
+
     const auto is_exact_updates_shape = [&]() {
         if (updates_shape.size() != data_shape.size() + indices_shape.size() - 1) {
             return false;
         }
-        Shape expected(data_shape.begin(), data_shape.begin() + axis);
+        Shape expected(data_shape.begin(), data_shape.begin() + axis_pos);
         expected.insert(expected.end(), indices_shape.begin(), indices_shape.end());
-        expected.insert(expected.end(), data_shape.begin() + axis + 1, data_shape.end());
+        expected.insert(expected.end(), data_shape.begin() + axis_pos + 1, data_shape.end());
         return expected == updates_shape;
     };
     if (is_exact_updates_shape()) {
-        scatter_update_exact(input_data, indices, updates, axis, out_buf, elem_size, data_shape, indices_shape);
+        scatter_update_exact(input_data, indices, updates, axis_pos, out_buf, elem_size, data_shape, indices_shape);
         return;
     }
 
