@@ -9,6 +9,7 @@ This Linux single-configuration example puts binaries and libraries in an explic
 ```sh
 cmake -S . -B build-gguf -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_OV_GGUF_FRONTEND=ON -DENABLE_TESTS=ON -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
   -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build-gguf/bin" \
   -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build-gguf/bin"
 cmake --build build-gguf --target ov_gguf_frontend_tests ov_gguf_architecture_library_tests --parallel
@@ -29,13 +30,37 @@ Multi-configuration generators can add a configuration subdirectory.
 | mmproj | `GGUFMMProj`, `GGUFMMProjAccuracy`, `GGUFMMProjDynamicAccuracy`; relevant real-checkpoint tests |
 | Extension API or packaging | Builder/extension tests plus the separate architecture-library binary and actual shipped plugin |
 | Weight conversion | Weight/dequantization tests and checkpoint comparisons with recorded precision settings |
+| GGUF parsing or shard discovery | `GGUFParser`, `GGUFShards`, then the full frontend binary |
 
 Use `--gtest_list_tests` for exact parameterized names; filter while iterating, for example
 `--gtest_filter='GGUFOps.Scale*'`. A narrowed filter skips the operation-coverage gate. That gate
 runs in environment teardown, so inspect the process exit status even if no individual test failed.
 Shared changes require the affected architecture/projector numerical and structural regressions.
 
+The Cohere2 and Gemma3n PagedAttention parity tests require FP16 KV caches and skip on ARM64,
+whose CPU PagedAttention executor does not support that cache precision. Their architecture
+conversion and stateful SDPA tests still run there. FP32-cache ARM64 PA equivalence is not
+established by these tests.
+
+`GGUFShards` covers discovery from either shard, unordered explicit lists, renamed files in
+different directories, metadata-only first shards, mapping lifetime, invalid or incomplete
+shard sets, repeated scalar/array metadata, and conversion equivalence with a single-file model,
+including Unicode filenames. Its generated fixtures use
+the standard `split.no` (u16), `split.count` (u16) and `split.tensors.count` (i32) metadata.
+
 ## Fixtures and oracles
+
+Regenerate the Q8_1 weight fixtures with a clean llama.cpp checkout at
+`476c01efe88aad7880a8132d5d3a415f2ca75139` and its freshly built `libggml-base`:
+
+```sh
+python3 src/frontends/gguf/tests/gen_q8_1_accuracy.py \
+  --llama-cpp /path/to/llama.cpp --library /path/to/libggml-base.so
+```
+
+The generator calls ggml's Q8_1 reference quantizer, then copies each block's F16 scale
+and signed codes into Q8_0 blocks for real ggml dequantization. Q8_1 has no `to_float`
+callback. The committed arrays and provenance JSON require no ggml dependency in unit tests.
 
 Small NPZ/NPY numerical references are committed and work offline. Missing numerical references
 fail their tests. Architecture header fixtures are generated separately; if none are present,
@@ -51,9 +76,22 @@ python3 src/frontends/gguf/tests/gen_arch_fixtures.py --fetch
 
 This fetches/builds the pinned llama.cpp generator and writes headers plus the manifest under
 `tests/test_data/arch_fixtures`. Review manifest changes. `--llama-src /path/to/llama.cpp` uses an
-existing checkout; see the script's pinned revision and prerequisites. The optional Python
-fingerprint suite also skips unless `GGUF_FINGERPRINT_MODELS=name=path[=hash];...` is set.
-Fingerprints are structural checks, not proof of numerical equivalence.
+existing checkout; see the script's pinned revision and prerequisites.
+
+The offline [structural regression catalog](../tests/graph_regressions/README.md) replaces
+the optional local-model fingerprint gate. It captures all named models returned by
+`adapt_to_genai` for the selected modes in one reference file per case at original dimensions,
+without allocating weight payloads. Text-only decoders are checked in token-ID mode;
+multimodal decoders also check embedding-input mode and its auxiliary embedding graphs. Every projector and
+audio-generation graph is checked. Cases without GenAI adaptation require an explicit
+`native_only` reason in the catalog and retain a native stateful snapshot.
+References are compact Git JSON and updates require selected case IDs and reviewer-assessed
+real-model performance evidence. Every registered handler and projector, and every
+checkpoint in the model hub lists, must have a catalog case.
+Structural snapshots are not proof of numerical equivalence or runtime performance.
+CI runs the catalog as a non-blocking step, so every PR touching the GGUF frontend must
+[run it locally](../tests/graph_regressions/README.md#check-and-update) and confirm that only
+the intended cases change.
 
 Regenerate numerical fixtures using their own contracts and reference revisions:
 
@@ -103,9 +141,15 @@ Keep registration, structural conversion, numerical agreement, and application f
 as separate evidence. A new architecture needs a nonzero oracle fixture and a real-checkpoint
 comparison; exercise relevant positions, sizes, cache appends/resets, and adaptation paths.
 
-| Check | Acceptance and limit |
+For each model architecture, a working F32/F16 reference path establishes
+architecture support. Implemented quantized formats remain enabled even when their
+checkpoint comparison falls below the numerical or greedy agreement thresholds.
+Record those failed comparisons as accuracy limitations; do not relabel them as
+parity passes. Unsupported tensor encodings and graph/runtime errors remain failures.
+
+| Check | Numerical parity threshold and limit |
 |---|---|
-| Native decoder F32 fixture | Full-logit normalized MSE below `1e-5`; F32 inference, F16 KV, activation quantization disabled |
+| Native decoder F32 fixture | Full-logit normalized MSE below `1e-5`; Gemma3n uses `2e-5` (`3e-4` on ARM64) with every-step greedy equality; F32 inference, F16 KV, activation quantization disabled |
 | Native real decoder replay | Same first prediction and at least 90% matching greedy choices over prefill plus 12 reference-token steps; record full-logit errors |
 | mmproj fixture | Raw and adapted embeddings, normalized MSE below `1e-5`; dynamic cases reuse one compiled model |
 | mmproj real checkpoint | CPU NMSE below `1e-5` unless an explicit model-list override documents the reason; other devices are not calibrated to the CPU limit |

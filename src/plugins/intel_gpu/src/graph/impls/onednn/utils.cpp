@@ -3,10 +3,15 @@
 //
 
 #include "utils.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 
 #include <oneapi/dnnl/dnnl_debug.h>
 
+#include <algorithm>
 #include <numeric>
+
+#include "deconvolution_inst.h"
+#include "fully_connected_inst.h"
 
 namespace cldnn {
 namespace onednn {
@@ -119,6 +124,60 @@ dnnl::memory::format_tag get_default_data_format(const cldnn::layout& l) {
     }
 }
 
+int64_t get_compressed_weights_rank(const layout& weights_layout) {
+    const auto& shape = weights_layout.get_partial_shape();
+    const auto rank = std::count_if(shape.begin(), shape.end(), [](const ov::Dimension& d) {
+        return d.get_length() > 1;
+    });
+    return std::max<int64_t>(2, rank);
+}
+
+fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
+                                                    const layout& weights,
+                                                    const layout& param,
+                                                    bool param_transposed,
+                                                    bool new_shape_infer) {
+    const auto k_size = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 1 : 2));
+    if (param.count() == 1) {
+        return {1, k_size, 0, false};
+    }
+    const auto& shape = param.get_partial_shape();
+    const size_t rank = std::min(fc.weights_rank, shape.size());
+    const size_t extra = shape.size() - rank;
+    const auto unit = [](const ov::Dimension& dim) { return dim == 1; };
+    const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
+    const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
+    const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
+    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
+    const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
+    const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
+    int64_t group_count = 1;
+    if (!shared_channels && !shared_batches) {
+        group_count = static_cast<int64_t>(param.count()) / std::max<int64_t>(1, channels * batches);
+    } else if (rank >= 2) {
+        group_count = param.get_dim(base + rank - (param_transposed ? 1 : 2));
+    }
+    const auto ngroups = std::max<int64_t>(1, group_count);
+    const int per_oc = 1 << (fc.input_size - 1);
+    if (ngroups == 1 && !shared_channels && (batches == 1 || shared_batches)) {
+        return {1, k_size, per_oc, false};
+    }
+    int mask = (1 << fc.input_size) - 1;
+    if (shared_channels) {
+        mask &= ~per_oc;
+    }
+    if (shared_batches) {
+        mask &= ~(1 << (fc.input_size - fc.weights_rank));
+    }
+    return {ngroups, k_size / ngroups, mask, true};
+}
+
+bool is_supported_scale_group(int64_t ngroups, int64_t group_size) {
+    return group_size == 1 || ngroups == 1 || group_size % 16 == 0;
+}
+
 dnnl::memory::format_tag convert_gemm_data_format(dnnl::memory::dims dims, format target) {
     if (dims.size() == target.dimension()) {
         auto tag = convert_data_format(target);
@@ -164,32 +223,21 @@ dnnl::memory::dims get_strides(dnnl::memory::dims dims) {
 
 dnnl::memory::data_type convert_data_type(cldnn::data_types dt) {
     switch (dt) {
-    case cldnn::data_types::f32:
-        return dnnl::memory::data_type::f32;
-    case cldnn::data_types::f16:
-        return dnnl::memory::data_type::f16;
-    case cldnn::data_types::i8:
-        return dnnl::memory::data_type::s8;
-    case cldnn::data_types::u8:
-        return dnnl::memory::data_type::u8;
-    case cldnn::data_types::i32:
-        return dnnl::memory::data_type::s32;
-    case cldnn::data_types::i4:
-        return dnnl::memory::data_type::s4;
-    case cldnn::data_types::u4:
-        return dnnl::memory::data_type::u4;
-    case cldnn::data_types::f4e2m1:
-        return dnnl::memory::data_type::f4_e2m1;
-    case cldnn::data_types::f8e4m3:
-        return dnnl::memory::data_type::f8_e4m3;
-    case cldnn::data_types::f8e5m2:
-        return dnnl::memory::data_type::f8_e5m2;
-    case cldnn::data_types::f8e8m0:
-        return dnnl::memory::data_type::e8m0;
-    case cldnn::data_types::bf16:
-        return dnnl::memory::data_type::bf16;
-    default:
-        throw std::invalid_argument("[clDNN] Unsupported conversion from cldnn to onednn type");
+        case cldnn::data_types::f32: return dnnl::memory::data_type::f32;
+        case cldnn::data_types::f16: return dnnl::memory::data_type::f16;
+        case cldnn::data_types::i8: return dnnl::memory::data_type::s8;
+        case cldnn::data_types::u8: return dnnl::memory::data_type::u8;
+        case cldnn::data_types::i32: return dnnl::memory::data_type::s32;
+        case cldnn::data_types::i4: return dnnl::memory::data_type::s4;
+        case cldnn::data_types::u4: return dnnl::memory::data_type::u4;
+        case cldnn::data_types::u3: return dnnl::memory::data_type::u3;
+        case cldnn::data_types::u2: return dnnl::memory::data_type::u2;
+        case cldnn::data_types::f4e2m1: return dnnl::memory::data_type::f4_e2m1;
+        case cldnn::data_types::f8e4m3: return dnnl::memory::data_type::f8_e4m3;
+        case cldnn::data_types::f8e5m2: return dnnl::memory::data_type::f8_e5m2;
+        case cldnn::data_types::f8e8m0: return dnnl::memory::data_type::e8m0;
+        case cldnn::data_types::bf16: return dnnl::memory::data_type::bf16;
+        default: OPENVINO_THROW("[GPU] Unsupported conversion from cldnn to onednn type");
     }
 }
 
@@ -285,7 +333,7 @@ cldnn::format convert_data_format(dnnl::memory::format_tag fmt) {
     return ret->first;
 }
 
-int64_t get_offset(const cldnn::layout& l, dnnl::memory::desc&& desc) {
+int64_t get_offset(const cldnn::layout& l, const dnnl::memory::desc& desc) {
     int64_t offset = 0;
     auto b_padding = l.data_padding._lower_size[0];
     auto f_padding = l.data_padding._lower_size[1];
@@ -300,24 +348,29 @@ int64_t get_offset(const cldnn::layout& l, dnnl::memory::desc&& desc) {
     }
 
     switch (desc.get_data_type()) {
-    case dnnl::memory::data_type::s4:
-    case dnnl::memory::data_type::u4:
-    case dnnl::memory::data_type::f4_e2m1:
-        return offset / 2;
-    case dnnl::memory::data_type::s8:
-    case dnnl::memory::data_type::u8:
-    case dnnl::memory::data_type::f8_e4m3:
-    case dnnl::memory::data_type::f8_e5m2:
-    case dnnl::memory::data_type::e8m0:
-        return offset;
-    case dnnl::memory::data_type::f16:
-    case dnnl::memory::data_type::bf16:
-        return (offset * 2);
-    case dnnl::memory::data_type::f32:
-    case dnnl::memory::data_type::s32:
-        return (offset * 4);
-    default:
-        throw std::runtime_error(std::string("Unsupported offset for dnnl_data_type_t ") + dnnl_dt2str(static_cast<dnnl_data_type_t>(desc.get_data_type())));
+        case dnnl::memory::data_type::u2:
+            return offset / 4;
+        case dnnl::memory::data_type::u3:
+            OPENVINO_ASSERT(offset % 8 == 0, "[GPU] u3 memory offset must be byte aligned, but got element offset ", offset);
+            return offset * 3 / 8;
+        case dnnl::memory::data_type::s4:
+        case dnnl::memory::data_type::u4:
+        case dnnl::memory::data_type::f4_e2m1:
+            return offset / 2;
+        case dnnl::memory::data_type::s8:
+        case dnnl::memory::data_type::u8:
+        case dnnl::memory::data_type::f8_e4m3:
+        case dnnl::memory::data_type::f8_e5m2:
+        case dnnl::memory::data_type::e8m0:
+            return offset;
+        case dnnl::memory::data_type::f16:
+        case dnnl::memory::data_type::bf16:
+            return (offset * 2);
+        case dnnl::memory::data_type::f32:
+        case dnnl::memory::data_type::s32:
+            return (offset * 4);
+        default:
+            OPENVINO_THROW("[GPU] Unsupported offset for dnnl_data_type_t ", dnnl_dt2str(static_cast<dnnl_data_type_t>(desc.get_data_type())));
     }
 }
 
@@ -368,7 +421,7 @@ public:
     }
 
     // Preserves the original tensor rank during conversion. cldnn::layout only supports 4D to 6D tensors.
-    // If it's a blocked format or grouped format, a 4D tensor cannot be converted to 3D, so it must be set by the caller.
+    // A blocked format keeps 4D without it; other formats with no 3D entry (e.g. grouped ones) need it set by the caller.
     MemoryDescriptorBuilder& keep_rank() {
         _keep_rank = true;
         return *this;
@@ -463,6 +516,9 @@ private:
                     fmt_tag = it->second;
                 } else if (_layout.format == cldnn::format::custom) {
                     fmt_tag = dnnl::memory::format_tag::any;
+                } else if (cldnn::format::is_blocked(_layout.format)) {
+                    // format_map_cldnn_4d_to_onednn_3d has no blocked format: keep the 4D dims, as keep_rank() does
+                    dims = convert_tensor(_layout.get_tensor(), cldnn::format::dimension(_layout.format), cldnn::format::is_grouped(_layout.format));
                 } else {
                     OPENVINO_THROW("[GPU] Unexpected layout format " + _layout.to_short_string());
                 }
@@ -483,8 +539,9 @@ private:
 
         switch (fmt) {
         case dnnl::memory::format_tag::ab:
+            strides.push_back(std::accumulate(padded_dims.begin() + 1, padded_dims.end(), int64_t{1},
+                                              [](int64_t stride, int64_t dim) { return stride * dim; }));
             strides.push_back(1);
-            strides.push_back(padded_dims[0]);
             break;
 
         case dnnl::memory::format_tag::abc:
@@ -590,6 +647,12 @@ std::tuple<dnnl::memory::desc, dnnl::memory::desc, dnnl::memory::desc> get_conv_
     auto input_desc = input_mdb.build();
     auto weights_desc = weights_mdb.build();
     auto output_desc = output_mdb.build();
+
+    // The rank-3 path pins a plain format_tag so that 1D activations stay representable in cldnn. Weights are converted
+    // by the oneDNN weights reorder, so keep format_tag::any and let oneDNN choose their layout as in the 4D/5D paths.
+    if (weights_desc.get_ndims() == 3) {
+        weights_desc = dnnl::memory::desc(weights_desc.get_dims(), weights_desc.get_data_type(), dnnl::memory::format_tag::any);
+    }
 
     GPU_DEBUG_TRACE_DETAIL << "input: " << input_layout.to_short_string() << " -> " << memory_desc_to_string(input_desc) << std::endl;
     GPU_DEBUG_TRACE_DETAIL << "weights: " << weights_layout.to_short_string() << " -> " << memory_desc_to_string(weights_desc) << std::endl;
@@ -719,7 +782,7 @@ cldnn::format find_format(dnnl::memory::desc desc, bool is_grouped) {
             for (size_t idx = 0; idx < candidate_trait.block_sizes.size(); idx++) {
                 auto block_idx = static_cast<dnnl_dim_t>(candidate_trait.block_sizes[idx].first);
                 auto block_size = static_cast<dnnl_dim_t>(candidate_trait.block_sizes[idx].second);
-                if (is_grouped && candidate_trait.is_group_char(candidate_trait.internal_order[block_idx])) {
+                if (is_grouped && format_traits::is_group_char(candidate_trait.internal_order[block_idx])) {
                     // inner_idx gets the index of group dimension in mem::desc when blocked axis is group
                     auto inner_idx = candidate_trait.order.find_first_of(candidate_trait.internal_order[block_idx]);
                     if (desc.get_inner_blks()[idx] != block_size || desc.get_inner_idxs()[idx] != static_cast<dnnl_dim_t>(inner_idx)) {
@@ -816,29 +879,6 @@ dnnl::algorithm convert_activation_func(cldnn::activation_func func) {
     }
 }
 
-template <typename T>
-bool is_per_tensor(cldnn::data_node& node, int32_t& zp_val) {
-    auto ptr = node.get_attached_memory_ptr();
-    auto* engine = ptr->get_engine();
-    auto& stream = engine->get_service_stream();
-    auto num_elems = node.get_output_layout().count();
-    mem_lock<T, mem_lock_type::read> old_data{ptr, stream};
-    auto val = old_data[0];
-    for (size_t i = 1; i < num_elems; i++) {
-        if (val != old_data[i]) {
-            zp_val = DNNL_RUNTIME_S32_VAL;
-            return false;
-        }
-    }
-
-    zp_val = val;
-    return true;
-}
-
-template bool is_per_tensor<int8_t>(cldnn::data_node& node, int32_t& zp_val);
-template bool is_per_tensor<uint8_t>(cldnn::data_node& node, int32_t& zp_val);
-template bool is_per_tensor<int32_t>(cldnn::data_node& node, int32_t& zp_val);
-
 static std::string get_external_order(const std::vector<size_t>& order, bool is_weights, bool is_grouped) {
     cldnn::format default_fmt = format::get_default_format(order.size(), is_weights, is_grouped);
     const auto& default_order = default_fmt.order();
@@ -887,7 +927,12 @@ cldnn::format_traits convert_memory_desc_to_traits(const dnnl::memory::desc& des
     const int group_num = is_grouped ? 1 : 0;
     const int spatial_size = std::max<int>(ndims - batch_num - feature_num - group_num, 0);
 
-    std::string internal_order = is_weights ? (is_grouped ? "oixyz???g" : "oixyz") : "bfxyzwuv";
+    std::string internal_order = [is_weights, is_grouped]() {
+        if (!is_weights) {
+            return "bfxyzwuv";
+        }
+        return is_grouped ? "oixyz???g" : "oixyz";
+    }();
 
     const size_t max_spatial = 2 + (is_weights ? 3 : 6);
     const size_t last_spatial_offset = 2 + spatial_size;
@@ -988,23 +1033,81 @@ size_t get_post_ops_count(const program_node& node) {
     return onednn_post_ops_count;
 }
 
+bool is_supported_prelu_slope(const program_node& node, const layout& output_layout, const layout& slope_layout) {
+    if (slope_layout.is_dynamic()) {
+        return false;
+    }
+    if (slope_layout.count() == 1) {
+        return true;
+    }
+
+    auto output_shape = output_layout.get_partial_shape();
+    const bool is_3d_fc = node.is_type<fully_connected>() && node.as<fully_connected>().get_primitive()->input_size > 2;
+    const size_t channel_axis = is_3d_fc ? 2 : 1;
+    const auto slope_shape = slope_layout.get_shape();
+    // A deconvolution with a dynamic input reports a fully dynamic output, so take its output features from the weights
+    if (node.is_type<deconvolution>() && output_shape.rank().is_static() && output_shape.size() > channel_axis && output_shape[channel_axis].is_dynamic()) {
+        const auto& deconv = node.as<deconvolution>();
+        const auto& weights_layout = deconv.weights().get_output_layout();
+        if (weights_layout.is_static()) {
+            const auto oiyx_weights = weights_layout.convert_to_weights_layout(deconv.get_primitive()->grouped_weights_shape);
+            output_shape[channel_axis] = ov::Dimension(oiyx_weights.group() * oiyx_weights.ofm());
+        }
+    }
+    if (output_shape.rank().is_dynamic() || output_shape.size() <= channel_axis || output_shape[channel_axis].is_dynamic()) {
+        return false;
+    }
+
+    const auto channel_size = static_cast<size_t>(output_shape[channel_axis].get_length());
+    if (slope_shape.size() == 1) {
+        return slope_shape[0] == channel_size;
+    }
+    // FC slope layouts use the logical per-output-channel axis even when the producer layout is rank-expanded.
+    if (node.is_type<fully_connected>()) {
+        return slope_shape.size() > channel_axis && slope_shape[channel_axis] == slope_layout.count();
+    }
+    if (slope_shape.size() > output_shape.size()) {
+        return false;
+    }
+
+    const auto offset = output_shape.size() - slope_shape.size();
+    bool has_channel_axis = false;
+    for (size_t i = 0; i < slope_shape.size(); ++i) {
+        const auto output_axis = i + offset;
+        if (output_axis == channel_axis) {
+            has_channel_axis = true;
+            if (slope_shape[i] != channel_size) {
+                return false;
+            }
+        } else if (slope_shape[i] != 1) {
+            return false;
+        }
+    }
+    return has_channel_axis;
+}
+
 bool is_supported_post_ops(const program_node& node) {
     if (get_post_ops_count(node) > 32) {
         return false;
     }
 
-    for (const auto& fo : node.get_fused_primitives()) {
-        if (fo.is_type<activation>()) {
+    const auto& fused_primitives = node.get_fused_primitives();
+    return std::all_of(fused_primitives.begin(), fused_primitives.end(), [&node](const auto& fo) {
+        if (fo.template is_type<activation>()) {
             // Some activations aren't implemented in oneDNN
-            auto activation_prim = fo.typed_desc<activation>();
+            auto activation_prim = fo.template typed_desc<activation>();
             if (activation_prim->activation_function == activation_func::negative || activation_prim->activation_function == activation_func::negation ||
                 activation_prim->activation_function == activation_func::sign) {
                 return false;
             }
+            if (activation_prim->activation_function == activation_func::relu_negative_slope && activation_prim->additional_params_input.is_valid() &&
+                fo.has_outer_dep() &&
+                !is_supported_prelu_slope(node, node.get_output_layout(), node.get_dependency(fo.outer_dep_start_idx).get_output_layout())) {
+                return false;
+            }
         }
-    }
-
-    return true;
+        return true;
+    });
 }
 
 bool is_supported_pad(const layout& layout) {

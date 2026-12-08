@@ -5,22 +5,29 @@
 #include "test_utils.h"
 
 #include "intel_gpu/op/stateless_kv.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/scatter_update.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
-
-#include <algorithm>
-#include <numeric>
+#include "stateless_kv_inst.h"
 
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
-#include <intel_gpu/primitives/stateless_kv.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
+#include <intel_gpu/primitives/stateless_kv.hpp>
 
-#include "stateless_kv_inst.h"
+#include <algorithm>
+#include <numeric>
+#include <optional>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -28,6 +35,7 @@ using namespace ::tests;
 struct stateless_kv_runtime_params {
     int64_t new_token_len;
     int64_t seq_len;
+    int64_t cur_seq_len;
     bool is_seq_len_present_len;
     bool has_pos_idx;
     bool use_caching = false;
@@ -35,38 +43,94 @@ struct stateless_kv_runtime_params {
 
 class stateless_kv_runtime : public testing::TestWithParam<stateless_kv_runtime_params> {};
 
-namespace {
+TEST(stateless_kv_runtime, null_sequence_length_memory) {
+    kernel_impl_params impl_params;
+    impl_params.memory_deps.emplace(2, nullptr);
 
-topology make_stateless_kv_topology(const layout& new_token_layout, data_types result_type = data_types::f32) {
-    auto kv = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("present_len")}, 2, true);
-    kv.num_outputs = 2;
-    kv.output_data_types = {data_types::f32, data_types::f32};
-    return topology(input_layout("past", layout{ov::PartialShape{1, 2, -1, 4}, data_types::f32, format::bfyx}),
-                    input_layout("new_token", new_token_layout),
-                    input_layout("present_len", layout{ov::PartialShape{1}, data_types::i64, format::bfyx}),
-                    kv,
-                    reorder("result", input_info("stateless_kv", 0), format::bfyx, result_type));
+    stateless_kv desc;
+    EXPECT_THROW(stateless_kv_inst::compute_runtime_state(impl_params, desc), ov::Exception);
 }
 
-std::vector<float> expected_concatenated_cache(const std::vector<float>& past_values, const std::vector<float>& token_values,
-                                               const ov::Shape& past_shape, size_t output_capacity, size_t logical_past_len) {
+static topology make_stateless_kv_topology(const layout& new_token_layout, data_types result_type = data_types::f32, bool indirect_past = false) {
+    topology topology;
+    const auto past_id = indirect_past ? "past_unsqueeze" : "past";
+    if (indirect_past) {
+        topology.add(input_layout("past", layout{ov::PartialShape{2, -1, 4}, data_types::f32, format::bfyx}));
+        topology.add(reshape("past_unsqueeze", input_info("past"), false, {0}, ov::PartialShape{1, 2, -1, 4}, reshape::reshape_mode::unsqueeze));
+    } else {
+        topology.add(input_layout("past", layout{ov::PartialShape{1, 2, -1, 4}, data_types::f32, format::bfyx}));
+    }
+
+    auto kv = stateless_kv("stateless_kv", {input_info(past_id), input_info("new_token"), input_info("present_len")}, 2, true);
+    kv.num_outputs = 2;
+    kv.output_data_types = {data_types::f32, data_types::f32};
+    topology.add(input_layout("new_token", new_token_layout));
+    topology.add(input_layout("present_len", layout{ov::PartialShape{1}, data_types::i64, format::bfyx}));
+    topology.add(kv);
+    topology.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, result_type));
+    return topology;
+}
+
+// Rows [0, token_count) hold plane * 1000 + absolute position; the remaining rows are -1.
+static std::vector<float> make_token_values(int64_t batch, int64_t heads, int64_t head_size, int64_t capacity, int64_t first_token_id, int64_t token_count) {
+    std::vector<float> values(static_cast<size_t>(batch * heads * capacity * head_size), -1.0f);
+    for (int64_t plane = 0; plane < batch * heads; ++plane) {
+        for (int64_t row = 0; row < token_count; ++row) {
+            const auto offset = (plane * capacity + row) * head_size;
+            std::fill_n(values.begin() + offset, head_size, static_cast<float>(plane * 1000 + first_token_id + row));
+        }
+    }
+    return values;
+}
+
+// Returns the full [batch, heads, output_capacity, head_size] cache; only the first new_seq_len token rows are appended.
+static std::vector<float> expected_concatenated_cache(const std::vector<float>& past_values,
+                                                      const std::vector<float>& token_values,
+                                                      const ov::Shape& past_shape,
+                                                      size_t output_capacity,
+                                                      size_t logical_past_len,
+                                                      std::optional<size_t> new_seq_len = std::nullopt) {
     const size_t planes = past_shape[0] * past_shape[1];
     const size_t past_capacity = past_shape[2];
     const size_t head_size = past_shape[3];
     const size_t token_len = token_values.size() / (planes * head_size);
+    OPENVINO_ASSERT(!new_seq_len.has_value() || *new_seq_len <= token_len, "new_seq_len exceeds token len");
+    const size_t copy_len = new_seq_len.value_or(token_len);
+    OPENVINO_ASSERT(copy_len + logical_past_len <= output_capacity, "appended tokens exceed output capacity");
     std::vector<float> expected(planes * output_capacity * head_size);
     for (size_t plane = 0; plane < planes; ++plane) {
-        std::copy_n(past_values.begin() + plane * past_capacity * head_size,
-                    past_capacity * head_size,
-                    expected.begin() + plane * output_capacity * head_size);
+        std::copy_n(past_values.begin() + plane * past_capacity * head_size, past_capacity * head_size, expected.begin() + plane * output_capacity * head_size);
         std::copy_n(token_values.begin() + plane * token_len * head_size,
-                    token_len * head_size,
+                    copy_len * head_size,
                     expected.begin() + (plane * output_capacity + logical_past_len) * head_size);
     }
     return expected;
 }
 
-}  // namespace
+// Copies the first seq_len rows of each [batch, heads] plane of a dense [batch, heads, capacity, head_size] source
+static std::vector<float> copy_partial_seqlen(const float* src, int64_t batch, int64_t heads, int64_t head_size, int64_t capacity, int64_t seq_len) {
+    std::vector<float> values(static_cast<size_t>(batch * heads * seq_len * head_size));
+    auto dst = values.begin();
+    for (int64_t plane = 0; plane < batch * heads; ++plane) {
+        dst = std::copy_n(src + plane * capacity * head_size, seq_len * head_size, dst);
+    }
+    return values;
+}
+
+static std::vector<float> read_token_values(const memory::ptr& output, int64_t batch, int64_t heads, int64_t head_size, int64_t token_count) {
+    const auto& output_layout = output->get_layout();
+    const auto shape = output_layout.get_shape();
+    OPENVINO_ASSERT(shape.size() == 4 && static_cast<int64_t>(shape[0]) == batch && static_cast<int64_t>(shape[1]) == heads &&
+                        static_cast<int64_t>(shape[3]) == head_size && static_cast<int64_t>(shape[2]) >= token_count,
+                    "output shape does not match the requested batch/heads/head_size/token_count");
+    // A view keeps the buffer's physical seq length as shape + padding; other dims must be unpadded.
+    const auto padded = output_layout.get_padded_dims();
+    OPENVINO_ASSERT(padded[0] == batch && padded[1] == heads && padded[3] == head_size, "only the seq dim may be padded");
+    const auto capacity = padded[2];
+    const auto base_offset = output_layout.get_linear_offset();
+    mem_lock<float, mem_lock_type::read> output_lock(output, get_test_stream());
+    return copy_partial_seqlen(output_lock.data() + base_offset, batch, heads, head_size, capacity, token_count);
+}
 
 TEST_P(stateless_kv_runtime, output_memory_reuse) {
     const auto& params = GetParam();
@@ -76,14 +140,23 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     constexpr int64_t batch = 1;
     constexpr int64_t heads = 2;
     constexpr int64_t head_size = 4;
-    const auto logical_past_len = params.is_seq_len_present_len ? params.seq_len - params.new_token_len : params.seq_len;
-    const auto logical_present_len = params.is_seq_len_present_len ? params.seq_len : params.seq_len + params.new_token_len;
-    const auto output_capacity = std::max(past_capacity, logical_present_len);
-    const bool reuse_past_buffer = logical_present_len <= past_capacity;
+    const bool has_cur_len = params.cur_seq_len != -1;
+    const auto new_seq_len = has_cur_len ? params.cur_seq_len : params.new_token_len;
+    const auto logical_past_len = params.is_seq_len_present_len ? params.seq_len - new_seq_len : params.seq_len;
+    const auto logical_present_len = params.is_seq_len_present_len ? params.seq_len : params.seq_len + new_seq_len;
+    const auto padded_present_len = logical_past_len + params.new_token_len;
+    const auto output_capacity = std::max(past_capacity, padded_present_len);
+    const bool reuse_past_buffer = padded_present_len <= past_capacity;
     const auto past_layout = layout{ov::PartialShape{batch, heads, past_capacity, head_size}, data_types::f32, format::bfyx};
     const auto new_token_layout = layout{ov::PartialShape{batch, heads, params.new_token_len, head_size}, data_types::f32, format::bfyx};
     const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
     const auto pos_idx_layout = layout{ov::PartialShape{params.new_token_len}, data_types::i32, format::bfyx};
+
+    if (has_cur_len) {
+        ASSERT_FALSE(params.has_pos_idx);
+        ASSERT_GT(params.cur_seq_len, 0);
+        ASSERT_LE(params.cur_seq_len, params.new_token_len);
+    }
 
     std::vector<input_info> stateless_kv_inputs = {
         input_info("past"),
@@ -93,7 +166,10 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     if (params.has_pos_idx) {
         stateless_kv_inputs.emplace_back("pos_idx");
     }
-    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len);
+    if (has_cur_len) {
+        stateless_kv_inputs.emplace_back("cur_seq_len");
+    }
+    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, -1, params.has_pos_idx);
     stateless_kv_prim.num_outputs = 2;
     stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
 
@@ -103,6 +179,9 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     topology.add(input_layout("present_len", seq_len_layout));
     if (params.has_pos_idx) {
         topology.add(input_layout("pos_idx", pos_idx_layout));
+    }
+    if (has_cur_len) {
+        topology.add(input_layout("cur_seq_len", seq_len_layout));
     }
     topology.add(stateless_kv_prim);
     topology.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
@@ -117,14 +196,9 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     auto new_token = engine.allocate_memory(new_token_layout);
     auto seq_len = engine.allocate_memory(seq_len_layout);
     auto pos_idx = engine.allocate_memory(pos_idx_layout);
-    std::vector<float> past_values(past_layout.count());
-    std::vector<float> new_token_values(new_token_layout.count());
-    for (size_t i = 0; i < past_values.size(); ++i) {
-        past_values[i] = static_cast<float>(i);
-    }
-    for (size_t i = 0; i < new_token_values.size(); ++i) {
-        new_token_values[i] = static_cast<float>(1000 + i);
-    }
+    auto cur_seq_len = engine.allocate_memory(seq_len_layout);
+    const auto past_values = make_token_values(batch, heads, head_size, past_capacity, 0, logical_past_len);
+    const auto new_token_values = make_token_values(batch, heads, head_size, params.new_token_len, logical_past_len, params.new_token_len);
     set_values(past, past_values);
     set_values(new_token, new_token_values);
     set_values<int64_t>(seq_len, {params.seq_len});
@@ -132,13 +206,17 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     std::iota(pos_idx_values.begin(), pos_idx_values.end(), static_cast<int32_t>(logical_past_len));
     set_values(pos_idx, pos_idx_values);
 
-    const auto expected = expected_concatenated_cache(past_values, new_token_values, past_layout.get_shape(), output_capacity, logical_past_len);
+    const auto expected = expected_concatenated_cache(past_values, new_token_values, past_layout.get_shape(), output_capacity, logical_past_len, new_seq_len);
 
     network.set_input_data("past", past);
     network.set_input_data("new_token", new_token);
     network.set_input_data("present_len", seq_len);
     if (params.has_pos_idx) {
         network.set_input_data("pos_idx", pos_idx);
+    }
+    if (has_cur_len) {
+        set_values<int64_t>(cur_seq_len, {params.cur_seq_len});
+        network.set_input_data("cur_seq_len", cur_seq_len);
     }
     network.set_output_memory("result", past);
 
@@ -155,39 +233,270 @@ TEST_P(stateless_kv_runtime, output_memory_reuse) {
     EXPECT_TRUE(engine.is_the_same_buffer(*output1, *output0));
     EXPECT_EQ(engine.is_the_same_buffer(*output0, *past), reuse_past_buffer);
     EXPECT_EQ(output0->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, output_capacity, head_size}));
-    EXPECT_EQ(output1->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, logical_present_len, head_size}));
+    EXPECT_EQ(output1->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, padded_present_len, head_size}));
     ASSERT_NE(output0->get_mem_tracker(), nullptr);
     ASSERT_GE(output0->get_mem_tracker()->size(), output0->get_layout().bytes_count());
 
-    mem_lock<float, mem_lock_type::read> output_lock(output0, get_test_stream());
-    const std::vector<float> actual(output_lock.begin(), output_lock.begin() + expected.size());
-    EXPECT_THAT(actual, testing::ElementsAreArray(expected));
+    const auto expected_present = copy_partial_seqlen(expected.data(), batch, heads, head_size, output_capacity, logical_present_len);
+    EXPECT_THAT(read_token_values(output0, batch, heads, head_size, logical_present_len), testing::ElementsAreArray(expected_present));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          stateless_kv_runtime,
-                         testing::Values(stateless_kv_runtime_params{2, 15, true, false},
-                                         stateless_kv_runtime_params{1, 16, true, false},
-                                         stateless_kv_runtime_params{2, 18, true, false},
-                                         stateless_kv_runtime_params{2, 13, false, false},
-                                         stateless_kv_runtime_params{1, 15, false, false},
-                                         stateless_kv_runtime_params{2, 15, false, false},
-                                         stateless_kv_runtime_params{2, 16, false, false},
-                                         stateless_kv_runtime_params{2, 15, true, true},
-                                         stateless_kv_runtime_params{1, 16, true, true},
-                                         stateless_kv_runtime_params{2, 18, true, true},
-                                         stateless_kv_runtime_params{2, 13, false, true},
-                                         stateless_kv_runtime_params{1, 15, false, true},
-                                         stateless_kv_runtime_params{2, 16, false, true},
-                                         stateless_kv_runtime_params{2, 15, true, false, true},
-                                         stateless_kv_runtime_params{2, 15, false, false, true},
-                                         stateless_kv_runtime_params{2, 15, true, true, true}),
+                         testing::Values(stateless_kv_runtime_params{4, 0, -1, false, false},
+                                         stateless_kv_runtime_params{2, 15, -1, true, false},
+                                         stateless_kv_runtime_params{1, 16, -1, true, false},
+                                         stateless_kv_runtime_params{2, 18, -1, true, false},
+                                         stateless_kv_runtime_params{2, 13, -1, false, false},
+                                         stateless_kv_runtime_params{1, 15, -1, false, false},
+                                         stateless_kv_runtime_params{2, 15, -1, false, false},
+                                         stateless_kv_runtime_params{2, 16, -1, false, false},
+                                         stateless_kv_runtime_params{2, 15, -1, true, true},
+                                         stateless_kv_runtime_params{1, 16, -1, true, true},
+                                         stateless_kv_runtime_params{2, 18, -1, true, true},
+                                         stateless_kv_runtime_params{2, 13, -1, false, true},
+                                         stateless_kv_runtime_params{1, 15, -1, false, true},
+                                         stateless_kv_runtime_params{2, 16, -1, false, true},
+                                         stateless_kv_runtime_params{2, 15, -1, true, false, true},
+                                         stateless_kv_runtime_params{2, 15, -1, false, false, true},
+                                         stateless_kv_runtime_params{2, 15, -1, true, true, true},
+                                         stateless_kv_runtime_params{4, 13, 1, false, false},
+                                         stateless_kv_runtime_params{4, 14, 2, true, false},
+                                         stateless_kv_runtime_params{4, 16, 1, true, false},
+                                         stateless_kv_runtime_params{4, 15, 4, false, false},
+                                         stateless_kv_runtime_params{4, 0, 2, false, false},
+                                         stateless_kv_runtime_params{4, 15, 2, false, false},
+                                         stateless_kv_runtime_params{4, 17, 3, true, false},
+                                         stateless_kv_runtime_params{4, 13, 1, false, false, true},
+                                         stateless_kv_runtime_params{4, 17, 3, true, false, true}),
                          [](const testing::TestParamInfo<stateless_kv_runtime_params>& info) {
                              const auto& params = info.param;
                              return std::string{params.is_seq_len_present_len ? "PresentSeq" : "PastSeq"} + std::to_string(params.seq_len) + "_NewToken" +
-                                    std::to_string(params.new_token_len) + (params.has_pos_idx ? "_Scatter" : "_Concat") +
-                                    (params.use_caching ? "_cached" : "");
+                                    std::to_string(params.new_token_len) + (params.cur_seq_len != -1 ? "_Cur" + std::to_string(params.cur_seq_len) : "") +
+                                    (params.has_pos_idx ? "_Scatter" : "_Concat") + (params.use_caching ? "_cached" : "");
                          });
+
+// Absolute position of the first resident row in a window-sized rolling cache.
+static int64_t swa_get_front_idx(int64_t seq_len, int64_t capacity, int64_t window_size) {
+    if (seq_len <= capacity)
+        return int64_t{0};
+    const auto rolling_gap = capacity - window_size + 1;
+    return rolling_gap * (1 + (seq_len - capacity - 1) / rolling_gap);
+}
+
+struct stateless_kv_swa_runtime_params : stateless_kv_runtime_params {
+    stateless_kv_swa_runtime_params(int64_t new_token_len,
+                                    int64_t past_seq_len,
+                                    int64_t cur_seq_len,
+                                    bool reuse_present_buffer,
+                                    bool use_caching = false,
+                                    bool is_swc = true)
+        : stateless_kv_runtime_params{new_token_len, past_seq_len, cur_seq_len, false, false, use_caching},
+          reuse_present_buffer(reuse_present_buffer),
+          is_swc(is_swc) {}
+
+    bool reuse_present_buffer;
+    bool is_swc;
+};
+
+class stateless_kv_swa_runtime : public testing::TestWithParam<stateless_kv_swa_runtime_params> {};
+
+TEST_P(stateless_kv_swa_runtime, swa_memory) {
+    const auto& params = GetParam();
+    auto& engine = get_test_engine();
+
+    constexpr int64_t past_capacity = 16;
+    constexpr int64_t batch = 1;
+    constexpr int64_t heads = 2;
+    constexpr int64_t head_size = 4;
+    constexpr int64_t window_size = 4;
+    ASSERT_FALSE(params.has_pos_idx);
+    ASSERT_FALSE(params.is_seq_len_present_len);
+    const bool has_cur_len = params.cur_seq_len != -1;
+    if (has_cur_len) {
+        ASSERT_GT(params.cur_seq_len, 0);
+        ASSERT_LE(params.cur_seq_len, params.new_token_len);
+    }
+    const auto new_token_size = params.new_token_len;
+    const auto new_seq_len = has_cur_len ? params.cur_seq_len : new_token_size;
+
+    const auto past_seq_len = params.seq_len;
+    const auto present_seq_len = past_seq_len + new_seq_len;
+    const auto padded_seq_len = past_seq_len + new_token_size;
+    const auto past_front_idx = params.is_swc ? swa_get_front_idx(past_seq_len, past_capacity, window_size) : 0;
+    const auto present_front_idx = params.is_swc ? swa_get_front_idx(present_seq_len, past_capacity, window_size) : 0;
+    const auto padded_front_idx = params.is_swc ? swa_get_front_idx(padded_seq_len, past_capacity, window_size) : 0;
+    // A non-SWC cache grows the present buffer instead of rolling.
+    const auto present_capacity = params.is_swc ? past_capacity : std::max(past_capacity, padded_seq_len);
+    const auto is_capacity_overflow = padded_front_idx > past_front_idx;
+    const auto past_resident_len = past_seq_len - past_front_idx;
+    const auto present_resident_len = present_seq_len - present_front_idx;
+    const auto sdpa_front_idx = std::max<int64_t>(0, past_seq_len - window_size + 1);
+    const auto sdpa_seq_len = present_seq_len - sdpa_front_idx;
+    const auto sdpa_buffer_seq_len = new_token_size + std::min<int64_t>(window_size - 1, past_seq_len);
+
+    const auto past_layout = layout{ov::PartialShape{batch, heads, past_capacity, head_size}, data_types::f32, format::bfyx};
+    const auto new_token_layout = layout{ov::PartialShape{batch, heads, params.new_token_len, head_size}, data_types::f32, format::bfyx};
+    const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+
+    std::vector<input_info> stateless_kv_inputs = {input_info("past"), input_info("new_token"), input_info("seq_len")};
+    if (has_cur_len) {
+        stateless_kv_inputs.emplace_back("cur_seq_len");
+    }
+    auto stateless_kv_prim = stateless_kv("stateless_kv", stateless_kv_inputs, 2, params.is_seq_len_present_len, window_size, false, params.is_swc);
+    stateless_kv_prim.num_outputs = 2;
+    stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
+
+    topology topology;
+    topology.add(input_layout("past", layout{ov::PartialShape{batch, heads, -1, head_size}, data_types::f32, format::bfyx}));
+    topology.add(input_layout("new_token", new_token_layout));
+    topology.add(input_layout("seq_len", seq_len_layout));
+    if (has_cur_len) {
+        topology.add(input_layout("cur_seq_len", seq_len_layout));
+    }
+    topology.add(stateless_kv_prim);
+    topology.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    auto network_ptr = get_network(engine, topology, config, get_test_stream_ptr(), params.use_caching);
+    auto& network = *network_ptr;
+
+    auto past = engine.allocate_memory(past_layout);
+    auto new_token = engine.allocate_memory(new_token_layout);
+    auto seq_len = engine.allocate_memory(seq_len_layout);
+    auto cur_seq_len = engine.allocate_memory(seq_len_layout);
+    set_values(past, make_token_values(batch, heads, head_size, past_capacity, past_front_idx, past_resident_len));
+    set_values(new_token, make_token_values(batch, heads, head_size, params.new_token_len, past_seq_len, params.new_token_len));
+    set_values<int64_t>(seq_len, {params.seq_len});
+    network.set_input_data("past", past);
+    network.set_input_data("new_token", new_token);
+    network.set_input_data("seq_len", seq_len);
+    if (has_cur_len) {
+        set_values<int64_t>(cur_seq_len, {params.cur_seq_len});
+        network.set_input_data("cur_seq_len", cur_seq_len);
+    }
+    network.set_output_memory("result", past);
+
+    const auto outputs = network.execute();
+    const auto stateless_kv_inst = network.get_primitive("stateless_kv");
+    const auto present = stateless_kv_inst->output_memory_ptr(0);
+    const auto sdpa = stateless_kv_inst->output_memory_ptr(1);
+    const auto result = outputs.at("result").get_memory();
+
+    ASSERT_NE(present, nullptr);
+    ASSERT_NE(sdpa, nullptr);
+    ASSERT_NE(result, nullptr);
+    EXPECT_TRUE(engine.is_the_same_buffer(*present, *result));
+    EXPECT_EQ(engine.is_the_same_buffer(*present, *past), present_capacity == past_capacity);
+    ASSERT_EQ(params.reuse_present_buffer, !is_capacity_overflow);
+    EXPECT_EQ(engine.is_the_same_buffer(*sdpa, *present), params.reuse_present_buffer);
+    ASSERT_EQ(present->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, present_capacity, head_size}));
+    ASSERT_EQ(sdpa->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, sdpa_buffer_seq_len, head_size}));
+
+    const auto present_ref = make_token_values(batch, heads, head_size, present_resident_len, present_front_idx, present_resident_len);
+    const auto sdpa_ref = make_token_values(batch, heads, head_size, sdpa_seq_len, sdpa_front_idx, sdpa_seq_len);
+    EXPECT_THAT(read_token_values(present, batch, heads, head_size, present_resident_len), testing::ElementsAreArray(present_ref));
+    EXPECT_THAT(read_token_values(sdpa, batch, heads, head_size, sdpa_seq_len), testing::ElementsAreArray(sdpa_ref));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         stateless_kv_swa_runtime,
+                         testing::Values(stateless_kv_swa_runtime_params{1, 0, -1, true},     // empty past, no rolling
+                                         stateless_kv_swa_runtime_params{16, 0, -1, true},    // empty past, fills capacity without rolling
+                                         stateless_kv_swa_runtime_params{17, 0, -1, false},   // empty past, rolls
+                                         stateless_kv_swa_runtime_params{1, 14, -1, true},    // no previous overflow, no rolling
+                                         stateless_kv_swa_runtime_params{1, 16, -1, false},   // no previous overflow, token 0 rolls
+                                         stateless_kv_swa_runtime_params{3, 16, -1, false},   // no previous overflow, token 0 rolls
+                                         stateless_kv_swa_runtime_params{3, 15, -1, false},   // no previous overflow, token 1 rolls
+                                         stateless_kv_swa_runtime_params{13, 15, -1, false},  // rolling with sdpa being same length with capacity
+                                         stateless_kv_swa_runtime_params{1, 17, -1, true},    // previous overflow, no rolling
+                                         stateless_kv_swa_runtime_params{1, 29, -1, false},   // previous overflow, token 0 rolls
+                                         stateless_kv_swa_runtime_params{3, 29, -1, false},   // previous overflow, token 0 rolls
+                                         stateless_kv_swa_runtime_params{3, 28, -1, false},   // previous overflow, token 1 rolls
+                                         stateless_kv_swa_runtime_params{16, 29, -1, false},  // block crosses multiple eviction boundaries
+                                         stateless_kv_swa_runtime_params{1, 0, -1, true, true},
+                                         stateless_kv_swa_runtime_params{1, 14, -1, true, true},
+                                         stateless_kv_swa_runtime_params{3, 16, -1, false, true},
+                                         stateless_kv_swa_runtime_params{16, 29, -1, false, true},
+                                         stateless_kv_swa_runtime_params{3, 15, 1, false},   // overflow, no rolling
+                                         stateless_kv_swa_runtime_params{3, 16, 2, false},   // ovrflow and token 1 rolls
+                                         stateless_kv_swa_runtime_params{16, 0, 1, true},    // empty past, fills capacity without rolling
+                                         stateless_kv_swa_runtime_params{16, 29, 5, false},  // overflow crosses multiple eviction boundaries, token 5 rolls
+                                         stateless_kv_swa_runtime_params{3, 15, 1, false, true},
+                                         stateless_kv_swa_runtime_params{1, 0, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{1, 10, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 3, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 13, -1, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 12, 2, true, false, false},
+                                         stateless_kv_swa_runtime_params{3, 12, 2, true, true, false},
+                                         stateless_kv_swa_runtime_params{3, 15, -1, true, false, false},   // non-SWC overflow and grows
+                                         stateless_kv_swa_runtime_params{4, 14, 2, true, false, false},    // non-SWC overflow and grows with padding
+                                         stateless_kv_swa_runtime_params{3, 15, -1, true, true, false}),
+                         [](const testing::TestParamInfo<stateless_kv_swa_runtime_params>& info) {
+                             const auto& params = info.param;
+                             return std::string{"Past"} + std::to_string(params.seq_len) + "_NewToken" + std::to_string(params.new_token_len) +
+                                    (params.cur_seq_len != -1 ? "_Cur" + std::to_string(params.cur_seq_len) : "") +
+                                    (params.reuse_present_buffer ? "_ReusePresent" : "_SeparateSDPA") + (params.use_caching ? "_cached" : "") +
+                                    (params.is_swc ? "" : "_NonSWC");
+                         });
+
+TEST(stateless_kv_runtime, swa_runtime_state_refresh) {
+    auto& engine = get_test_engine();
+
+    constexpr int64_t past_capacity = 16;
+    constexpr int64_t window_size = 4;
+    const auto past_layout = layout{ov::PartialShape{1, 2, past_capacity, 4}, data_types::f32, format::bfyx};
+    const auto new_token_layout = layout{ov::PartialShape{1, 2, 1, 4}, data_types::f32, format::bfyx};
+    const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+
+    auto primitive = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("past_len")}, 2, false, window_size, false, true);
+    primitive.num_outputs = 2;
+    primitive.output_data_types = {data_types::f32, data_types::f32};
+
+    topology topology(input_layout("past", layout{ov::PartialShape{1, 2, -1, 4}, data_types::f32, format::bfyx}),
+                      input_layout("new_token", new_token_layout),
+                      input_layout("past_len", seq_len_layout),
+                      primitive,
+                      reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network network(engine, topology, config);
+    auto past = engine.allocate_memory(past_layout);
+    auto new_token = engine.allocate_memory(new_token_layout);
+    auto past_len = engine.allocate_memory(seq_len_layout);
+    set_values(past, std::vector<float>(past_layout.count(), 0.0f));
+    set_values(new_token, std::vector<float>(new_token_layout.count(), 1.0f));
+    network.set_input_data("past", past);
+    network.set_input_data("new_token", new_token);
+    network.set_input_data("past_len", past_len);
+    network.set_output_memory("result", past);
+
+    const auto run_and_check = [&](int64_t absolute_past_len, bool expected_rolling) {
+        set_values<int64_t>(past_len, {absolute_past_len});
+        network.execute();
+        // Wait for kernels to complete so buffers aren't released while still in use
+        network.get_stream().finish();
+
+        const auto instance = std::dynamic_pointer_cast<cldnn::stateless_kv_inst>(network.get_primitive("stateless_kv"));
+        ASSERT_NE(instance, nullptr);
+        ASSERT_TRUE(instance->get_runtime_state().has_value());
+        const auto& state = *instance->get_runtime_state();
+        EXPECT_EQ(state.past_seq_len, absolute_past_len);
+        EXPECT_EQ(state.present_seq_len, absolute_past_len + 1);
+        EXPECT_EQ(state.new_token_size, 1);
+        EXPECT_EQ(state.is_rolling(), expected_rolling);
+        EXPECT_EQ(engine.is_the_same_buffer(*instance->output_memory_ptr(0), *instance->output_memory_ptr(1)), !expected_rolling);
+    };
+
+    run_and_check(14, false);
+    run_and_check(16, true);
+}
 
 TEST(stateless_kv_runtime, reallocation_across_executions) {
     auto& engine = get_test_engine();
@@ -229,8 +538,8 @@ TEST(stateless_kv_runtime, reallocation_across_executions) {
         set_values(new_token, new_token_values);
         set_values<int64_t>(seq_len, {present_len});
 
-        auto expected = expected_concatenated_cache(current_values, new_token_values, current_past->get_layout().get_shape(),
-                                                    output_capacity, logical_past_len);
+        auto expected =
+            expected_concatenated_cache(current_values, new_token_values, current_past->get_layout().get_shape(), output_capacity, logical_past_len);
 
         network.set_input_data("past", current_past);
         network.set_input_data("new_token", new_token);
@@ -253,9 +562,7 @@ TEST(stateless_kv_runtime, reallocation_across_executions) {
         ASSERT_NE(output0->get_mem_tracker(), nullptr);
         ASSERT_GE(output0->get_mem_tracker()->size(), output0->get_layout().bytes_count());
 
-        mem_lock<float, mem_lock_type::read> output_lock(output0, get_test_stream());
-        const std::vector<float> actual(output_lock.begin(), output_lock.begin() + expected.size());
-        EXPECT_THAT(actual, testing::ElementsAreArray(expected));
+        EXPECT_THAT(read_token_values(output0, batch, heads, head_size, output_capacity), testing::ElementsAreArray(expected));
 
         current_past = output0;
         current_values = std::move(expected);
@@ -266,6 +573,135 @@ TEST(stateless_kv_runtime, reallocation_across_executions) {
     run_and_verify(18, 2000.0f, false);
     run_and_verify(17, 3000.0f, true);
     run_and_verify(20, 4000.0f, false);
+}
+
+TEST(stateless_kv_runtime, swa_shape_changes) {
+    auto& engine = get_test_engine();
+
+    constexpr int64_t heads = 2;
+    constexpr int64_t head_size = 4;
+    constexpr int64_t window_size = 4;
+    constexpr int64_t new_token_len = 2;
+    const auto past_dyn_layout = layout{ov::PartialShape{-1, heads, -1, head_size}, data_types::f32, format::bfyx};
+    const auto new_token_dyn_layout = layout{ov::PartialShape{-1, heads, new_token_len, head_size}, data_types::f32, format::bfyx};
+    const auto seq_len_layout = layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
+
+    auto stateless_kv_prim = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("past_len")}, 2, false, window_size, false, true);
+    stateless_kv_prim.num_outputs = 2;
+    stateless_kv_prim.output_data_types = {data_types::f32, data_types::f32};
+
+    topology topology(input_layout("past", past_dyn_layout),
+                      input_layout("new_token", new_token_dyn_layout),
+                      input_layout("past_len", seq_len_layout),
+                      stateless_kv_prim,
+                      reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network network(engine, topology, config);
+    auto past_len = engine.allocate_memory(seq_len_layout);
+
+    auto run_and_verify = [&](int64_t batch, int64_t capacity, int64_t past_seq_len, bool expect_rolling) {
+        const auto present_seq_len = past_seq_len + new_token_len;
+        const auto past_front_idx = swa_get_front_idx(past_seq_len, capacity, window_size);
+        const auto present_front_idx = swa_get_front_idx(present_seq_len, capacity, window_size);
+        const auto past_resident_len = past_seq_len - past_front_idx;
+        const auto present_resident_len = present_seq_len - present_front_idx;
+        const auto sdpa_front_idx = std::max<int64_t>(0, past_seq_len - window_size + 1);
+        const auto sdpa_seq_len = present_seq_len - sdpa_front_idx;
+
+        const auto past_layout = layout{ov::PartialShape{batch, heads, capacity, head_size}, data_types::f32, format::bfyx};
+        const auto new_token_layout = layout{ov::PartialShape{batch, heads, new_token_len, head_size}, data_types::f32, format::bfyx};
+        auto past = engine.allocate_memory(past_layout, allocation_type::usm_host);
+        auto new_token = engine.allocate_memory(new_token_layout);
+
+        set_values(past, make_token_values(batch, heads, head_size, capacity, past_front_idx, past_resident_len));
+        set_values(new_token, make_token_values(batch, heads, head_size, new_token_len, past_seq_len, new_token_len));
+        set_values<int64_t>(past_len, {past_seq_len});
+
+        network.set_input_data("past", past);
+        network.set_input_data("new_token", new_token);
+        network.set_input_data("past_len", past_len);
+        network.set_output_memory("result", past, true);
+
+        const auto outputs = network.execute();
+        const auto instance = std::dynamic_pointer_cast<cldnn::stateless_kv_inst>(network.get_primitive("stateless_kv"));
+        ASSERT_NE(instance, nullptr);
+        ASSERT_TRUE(instance->get_runtime_state().has_value());
+        EXPECT_EQ(instance->get_runtime_state()->is_rolling(), expect_rolling);
+
+        const auto present = instance->output_memory_ptr(0);
+        const auto sdpa = instance->output_memory_ptr(1);
+        const auto result = outputs.at("result").get_memory();
+        ASSERT_NE(present, nullptr);
+        ASSERT_NE(sdpa, nullptr);
+        ASSERT_NE(result, nullptr);
+        EXPECT_TRUE(engine.is_the_same_buffer(*result, *past));
+        EXPECT_EQ(engine.is_the_same_buffer(*sdpa, *present), !expect_rolling);
+        EXPECT_EQ(result->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, capacity, head_size}));
+        EXPECT_EQ(sdpa->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, sdpa_seq_len, head_size}));
+
+        const auto present_ref = make_token_values(batch, heads, head_size, present_resident_len, present_front_idx, present_resident_len);
+        const auto sdpa_ref = make_token_values(batch, heads, head_size, sdpa_seq_len, sdpa_front_idx, sdpa_seq_len);
+        EXPECT_THAT(read_token_values(result, batch, heads, head_size, present_resident_len), testing::ElementsAreArray(present_ref));
+        EXPECT_THAT(read_token_values(sdpa, batch, heads, head_size, sdpa_seq_len), testing::ElementsAreArray(sdpa_ref));
+    };
+
+    run_and_verify(1, 16, 10, false);
+    run_and_verify(2, 32, 32, true);
+    run_and_verify(1, 16, 16, true);
+}
+
+TEST(stateless_kv_runtime, zero_length_past) {
+    auto& engine = get_test_engine();
+
+    constexpr int64_t batch = 1;
+    constexpr int64_t heads = 2;
+    constexpr int64_t past_capacity = 0;
+    constexpr int64_t present_capacity = 16;
+    constexpr int64_t new_token_len = 2;
+    constexpr int64_t present_len = new_token_len;
+    constexpr int64_t head_size = 4;
+    const auto past_layout = layout{ov::Shape{heads, past_capacity, head_size}, data_types::f32, format::bfyx};
+    const auto present_layout = layout{ov::Shape{batch, heads, present_capacity, head_size}, data_types::f32, format::bfyx};
+    const auto new_token_layout = layout{ov::Shape{batch, heads, new_token_len, head_size}, data_types::f32, format::bfyx};
+    const auto seq_len_layout = layout{ov::Shape{1}, data_types::i64, format::bfyx};
+
+    auto topo = make_stateless_kv_topology(new_token_layout, data_types::f32, true);
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network net(engine, topo, config);
+
+    auto past = engine.allocate_memory(past_layout);
+    auto present = engine.allocate_memory(present_layout);
+    auto new_token = engine.allocate_memory(new_token_layout);
+    auto seq_len = engine.allocate_memory(seq_len_layout);
+    std::vector<float> token_values(new_token_layout.count());
+    std::iota(token_values.begin(), token_values.end(), 1000.0f);
+    set_values(new_token, token_values);
+    set_values<int64_t>(seq_len, {present_len});
+
+    const auto expected = expected_concatenated_cache({}, token_values, ov::Shape{batch, heads, past_capacity, head_size}, new_token_len, 0);
+
+    net.set_input_data("past", past);
+    net.set_input_data("new_token", new_token);
+    net.set_input_data("present_len", seq_len);
+    net.set_output_memory("result", present);
+
+    const auto outputs = net.execute();
+    const auto result = outputs.at("result").get_memory();
+    const auto kv_output = net.get_primitive("stateless_kv")->output_memory_ptr(0);
+
+    ASSERT_NE(result, nullptr);
+    ASSERT_NE(kv_output, nullptr);
+    EXPECT_TRUE(engine.is_the_same_buffer(*result, *present));
+    EXPECT_TRUE(engine.is_the_same_buffer(*kv_output, *present));
+    EXPECT_EQ(kv_output->get_layout().get_partial_shape(), ov::PartialShape({batch, heads, new_token_len, head_size}));
+
+    EXPECT_THAT(read_token_values(kv_output, batch, heads, head_size, new_token_len), testing::ElementsAreArray(expected));
 }
 
 TEST(stateless_kv_runtime, caller_output_binding_respects_inplace_contract) {
@@ -395,8 +831,7 @@ TEST(stateless_kv_runtime, concat_growth_with_aliased_caller_buffer) {
     EXPECT_TRUE(engine.is_the_same_buffer(*result, *caller_buffer));
     EXPECT_FALSE(engine.is_the_same_buffer(*kv_output, *caller_buffer));
 
-    mem_lock<float, mem_lock_type::read> actual(caller_buffer, get_test_stream());
-    EXPECT_THAT(std::vector<float>(actual.begin(), actual.begin() + expected.size()), testing::ElementsAreArray(expected));
+    EXPECT_THAT(read_token_values(caller_buffer, 1, heads, head_size, present_len), testing::ElementsAreArray(expected));
 }
 
 // stateless_kv must not write f32 present into the f16 buffer of a converting Result.
@@ -541,6 +976,96 @@ std::shared_ptr<ov::Model> make_stateless_kv_model(size_t new_token_len, bool wi
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{past, token, present_len});
 }
 
+// KV caches written by ScatterUpdate and read by attention, both caches also outputs, as the llama.cpp OpenVINO backend
+// builds them. With dynamic shapes StatelessKVFusion does not apply, so they run as scatter_update.
+// Inputs: q, mask, rows, update, past_k, past_v. Outputs: attention, present_k, present_v.
+std::shared_ptr<ov::Model> make_scatter_update_attention_model(int64_t heads, int64_t head_size) {
+    const auto et = ov::element::f16;
+    auto q = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, heads, -1, head_size});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, 1, -1, -1});
+    auto rows = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    const ov::PartialShape cache_shape{1, 1, -1, heads * head_size};
+    auto update = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto past_k = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto past_v = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2});
+    auto present_k = std::make_shared<ov::op::v3::ScatterUpdate>(past_k, rows, update, axis);
+    auto present_v = std::make_shared<ov::op::v3::ScatterUpdate>(past_v, rows, update, axis);
+    const auto to_heads = [&](const ov::Output<ov::Node>& cache) {
+        auto split = std::make_shared<ov::op::v1::Reshape>(
+            cache, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {int64_t{1}, int64_t{-1}, heads, head_size}), false);
+        return std::make_shared<ov::op::v1::Transpose>(split, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3}));
+    };
+    auto attention = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, to_heads(present_k), to_heads(present_v), mask, false);
+    return std::make_shared<ov::Model>(ov::OutputVector{attention, present_k, present_v},
+                                       ov::ParameterVector{q, mask, rows, update, past_k, past_v});
+}
+
+enum class present_binding { none, live_rows, whole_cache };
+
+// Binds one inference of make_scatter_update_attention_model: a zero query and mask, so attention weighs every cached row
+// equally; rows [first, first + rows) of the caches set to value; past as a view of the first first + rows rows of the
+// caller buffers; present unbound, as the same view, or as the whole buffer (as the llama.cpp OpenVINO backend binds it).
+void bind_scatter_update_attention(ov::InferRequest& request,
+                                   ov::intel_gpu::ocl::ClContext& context,
+                                   ov::intel_gpu::ocl::USMTensor& cache_k,
+                                   ov::intel_gpu::ocl::USMTensor& cache_v,
+                                   size_t heads,
+                                   size_t head_size,
+                                   size_t first,
+                                   size_t rows,
+                                   float value,
+                                   present_binding present) {
+    const auto et = ov::element::f16;
+    const size_t length = first + rows;
+    ov::Tensor q(et, {1, heads, rows, head_size});
+    std::fill_n(q.data<ov::float16>(), q.get_size(), ov::float16(0.0f));
+    ov::Tensor mask(et, {1, 1, rows, length});
+    std::fill_n(mask.data<ov::float16>(), mask.get_size(), ov::float16(0.0f));
+    ov::Tensor row_ids(ov::element::i64, {rows});
+    std::iota(row_ids.data<int64_t>(), row_ids.data<int64_t>() + rows, static_cast<int64_t>(first));
+    ov::Tensor update(et, {1, 1, rows, heads * head_size});
+    std::fill_n(update.data<ov::float16>(), update.get_size(), ov::float16(value));
+    const ov::Shape live_shape{1, 1, length, heads * head_size};
+    request.set_input_tensor(0, q);
+    request.set_input_tensor(1, mask);
+    request.set_input_tensor(2, row_ids);
+    request.set_input_tensor(3, update);
+    request.set_input_tensor(4, context.create_tensor(et, live_shape, cache_k.get()));
+    request.set_input_tensor(5, context.create_tensor(et, live_shape, cache_v.get()));
+    if (present != present_binding::none) {
+        const auto shape = present == present_binding::live_rows ? live_shape : cache_k.get_shape();
+        request.set_output_tensor(1, context.create_tensor(et, shape, cache_k.get()));
+        request.set_output_tensor(2, context.create_tensor(et, shape, cache_v.get()));
+    }
+}
+
+float first_f16_value(const ov::Tensor& tensor) {
+    ov::Tensor host(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(host);
+    return static_cast<float>(host.data<const ov::float16>()[0]);
+}
+
+// Number of runtime layers of the given type, and all runtime layer types for the failure message.
+size_t count_runtime_layers(const ov::CompiledModel& compiled_model, const std::string& type, std::string& runtime_layers) {
+    size_t count = 0;
+    for (const auto& op : compiled_model.get_runtime_model()->get_ops()) {
+        const auto it = op->get_rt_info().find(ov::exec_model_info::LAYER_TYPE);
+        const auto layer_type = it != op->get_rt_info().end() ? it->second.as<std::string>() : std::string("?");
+        count += layer_type == type ? 1 : 0;
+        runtime_layers += layer_type + " ";
+    }
+    return count;
+}
+
+// The scatter_update tests below cover the unfused path: both caches stay scatter_update, no stateless_kv.
+void expect_unfused_scatter_update_caches(const ov::CompiledModel& compiled_model) {
+    std::string runtime_layers;
+    ASSERT_EQ(count_runtime_layers(compiled_model, "scatter_update", runtime_layers), 2u) << "runtime layers: " << runtime_layers;
+    runtime_layers.clear();
+    ASSERT_EQ(count_runtime_layers(compiled_model, "stateless_kv", runtime_layers), 0u) << "runtime layers: " << runtime_layers;
+}
+
 }  // namespace
 
 class stateless_kv_caller_host_output : public testing::TestWithParam<bool> {};
@@ -597,10 +1122,9 @@ TEST_P(stateless_kv_caller_host_output, repeated_inference) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke,
-                         stateless_kv_caller_host_output,
-                         testing::Bool(),
-                         [](const testing::TestParamInfo<bool>& info) { return info.param ? "RemotePast" : "CallerHostPast"; });
+INSTANTIATE_TEST_SUITE_P(smoke, stateless_kv_caller_host_output, testing::Bool(), [](const testing::TestParamInfo<bool>& info) {
+    return info.param ? "RemotePast" : "CallerHostPast";
+});
 
 // Another reader of past must still see the original past, whether or not present is bound over it.
 TEST(stateless_kv_runtime, infer_request_aliased_past_with_another_reader) {
@@ -658,6 +1182,131 @@ TEST(stateless_kv_runtime, infer_request_aliased_past_with_another_reader) {
             ASSERT_FLOAT_EQ(scaled_past.data<const float>()[i], original[i] * 2.0f) << "iter=" << iter << " index=" << i;
         }
     }
+}
+
+// The first inference binds the outputs. ScatterUpdate is runtime-skippable, so the output chain stops at it instead of
+// binding the caller output memory to its past input too.
+TEST(scatter_update_kv_runtime, output_bound_on_first_inference) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t heads = 2, head_size = 16, rows = 8;
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(make_scatter_update_attention_model(heads, head_size), context);
+    ASSERT_NO_FATAL_FAILURE(expect_unfused_scatter_update_caches(compiled_model));
+    const ov::Shape cache_shape{1, 1, 8 * rows, heads * head_size};
+    auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    // The caches are reused, so every iteration writes its own value: a dropped write leaves the previous one.
+    float value = 3.0f;
+    for (const auto present : {present_binding::live_rows, present_binding::none, present_binding::live_rows}) {
+        auto request = compiled_model.create_infer_request();
+        bind_scatter_update_attention(request, context, cache_k, cache_v, heads, head_size, 0, rows, value, present);
+        OV_ASSERT_NO_THROW(request.infer());
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(0)), value) << "present " << static_cast<int>(present);
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(1)), value) << "present " << static_cast<int>(present);
+        value += 1.0f;
+    }
+}
+
+// Past is a new view of the growing live prefix of one caller usm_device buffer each, every inference, and present is the
+// whole buffer. Each inference allocates the output buffers before the bound memory replaces them; those buffers have to go
+// back to the memory pool, or device memory grows with every inference.
+TEST(scatter_update_kv_runtime, growing_caller_view_returns_output_buffer) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t heads = 2, head_size = 16, step_rows = 8, steps = 8;
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(make_scatter_update_attention_model(heads, head_size), context);
+    ASSERT_NO_FATAL_FAILURE(expect_unfused_scatter_update_caches(compiled_model));
+    auto request = compiled_model.create_infer_request();
+    const ov::Shape cache_shape{1, 1, step_rows * steps, heads * head_size};
+    auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    const auto device_memory = [&]() {
+        return core.get_property("GPU", ov::intel_gpu::memory_statistics).at("usm_device");
+    };
+
+    uint64_t memory_after_first_round = 0;
+    for (size_t round = 0; round < 3; ++round) {
+        float sum = 0.0f;
+        for (size_t step = 1; step <= steps; ++step) {
+            const float value = static_cast<float>(round + step);
+            sum += value;
+            bind_scatter_update_attention(request,
+                                          context,
+                                          cache_k,
+                                          cache_v,
+                                          heads,
+                                          head_size,
+                                          step_rows * (step - 1),
+                                          step_rows,
+                                          value,
+                                          present_binding::whole_cache);
+            OV_ASSERT_NO_THROW(request.infer());
+            // the mean of every V row written so far: the cache carries the earlier rows over. A chunk left from the
+            // previous round moves the mean by at least 1 / steps; f16 attention on an iGPU rounds by a few ulps
+            ASSERT_NEAR(first_f16_value(request.get_output_tensor(0)), sum / step, 0.05f) << "round " << round << " step " << step;
+        }
+        if (round == 0) {
+            memory_after_first_round = device_memory();
+        }
+    }
+    EXPECT_EQ(device_memory(), memory_after_first_round);
+}
+
+// The same with the stateless_kv primitive: past is a growing view of one caller usm_device buffer, present is the whole
+// buffer, and device memory must not grow from one round to the next.
+TEST(stateless_kv_runtime, growing_caller_view_returns_output_buffer) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t step_rows = 8, steps = 8, head_size = 16;
+    const auto et = ov::element::f16;
+    auto past = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, 1, -1, head_size});
+    auto token = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, step_rows, head_size});
+    auto present_len = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1});
+    auto kv = std::make_shared<ov::intel_gpu::op::StatelessKV>(past, token, present_len, 2, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{kv->output(0)}, ov::ParameterVector{past, token, present_len});
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(model, context);
+    std::string runtime_layers;
+    ASSERT_EQ(count_runtime_layers(compiled_model, "stateless_kv", runtime_layers), 1u) << "runtime layers: " << runtime_layers;
+    auto request = compiled_model.create_infer_request();
+    const ov::Shape cache_shape{1, 1, step_rows * (steps + 1), head_size};
+    auto cache = context.create_usm_device_tensor(et, cache_shape);
+    ov::Tensor token_tensor(et, {1, 1, step_rows, head_size});
+    ov::Tensor length_tensor(ov::element::i64, {1});
+    const auto device_memory = [&]() {
+        return core.get_property("GPU", ov::intel_gpu::memory_statistics).at("usm_device");
+    };
+
+    uint64_t memory_after_first_round = 0;
+    for (size_t round = 0; round < 3; ++round) {
+        for (size_t step = 1; step <= steps; ++step) {
+            const float value = static_cast<float>(round + step);
+            const size_t length = step_rows * (step + 1);
+            std::fill_n(token_tensor.data<ov::float16>(), token_tensor.get_size(), ov::float16(value));
+            length_tensor.data<int64_t>()[0] = static_cast<int64_t>(length);
+            request.set_input_tensor(0, context.create_tensor(et, {1, 1, step_rows * step, head_size}, cache.get()));
+            request.set_input_tensor(1, token_tensor);
+            request.set_input_tensor(2, length_tensor);
+            request.set_output_tensor(0, context.create_tensor(et, cache_shape, cache.get()));
+            OV_ASSERT_NO_THROW(request.infer());
+            ov::Tensor present(et, cache_shape);
+            request.get_output_tensor(0).copy_to(present);
+            // the new rows end at present_len
+            ASSERT_FLOAT_EQ(static_cast<float>(present.data<const ov::float16>()[(length - 1) * head_size]), value) << "round " << round << " step " << step;
+        }
+        if (round == 0) {
+            memory_after_first_round = device_memory();
+        }
+    }
+    EXPECT_EQ(device_memory(), memory_after_first_round);
 }
 
 // Compressed KV caches (u8 also carries packed i4, f8e4m3) must have a stateless_kv implementation.

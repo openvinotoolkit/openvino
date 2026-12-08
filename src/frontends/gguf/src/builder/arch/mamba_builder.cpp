@@ -7,6 +7,8 @@
 #include <cmath>
 #include <limits>
 
+#include "builder/decoder_metadata.hpp"
+#include "builder/metadata_checks.hpp"
 #include "openvino/frontend/gguf/builder/graph_context.hpp"
 
 namespace ov::frontend::gguf {
@@ -21,13 +23,7 @@ public:
 
     std::shared_ptr<GgufGraph> build() override {
         const auto positive = [&](const std::string& suffix) {
-            const auto key = g.arch() + "." + suffix;
-            const auto value = g.metadata().get_int(key);
-            OPENVINO_ASSERT(value && *value > 0 && *value <= std::numeric_limits<int>::max(),
-                            "[GGUF] Mamba2 requires positive metadata '",
-                            key,
-                            "'");
-            return *value;
+            return require_positive_int(g.metadata(), g.arch() + "." + suffix, "Mamba2");
         };
         const auto block_count = positive("block_count");
         const auto draft_layers = g.metadata().get_int(g.arch() + ".nextn_predict_layers").value_or(0);
@@ -43,18 +39,25 @@ public:
                         "and conv_kernel > 1");
         const auto head_dim = inner / heads;
         const auto conv_dim = inner + 2 * groups * state_size;
-        auto eps_value = g.metadata().get_float(g.arch() + ".attention.layer_norm_rms_epsilon");
-        if (!eps_value && (g.arch() == "nemotron_h" || g.arch() == "nemotron_h_moe"))
-            eps_value = g.metadata().get_float(g.arch() + ".attention.layer_norm_epsilon");
-        OPENVINO_ASSERT(eps_value && std::isfinite(*eps_value) && *eps_value > 0,
-                        "[GGUF] Mamba2 requires a positive RMS normalization epsilon");
-        const auto eps = static_cast<float>(*eps_value);
+        auto eps_key = g.arch() + ".attention.layer_norm_rms_epsilon";
+        if ((g.arch() == "nemotron_h" || g.arch() == "nemotron_h_moe") && !g.metadata().get_float(eps_key))
+            eps_key = g.arch() + ".attention.layer_norm_epsilon";
+        const auto eps = require_positive_float(g.metadata(), eps_key, "Mamba2");
         auto weights = g.tensors();
         const bool hybrid = g.arch() == "nemotron_h" || g.arch() == "nemotron_h_moe";
         if (hybrid) {
             DecoderOptions options;
             options.rope_skip_period = 1;  // Nemotron-H attention has no positional embedding.
-            g.configure_decoder(RopeMode::Normal, options);
+            options.norm_epsilon = eps;
+            auto parameters = resolve_decoder_parameters(g.metadata(), RopeMode::Normal, options);
+            parameters.activation = FfnActivation::ReluSquared;
+            parameters.experts.routing = ExpertRouting::Sigmoid;
+            // Nemotron-H interleaves MoE and Mamba/attention layers without a fixed stride.
+            if (parameters.layers.empty())
+                parameters.layers.resize(static_cast<size_t>(block_count));
+            for (size_t layer = 0; layer < parameters.layers.size(); ++layer)
+                parameters.layers[layer].experts = weights.has("blk." + std::to_string(layer) + ".ffn_gate_inp.weight");
+            g.configure_decoder(parameters);
             g.build_attn_inp_kv();
         }
         auto cur = g.build_inp_embd(weights.require("token_embd.weight"));
