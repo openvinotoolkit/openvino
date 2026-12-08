@@ -252,6 +252,9 @@ string; plain ``AUTO`` uses its usual eligible devices.
 * Skips devices with caching disabled or a single-file cache path (``*.bin``). Failures of the background compilation
   are logged as warnings; a failure to snapshot the model is reported by ``compile_model``. Core reuses compatible
   cache blobs and may rebuild invalid ones.
+* In dynamic per-inference device selection, a device that is no longer selected releases its compiled model if it
+  supports caching and a cache blob for it exists, and reloads it from the cache when selected again. Devices without
+  a cache location, with a single-file cache (``*.bin``), or without a blob stay loaded.
 
 Warm-up compiles one device at a time and releases each temporary compiled model. Background compilation adds
 memory overhead, including a private clone for in-memory models. Destroying the AUTO compiled model cancels pending

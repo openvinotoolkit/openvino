@@ -44,6 +44,7 @@ static constexpr Property<bool> enable_runtime_fallback{"ENABLE_RUNTIME_FALLBACK
  * ov::intel_auto::enable_startup_fallback and ov::intel_auto::enable_runtime_fallback for this compile. Devices are
  * skipped when the cache path is a single-file cache (*.bin). Failures of
  * the background compilation are logged as warnings; a failure to snapshot the model is reported by compile_model.
+ * In dynamic device selection, an inactive device is released only if it has a cache blob (not with a *.bin cache).
  * See the AUTO device selection article for details.
  *
  * For example, to warm up other eligible candidates:
