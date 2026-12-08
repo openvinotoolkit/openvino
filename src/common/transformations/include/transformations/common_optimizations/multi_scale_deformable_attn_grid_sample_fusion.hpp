@@ -99,8 +99,12 @@ public:
  *                                                                  Reshape [B,H*D,Q]
  *
  * becomes Transpose(0,2,1)(MSDA(value [B,S,H,D], locations [B,Q,H,1,P,2], weights [B,Q,H,1,P])), with a Convert
- * when the replaced Reshape has another element type. The same GridSample and static-shape conditions as
- * MultiScaleDeformableAttnGridSampleFusion apply.
+ * when the replaced Reshape has another element type.
+ *
+ * The evaluated GridSample coordinates are retained and inverted with Add(1) -> Multiply(0.5), so source-side
+ * Converts and affine rounding are never reconstructed from folded constants. Beyond the GridSample conditions
+ * above, the rewrite needs non-degenerate dimensions, h and w fitting i32, and for f16 a widest dimension of
+ * 1024 or less, the point at which inverting the grid starts to move a sample by a quarter of a pixel.
  */
 class ov::pass::SingleScaleDeformableAttnGridSampleFusion : public ov::pass::MatcherPass {
 public:

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,13 @@ namespace v1 = ov::op::v1;
 namespace v8 = ov::op::v8;
 namespace v9 = ov::op::v9;
 using namespace ov::pass::pattern;
+
+// Inverting the retained grid as (grid + 1) / 2 rounds by up to 2^-(p+1) per location, where p counts
+// the implicit significand bit, so an f16 grid moves a sample by up to width * 2^-12 pixels. f32 is
+// exact at any width that can be allocated.
+bool coords_precise_enough(const ov::element::Type& type, size_t h, size_t w) {
+    return type.bitwidth() != 16 || std::max(h, w) <= 1024u;
+}
 
 // One feature level: GridSample of VariadicSplit output l of value, sampled at
 // the coordinates 2 * locations[:, :, :, l] - 1.
@@ -223,17 +231,13 @@ bool is_identity_slice(const std::shared_ptr<ov::Node>& node) {
            all_equal(constant_values(slice->input_value(1)), 0) && all_equal(constant_values(slice->input_value(3)), 1);
 }
 
-// GridSample coordinates expressed as scale * Transpose(0,2,1,3,4)(source) + shift.
+// The original data source of GridSample coordinates, before their final Transpose.
 struct GridCoords {
     ov::Output<ov::Node> source;
-    double scale = 1.0;
-    double shift = 0.0;
-    // Lowest-precision type a real Convert narrowed the coordinates to, if any.
-    ov::element::Type narrowed_to = ov::element::dynamic;
 };
 
 // Walks back from the GridSample coordinates through reshapes, real-typed Converts, a no-op Slice, the Transpose and
-// scalar Multiply/Add/Subtract: GPU low-precision passes rewrite and move the 2 * x - 1 normalization across the
+// scalar Multiply/Add/Subtract: GPU low-precision passes rewrite and move the normalization across the
 // Transpose. Reshapes keep the element order only between the Transpose and GridSample; above the Transpose only
 // shape-preserving ops are accepted, so the returned source has the Transpose input shape.
 std::optional<GridCoords> grid_coords_source(ov::Output<ov::Node> output, ov::NodeVector& visited) {
@@ -246,9 +250,6 @@ std::optional<GridCoords> grid_coords_source(ov::Output<ov::Node> output, ov::No
         const bool real_convert = ov::is_type<v0::Convert>(node) && node->get_input_element_type(0).is_real() &&
                                   node->get_output_element_type(0).is_real();
         if ((reshape && !transposed) || real_convert || is_identity_slice(node)) {
-            if (real_convert &&
-                node->get_output_element_type(0).bitwidth() < node->get_input_element_type(0).bitwidth())
-                coords.narrowed_to = node->get_output_element_type(0);
             visited.push_back(node);
             output = node->input_value(0);
             continue;
@@ -272,16 +273,6 @@ std::optional<GridCoords> grid_coords_source(ov::Output<ov::Node> output, ov::No
         }
         if (!data_index || node->get_output_partial_shape(0) != node->get_input_partial_shape(*data_index))
             break;
-        if (ov::is_type<v1::Multiply>(node)) {
-            coords.scale *= *k;
-        } else if (ov::is_type<v1::Add>(node)) {
-            coords.shift += coords.scale * *k;
-        } else if (*data_index == 0) {
-            coords.shift -= coords.scale * *k;
-        } else {
-            coords.shift += coords.scale * *k;
-            coords.scale = -coords.scale;
-        }
         visited.push_back(node);
         output = node->input_value(*data_index);
     }
@@ -430,19 +421,26 @@ ov::pass::SingleScaleDeformableAttnGridSampleFusion::SingleScaleDeformableAttnGr
         if (!value_shape)
             return false;
         const size_t B = (*value_shape)[0], S = (*value_shape)[1], HD = (*value_shape)[2];
-        if (B == 0 || D == 0 || BH % B != 0)
+        // Each of these ends up as a zero-sized MSDA input or output, which the GPU runtime does not
+        // allocate reliably, and a degenerate layer gains nothing from fusion anyway.
+        const auto type = value->get_element_type();
+        if (B == 0 || D == 0 || Q == 0 || P == 0 || h == 0 || w == 0 || BH % B != 0 || !type.is_real())
+            return false;
+        // spatial_shapes and level_start_index are i32 tensors.
+        if (h > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+            w > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+            S > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
             return false;
         const size_t H = BH / B;
         if (S != h * w || HD != H * D || dim("B") != B || dim("HD") != HD)
             return false;
-
-        // locations [B, Q, H, P, 2] in [0, 1] reach GridSample as 2 * x - 1, transposed and reshaped to [B*H, Q, P, 2]
-        const auto coords = grid_coords_source(grid->input_value(1), fused);
-        if (!coords || static_shape(coords->source, 5) != ov::Shape{B, Q, H, P, 2} || coords->scale == 0.0)
+        // Walks the coordinate layout for validation only; the grid itself is retained below.
+        ov::NodeVector validation_nodes;
+        const auto coords = grid_coords_source(grid->input_value(1), validation_nodes);
+        if (!coords || static_shape(coords->source, 5) != ov::Shape{B, Q, H, P, 2})
             return false;
-        // Narrowing [0, 1] locations instead of the normalized grid rounds them by up to size * 2^-12 pixels in f16.
-        if (coords->narrowed_to != ov::element::dynamic &&
-            (coords->narrowed_to != ov::element::f16 || std::max(h, w) > 1024))
+        const auto coords_type = grid->get_input_element_type(1);
+        if (!coords_precise_enough(coords_type, h, w))
             return false;
 
         // weights [B, Q, H, P] -> Transpose(0,2,1,3) -> [B*H, 1, Q, P]
@@ -454,9 +452,6 @@ ov::pass::SingleScaleDeformableAttnGridSampleFusion::SingleScaleDeformableAttnGr
         if (!weights || static_shape(*weights, 4) != ov::Shape{B, Q, H, P})
             return false;
 
-        const auto type = value->get_element_type();
-        if (!type.is_real())
-            return false;
         ov::NodeVector created;
         const auto as_type = [&](ov::Output<ov::Node> input) {
             if (input.get_element_type() == type)
@@ -476,21 +471,16 @@ ov::pass::SingleScaleDeformableAttnGridSampleFusion::SingleScaleDeformableAttnGr
             return constant;
         };
 
-        // MSDA samples at 2 * x - 1, so x = (scale * source + shift + 1) / 2.
-        auto locations = as_type(coords->source);
-        const double scale = coords->scale / 2.0, shift = (coords->shift + 1.0) / 2.0;
-        if (scale != 1.0) {
-            auto mul = std::make_shared<v1::Multiply>(locations, scalar(scale));
-            created.push_back(mul);
-            locations = mul->output(0);
-        }
-        if (shift != 0.0) {
-            auto add = std::make_shared<v1::Add>(locations, scalar(shift));
-            created.push_back(add);
-            locations = add->output(0);
-        }
+        // Keep the GridSample coordinate input and map grid -> MSDA location as (grid + 1) / 2, so the
+        // rounding the original applied is preserved instead of recreated from folded constants.
+        std::shared_ptr<ov::Node> locations = std::make_shared<v1::Add>(grid->input_value(1), scalar(1.0));
+        created.push_back(locations);
+        locations = std::make_shared<v1::Multiply>(locations, scalar(0.5));
+        created.push_back(locations);
         auto value_4d = std::make_shared<v1::Reshape>(*value, i64({B, S, H, D}), false);
-        auto locations_6d = std::make_shared<v1::Reshape>(locations, i64({B, Q, H, 1, P, 2}), false);
+        auto locations_5d = std::make_shared<v1::Reshape>(locations, i64({B, H, Q, P, 2}), false);
+        auto locations_transposed = std::make_shared<v1::Transpose>(locations_5d, i64({0, 2, 1, 3, 4}));
+        auto locations_6d = std::make_shared<v1::Reshape>(locations_transposed, i64({B, Q, H, 1, P, 2}), false);
         auto weights_5d = std::make_shared<v1::Reshape>(as_type(*weights), i64({B, Q, H, 1, P}), false);
         auto shapes = v0::Constant::create(ov::element::i32,
                                            ov::Shape{1, 2},
@@ -498,7 +488,9 @@ ov::pass::SingleScaleDeformableAttnGridSampleFusion::SingleScaleDeformableAttnGr
         auto starts = v0::Constant::create(ov::element::i32, ov::Shape{1}, std::vector<int32_t>{0});
         auto msda = std::make_shared<ov::op::internal::MSDA>(value_4d, shapes, starts, locations_6d, weights_5d);
         std::shared_ptr<ov::Node> result = std::make_shared<v1::Transpose>(msda, i64({0, 2, 1}));
-        created.insert(created.end(), {value_4d, locations_6d, weights_5d, shapes, starts, msda, result});
+        created.insert(
+            created.end(),
+            {value_4d, locations_5d, locations_transposed, locations_6d, weights_5d, shapes, starts, msda, result});
         if (result->get_output_element_type(0) != output->get_output_element_type(0)) {
             result = std::make_shared<v0::Convert>(result, output->get_output_element_type(0));
             created.push_back(result);

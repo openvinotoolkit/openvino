@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -452,14 +453,22 @@ struct SingleScaleParams {
     size_t h = 3;
     size_t w = 5;
     element::Type data_type = element::f32;
-    // GridSample coordinates scale * x + offset; MSDA needs 2 * x - 1, anything else is rescaled.
+    // GridSample coordinates are scale * x + offset; the pass retains this evaluated tensor.
     float scale = 2.f;
     float offset = -1.f;
     // The offset is an f32 Constant behind a Convert to the coordinate type.
     bool converted_offset = false;
+    // The coordinate chain narrows to f16 and widens back to f32 before the Transpose.
+    bool coordinate_round_trip = false;
+    // The coordinate input widens from f16 to the inference type before normalization.
+    bool coordinate_widening = false;
+    // The coordinate chain narrows an f16 input through bf16 and widens it back to f16.
+    bool bf16_coordinate_round_trip = false;
     // The form the GPU low-precision pipeline leaves: Transpose, then (x - 0.5) * 2 in f32, then Convert.
     bool int8_gpu_form = false;
     bool pooled_sum = false;
+    // The AvgPool multiplier; only read when pooled_sum is set. A sum over P samples needs P.
+    float pooled_sum_scale = 0.f;
     bool dynamic_value = false;
     bool align_corners = false;
     bool wrong_weights_order = false;
@@ -468,6 +477,59 @@ struct SingleScaleParams {
     // GridSample coordinate type; dynamic means data_type.
     element::Type grid_type = element::dynamic;
 };
+
+element::Type single_scale_grid_type(const SingleScaleParams& p) {
+    return p.grid_type == element::dynamic ? p.data_type : p.grid_type;
+}
+
+element::Type single_scale_locations_type(const SingleScaleParams& p) {
+    if (p.int8_gpu_form)
+        return element::f32;
+    if (p.coordinate_widening)
+        return element::f16;
+    return single_scale_grid_type(p);
+}
+
+std::shared_ptr<ov::Node> getSingleScaleGridCoords(const SingleScaleParams& p,
+                                                   const std::shared_ptr<ov::Node>& locations) {
+    const auto B = int64_t(p.batch), Q = int64_t(p.queries), H = int64_t(p.heads), P = int64_t(p.points);
+    const auto grid_type = single_scale_grid_type(p);
+    const auto loc_type = single_scale_locations_type(p);
+
+    std::shared_ptr<ov::Node> coords;
+    if (p.int8_gpu_form) {
+        auto t = std::make_shared<v1::Transpose>(locations, i64_const({0, 2, 1, 3, 4}));
+        auto sub = std::make_shared<v1::Subtract>(t, v0::Constant::create(element::f32, Shape{1}, {0.5f}));
+        auto mul = std::make_shared<v1::Multiply>(sub, v0::Constant::create(element::f32, Shape{1}, {2.f}));
+        coords = std::make_shared<v0::Convert>(mul, grid_type);
+    } else {
+        std::shared_ptr<ov::Node> src = locations;
+        if (p.coordinate_widening)
+            src = std::make_shared<v0::Convert>(src, grid_type);
+        if (p.coordinate_round_trip) {
+            // Narrow the [0,1] locations to f16 and widen them back to f32 before the normalization.
+            src = std::make_shared<v0::Convert>(src, element::f16);
+            src = std::make_shared<v0::Convert>(src, loc_type);
+        }
+        if (p.bf16_coordinate_round_trip) {
+            src = std::make_shared<v0::Convert>(src, element::bf16);
+            src = std::make_shared<v0::Convert>(src, loc_type);
+        }
+        auto mul = std::make_shared<v1::Multiply>(src, v0::Constant::create(grid_type, Shape{1}, {p.scale}));
+        std::shared_ptr<ov::Node> offset =
+            v0::Constant::create(p.converted_offset ? element::f32 : grid_type, Shape{1}, {p.offset});
+        if (p.converted_offset)
+            offset = std::make_shared<v0::Convert>(offset, grid_type);
+        auto norm = std::make_shared<v1::Add>(mul, offset);
+        // The level slice of a single level keeps every point.
+        auto slice = std::make_shared<v8::Slice>(norm, i64_const({0}), i64_const({P}), i64_const({1}), i64_const({3}));
+        std::shared_ptr<ov::Node> grid_src = slice;
+        if (p.regroup_before_transpose)
+            grid_src = std::make_shared<v1::Reshape>(slice, i64_const({B, H, Q, P, 2}), false);
+        coords = std::make_shared<v1::Transpose>(grid_src, i64_const({0, 2, 1, 3, 4}));
+    }
+    return std::make_shared<v1::Reshape>(coords, i64_const({B * H, Q, P, 2}), false);
+}
 
 // Single-level deformable attention as exported by RF-DETR: no VariadicSplit and no level Concat.
 // Parameters: [0] value [B, S, H*D], [1] locations [B, Q, H, P, 2], [2] weights [B, Q, H, P].
@@ -478,36 +540,14 @@ std::shared_ptr<ov::Model> getSingleScaleModel(const SingleScaleParams& p) {
     if (p.dynamic_value)
         value_ps[0] = Dimension::dynamic();
     auto value = std::make_shared<v0::Parameter>(p.data_type, value_ps);
-    const auto grid_type = p.grid_type == element::dynamic ? p.data_type : p.grid_type;
-    const auto loc_type = p.int8_gpu_form ? element::f32 : grid_type;
-    auto locations = std::make_shared<v0::Parameter>(loc_type, Shape{p.batch, p.queries, p.heads, p.points, 2});
+    auto locations = std::make_shared<v0::Parameter>(single_scale_locations_type(p),
+                                                     Shape{p.batch, p.queries, p.heads, p.points, 2});
     auto weights = std::make_shared<v0::Parameter>(p.data_type, Shape{p.batch, p.queries, p.heads, p.points});
 
     auto value_t = std::make_shared<v1::Transpose>(value, i64_const({0, 2, 1}));
     auto value_heads = std::make_shared<v1::Reshape>(value_t, i64_const({B, H, D, h * w}), false);
     auto image = std::make_shared<v1::Reshape>(value_heads, i64_const({B * H, D, h, w}), false);
-
-    std::shared_ptr<ov::Node> coords;
-    if (p.int8_gpu_form) {
-        auto t = std::make_shared<v1::Transpose>(locations, i64_const({0, 2, 1, 3, 4}));
-        auto sub = std::make_shared<v1::Subtract>(t, v0::Constant::create(element::f32, Shape{1}, {0.5f}));
-        auto mul = std::make_shared<v1::Multiply>(sub, v0::Constant::create(element::f32, Shape{1}, {2.f}));
-        coords = std::make_shared<v0::Convert>(mul, p.data_type);
-    } else {
-        auto mul = std::make_shared<v1::Multiply>(locations, v0::Constant::create(loc_type, Shape{1}, {p.scale}));
-        std::shared_ptr<ov::Node> offset =
-            v0::Constant::create(p.converted_offset ? element::f32 : loc_type, Shape{1}, {p.offset});
-        if (p.converted_offset)
-            offset = std::make_shared<v0::Convert>(offset, loc_type);
-        auto norm = std::make_shared<v1::Add>(mul, offset);
-        // The level slice of a single level keeps every point.
-        auto slice = std::make_shared<v8::Slice>(norm, i64_const({0}), i64_const({P}), i64_const({1}), i64_const({3}));
-        std::shared_ptr<ov::Node> grid_src = slice;
-        if (p.regroup_before_transpose)
-            grid_src = std::make_shared<v1::Reshape>(slice, i64_const({B, H, Q, P, 2}), false);
-        coords = std::make_shared<v1::Transpose>(grid_src, i64_const({0, 2, 1, 3, 4}));
-    }
-    auto grid_coords = std::make_shared<v1::Reshape>(coords, i64_const({B * H, Q, P, 2}), false);
+    auto grid_coords = getSingleScaleGridCoords(p, locations);
 
     v9::GridSample::Attributes attributes{p.align_corners,
                                           v9::GridSample::InterpolationMode::BILINEAR,
@@ -529,9 +569,8 @@ std::shared_ptr<ov::Model> getSingleScaleModel(const SingleScaleParams& p) {
                                                   Shape{1, p.points},
                                                   true,
                                                   ov::op::RoundingType::FLOOR);
-        sum =
-            std::make_shared<v1::Multiply>(pool,
-                                           v0::Constant::create(p.data_type, Shape{1}, {static_cast<float>(p.points)}));
+        const auto sum_scale = p.pooled_sum_scale == 0.f ? static_cast<float>(p.points) : p.pooled_sum_scale;
+        sum = std::make_shared<v1::Multiply>(pool, v0::Constant::create(p.data_type, Shape{1}, {sum_scale}));
     } else {
         sum = std::make_shared<v1::ReduceSum>(mul, i64_const({-1}), false);
     }
@@ -546,23 +585,21 @@ std::shared_ptr<ov::Model> getSingleScaleModelRef(const SingleScaleParams& p) {
     const auto B = int64_t(p.batch), Q = int64_t(p.queries), H = int64_t(p.heads), D = int64_t(p.embed),
                P = int64_t(p.points);
     auto value = std::make_shared<v0::Parameter>(p.data_type, Shape{p.batch, p.h * p.w, p.heads * p.embed});
-    const auto loc_type = p.int8_gpu_form ? element::f32 : p.data_type;
-    auto locations = std::make_shared<v0::Parameter>(loc_type, Shape{p.batch, p.queries, p.heads, p.points, 2});
+    auto locations = std::make_shared<v0::Parameter>(single_scale_locations_type(p),
+                                                     Shape{p.batch, p.queries, p.heads, p.points, 2});
     auto weights = std::make_shared<v0::Parameter>(p.data_type, Shape{p.batch, p.queries, p.heads, p.points});
-
-    std::shared_ptr<ov::Node> loc = locations;
-    if (loc_type != p.data_type)
-        loc = std::make_shared<v0::Convert>(loc, p.data_type);
-    if (!p.int8_gpu_form && p.scale != 2.f)
-        loc = std::make_shared<v1::Multiply>(loc, v0::Constant::create(p.data_type, Shape{}, {p.scale / 2.f}));
-    if (!p.int8_gpu_form && p.offset != -1.f && !p.converted_offset)
-        loc = std::make_shared<v1::Add>(loc, v0::Constant::create(p.data_type, Shape{}, {(p.offset + 1.f) / 2.f}));
+    auto grid_coords = getSingleScaleGridCoords(p, locations);
+    std::shared_ptr<ov::Node> loc =
+        std::make_shared<v1::Add>(grid_coords, v0::Constant::create(p.data_type, Shape{}, {1.0}));
+    loc = std::make_shared<v1::Multiply>(loc, v0::Constant::create(p.data_type, Shape{}, {0.5}));
+    auto loc_5d = std::make_shared<v1::Reshape>(loc, i64_const({B, H, Q, P, 2}), false);
+    auto loc_transposed = std::make_shared<v1::Transpose>(loc_5d, i64_const({0, 2, 1, 3, 4}));
 
     auto msda = std::make_shared<ov::op::internal::MSDA>(
         std::make_shared<v1::Reshape>(value, i64_const({B, int64_t(p.h * p.w), H, D}), false),
         v0::Constant::create(element::i32, Shape{1, 2}, std::vector<int32_t>{int32_t(p.h), int32_t(p.w)}),
         v0::Constant::create(element::i32, Shape{1}, std::vector<int32_t>{0}),
-        std::make_shared<v1::Reshape>(loc, i64_const({B, Q, H, 1, P, 2}), false),
+        std::make_shared<v1::Reshape>(loc_transposed, i64_const({B, Q, H, 1, P, 2}), false),
         std::make_shared<v1::Reshape>(weights, i64_const({B, Q, H, 1, P}), false));
     auto output = std::make_shared<v1::Transpose>(msda, i64_const({0, 2, 1}));
     return std::make_shared<ov::Model>(OutputVector{output}, ParameterVector{value, locations, weights});
@@ -699,4 +736,181 @@ TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, GridTypeDiffersFromValue) 
     p.data_type = element::f16;
     p.grid_type = element::f32;
     model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, NativeF16CoordinatesTooWide) {
+    // The inversion rounds the grid in f16 by up to width * 2^-12 pixels, so f16 stops at 1024.
+    SingleScaleParams p;
+    p.data_type = element::f16;
+    p.h = 1;
+    p.w = 4096;
+    model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, NativeF16CoordinatesWithinGuard) {
+    // The other side of the bound: 1024 is a limit, not a ban on f16.
+    SingleScaleParams p;
+    p.data_type = element::f16;
+    p.h = 1;
+    p.w = 1024;
+    expect_fused(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, WideF32CoordinatesFuse) {
+    // f32 inversion is exact at any allocatable width, so no bound applies.
+    SingleScaleParams p;
+    p.h = 1;
+    p.w = 4096;
+    expect_fused(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, CoordinatesNarrowedThenWidened) {
+    // The normalized GridSample coordinate retains the f16 round trip instead of rebuilding from
+    // the unrounded f32 source.
+    SingleScaleParams p;
+    p.coordinate_round_trip = true;
+    expect_fused(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, CoordinatesWidenedBeforeNormalization) {
+    SingleScaleParams p;
+    p.coordinate_widening = true;
+    expect_fused(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, Bfloat16CoordinateRoundTrip) {
+    SingleScaleParams p;
+    p.data_type = element::f16;
+    p.bf16_coordinate_round_trip = true;
+    expect_fused(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, LargeAffineConstants) {
+    SingleScaleParams p;
+    p.scale = 100000000.f;
+    p.offset = -100000000.f;
+    expect_fused(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, NoSamplingPoints) {
+    // Zero-sized point tensors: safe in the kernel, fragile in the runtime, and no gain from fusion.
+    SingleScaleParams p;
+    p.points = 0;
+    model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, NoQueries) {
+    SingleScaleParams p;
+    p.queries = 0;
+    model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, ZeroWidth) {
+    SingleScaleParams p;
+    p.w = 0;
+    model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, ZeroHeight) {
+    SingleScaleParams p;
+    p.h = 0;
+    model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, LevelDoesNotFitI32) {
+    SingleScaleParams p;
+    p.w = static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1;
+    model = getSingleScaleModel(p);
+}
+
+TEST_F(SingleScaleDeformableAttnGridSampleFusionTest, PooledSumWrongScale) {
+    // AvgPool times half the number of samples is not their sum. The guard rejects any multiplier
+    // other than P, so this is what pins it: without the check the graph still matches and fuses.
+    SingleScaleParams p;
+    p.pooled_sum = true;
+    p.pooled_sum_scale = static_cast<float>(p.points / 2);
+    model = getSingleScaleModel(p);
+}
+
+namespace {
+// Every element of a Constant, as double. Empty when the node is not a Constant or is not filled.
+std::vector<double> constant_elements(const ov::Output<ov::Node>& output) {
+    const auto constant = ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr());
+    if (!constant || !constant->get_element_type().is_real())
+        return {};
+    return constant->cast_vector<double>();
+}
+
+bool filled_with(const ov::Output<ov::Node>& output, double expected) {
+    const auto values = constant_elements(output);
+    return !values.empty() && std::all_of(values.begin(), values.end(), [expected](double v) {
+        return v == expected;
+    });
+}
+}  // namespace
+
+// Pins the anchor itself rather than a mirrored builder: the emitted locations must be the inverse of
+// the very tensor GridSample consumed.
+TEST(SingleScaleMSDAContract, LocationsAreTheInverseOfTheRetainedGrid) {
+    SingleScaleParams p;
+    p.data_type = element::f16;
+    auto fused_model = getSingleScaleModel(p);
+
+    // Capture what GridSample reads before anything is rewritten.
+    std::shared_ptr<ov::Node> grid_op;
+    for (const auto& op : fused_model->get_ordered_ops())
+        if (ov::is_type<v9::GridSample>(op))
+            grid_op = op;
+    ASSERT_TRUE(grid_op != nullptr);
+    const auto retained_grid = grid_op->input_value(1);
+
+    ov::pass::Manager pass_manager;
+    pass_manager.register_pass<ov::pass::SingleScaleDeformableAttnGridSampleFusion>();
+    pass_manager.run_passes(fused_model);
+
+    std::shared_ptr<ov::op::internal::MSDA> msda;
+    for (const auto& op : fused_model->get_ordered_ops())
+        if (auto node = ov::as_type_ptr<ov::op::internal::MSDA>(op))
+            msda = node;
+    ASSERT_TRUE(msda != nullptr);
+
+    // Reach the arithmetic through the layout Reshape/Transpose chain. Layout order itself is pinned by
+    // the reference comparisons above, so only the arithmetic and its anchor matter here.
+    ov::Output<ov::Node> cur = msda->input_value(3);
+    std::shared_ptr<v1::Multiply> scale;
+    for (int depth = 0; depth < 6 && !scale; ++depth) {
+        scale = std::dynamic_pointer_cast<v1::Multiply>(cur.get_node_shared_ptr());
+        if (scale)
+            break;
+        const bool layout = ov::is_type<v1::Reshape>(cur.get_node()) || ov::is_type<v1::Transpose>(cur.get_node()) ||
+                            ov::is_type<v0::Squeeze>(cur.get_node());
+        if (!layout || cur.get_node()->get_input_size() == 0)
+            break;
+        cur = cur.get_node()->input_value(0);
+    }
+    ASSERT_TRUE(scale != nullptr) << "locations are not produced by a Multiply, root is "
+                                  << msda->input_value(3).get_node()->get_type_name();
+    EXPECT_TRUE(filled_with(scale->input_value(0), 0.5) || filled_with(scale->input_value(1), 0.5))
+        << "the Multiply is not by a half";
+    EXPECT_EQ(msda->input_value(3).get_element_type(), p.data_type);
+
+    auto shift = std::dynamic_pointer_cast<v1::Add>(scale->input_value(0).get_node_shared_ptr());
+    if (!shift)
+        shift = std::dynamic_pointer_cast<v1::Add>(scale->input_value(1).get_node_shared_ptr());
+    ASSERT_TRUE(shift != nullptr) << "the half is not applied to an Add";
+    EXPECT_TRUE(filled_with(shift->input_value(0), 1.0) || filled_with(shift->input_value(1), 1.0))
+        << "the Add does not raise the grid by one";
+
+    // Walk down to the producer captured above: the anchor must be that exact output, not an
+    // equivalent re-derivation of it.
+    cur = shift->input_value(0);
+    if (filled_with(cur, 1.0))
+        cur = shift->input_value(1);
+    bool anchored = false;
+    for (int depth = 0; depth < 8 && !anchored; ++depth) {
+        anchored = cur == retained_grid;
+        if (!anchored && cur.get_node()->get_input_size() > 0)
+            cur = cur.get_node()->input_value(0);
+    }
+    EXPECT_TRUE(anchored) << "MSDA locations do not derive from the tensor GridSample consumed";
 }
