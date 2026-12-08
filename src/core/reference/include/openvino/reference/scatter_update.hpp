@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstring>
 #include <numeric>
 
 #include "openvino/core/except.hpp"
@@ -29,6 +30,44 @@ static const CoordinateTransformBasic get_target_shape(const Shape& data_shape,
     return target_shape;
 }
 
+// Scatter for updates of exactly data_shape[:axis] + indices_shape + data_shape[axis + 1:]. The tensors are viewed as
+//     data:    [outer, axis_size, inner]
+//     updates: [outer, indices_count, inner]
+// and every (o, k) pair copies a contiguous run of `inner` elements: data[o, indices[k], :] = updates[o, k, :].
+// No dimension is inferred from the shape values, so singleton dimensions cannot shift the iterated one.
+static void scatter_update_exact(const char* input_data,
+                                 const int64_t* indices,
+                                 const char* updates,
+                                 const int64_t axis,
+                                 char* out_buf,
+                                 const size_t elem_size,
+                                 const Shape& data_shape,
+                                 const Shape& indices_shape) {
+    std::memcpy(out_buf, input_data, elem_size * shape_size(data_shape));
+
+    const auto axis_pos = static_cast<size_t>(axis);
+    const size_t outer = shape_size(Shape(data_shape.begin(), data_shape.begin() + axis_pos));
+    const size_t inner = shape_size(Shape(data_shape.begin() + axis_pos + 1, data_shape.end()));
+    const size_t axis_size = data_shape[axis_pos];
+    const size_t indices_count = shape_size(indices_shape);
+    const size_t run_bytes = inner * elem_size;
+    for (size_t o = 0; o < outer; ++o) {
+        for (size_t k = 0; k < indices_count; ++k) {
+            const int64_t slice_index = indices[k];
+            OPENVINO_ASSERT(slice_index >= 0 && static_cast<uint64_t>(slice_index) < axis_size,
+                            "ScatterUpdate indices value ",
+                            slice_index,
+                            " is out of bounds for axis ",
+                            axis,
+                            " of size ",
+                            axis_size);
+            std::memcpy(out_buf + (o * axis_size + static_cast<size_t>(slice_index)) * run_bytes,
+                        updates + (o * indices_count + k) * run_bytes,
+                        run_bytes);
+        }
+    }
+}
+
 static void scatter_update(const char* input_data,
                            const int64_t* indices,
                            const char* updates,
@@ -38,6 +77,20 @@ static void scatter_update(const char* input_data,
                            const Shape& data_shape,
                            const Shape& indices_shape,
                            const Shape& updates_shape) {
+    const auto is_exact_updates_shape = [&]() {
+        if (updates_shape.size() != data_shape.size() + indices_shape.size() - 1) {
+            return false;
+        }
+        Shape expected(data_shape.begin(), data_shape.begin() + axis);
+        expected.insert(expected.end(), indices_shape.begin(), indices_shape.end());
+        expected.insert(expected.end(), data_shape.begin() + axis + 1, data_shape.end());
+        return expected == updates_shape;
+    };
+    if (is_exact_updates_shape()) {
+        scatter_update_exact(input_data, indices, updates, axis, out_buf, elem_size, data_shape, indices_shape);
+        return;
+    }
+
     // Copy inputs to out
     std::memcpy(out_buf, input_data, elem_size * shape_size(data_shape));
 
