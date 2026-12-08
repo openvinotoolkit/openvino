@@ -22,7 +22,13 @@ constexpr auto float16_min_normalized = float16::from_bits(0x0400);
  * @brief: MarkSugraphsToKeepInMixedPrecision container for marking passes which marks subgraphs
  * to be kept in f32 for mixed precision inference. Includes passes for the following patterns:
  * L2Normalize, MVN, ShapeOf subgraphs, Exp in ReduceOp paths, Division with small eps values,
- * and cumulative trigonometric phases (CumSum -> optional scaling/layout/resize ops -> Sin/Cos).
+ * and cumulative trigonometric phases.
+ *
+ * In an FP32 chain of the form CumSum -> [scale/layout/resize]* -> Sin/Cos, the
+ * pass keeps CumSum through Sin/Cos in FP32 during FP16 conversion to avoid
+ * phase overflow. A Multiply is followed only if its other operand is a
+ * Constant or Convert(Constant). The producer feeding CumSum is not part of
+ * the matched chain, and consumers after Sin/Cos can still use FP16.
  */
 class ov::pass::MarkSugraphsToKeepInMixedPrecision : public ov::pass::ModelPass {
 public:

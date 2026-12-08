@@ -235,6 +235,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/custom_op_insert_convert_i64.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/custom_op_scalar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/custom_op_string.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/cumulative_trig_phase.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/denormal_check.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/eltwise_caching.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/eltwise_chain.cpp
@@ -805,6 +806,7 @@ set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/custom_op_insert_convert_i64.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/custom_op_scalar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/custom_op_string.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/cumulative_trig_phase.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/denormal_check.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/eltwise_caching.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/eltwise_chain.cpp
