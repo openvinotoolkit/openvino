@@ -29,29 +29,23 @@ KERNEL(quantize_input)(
     const uint quantize_block = QUANTIZE_GROUP_SIZE / INPUT_LOAD_SIZE;
     MAKE_VECTOR_TYPE(INPUT0_TYPE, INPUT_LOAD_SIZE) input_0;
     MAKE_VECTOR_TYPE(DQ_TYPE, INPUT_LOAD_SIZE) quantized_value;
-    INPUT0_TYPE  max[quantize_block];
-
-    unroll_for (uint i = 0 ; i < quantize_block ; ++i) {
-        input_0 = vload4(0, &input[input_offset + i * 4]);
-        max[i] = fmax(fmax(fabs(input_0[0]), fabs(input_0[1])), fmax(fabs(input_0[2]), fabs(input_0[3])));
-    }
-
     INPUT0_TYPE max_value = 0.001h;
-    for (uint i = 0 ; i < quantize_block ; i+=8) {
-        INPUT0_TYPE temp = fmax(fmax(fmax(max[i], max[i+1]), fmax(max[i+2], max[i+3])),
-                                fmax(fmax(max[i+4], max[i+5]), fmax(max[i+6], max[i+7])));
-        max_value = fmax(max_value, temp);
+    for (uint i = 0; i < quantize_block; ++i) {
+        input_0 = vload4(0, &input[input_offset + i * 4]);
+        INPUT0_TYPE local_max = fmax(fmax(fabs(input_0[0]), fabs(input_0[1])), fmax(fabs(input_0[2]), fabs(input_0[3])));
+        max_value = fmax(max_value, local_max);
     }
 
     float quan_scale = (float)max_value / 127.f;
-    #if COMPRESSED_WEIGHTS_INT8
+    float inv_quan_scale = 127.f / (float)max_value;
+    #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
         int quantized_sum = 0;
     #endif
-    for (uint i = 0 ; i < quantize_block ; ++i) {
+    for (uint i = 0; i < quantize_block; ++i) {
         input_0 = vload4(0, &input[input_offset + i * 4]);
-        float4 buff = convert_float4(input_0) / quan_scale;
+        float4 buff = convert_float4(input_0) * inv_quan_scale;
         quantized_value = CAT(CAT(convert_, MAKE_VECTOR_TYPE(DQ_TYPE, INPUT_LOAD_SIZE)), _rte)(buff);
-        #if COMPRESSED_WEIGHTS_INT8
+        #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
             quantized_sum += quantized_value[0] + quantized_value[1] + quantized_value[2] + quantized_value[3];
         #endif
         vstore4(quantized_value, 0, &quantized_input[input_offset + i * 4]);
@@ -59,7 +53,7 @@ KERNEL(quantize_input)(
 
     // Pair of quantizing_scale and quantized activation_sum for each group
     quan_var[offset * 2] = convert_half(quan_scale);
-    #if COMPRESSED_WEIGHTS_INT8
+    #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
         quan_var[(offset * 2) + 1] = convert_half(quantized_sum);
     #endif
 }
@@ -1100,7 +1094,7 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
     PACKED_DQ_TYPE                                  packed_in_0[HALF_TILE_B] = { };     // Packing char4 inputs to 1 integer
     INPUT0_TYPE                                     de_quantize_scale[TILE_B];
 
-    #if COMPRESSED_WEIGHTS_INT8
+    #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
         INPUT0_TYPE activation_sum[TILE_B] = { };
     #endif
 
@@ -1166,14 +1160,14 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
         uint per_token_offset = input_offset / QUANTIZE_GROUP_SIZE;
         unroll_for (uint bi = 0; bi < TILE_B; ++bi) {
             de_quantize_scale[bi] = TO_INPUT0_TYPE(quan_var[per_token_offset * 2]);
-            #if COMPRESSED_WEIGHTS_INT8
+            #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                 activation_sum[bi] = TO_INPUT0_TYPE(quan_var[per_token_offset * 2 + 1]);
             #endif
             per_token_offset += scale_pitch;
         }
     #endif
 
-    #if COMPRESSED_WEIGHTS_INT8
+    #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
         ACCUMULATOR_TYPE wei_zp[TILE_OFM] = { };
         unroll_for(uint fi = 0; fi < TILE_OFM; ++fi) {
             #if DECOMPRESSION_ZP_TERM
@@ -1205,7 +1199,7 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
             #if !PER_TOKEN_SIZE_DYN_QUANTIZE && (NUM_LOOP_IN_DYN_QUAN_GROUP == 1)
                 de_quantize_scale[bi * 2] = quan_var[scale_offset * 2];
                 de_quantize_scale[bi * 2 + 1] = quan_var[scale_offset * 2 + scale_pitch * 2];
-                #if COMPRESSED_WEIGHTS_INT8
+                #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                     // Need additional accumulation of quantized activation along the dyn-quan group
                     //  to use i8 multiplier for int8 weight
                     activation_sum[bi * 2] = quan_var[scale_offset * 2 + 1];
@@ -1219,7 +1213,7 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
             if (ni % NUM_LOOP_IN_DYN_QUAN_GROUP == 0) {
                 unroll_for (uint bi = 0; bi < TILE_B; ++bi) {
                     de_quantize_scale[bi] = quan_var[scale_offset * 2];
-                    #if COMPRESSED_WEIGHTS_INT8
+                    #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                         activation_sum[bi] = quan_var[scale_offset * 2 + 1];
                     #endif
                     scale_offset += scale_pitch;
@@ -1403,11 +1397,13 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                         #endif
                         #endif
 
-                        #if COMPRESSED_WEIGHTS_INT8
+                        #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                             // Keep zero-point correction in fp32. Storing this value in int truncates
                             // the activation_sum term and diverges from the per-token path below.
                             float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
                             ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
+                        #elif COMPRESSED_WEIGHTS_INT8
+                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)((float)((int *)(&acc_tmp[fi]))[bi] * (float)ds * (float)de_quantize_scale[bi]);
                         #else
                             // Compose DQ and decompression scales before applying them to the accumulator.
                             // This reduces fp16 intermediate overflow risk on the f16 scale path, but it is not
@@ -1439,11 +1435,13 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
                         #endif
                         #endif
 
-                        #if COMPRESSED_WEIGHTS_INT8
+                        #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                             // Keep zero-point correction in fp32. Storing this value in int truncates
                             // the activation_sum term and diverges from the per-token path below.
                             float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
                             ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)(modified_calc_buff * (float)ds * (float)de_quantize_scale[bi]);
+                        #elif COMPRESSED_WEIGHTS_INT8
+                            ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] += (convert_half)((float)((int *)(&acc_tmp[fi]))[bi] * (float)ds * (float)de_quantize_scale[bi]);
                         #else
                             // Compose DQ and decompression scales before applying them to the accumulator.
                             // This reduces fp16 intermediate overflow risk on the f16 scale path, but it is not
@@ -1461,12 +1459,14 @@ inline void FUNC(fc_bf_tiled_kernel_dyn_quan)(
         unroll_for (uint bi = 0; bi < TILE_B; ++bi) {
             unroll_for(uint fi = 0; fi < TILE_OFM; ++fi) {
                 ACCUMULATOR_TYPE ds = d_scales[fi % DECOMPRESSION_SCALE_LENGTH];
-                #if COMPRESSED_WEIGHTS_INT8
+                #if COMPRESSED_WEIGHTS_INT8 && DECOMPRESSION_ZP_TERM
                     float modified_calc_buff = ((float)((int *)(&acc_tmp[fi]))[bi]) - ((float)(wei_zp[fi]) * activation_sum[bi]);
                     // Keep zero-point corrected scaling in fp32 before the final f16 conversion to avoid
                     // fp16 intermediate overflow. The final f16 value can still overflow if the true result
                     // is outside the fp16 range.
                     ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] = (convert_half)(modified_calc_buff * (float)de_quantize_scale[bi] * (float)ds);
+                #elif COMPRESSED_WEIGHTS_INT8
+                    ((ACCUMULATOR_TYPE*)(&acc[bi]))[fi] = (convert_half)((float)((int *)(&acc_tmp[fi]))[bi] * (float)de_quantize_scale[bi] * (float)ds);
                 #else
                     // Compose DQ and decompression scales first to reduce fp16 intermediate overflow risk.
                     // This is still not a mathematical overflow guard if the accumulator or final f16 value is too large.
