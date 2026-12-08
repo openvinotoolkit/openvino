@@ -260,8 +260,8 @@ public:
     const ov::util::MemoryProperties& get_properties() const noexcept override {
         return m_properties;
     }
-    void hint_evict() noexcept override {}
-    ov::util::PrefetchToken hint_prefetch() noexcept override {
+    void hint_evict(size_t, size_t) noexcept override {}
+    ov::util::PrefetchToken hint_prefetch(size_t, size_t) noexcept override {
         return {};
     }
 
