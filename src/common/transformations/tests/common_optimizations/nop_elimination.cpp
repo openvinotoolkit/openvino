@@ -1604,6 +1604,44 @@ TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElements) {
     }
 }
 
+TEST(nop_elimination, slice_before_gather_elements_with_negative_indices) {
+    for (const auto stop : {3, 5}) {
+        for (const auto index : {-1, 1}) {
+            SCOPED_TRACE(::testing::Message() << "stop=" << stop << ", index=" << index);
+            const auto data = std::make_shared<v0::Parameter>(element::f32, Shape{5});
+            const auto constant = [](int64_t value) {
+                return v0::Constant::create(element::i64, Shape{1}, {value});
+            };
+            const auto slice = std::make_shared<op::v8::Slice>(data, constant(0), constant(stop), constant(1));
+            const auto gather = std::make_shared<op::v6::GatherElements>(slice, constant(index), -1);
+            const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{data});
+
+            pass::Manager manager;
+            manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
+            manager.run_passes(model);
+
+            EXPECT_EQ(count_ops_of_type<op::v8::Slice>(model), stop == 3 && index < 0 ? 1 : 0);
+        }
+    }
+}
+
+TEST(nop_elimination, slice_before_gather_elements_with_runtime_indices) {
+    const auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1});
+    const auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{1});
+    const auto constant = [](int64_t value) {
+        return v0::Constant::create(element::i64, Shape{1}, {value});
+    };
+    const auto slice = std::make_shared<op::v8::Slice>(data, constant(0), constant(3), constant(1), constant(-1));
+    const auto gather = std::make_shared<op::v6::GatherElements>(slice, indices, 0);
+    const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{data, indices});
+
+    pass::Manager manager;
+    manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
+    manager.run_passes(model);
+
+    EXPECT_EQ(count_ops_of_type<op::v8::Slice>(model), 1);
+}
+
 TEST_F(TransformationTestsF, EliminateConcatStridedSlice) {
     {
         int64_t axis = 2;
