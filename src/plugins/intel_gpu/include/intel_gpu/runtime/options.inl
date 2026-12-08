@@ -56,6 +56,8 @@ OV_CONFIG_RELEASE_OPTION(ov::internal, value_cache_quant_mode, ov::internal::Cac
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, mem_pool_util_threshold, 0.5, "Minimum utilization threshold (0.0~1.0) for reusable memory in the pool")
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, offload_ratio, 0, "Percentage (0-100) of model weights to offload to disk. Currently supported for MoE experts only.", [](size_t v) { return v <= 100; })
 OV_CONFIG_RELEASE_OPTION(ov, enable_weightless, false, "Enable/Disable weightless blob")
+OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, record_replay, false, "Enable level-zero command list through record and replay for static models")
+OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, record_replay_dynamic, false, "Enable level-zero command list through record and replay for all (static and dynamic) models. Feature is work in progress and may produce incorrect results.")
 
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_zero_copy_cache_load, false, "Enable/Disable zero-copy mode for model cache blob load")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, shape_predictor_settings, {10, 16 * 1024, 2, 1.1f}, "Preallocation settings")
@@ -87,7 +89,6 @@ OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_disable_fusion, false, "Dis
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_ternocl_int2, true, "Enable/Disable the TernOCL implementation of FullyConnected with ternary (u2) weights; when disabled the stock kernels are used")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_rms_rope_fusion, true, "Enable/Disable the pass which folds per-head Q/K RMSNorm into RoPE")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ternocl_int2_int8_prefill, false, "TernOCL ternary FullyConnected: run M > 8 on the int2 x int8 DPAS GEMM, quantizing activations to int8 per 128-group")
-OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, record_replay, false, "Enable level-zero command list through record and replay for static models")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_mlir, false, "Enable/Disable MLIR/Graph-Compiler execution for supported subgraphs. Requires ENABLE_MLIR_FOR_GPU=ON at build time [EXPERIMENTAL, NOT PRODUCTION-READY]")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mlir_patterns, "", "Overrides the subgraph patterns compiled through MLIR/Graph-Compiler: \"name1=Type1,Type2;name2=Type3\", where each entry is a chain of consecutive op types, e.g. \"sdpa=ScaledDotProductAttention;mm_bias=MatMul,Add\" (SDPA and MatMul with bias post-op). Empty keeps the built-in default set, \"*\" matches every supported operation [EXPERIMENTAL, MAY CHANGE OR BE REMOVED]")
 
@@ -142,6 +143,5 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, micro_sdpa_disable_prefetch, 0, "Disable S
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, gr_pd_row_threshold, -1, "GatedResidual: a compressed READ dequantizes its weights into f16 scratch above this many rows; -1 keeps the default of 5 rows per EU")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, gr_scratch_limit_mb, 256, "GatedResidual: Rbar scratch limit in MB of the compressed 3-dispatch READ; above it the single READ kernel runs")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, gr_kernel_selection, std::string("auto"), "GatedResidual: READ kernels. auto: by device, weights and row count; ocl3: RBAR + DOWN_PROJ + UP_PROJ; single: one gr_read_dpas kernel; scalar: the scalar gr_read kernel, as on a device without systolic arrays")
-OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, record_replay_dynamic, false, "Enable level-zero command list through record and replay for all (static and dynamic) models. Feature is work in progress and may produce incorrect results.")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_types, std::vector<std::string>{}, "Space separated list of layer types to force FP32 precision; PASSTHROUGH_OPS selects data movement types (no automatic propagation)")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_names, std::vector<std::string>{}, "Space separated list of layer name substrings to force FP32 precision (AND with layer_types if both set)")
