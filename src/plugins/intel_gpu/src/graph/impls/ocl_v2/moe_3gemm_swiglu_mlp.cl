@@ -24,12 +24,26 @@
 #endif
 
 // Experts per token: MAX_TOPK for non-shared, MAX_TOPK+1 with shared expert.
-// Used by batched GEMV to decompose flat workgroup ID into (token_idx, expert_slot).
+// The row stride of the expert outputs, in which the shared expert takes the last slot of a token.
 #if SHARED_EXPERT_ENABLE
 #define EXPERTS_PER_TOKEN (MAX_TOPK + 1)
 #else
 #define EXPERTS_PER_TOKEN MAX_TOPK
 #endif
+
+// Slots of a token one dispatch computes. A shared expert compressed otherwise than the routed experts has its own dispatch
+// (SHARED_EXPERT_SEPARATE): that of the routed experts skips its slot, and SHARED_EXPERT_ONLY compiles its own.
+#if SHARED_EXPERT_ONLY
+#    define DISPATCH_FIRST_SLOT MAX_TOPK
+#    define DISPATCH_SLOTS      1
+#elif SHARED_EXPERT_SEPARATE
+#    define DISPATCH_FIRST_SLOT 0
+#    define DISPATCH_SLOTS      MAX_TOPK
+#else
+#    define DISPATCH_FIRST_SLOT 0
+#    define DISPATCH_SLOTS      EXPERTS_PER_TOKEN
+#endif
+#define DISPATCH_SHARED_EXPERT (SHARED_EXPERT_ENABLE && (SHARED_EXPERT_ONLY || !SHARED_EXPERT_SEPARATE))
 
 #include "moe_gate_activation.cl"
 
@@ -118,7 +132,7 @@
 #define MOE_EXPERT_ZP_BYTES(ZP_INT4, GS) ((ZP_INT4) ? (MOE_WEI_PROD) / 2 / (GS) : (MOE_WEI_PROD) / (GS))
 
 #if GATE_UP_ENABLE
-inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
+inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
                                 __global half* y,
@@ -269,7 +283,7 @@ inline void gate_up_gemv_n2x_u4(const __global uchar* weight,
     }
 }
 
-inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
+inline void FUNC(gate_up_gemv_n2x_u8)(const __global uchar* weight,
                                 __global half* scales,
                                 __global uchar* zps,
                                 __global half* y,
@@ -415,7 +429,7 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
     }
 }
 
-inline void gate_up_gemv_n2x_f16(const __global half* weight, __global half* y, int N, int K, half* x2, const bool silu) {
+inline void FUNC(gate_up_gemv_n2x_f16)(const __global half* weight, __global half* y, int N, int K, half* x2, const bool silu) {
     int num_sg = get_num_sub_groups();
     int id_local = get_sub_group_local_id();
 
@@ -508,6 +522,7 @@ inline void gate_up_gemv_n2x_f16(const __global half* weight, __global half* y, 
 }
 
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
+#    if !SHARED_EXPERT_ONLY
     const __global int* expert_list,
     const __global MOE_WEI_DT* gate_weight_addr,
     const __global MOE_SCALE_DT* gate_scale_addr,
@@ -515,7 +530,8 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     const __global MOE_WEI_DT* up_weight_addr,
     const __global MOE_SCALE_DT* up_scale_addr,
     const __global MOE_ZP_DT* up_zp_addr,
-#    if SHARED_EXPERT_ENABLE
+#    endif
+#    if DISPATCH_SHARED_EXPERT
     const __global MOE_WEI_DT* shared_gate_weight,
     const __global MOE_SCALE_DT* shared_gate_scale,
     const __global MOE_ZP_DT* shared_gate_zp,
@@ -527,16 +543,15 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
     __global MOE_DTYPE* x,    // [token_num, HIDDEN_SIZE]
     __global MOE_DTYPE* y) {  // [token_num * EXPERTS_PER_TOKEN, INTERMEDIATE_SIZE]
-    // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
+    // global: [token_num*DISPATCH_SLOTS, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
     // Batched GEMV: each workgroup handles one (token, expert) pair.
-    // For single token (token_num=1), flat_id == expert_slot and token_idx == 0.
     int flat_id = get_global_id(0);
-    int token_idx = flat_id / EXPERTS_PER_TOKEN;
-    int expert_slot = flat_id % EXPERTS_PER_TOKEN;
-    y += flat_id * INTERMEDIATE_SIZE;
+    int token_idx = flat_id / DISPATCH_SLOTS;
+    int expert_slot = DISPATCH_FIRST_SLOT + flat_id % DISPATCH_SLOTS;
+    y += (token_idx * EXPERTS_PER_TOKEN + expert_slot) * INTERMEDIATE_SIZE;
 
     // Check if we are processing the Shared Expert
-#    if SHARED_EXPERT_ENABLE
+#    if DISPATCH_SHARED_EXPERT
     bool is_shared = (expert_slot == MAX_TOPK);
 #    else
     bool is_shared = false;
@@ -558,6 +573,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
     __global MOE_SCALE_DT* up_scale;
     __global MOE_ZP_DT* up_zp;
 
+#    if !SHARED_EXPERT_ONLY
     if (!is_shared) {
         expert_id = expert_list[token_idx * MAX_TOPK + expert_slot];
         // gate, [HIDDEN_SIZE, INTERMEDIATE_SIZE]
@@ -570,8 +586,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
         up_scale = (__global MOE_SCALE_DT*)(up_scale_addr + expert_id * expert_scale_size);
         up_zp = (__global MOE_ZP_DT*)(up_zp_addr + expert_id * up_zp_stride);
     }
-#    if SHARED_EXPERT_ENABLE
-    else {
+#    endif
+#    if DISPATCH_SHARED_EXPERT
+    if (is_shared) {
         // Use shared expert pointers directly
         // [HIDDEN_SIZE, SHARED_INTERMEDIATE_SIZE] - assume layout/size match sparse experts for now
         gate_weight = (__global MOE_WEI_DT*)shared_gate_weight;
@@ -596,7 +613,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #else
     __local float xg_sum[1];  // unused placeholder for function signature
 #endif
-#    if SHARED_EXPERT_ENABLE
+#    if DISPATCH_SHARED_EXPERT
     __local float shared_gate_partial[SUBGROUP_NUM];  // one slot per subgroup for scalar gate reduction
 #    endif
 
@@ -656,7 +673,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
-#    if SHARED_EXPERT_ENABLE
+#    if DISPATCH_SHARED_EXPERT
     // Compute scalar gate for shared expert using all threads in the workgroup.
     // Only the N-block-0 workgroup writes shared_gate_out[token_idx]; other N-block workgroups
     // skip this entirely to avoid redundant work and races.
@@ -693,24 +710,24 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_gate_up)(
 #    endif
 
 #    if UP_WEIGHT_DT == 0
-    gate_up_gemv_n2x_u4(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false, UP_ZP_INT4);
 #    elif UP_WEIGHT_DT == 1
-    gate_up_gemv_n2x_u8(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(up_weight, up_scale, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, false);
 #    elif UP_WEIGHT_DT == 2
-    gate_up_gemv_n2x_f16(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
+    FUNC_CALL(gate_up_gemv_n2x_f16)(up_weight, up_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, false);
 #    endif
 #    if GATE_WEIGHT_DT == 0
-    gate_up_gemv_n2x_u4(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
+    FUNC_CALL(gate_up_gemv_n2x_u4)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true, GATE_ZP_INT4);
 #    elif GATE_WEIGHT_DT == 1
-    gate_up_gemv_n2x_u8(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
+    FUNC_CALL(gate_up_gemv_n2x_u8)(gate_weight, gate_scale, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, xg_sum, true);
 #    elif GATE_WEIGHT_DT == 2
-    gate_up_gemv_n2x_f16(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
+    FUNC_CALL(gate_up_gemv_n2x_f16)(gate_weight, gate_zp, y, INTERMEDIATE_SIZE, HIDDEN_SIZE, x2, true);
 #    endif
 }
 
 #elif DOWN_ENABLE
 
-inline void down_gemv_n2x_u4(const __global uchar* weight,
+inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
                              MOE_DTYPE routing_weight_val,
@@ -854,7 +871,7 @@ inline void down_gemv_n2x_u4(const __global uchar* weight,
     }
 }
 
-inline void down_gemv_n2x_u8(const __global uchar* weight,
+inline void FUNC(down_gemv_n2x_u8)(const __global uchar* weight,
                              __global half* scales,
                              __global uchar* zps,
                              MOE_DTYPE routing_weight_val,
@@ -993,7 +1010,7 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
     }
 }
 
-inline void down_gemv_n2x_f16(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
+inline void FUNC(down_gemv_n2x_f16)(const __global half* weight, MOE_DTYPE routing_weight_val, __global half* y, int N, int K, half* x2) {
     int id_local = get_sub_group_local_id();
     int n_start = get_global_id(2) * N_BLOCK;
     int n_end = n_start + N_BLOCK;
@@ -1079,29 +1096,35 @@ inline void down_gemv_n2x_f16(const __global half* weight, MOE_DTYPE routing_wei
     }
 }
 
-__attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const __global int* expert_list,
+__attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(
+#    if !SHARED_EXPERT_ONLY
+                                                                           const __global int* expert_list,
                                                                            const __global MOE_WEI_DT* down_weight_addr,
                                                                            const __global MOE_SCALE_DT* down_scale_addr,
                                                                            const __global MOE_ZP_DT* down_zp_addr,
-#    if SHARED_EXPERT_ENABLE
+#    endif
+#    if DISPATCH_SHARED_EXPERT
                                                                            const __global MOE_WEI_DT* shared_down_weight,
                                                                            const __global MOE_SCALE_DT* shared_down_scale,
                                                                            const __global MOE_ZP_DT* shared_down_zp,
 #    endif
                                                                            const __global MOE_DTYPE* x,          // [token_num * EXPERTS_PER_TOKEN, INTERMEDIATE_SIZE]
+#    if !SHARED_EXPERT_ONLY
                                                                            const __global MOE_DTYPE* routing_weights,  // [token_num * MAX_TOPK] compact buffer from MoERouterFused
-#    if SHARED_EXPERT_ENABLE
+#    endif
+#    if DISPATCH_SHARED_EXPERT
                                                                            const __global MOE_DTYPE* shared_gate_in,   // [token_num] separate shared expert gate values
 #    endif
                                                                            __global MOE_DTYPE* y) {              // [token_num * EXPERTS_PER_TOKEN, HIDDEN_SIZE]
-    // global: [token_num*EXPERTS_PER_TOKEN, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
+    // global: [token_num*DISPATCH_SLOTS, SUBGROUP_SIZE, N//N_BLOCK],[1, SUBGROUP_SIZE, SUBGROUP_NUM]
     int flat_id = get_global_id(0);
-    int token_idx = flat_id / EXPERTS_PER_TOKEN;
-    int expert_slot = flat_id % EXPERTS_PER_TOKEN;
-    x += flat_id * INTERMEDIATE_SIZE;
-    y += flat_id * HIDDEN_SIZE;
+    int token_idx = flat_id / DISPATCH_SLOTS;
+    int expert_slot = DISPATCH_FIRST_SLOT + flat_id % DISPATCH_SLOTS;
+    const int row = token_idx * EXPERTS_PER_TOKEN + expert_slot;
+    x += row * INTERMEDIATE_SIZE;
+    y += row * HIDDEN_SIZE;
 
-#    if SHARED_EXPERT_ENABLE
+#    if DISPATCH_SHARED_EXPERT
     bool is_shared = (expert_slot == MAX_TOPK);
 #    else
     bool is_shared = false;
@@ -1117,6 +1140,7 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
     __global MOE_SCALE_DT* scales;
     __global MOE_ZP_DT* zps;
 
+#    if !SHARED_EXPERT_ONLY
     if (!is_shared) {
         expert_id = expert_list[token_idx * MAX_TOPK + expert_slot];
         // down, [INTERMEDIATE_SIZE, HIDDEN_SIZE]
@@ -1124,8 +1148,9 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
         scales = (__global MOE_SCALE_DT*)(down_scale_addr + expert_id * expert_scale_size);
         zps = (__global MOE_ZP_DT*)(down_zp_addr + expert_id * down_zp_stride);
     }
-#    if SHARED_EXPERT_ENABLE
-    else {
+#    endif
+#    if DISPATCH_SHARED_EXPERT
+    if (is_shared) {
         weight = (__global MOE_WEI_DT*)shared_down_weight;
         scales = (__global MOE_SCALE_DT*)shared_down_scale;
         zps = (__global MOE_ZP_DT*)shared_down_zp;
@@ -1207,18 +1232,20 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_down)(const
 
     // Compute the routing weight for this (token, expert) work item.
     // routing_weights is compact [token_num * MAX_TOPK]; shared expert gate is separate.
-#    if SHARED_EXPERT_ENABLE
+#    if SHARED_EXPERT_ONLY
+    MOE_DTYPE routing_weight_val = shared_gate_in[token_idx];
+#    elif DISPATCH_SHARED_EXPERT
     MOE_DTYPE routing_weight_val = is_shared ? shared_gate_in[token_idx] : routing_weights[token_idx * MAX_TOPK + expert_slot];
 #    else
     MOE_DTYPE routing_weight_val = routing_weights[token_idx * MAX_TOPK + expert_slot];
 #    endif
 
 #    if DOWN_WEIGHT_DT == 0
-    down_gemv_n2x_u4(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4);
+    FUNC_CALL(down_gemv_n2x_u4)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum, DOWN_ZP_INT4);
 #    elif DOWN_WEIGHT_DT == 1
-    down_gemv_n2x_u8(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum);
+    FUNC_CALL(down_gemv_n2x_u8)(weight, scales, zps, routing_weight_val, y, N, K, x2, xg_sum);
 #    elif DOWN_WEIGHT_DT == 2
-    down_gemv_n2x_f16(weight, routing_weight_val, y, N, K, x2);
+    FUNC_CALL(down_gemv_n2x_f16)(weight, routing_weight_val, y, N, K, x2);
 #    endif
 }
 

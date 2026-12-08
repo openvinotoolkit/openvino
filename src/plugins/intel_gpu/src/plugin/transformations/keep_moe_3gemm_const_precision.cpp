@@ -25,12 +25,12 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
     auto zp_1_m = wrap_type<ov::op::v0::Constant>();
     auto zp_2_m = wrap_type<ov::op::v0::Constant>();
 
-    // Shared expert weights
-    auto sh_gate_wei_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    // Shared expert weights, 4 or 8-bit whatever the routed ones are
+    auto sh_gate_wei_m = wrap_type<ov::op::v0::Constant>();
     auto sh_gate_zp_m = wrap_type<ov::op::v0::Constant>();
-    auto sh_up_wei_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    auto sh_up_wei_m = wrap_type<ov::op::v0::Constant>();
     auto sh_up_zp_m = wrap_type<ov::op::v0::Constant>();
-    auto sh_down_wei_m = wrap_type<ov::op::v0::Constant>(type_matches_any({ov::element::u4, ov::element::i4}));
+    auto sh_down_wei_m = wrap_type<ov::op::v0::Constant>();
     auto sh_down_zp_m = wrap_type<ov::op::v0::Constant>();
 
     // Without shared expert: 12 inputs [hs, routing, topk, w0, s0, zp0, w1, s1, zp1, w2, s2, zp2]
@@ -61,8 +61,8 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
                  ov::enable_keep_const_precision(pattern_map.at(pattern_node).get_node_shared_ptr());
             }
         };
-        // ConvertPrecision unpacks only 4-bit constants, so wider zero points need no protection.
-        auto enable_zp_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
+        // ConvertPrecision unpacks only 4-bit constants, so wider weights and zero points need no protection.
+        auto enable_if_4bit = [&](const std::shared_ptr<Node>& pattern_node) {
             if (pattern_map.count(pattern_node) == 0) {
                 return;
             }
@@ -76,15 +76,15 @@ KeepMOE3GemmConstPrecision::KeepMOE3GemmConstPrecision() {
         enable_if_present(wei_0_m);
         enable_if_present(wei_1_m);
         enable_if_present(wei_2_m);
-        enable_zp_if_4bit(zp_0_m);
-        enable_zp_if_4bit(zp_1_m);
-        enable_zp_if_4bit(zp_2_m);
-        enable_if_present(sh_gate_wei_m);
-        enable_zp_if_4bit(sh_gate_zp_m);
-        enable_if_present(sh_up_wei_m);
-        enable_zp_if_4bit(sh_up_zp_m);
-        enable_if_present(sh_down_wei_m);
-        enable_zp_if_4bit(sh_down_zp_m);
+        enable_if_4bit(zp_0_m);
+        enable_if_4bit(zp_1_m);
+        enable_if_4bit(zp_2_m);
+        enable_if_4bit(sh_gate_wei_m);
+        enable_if_4bit(sh_gate_zp_m);
+        enable_if_4bit(sh_up_wei_m);
+        enable_if_4bit(sh_up_zp_m);
+        enable_if_4bit(sh_down_wei_m);
+        enable_if_4bit(sh_down_zp_m);
 
         return true;
     };

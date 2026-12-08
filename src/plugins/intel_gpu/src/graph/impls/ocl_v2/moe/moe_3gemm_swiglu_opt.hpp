@@ -76,31 +76,39 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
         };
         const auto& config = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive())->_config;
 
-        static constexpr std::array weights = {Idx::WEIGHT_0, Idx::WEIGHT_1, Idx::WEIGHT_2};
-        static constexpr std::array scales = {Idx::SCALE_0, Idx::SCALE_1, Idx::SCALE_2};
-        static constexpr std::array zps = {Idx::ZP_0, Idx::ZP_1, Idx::ZP_2};
-        for (size_t i = 0; i < weights.size(); ++i) {
-            const auto wei_dt = dt_of(weights[i]);
-            if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(scales[i]), supported_scale_type)) {
-                return false;
+        // The routed experts, then the shared expert, whose compression may differ (it has GEMV kernels of its own then)
+        const bool has_shared = config.num_shared_expert > 0 && node.get_dependencies().size() > static_cast<size_t>(Idx::SHARED_GATE_WEIGHT);
+        for (const bool shared : {false, true}) {
+            if (shared && !has_shared) {
+                continue;
             }
-            // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
-            const auto has_zp_of = [&](Idx idx) {
-                return gemm_has_zp(config.has_zp, node.get_input_layout(static_cast<size_t>(idx)));
+            const auto input = [&](size_t gemm, size_t offset) {
+                const auto first = static_cast<size_t>(shared ? Idx::SHARED_GATE_WEIGHT : Idx::WEIGHT_0);
+                return static_cast<Idx>(first + 3 * gemm + offset);
             };
-            const bool has_zp = has_zp_of(zps[i]);
-            if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(weights[0])) || has_zp != has_zp_of(zps[0]))) {
-                return false;
-            }
-            if (has_zp) {
-                const auto zp_dt = dt_of(zps[i]);
-                // The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked, but only the 4-bit GEMV
-                // takes both: 4-bit weights accept 4-bit or u8 zero points (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.
-                // u3 never runs it (OneDNN grouped GEMM) and its zp is u8, so it is exempt.
-                const bool zp_width_ok =
-                    wei_dt == ov::element::u3 || zp_dt.bitwidth() == wei_dt.bitwidth() || (wei_dt.bitwidth() == 4 && zp_dt == ov::element::u8);
-                if (!one_of(zp_dt, supported_zp_type) || !zp_width_ok) {
+            for (size_t i = 0; i < 3; ++i) {
+                const auto wei_dt = dt_of(input(i, 0));
+                if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(input(i, 1)), supported_scale_type)) {
                     return false;
+                }
+                // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
+                const auto has_zp_of = [&](Idx idx) {
+                    return gemm_has_zp(config.has_zp, node.get_input_layout(static_cast<size_t>(idx)));
+                };
+                const bool has_zp = has_zp_of(input(i, 2));
+                if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(input(0, 0))) || has_zp != has_zp_of(input(0, 2)))) {
+                    return false;
+                }
+                if (has_zp) {
+                    const auto zp_dt = dt_of(input(i, 2));
+                    // The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked, but only the 4-bit GEMV
+                    // takes both: 4-bit weights accept 4-bit or u8 zero points (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.
+                    // u3 never runs it (OneDNN grouped GEMM) and its zp is u8, so it is exempt.
+                    const bool zp_width_ok =
+                        wei_dt == ov::element::u3 || zp_dt.bitwidth() == wei_dt.bitwidth() || (wei_dt.bitwidth() == 4 && zp_dt == ov::element::u8);
+                    if (!one_of(zp_dt, supported_zp_type) || !zp_width_ok) {
+                        return false;
+                    }
                 }
             }
         }
