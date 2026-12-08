@@ -54,6 +54,11 @@ std::shared_ptr<opset1::Constant> gatherDeqConstant(
 
     // Dequantization channel matches with gather axis
     if (normalizedAxis < constantShape.size() && constantShape[normalizedAxis] != 1ul) {
+        // Equal values stay equal for any indices, so skip folding (indices may be non-constant).
+        if (NetworkHelper::isScalarLike(constant)) {
+            return NetworkHelper::toScalar(constant);
+        }
+
         const auto gather1 = ov::as_type_ptr<ov::opset1::Gather>(gather);
         if (gather1) {
             const auto output = fold<ov::opset1::Gather>(
@@ -112,16 +117,31 @@ bool GatherTransformation::transform(ov::pass::pattern::Matcher &m) {
         return false;
     }
 
-    const std::shared_ptr<Node> gather = NetworkHelper::separateInStandaloneBranch(m.get_match_root(), defaultPrecisions);
+    // Compute the new constants before any graph modification to bail out safely if folding fails.
+    const auto originalDequantization = NetworkHelper::getDequantization(node, defaultPrecisions);
+    std::shared_ptr<opset1::Constant> newMultiplyConstant;
+    std::shared_ptr<opset1::Constant> newSubtractConstant;
+    if (originalDequantization.multiply != nullptr) {
+        newMultiplyConstant = gatherDeqConstant(node, originalDequantization.multiplyConstant);
+        if (newMultiplyConstant == nullptr) {
+            return false;
+        }
+    }
+    if (originalDequantization.subtract != nullptr) {
+        newSubtractConstant = gatherDeqConstant(node, originalDequantization.subtractConstant);
+        if (newSubtractConstant == nullptr) {
+            return false;
+        }
+    }
+
+    const std::shared_ptr<Node> gather = NetworkHelper::separateInStandaloneBranch(node, defaultPrecisions);
     FakeQuantizeDequantization dequantization = NetworkHelper::getDequantization(gather, defaultPrecisions);
 
     if (dequantization.multiply != nullptr) {
-        const auto newConstant = gatherDeqConstant(gather, dequantization.multiplyConstant);
-        replace_node(dequantization.multiplyConstant, newConstant);
+        replace_node(dequantization.multiplyConstant, newMultiplyConstant);
     }
     if (dequantization.subtract != nullptr) {
-        const auto newConstant = gatherDeqConstant(gather, dequantization.subtractConstant);
-        replace_node(dequantization.subtractConstant, newConstant);
+        replace_node(dequantization.subtractConstant, newSubtractConstant);
     }
 
     const auto newOperation = moveDequantizationAfter(gather, NetworkHelper::getDequantization(gather, defaultPrecisions));

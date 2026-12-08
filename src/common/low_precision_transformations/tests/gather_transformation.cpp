@@ -13,6 +13,11 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "layer_transformation.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "ov_lpt_models/common/builders.hpp"
 #include "ov_lpt_models/common/dequantization_operations.hpp"
 #include "ov_lpt_models/gather.hpp"
 #include "simple_low_precision_transformer.hpp"
@@ -286,5 +291,104 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT,
                                             ::testing::ValuesIn(opset_version)),
                          GatherTransformation::getTestCaseName);
 }  // namespace testValues2
+
+// Gather indices are produced at runtime, so per-channel dequantization constants can't be folded with them
+class GatherNonConstIndicesTestValues {
+public:
+    std::vector<int> axis;
+    ov::builder::subgraph::DequantizationOperations actual;
+    ov::builder::subgraph::DequantizationOperations expectedBefore;
+    ov::builder::subgraph::DequantizationOperations expectedAfter;
+};
+
+typedef std::tuple<ov::PartialShape, GatherNonConstIndicesTestValues> GatherNonConstIndicesParams;
+
+std::shared_ptr<ov::Model> makeGatherWithNonConstIndices(
+    const ov::PartialShape& inputShape,
+    const std::vector<int>& axis,
+    const ov::builder::subgraph::DequantizationOperations& dequantizationBefore,
+    const ov::builder::subgraph::DequantizationOperations& dequantizationAfter) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, inputShape);
+    const auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2});
+    const auto axisNode = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{axis.size()}, axis);
+    const auto parent = ov::builder::subgraph::makeDequantization(input, dequantizationBefore);
+    const auto gather = std::make_shared<ov::op::v8::Gather>(parent, indices, axisNode, 0);
+
+    const auto output = ov::builder::subgraph::makeDequantization(gather, dequantizationAfter);
+    output->set_friendly_name("output");
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(output)},
+                                       ov::ParameterVector{input, indices},
+                                       "GatherFunction");
+}
+
+class GatherNonConstIndicesTransformation : public LayerTransformation,
+                                            public testing::WithParamInterface<GatherNonConstIndicesParams> {
+public:
+    void SetUp() override {
+        const auto& [inputShape, testValues] = GetParam();
+        actualFunction = makeGatherWithNonConstIndices(inputShape, testValues.axis, testValues.actual, {});
+
+        SimpleLowPrecisionTransformer transformer;
+        transformer.add<ov::pass::low_precision::GatherTransformation, ov::op::v1::Gather>(
+            LayerTransformation::createParamsU8I8());
+        transformer.transform(actualFunction);
+
+        referenceFunction = makeGatherWithNonConstIndices(inputShape,
+                                                          testValues.axis,
+                                                          testValues.expectedBefore,
+                                                          testValues.expectedAfter);
+    }
+
+    static std::string getTestCaseName(testing::TestParamInfo<GatherNonConstIndicesParams> obj) {
+        const auto& [inputShape, testValues] = obj.param;
+        std::ostringstream result;
+        result << "_" << inputShape << "_" << testValues.axis << "_" << testValues.actual << "_"
+               << testValues.expectedBefore << "_" << testValues.expectedAfter;
+        return result.str();
+    }
+};
+
+TEST_P(GatherNonConstIndicesTransformation, CompareFunctions) {
+    ov::pass::InitNodeInfo().run_on_model(actualFunction);
+    actualFunction->validate_nodes_and_infer_types();
+    auto res = compare_functions(actualFunction, referenceFunction, true, true);
+    ASSERT_TRUE(res.first) << res.second;
+
+    ASSERT_TRUE(LayerTransformation::allNamesAreUnique(actualFunction)) << "Not all names are unique";
+}
+
+namespace testValues3 {
+const std::vector<ov::PartialShape> inputShapes3D = {{3, 3, 4}, {-1, -1, -1}};
+
+const std::vector<GatherNonConstIndicesTestValues> testValues = {
+    // per-channel multiply with equal values, gather axis match with channel: converted to scalar
+    {{1},
+     {{ov::element::f32}, {}, {{0.1f, 0.1f, 0.1f}, ov::element::f32, {1, 3, 1}}},
+     {},
+     {{ov::element::f32}, {}, {{0.1f}, ov::element::f32, {}}}},
+    // per-channel subtract and multiply with equal values, gather axis match with channel
+    {{1},
+     {{ov::element::f32},
+      {{128.f, 128.f, 128.f}, ov::element::f32, {1, 3, 1}},
+      {{0.1f, 0.1f, 0.1f}, ov::element::f32, {1, 3, 1}}},
+     {},
+     {{ov::element::f32}, {{128.f}, ov::element::f32, {}}, {{0.1f}, ov::element::f32, {}}}},
+    // rank-1 per-channel multiply with equal values, gather axis at the last dimension
+    {{2},
+     {{ov::element::f32}, {}, {{0.1f, 0.1f, 0.1f, 0.1f}, ov::element::f32, ov::Shape{4}}},
+     {},
+     {{ov::element::f32}, {}, {{0.1f}, ov::element::f32, {}}}},
+    // per-channel multiply with one different value, gather axis match with channel: not transformed
+    {{1},
+     {{ov::element::f32}, {}, {{0.1f, 0.1f, 0.2f}, ov::element::f32, {1, 3, 1}}},
+     {{ov::element::f32}, {}, {{0.1f, 0.1f, 0.2f}, ov::element::f32, {1, 3, 1}}},
+     {}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         GatherNonConstIndicesTransformation,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes3D), ::testing::ValuesIn(testValues)),
+                         GatherNonConstIndicesTransformation::getTestCaseName);
+}  // namespace testValues3
 
 }  // namespace
