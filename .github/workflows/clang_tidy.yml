@@ -241,6 +241,7 @@ jobs:
         -DENABLE_INTEL_CPU=OFF -DENABLE_INTEL_NPU=OFF
       build-extra-args: '--quiet -k 0'
       firebuild-experiment: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
+      firebuild-sycl-compile: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
 
   Build-gpu-SYCL:
     name: Build-gpu-SYCL-${{ matrix.analysis }}
@@ -269,6 +270,7 @@ jobs:
         -DENABLE_INTEL_CPU=OFF -DENABLE_INTEL_NPU=OFF
       build-extra-args: '--quiet -k 0'
       firebuild-experiment: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
+      firebuild-sycl-compile: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
 
   Overall_Status:
     name: ci/gha_overall_status_clang_tidy

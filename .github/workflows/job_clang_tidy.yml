@@ -68,7 +68,11 @@ on:
         type: string
         default: ''
       firebuild-experiment:
-        description: 'Run clang-tidy once with a Firebuild cache scoped to the input snapshot'
+        description: 'Cache clang-tidy and linker invocations for the input snapshot'
+        type: boolean
+        default: false
+      firebuild-sycl-compile:
+        description: 'Use the Firebuild compiler cache for the pinned IntelLLVM SYCL preparation'
         type: boolean
         default: false
 
@@ -138,7 +142,7 @@ jobs:
         if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
         run: tar -xpf "${RUNNER_TEMP}/prepared-build.tar.gz" -C "${GITHUB_WORKSPACE}"
 
-      - name: Identify clang-tidy cache inputs
+      - name: Identify Firebuild cache inputs
         if: inputs.firebuild-experiment
         id: tidy_cache_inputs
         env:
@@ -146,25 +150,27 @@ jobs:
           PREPARED_ARTIFACT: ${{ inputs.prepared-build-artifact }}
           ANALYSIS_PROFILE: ${{ inputs.compile-commands-artifact }}
           BUILD_IMAGE: ${{ inputs.image }}
+          FIREBUILD_SYCL_COMPILE: ${{ inputs.firebuild-sycl-compile }}
         run: |
           git_src=(git -c "safe.directory=${OPENVINO_REPO}" -C "${OPENVINO_REPO}")
           # Keep the compiler time macros stable across preparation and analysis.
           source_epoch=$("${git_src[@]}" show -s --format=%ct HEAD)
           printf 'SOURCE_DATE_EPOCH=%s\n' "$source_epoch" >> "$GITHUB_ENV"
-          if [[ "$PREPARE_ONLY" == true ]]; then
-            exit 0
+          if [[ "$FIREBUILD_SYCL_COMPILE" == true ]]; then
+            [[ "${CC##*/}" == icx && "${CXX##*/}" == icpx ]]
+            printf '%s\n' 'CMAKE_C_COMPILER_LAUNCHER=' 'CMAKE_CXX_COMPILER_LAUNCHER=' >> "$GITHUB_ENV"
           fi
-          if [[ -n "$PREPARED_ARTIFACT" ]]; then
+          if [[ "$PREPARE_ONLY" != true && -n "$PREPARED_ARTIFACT" ]]; then
             read -r snapshot _ < <(sha256sum "${RUNNER_TEMP}/prepared-build.tar.gz")
           else
             snapshot=$("${git_src[@]}" rev-parse HEAD)
           fi
           key=$({
-            printf '%s\n' "$snapshot" "$ANALYSIS_PROFILE" "$BUILD_IMAGE"
+            printf '%s\n' "$snapshot" "$ANALYSIS_PROFILE" "$BUILD_IMAGE" "$FIREBUILD_SYCL_COMPILE"
             dpkg-query -W -f='${Package}=${Version}\n' | LC_ALL=C sort
           } | sha256sum | cut -d ' ' -f 1)
           printf 'key=clang-tidy-v1-%s\n' "$key" >> "$GITHUB_OUTPUT"
-          printf 'Clang-tidy input snapshot %s\n' "$snapshot"
+          printf 'Firebuild input snapshot %s\n' "$snapshot"
 
       - name: Capture prepared Ninja recipes
         if: ${{ inputs.firebuild-experiment && !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
@@ -179,6 +185,12 @@ jobs:
         if: inputs.prepared-build-artifact != ''
         run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
 
+      - name: Start compiler cache before Firebuild
+        if: inputs.firebuild-experiment && !inputs.firebuild-sycl-compile && (inputs.prepare-only || inputs.prepared-build-artifact == '')
+        env:
+          SCCACHE_IDLE_TIMEOUT: '0'
+        run: sccache --start-server
+
       - name: Prepare SYCL clang-tidy adapter
         if: contains(inputs.cmake-extra-args, '/.github/scripts/clang_tidy_sycl.py')
         run: chmod +x "${OPENVINO_REPO}/.github/scripts/clang_tidy_sycl.py"
@@ -186,6 +198,7 @@ jobs:
       - name: CMake configure
         env:
           CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
           ENABLE_CLANG_TIDY: ${{ inputs.prepare-only && 'OFF' || 'ON' }}
           PREPARE_ONLY: ${{ inputs.prepare-only }}
           INITIAL_CMAKE_EXTRA_ARGS: ${{ inputs.initial-cmake-extra-args }}
@@ -193,6 +206,12 @@ jobs:
           INITIAL_ARTIFACT: ${{ inputs.initial-prepared-build-artifact }}
           FINAL_ARTIFACT: ${{ inputs.prepared-build-artifact }}
         run: |
+          linker_args=()
+          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+            linker="$OPENVINO_REPO/.github/scripts/firebuild_link.sh"
+            chmod +x "$linker"
+            linker_args=("-DCMAKE_C_LINKER_LAUNCHER=$linker" "-DCMAKE_CXX_LINKER_LAUNCHER=$linker")
+          fi
           if [[ -n "${INITIAL_CMAKE_EXTRA_ARGS}${INITIAL_BUILD_TARGET}${INITIAL_ARTIFACT}" ]]; then
             if [[ "${PREPARE_ONLY}" != true ||
                   -z "${INITIAL_CMAKE_EXTRA_ARGS}" || -z "${INITIAL_BUILD_TARGET}" ||
@@ -218,12 +237,13 @@ jobs:
             ${CMAKE_EXTRA_ARGS} \
             -DCMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}" \
+            "${linker_args[@]}" \
             -S "${OPENVINO_REPO}" \
             -B "${BUILD_DIR}" \
             ${INITIAL_CMAKE_EXTRA_ARGS}
 
-      - name: Restore clang-tidy cache
-        if: ${{ inputs.firebuild-experiment && !inputs.prepare-only }}
+      - name: Restore Firebuild cache
+        if: inputs.firebuild-experiment
         id: tidy_cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -234,18 +254,20 @@ jobs:
         env:
           BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
-          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment && !inputs.prepare-only }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
+          FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only }}
+          FIREBUILD_SYCL_COMPILE: ${{ inputs.prepare-only && inputs.firebuild-sycl-compile }}
           ANALYZE_PREPARED: ${{ inputs.firebuild-experiment && !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
           FIREBUILD_CACHE_DIR: ${{ runner.temp }}/firebuild-clang-tidy
         run: |
           read -r -a build_targets <<< "${BUILD_TARGET}"
-          read -r -a build_extra_args <<< "${BUILD_EXTRA_ARGS}"
+          read -r -a build_flags <<< "${BUILD_EXTRA_ARGS}"
           build=(cmake \
             --build "${BUILD_DIR}" \
             --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
             --config "${CMAKE_BUILD_TYPE}" \
             --target "${build_targets[@]}" \
-            -- "${build_extra_args[@]}")
+            -- "${build_flags[@]}")
           if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
             if [[ "$ANALYZE_PREPARED" == true ]]; then
               build=(python3 "${OPENVINO_REPO}/.github/scripts/run_prepared_clang_tidy.py"
@@ -257,13 +279,6 @@ jobs:
           else
             "${build[@]}"
           fi
-
-      - name: Save clang-tidy cache
-        if: ${{ inputs.firebuild-experiment && !inputs.prepare-only && steps.tidy_cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: ${{ steps.tidy_cache_inputs.outputs.key }}
-          path: ${{ runner.temp }}/firebuild-clang-tidy
 
       - name: Package initial prepared build
         if: inputs.initial-prepared-build-artifact != ''
@@ -293,10 +308,26 @@ jobs:
         env:
           BUILD_TARGET: ${{ inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment }}
+          FIREBUILD_PREPARE_ONLY: ${{ inputs.prepare-only }}
+          FIREBUILD_CACHE_DIR: ${{ runner.temp }}/firebuild-clang-tidy
         run: |
           read -r -a build_targets <<< "${BUILD_TARGET}"
-          cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
-            --config "${CMAKE_BUILD_TYPE}" --target "${build_targets[@]}" -- ${BUILD_EXTRA_ARGS}
+          read -r -a build_flags <<< "${BUILD_EXTRA_ARGS}"
+          build=(cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
+            --config "${CMAKE_BUILD_TYPE}" --target "${build_targets[@]}" -- "${build_flags[@]}")
+          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+            bash "${OPENVINO_REPO}/.github/scripts/run_firebuild_experiment.sh" "${build[@]}"
+          else
+            "${build[@]}"
+          fi
+
+      - name: Save Firebuild cache
+        if: inputs.firebuild-experiment && steps.tidy_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.tidy_cache_inputs.outputs.key }}
+          path: ${{ runner.temp }}/firebuild-clang-tidy
 
       - name: Package prepared build
         if: inputs.prepare-only
@@ -322,5 +353,5 @@ jobs:
           if-no-files-found: 'ignore'
 
       - name: Show sccache stats
-        if: ${{ inputs.show-sccache-stats }}
+        if: inputs.show-sccache-stats && !inputs.firebuild-sycl-compile
         run: ${SCCACHE_PATH} --show-stats

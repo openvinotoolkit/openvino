@@ -32,14 +32,21 @@ def analysis_commands(build_dir, prepared_commands, configured_commands):
         if args[1:3] != ["-E", "__run_co_compile"]:
             raise ValueError(f"Unsupported clang-tidy command: {args[:3]}")
         separator = args.index("--")
-        launcher = args.index("--launcher=sccache", 3, separator)
         compiler = args[separator + 1 :]
         obj = build_dir / compiler[compiler.index("-o") + 1]
         if not obj.is_file():
             raise ValueError(f"Prepared object is missing: {obj}")
 
-        configured[tuple(["sccache", *compiler])] += 1
-        args[launcher] = "--launcher=/usr/bin/true"
+        launchers = [i for i in range(3, separator) if args[i].startswith("--launcher=")]
+        if not launchers:
+            configured[tuple(compiler)] += 1
+            args.insert(3, "--launcher=/usr/bin/true")
+        else:
+            (launcher,) = launchers
+            if args[launcher] != "--launcher=sccache":
+                raise ValueError(f"Unsupported compiler launcher: {args[launcher]}")
+            configured[tuple(["sccache", *compiler])] += 1
+            args[launcher] = "--launcher=/usr/bin/true"
         analysis.append(args)
 
     if configured != prepared:

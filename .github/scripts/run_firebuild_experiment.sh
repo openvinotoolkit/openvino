@@ -6,10 +6,11 @@ set -euo pipefail
 
 [[ "$OPENVINO_REPO" == "$GITHUB_WORKSPACE/openvino" ]]
 [[ "$BUILD_DIR" == "$GITHUB_WORKSPACE/openvino_build" ]]
-trial=$(mktemp -d "$RUNNER_TEMP/firebuild.XXXXXX")
 
 install_firebuild() {
     local -x PATH="/usr/bin:$PATH"
+    local trial
+    trial=$(mktemp -d "$RUNNER_TEMP/firebuild.XXXXXX")
     local source_archive=$trial/firebuild.tar.gz
     curl --fail --silent --show-error --location --retry 2 \
         https://api.github.com/repos/firebuild/firebuild/tarball/v0.8.6.2 -o "$source_archive"
@@ -31,14 +32,27 @@ install_firebuild() {
 }
 
 
-echo "::group::Install Firebuild 0.8.6.2"
-install_firebuild
-firebuild --version
-echo "::endgroup::"
+install_stamp=$RUNNER_TEMP/firebuild-0.8.6.2-installed
+if [[ ! -f "$install_stamp" ]]; then
+    echo "::group::Install Firebuild 0.8.6.2"
+    install_firebuild
+    firebuild --version
+    touch "$install_stamp"
+    echo "::endgroup::"
+fi
 
 # The compiler cache server must keep its own Azure environment.
+pass_name='clang-tidy'
 if [[ "${1##*/}" == cmake ]]; then
-    sccache --zero-stats
+    if [[ "${FIREBUILD_SYCL_COMPILE:-false}" == true ]]; then
+        pass_name='SYCL compilation and link'
+    elif [[ "${FIREBUILD_PREPARE_ONLY:-false}" == true ]]; then
+        sccache --show-stats > /dev/null
+        pass_name='link'
+    else
+        sccache --zero-stats
+        pass_name='clang-tidy and link'
+    fi
 fi
 
 # Per-step runner paths and tokens vary even when the input snapshot is identical.
@@ -51,7 +65,12 @@ for variable in "${!ACTIONS_@}" "${!SCCACHE_AZURE_@}"; do
 done
 firebuild_options=(-o 'env_vars.pass_through+=".*"'
     -o 'processes.shortcut_allow_list+="clang-tidy"'
-    -o 'processes.shortcut_allow_list+="clang-tidy-18"')
+    -o 'processes.shortcut_allow_list+="clang-tidy-18"'
+    -o 'processes.shortcut_allow_list+="firebuild_link.sh"')
+if [[ "${FIREBUILD_SYCL_COMPILE:-false}" == true ]]; then
+    firebuild_options+=(-o 'processes.shortcut_allow_list+="icx"'
+        -o 'processes.shortcut_allow_list+="icpx"')
+fi
 if [[ "$(uname -m)" == aarch64 ]]; then
     firebuild_options+=(-o 'processes.dont_intercept+="scons"')
 fi
@@ -61,8 +80,8 @@ start=$(date +%s%3N)
 status=0
 "${analysis_env[@]}" firebuild "${firebuild_options[@]}" -- "$@" || status=$?
 elapsed=$(( $(date +%s%3N) - start ))
-printf 'Firebuild clang-tidy pass took %s ms\n' "$elapsed"
-printf '\n### Firebuild clang-tidy pass\n\n%s ms\n\n```text\n' "$elapsed" >> "$GITHUB_STEP_SUMMARY"
+printf 'Firebuild %s pass took %s ms\n' "$pass_name" "$elapsed"
+printf '\n### Firebuild %s pass\n\n%s ms\n\n```text\n' "$pass_name" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
 firebuild -s | tee -a "$GITHUB_STEP_SUMMARY"
 printf '```\n' >> "$GITHUB_STEP_SUMMARY"
 exit "$status"
