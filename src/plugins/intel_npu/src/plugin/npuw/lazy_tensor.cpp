@@ -44,7 +44,9 @@ Const::Const(const std::shared_ptr<ov::op::v0::Constant>& n) : m_node(n) {
     auto rt_info = m_node->get_rt_info();
     auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
     if (weightless_cache_attr != rt_info.end()) {
-        m_offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
+        const auto& attr = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>();
+        m_offset = attr.bin_offset;
+        m_original_type = attr.original_dtype;
         m_has_offset = true;
     } else {
         // See the comment in serialize() for more details
@@ -111,6 +113,39 @@ void Const::validate_weight_range(std::size_t weights_size) const {
                     "[NPU] ORC weight offset/size out of range");
 }
 
+static void drop_file_range(const std::string& path,
+                            const ov::FileHandleProvider& provider,
+                            std::size_t offset,
+                            std::size_t size);
+
+struct MappedWeightLifetime {
+    MappedWeightLifetime(ov::npuw::s11n::WeightsPtr mapped_weights,
+                         std::string weights_path,
+                         ov::FileHandleProvider handle_provider,
+                         std::size_t weight_offset,
+                         std::size_t weight_size)
+        : weights(std::move(mapped_weights)),
+          path(std::move(weights_path)),
+          provider(std::move(handle_provider)),
+          offset(weight_offset),
+          size(weight_size) {}
+
+    ov::npuw::s11n::WeightsPtr weights;
+    std::string path;
+    ov::FileHandleProvider provider;
+    std::size_t offset;
+    std::size_t size;
+
+    ~MappedWeightLifetime() {
+        weights.reset();
+        try {
+            drop_file_range(path, provider, offset, size);
+        } catch (const std::exception& ex) {
+            LOG_WARN("Failed to release mapped weight range: " << ex.what());
+        }
+    }
+};
+
 ov::Tensor Const::eval() const {
     if (m_node) {
         return ov::npuw::util::copy_tensor_from_const(m_node);
@@ -130,10 +165,12 @@ ov::Tensor Const::eval() const {
         // Re-check: read_weight() saw the file as it was at import time, but it is mapped again
         // right above - possibly much later, and the file may have changed since.
         validate_weight_range(mapped_memory->size());
-        m_mmaped_weights =
+        auto weights =
             std::make_shared<ov::npuw::s11n::Weights>(mapped_memory->data(), mapped_memory->size(), mapped_memory);
-        auto view = ov::make_tensor(m_cached_type, m_cached_shape, m_mmaped_weights->get_ptr(m_offset));
-        return ov::make_tensor(ov::SoPtr<ov::ITensor>(view, m_mmaped_weights));
+        auto lifetime =
+            std::make_shared<MappedWeightLifetime>(weights, m_weights_path, m_handle_provider, m_offset, m_byte_size);
+        auto view = ov::make_tensor(m_cached_type, m_cached_shape, weights->get_ptr(m_offset));
+        return ov::make_tensor(ov::SoPtr<ov::ITensor>(view, lifetime));
     }
 
     NPUW_ASSERT(m_read_from_bin && "Underlying data should have been read first! Or the tensor is already detached.");
@@ -156,8 +193,18 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
         // ctx.weights maps the very same file eval() maps lazily later on, so a malformed
         // weight description is rejected already at import time - for both branches below.
         validate_weight_range(ctx.weights->size());
-        if (ctx.bf16_consts.find({m_offset, m_byte_size}) != ctx.bf16_consts.end()) {
-            NPUW_ASSERT(m_cached_type == ov::element::f16);
+        const bool legacy_bf16 = !m_original_type.is_static() && m_cached_type == ov::element::f16 &&
+                                 ctx.bf16_consts.find({m_offset, m_byte_size}) != ctx.bf16_consts.end();
+        OPENVINO_ASSERT(!legacy_bf16,
+                        "Legacy weightless f16 Const does not record its original type; use a full cache or re-export");
+        const bool convert_bf16 =
+            legacy_bf16 || (m_original_type == ov::element::bf16 && m_cached_type == ov::element::f16);
+        OPENVINO_ASSERT(!m_original_type.is_static() || m_original_type == m_cached_type || convert_bf16,
+                        "Unsupported original weight type conversion in cache");
+        if (!m_original_type.is_static()) {
+            m_original_type = convert_bf16 ? ov::element::bf16 : m_cached_type;
+        }
+        if (convert_bf16) {
             // Read original bf16 weight
             auto bf16_tensor = ov::Tensor(ov::element::bf16, m_cached_shape);
             NPUW_ASSERT(bf16_tensor.get_byte_size() == m_byte_size);
@@ -182,14 +229,22 @@ void Const::read_weight(const ov::npuw::s11n::WeightsContext& ctx) {
             m_handle_provider = ctx.handle_provider;
         }
     } else {
-        auto it = ctx.consts_cache.find({m_offset, m_byte_size});
-        NPUW_ASSERT(it != ctx.consts_cache.end() && "Couldn't find Constant in cache!");
-        m_read_from_bin = ov::npuw::util::tensor_from_const(it->second);
+        const auto constant = ctx.find_constant(m_offset,
+                                                m_byte_size,
+                                                m_cached_type,
+                                                m_original_type.is_static() ? &m_original_type : nullptr);
+        if (!m_original_type.is_static()) {
+            const auto& rt_info = constant->get_rt_info();
+            const auto attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+            OPENVINO_ASSERT(attr != rt_info.end(), "Weightless Constant has no original type metadata");
+            m_original_type = attr->second.as<ov::WeightlessCacheAttribute>().original_dtype;
+        }
+        m_read_from_bin = ov::npuw::util::tensor_from_const(constant);
         const auto expected_size = ov::util::get_memory_size_safe(m_cached_type, m_cached_shape);
         NPUW_ASSERT(m_cached_type.is_static() && m_cached_type != ov::element::string && expected_size &&
                     *expected_size == m_byte_size && m_read_from_bin.get_byte_size() == m_byte_size);
         auto view = ov::make_tensor(m_cached_type, m_cached_shape, m_read_from_bin.data());
-        m_read_from_bin = ov::make_tensor(ov::SoPtr<ov::ITensor>(view, it->second));
+        m_read_from_bin = ov::make_tensor(ov::SoPtr<ov::ITensor>(view, constant));
     }
 }
 
@@ -229,11 +284,6 @@ static void drop_file_range(const std::string& path,
 void Const::detach() {
     m_node.reset();
     m_read_from_bin = ov::Tensor();
-    const bool was_mapped = m_mmaped_weights != nullptr;
-    m_mmaped_weights.reset();
-    if (was_mapped) {
-        drop_file_range(m_weights_path, m_handle_provider, m_offset, m_byte_size);
-    }
 }
 
 std::size_t Concat::hash() const {
@@ -654,6 +704,19 @@ void Const::serialize(ov::npuw::orc::Stream& stream) {
                             "[NPU] ORC embedded weight byte size does not match its metadata");
         }
     }
+    if (m_canonical_offset && (stream.input() || m_original_type.is_static())) {
+        std::string original_type;
+        if (stream.output()) {
+            OPENVINO_ASSERT(m_original_type.is_static(), "Canonical weight has no original element type");
+            original_type = m_original_type.to_string();
+        }
+        stream & original_type;
+        if (stream.input()) {
+            m_original_type = ov::element::Type(original_type);
+            OPENVINO_ASSERT(m_has_offset && m_original_type.is_static(),
+                            "Malformed canonical weight original element type");
+        }
+    }
 }
 
 void Concat::serialize(ov::npuw::orc::Stream& stream) {
@@ -721,7 +784,13 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
         std::visit(
             [&](auto& op) {
                 const auto type_id = static_cast<ov::npuw::orc::TypeId>(get_transform_type(op));
-                auto section = ov::npuw::orc::make_payload_section(type_id, op.kVersion, op);
+                auto version = op.kVersion;
+                if constexpr (std::is_same_v<std::decay_t<decltype(op)>, ov::npuw::weights::op::Const>) {
+                    if (op.m_canonical_offset && op.m_original_type.is_static()) {
+                        version = op.kCanonicalVersion;
+                    }
+                }
+                auto section = ov::npuw::orc::make_payload_section(type_id, version, op);
                 ov::npuw::orc::serialize(stream, section);
             },
             m_transform);
@@ -735,7 +804,17 @@ void LazyTensorImpl::serialize(ov::npuw::orc::Stream& stream) {
         m_transform.emplace<op::Concat>(ov::npuw::orc::load_versioned_payload<op::Concat>(section));
         break;
     case TransformType::CONST:
-        m_transform.emplace<op::Const>(ov::npuw::orc::load_versioned_payload<op::Const>(section));
+        if (section.version == op::Const::kCanonicalVersion) {
+            OPENVINO_ASSERT(!section.is_container(), "Canonical Const section must be a leaf");
+            op::Const constant;
+            constant.m_canonical_offset = true;
+            auto reader = ov::npuw::orc::Stream::memory_reader(section.payload.data(), section.payload.size());
+            constant.serialize(reader);
+            OPENVINO_ASSERT(reader.remaining() == 0u, "Canonical Const payload has trailing bytes");
+            m_transform.emplace<op::Const>(std::move(constant));
+        } else {
+            m_transform.emplace<op::Const>(ov::npuw::orc::load_versioned_payload<op::Const>(section));
+        }
         break;
     case TransformType::CONVERT:
         m_transform.emplace<op::Convert>(ov::npuw::orc::load_versioned_payload<op::Convert>(section));
@@ -1087,6 +1166,18 @@ std::vector<LazyTensor::Transform> LazyTensor::get_transformations() const {
     std::vector<LazyTensor::Transform> transformations;
     m_impl->get_transformations(transformations);
     return transformations;
+}
+
+void LazyTensor::validate_weightless_serialization(const ov::npuw::s11n::BF16Cache& bf16_consts) const {
+    for (const auto& transform : get_transformations()) {
+        const auto* constant = std::get_if<op::Const>(&transform);
+        if (!constant || !constant->m_has_offset || constant->m_cached_type != ov::element::f16) {
+            continue;
+        }
+        const bool records_original_type = constant->m_canonical_offset && constant->m_original_type.is_static();
+        OPENVINO_ASSERT(records_original_type || bf16_consts.count({constant->m_offset, constant->m_byte_size}) == 0,
+                        "Weightless f16 Const cannot record its original type in the legacy format; use a full cache");
+    }
 }
 
 void LazyTensor::detach() {

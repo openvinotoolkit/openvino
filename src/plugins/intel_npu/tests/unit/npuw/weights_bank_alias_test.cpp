@@ -26,6 +26,7 @@
 #include "openvino/runtime/iremote_context.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
+#include "transformations/convert_precision.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weights_bank.hpp"
 
@@ -550,19 +551,59 @@ TEST_F(WeightsBankAliasTest, DuplicateConsumersMergeMemoryRequirementsBeforeAllo
     }
 }
 
-TEST_F(WeightsBankAliasTest, ExistingNonCoherentOwnerCanBeReusedAcrossPasses) {
+TEST_F(WeightsBankAliasTest, LateHostReadDoesNotReuseNonCoherentPointerOwner) {
     if (!wc_weights_enabled()) {
         GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
     }
     const auto base = make_u8_const({4, 8});
     const auto first = m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params());
     EXPECT_CALL(*m_core, create_context("NPU", testing::_)).Times(1);
-    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(0);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
     m_bank->evaluate_and_allocate();
     const auto second = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU", {});
     m_bank->evaluate_and_allocate();
-    EXPECT_EQ(m_context->host_allocations(), 1u);
-    EXPECT_EQ(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_NE(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second, "NPU").data())[0], 1);
+    const auto third = m_bank->registerLT(LazyTensor(reshape_const(base, {8, 4})), "NPU", npu_input_params());
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_EQ(m_bank->get(second, "NPU").data(), m_bank->get(third, "NPU").data());
+}
+
+TEST_F(WeightsBankAliasTest, LateHostReadDoesNotReuseNonCoherentCanonicalOwner) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    const auto base = make_u8_const({4, 8});
+    const auto first = m_bank->registerLT(LazyTensor(base).canonicalize_constant_shape(), "NPU", npu_input_params());
+    EXPECT_CALL(*m_core, create_context("NPU", testing::_)).Times(1);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+    m_bank->evaluate_and_allocate();
+    const auto second =
+        m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})).canonicalize_constant_shape(), "NPU", {});
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_NE(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second, "NPU").data())[0], 1);
+}
+
+TEST_F(WeightsBankAliasTest, LateHostReadOfDetachedDuplicateCopiesExistingAllocation) {
+    if (!wc_weights_enabled()) {
+        GTEST_SKIP() << "OPENVINO_NPUW_WC_WEIGHTS disables non-coherent allocations";
+    }
+    const LazyTensor tensor(make_u8_const({4, 8}));
+    const auto first = m_bank->registerLT(tensor, "NPU", npu_input_params());
+    EXPECT_CALL(*m_core, create_context("NPU", testing::_)).Times(1);
+    EXPECT_CALL(*m_core, get_default_context("NPU")).Times(1);
+    m_bank->evaluate_and_allocate();
+    EXPECT_THROW(tensor.eval(), ov::Exception);
+    const auto second = m_bank->registerLT(tensor, "NPU", {});
+    EXPECT_NE(first, second);
+    ASSERT_NO_THROW(m_bank->evaluate_and_allocate());
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+    EXPECT_NE(m_bank->get(first, "NPU").data(), m_bank->get(second, "NPU").data());
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second, "NPU").data())[0], 1);
 }
 
 TEST_F(WeightsBankAliasTest, CanonicalNonCoherentViewsShareAcrossPasses) {
@@ -736,7 +777,7 @@ TEST_F(WeightsBankAliasTest, WeightlessReshapesShareAfterSerialization) {
     ov::npuw::s11n::read(serialized, imported_first);
     ov::npuw::s11n::read(serialized, imported_second);
     ov::npuw::s11n::WeightsContext::ConstsCache cache;
-    cache[{0, base->get_byte_size()}] = base;
+    cache[{0, base->get_byte_size()}] = {base, second_const};
     const ov::npuw::s11n::WeightsContext ctx(nullptr, "", cache, {});
     imported_first.read_weight(ctx);
     imported_second.read_weight(ctx);
@@ -771,7 +812,7 @@ TEST_F(WeightsBankAliasTest, WeightlessCacheSupportsDifferentTypesAtOneOffset) {
     ov::npuw::s11n::read(serialized, imported_first);
     ov::npuw::s11n::read(serialized, imported_second);
     ov::npuw::s11n::WeightsContext::ConstsCache cache;
-    cache[{0, 32}] = i8;
+    cache[{0, 32}] = {u8, i8};
     const ov::npuw::s11n::WeightsContext ctx(nullptr, "", cache, {});
     imported_first.read_weight(ctx);
     imported_second.read_weight(ctx);
@@ -783,6 +824,71 @@ TEST_F(WeightsBankAliasTest, WeightlessCacheSupportsDifferentTypesAtOneOffset) {
     EXPECT_EQ(m_bank->get(first_uid, "NPU").get_element_type(), ov::element::u8);
     EXPECT_EQ(m_bank->get(second_uid, "NPU").get_element_type(), ov::element::i8);
     EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(first_uid, "NPU").data())[0], 42);
+}
+
+TEST_F(WeightsBankAliasTest, WeightlessModelCachePreservesOriginalInterpretationsAtOneOffset) {
+    auto storage = std::make_shared<ov::AlignedBuffer>(2);
+    auto* bytes = storage->get_ptr<uint8_t>();
+    bytes[0] = 0x80;
+    bytes[1] = 0x3f;
+    const auto bf16 = std::make_shared<ov::op::v0::Constant>(ov::element::bf16, ov::Shape{1}, storage);
+    const auto f16 = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{1}, storage);
+    const auto u8 = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{2}, storage);
+    for (const auto& constant : {bf16, f16, u8}) {
+        constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+            ov::WeightlessCacheAttribute(2, 0, constant->get_element_type());
+    }
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{bf16, f16, u8}, ov::ParameterVector{});
+    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
+    std::vector<std::shared_ptr<ov::op::v0::Constant>> constants;
+    for (const auto& result : model->get_results()) {
+        auto constant = ov::as_type_ptr<ov::op::v0::Constant>(result->input_value(0).get_node_shared_ptr());
+        ASSERT_TRUE(constant);
+        constants.push_back(constant);
+    }
+    ASSERT_EQ(constants.size(), 3u);
+    ASSERT_NE(std::memcmp(constants[0]->get_data_ptr(), constants[1]->get_data_ptr(), 2), 0);
+
+    for (const bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse ? "reverse cache order" : "forward cache order");
+        ov::npuw::s11n::WeightsContext::ConstsCache cache;
+        auto& candidates = cache[{0, 2}];
+        if (reverse) {
+            candidates.assign(constants.rbegin(), constants.rend());
+        } else {
+            candidates.assign(constants.begin(), constants.end());
+        }
+        const ov::npuw::s11n::WeightsContext ctx(nullptr, "", cache, {});
+        Bank bank(m_core, "", "mixed-interpretations");
+        std::vector<int64_t> uids;
+        for (const auto& constant : constants) {
+            auto source = LazyTensor(constant).canonicalize_constant_shape();
+            std::stringstream stream;
+            ov::npuw::s11n::write(stream, source);
+            LazyTensor restored;
+            ov::npuw::s11n::read(stream, restored);
+            restored.read_weight(ctx);
+            uids.push_back(bank.registerLT(restored, "NPU"));
+        }
+        bank.evaluate_and_allocate();
+        for (std::size_t i = 0; i < constants.size(); ++i) {
+            auto actual = bank.get(uids[i], "NPU");
+            EXPECT_EQ(actual.get_element_type(), constants[i]->get_element_type());
+            EXPECT_EQ(actual.get_shape(), constants[i]->get_shape());
+            EXPECT_EQ(std::memcmp(actual.data(), constants[i]->get_data_ptr(), 2), 0);
+        }
+        EXPECT_NE(bank.get(uids[0], "NPU").data(), bank.get(uids[1], "NPU").data());
+    }
+
+    ov::npuw::s11n::WeightsContext::ConstsCache ambiguous;
+    ambiguous[{0, 2}] = {constants[0], constants[1]};
+    const ov::npuw::s11n::WeightsContext legacy_ctx(nullptr, "", ambiguous, {});
+    auto legacy_source = LazyTensor(constants[0]);
+    std::stringstream legacy_stream;
+    ov::npuw::s11n::write(legacy_stream, legacy_source);
+    LazyTensor legacy_restored;
+    ov::npuw::s11n::read(legacy_stream, legacy_restored);
+    EXPECT_THROW(legacy_restored.read_weight(legacy_ctx), ov::Exception);
 }
 
 TEST_F(WeightsBankAliasTest, ImportedReshapeRejectsReusedSourceIdentityWithDifferentData) {

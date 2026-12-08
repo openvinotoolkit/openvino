@@ -4,6 +4,8 @@
 
 #include "serialization.hpp"
 
+#include <cstring>
+
 #include "attention.hpp"
 #include "host_flash_attention.hpp"
 #include "intel_npu/config/config.hpp"
@@ -15,7 +17,6 @@
 #include "openvino/core/version.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/util/op_types.hpp"
-#include "openvino/reference/convert.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/file_util.hpp"
@@ -38,9 +39,11 @@ std::shared_ptr<ov::MappedMemory> ov::npuw::s11n::mmap_weights(const ov::FileHan
 
 // NOTE: This constructor should only be used when exporting blobs.
 ov::npuw::s11n::WeightsContext::WeightsContext(bool _is_weightless,
-                                               const std::unordered_map<const void*, std::size_t>& _const_to_offset)
+                                               const std::unordered_map<const void*, std::size_t>& _const_to_offset,
+                                               const BF16Cache& _bf16_consts)
     : is_weightless(_is_weightless),
-      const_to_offset(_const_to_offset) {}
+      const_to_offset(_const_to_offset),
+      bf16_consts(_bf16_consts) {}
 
 // NOTE: This constructor is used when importing blobs.
 ov::npuw::s11n::WeightsContext::WeightsContext(const ov::npuw::s11n::WeightsPtr& _weights,
@@ -54,6 +57,35 @@ ov::npuw::s11n::WeightsContext::WeightsContext(const ov::npuw::s11n::WeightsPtr&
       bf16_consts(_bf16_consts),
       handle_provider(_handle_provider) {
     is_weightless = _weights || !_consts_cache.empty();
+}
+
+std::shared_ptr<ov::Node> ov::npuw::s11n::WeightsContext::find_constant(std::size_t offset,
+                                                                        std::size_t byte_size,
+                                                                        const ov::element::Type& type,
+                                                                        const ov::element::Type* original_type) const {
+    const auto entry = consts_cache.find({offset, byte_size});
+    OPENVINO_ASSERT(entry != consts_cache.end(), "Couldn't find Constant in weightless cache");
+    std::shared_ptr<ov::op::v0::Constant> result;
+    for (const auto& node : entry->second) {
+        const auto candidate = ov::as_type_ptr<ov::op::v0::Constant>(node);
+        if (!candidate || candidate->get_element_type() != type || candidate->get_byte_size() != byte_size) {
+            continue;
+        }
+        if (original_type) {
+            const auto& rt_info = candidate->get_rt_info();
+            const auto attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+            if (attr == rt_info.end() ||
+                attr->second.as<ov::WeightlessCacheAttribute>().original_dtype != *original_type) {
+                continue;
+            }
+        }
+        OPENVINO_ASSERT(!result || byte_size == 0 || result->get_data_ptr() == candidate->get_data_ptr() ||
+                            std::memcmp(result->get_data_ptr(), candidate->get_data_ptr(), byte_size) == 0,
+                        "Ambiguous weightless constants have different values; re-export the cache");
+        result = candidate;
+    }
+    OPENVINO_ASSERT(result, "Couldn't find Constant with the required weight interpretation in cache");
+    return result;
 }
 
 ov::npuw::s11n::BF16Cache ov::npuw::s11n::get_bf16_consts(const std::shared_ptr<ov::Model>& model) {
@@ -396,7 +428,9 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
             serialize(stream, is_initialized);
             auto data = t.data();
             auto iter = ctx.const_to_offset.find(data);
-            if (iter == ctx.const_to_offset.end()) {
+            const bool ambiguous_bf16 = iter != ctx.const_to_offset.end() && t.get_element_type() == ov::element::f16 &&
+                                        ctx.bf16_consts.count({iter->second, t.get_byte_size()}) != 0;
+            if (iter == ctx.const_to_offset.end() || ambiguous_bf16) {
                 bool is_weightless = false;
                 serialize(stream, is_weightless);
                 auto tensor = t;
@@ -447,28 +481,18 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
                 const auto wsz = ctx.weights->size();
                 OPENVINO_ASSERT(offset <= wsz && byte_size <= wsz - offset,
                                 "[NPU] ORC weight offset/size out of range");
-                if (ctx.bf16_consts.find({offset, byte_size}) != ctx.bf16_consts.end()) {
-                    NPUW_ASSERT(type == ov::element::f16);
-                    // Read original bf16 weight
-                    auto bf16_tensor = ov::Tensor(ov::element::bf16, shape);
-                    NPUW_ASSERT(bf16_tensor.get_byte_size() == byte_size);
-                    std::memcpy(bf16_tensor.data(), ctx.weights->get_ptr(offset), byte_size);
-
-                    NPUW_ASSERT(bf16_tensor.get_size() == t.get_size());
-
-                    // Transform bf16 to f16 tensor
-                    using dst_type = typename element_type_traits<ov::element::Type_t::f16>::value_type;
-                    auto src_data = bf16_tensor.data<ov::bfloat16>();
-                    auto dst_data = t.data<dst_type>();
-                    ov::reference::convert_from_bf16_to_f16_with_clamp(src_data, dst_data, t.get_size());
-                } else {
+                OPENVINO_ASSERT(
+                    type != ov::element::f16 || ctx.bf16_consts.find({offset, byte_size}) == ctx.bf16_consts.end(),
+                    "Legacy weightless host tensor does not record its original type; re-export the cache");
+                if (byte_size != 0) {
                     std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
                 }
             } else {
-                auto it = ctx.consts_cache.find({offset, byte_size});
-                NPUW_ASSERT(it != ctx.consts_cache.end() && "Couldn't find Constant in cache!");
-                t = ov::npuw::util::copy_tensor_from_const(it->second);
-                NPUW_ASSERT(t.get_byte_size() == byte_size && t.get_shape() == shape && t.get_element_type() == type);
+                const auto constant = ctx.find_constant(offset, byte_size, type);
+                const auto source = ov::npuw::util::tensor_from_const(constant);
+                if (byte_size != 0) {
+                    std::memcpy(t.data(), source.data(), byte_size);
+                }
             }
 
             var.push_back(t);

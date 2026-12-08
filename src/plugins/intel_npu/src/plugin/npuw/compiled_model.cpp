@@ -163,7 +163,7 @@ ov::npuw::s11n::WeightsContext make_import_weights_ctx(const ov::AnyMap& propert
                 }
                 std::size_t offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
                 std::size_t size = c->get_byte_size();
-                consts_cache[{offset, size}] = node;
+                consts_cache[{offset, size}].push_back(node);
             }
         } else if (!handle_provider) {
             NPUW_ASSERT(false && "Blob is weightless but no WEIGHTS_PATH nor MODEL_PTR property is provided!");
@@ -1373,6 +1373,7 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
                     cpu_closure_ids.push_back(cidx);
                     cpu_closures.push_back(closure_desc.closure[cidx]);
                 } else {
+                    lazy_closure[cidx].validate_weightless_serialization(ctx.bf16_consts);
                     non_cpu_tensors_ids.push_back(cidx);
                     non_cpu_tensors.push_back(lazy_closure[cidx]);
                 }
@@ -1574,7 +1575,7 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
 
     serializable_props.erase(ov::cache_encryption_callbacks.name());
     serializable_props.erase(ov::internal::model_sharing_context.name());
-    s11n::WeightsContext weights_ctx(is_weightless, m_const_to_offset);
+    s11n::WeightsContext weights_ctx(is_weightless, m_const_to_offset, bf16_cache);
 
     auto write_children = [&](std::ostream& body_stream) {
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {

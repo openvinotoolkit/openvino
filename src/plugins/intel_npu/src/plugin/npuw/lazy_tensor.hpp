@@ -73,6 +73,7 @@ public:
     ov::Tensor eval() const;
     std::size_t get_hash() const;
     std::vector<Transform> get_transformations() const;
+    void validate_weightless_serialization(const ov::npuw::s11n::BF16Cache& bf16_consts) const;
     void detach();
 
     struct Meta {
@@ -105,9 +106,12 @@ namespace op {
 // instead of changing the existing v0 layout.
 class Const {
     friend struct ov::npuw::weights::LazyTensorImpl;
+    friend class ov::npuw::weights::LazyTensor;
 
 public:
     static constexpr std::uint16_t kVersion = 0u;
+    // Canonical Const v1 records the weight's original type for unambiguous import.
+    static constexpr std::uint16_t kCanonicalVersion = 1u;
 
     Const() = default;
     explicit Const(const std::shared_ptr<ov::op::v0::Constant>& n);
@@ -127,6 +131,7 @@ private:
 
     std::shared_ptr<ov::op::v0::Constant> m_node = nullptr;
     ov::element::Type m_cached_type;
+    ov::element::Type m_original_type;
     ov::Shape m_cached_shape;
     const void* m_cached_ptr = nullptr;
     std::size_t m_offset = 0;
@@ -137,7 +142,6 @@ private:
     ov::Tensor m_read_from_bin;
     std::string m_weights_path;
     ov::FileHandleProvider m_handle_provider = nullptr;
-    mutable ov::npuw::s11n::WeightsPtr m_mmaped_weights = nullptr;
     // FIXME: special case when a new Constant was added into the model,
     // then made into LazyTensor during folding. We need to keep a copy of it,
     // so during weightless deserialization we can access it.

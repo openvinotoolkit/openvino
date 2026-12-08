@@ -83,6 +83,8 @@ private:
         ov::Tensor tensor;
         std::optional<int64_t> owner_uid;
         std::optional<ov::AnyMap> params;
+        std::optional<int64_t> copy_from_uid;
+        bool write_combined = false;
         bool is_evaluated() const;
     };
     // Constant data pointer -> allocation uids, one per element type and size
@@ -103,7 +105,9 @@ private:
     // view uid -> uid of the allocation it shares
     using Views = std::map<int64_t, int64_t>;
 
-    static Views find_earlier_owners(const DeviceBank& device_bank, const Candidates& candidates);
+    static Views find_earlier_owners(const DeviceBank& device_bank,
+                                     const Candidates& candidates,
+                                     const std::string& device);
     static BufferOwners split_owners_and_views(const Candidates& candidates, Views& views);
     void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
 

@@ -138,6 +138,11 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
     }
 }
 
+static bool compatible_with_consumer(bool write_combined, const ov::AnyMap& params, const std::string& device) {
+    return !write_combined || !ov::npuw::util::starts_with(device, "NPU") ||
+           params.count(ov::intel_npu::tensor_type.name()) != 0;
+}
+
 int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params) {
     const std::string& device_for_alloc = allocation_device(device);
 
@@ -160,10 +165,15 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
         }
     }
 
+    std::optional<int64_t> copy_from_uid;
     const auto range = device_bank.registered_tensors.equal_range(tensor);
     for (auto iter = range.first; iter != range.second; ++iter) {
         auto& stored = device_bank.storage.at(iter->second);
         if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
+            continue;
+        }
+        if (stored.is_evaluated() && !compatible_with_consumer(stored.write_combined, params, device)) {
+            copy_from_uid = iter->second;
             continue;
         }
         merge_tensor_params(stored.params, params, device, stored.is_evaluated());
@@ -175,7 +185,7 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
     const auto uid = uid_count++;
     device_bank.registered_tensors.emplace(tensor, uid);
     auto& stored = device_bank.storage[uid];
-    stored = {tensor, ov::Tensor(), owner_uid, std::nullopt};
+    stored = {tensor, ov::Tensor(), owner_uid, std::nullopt, copy_from_uid, false};
     merge_tensor_params(stored.params, params, device, false);
     return uid;
 }
@@ -235,7 +245,9 @@ bool same_buffer_layout(const LazyTensor::Meta& a, const LazyTensor::Meta& b) {
 
 // The source buffer of an earlier owner may have been freed and its address reused by different data, so a hit is
 // only taken after comparing the bytes: the candidate's own source is alive here, the owner's copy is host-accessible.
-Bank::Views Bank::find_earlier_owners(const DeviceBank& device_bank, const Candidates& candidates) {
+Bank::Views Bank::find_earlier_owners(const DeviceBank& device_bank,
+                                      const Candidates& candidates,
+                                      const std::string& device) {
     struct Match {
         int64_t uid;
         int64_t owner;
@@ -255,6 +267,12 @@ Bank::Views Bank::find_earlier_owners(const DeviceBank& device_bank, const Candi
         for (const auto owner_uid : iter_alias->second) {
             const auto iter_owner = device_bank.storage.find(owner_uid);
             if (iter_owner == device_bank.storage.end() || !iter_owner->second.tensor) {
+                continue;
+            }
+            const auto& candidate = device_bank.storage.at(uid);
+            if (!compatible_with_consumer(iter_owner->second.write_combined,
+                                          candidate.params.value_or(ov::AnyMap{}),
+                                          device)) {
                 continue;
             }
             const auto& owner = iter_owner->second.tensor;
@@ -314,6 +332,7 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
         auto view = make_alias_view(owner, stored_tensor.lt.eval_meta());
         register_tensor_as_shared_weight_source(uid, device, view);
         stored_tensor.tensor = std::move(view);
+        stored_tensor.write_combined = device_bank.storage.at(owner_uid).write_combined;
         shared_bytes += owner.get_byte_size();
     }
     if (!views.empty()) {
@@ -441,7 +460,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
     Views views;
     BufferOwners owners;
     if (m_version >= 1u) {
-        views = find_earlier_owners(device_bank, candidates);
+        views = find_earlier_owners(device_bank, candidates, device);
         for (const auto& [uid, lt] : candidates) {
             const auto& owner_uid = device_bank.storage.at(uid).owner_uid;
             if (owner_uid) {
@@ -483,8 +502,12 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         auto& allocated = uids_to_allocated[idx];
         auto& stored_tensor = device_bank.storage.at(allocated.uid);
 
-        auto transformed = stored_tensor.lt.eval();
-        transformed.copy_to(allocated.allocated_tensor);
+        if (stored_tensor.copy_from_uid) {
+            device_bank.storage.at(*stored_tensor.copy_from_uid).tensor.copy_to(allocated.allocated_tensor);
+        } else {
+            auto transformed = stored_tensor.lt.eval();
+            transformed.copy_to(allocated.allocated_tensor);
+        }
     });
 
     for (const auto& allocated : uids_to_allocated) {
@@ -494,7 +517,9 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         appendStat(m_statistics[device], allocated);
         auto& stored = device_bank.storage.at(allocated.uid);
         stored.tensor = std::move(allocated.allocated_tensor);
+        stored.write_combined = allocated.params.count(ov::intel_npu::tensor_type.name()) != 0;
         stored.params = std::move(allocated.params);
+        stored.copy_from_uid.reset();
     }
     LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
                                         << (use_wc ? "yes" : "no") << m_statistics[device].to_string());

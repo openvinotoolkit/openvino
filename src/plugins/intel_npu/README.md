@@ -83,6 +83,8 @@ Note: UMD model caching is bypassed when the model is compiled using the compile
 
 It is enabled when `ov::cache_dir` property is set and it is a common mechanism for all OpenVINO plugins. UMD model caching will be automatically bypassed by the NPU plugin when `ov::cache_dir` is set so the model will only be stored in the OpenVINO cache after the compilation. When a cache hit occurs for subsequent compilation requests, plugin will import the model instead of recompiling it.
 
+Some older NPUW weightless blobs do not record the original weight type needed to distinguish BF16-to-F16 conversion from raw F16 data. If import reports that the original type is ambiguous, clear the affected cache or re-export the model with the current version. Current exports may embed affected host tensors in an otherwise weightless blob to preserve their values. If a legacy Const cannot record its original type, use `ov::cache_mode(ov::CacheMode::OPTIMIZE_SPEED)` to export a full cache instead.
+
 More details about OpenVINO model caching can be found here: [Model Caching Overview](https://docs.openvino.ai/2023.0/openvino_docs_OV_UG_Model_caching_overview.html).
 <br>
 

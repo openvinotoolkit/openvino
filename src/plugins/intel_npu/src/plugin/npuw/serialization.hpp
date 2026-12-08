@@ -165,12 +165,16 @@ struct WeightsContext {
             return (std::hash<std::size_t>()(p.first) + 0x9e3779b9) ^ (std::hash<std::size_t>()(p.second) + 0x9e3779b9);
         }
     };
-    using ConstsCache = std::unordered_map<std::pair<std::size_t, std::size_t>, std::shared_ptr<ov::Node>, CtxHash>;
+    // A weight range may appear as several types or as both raw and converted constants.
+    using ConstsCache =
+        std::unordered_map<std::pair<std::size_t, std::size_t>, std::vector<std::shared_ptr<ov::Node>>, CtxHash>;
 
     WeightsContext() = default;
 
     // NOTE: This constructor should only be used when exporting blobs.
-    WeightsContext(bool _is_weightless, const std::unordered_map<const void*, std::size_t>& _const_to_offset);
+    WeightsContext(bool _is_weightless,
+                   const std::unordered_map<const void*, std::size_t>& _const_to_offset,
+                   const BF16Cache& _bf16_consts = {});
 
     // NOTE: This constructor is used on blob import to carry the resolved weight
     // source (embedded weights, mmap'ed weights file, or model-backed constants
@@ -182,6 +186,11 @@ struct WeightsContext {
                    const ov::FileHandleProvider& _handle_provider = nullptr);
 
     WeightsContext& operator=(const WeightsContext& other) = default;
+
+    std::shared_ptr<ov::Node> find_constant(std::size_t offset,
+                                            std::size_t byte_size,
+                                            const ov::element::Type& type,
+                                            const ov::element::Type* original_type = nullptr) const;
 
     void reset() {
         weights = nullptr;
