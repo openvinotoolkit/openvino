@@ -23,6 +23,7 @@
 #include "nodes/executors/subgraph.hpp"
 #include "nodes/node_config.h"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type.hpp"
@@ -40,6 +41,7 @@
 #include "transformations/snippets/common/pass/lowered/fuse_load_store_and_convert.hpp"
 #include "transformations/snippets/common/pass/mul_add_to_fma.hpp"
 #include "transformations/snippets/common/shape_inference.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/general_utils.h"
 
 #if defined(OPENVINO_ARCH_X86_64)
@@ -47,6 +49,7 @@
 
 #    include "emitters/snippets/x64/cpu_generator.hpp"
 #    include "executors/x64/subgraph.hpp"
+#    include "openvino/op/matmul.hpp"
 #    include "snippets/lowered/port_descriptor.hpp"
 #    include "snippets/op/brgemm.hpp"
 #    include "snippets/utils/utils.hpp"
@@ -220,19 +223,50 @@ struct SubgraphShapeInferResult {
 
 }  // namespace
 
+static Capabilities hostIsaCapabilities() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return {capability::dnnl_avx2};
+#elif defined(OPENVINO_ARCH_ARM64)
+    return {capability::dnnl_asimd};
+#elif defined(OPENVINO_ARCH_RISCV64)
+    return {capability::ov_rvv};
+#else
+    return {};
+#endif
+}
+
 static _ov_dnnl_cpu_isa getHostIsa() {
+    const auto missing = missing_capabilities(hostIsaCapabilities());
+    OPENVINO_ASSERT(missing.empty(), "Subgraph code generation requires ", missing);
 #if defined(OPENVINO_ARCH_X86_64)
     return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core) ? dnnl::impl::cpu::x64::avx512_core
                                                                             : dnnl::impl::cpu::x64::avx2;
 #elif defined(OPENVINO_ARCH_ARM64)
     return dnnl::impl::cpu::aarch64::asimd;
 #elif defined(OPENVINO_ARCH_RISCV64)
-    OPENVINO_ASSERT(ov::intel_cpu::riscv64::mayiuse(ov::intel_cpu::riscv64::gv),
-                    "RISC-V Subgraph code generation requires vector ISA support");
     return ov::intel_cpu::riscv64::gv;
 #else
     OPENVINO_THROW("Subgraphs code-generator is not supported on this platform");
 #endif
+}
+
+Capabilities Subgraph::requiredCapabilities(const std::shared_ptr<const ov::Node>& op) {
+    auto caps = hostIsaCapabilities();
+#if defined(OPENVINO_ARCH_X86_64)
+    if (const auto subgraph = ov::as_type_ptr<const ov::snippets::op::Subgraph>(op)) {
+        for (const auto& node : subgraph->body_ptr()->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::v0::MatMul>(node) && !ov::is_type<ov::snippets::op::Brgemm>(node)) {
+                continue;
+            }
+            for (const auto& input : node->inputs()) {
+                if (const auto cap = brgemm_utils::required_capability(input.get_element_type()); !cap.empty()) {
+                    caps.push_back(cap);
+                }
+            }
+        }
+    }
+#endif
+    return caps;
 }
 
 Subgraph::Subgraph(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)

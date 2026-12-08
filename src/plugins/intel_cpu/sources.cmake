@@ -688,6 +688,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/utils/codec_xor.hpp
     ${CPU_SRC_DIR}/utils/cpp/bit_cast.hpp
     ${CPU_SRC_DIR}/utils/cpp/to_underlying.hpp
+    ${CPU_SRC_DIR}/utils/cpu_capabilities.cpp
+    ${CPU_SRC_DIR}/utils/cpu_capabilities.hpp
     ${CPU_SRC_DIR}/utils/cpu_utils.hpp
     ${CPU_SRC_DIR}/utils/debug_capabilities.h
     ${CPU_SRC_DIR}/utils/debug_caps_config.h
