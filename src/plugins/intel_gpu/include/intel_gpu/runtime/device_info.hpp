@@ -196,6 +196,12 @@ struct device_info {
 
         return execution_units_count == other.execution_units_count && max_global_mem_size == other.max_global_mem_size;
     }
+
+    /// Whether kernels using sub-group built-ins can run: the device supports cl_intel_subgroups or cl_khr_subgroups.
+    /// The single place that decides it, so that the layout choice, the implementation managers and the kernels agree.
+    [[nodiscard]] bool supports_sub_groups() const {
+        return supports_intel_subgroups || supports_khr_subgroups;
+    }
 };
 
 /// @}

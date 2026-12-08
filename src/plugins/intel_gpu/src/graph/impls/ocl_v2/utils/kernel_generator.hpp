@@ -17,10 +17,17 @@ struct program_node;
 
 namespace ov::intel_gpu::ocl {
 
-// True when the device can run kernels that use sub-group built-ins. When sub_group_size is non-zero, the device must
-// also support a required sub-group size and that size must be one of the supported SIMD sizes.
-bool supports_sub_groups(const cldnn::device_info& info, size_t sub_group_size = 0);
-bool supports_sub_groups(const cldnn::program_node& node, size_t sub_group_size = 0);
+// Checks for ImplementationManager::validate_impl() of implementations whose kernels use sub-group built-ins.
+//
+// supports_sub_groups(): the device can run sub-group built-ins at all (cldnn::device_info::supports_sub_groups()).
+// Every such implementation checks it, so that devices without sub-groups (NVIDIA) never select one.
+//
+// supports_sub_group_size(): in addition, the device can run a kernel compiled with a required sub-group size of
+// sub_group_size. Implementations whose kernels hardcode that size check it. Those that choose the size from the
+// architecture or the data type pick one the device supports, so the first check is enough for them.
+bool supports_sub_groups(const cldnn::program_node& node);
+bool supports_sub_group_size(const cldnn::device_info& info, size_t sub_group_size);
+bool supports_sub_group_size(const cldnn::program_node& node, size_t sub_group_size);
 
 class KernelGenerator : public KernelGeneratorBase {
 public:

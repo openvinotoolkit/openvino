@@ -35,7 +35,8 @@ struct SDPAOpt : public ImplementationManager {
     // stage cannot handle, so it has to run on the regular sdpa_opt stages instead.
     [[nodiscard]] static bool has_bf16_compressed_kv_zero_point(const kernel_impl_params& params);
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        if (!supports_sub_groups(node)) {
+        // The sdpa_opt stages, which every SDPAOpt impl builds, are compiled with SUBGROUP_SIZE 16 (sdpa_gen_opt.cpp).
+        if (!supports_sub_group_size(node, 16)) {
             return false;
         }
         const auto desc = node.as<scaled_dot_product_attention>().get_primitive();

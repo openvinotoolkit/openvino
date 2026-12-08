@@ -18,9 +18,9 @@ struct SliceScatter : public ImplementationManager {
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        // The opt kernel uses sub-groups, and the manager picks between the opt and ref kernels internally, so the
-        // whole manager is rejected on devices without sub-groups.
-        if (!supports_sub_groups(node)) {
+        // The opt kernel is compiled with SIMD_SIZE 16 (slice_scatter.cpp), and the manager picks between the opt and
+        // ref kernels internally, so the whole manager is rejected on devices that cannot run it.
+        if (!supports_sub_group_size(node, 16)) {
             return false;
         }
         static constexpr std::array supported_types = {

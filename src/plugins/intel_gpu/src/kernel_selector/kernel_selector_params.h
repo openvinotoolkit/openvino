@@ -418,6 +418,10 @@ struct EngineInfo {
         const size_t limit = dim < maxWorkItemSizes.size() ? maxWorkItemSizes[dim] : 0;
         return std::max<size_t>(1, limit == 0 ? maxWorkGroupSize : std::min(limit, maxWorkGroupSize));
     }
+    // Whether kernels using sub-group built-ins can run; the same rule as cldnn::device_info::supports_sub_groups().
+    bool SupportsSubGroups() const {
+        return supports_intel_subgroups || supports_khr_subgroups;
+    }
     size_t maxLocalMemSize = 0;
     uint64_t maxImage2dWidth = 0;
     uint64_t maxImage2dHeight = 0;

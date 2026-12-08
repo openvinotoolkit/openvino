@@ -1788,10 +1788,7 @@ void program::set_layout_optimizer_attributes(layout_optimizer& lo) {
 
     // The blocked fsv16 / fsv32 kernels exist only in sub-group form, so a device without sub-groups stays on planar
     // layouts.
-    const auto& device_info = get_engine().get_device_info();
-    const bool supports_sub_groups = device_info.supports_intel_subgroups || device_info.supports_khr_subgroups;
-
-    if (supports_sub_groups) {
+    if (get_engine().get_device_info().supports_sub_groups()) {
         if (should_use_fs_b_yx_fsv32_conv) {
             lo.set_optimization_attribute(layout_optimizer::optimization_attributes_type::fs_b_yx_fsv32_network, 1);
         }
