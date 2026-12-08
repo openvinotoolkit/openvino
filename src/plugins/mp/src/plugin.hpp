@@ -8,8 +8,9 @@
 #include <string>
 #include <vector>
 
-#include "openvino/runtime/iplugin.hpp"
 #include "mp/mp_config.hpp"
+#include "openvino/runtime/hsm_reader.hpp"
+#include "openvino/runtime/iplugin.hpp"
 
 namespace ov::mp {
 
@@ -58,9 +59,12 @@ private:
     std::vector<ov::SoPtr<ov::IRemoteContext>> create_rank_contexts(const std::vector<std::string>& device_names,
                                                                     const MPConfig& config) const;
 
-    /// Restores a compiled model from an MP blob, shared by all four
-    /// `import_model` overloads.
-    std::shared_ptr<ov::ICompiledModel> import_blob(std::istream& blob, const ov::AnyMap& properties) const;
+    /// Restores a compiled model from an MP blob, shared by the `import_model`
+    /// overloads. `container` is the tensor the reader was opened on, if any:
+    /// the ranks then import views of it instead of copies.
+    std::shared_ptr<ov::ICompiledModel> import_container(const ov::runtime::hsm::Reader& reader,
+                                                         const ov::Tensor& container,
+                                                         const ov::AnyMap& properties) const;
 
     /// The rank device list for property queries, which arrive without a
     /// compile config. Empty when the arguments name no devices.

@@ -4,15 +4,18 @@
 
 #include "compiled_model.hpp"
 
+#include <sstream>
+
+#include "hsm_writer_handler.hpp"
 #include "infer_request.hpp"
+#include "mp/itt.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "remote_context.hpp"
-#include "mp/itt.hpp"
-#include "mp_blob.hpp"
 
 namespace ov::mp {
 
@@ -23,7 +26,7 @@ ov::SoPtr<ov::IRemoteContext> make_context(const std::vector<ov::SoPtr<ov::IComp
     return {std::make_shared<RemoteContext>(device_names, rank_compiled.front()->get_context()), nullptr};
 }
 
-std::vector<ov::Output<const ov::Node>> make_inputs(const std::vector<mp_blob::Port>& ports) {
+std::vector<ov::Output<const ov::Node>> make_inputs(const std::vector<hsm::Port>& ports) {
     std::vector<ov::Output<const ov::Node>> inputs;
     for (const auto& port : ports) {
         auto parameter = std::make_shared<ov::op::v0::Parameter>(port.type, port.shape);
@@ -34,7 +37,7 @@ std::vector<ov::Output<const ov::Node>> make_inputs(const std::vector<mp_blob::P
     return inputs;
 }
 
-std::vector<ov::Output<const ov::Node>> make_outputs(const std::vector<mp_blob::Port>& ports) {
+std::vector<ov::Output<const ov::Node>> make_outputs(const std::vector<hsm::Port>& ports) {
     std::vector<ov::Output<const ov::Node>> outputs;
     for (const auto& port : ports) {
         auto producer = std::make_shared<ov::op::v0::Parameter>(port.type, port.shape);
@@ -97,47 +100,30 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 
 void CompiledModel::export_model(std::ostream& stream) const {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_plugin, "MP::export_model");
-    stream.write(mp_blob::magic, sizeof(mp_blob::magic));
-    mp_blob::write_trivial<uint32_t>(stream, mp_blob::version);
-    mp_blob::write_count(stream, m_rank_compiled.size(), mp_blob::max_world_size, "ranks");
-    mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_config.get_parallelism()));
-    mp_blob::write_count(stream, m_sharded_state_ids.size(), mp_blob::max_sharded_states, "sharded states");
-    mp_blob::write_trivial<uint32_t>(stream, m_state_replicas);
-
+    std::ostringstream metadata;
+    hsm::write_count(metadata, m_rank_compiled.size(), hsm::max_world_size, "ranks");
+    hsm::write_trivial<uint32_t>(metadata, static_cast<uint32_t>(m_config.get_parallelism()));
+    hsm::write_count(metadata, m_sharded_state_ids.size(), hsm::max_sharded_states, "sharded states");
+    hsm::write_trivial<uint32_t>(metadata, m_state_replicas);
     for (const auto& name : m_device_names) {
-        mp_blob::write_string(stream, name);
+        hsm::write_string(metadata, name);
     }
-
     for (const auto& id : m_sharded_state_ids) {
-        mp_blob::write_string(stream, id, mp_blob::max_variable_id_length);
+        hsm::write_string(metadata, id, hsm::max_variable_id_length);
     }
-
     for (const auto* ports : {&inputs(), &outputs()}) {
-        mp_blob::write_count(stream, ports->size(), mp_blob::max_ports, "ports of one direction");
+        hsm::write_count(metadata, ports->size(), hsm::max_ports, "ports of one direction");
         for (const auto& port : *ports) {
-            mp_blob::write_port(stream, port);
+            hsm::write_port(metadata, port);
         }
     }
 
-    for (const auto& rank : m_rank_compiled) {
-        // The rank blob length is only known once the device plugin has written
-        // it, so reserve the slot and patch it afterwards. Import needs the
-        // length to find the next rank instead of trusting the rank reader to
-        // stop exactly on the blob boundary.
-        const auto length_pos = stream.tellp();
-        OPENVINO_ASSERT(length_pos != std::ostream::pos_type(-1),
-                        "[MP] export_model needs a seekable stream to record per-rank blob sizes");
-        mp_blob::write_trivial<uint64_t>(stream, uint64_t{0});
-
-        const auto blob_start = stream.tellp();
-        rank->export_model(stream);
-        const auto blob_end = stream.tellp();
-
-        stream.seekp(length_pos);
-        mp_blob::write_trivial<uint64_t>(stream, static_cast<uint64_t>(blob_end - blob_start));
-        stream.seekp(blob_end);
-        OPENVINO_ASSERT(stream.good(), "[MP] export_model failed while writing rank blobs");
-    }
+    HsmWriterHandler handler{stream, metadata.str(), m_rank_compiled};
+    auto writer = runtime::hsm::DeferredWriter::open(stream);
+    OPENVINO_ASSERT(writer, "[MP] export_model needs a seekable stream");
+    writer->add_sections({&handler});
+    const auto error = writer->finalize();
+    OPENVINO_ASSERT(!error, "[MP] export_model failed: ", error.message());
 }
 
 std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
@@ -163,6 +149,7 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             ov::PropertyName{ov::supported_properties.name(), ov::PropertyMutability::RO},
             ov::PropertyName{ov::loaded_from_cache.name(), ov::PropertyMutability::RO},
             ov::PropertyName{ov::execution_devices.name(), ov::PropertyMutability::RO},
+            ov::PropertyName{ov::runtime_requirements.name(), ov::PropertyMutability::RO},
         };
         if (m_cache_controller) {
             properties.emplace_back(ov::plugin_managed_cache.name(), ov::PropertyMutability::RO);
@@ -184,6 +171,10 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
 
     if (name == ov::execution_devices.name()) {
         return m_device_names;
+    }
+
+    if (name == ov::runtime_requirements.name()) {
+        return hsm::build_runtime_requirements();
     }
 
     if (name == ov::mp::internal::world_size.name()) {

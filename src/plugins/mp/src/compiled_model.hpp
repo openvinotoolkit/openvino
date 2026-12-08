@@ -11,17 +11,17 @@
 
 #include "cache_controller.hpp"
 #include "device_locks.hpp"
+#include "hsm_common.hpp"
+#include "mp/mp_config.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "rank_workers.hpp"
-#include "mp/mp_config.hpp"
-#include "mp_blob.hpp"
 
 namespace ov::mp {
 
 /// The model-level ports of a compiled model restored from a blob.
 struct ImportedPorts {
-    std::vector<mp_blob::Port> inputs;
-    std::vector<mp_blob::Port> outputs;
+    std::vector<hsm::Port> inputs;
+    std::vector<hsm::Port> outputs;
 };
 
 class CompiledModel : public ov::ICompiledModel {

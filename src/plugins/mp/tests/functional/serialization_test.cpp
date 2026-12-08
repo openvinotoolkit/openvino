@@ -14,7 +14,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -24,17 +26,74 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/hsm_deferred_writer.hpp"
+#include "openvino/runtime/hsm_reader.hpp"
+#include "openvino/util/memory.hpp"
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
 namespace ov::mp::tp::tests {
 namespace {
 
+namespace hsm = ov::runtime::hsm;
+
 constexpr size_t sequence_length = 16;
 
 /// Two ranks everywhere: the blob layout does not vary with the world size,
 /// and a third rank only makes the test slower.
 constexpr uint32_t world_size = 2;
+
+/// The wire values of the rank sections: device tag 0, with the rank in the reserved tag bytes.
+constexpr hsm::SectionTag rank_tag = hsm::SectionTag::make_device_tag(0, /*is_inline=*/false);
+
+bool is_rank_section(const hsm::ManifestEntry& entry) {
+    return entry.device == hsm::mp_device_id && entry.tag.id() == rank_tag.id();
+}
+
+uint32_t rank_of(const hsm::ManifestEntry& entry) {
+    uint32_t rank = 0;
+    std::memcpy(&rank, entry.tag_reserved.data(), sizeof(rank));
+    return rank;
+}
+
+struct BlobSection {
+    hsm::ManifestEntry entry;
+    std::vector<std::byte> payload;
+};
+
+class SectionCollector final : public hsm::ISectionReaderHandler {
+public:
+    bool handle_section(const hsm::ManifestEntry& entry, const hsm::Section& section) override {
+        sections.push_back({entry, section.to_bytes().value()});
+        return true;
+    }
+
+    std::vector<BlobSection> sections;
+};
+
+std::vector<BlobSection> read_blob_sections(const std::string& blob) {
+    auto reader = hsm::Reader::open(reinterpret_cast<const std::byte*>(blob.data()), blob.size());
+    OPENVINO_ASSERT(reader, "not an HSM container");
+    SectionCollector collector;
+    reader->read_sections({&collector});
+    return collector.sections;
+}
+
+/// Lays the sections out again, the way an MP blob of another layout would.
+std::string write_blob(const std::vector<BlobSection>& sections) {
+    std::stringstream stream;
+    auto writer = hsm::DeferredWriter::open(stream);
+    OPENVINO_ASSERT(writer, "cannot write an HSM container");
+    for (const auto& [entry, payload] : sections) {
+        OPENVINO_ASSERT(writer->add_section(entry.device,
+                                            hsm::SectionTagReserved{entry.tag, entry.tag_reserved},
+                                            payload,
+                                            hsm::SectionAlignment{ov::util::min_page_alignment}),
+                        "cannot add a section");
+    }
+    OPENVINO_ASSERT(!writer->finalize(), "cannot write an HSM container");
+    return stream.str();
+}
 
 class MPSerializationTest : public ::testing::Test {
 protected:
@@ -85,6 +144,12 @@ protected:
     /// the model that was exported.
     static void expect_identical(const ov::Tensor& exported, const ov::Tensor& imported) {
         ov::test::utils::compare(exported, imported, 0.0, 0.0);
+    }
+
+    std::string export_blob(const std::shared_ptr<ov::Model>& model) {
+        std::stringstream blob;
+        core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob);
+        return blob.str();
     }
 
     ov::Core core;
@@ -219,6 +284,32 @@ TEST_F(MPSerializationTest, RanksAddNoCacheEntries) {
     EXPECT_EQ(entries.size(), 1u) << "cache entries: " << ov::Any(entries).as<std::string>();
 }
 
+// The cache entry is the MP container itself, with no Core header in front, so that Core can map it and the ranks
+// can import their sections without a copy. Without mmap, Core hands it over as a stream.
+TEST_F(MPSerializationTest, CacheEntryIsAnHsmContainer) {
+    BlockConfig config;
+    auto model = make_transformer_block(config);
+    const auto input = make_block_input(config, sequence_length);
+
+    core.set_property(ov::cache_dir(cache_dir()));
+    auto first = core.compile_model(model, mp_device(world_size), tp_config());
+    for (const auto& entry : std::filesystem::directory_iterator(cache_dir())) {
+        std::ifstream file(entry.path(), std::ios::binary);
+        auto reader = hsm::Reader::open(file);
+        ASSERT_TRUE(reader) << entry.path();
+        EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model), 1u) << entry.path();
+    }
+
+    const auto reference = infer_to_host(first, input);
+    for (const bool mmap : {true, false}) {
+        core.set_property(ov::enable_mmap(mmap));
+        auto loaded = core.compile_model(model, mp_device(world_size), tp_config());
+        EXPECT_TRUE(loaded.get_property(ov::loaded_from_cache)) << "mmap " << mmap;
+        expect_identical(reference, infer_to_host(loaded, input));
+    }
+    core.set_property(ov::cache_dir(""));
+}
+
 // A cache entry is keyed on the rank topology as well as on the model: the same
 // IR split two ways and three ways produces different blobs, and handing one to
 // the other would run a graph whose collectives expect ranks that are not there.
@@ -290,22 +381,139 @@ TEST_F(MPSerializationTest, ExportRefusesWhatTheImportWouldReject) {
     core.set_property(ov::cache_dir(""));
 }
 
-// A blob that ends inside the MP header must be refused before any of it is
-// acted on -- the world size and the per-rank lengths read from it drive both
-// an allocation and a seek.
-TEST_F(MPSerializationTest, ImportRejectsTruncatedHeader) {
+// The blob is an HSM container: the runtime requirements an import checks first, the MP metadata, and one
+// page-aligned section per rank, which a mapped blob can hand to its rank as is.
+TEST_F(MPSerializationTest, ExportWritesAnHsmContainer) {
+    auto compiled = core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config());
+    std::stringstream blob;
+    compiled.export_model(blob);
+
+    auto reader = hsm::Reader::open(blob);
+    ASSERT_TRUE(reader);
+    const auto requirements = reader->section(hsm::runtime_requirements);
+    ASSERT_TRUE(requirements);
+    const auto bytes = requirements->to_bytes().value();
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+              compiled.get_property(ov::runtime_requirements));
+    EXPECT_EQ(reader->count(hsm::mp_device_id, hsm::model), 1u);
+
+    std::vector<uint32_t> ranks;
+    for (const auto& entry : reader->entries()) {
+        if (is_rank_section(entry)) {
+            EXPECT_EQ(entry.offset % ov::util::min_page_alignment, 0u) << "rank " << rank_of(entry);
+            ranks.push_back(rank_of(entry));
+        }
+    }
+    EXPECT_EQ(ranks, (std::vector<uint32_t>{0, 1}));
+}
+
+// Core hands a mapped cache entry over as a tensor; the ranks then import views of their sections.
+TEST_F(MPSerializationTest, ImportFromATensorMatchesExportedOne) {
     BlockConfig config;
-    auto model = make_transformer_block(config);
+    const auto input = make_block_input(config, sequence_length);
 
     std::stringstream blob;
-    core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob);
+    ov::Tensor exported;
+    {
+        auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size), tp_config());
+        exported = infer_to_host(compiled, input);
+        compiled.export_model(blob);
+    }
+    const auto bytes = blob.str();
+    ov::Tensor tensor(ov::element::u8, ov::Shape{bytes.size()});
+    std::memcpy(tensor.data(), bytes.data(), bytes.size());
 
-    const auto full = blob.str();
-    // Past the magic and the version, short of the device names.
-    ASSERT_GT(full.size(), 14u);
-    std::stringstream truncated(full.substr(0, 14));
+    auto imported = core.import_model(tensor, mp_device(world_size), tp_config());
+    EXPECT_TRUE(imported.get_property(ov::loaded_from_cache));
+    expect_identical(exported, infer_to_host(imported, input));
+}
 
-    EXPECT_THROW(core.import_model(truncated, mp_device(world_size), tp_config()), ov::Exception);
+// Like any import, one from a stream stops right after the blob: whatever follows is the caller's.
+TEST_F(MPSerializationTest, ImportLeavesTheStreamAfterTheBlob) {
+    std::stringstream blob(export_blob(make_transformer_block(BlockConfig{})) + "tail");
+    core.import_model(blob, mp_device(world_size), tp_config());
+    std::string rest;
+    blob >> rest;
+    EXPECT_EQ(rest, "tail");
+}
+
+// A blob of another release or MP format is refused before any rank is read.
+TEST_F(MPSerializationTest, ImportRejectsIncompatibleRuntimeRequirements) {
+    auto compiled = core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config());
+    const auto requirements = compiled.get_property(ov::runtime_requirements);
+    std::stringstream exported;
+    compiled.export_model(exported);
+
+    auto bytes = exported.str();
+    const auto at = bytes.find(requirements);
+    ASSERT_NE(at, std::string::npos);
+    bytes[at + requirements.size() - 1] ^= 1;
+    std::stringstream blob(bytes);
+    OV_EXPECT_THROW(core.import_model(blob, mp_device(world_size), tp_config()),
+                    ov::Exception,
+                    ::testing::HasSubstr("incompatible runtime requirements"));
+}
+
+// The same policy answers ov::compatibility_check, so a caller can tell beforehand whether a blob loads.
+TEST_F(MPSerializationTest, CompatibilityCheckFollowsTheRuntimeRequirements) {
+    const auto requirements =
+        core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config())
+            .get_property(ov::runtime_requirements);
+    auto other = requirements;
+    other.back() ^= 1;
+
+    const auto check = [this](const ov::AnyMap& arguments) {
+        return core.get_property("MP", ov::compatibility_check, arguments);
+    };
+    EXPECT_EQ(check({{ov::runtime_requirements.name(), requirements}}), ov::CompatibilityCheck::SUPPORTED);
+    EXPECT_EQ(check({{ov::runtime_requirements.name(), other}}), ov::CompatibilityCheck::UNSUPPORTED);
+    EXPECT_EQ(check({{ov::runtime_requirements.name(), std::string{}}}), ov::CompatibilityCheck::NOT_APPLICABLE);
+    EXPECT_EQ(check({}), ov::CompatibilityCheck::NOT_APPLICABLE);
+}
+
+// A blob cut short anywhere -- in the header, in a rank payload, in the manifest -- is refused before any of it is
+// acted on.
+TEST_F(MPSerializationTest, ImportRejectsATruncatedBlob) {
+    const auto full = export_blob(make_transformer_block(BlockConfig{}));
+    for (const auto size : {size_t{16}, full.size() / 2, full.size() - 1}) {
+        std::stringstream truncated(full.substr(0, size));
+        EXPECT_THROW(core.import_model(truncated, mp_device(world_size), tp_config()), ov::Exception)
+            << size << " of " << full.size() << " bytes";
+    }
+}
+
+// Sections this runtime does not know are skipped, so that a later release can add some; the ones it needs must
+// all be there.
+TEST_F(MPSerializationTest, ImportSkipsUnknownSectionsButNotMissingOnes) {
+    BlockConfig config;
+    const auto input = make_block_input(config, sequence_length);
+
+    std::stringstream blob;
+    ov::Tensor exported;
+    {
+        auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size), tp_config());
+        exported = infer_to_host(compiled, input);
+        compiled.export_model(blob);
+    }
+    const auto sections = read_blob_sections(blob.str());
+
+    auto extended = sections;
+    hsm::ManifestEntry unknown{};
+    unknown.device = hsm::mp_device_id;
+    unknown.tag = hsm::SectionTag::make_device_tag(77, /*is_inline=*/false);
+    extended.push_back({unknown, std::vector<std::byte>(16)});
+    std::stringstream with_unknown(write_blob(extended));
+    auto imported = core.import_model(with_unknown, mp_device(world_size), tp_config());
+    expect_identical(exported, infer_to_host(imported, input));
+
+    auto reduced = sections;
+    std::erase_if(reduced, [](const BlobSection& section) {
+        return is_rank_section(section.entry) && rank_of(section.entry) == world_size - 1;
+    });
+    std::stringstream without_rank(write_blob(reduced));
+    OV_EXPECT_THROW(core.import_model(without_rank, mp_device(world_size), tp_config()),
+                    ov::Exception,
+                    ::testing::HasSubstr("2 ranks declared but 1 rank sections found"));
 }
 
 // A property that changes the rank blobs, given for the rank devices only,

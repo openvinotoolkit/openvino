@@ -56,14 +56,16 @@ src/plugins/mp/
 │   └── itt.hpp                        ← ITT domains ov::mp::plugin / ov::mp::inference
 ├── src/
 │   ├── plugin.{hpp,cpp}               ← compile_model (the checks, the analysis once, the rank passes and
-│   │                                    compilation per rank), import_blob, the rank contexts, properties
+│   │                                    compilation per rank), import_model, the rank contexts, properties
 │   ├── compiled_model.{hpp,cpp}       ← export_model, state plumbing, model-level ports
 │   ├── infer_request.{hpp,cpp}        ← rank fan-out, input replication, outputs from rank 0
 │   ├── rank_workers.hpp               ← the persistent worker thread per rank
 │   ├── device_locks.hpp               ← process-wide per-device locks
 │   ├── remote_context.{hpp,cpp}       ← the MP context: host tensors only
 │   ├── cache_controller.{hpp,cpp}     ← ov::plugin_managed_cache: the paged-attention cache on every rank
-│   ├── mp_blob.hpp                    ← the blob format shared by export and import
+│   ├── hsm_common.hpp                 ← the sections of the compiled blob and their content
+│   ├── hsm_writer_handler.{hpp,cpp}   ← export: adds the sections to the HSM container
+│   ├── hsm_reader_handler.{hpp,cpp}   ← import: finds and checks the sections, reads the metadata
 │   ├── mp_config.cpp                  ← device-name resolution and validation
 │   ├── version.cpp
 │   └── transformations/               ← static library openvino_mp_transformations

@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <istream>
@@ -17,6 +16,14 @@
 #include <vector>
 
 #include "compiled_model.hpp"
+#include "hsm_reader_handler.hpp"
+#include "mp/itt.hpp"
+#include "mp/mp_config.hpp"
+#include "mp/mp_debug.hpp"
+#include "mp_transformations/analyzer.hpp"
+#include "mp_transformations/annotations.hpp"
+#include "mp_transformations/rank_passes.hpp"
+#include "mp_transformations/rank_weights.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -25,21 +32,14 @@
 #include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/runtime/hsm_reader.hpp"
+#include "openvino/runtime/hsm_section_io.hpp"
 #include "openvino/runtime/icore.hpp"
 #include "openvino/runtime/internal_properties.hpp"
-#include "openvino/runtime/properties.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/util/common_util.hpp"
 #include "openvino/util/container_util.hpp"
-#include "mp/itt.hpp"
-#include "mp/mp_config.hpp"
-#include "mp/mp_debug.hpp"
-#include "mp_blob.hpp"
-#include "mp_transformations/analyzer.hpp"
-#include "mp_transformations/annotations.hpp"
-#include "mp_transformations/rank_passes.hpp"
-#include "mp_transformations/rank_weights.hpp"
 
 namespace ov::mp {
 
@@ -257,77 +257,20 @@ constexpr const char* kNoRemoteContextImport =
     "[MP] importing into a caller-provided remote context is not supported: the plugin "
     "creates the rank contexts of its device group itself";
 
-/// Everything an MP blob declares before the first rank payload.
-struct BlobHeader {
-    uint32_t world_size = 0;
-    Parallelism parallelism = Parallelism::TENSOR;
-    std::vector<std::string> device_names;
-    std::vector<std::string> sharded_state_ids;
-    uint32_t state_replicas = 1;
-    ImportedPorts ports;
-};
-
-std::vector<mp_blob::Port> read_ports(std::istream& blob) {
-    const auto count = mp_blob::read_trivial<uint32_t>(blob);
-    OPENVINO_ASSERT(count <= mp_blob::max_ports,
-                    "[MP] compiled blob declares ", count,
-                    " ports, which is not plausible; the cache entry is corrupted");
-    std::vector<mp_blob::Port> ports;
-    ports.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        ports.push_back(mp_blob::read_port(blob));
-    }
-    return ports;
+// Like any import, leaves the stream right after the blob. The header was validated by the reader.
+void seek_past_container(std::istream& stream, std::streampos start) {
+    runtime::hsm::Header header{};
+    stream.clear();
+    stream.seekg(start);
+    stream.read(reinterpret_cast<char*>(&header), sizeof(header));
+    stream.seekg(start + static_cast<std::streamoff>(header.container_size));
 }
 
-/// Leaves the stream positioned at the first rank payload.
-BlobHeader read_blob_header(std::istream& blob) {
-    char magic[sizeof(mp_blob::magic)] = {};
-    blob.read(magic, sizeof(magic));
-    OPENVINO_ASSERT(blob.gcount() == static_cast<std::streamsize>(sizeof(magic)) &&
-                        std::memcmp(magic, mp_blob::magic, sizeof(magic)) == 0,
-                    "[MP] the stream does not hold an MP compiled blob");
-
-    const auto version = mp_blob::read_trivial<uint32_t>(blob);
-    OPENVINO_ASSERT(version == mp_blob::version,
-                    "[MP] compiled blob has format version ", version,
-                    ", this runtime writes and reads version ", mp_blob::version);
-
-    BlobHeader header;
-    header.world_size = mp_blob::read_trivial<uint32_t>(blob);
-    OPENVINO_ASSERT(header.world_size >= 2 && header.world_size <= mp_blob::max_world_size,
-                    "[MP] compiled blob declares ", header.world_size,
-                    " ranks, which is outside the supported range [2, ", mp_blob::max_world_size, "]");
-
-    const auto parallelism = mp_blob::read_trivial<uint32_t>(blob);
-    OPENVINO_ASSERT(parallelism == static_cast<uint32_t>(Parallelism::TENSOR),
-                    "[MP] compiled blob declares parallelism ", parallelism,
-                    "; this runtime reads TENSOR blobs only");
-    header.parallelism = Parallelism::TENSOR;
-
-    const auto num_sharded_states = mp_blob::read_trivial<uint32_t>(blob);
-    OPENVINO_ASSERT(num_sharded_states <= mp_blob::max_sharded_states,
-                    "[MP] compiled blob declares ", num_sharded_states,
-                    " sharded states, which is not plausible; the cache entry is corrupted");
-
-    header.state_replicas = mp_blob::read_trivial<uint32_t>(blob);
-    OPENVINO_ASSERT(header.state_replicas >= 1 && header.world_size % header.state_replicas == 0,
-                    "[MP] compiled blob declares ", header.state_replicas, " ranks per state slice for ",
-                    header.world_size, " ranks; the cache entry is corrupted");
-
-    header.device_names.resize(header.world_size);
-    for (auto& name : header.device_names) {
-        name = mp_blob::read_string(blob);
-    }
-
-    header.sharded_state_ids.resize(num_sharded_states);
-    for (auto& id : header.sharded_state_ids) {
-        id = mp_blob::read_string(blob, mp_blob::max_variable_id_length);
-    }
-
-    header.ports.inputs = read_ports(blob);
-    header.ports.outputs = read_ports(blob);
-    return header;
+// Core hands a mapped blob to the devices that report caching_with_mmap, which is also how a tensor import is
+// advertised.
+bool device_imports_tensor(const std::shared_ptr<ov::ICore>& core, const std::string& device) {
+    return ov::util::contains(core->get_property(device, ov::internal::supported_properties),
+                              ov::internal::caching_with_mmap);
 }
 }  // namespace
 
@@ -634,6 +577,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
             ov::PropertyName{ov::supported_properties.name(), ov::PropertyMutability::RO},
             ov::PropertyName{ov::device::full_name.name(), ov::PropertyMutability::RO},
             ov::PropertyName{ov::device::capabilities.name(), ov::PropertyMutability::RO},
+            ov::PropertyName{ov::compatibility_check.name(), ov::PropertyMutability::RO},
             // The core hands it over on a weightless cache load; the ranks read their weights from it.
             ov::PropertyName{ov::weights_path.name(), ov::PropertyMutability::RW},
         };
@@ -645,10 +589,23 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
         return std::string("MP");
     } else if (name == ov::device::capabilities.name()) {
         return std::vector<std::string>{ov::device::capability::EXPORT_IMPORT};
+    } else if (name == ov::compatibility_check.name()) {
+        if (const auto it = arguments.find(ov::runtime_requirements.name()); it != arguments.end()) {
+            const auto& requirements = it->second.as<std::string>();
+            if (!requirements.empty()) {
+                return hsm::is_runtime_requirements_compatible(requirements) ? ov::CompatibilityCheck::SUPPORTED
+                                                                             : ov::CompatibilityCheck::UNSUPPORTED;
+            }
+        }
+        return ov::CompatibilityCheck::NOT_APPLICABLE;
     } else if (name == ov::internal::supported_properties.name()) {
         return std::vector<ov::PropertyName>{
             ov::PropertyName{ov::internal::caching_properties.name(), ov::PropertyMutability::RO},
+            ov::PropertyName{ov::internal::caching_with_mmap.name(), ov::PropertyMutability::RO},
+            ov::PropertyName{ov::internal::emit_hsm_format.name(), ov::PropertyMutability::RO},
         };
+    } else if (name == ov::internal::emit_hsm_format.name()) {
+        return true;
     } else if (name == ov::internal::caching_properties.name()) {
         auto properties = rank_caching_properties(arguments);
         properties.emplace_back(ov::device::priorities.name(), ov::PropertyMutability::RW);
@@ -713,8 +670,24 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     return supported;
 }
 
-std::shared_ptr<ov::ICompiledModel> Plugin::import_blob(std::istream& blob, const ov::AnyMap& properties) const {
+std::shared_ptr<ov::ICompiledModel> Plugin::import_container(const ov::runtime::hsm::Reader& reader,
+                                                             const ov::Tensor& container,
+                                                             const ov::AnyMap& properties) const {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_plugin, "MP::import_model");
+    // Nothing else is read from a blob this runtime cannot use.
+    check_hsm_runtime_requirements(reader);
+
+    HsmReaderHandler sections;
+    reader.read_sections({&sections});
+    sections.check_structure();
+    auto metadata = read_hsm_metadata(sections.metadata());
+    OPENVINO_ASSERT(sections.rank_count() == metadata.world_size,
+                    "[MP] Cannot import compiled blob: ",
+                    metadata.world_size,
+                    " ranks declared but ",
+                    sections.rank_count(),
+                    " rank sections found");
+
     MPConfig cfg;
     ov::AnyMap config;
     build_call_config(properties, cfg, config);
@@ -723,50 +696,50 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_blob(std::istream& blob, cons
     // make the device plugin try to import the outer blob instead of its own.
     config.erase(ov::hint::compiled_blob.name());
 
-    auto header = read_blob_header(blob);
-
     // The blob is bound to the topology it was produced on: rank r's graph was
     // compiled for a specific device, and the collectives assume that exact
     // rank order. Silently retargeting would produce a model that runs and is
     // wrong.
     const auto requested_devices = cfg.requested_device_names();
-    OPENVINO_ASSERT(requested_devices.empty() || requested_devices == header.device_names,
+    OPENVINO_ASSERT(requested_devices.empty() || requested_devices == metadata.device_names,
                     "[MP] compiled blob was produced for ",
-                    ov::Any(header.device_names).as<std::string>(), " but ",
-                    ov::Any(requested_devices).as<std::string>(), " was requested");
-    OPENVINO_ASSERT(!cfg.parallelism_chosen() || cfg.get_parallelism() == header.parallelism,
+                    ov::Any(metadata.device_names).as<std::string>(),
+                    " but ",
+                    ov::Any(requested_devices).as<std::string>(),
+                    " was requested");
+    OPENVINO_ASSERT(!cfg.parallelism_chosen() || cfg.get_parallelism() == metadata.parallelism,
                     "[MP] compiled blob was produced for ",
                     ov::mp::parallelism.name(),
                     " ",
-                    header.parallelism,
+                    metadata.parallelism,
                     " but ",
                     cfg.get_parallelism(),
                     " was requested");
-    check_collective_support(header.device_names, cfg);
-    auto device_keys = device_uuids(header.device_names);
+    check_collective_support(metadata.device_names, cfg);
+    auto device_keys = device_uuids(metadata.device_names);
 
-    const auto rank_contexts = create_rank_contexts(header.device_names, cfg);
+    const auto rank_contexts = create_rank_contexts(metadata.device_names, cfg);
 
-    std::vector<ov::SoPtr<ov::ICompiledModel>> rank_compiled(header.world_size);
-    for (uint32_t rank = 0; rank < header.world_size; ++rank) {
-        const auto rank_blob_size = mp_blob::read_trivial<uint64_t>(blob);
-        OPENVINO_ASSERT(rank_blob_size > 0, "[MP] compiled blob has an empty payload for rank ", rank);
-
-        const auto rank_blob_start = blob.tellg();
-        OPENVINO_ASSERT(rank_blob_start != std::istream::pos_type(-1),
-                        "[MP] import_model needs a seekable stream to walk per-rank blobs");
-
-        rank_compiled[rank] = get_core()->import_model(blob, rank_contexts[rank], config);
+    std::vector<ov::SoPtr<ov::ICompiledModel>> rank_compiled(metadata.world_size);
+    for (uint32_t rank = 0; rank < metadata.world_size; ++rank) {
+        const auto& section = sections.rank(rank);
+        OPENVINO_ASSERT(section.size() != 0, "[MP] compiled blob has an empty payload for rank ", rank);
+        if (container && device_imports_tensor(get_core(), metadata.device_names[rank])) {
+            // A view of the mapped container: the rank blob is not copied before its device reads it.
+            rank_compiled[rank] = get_core()->import_model(ov::runtime::hsm::section_tensor(section, container),
+                                                           rank_contexts[rank],
+                                                           config);
+        } else {
+            ov::runtime::hsm::SectionStreamBuf buffer{section};
+            std::istream payload{&buffer};
+            rank_compiled[rank] = get_core()->import_model(payload, rank_contexts[rank], config);
+        }
         OPENVINO_ASSERT(rank_compiled[rank],
-                        "[MP] the device plugin refused the cached blob of rank ", rank,
-                        " on ", header.device_names[rank], "; it was compiled with a different cache mode");
-
-        // The rank reader stops wherever its own format ends, which need not be
-        // the byte we recorded. Realign so the next rank starts in the right
-        // place instead of parsing the tail of its predecessor.
-        blob.clear();
-        blob.seekg(rank_blob_start + static_cast<std::istream::off_type>(rank_blob_size));
-        OPENVINO_ASSERT(blob.good(), "[MP] truncated compiled blob: rank ", rank, " payload is incomplete");
+                        "[MP] the device plugin refused the cached blob of rank ",
+                        rank,
+                        " on ",
+                        metadata.device_names[rank],
+                        "; it was compiled with a different cache mode");
     }
 
     // No IR here: the user model was consumed at compile time and is not part
@@ -774,17 +747,24 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_blob(std::istream& blob, cons
     return std::make_shared<CompiledModel>(nullptr,
                                            shared_from_this(),
                                            std::move(rank_compiled),
-                                           std::move(header.device_names),
+                                           std::move(metadata.device_names),
                                            std::move(device_keys),
-                                           std::move(header.sharded_state_ids),
-                                           header.state_replicas,
+                                           std::move(metadata.sharded_state_ids),
+                                           metadata.state_replicas,
                                            /*loaded_from_cache=*/true,
                                            cfg,
-                                           header.ports);
+                                           ImportedPorts{std::move(metadata.inputs), std::move(metadata.outputs)});
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model, const ov::AnyMap& properties) const {
-    return import_blob(model, properties);
+    const auto start = model.tellg();
+    auto reader = ov::runtime::hsm::Reader::open(model);
+    OPENVINO_ASSERT(reader,
+                    start == std::streampos(-1) ? "[MP] import_model needs a seekable stream"
+                                                : "[MP] the stream does not hold an MP compiled blob");
+    auto compiled = import_container(*reader, {}, properties);
+    seek_past_container(model, start);
+    return compiled;
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
@@ -794,9 +774,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream& model,
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model, const ov::AnyMap& properties) const {
-    ov::SharedStreamBuffer buffer{model.data(), model.get_byte_size()};
-    std::istream stream(&buffer);
-    return import_blob(stream, properties);
+    auto reader = ov::runtime::hsm::Reader::open(static_cast<const std::byte*>(model.data()), model.get_byte_size());
+    OPENVINO_ASSERT(reader, "[MP] the tensor does not hold an MP compiled blob");
+    return import_container(*reader, model, properties);
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor& model,
