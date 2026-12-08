@@ -136,8 +136,8 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
                                       total_rows,
                                       single_batch);
     const auto& cache = kv.sdpa_kv;
-    const auto kv_len =
-        register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
+    const auto kv_len = register_new_node<v15::Squeeze>(
+        register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
     const auto key_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                       kv_len,
                                                       register_new_node(mla::i64_scalar(1)),
@@ -197,7 +197,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
     }
 
     const auto key_shape = register_new_node<v3::ShapeOf>(key);
-    const auto seq_len = register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(key_shape, two, zero));
+    const auto seq_len = register_new_node<v15::Squeeze>(register_new_node<v8::Gather>(key_shape, two, zero));
     const auto steps = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                     seq_len,
                                                     register_new_node(mla::i64_scalar(1)),
@@ -216,7 +216,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
     const auto rows_shape = register_new_node<v3::ShapeOf>(rows);
     const auto batch_idx = register_new_node<v3::Broadcast>(
         register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
-                                                                      register_new_node<v0::Squeeze>(batch),
+                                                                      register_new_node<v15::Squeeze>(batch),
                                                                       register_new_node(mla::i64_scalar(1)),
                                                                       ov::element::i64),
                                          register_new_node(mla::i64_const({1}))),
@@ -228,7 +228,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
                                                        register_new_node<v0::Unsqueeze>(head_idx, last),
                                                        register_new_node<v0::Unsqueeze>(rows, last)},
                                       -1);
-    const auto updates = register_new_node<v0::Squeeze>(key, register_new_node(mla::i64_const({1})));
+    const auto updates = register_new_node<v15::Squeeze>(key, register_new_node(mla::i64_const({1})));
     return register_new_node<v15::ScatterNDUpdate>(buffer, indices, updates);
 }
 
@@ -253,7 +253,7 @@ ov::pass::MultiHeadLatentAttentionDecomposition::construct_kvcache(const ov::Out
     if (!single_batch) {
         // Rows at or beyond a batch entry's total_rows are unwritten capacity: zero them so a NaN there cannot reach
         // the attention through the masked (not skipped) scores. present_kv keeps its own copy untouched.
-        const auto rows = register_new_node<v0::Squeeze>(
+        const auto rows = register_new_node<v15::Squeeze>(
             register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
         const auto row_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                           rows,
@@ -282,7 +282,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_atten
     // leave every row at least one key.
     const auto query_pos =
         register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
-                                                                      register_new_node<v0::Squeeze>(seq_len),
+                                                                      register_new_node<v15::Squeeze>(seq_len),
                                                                       register_new_node(mla::i64_scalar(1)),
                                                                       ov::element::i64),
                                          one);  // [S, 1]
