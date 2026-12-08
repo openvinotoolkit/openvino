@@ -257,8 +257,9 @@ static void recurrent_linear_attn_paged_impl(const ov::intel_cpu::PlainTensor& q
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_head_dims));
 
     // A work item owns up to PAGED_GDN_ROWS_PER_ITEM rows of one head's [v_head_dims, k_head_dims] state and keeps
-    // them in f32 scratch, so q/k are loaded and normalized once per token for all of its rows.
-    const size_t rows_per_item = std::min(v_head_dims, PAGED_GDN_ROWS_PER_ITEM);
+    // them in f32 scratch, so q/k are loaded and normalized once per token for all of its rows. Zero rows give no
+    // work items.
+    const size_t rows_per_item = PAGED_GDN_ROWS_PER_ITEM;
     const size_t items_per_head = (v_head_dims + rows_per_item - 1) / rows_per_item;
     const size_t scratch_per_thread = (3 + PAGED_GDN_ROWS_PER_ITEM) * k_head_dims;
     const size_t state_row_stride = recurrent_state_table.stride(2);
