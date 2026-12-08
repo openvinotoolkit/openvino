@@ -27,8 +27,9 @@ class TRANSFORMATIONS_API SplitSDPAConcatFusion;
  *   Reshape + Transpose(Q|K|V -> [N, prod(batch), L, E]) -> SDPA -> Transpose + Reshape -> consumers of Concat
  *
  * The chunks become the SDPA batch dimension, so the result is exact. The Transposes sit next to the SDPA,
- * where plugins fold them into the kernel; a head transpose that produced Q|K|V is absorbed. Shapes must be
- * static, mask (if any) must be shared by all chunks and broadcast over the batch dimensions (rank <= 2).
+ * where the GPU plugin folds them into the kernel; a head transpose that produced Q|K|V is absorbed.
+ * Shapes must be static, mask (if any) must be shared by all chunks and broadcast over the batch dimensions
+ * (rank <= 2).
  */
 class ov::pass::SplitSDPAConcatFusion : public ov::pass::MatcherPass {
 public:

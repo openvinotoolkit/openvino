@@ -96,9 +96,9 @@ std::shared_ptr<ov::Node> make_transpose(const ov::Output<ov::Node>& x,
 }
 
 // operand = [d0, .., d(r-3), N * L, E] -> [N, P, L, E] as Reshape + Transpose. The chunk-major layout keeps the
-// Transpose adjacent to the SDPA, where plugins fold it into the attention kernel. If operand is only a head
-// transpose of its source (up to unit dims), e.g. [S, H, E] -> [1, H, S, E], the Reshape is applied to the
-// source and that transpose is absorbed into the new one.
+// Transpose adjacent to the SDPA, where the GPU plugin folds it into the attention kernel. If operand is
+// only a head transpose of its source (up to unit dims), e.g. [S, H, E] -> [1, H, S, E], the Reshape is applied
+// to the source and that transpose is absorbed into the new one.
 std::shared_ptr<ov::Node> to_chunk_major(const ov::Output<ov::Node>& operand,
                                          size_t chunks,
                                          ov::NodeVector& new_nodes) {
@@ -114,12 +114,15 @@ std::shared_ptr<ov::Node> to_chunk_major(const ov::Output<ov::Node>& operand,
 
     auto src = operand;
     while (ov::is_type_any_of<v1::Reshape, v0::Unsqueeze, v0::Squeeze>(src.get_node_shared_ptr()) &&
+           src.get_node()->get_input_partial_shape(0).is_static() &&
            non_unit_dims(src.get_node()->get_input_shape(0)) == non_unit_dims(src.get_shape())) {
         src = src.get_node()->input_value(0);
     }
     const auto transpose = ov::as_type<v1::Transpose>(src.get_node());
     const auto perm = transpose ? ov::as_type<v0::Constant>(transpose->get_input_node_ptr(1)) : nullptr;
-    if (perm && embed != 1 && non_unit_dims(src.get_shape()) == non_unit_dims(shape)) {
+    // An empty order (reverse axes) has no per-axis values to role-match.
+    if (perm && ov::shape_size(perm->get_shape()) == src.get_shape().size() && embed != 1 &&
+        non_unit_dims(src.get_shape()) == non_unit_dims(shape)) {
         // Role (chunk/batch/seq/embed) of every non-unit axis of operand, in axis order.
         std::vector<int64_t> operand_roles;
         for (size_t a = 0; a < rank; ++a) {
