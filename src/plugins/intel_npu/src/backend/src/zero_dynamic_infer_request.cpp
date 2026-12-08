@@ -187,11 +187,12 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
         }
     }
 
-    auto tensor = std::make_shared<ZeroTensor>(_initStructs,
-                                               descriptor.precision,
-                                               allocatedTensorShape,
-                                               isInput,
-                                               isInput || descriptor.relatedDescriptorIndex.has_value() || userTensor != nullptr);
+    auto tensor =
+        std::make_shared<ZeroTensor>(_initStructs,
+                                     descriptor.precision,
+                                     allocatedTensorShape,
+                                     isInput,
+                                     isInput || descriptor.relatedDescriptorIndex.has_value() || userTensor != nullptr);
 
     if (isInput) {
         if (get_user_input(index) == nullptr) {
