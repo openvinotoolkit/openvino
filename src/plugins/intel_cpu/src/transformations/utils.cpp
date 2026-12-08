@@ -36,6 +36,7 @@
 #include "utils/general_utils.h"
 
 #if defined(OPENVINO_ARCH_ARM64)
+#    include "low_precision/weightable_layer_transformation.hpp"
 #    include "nodes/executors/aarch64/int8_convolution_executor.hpp"
 #endif
 
@@ -59,10 +60,9 @@ bool is_per_tensor_input(const ov::Output<ov::Node>& input) {
     return constant != nullptr && shape_size(constant->get_shape()) == 1;
 }
 
-#if defined(OPENVINO_ARCH_ARM64)
 // Verify that Add applies a scalar or per-output-channel constant bias (NUMPY or directional PDPD broadcast).
-// Required for Conv->Add->PRelu admission because LPT treats Add as convolution bias and would mis-pair
-// per-channel dequantization scales with a spatially broadcast constant.
+// Required for Conv->Add->{FakeQuantize,PRelu} admission because LPT treats Add as convolution bias and would
+// mis-pair per-channel dequantization scales with a spatially broadcast constant.
 bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& conv,
                          const std::shared_ptr<const ov::op::v1::Add>& add) {
     const auto& out_pshape = conv->get_output_partial_shape(0);
@@ -104,6 +104,7 @@ bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& c
     return true;
 }
 
+#if defined(OPENVINO_ARCH_ARM64)
 // Admits U8Oc16-backed Conv->Add->PRelu chains and temporarily exempts them from match_conv_stride_oc_ic_limit.
 // TODO: Remove the match_conv_stride_oc_ic_limit exemption when match_conv_stride_oc_ic_limit is removed in #40778.
 bool is_arm64_u8_oc16_conv(const std::shared_ptr<const ov::op::v1::Convolution>& conv) {
@@ -116,9 +117,22 @@ bool is_arm64_u8_oc16_conv(const std::shared_ptr<const ov::op::v1::Convolution>&
     const auto wei_dq = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
     const bool is_u8_act_no_zp =
         act_dq.data.get_node() != nullptr && !act_dq.subtract && act_dq.data.get_element_type() == ov::element::u8;
-    const bool is_i8_const_wei = wei_dq.data.get_node() != nullptr && !wei_dq.subtract &&
-                                 wei_dq.data.get_element_type() == ov::element::i8 &&
-                                 ov::is_type<ov::op::v0::Constant>(wei_dq.data.get_node_shared_ptr());
+    const auto wei_data_node = wei_dq.data.get_node_shared_ptr();
+    bool is_i8_const_wei =
+        wei_data_node != nullptr && !wei_dq.subtract && wei_dq.data.get_element_type() == ov::element::i8 &&
+        (ov::is_type<ov::op::v0::Constant>(wei_data_node) ||
+         (ov::is_type<ov::op::v0::FakeQuantize>(wei_data_node) && NetworkHelper::isConstantPath(wei_data_node)));
+    if (!is_i8_const_wei && wei_dq.empty()) {
+        const auto wei_fq = ov::as_type_ptr<ov::op::v0::FakeQuantize>(conv->get_input_node_shared_ptr(1));
+        if (wei_fq && NetworkHelper::isQuantizeSupported(wei_fq) && NetworkHelper::isConstantPath(wei_fq)) {
+            const auto mutable_conv = std::const_pointer_cast<ov::op::v1::Convolution>(conv);
+            const auto wei_precision =
+                ov::pass::low_precision::WeightableLayerTransformation::getDataPrecisionOnWeights(mutable_conv,
+                                                                                                  {ov::element::i8});
+            is_i8_const_wei =
+                !wei_precision.empty() && wei_precision.precision == ov::element::i8 && !wei_precision.hasZeroPoint;
+        }
+    }
     return is_u8_act_no_zp && is_i8_const_wei &&
            aarch64::Int8ConvolutionExecutor::supportsU8Oc16Geometry(conv->get_input_shape(0),
                                                                     conv->get_input_shape(1),
@@ -262,7 +276,7 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
     }
 
     if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
-        return true;
+        return is_channel_bias_add(conv, add);
     }
 
     if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {

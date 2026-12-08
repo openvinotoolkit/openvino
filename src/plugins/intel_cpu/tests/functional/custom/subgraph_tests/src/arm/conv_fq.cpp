@@ -336,6 +336,8 @@ struct SdotU8Oc16PreluParams {
     bool pdpdBias;
     bool spatialBias;
     bool disableSnippets;
+    bool weightFakeQuantize;
+    bool fqTail;
     bool expectJit;
 };
 
@@ -347,7 +349,8 @@ public:
         const auto& p = obj.param;
         std::ostringstream os;
         os << "OC=" << p.oc << "_low=" << p.inputLow << "_biasFirst=" << p.biasFirst << "_pdpd=" << p.pdpdBias
-           << "_spatialBias=" << p.spatialBias << "_noSnippets=" << p.disableSnippets;
+           << "_spatialBias=" << p.spatialBias << "_noSnippets=" << p.disableSnippets
+           << "_weightFQ=" << p.weightFakeQuantize << "_fqTail=" << p.fqTail;
         return os.str();
     }
 
@@ -356,7 +359,7 @@ protected:
         const auto& p = GetParam();
         targetDevice = utils::DEVICE_CPU;
         selectedType = p.expectJit ? "jit_I8" : CPUTestsBase::any_type;
-        if (p.spatialBias) {
+        if (p.spatialBias || p.fqTail) {
             configuration = {ov::hint::inference_precision(element::f32)};
         } else {
             configuration = {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)};
@@ -378,23 +381,35 @@ protected:
 
         constexpr size_t weightValueCount = 5;
         constexpr int weightShift = 1;
-        std::vector<int8_t> wData(p.oc * 3 * 3 * 3);
-        for (size_t i = 0; i < wData.size(); ++i) {
-            wData[i] = static_cast<int8_t>(static_cast<int>(i % weightValueCount) - weightShift);
-        }
-        const auto weights = op::v0::Constant::create(element::i8, Shape{p.oc, 3, 3, 3}, wData);
-        const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
-        std::shared_ptr<Node> scales;
-        if (p.spatialBias) {
-            std::vector<float> channelScales(p.oc);
-            for (size_t c = 0; c < p.oc; ++c) {
-                channelScales[c] = 0.02F * static_cast<float>(c + 1);
+        std::shared_ptr<Node> scaled;
+        if (p.weightFakeQuantize) {
+            std::vector<float> wData(p.oc * 3 * 3 * 3);
+            for (size_t i = 0; i < wData.size(); ++i) {
+                wData[i] = 0.02F * static_cast<float>(static_cast<int>(i % weightValueCount) - weightShift);
             }
-            scales = op::v0::Constant::create(element::f32, Shape{p.oc, 1, 1, 1}, channelScales);
+            const auto weights = op::v0::Constant::create(element::f32, Shape{p.oc, 3, 3, 3}, wData);
+            const auto wLo = sdotScalar(-1.27F);
+            const auto wHi = sdotScalar(1.27F);
+            scaled = std::make_shared<op::v0::FakeQuantize>(weights, wLo, wHi, wLo, wHi, 255);
         } else {
-            scales = sdotScalar(0.02F);
+            std::vector<int8_t> wData(p.oc * 3 * 3 * 3);
+            for (size_t i = 0; i < wData.size(); ++i) {
+                wData[i] = static_cast<int8_t>(static_cast<int>(i % weightValueCount) - weightShift);
+            }
+            const auto weights = op::v0::Constant::create(element::i8, Shape{p.oc, 3, 3, 3}, wData);
+            const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+            std::shared_ptr<Node> scales;
+            if (p.spatialBias || p.fqTail) {
+                std::vector<float> channelScales(p.oc);
+                for (size_t c = 0; c < p.oc; ++c) {
+                    channelScales[c] = 0.02F * static_cast<float>(c + 1);
+                }
+                scales = op::v0::Constant::create(element::f32, Shape{p.oc, 1, 1, 1}, channelScales);
+            } else {
+                scales = sdotScalar(0.02F);
+            }
+            scaled = std::make_shared<op::v1::Multiply>(convert, scales);
         }
-        const auto scaled = std::make_shared<op::v1::Multiply>(convert, scales);
         const auto conv = std::make_shared<op::v1::Convolution>(data,
                                                                 scaled,
                                                                 Strides{1, 1},
@@ -409,8 +424,12 @@ protected:
                 biasValues[row] = static_cast<float>(row + 1);
             }
             biasValue = op::v0::Constant::create(element::f32, Shape{batches, 1, height, 1}, biasValues);
-        } else if (p.pdpdBias) {
-            biasValue = op::v0::Constant::create(element::f32, Shape{1, p.oc, 1, 1}, std::vector<float>(p.oc, -0.2F));
+        } else if (p.pdpdBias || p.fqTail) {
+            std::vector<float> biasValues(p.oc);
+            for (size_t c = 0; c < p.oc; ++c) {
+                biasValues[c] = p.fqTail ? 0.5F + 0.1F * static_cast<float>(c) : -0.2F;
+            }
+            biasValue = op::v0::Constant::create(element::f32, Shape{1, p.oc, 1, 1}, biasValues);
         } else {
             biasValue = sdotScalar(-0.2F);
         }
@@ -418,9 +437,16 @@ protected:
                                           : op::AutoBroadcastSpec(op::AutoBroadcastType::NUMPY);
         const auto add = p.biasFirst ? std::make_shared<op::v1::Add>(biasValue, conv, broadcast)
                                      : std::make_shared<op::v1::Add>(conv, biasValue, broadcast);
-        const auto prelu = std::make_shared<op::v0::PRelu>(add, sdotScalar(0.1F));
-        function = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
-        abs_threshold = p.spatialBias ? 1e-4 : 1e-2;
+        std::shared_ptr<Node> tail;
+        if (p.fqTail) {
+            const auto outLo = sdotScalar(0.F);
+            const auto outHi = sdotScalar(25.5F);
+            tail = std::make_shared<op::v0::FakeQuantize>(add, outLo, outHi, outLo, outHi, 256);
+        } else {
+            tail = std::make_shared<op::v0::PRelu>(add, sdotScalar(0.1F));
+        }
+        function = std::make_shared<Model>(OutputVector{tail}, ParameterVector{param});
+        abs_threshold = p.fqTail ? 0.2 : (p.spatialBias ? 1e-4 : 1e-2);
     }
 
     void generate_inputs(const std::vector<Shape>& targetInputStaticShapes) override {
@@ -454,15 +480,20 @@ TEST_P(ConvAndFQSdotU8Oc16Prelu, CompareWithRefs) {
 }
 
 const std::vector<SdotU8Oc16PreluParams> sdotU8Oc16PreluCases{
-    {16U, 0.F, false, false, false, false, true},      // standard u8 zp=0 -> jit_I8
-    {16U, 0.F, true, false, false, false, true},       // Add(bias, conv) -> jit_I8
-    {16U, 0.F, false, true, false, false, true},       // PDPD axis=0 bias -> jit_I8
-    {16U, -0.32F, false, false, false, false, false},  // non-zero zp -> fallback
-    {16U, 0.F, false, false, false, true, true},       // Snippets disabled (fused bias + dqScales) -> jit_I8
-    {32U, 0.F, false, false, false, false, true},      // multi-block OC=32 -> jit_I8
-    {64U, 0.F, false, false, false, false, true},      // multi-block OC=64 -> jit_I8
-    {16U, 0.F, false, false, true, false, false},      // spatial bias Add(conv, bias) -> rejected
-    {16U, 0.F, true, false, true, false, false},       // spatial bias Add(bias, conv) -> rejected
+    {16U, 0.F, false, false, false, false, false, false, true},      // standard u8 zp=0 -> jit_I8
+    {16U, 0.F, true, false, false, false, false, false, true},       // Add(bias, conv) -> jit_I8
+    {16U, 0.F, false, true, false, false, false, false, true},       // PDPD axis=0 bias -> jit_I8
+    {16U, -0.32F, false, false, false, false, false, false, false},  // non-zero zp -> fallback
+    {16U, 0.F, false, false, false, true, false, false, true},   // Snippets disabled (fused bias + dqScales) -> jit_I8
+    {16U, 0.F, false, false, false, false, true, false, true},   // symmetric constant-weight FakeQuantize -> jit_I8
+    {32U, 0.F, false, false, false, false, false, false, true},  // multi-block OC=32 -> jit_I8
+    {64U, 0.F, false, false, false, false, false, false, true},  // multi-block OC=64 -> jit_I8
+    {16U, 0.F, false, false, true, false, false, false, false},  // spatial bias Add(conv, bias) -> rejected
+    {16U, 0.F, true, false, true, false, false, false, false},   // spatial bias Add(bias, conv) -> rejected
+    {16U, 0.F, false, false, false, false, false, true, false},  // Conv->Add(conv, bias)->FQ -> compiles & matches ref
+    {16U, 0.F, true, false, false, false, false, true, false},   // Conv->Add(bias, conv)->FQ -> compiles & matches ref
+    {16U, 0.F, false, false, true, false, false, true, false},   // Conv->Add(conv, spatial)->FQ -> rejected
+    {16U, 0.F, true, false, true, false, false, true, false},    // Conv->Add(spatial, conv)->FQ -> rejected
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,

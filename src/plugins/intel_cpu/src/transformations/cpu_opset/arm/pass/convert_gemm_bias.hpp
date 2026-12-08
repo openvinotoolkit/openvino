@@ -73,8 +73,18 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
             return false;
         }
 
+        int multiply_branch = -1;
+        if (add->get_input_node_ptr(0) == mul.get()) {
+            multiply_branch = 0;
+        } else if (add->get_input_node_ptr(1) == mul.get()) {
+            multiply_branch = 1;
+        } else {
+            return false;
+        }
+
         auto new_mul = ov::as_type_ptr<ov::opset1::Multiply>(
-            ov::pass::low_precision::NetworkHelper::swapMultiplyAndAdd(ov::as_type_ptr<ov::opset1::Add>(add), 0));
+            ov::pass::low_precision::NetworkHelper::swapMultiplyAndAdd(ov::as_type_ptr<ov::opset1::Add>(add),
+                                                                       multiply_branch));
         if (!new_mul) {
             return false;
         }
