@@ -41,6 +41,7 @@
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "shape_inference/custom/gathermatmul.hpp"
 #include "transformations/utils/utils.hpp"
+#include "utils/cpu_capabilities.hpp"
 
 namespace ov::intel_cpu::node {
 
@@ -90,6 +91,15 @@ bool GatherMatmul::isSupportedOperation(const std::shared_ptr<const ov::Node>& o
     return true;
 }
 
+Capabilities GatherMatmul::requiredCompressedCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op,
+                                                          [[maybe_unused]] const Config& config) {
+#ifdef OPENVINO_ARCH_X86_64
+    return {capability::dnnl_avx2};
+#else
+    return {};
+#endif
+}
+
 bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::shared_ptr<ov::Node>& op,
                                                   [[maybe_unused]] size_t IC,
                                                   [[maybe_unused]] size_t OC,
@@ -99,6 +109,10 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
     try {
         std::string errorMessage;
         if (!isSupportedOperation(op, errorMessage)) {
+            return false;
+        }
+
+        if (!missing_capabilities(requiredCompressedCapabilities(op, config)).empty()) {
             return false;
         }
 

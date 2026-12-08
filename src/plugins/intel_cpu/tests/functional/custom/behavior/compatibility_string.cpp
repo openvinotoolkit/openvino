@@ -14,25 +14,34 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
+#include "internal_properties.hpp"
+#include "openvino/core/log.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
-#include "openvino/op/constant.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -325,7 +334,7 @@ public:
     std::string requirements;
 };
 
-TEST_F(RuntimeRequirementsCPU, DescriptorFormat) {
+TEST_F(RuntimeRequirementsCPU, smoke_DescriptorFormat) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     EXPECT_EQ(requirements.rfind("meta=2.0;", 0), 0u) << requirements;
     const std::string version = std::to_string(OPENVINO_VERSION_MAJOR) + "." + std::to_string(OPENVINO_VERSION_MINOR) +
@@ -337,7 +346,7 @@ TEST_F(RuntimeRequirementsCPU, DescriptorFormat) {
     EXPECT_LE(requirements.size(), 4096u);
 }
 
-TEST_F(RuntimeRequirementsCPU, PlainModelHasNoCapabilityRequirements) {
+TEST_F(RuntimeRequirementsCPU, smoke_PlainModelHasNoCapabilityRequirements) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const auto fp32_model =
         core.compile_model(model, ov::test::utils::DEVICE_CPU, ov::hint::inference_precision(ov::element::f32));
@@ -356,7 +365,7 @@ std::string with_major(const std::string& version, size_t major) {
     return std::to_string(major) + version.substr(version.find('.'));
 }
 
-TEST_F(RuntimeRequirementsCPU, ProducerVersionOfSameMajorSupported) {
+TEST_F(RuntimeRequirementsCPU, smoke_ProducerVersionOfSameMajorSupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const auto version = get_field(requirements, "ov");
     const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
@@ -366,7 +375,7 @@ TEST_F(RuntimeRequirementsCPU, ProducerVersionOfSameMajorSupported) {
     }
 }
 
-TEST_F(RuntimeRequirementsCPU, ProducerVersionOfOtherMajorOrMalformedUnsupported) {
+TEST_F(RuntimeRequirementsCPU, smoke_ProducerVersionOfOtherMajorOrMalformedUnsupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const auto version = get_field(requirements, "ov");
     const auto major = std::to_string(OPENVINO_VERSION_MAJOR);
@@ -384,7 +393,7 @@ TEST_F(RuntimeRequirementsCPU, ProducerVersionOfOtherMajorOrMalformedUnsupported
     }
 }
 
-TEST_F(RuntimeRequirementsCPU, MismatchesUnsupported) {
+TEST_F(RuntimeRequirementsCPU, smoke_MismatchesUnsupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const std::vector<std::string> incompatible = {
         replace_field(requirements, "arch", "unknown_arch"),
@@ -399,7 +408,7 @@ TEST_F(RuntimeRequirementsCPU, MismatchesUnsupported) {
     }
 }
 
-TEST_F(RuntimeRequirementsCPU, ImportFollowsRequirements) {
+TEST_F(RuntimeRequirementsCPU, smoke_ImportFollowsRequirements) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     std::stringstream blob_stream;
     compiled_model.export_model(blob_stream);
@@ -437,7 +446,7 @@ TEST_F(RuntimeRequirementsCPU, ImportFollowsRequirements) {
                     testing::HasSubstr("produced by OpenVINO"));
 }
 
-TEST_F(RuntimeRequirementsCPU, CacheHeaderOfSameMajorVersionSupported) {
+TEST_F(RuntimeRequirementsCPU, smoke_CacheHeaderOfSameMajorVersionSupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const std::string build_number = ov::get_openvino_version().buildNumber;
     const auto supported = [&](const std::string& other) {
@@ -454,7 +463,7 @@ TEST_F(RuntimeRequirementsCPU, CacheHeaderOfSameMajorVersionSupported) {
     EXPECT_FALSE(supported("x" + build_number));
 }
 
-TEST_F(RuntimeRequirementsCPU, CacheOfSameMajorVersionIsReused) {
+TEST_F(RuntimeRequirementsCPU, smoke_CacheOfSameMajorVersionIsReused) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const std::string cache_dir = ov::test::utils::generateTestFilePrefix() + "_cpu_version_cache";
     const std::string build_number = ov::get_openvino_version().buildNumber;
@@ -499,7 +508,7 @@ TEST_F(RuntimeRequirementsCPU, CacheOfSameMajorVersionIsReused) {
     ov::test::utils::removeDir(cache_dir);
 }
 
-TEST_F(CompatibilityStringCPU, RMSRequiresAvx2) {
+TEST_F(CompatibilityStringCPU, smoke_RMSRequiresAvx2) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
 #if defined(OPENVINO_ARCH_X86_64)
     if (!ov::with_cpu_x86_avx2()) {
@@ -515,14 +524,215 @@ TEST_F(CompatibilityStringCPU, RMSRequiresAvx2) {
 #endif
 }
 
-TEST_F(CompatibilityStringCPU, CacheKeyIsSharedByCpusOfSameArchitecture) {
+TEST_F(CompatibilityStringCPU, smoke_CacheKeyIsPerCpuModel) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
     const auto caching_properties = core.get_property(ov::test::utils::DEVICE_CPU, ov::internal::caching_properties);
-    EXPECT_NE(std::find(caching_properties.begin(), caching_properties.end(), ov::device::architecture.name()),
+    EXPECT_NE(std::find(caching_properties.begin(), caching_properties.end(), ov::device::full_name.name()),
               caching_properties.end());
-    EXPECT_EQ(std::find(caching_properties.begin(), caching_properties.end(), ov::device::full_name.name()),
-              caching_properties.end());
+}
+
+ov::AnyMap plain_blob_config(ov::AnyMap config = {}) {
+    ov::EncryptionCallbacks identity;
+    identity.encrypt = [](const std::string& str) {
+        return str;
+    };
+    identity.decrypt = identity.encrypt;
+    config.emplace(ov::cache_encryption_callbacks(identity));
+    return config;
+}
+
+std::string export_blob(ov::CompiledModel& compiled_model) {
+    std::stringstream stream;
+    compiled_model.export_model(stream);
+    return stream.str();
+}
+
+ov::element::Type imported_precision(ov::Core& core, const std::string& blob, const ov::AnyMap& config) {
+    std::stringstream stream(blob);
+    return core.import_model(stream, ov::test::utils::DEVICE_CPU, plain_blob_config(config))
+        .get_property(ov::hint::inference_precision);
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_InferencePrecisionOfProducerIsKeptOnImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    auto f32_model = core.compile_model(model,
+                                        ov::test::utils::DEVICE_CPU,
+                                        plain_blob_config({ov::hint::inference_precision(ov::element::f32)}));
+    const auto f32_blob = export_blob(f32_model);
+    EXPECT_NE(f32_blob.find("intel_cpu_producer_info"), std::string::npos);
+    EXPECT_EQ(imported_precision(core, f32_blob, {}), ov::element::f32);
+    EXPECT_EQ(imported_precision(core, f32_blob, {ov::hint::inference_precision(ov::element::bf16)}), ov::element::f32);
+
+    auto accuracy_model =
+        core.compile_model(model,
+                           ov::test::utils::DEVICE_CPU,
+                           plain_blob_config({ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)}));
+    EXPECT_EQ(imported_precision(core, export_blob(accuracy_model), {}), ov::element::dynamic);
+
+    if (ov::with_cpu_x86_bfloat16()) {
+        auto bf16_model = core.compile_model(model,
+                                             ov::test::utils::DEVICE_CPU,
+                                             plain_blob_config({ov::hint::inference_precision(ov::element::bf16)}));
+        EXPECT_EQ(imported_precision(core, export_blob(bf16_model), {ov::hint::inference_precision(ov::element::f32)}),
+                  ov::element::bf16);
+    }
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_LowPrecisionRequirementIsPerNode) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+#if defined(OPENVINO_ARCH_X86_64)
+    using Body = std::function<ov::Output<ov::Node>(const std::shared_ptr<ov::Node>&)>;
+    const auto caps_of = [&](const ov::element::Type& precision, const Body& body) {
+        auto data = std::make_shared<ov::op::v0::Parameter>(precision, ov::Shape{1, 3, 8, 8});
+        auto low_precision_model = std::make_shared<ov::Model>(ov::OutputVector{body(data)}, ov::ParameterVector{data});
+        const auto requirements = core.compile_model(low_precision_model,
+                                                     ov::test::utils::DEVICE_CPU,
+                                                     ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY),
+                                                     ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE))
+                                      .get_property(ov::runtime_requirements);
+        return "," + get_field(requirements, "caps") + ",";
+    };
+    const Body softmax = [](const std::shared_ptr<ov::Node>& data) {
+        return std::make_shared<ov::op::v8::Softmax>(data, 1);
+    };
+    const Body concat = [](const std::shared_ptr<ov::Node>& data) {
+        return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{data, data}, 1);
+    };
+    const Body relu = [](const std::shared_ptr<ov::Node>& data) {
+        return std::make_shared<ov::op::v0::Relu>(data);
+    };
+    bool tested = false;
+    for (const auto& [precision, supported] : {std::pair{ov::element::bf16, ov::with_cpu_x86_avx512_core()},
+                                               std::pair{ov::element::f16, ov::with_cpu_x86_avx512_core_fp16()}}) {
+        if (!supported) {
+            continue;
+        }
+        tested = true;
+        SCOPED_TRACE(precision.to_string());
+        const auto cap = "," + precision.to_string() + ",";
+        EXPECT_NE(caps_of(precision, softmax).find(cap), std::string::npos);
+        EXPECT_EQ(caps_of(precision, concat).find(cap), std::string::npos);
+        EXPECT_EQ(caps_of(precision, relu).find(cap) != std::string::npos, precision == ov::element::bf16);
+    }
+    if (!tested) {
+        GTEST_SKIP() << "the bf16 / f16 tensors are converted to f32 without bf16 / f16 support";
+    }
+#else
+    GTEST_SKIP() << "x86_64 only";
+#endif
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_ExactIsaCapabilityChecksTheHost) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const std::string exact_isa = "dnnl.exact_isa.0123456789abcdef";
+    EXPECT_EQ(check_requirements(core, replace_field(requirements, "caps", exact_isa)),
+              ov::CompatibilityCheck::UNSUPPORTED);
+    EXPECT_EQ(check_requirements(core, replace_field(requirements, "caps", "dnnl.exact_isa.")),
+              ov::CompatibilityCheck::UNSUPPORTED);
+}
+
+class LogCapture {
+public:
+    LogCapture()
+        : m_callback([this](std::string_view message) {
+              m_log += message;
+              m_log += '\n';
+          }) {
+        ov::util::set_log_callback(m_callback);
+    }
+    ~LogCapture() {
+        ov::util::reset_log_callback();
+    }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+
+    [[nodiscard]] const std::string& log() const {
+        return m_log;
+    }
+
+private:
+    std::string m_log;
+    std::function<void(std::string_view)> m_callback;
+};
+
+std::string with_less_capable_producer(std::string blob) {
+    const auto key_pos = blob.find("HOST_CAPABILITIES");
+    if (key_pos == std::string::npos) {
+        return {};
+    }
+    const auto begin = blob.find('"', key_pos) + 1;
+    const auto end = blob.find('"', begin);
+    if (begin == 0 || end == std::string::npos || end == begin) {
+        return {};
+    }
+    std::fill(blob.begin() + begin, blob.begin() + end, 'x');
+    return blob;
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_ImportOnMoreCapableHostWarns) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    auto f32_model = core.compile_model(model,
+                                        ov::test::utils::DEVICE_CPU,
+                                        plain_blob_config({ov::hint::inference_precision(ov::element::f32)}));
+    const auto blob = export_blob(f32_model);
+    const auto warning = "produced on a less capable CPU";
+    const ov::AnyMap warn = {ov::log::level(ov::log::Level::WARNING)};
+    const auto import_log = [&](const std::string& blob_to_import, const ov::AnyMap& config) {
+        LogCapture capture;
+        std::stringstream stream(blob_to_import);
+        auto imported = core.import_model(stream, ov::test::utils::DEVICE_CPU, plain_blob_config(config));
+        (void)imported.create_infer_request();
+        return capture.log();
+    };
+    EXPECT_EQ(import_log(blob, warn).find(warning), std::string::npos);
+
+    const auto other_blob = with_less_capable_producer(blob);
+    if (other_blob.empty()) {
+        GTEST_SKIP() << "the host has none of the capabilities, no CPU is less capable";
+    }
+    EXPECT_EQ(import_log(other_blob, {}).find(warning), std::string::npos);
+    const auto log = import_log(other_blob, warn);
+    EXPECT_NE(log.find(warning), std::string::npos) << log;
+#if defined(OPENVINO_ARCH_X86_64)
+    if (ov::with_cpu_x86_avx2()) {
+        EXPECT_NE(log.find("ov.avx2"), std::string::npos) << log;
+    }
+#endif
+}
+
+TEST_F(RuntimeRequirementsCPU, smoke_ConflictingImportPrecisionWarns) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const auto host_bf16 =
+        core.compile_model(model, ov::test::utils::DEVICE_CPU, ov::hint::inference_precision(ov::element::bf16))
+            .get_property(ov::hint::inference_precision);
+    auto f32_model = core.compile_model(model,
+                                        ov::test::utils::DEVICE_CPU,
+                                        plain_blob_config({ov::hint::inference_precision(ov::element::f32)}));
+    const auto f32_blob = export_blob(f32_model);
+    const auto warning = "requested inference precision";
+    const auto import_log = [&](const std::string& blob_to_import, const ov::AnyMap& config) {
+        LogCapture capture;
+        std::stringstream stream(blob_to_import);
+        auto imported = core.import_model(stream, ov::test::utils::DEVICE_CPU, plain_blob_config(config));
+        EXPECT_EQ(imported.get_property(ov::hint::inference_precision), ov::element::f32);  // the stored one
+        return capture.log();
+    };
+    const ov::AnyMap warn = {ov::log::level(ov::log::Level::WARNING)};
+    const auto with = [&](ov::element::Type precision) {
+        auto config = warn;
+        config.emplace(ov::hint::inference_precision(precision));
+        return config;
+    };
+    EXPECT_EQ(import_log(f32_blob, warn).find(warning), std::string::npos);
+    EXPECT_EQ(import_log(f32_blob, with(ov::element::f32)).find(warning), std::string::npos);
+    const auto log = import_log(f32_blob, with(ov::element::bf16));
+    EXPECT_EQ(log.find(warning) != std::string::npos, host_bf16 == ov::element::bf16) << log;
+    if (host_bf16 == ov::element::bf16) {
+        EXPECT_NE(log.find("requested inference precision bf16 is ignored"), std::string::npos) << log;
+        EXPECT_EQ(import_log(f32_blob, {ov::hint::inference_precision(ov::element::bf16)}).find(warning),
+                  std::string::npos);
+    }
 }
 
 #if defined(OPENVINO_ARCH_X86_64)
@@ -531,7 +741,7 @@ TEST_F(CompatibilityStringCPU, CacheKeyIsSharedByCpusOfSameArchitecture) {
 // graph with its internal operations. The blobs are used as they were stored, they are compatible as long as the build
 // under test has the same major OpenVINO version as the build which produced them.
 //
-// To regenerate the blobs only for a major version change, on a host with f16 support:
+// To regenerate the blobs only for a major version change, on a host with bf16 and f16 support:
 // OV_CPU_GOLDEN_BLOBS_GENERATE=<dir> ov_cpu_func_tests --gtest_filter=GoldenBlobsCPU.*, then copy <dir>/*.blob to
 // data/blobs/.
 std::vector<float> make_values(size_t size, float scale) {
@@ -591,6 +801,27 @@ std::shared_ptr<ov::Model> make_compressed_fc_model() {
         ov::ParameterVector{data});
 }
 
+// bf16 / f16 data that is only moved and reduced, by nodes that handle it without the bf16 / f16 hardware support
+// (low_precision_capabilities() in runtime_requirements.cpp): the blob does not require that support and also runs
+// on hosts without it
+std::shared_ptr<ov::Model> make_movement_model(const ov::element::Type& precision) {
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 8, 16, 16});
+    auto low_precision = std::make_shared<ov::op::v0::Convert>(data, precision);
+    auto gathered = std::make_shared<ov::op::v8::Gather>(low_precision,
+                                                         ov::op::v0::Constant::create(ov::element::i32, {3}, {3, 1, 0}),
+                                                         ov::op::v0::Constant::create(ov::element::i32, {}, {1}));
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{low_precision, gathered}, 1);
+    auto transposed =
+        std::make_shared<ov::op::v1::Transpose>(concat,
+                                                ov::op::v0::Constant::create(ov::element::i32, {4}, {0, 2, 3, 1}));
+    auto reduced = std::make_shared<ov::op::v1::ReduceSum>(transposed,
+                                                           ov::op::v0::Constant::create(ov::element::i32, {1}, {3}),
+                                                           true);
+    return std::make_shared<ov::Model>(
+        ov::OutputVector{std::make_shared<ov::op::v0::Convert>(reduced, ov::element::f32)},
+        ov::ParameterVector{data});
+}
+
 struct GoldenBlob {
     std::string name;
     std::function<std::shared_ptr<ov::Model>()> make_model;
@@ -601,6 +832,7 @@ struct GoldenBlob {
 
 std::vector<GoldenBlob> golden_blobs() {
     const ov::AnyMap f32 = {ov::hint::inference_precision(ov::element::f32)};
+    const ov::AnyMap accuracy = {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)};
     return {
         {"conv_relu_f32", make_conv_relu_model, f32, "", 1e-4f},
         {"conv_relu_f16",
@@ -611,6 +843,20 @@ std::vector<GoldenBlob> golden_blobs() {
         {"eltwise_chain_f32", make_eltwise_chain_model, f32, "dnnl.avx2", 1e-4f},
         {"rms_f32", make_rms_model, f32, "ov.avx2", 1e-4f},
         {"compressed_fc_u8_f32", make_compressed_fc_model, f32, "dnnl.avx2,ov.avx2", 1e-3f},
+        {"movement_bf16_accuracy",
+         [] {
+             return make_movement_model(ov::element::bf16);
+         },
+         accuracy,
+         "dnnl.avx2",
+         1e-2f},
+        {"movement_f16_accuracy",
+         [] {
+             return make_movement_model(ov::element::f16);
+         },
+         accuracy,
+         "dnnl.avx2",
+         1e-2f},
     };
 }
 
@@ -643,7 +889,7 @@ void expect_close(const ov::Tensor& actual, const ov::Tensor& expected, float to
     }
 }
 
-TEST(GoldenBlobsCPU, StoredBlobsAreImportedOrRejectedByCapabilities) {
+TEST(GoldenBlobsCPU, smoke_StoredBlobsAreImportedOrRejectedByCapabilities) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     const char* generate_dir = std::getenv("OV_CPU_GOLDEN_BLOBS_GENERATE");
     ov::Core core;
@@ -678,6 +924,9 @@ TEST(GoldenBlobsCPU, StoredBlobsAreImportedOrRejectedByCapabilities) {
         OV_ASSERT_NO_THROW(imported = core.import_model(stream, ov::test::utils::DEVICE_CPU, golden.config));
         auto fresh = core.compile_model(golden.make_model(), ov::test::utils::DEVICE_CPU, golden.config);
         expect_close(infer(imported), infer(fresh), golden.tolerance);
+        if (std::getenv("OV_CPU_MAX_ISA") == nullptr && std::getenv("ONEDNN_MAX_CPU_ISA") == nullptr) {
+            EXPECT_EQ(get_field(fresh.get_property(ov::runtime_requirements), "caps"), golden.caps);
+        }
     }
 }
 #endif  // OPENVINO_ARCH_X86_64

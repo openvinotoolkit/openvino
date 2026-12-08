@@ -49,11 +49,11 @@
 #include "post_ops.hpp"
 #include "shape_inference/custom/fullyconnected.hpp"
 #include "transformations/utils/utils.hpp"
+#include "utils/cpu_capabilities.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "transformations/rt_info/disable_precision_conversion.hpp"
-#    include "utils/precision_support.h"
 #endif
 #if defined(OV_CPU_WITH_KLEIDIAI)
 #    include "openvino/core/shape.hpp"
@@ -142,6 +142,36 @@ bool FullyConnected::isSupportedOperation(const std::shared_ptr<const ov::Node>&
     return true;
 }
 
+#if defined(OPENVINO_ARCH_X86_64)
+static ov::element::Type fp8ActivationPrecision(const std::shared_ptr<const ov::Node>& op, const Config& config) {
+    auto activationPrecision = op->get_input_element_type(0);
+    if (activationPrecision == ov::element::f32 && config.inferencePrecision == ov::element::bf16 &&
+        !ov::is_conversion_disabled(op, ov::element::f16) &&
+        !ov::is_conversion_disabled(op, ov::element::f32, ov::element::bf16)) {
+        activationPrecision = ov::element::bf16;
+    }
+    return activationPrecision;
+}
+#endif
+
+Capabilities FullyConnected::requiredCompressedCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op,
+                                                            [[maybe_unused]] const Config& config) {
+#if defined(OPENVINO_ARCH_X86_64)
+    Capabilities caps{capability::ov_avx2, capability::dnnl_avx2};
+    if (any_of(op->get_input_element_type(WEIGHTS), ov::element::f8e4m3, ov::element::f8e5m2)) {
+        const auto activationPrecision = fp8ActivationPrecision(op, config);
+        if (activationPrecision == ov::element::f16) {
+            caps.push_back(capability::fp8_f16);
+        } else if (activationPrecision == ov::element::bf16) {
+            caps.push_back(capability::fp8_bf16);
+        }
+    }
+    return caps;
+#else
+    return {};
+#endif
+}
+
 // @todo replace 'inferencePrecision' check with 'fc->get_input_element_type(0) == ov::element::bf16'
 // after bf16 pipeline is moved to ConvertPrecision
 bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::shared_ptr<ov::Node>& op,
@@ -156,21 +186,13 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             return false;
         }
 
-        if (!ov::with_cpu_x86_avx2()) {
+        if (!missing_capabilities(requiredCompressedCapabilities(op, config)).empty()) {
             return false;
         }
 
         const auto weightsPrecision = op->get_input_element_type(WEIGHTS);
         if (any_of(weightsPrecision, ov::element::f8e4m3, ov::element::f8e5m2)) {
-            // No f32 x fp8 kernel, so the constant is folded unless the activations end up bf16/f16.
-            // f32 counts as bf16 under the bf16 hint (enforced later) unless the node is excluded from it.
-            auto activationPrecision = op->get_input_element_type(DATA);
-            if (activationPrecision == ov::element::f32 && config.inferencePrecision == ov::element::bf16 &&
-                !ov::is_conversion_disabled(op, ov::element::f16) &&
-                !ov::is_conversion_disabled(op, ov::element::f32, ov::element::bf16)) {
-                activationPrecision = ov::element::bf16;
-            }
-            if (!hasFp8WeightsDecompressionSupport(activationPrecision)) {
+            if (none_of(fp8ActivationPrecision(op, config), ov::element::bf16, ov::element::f16)) {
                 return false;
             }
             // Grouped scales over IC are rejected by oneDNN for fp8 weights

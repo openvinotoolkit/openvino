@@ -199,6 +199,8 @@ TEST(Extension, smoke_XmlModelWithExtensionFromDSO) {
 
     auto cpu_model = core.compile_model(ov_model, "CPU");
     const auto requirements = cpu_model.get_property(ov::runtime_requirements);
+    // the plugin does not know the custom op, so the blob requires exactly the producer's ISA
+    EXPECT_NE(requirements.find("dnnl.exact_isa."), std::string::npos) << requirements;
     EXPECT_EQ(core.get_property("CPU", ov::compatibility_check, {{ov::runtime_requirements.name(), requirements}}),
               ov::CompatibilityCheck::SUPPORTED);
 
