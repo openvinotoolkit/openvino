@@ -183,3 +183,55 @@ TEST(port_fixes_gpu, condition_multi_output_ports_and_nonzero_dep_port) {
     EXPECT_EQ(got0, exp0) << "condition port 0 was overwritten or wrong on skipped passthrough";
     EXPECT_EQ(got1, exp1) << "condition port 1 (mapped to topk port 1) was not properly set";
 }
+
+// ocl_v2 update_stages_flags must keep pending args/dispatch updates of a stage that was skipped in a previous round
+namespace {
+struct DummyOclV2Impl : public ov::intel_gpu::ocl::PrimitiveImplOCL {
+    ov::intel_gpu::ocl::Stage::Ptr s0;
+    ov::intel_gpu::ocl::Stage::Ptr s1;
+    DummyOclV2Impl() : PrimitiveImplOCL("port_fixes_dummy_v2") {
+        s0 = std::make_unique<ov::intel_gpu::ocl::Stage>(nullptr);
+        s1 = std::make_unique<ov::intel_gpu::ocl::Stage>(nullptr);
+        _stages.push_back(s0.get());
+        _stages.push_back(s1.get());
+    }
+    const std::string& get_type_info() const override {
+        static const std::string ti = "port_fixes_dummy_v2";
+        return ti;
+    }
+    std::unique_ptr<primitive_impl> clone() const override {
+        return nullptr;
+    }
+};
+}  // namespace
+
+TEST(port_fixes_gpu, ocl_v2_update_stages_flags_sticky_until_executed) {
+    auto& eng = get_test_engine();
+    const layout l{ov::PartialShape{1, 4, 4, 4}, data_types::f32, format::bfyx};
+    topology t;
+    t.add(input_layout("in", l));
+    t.add(activation("act", input_info("in"), activation_func::relu));
+    ExecutionConfig cfg = get_test_default_config(eng);
+    network net(eng, t, cfg);
+    auto inst = net.get_primitive("act");
+
+    DummyOclV2Impl impl;
+    // Round 0: SHAPE_CHANGED + ARG_UPDATE_REQUIRED fire, setting need_args_update & need_dispatch_data_update on both stages
+    inst->reset_flags();
+    inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+    inst->set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+    impl.update_stages_flags(*inst);
+    ASSERT_TRUE(impl._stages[0]->kd.need_args_update);
+    ASSERT_TRUE(impl._stages[0]->kd.need_dispatch_data_update);
+    // Suppose stage 0 was skipped in round 0, while stage 1 executed (clearing stage 1's flags only)
+    impl._stages[1]->kd.need_args_update = false;
+    impl._stages[1]->kd.need_dispatch_data_update = false;
+
+    // Round 1: same shape, no flags set on the instance; the unconsumed flags of stage 0 must not be wiped out
+    inst->reset_flags();
+    impl.update_stages_flags(*inst);
+    EXPECT_TRUE(impl._stages[0]->kd.need_args_update) << "Stage 0 lost pending need_args_update before executing";
+    EXPECT_TRUE(impl._stages[0]->kd.need_dispatch_data_update) << "Stage 0 lost pending need_dispatch_data_update before executing";
+    EXPECT_FALSE(impl._stages[1]->kd.need_args_update);
+    EXPECT_FALSE(impl._stages[1]->kd.need_dispatch_data_update);
+}
