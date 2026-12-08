@@ -219,6 +219,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/hash_key_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/istft_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_gpu_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/test_cases/loop_input_rebind_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lrn_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/lru_caches_gpu_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/test_cases/matrix_nms_gpu_test.cpp
