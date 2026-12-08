@@ -1820,7 +1820,7 @@ public:
         return default_block_size;
     }
 #else
-    size_t get_query_block_size(const kernel_impl_params& params, const PagedAttentionStage& stage, const bool use_sdpa_ocl) const {
+    static size_t get_query_block_size(const kernel_impl_params& params, const PagedAttentionStage& stage, const bool use_sdpa_ocl) {
         const auto default_block_size = 16;
         return default_block_size;
     }
