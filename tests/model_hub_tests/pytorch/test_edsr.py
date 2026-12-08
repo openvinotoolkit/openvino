@@ -10,14 +10,14 @@ import torch
 from models_hub_common.constants import hf_cache_dir, clean_hf_cache_dir
 from models_hub_common.utils import cleanup_dir
 
-from torch_utils import TestTorchConvertModel
+from torch_utils import TorchFP32ConvertModel
 from PIL import Image
 
 # To make tests reproducible we seed the random generator
 torch.manual_seed(0)
 
 
-class TestEdsrConvertModel(TestTorchConvertModel):
+class TestEdsrConvertModel(TorchFP32ConvertModel):
     def load_model(self, model_name, model_link):
         import requests
         from super_image import (ImageLoader, EdsrModel, MsrnModel, A2nModel,

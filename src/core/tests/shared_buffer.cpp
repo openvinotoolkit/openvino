@@ -291,7 +291,7 @@ TEST_F(SharedBufferTest, basic_shared_ptr_void_no_descriptor) {
     auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(test_data, test_data_size, shared_obj);
 
     EXPECT_EQ(buffer->size(), test_data_size);
-    EXPECT_EQ(buffer->get_ptr(), test_data);
+    EXPECT_EQ(buffer->data_as<char>(), test_data);
 
     // No descriptor provided, so get_descriptor() should return nullptr
     EXPECT_EQ(buffer->get_descriptor(), nullptr);
@@ -315,7 +315,7 @@ TEST_F(SharedBufferTest, mapped_memory_creates_descriptor) {
     { weak_source = desc->get_source_buffer(); }
     auto source = weak_source.lock();
     ASSERT_NE(source, nullptr);
-    EXPECT_EQ(source->get_ptr(), mapped_memory->data());
+    EXPECT_EQ(source->data(), mapped_memory->data());
     EXPECT_EQ(source->size(), mapped_memory->size());
 }
 
@@ -350,7 +350,7 @@ TEST_F(SharedBufferTest, aligned_buffer_interface) {
     // Access through AlignedBuffer interface
     ov::AlignedBuffer* aligned = buffer.get();
     EXPECT_EQ(aligned->size(), test_data_size);
-    EXPECT_EQ(aligned->get_ptr(), test_data);
+    EXPECT_EQ(aligned->data_as<char>(), test_data);
 }
 
 // ==================== SharedBuffer with explicit descriptor Tests ====================
@@ -399,7 +399,7 @@ TEST_F(SharedBufferTest, aligned_buffer_derived_auto_inherits_descriptor) {
     // Create SharedBuffer<shared_ptr<AlignedBuffer>> using 2-arg data/size constructor
     // which should auto-inherit descriptor from the shared object
     auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        static_cast<char*>(parent->get_ptr()) + 5,
+        parent->data_as<char>() + 5,
         20,
         std::static_pointer_cast<ov::AlignedBuffer>(parent));
 
@@ -450,7 +450,7 @@ TEST_F(SharedBufferTest, mmap_nested_buffer) {
                                                                                         mapped_memory->size() - offset,
                                                                                         mapped_memory);
     auto nested_buffer =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->get_ptr<char>() + offset,
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data_as<char>() + offset,
                                                                                buffer->size() - offset,
                                                                                buffer);
 
@@ -473,7 +473,7 @@ TEST_F(SharedBufferTest, specialization_overload_resolution) {
         auto src_buffer = std::make_shared<ov::AlignedBuffer>(sizeof(float) * 4000);
         {
             auto sh_buff = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-                src_buffer->get_ptr<char>(),
+                src_buffer->data_as<char>(),
                 src_buffer->size(),
                 src_buffer,
                 ov::create_base_descriptor(10, 5, src_buffer));
@@ -487,7 +487,7 @@ TEST_F(SharedBufferTest, specialization_overload_resolution) {
         }
         {
             auto sh_buff =
-                std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(src_buffer->get_ptr<char>(),
+                std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(src_buffer->data_as<char>(),
                                                                                        src_buffer->size(),
                                                                                        src_buffer);
 
@@ -592,7 +592,7 @@ TEST_F(SharedBufferTest, aligned_shared_buffer_propagates_to_mmap) {
                                                                                         mock);
 
     auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        parent->get_ptr<char>() + child_offset,
+        parent->data_as<char>() + child_offset,
         child_size,
         std::static_pointer_cast<ov::AlignedBuffer>(parent));
 
@@ -623,7 +623,7 @@ TEST_F(SharedBufferTest, aligned_shared_buffer_propagates_prefetch_async_to_mmap
                                                                                         mmap_size - parent_offset,
                                                                                         mock);
     auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        parent->get_ptr<char>() + child_offset,
+        parent->data_as<char>() + child_offset,
         child_size,
         std::static_pointer_cast<ov::AlignedBuffer>(parent));
 
@@ -863,7 +863,7 @@ static std::vector<std::shared_ptr<ov::Node>> make_mapped_constants(const std::s
     std::vector<std::shared_ptr<ov::Node>> ops;
     for (size_t i = 0; i < count; ++i) {
         auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-            mapped->get_ptr<char>() + i * size,
+            mapped->data_as<char>() + i * size,
             size,
             std::static_pointer_cast<ov::AlignedBuffer>(mapped));
         ops.push_back(std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{size}, buffer));
