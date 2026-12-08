@@ -71,6 +71,18 @@ OPENVINO_TEST(onnx_tensor_names, simple_model) {
                                                              {"final_output"}));
 }
 
+OPENVINO_TEST(onnx_tensor_names, dropout_on_graph_input_keeps_input_name) {
+    for (const std::string model_name : {"dropout7_no_return_mask.onnx", "dropout12_no_training_return_mask.onnx"}) {
+        SCOPED_TRACE(model_name);
+        const auto model = convert_model(model_name);
+
+        ASSERT_EQ(model->get_parameters().size(), 1);
+        EXPECT_EQ(model->input(0).get_names(), std::unordered_set<std::string>({"x"}));
+        EXPECT_EQ(model->get_parameters()[0]->get_friendly_name(), "x");
+        EXPECT_EQ(model->output(0).get_names(), std::unordered_set<std::string>({"y"}));
+    }
+}
+
 OPENVINO_TEST(onnx_tensor_names, node_multiple_outputs) {
     const auto model = convert_model("top_k.onnx");
 
