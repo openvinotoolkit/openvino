@@ -399,7 +399,7 @@ protected:
             const auto weights = op::v0::Constant::create(element::i8, Shape{p.oc, 3, 3, 3}, wData);
             const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
             std::shared_ptr<Node> scales;
-            if (p.spatialBias || p.fqTail) {
+            if (p.spatialBias || (p.fqTail && !p.pdpdBias)) {
                 std::vector<float> channelScales(p.oc);
                 for (size_t c = 0; c < p.oc; ++c) {
                     channelScales[c] = 0.02F * static_cast<float>(c + 1);
@@ -424,6 +424,12 @@ protected:
                 biasValues[row] = static_cast<float>(row + 1);
             }
             biasValue = op::v0::Constant::create(element::f32, Shape{batches, 1, height, 1}, biasValues);
+        } else if (p.pdpdBias && p.fqTail) {
+            std::vector<float> biasValues(p.oc);
+            for (size_t c = 0; c < p.oc; ++c) {
+                biasValues[c] = 0.5F + 0.25F * static_cast<float>(c);
+            }
+            biasValue = op::v0::Constant::create(element::f32, Shape{p.oc}, biasValues);
         } else if (p.pdpdBias || p.fqTail) {
             std::vector<float> biasValues(p.oc);
             for (size_t c = 0; c < p.oc; ++c) {
@@ -433,7 +439,7 @@ protected:
         } else {
             biasValue = sdotScalar(-0.2F);
         }
-        const auto broadcast = p.pdpdBias ? op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, 0)
+        const auto broadcast = p.pdpdBias ? op::AutoBroadcastSpec(op::AutoBroadcastType::PDPD, p.fqTail ? 1 : 0)
                                           : op::AutoBroadcastSpec(op::AutoBroadcastType::NUMPY);
         const auto add = p.biasFirst ? std::make_shared<op::v1::Add>(biasValue, conv, broadcast)
                                      : std::make_shared<op::v1::Add>(conv, biasValue, broadcast);
@@ -492,8 +498,10 @@ const std::vector<SdotU8Oc16PreluParams> sdotU8Oc16PreluCases{
     {16U, 0.F, true, false, true, false, false, false, false},   // spatial bias Add(bias, conv) -> rejected
     {16U, 0.F, false, false, false, false, false, true, false},  // Conv->Add(conv, bias)->FQ -> compiles & matches ref
     {16U, 0.F, true, false, false, false, false, true, false},   // Conv->Add(bias, conv)->FQ -> compiles & matches ref
-    {16U, 0.F, false, false, true, false, false, true, false},   // Conv->Add(conv, spatial)->FQ -> rejected
-    {16U, 0.F, true, false, true, false, false, true, false},    // Conv->Add(spatial, conv)->FQ -> rejected
+    {16U, 0.F, false, true, false, false, false, true, false},  // Conv->Add(PDPD axis=1, [16])->FQ -> preserves channel
+                                                                // axis
+    {16U, 0.F, false, false, true, false, false, true, false},  // Conv->Add(conv, spatial)->FQ -> rejected
+    {16U, 0.F, true, false, true, false, false, true, false},   // Conv->Add(spatial, conv)->FQ -> rejected
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,
