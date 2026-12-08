@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+
 #include "broadcast_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "gather_inst.h"
@@ -38,12 +40,10 @@ void mark_runtime_skippable_nodes::run(program& p) {
             if (node.is_input() || node.is_output()) {
                 return false;
             }
-            for (const auto& u : node.get_users()) {
-                if (!u->is_type<shape_of>()) {
-                    return false;
-                }
-            }
-            return true;
+            const auto& users = node.get_users();
+            return std::all_of(users.begin(), users.end(), [](const auto& u) {
+                return u->template is_type<shape_of>();
+            });
         };
 
         if (all_users_are_shape_of(*node) &&
@@ -119,6 +119,10 @@ void mark_runtime_skippable_nodes::run(program& p) {
             auto prim = impl_params->typed_desc<strided_slice>();
             auto begin = prim->begin;
             auto strides = prim->strides;
+            // Runtime strides may reverse the input without changing its shape.
+            if (strides.empty()) {
+                return;
+            }
             auto begin_mask = prim->begin_mask;
             if (prim->end_mask.empty() || !prim->new_axis_mask.empty() || !prim->shrink_axis_mask.empty() || !prim->ellipsis_mask.empty() ||
                 (!all_zeroes(begin) && !all_ones(begin_mask)) || !all_ones(strides)) {

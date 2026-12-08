@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "openvino/pass/pattern/multi_matcher.hpp"
@@ -21,7 +22,9 @@ namespace ov ::npuw ::patterns ::pre_compute {
 
 class RopePatternDesc {
 protected:
-    ov::pass::MultiMatcher::Callback init_cb;
+    std::function<void(const ov::pass::pattern::PatternValueMap& map_sin,
+                       const ov::pass::pattern::PatternValueMap& map_cos)>
+        bind_match;
 
 public:
     std::shared_ptr<ov::Node> matched_inv_freq;
@@ -30,13 +33,38 @@ public:
     std::shared_ptr<ov::Node> matched_cos;
     std::shared_ptr<ov::Node> matched_concat;
     bool duplicate_freqs = false;
+    // bind_match can set this to false to veto a structurally-matched but semantically
+    // invalid subgraph (e.g. a non-duplicating Concat) - MultiMatcher::Callback
+    // returns void, so this is the only way to stop transform_cb from running.
+    bool accept_match = true;
 
     std::function<void()> transform_cb;
 
-    ov::pass::MultiMatcher::Callback make_matcher_callback() {
-        return [this](const auto& matches) {
-            init_cb(matches);
-            transform_cb();
+    // Support models with multiple independent RoPE blocks (e.g. hybrid/sliding window
+    // attention): binds and transforms every match found for (output_sin, output_cos).
+    ov::pass::MultiMatcher::Callback make_matcher_callback(const std::shared_ptr<ov::Node>& output_sin,
+                                                           const std::shared_ptr<ov::Node>& output_cos) {
+        return [this, output_sin, output_cos](const auto& matches) {
+            const auto& sin_matches = matches.at(output_sin);
+            const auto& cos_matches = matches.at(output_cos);
+
+            std::unordered_map<ov::Node*, const ov::pass::pattern::PatternValueMap*> cos_by_shared_input;
+            for (const auto& cos_match : cos_matches) {
+                cos_by_shared_input[cos_match.at(output_cos).get_node()->input_value(0).get_node()] = &cos_match;
+            }
+
+            for (const auto& sin_match : sin_matches) {
+                auto* shared_input = sin_match.at(output_sin).get_node()->input_value(0).get_node();
+                auto it = cos_by_shared_input.find(shared_input);
+                if (it == cos_by_shared_input.end()) {
+                    continue;  // no matching Cos for this Sin - leave it untouched
+                }
+                accept_match = true;
+                bind_match(sin_match, *it->second);
+                if (accept_match) {
+                    transform_cb();
+                }
+            }
         };
     }
 };
@@ -66,6 +94,11 @@ public:
 
 class RopePatternLLama2 : public RopePatternDesc {
     ov::pass::MultiMatcher matcher;
+
+    // Rejects matches that structurally fit the pattern but whose optional nodes (`broadcast`,
+    // `concat_2`) carry a shape/semantics the rest of the pass can't handle correctly - see
+    // RopePatternLLama2() for the specific cases. `sin_input` is matched_sin's direct input.
+    bool is_valid_match(const std::shared_ptr<ov::Node>& sin_input) const;
 
 public:
     using RopePatternDesc::transform_cb;
@@ -150,6 +183,13 @@ struct LongRopeCosSin {
     // (Re)builds the two tensors from max_len/rotary_ndims/has_long and the inverse-
     // frequency arrays. Used both at compile time and on blob import.
     void rebuild_tables();
+
+    // True iff rotary_ndims == 2 * factor_size, without letting an oversized factor_size
+    // wrap size_t during the multiplication - a forged blob could otherwise spoof a match
+    // for a factor vector no real allocation could ever hold. Exposed (rather than kept
+    // file-local in the .cpp) so this arithmetic can be unit-tested with plain integers,
+    // since a std::vector this large cannot actually be constructed.
+    static bool rotary_ndims_matches_factor_size(size_t rotary_ndims, size_t factor_size);
 
     // Dense, non-owning views over the first lut_len rows of the requested mode.
     // The backing tensors must outlive them. Non-const because NPUW's input binding
