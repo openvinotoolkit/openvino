@@ -110,11 +110,10 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     // right-padded, otherwise the S new rows are the last ones: past_rows = total_rows - S.
     const auto q_shape = register_new_node<v3::ShapeOf>(query);
     const auto seq_len = register_new_node<v8::Gather>(q_shape, one, zero);
-    const auto total = register_new_node(ov::op::util::make_try_fold<v1::Reshape>(
-        register_new_node(
-            ov::op::util::make_try_fold<v0::Convert>(input(MLAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64)),
+    const auto total = register_new_node<v1::Reshape>(
+        register_new_node<v0::Convert>(input(MLAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
         one,
-        false));
+        false);
     const auto total_rows =
         register_new_node<v1::Add>(register_new_node<v0::Convert>(input(MLAInputs::SEQLENS_K), ov::element::i64), one);
     const auto past_rows = register_new_node<v1::Select>(register_new_node<v1::Equal>(seq_len, total),
