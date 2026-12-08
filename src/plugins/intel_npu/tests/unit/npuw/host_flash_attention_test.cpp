@@ -2260,6 +2260,7 @@ TEST_F(HFAHostMaskBindingTest, BindingMultiChunkPrefillMatchesOff) {
     compare(2 * chunk_size + 3);
 }
 
+#ifdef NPU_PLUGIN_DEVELOPER_BUILD
 TEST_F(HFAHostMaskBindingTest, BindingWithDumpIOMatchesOff) {
     struct DumpDirectory {
         DumpDirectory() : original(std::filesystem::current_path()) {
@@ -2342,6 +2343,7 @@ TEST_F(HFAHostMaskBindingTest, BindingWithDumpIOMatchesOff) {
     }
     EXPECT_TRUE(checked_mask);
 }
+#endif  // NPU_PLUGIN_DEVELOPER_BUILD
 
 TEST_F(HFAHostMaskBindingTest, OptionOffIgnoresUnrelatedHostMaskAlias) {
     const auto row = m_source_model->input("attention_mask");
