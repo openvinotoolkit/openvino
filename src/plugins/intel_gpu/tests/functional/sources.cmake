@@ -4,10 +4,12 @@
 
 set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/behavior/compatibility_string.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/behavior/constants_from_ir_file.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/infer_request.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/inference_precision.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/memory_dyn_batch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/model_cache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/behavior/moe_offload.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/properties.cpp
     ${CMAKE_CURRENT_LIST_DIR}/behavior/weight_context.cpp
     ${CMAKE_CURRENT_LIST_DIR}/concurrency/gpu_concurrency_tests.cpp
@@ -27,6 +29,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/helpers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/l0_remote_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/ocl_remote_tensor_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/runtime_weights_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/va_remote_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/ze_remote_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/exec_graph_info.cpp
@@ -320,18 +323,22 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/gather_elements_padding_input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/gather_indices_input.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/group_convolution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/log_softmax_underflow.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/prelu_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/selective_ssm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/sign_nan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/batch_replicated_branches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/condition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/convolution_backprop_data_runtime_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/convolution_in_place_crop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/convolution_sum_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/activations_scaling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/broadcast_eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/concat_in_place_dynamic_batch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/convert_bf16_fp32_fp16.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/convolution_runtime_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/dynamic_batch_convolution_byxf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/dynamic_fc_horizontal_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/dynamic_model_static_split_layer.cpp
@@ -345,6 +352,8 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/dynamic_unfusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/eltwise_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/eltwise_merge.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/gqa_quantized_kv_cache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/gqa_sliding_window.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/hybrid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/kv_cache_sdpa.cpp
@@ -353,6 +362,10 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/qdq_stripping.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/read_value_assign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/rms_norm_decomposition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/runtime_weights_update.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/sdpa_3d_batch_mask.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/sdpa_batch_broadcast.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/sdpa_neg_inf_mask.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/split_reshape_eltwise.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/swiglu_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/transpose_matmul_fusion.cpp
@@ -363,6 +376,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/prevent_f32_dequantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/random_uniform_infer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/rms_dynamic_quantize_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/runtime_weights_update.hpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/sdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/serialize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/shared_constant.cpp

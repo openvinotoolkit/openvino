@@ -36,7 +36,25 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
         return weights.count(name) > 0;
     };
     arch = p.architecture;
+    if (arch == "dflash") {
+        for (const auto& [name, tensor] : weights) {
+            const bool auxiliary = name.rfind("markov_", 0) == 0 || name.rfind("conf_proj.", 0) == 0 ||
+                                   name.rfind("selector_", 0) == 0 || name.rfind("lilicorr.", 0) == 0 ||
+                                   name.find(".attn_conv_") != std::string::npos ||
+                                   name.find(".ffn_conv_") != std::string::npos;
+            OPENVINO_ASSERT(!auxiliary,
+                            "[GGUF] unsupported DFlash auxiliary tensor '",
+                            name,
+                            "'; only the base DFlash architecture is supported");
+        }
+    }
     model_contract = p.model_contract;
+    parallel_ffn = p.parallel_ffn;
+    deepstack_layers = p.deepstack_layers;
+    draft_norm_before_fc = p.draft.norm_before_fc;
+    draft_norm_before_residual = p.draft.norm_before_residual;
+    draft_target_layers = p.draft.target_layers;
+    draft_mask_token_id = p.draft.mask_token_id;
     n_layer = p.dimensions.layers;
     n_embd = p.dimensions.embedding;
     const int query_heads = p.dimensions.query_heads;
@@ -53,11 +71,16 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
                     n_layer_nextn);
     const int stored_layers = n_layer;
     n_layer -= n_layer_nextn;
+    OPENVINO_ASSERT(deepstack_layers >= 0 && deepstack_layers < n_layer,
+                    "[GGUF] DeepStack layers must fit the decoder stack");
+    OPENVINO_ASSERT(n_embd_per_layer >= 0 && shared_kv_layers >= 0 && shared_kv_layers < n_layer,
+                    "[GGUF] invalid per-layer embedding or shared KV dimensions");
     const auto valid_layer_count = [&](size_t count) {
         return count == 0 || count == static_cast<size_t>(n_layer) || count == static_cast<size_t>(stored_layers);
     };
     OPENVINO_ASSERT(valid_layer_count(p.layers.size()) && valid_layer_count(kv_heads_per_layer.size()) &&
                         valid_layer_count(p.attention.sliding_layers.size()) &&
+                        valid_layer_count(p.attention.rope_layers.size()) &&
                         valid_layer_count(p.hybrid.recurrent_layers.size()),
                     "[GGUF] per-layer settings must describe every decoder layer");
     rms_eps = p.normalization.epsilon;
@@ -71,6 +94,30 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     OPENVINO_ASSERT(!embedding_model || (pooling_type >= 0 && pooling_type <= 3),
                     "[GGUF] unsupported embedding pooling type: ",
                     pooling_type);
+    classifier_head = p.classifier_head && !embedding_model && has("cls.output.weight");
+    if (classifier_head) {
+        // Only the sequence-classification form is supported: labelled class scores read at the last token.
+        OPENVINO_ASSERT(pooling_type == 3 && !p.classifier_labels.empty(),
+                        "[GGUF] cls.output requires LAST pooling and classifier.output_labels; "
+                        "embedding projections are not supported");
+        const auto& shape = weights.at("cls.output.weight").shape;
+        OPENVINO_ASSERT(shape.size() == 2 && shape[1] == static_cast<size_t>(n_embd) && shape[0] > 0,
+                        "[GGUF] cls.output.weight must be [outputs, embedding_length]");
+        classifier_outputs = static_cast<int>(shape[0]);
+        OPENVINO_ASSERT(p.classifier_outputs == 0 || p.classifier_outputs == classifier_outputs,
+                        "[GGUF] embedding_length_out ",
+                        p.classifier_outputs,
+                        " does not match the ",
+                        classifier_outputs,
+                        " cls.output rows");
+        OPENVINO_ASSERT(p.classifier_labels.size() == shape[0],
+                        "[GGUF] classifier.output_labels must name every cls.output row");
+        if (has("cls.output.bias")) {
+            const auto& bias = weights.at("cls.output.bias").shape;
+            OPENVINO_ASSERT(bias.size() == 1 && bias[0] == shape[0], "[GGUF] cls.output.bias must be [outputs]");
+        }
+        classifier_labels = p.classifier_labels;
+    }
     qk_norm_after_rope = p.normalization.qk_after_rope;
     post_norm_only = p.normalization.post_only;
     has_v_norm = p.normalization.value_norm;
@@ -95,9 +142,11 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     expert_groups = std::max(1, p.experts.groups);
     expert_groups_used = std::max(1, p.experts.groups_used);
     moe_sigmoid_gating = p.experts.routing == ExpertRouting::Sigmoid;
+    moe_rescale_down_input = p.experts.rescale_down_input;
     expert_weights_scale = p.experts.weights_scale;
     expert_weights_norm = p.experts.normalize_weights;
     embedding_scale = p.scales.embedding;
+    attention_value_scale = p.scales.attention_value;
     residual_scale = p.scales.residual;
     logit_scale = p.scales.logits;
     embedding_scale_tokens_only = p.scales.token_embeddings_only;
@@ -106,6 +155,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     attn_soft_cap = p.scales.attention_soft_cap;
     final_logit_soft_cap = p.scales.logits_soft_cap;
     for (const auto value : {embedding_scale,
+                             attention_value_scale,
                              residual_scale,
                              logit_scale,
                              attention_scale,
@@ -134,7 +184,8 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     if (rope_config.ext_factor != 0.0f && yarn_log_mul != 0.0f && rope_config.freq_scale < 1.0f) {
         const float magnitude = 1.0f + 0.1f * yarn_log_mul * std::log(1.0f / rope_config.freq_scale);
         rope_config.attn_factor /= magnitude;
-        rope_config_swa.attn_factor /= magnitude;
+        if (rope_config_swa.ext_factor != 0.0f)
+            rope_config_swa.attn_factor /= magnitude;
     }
     rope_op_case = p.attention.rope_mode == RopeMode::Interleaved ? ROPE_OP_CASE_IMROPE
                    : p.attention.rope_mode == RopeMode::Neox      ? ROPE_OP_CASE_NEOX
@@ -149,7 +200,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     has_sinks = p.attention.sinks.value_or(has("blk.0.attn_sinks.weight"));
     has_swa = has_swa || has_sinks;
     const bool periodic_swa = has_swa;
-    const int probe = (std::max(0, dense_lead) / moe_layer_step + 1) * moe_layer_step - 1;
+    const int64_t probe = (int64_t(std::max(0, dense_lead)) / moe_layer_step + 1) * moe_layer_step - 1;
     const auto expert_prefix = "blk." + std::to_string(probe) + ".";
     const bool is_moe = p.experts.enabled.value_or(has(expert_prefix + "ffn_gate_exps.weight") ||
                                                    has(expert_prefix + "ffn_gate_up_exps.weight"));
@@ -187,6 +238,12 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
                          : attention_scale != 0.0f ? attention_scale
                                                    : 1.0f / std::sqrt(static_cast<float>(layer.head_size));
         layer.rope = o && o->rope ? *o->rope : layer.swa ? rope_config_swa : rope_config;
+        layer.rope_enabled =
+            o && o->rope_enabled ? *o->rope_enabled
+            : rope_on_swa_only || rope_skip_period > 0
+                ? (!rope_on_swa_only || layer.swa) && (rope_skip_period == 0 || (il + 1) % rope_skip_period != 0)
+            : !p.attention.rope_layers.empty() ? p.attention.rope_layers.at(il) != 0
+                                               : true;
         layer.moe = o && o->experts ? *o->experts : is_moe && il >= dense_lead && (il + 1) % moe_layer_step == 0;
         layer.recurrent = o && o->recurrent                    ? *o->recurrent
                           : !gated_delta_net                   ? false
@@ -248,8 +305,11 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     use_per_op_rope = use_per_op_rope || rope_op_case == ROPE_OP_CASE_IMROPE || rope_config.per_op;
 }
 
-void DecoderConfig::configure_graph(GraphEmitter& emitter, const GgufMetadata& metadata) const {
-    emitter.configure_hadamard(decoder_weight_transform_metadata(metadata, ssm_dt_rank, ssm_group_count));
+void DecoderConfig::configure_graph(GraphEmitter& emitter,
+                                    const GgufMetadata& metadata,
+                                    bool allow_inverse_only_hadamard) const {
+    emitter.configure_hadamard(decoder_weight_transform_metadata(metadata, ssm_dt_rank, ssm_group_count),
+                               allow_inverse_only_hadamard);
     auto& graph = *emitter.graph();
     graph.has_rope = true;
     graph.rope_config = rope_config;

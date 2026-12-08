@@ -9,6 +9,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ctc_loss.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net_ref.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/gated_residual/gated_residual.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/gated_residual/gated_residual.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul/gather_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul/gather_matmul_gen_micro.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul/gather_matmul_gen_micro.hpp
@@ -36,16 +38,17 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/moe/lru_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/lru_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_base.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_gen_micro.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_gen_micro.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_dyn_quan.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemm.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_gemv.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_int3_weights.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_swiglu_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_3gemm_swiglu_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_gather.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_gemm_base.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/moe/moe_gemm_gen_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_mask_gen.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_mask_gen.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/moe_otd_runtime.cpp
@@ -89,10 +92,14 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/paged_attention_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_base.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_micro.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_micro.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl_decode.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_ocl_decode.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_gen_opt.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ocl_hpg.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ocl_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_opt.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/sdpa/sdpa_ref.cpp
@@ -136,15 +143,22 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gr_common.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gr_read.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gr_read_dpas.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gr_read_pipeline.cl
+    ${CMAKE_CURRENT_LIST_DIR}/gr_write.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_horizontal_fused.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_dyn_quan.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_int3.cl
+    ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_int3_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_int3_gemm.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_swiglu_fuse.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_swiglu_mlp.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_gate_activation.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_gather_ref.cl
-    ${CMAKE_CURRENT_LIST_DIR}/moe_gemm.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_mask_gen.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_router_fused.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_scatter_reduction_opt.cl
@@ -155,6 +169,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_cache_reorder_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_cache_rotate_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_cache_update_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/pa_small_q_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_attention_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d_ref.cl
@@ -175,7 +190,14 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_copy.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update_ref.cl
-    ${CMAKE_CURRENT_LIST_DIR}/sdpa_micro.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_config.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_hpg_decode.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_hpg_pa_prefill.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_mask.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_qk_load.cl
+    ${CMAKE_CURRENT_LIST_DIR}/sdpa_ocl_v_load.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/sdpa_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/segment_max_opt.cl

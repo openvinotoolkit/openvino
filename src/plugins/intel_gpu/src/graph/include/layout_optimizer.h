@@ -27,9 +27,12 @@ class primitive_inst;
 struct reorder_cache_key {
     primitive_id data_source;
     layout expected_layout;
+    // Weights reorder that rotates the weights by 180 degrees (WeightsReorderParams::should_be_transposed()). It must
+    // not be shared with a consumer of the same weights that needs them as they are.
+    bool transposed = false;
 
     friend bool operator==(const reorder_cache_key& lhs, const reorder_cache_key& rhs) {
-        bool ret = lhs.data_source == rhs.data_source && lhs.expected_layout == rhs.expected_layout;
+        bool ret = lhs.data_source == rhs.data_source && lhs.expected_layout == rhs.expected_layout && lhs.transposed == rhs.transposed;
 
         if (ret && lhs.expected_layout.format == cldnn::format::custom) {
             ret &= (lhs.expected_layout.format.traits().block_sizes == rhs.expected_layout.format.traits().block_sizes);
@@ -47,6 +50,9 @@ struct reorder_cache_key {
         }
         if (lhs.expected_layout != rhs.expected_layout) {
             return (lhs.expected_layout < rhs.expected_layout);
+        }
+        if (lhs.transposed != rhs.transposed) {
+            return rhs.transposed;
         }
         return lhs.expected_layout.format.traits().block_sizes < rhs.expected_layout.format.traits().block_sizes;
     }
@@ -249,7 +255,6 @@ public:
     bool contains_onednn_impls_optimization_attribute(const program_node* /*node*/);
     bool is_empty_onednn_impls_optimization_attribute() const;
     void clear_onednn_impls_optimization_attribute();
-    std::map<primitive_type_id, bool> get_all_onednn_impls_optimization_attribute() const;
 
     void set_implementation_forcing(const ov::intel_gpu::ImplForcingMap& map);
     const std::map<primitive_id, std::pair<format::type, impl_types>>& get_implementation_forcing() const;
