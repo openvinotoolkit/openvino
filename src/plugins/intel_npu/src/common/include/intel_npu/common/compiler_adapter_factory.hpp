@@ -55,12 +55,16 @@ public:
      *        (never PREFER_PLUGIN).
      * @param platform The compilation target platform. Empty means no explicit target, which is treated as online
      *        compilation on the backend device.
+     * @param offlineCompilation True for an ov::compilation_target: the compilation is offline even when `platform`
+     *        names the attached device, so neither the device descriptor nor the driver takes part in it, and only
+     *        the compiler-in-plugin can serve it.
      * @return The compiler adapter. Never null.
      * @throws ov::Exception if the requested compiler cannot be created, if the driver compiler is selected without a
-     *         device matching `platform`, or if `compilerType` is invalid.
+     *         device matching `platform` or for an offline compilation, or if `compilerType` is invalid.
      */
     std::unique_ptr<ICompilerAdapter> getCompiler(ov::intel_npu::CompilerType& compilerType,
-                                                  std::string_view platform) const;
+                                                  std::string_view platform,
+                                                  bool offlineCompilation = false) const;
 
     /** @brief Returns the shared compiler option cache, or null if caching is disabled. */
     std::shared_ptr<OptionSupportCache> getOptionSupportCache() const {
@@ -94,7 +98,8 @@ private:
     ov::intel_npu::CompilerType determineAppropriateCompilerTypeBasedOnPlatform(std::string_view platform) const;
 
     ov::intel_npu::CompilerType resolvePreferPluginCompiler(const std::shared_ptr<intel_npu::IDevice>& device,
-                                                            std::string_view platform) const;
+                                                            std::string_view platform,
+                                                            bool isCompilationTarget) const;
 
     ov::SoPtr<IEngineBackend> _engineBackend;
     VCLFunctionTableProvider _vclFunctionsProvider;
