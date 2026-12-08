@@ -423,8 +423,13 @@ void primitive_inst::update_shape() {
         return;
     }
 
-    // Do not update shapes in shape_of subraph if shape_of's input shape is not changed
+    bool output_layouts_are_static = _impl_params->get_output_layout().is_static();
+    // Reuse resolved shape_of subgraph layouts only if the roots have not changed.
     if (get_node().is_in_shape_of_subgraph()) {
+        const auto& output_layouts = _impl_params->output_layouts;
+        output_layouts_are_static = std::all_of(output_layouts.begin(), output_layouts.end(), [](const layout& output_layout) {
+            return output_layout.is_static();
+        });
         bool subgraph_input_changed = false;
         for (size_t i = 0; i < _dependant_shape_of_insts.size(); i++) {
             if (_dependant_shape_of_insts[i]->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
@@ -433,14 +438,16 @@ void primitive_inst::update_shape() {
             }
         }
 
-        if (!subgraph_input_changed) {
+        if (!subgraph_input_changed && output_layouts_are_static) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": skip shape_update, because it is in shape_of_subgraph and input shape is not changed\n";
             unset_flag(ExecutionFlags::SHAPE_CHANGED);
             return;
         }
 
         // If the input shape of root ShapeOf node has changed, update node's parameters as well.
-        set_flag(ExecutionFlags::SHAPE_CHANGED, subgraph_input_changed);
+        if (subgraph_input_changed) {
+            set_flag(ExecutionFlags::SHAPE_CHANGED);
+        }
     }
 
     // Even though the predecessors' shapes are not changed, the output shape might be updated by the mem_dep
@@ -470,7 +477,7 @@ void primitive_inst::update_shape() {
     }
 
     if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
-        !input_shape_changed && _impl_params->get_output_layout().is_static()) {
+        !input_shape_changed && output_layouts_are_static) {
         if (get_node().is_type<assign>()) {
             // A reset restores the initial layout of the variable even when the assigned shape does not change.
             get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
