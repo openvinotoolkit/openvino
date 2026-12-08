@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -359,13 +360,21 @@ TEST(PAVariantModel, ConvertsBF16WeightsOnce) {
     }
 }
 
+// How a request is fed beyond what the CB pipeline does.
+struct Feed {
+    bool strided_ids = false;   // input_ids with a gap after every id
+    bool bound_logits = false;  // the logits go into a tensor the caller set
+    int32_t blocks_short = 0;   // the block tables are that many blocks short
+};
+
 // Runs a prefill of `prompt` tokens and one decode step for a batch of
 // `sequences`, and returns the logits of each, as the CB pipeline would drive
 // the model. With `embeds_width`, the tokens go in as embeddings of that width.
 std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
                                                    std::size_t prompt,
                                                    std::size_t sequences,
-                                                   std::size_t embeds_width = 0) {
+                                                   std::size_t embeds_width = 0,
+                                                   const Feed& feed = {}) {
     constexpr std::size_t kBlockSize = 32;
     constexpr std::size_t kBlocks = 8;
     auto request = compiled.create_infer_request();
@@ -390,9 +399,10 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
         return t;
     };
     std::vector<std::vector<float>> logits;
+    std::vector<int64_t> spaced_ids(2 * prompt * sequences);
     std::size_t past = 0;
     for (const std::size_t tokens : {prompt, std::size_t{1}}) {
-        const auto blocks = static_cast<int32_t>((past + tokens + kBlockSize - 1) / kBlockSize);
+        const auto blocks = static_cast<int32_t>((past + tokens + kBlockSize - 1) / kBlockSize) - feed.blocks_short;
         std::vector<int64_t> ids, positions, sampled;
         std::vector<int32_t> subsequence_begins = {0}, table, table_begins = {0};
         for (std::size_t s = 0; s < sequences; ++s) {
@@ -416,6 +426,12 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
                 }
             }
             request.set_tensor("inputs_embeds", embeds);
+        } else if (feed.strided_ids) {
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                spaced_ids[2 * i] = ids[i];
+            }
+            request.set_tensor("input_ids",
+                               ov::Tensor(ov::element::i64, {ids.size()}, spaced_ids.data(), {2 * sizeof(int64_t)}));
         } else {
             request.set_tensor("input_ids", i64(ids));
         }
@@ -428,8 +444,15 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
         *max_context_len.data<int32_t>() = static_cast<int32_t>(past + tokens);
         request.set_tensor("max_context_len", max_context_len);
         request.set_tensor("sampled_tokens_indices", i64(sampled));
+        ov::Tensor bound;
+        if (feed.bound_logits) {
+            const auto vocab = static_cast<std::size_t>(compiled.output("logits").get_partial_shape()[2].get_length());
+            bound = ov::Tensor(ov::element::f32, {sampled.size(), 1, vocab});
+            std::fill_n(bound.data<float>(), bound.get_size(), std::numeric_limits<float>::quiet_NaN());
+            request.set_tensor("logits", bound);
+        }
         request.infer();
-        const auto out = request.get_tensor("logits");
+        const auto out = feed.bound_logits ? bound : request.get_tensor("logits");
         logits.emplace_back(out.data<float>(), out.data<float>() + out.get_size());
         past += tokens;
     }
@@ -523,6 +546,66 @@ TEST(PACompiledModelEndToEnd, VariantsTakeEmbeddingsAndMatchTheDynamicModel) {
             EXPECT_NEAR(expected[step][i], actual[step][i], 1e-3f * scale) << "step " << step << " at " << i;
         }
     }
+}
+
+// The variants on CPU, as the tests below compile them.
+ov::CompiledModel compile_front_end(ov::Core& core, const std::shared_ptr<ov::Model>& model) {
+    return core.compile_model(model->clone(),
+                              "NPU",
+                              {{ov::hint::inference_precision.name(), ov::element::f32},
+                               {"NPU_USE_NPUW", "YES"},
+                               {"NPUW_PA", "YES"},
+                               {"NPUW_DEVICES", "CPU"},
+                               {"NPUW_F16IC", "NO"}});
+}
+
+void expect_close(const std::vector<std::vector<float>>& expected, const std::vector<std::vector<float>>& actual) {
+    ASSERT_EQ(expected.size(), actual.size());
+    for (std::size_t step = 0; step < expected.size(); ++step) {
+        ASSERT_EQ(expected[step].size(), actual[step].size());
+        float scale = 1.f;
+        for (const auto v : expected[step]) {
+            scale = std::max(scale, std::fabs(v));
+        }
+        for (std::size_t i = 0; i < expected[step].size(); ++i) {
+            EXPECT_NEAR(expected[step][i], actual[step][i], 1e-3f * scale) << "step " << step << " at " << i;
+        }
+    }
+}
+
+// The caller's ids may have gaps between them. The variants read the ids.
+TEST(PACompiledModelEndToEnd, VariantsReadStridedIds) {
+    const auto model = make_pipeline_pa_model();
+    ov::Core core;
+    auto reference =
+        core.compile_model(model->clone(), "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}});
+    auto front_end = compile_front_end(core, model);
+    Feed feed;
+    feed.strided_ids = true;
+    expect_close(prefill_and_decode(reference, 130, 13), prefill_and_decode(front_end, 130, 13, 0, feed));
+}
+
+// The logits go into the caller's tensor when it set one, as the dynamic model's would.
+TEST(PACompiledModelEndToEnd, VariantsWriteTheLogitsIntoTheCallersTensor) {
+    const auto model = make_pipeline_pa_model();
+    ov::Core core;
+    auto reference =
+        core.compile_model(model->clone(), "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}});
+    auto front_end = compile_front_end(core, model);
+    Feed feed;
+    feed.bound_logits = true;
+    expect_close(prefill_and_decode(reference, 130, 13), prefill_and_decode(front_end, 130, 13, 0, feed));
+}
+
+// A block table that does not cover its context is rejected before it reaches
+// the PA device, by the device's block size.
+TEST(PACompiledModelEndToEnd, RejectsABlockTableShortOfTheContext) {
+    const auto model = make_pipeline_pa_model();
+    ov::Core core;
+    auto front_end = compile_front_end(core, model);
+    Feed feed;
+    feed.blocks_short = 1;
+    EXPECT_THROW(prefill_and_decode(front_end, 130, 1, 0, feed), ov::Exception);
 }
 
 // Sets an environment variable for one test and restores the previous value.

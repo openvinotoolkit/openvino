@@ -71,6 +71,9 @@ private:
     // Keyed by chunk size.
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> m_semi_static_models;
     ov::SoPtr<ov::ICompiledModel> m_lm_head;
+
+    // The PA device's, 0 when it is not known.
+    std::size_t m_block_size = 0u;
 };
 
 // Validates each dispatch, then splits every subsequence, and every decode
@@ -83,7 +86,8 @@ public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                    ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                    const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
-                   const ov::SoPtr<ov::ICompiledModel>& lm_head);
+                   const ov::SoPtr<ov::ICompiledModel>& lm_head,
+                   std::size_t block_size);
 
     void infer() override;
 
@@ -111,13 +115,17 @@ private:
 
     std::unordered_map<std::string, ov::Output<const ov::Node>> m_inputs_by_name;
 
-    // Largest first. The caller's tensors stay in m_inner_request.
-    std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
+    // The caller's tensors stay in m_inner_request.
+    std::map<std::size_t, ChunkRequest> m_chunk_requests;
+    std::vector<std::size_t> m_chunk_sizes;
+    std::size_t m_block_size = 0u;
     ov::SoPtr<ov::IAsyncInferRequest> m_lm_head_request;
 
-    // The chunked path's sampled rows and their logits, served by get_tensor().
+    // The chunked path's sampled rows and their logits, served by get_tensor():
+    // the caller's logits tensor when it set one.
     ov::SoPtr<ov::ITensor> m_sampled_hidden;
     ov::SoPtr<ov::ITensor> m_chunked_logits;
+    ov::SoPtr<ov::ITensor> m_bound_logits;
     bool m_serve_chunked_logits = false;
     const ov::Node* m_logits_node = nullptr;
 
