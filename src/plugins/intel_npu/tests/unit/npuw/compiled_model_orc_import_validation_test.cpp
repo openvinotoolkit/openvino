@@ -290,13 +290,25 @@ void set_spatial(ov::npuw::CompiledModel::CompiledModelDesc& desc,
     desc.param_base = param_base;
 
     ov::npuw::compiled::Spatial spatial;
-    spatial.range = 4u;
     spatial.nway = 4u;
     spatial.out_dim = 0u;
     spatial.nway_iters = 1u;
     spatial.tail_size = tail_size;
+    spatial.range = spatial.nway * spatial.nway_iters + tail_size;
     spatial.params.push_back(ov::npuw::compiled::Spatial::Param{param_idx, 0u});
     desc.spatial = std::move(spatial);
+}
+
+// IPlugin keeps only a weak reference to its core, so the caller must hold the returned core.
+std::pair<std::shared_ptr<TestPlugin>, std::shared_ptr<TestCore>> make_import_plugin(std::size_t num_inputs) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    std::weak_ptr<const ov::IPlugin> weak_plugin = plugin;
+    ON_CALL(*core, import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::_))
+        .WillByDefault([weak_plugin, num_inputs](std::istream&, const std::string&, const ov::AnyMap&) {
+            return ov::SoPtr<ov::ICompiledModel>{
+                std::make_shared<FakeSubCompiledModel>(make_simple_model("imported", num_inputs), weak_plugin.lock())};
+        });
+    return {plugin, core};
 }
 
 void expect_validation_throw_contains(const std::shared_ptr<ov::npuw::CompiledModel>& compiled,
@@ -530,12 +542,34 @@ TEST(CompiledModelOrcImportValidationTest, RejectsNoLinkPrevOutputProducer) {
                                      "m_submodels_input_to_prev_output[0] output link: NO_LINK is not allowed");
 }
 
-TEST(CompiledModelOrcImportValidationTest, AcceptsValidSpatialParamIdx) {
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
-    add_fake_submodel(compiled);
-    set_spatial(compiled->m_compiled_submodels.back(), 0u, 1u, 2u);
+// Spatial IO is set up from the function body (see the JustInferRequest constructor), so round-trip a body
+// and a separate call to it with a nonzero tail.
+TEST(CompiledModelOrcImportValidationTest, SpatialFunctionSurvivesExportImport) {
+    constexpr std::size_t num_inputs = 2u;
+    auto [plugin, core] = make_import_plugin(num_inputs);
+    auto compiled = make_compiled_model_with_input_link({0u, 0u}, num_inputs, plugin);
+    compiled->m_dev_list = {"CPU"};
+    compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
+    add_fake_submodel(compiled, num_inputs);
+    auto& body = compiled->m_compiled_submodels.back();
+    body.replaced_by = 0u;
+    set_spatial(body, 1u, num_inputs, 2u);
+    add_fake_funcall_submodel(compiled, 0u, num_inputs, 0u);
 
-    EXPECT_NO_THROW(ov::npuw::CompiledModel::validate_import_routing_tables(compiled));
+    std::stringstream blob;
+    compiled->export_model(blob);
+    std::shared_ptr<ov::npuw::CompiledModel> imported;
+    ASSERT_NO_THROW(imported = ov::npuw::CompiledModel::import_model(blob, plugin, {}));
+
+    ASSERT_EQ(imported->m_compiled_submodels.size(), 2u);
+    const auto& spatial = imported->m_compiled_submodels[0].spatial;
+    ASSERT_TRUE(spatial.has_value());
+    EXPECT_EQ(spatial->tail_size, 2u);
+    EXPECT_EQ(spatial->range, spatial->nway * spatial->nway_iters + spatial->tail_size);
+    ASSERT_EQ(spatial->params.size(), 1u);
+    EXPECT_EQ(spatial->params[0].idx, 1u);
+    EXPECT_EQ(imported->m_compiled_submodels[1].replaced_by, std::optional<std::size_t>{0u});
+    EXPECT_EQ(imported->m_compiled_submodels[1].param_base, num_inputs);
 }
 
 TEST(CompiledModelOrcImportValidationTest, RejectsSpatialBlobWithWildParamIdx) {
@@ -588,22 +622,14 @@ std::shared_ptr<ov::npuw::CompiledModel> make_block_kv_hfa_model(std::shared_ptr
 
     for (std::size_t i = 0; i < hfa_logical_inputs; ++i) {
         compiled->m_inputs_to_submodels_inputs[i] = {0u, i};
+        compiled->m_param_subscribers[i] = {{1u, i}};
     }
     add_fake_funcall_submodel(compiled, 0u, hfa_logical_inputs, 0u);
     return compiled;
 }
 
-// IPlugin keeps only a weak reference to its core, so the caller must hold the returned core.
 std::pair<std::shared_ptr<TestPlugin>, std::shared_ptr<TestCore>> make_block_kv_hfa_import_plugin() {
-    auto [plugin, core] = make_test_plugin_with_core();
-    std::weak_ptr<const ov::IPlugin> weak_plugin = plugin;
-    ON_CALL(*core, import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::_))
-        .WillByDefault([weak_plugin](std::istream&, const std::string&, const ov::AnyMap&) {
-            return ov::SoPtr<ov::ICompiledModel>{
-                std::make_shared<FakeSubCompiledModel>(make_simple_model("imported_tile", hfa_tile_inputs),
-                                                       weak_plugin.lock())};
-        });
-    return {plugin, core};
+    return make_import_plugin(hfa_tile_inputs);
 }
 
 TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
@@ -635,7 +661,13 @@ TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaClosureBeyondTileInp
             desc.param_base = param_base;
             desc.closure.get().closure.resize(2u);
 
-            EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(compiled->m_compiled_submodels),
+            EXPECT_THROW(ov::npuw::validate_submodel_indices(desc.host_gather,
+                                                             desc.quant_unpack_gather,
+                                                             desc.param_base,
+                                                             desc.closure.get().closure.size(),
+                                                             true,
+                                                             hfa_tile_inputs,
+                                                             true),
                          ov::Exception);
         }
     }
@@ -651,6 +683,54 @@ TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaParamBeyondFunctionI
             expect_validation_throw_contains(compiled,
                                              "m_compiled_submodels[" + std::to_string(submodel_idx) + "].param_base");
         }
+    }
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsHfaParamBeyondFunctionArity) {
+    {
+        auto compiled = make_block_kv_hfa_model();
+        auto* hfa = ov::npuw::attn::get_compiled_hfa(compiled->m_compiled_submodels[0].pipeline.context);
+        hfa->_sdpa_attention_info._sdpa_indices.query = hfa_logical_inputs;
+        expect_validation_throw_contains(compiled, "m_compiled_submodels[0] HFA query parameter index 8");
+    }
+    {
+        auto compiled = make_block_kv_hfa_model();
+        auto* hfa = ov::npuw::attn::get_compiled_hfa(compiled->m_compiled_submodels[0].pipeline.context);
+        hfa->_sdpa_attention_info._sdpa_indices.past_value_zp_blocks = {1u, hfa_logical_inputs};
+        expect_validation_throw_contains(compiled,
+                                         "m_compiled_submodels[0] HFA past value zero-point parameter index 8");
+    }
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsHfaParamWithoutRoutedInput) {
+    // The attention mask (slot 7) is unrouted for the body, then for the call.
+    {
+        auto compiled = make_block_kv_hfa_model();
+        compiled->m_inputs_to_submodels_inputs[7] = ov::npuw::CompiledModel::NO_LINK;
+        expect_validation_throw_contains(compiled,
+                                         "m_compiled_submodels[0]: HFA attention mask parameter 7 has no input");
+    }
+    {
+        auto compiled = make_block_kv_hfa_model();
+        compiled->m_param_subscribers.erase(7u);
+        expect_validation_throw_contains(compiled,
+                                         "m_compiled_submodels[1]: HFA attention mask parameter 7 has no input");
+    }
+    // A routed submodel output satisfies the slot as well as a global input does.
+    {
+        auto compiled = make_block_kv_hfa_model();
+        compiled->m_param_subscribers.erase(7u);
+        compiled->m_submodels_input_to_prev_output[{1u, 7u}] = {0u, 0u};
+        EXPECT_NO_THROW(ov::npuw::CompiledModel::validate_import_routing_tables(compiled));
+    }
+    // Quantization params are required only when present, and then must be routed like the rest.
+    {
+        auto compiled = make_block_kv_hfa_model();
+        auto* hfa = ov::npuw::attn::get_compiled_hfa(compiled->m_compiled_submodels[0].pipeline.context);
+        hfa->_sdpa_attention_info._sdpa_indices.attention_mask = 4u;
+        hfa->_sdpa_attention_info._sdpa_indices.past_key_scale_blocks = {0u, 7u};
+        compiled->m_param_subscribers.erase(7u);
+        expect_validation_throw_contains(compiled, "m_compiled_submodels[1]: HFA past key scale parameter 7");
     }
 }
 
