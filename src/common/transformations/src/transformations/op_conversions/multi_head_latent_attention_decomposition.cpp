@@ -47,6 +47,7 @@ namespace v3 = ov::op::v3;
 namespace v4 = ov::op::v4;
 namespace v8 = ov::op::v8;
 namespace v13 = ov::op::v13;
+namespace v15 = ov::op::v15;
 using MLAInputs = ov::op::internal::MultiHeadLatentAttentionInputs;
 
 namespace {
@@ -228,7 +229,7 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::write_kvca
                                                        register_new_node<v0::Unsqueeze>(rows, last)},
                                       -1);
     const auto updates = register_new_node<v0::Squeeze>(key, register_new_node(mla::i64_const({1})));
-    return register_new_node<v3::ScatterNDUpdate>(buffer, indices, updates);
+    return register_new_node<v15::ScatterNDUpdate>(buffer, indices, updates);
 }
 
 ov::pass::MultiHeadLatentAttentionDecomposition::KVCacheOutputs

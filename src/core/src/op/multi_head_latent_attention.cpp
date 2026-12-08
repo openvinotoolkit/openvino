@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "itt.hpp"
+#include "multi_head_latent_attention_shape_inference.hpp"
 #include "openvino/core/validation_util.hpp"
 
 namespace ov::op::internal {
@@ -46,16 +47,6 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
     const auto port = [](Inputs input) {
         return static_cast<size_t>(input);
     };
-    const auto check_rank = [&](Inputs input, std::initializer_list<Rank> ranks, const char* name) {
-        const auto& rank = get_input_partial_shape(port(input)).rank();
-        NODE_VALIDATION_CHECK(this,
-                              rank.is_dynamic() || ov::util::is_rank_compatible_any_of(rank, ranks),
-                              "Rank of `",
-                              name,
-                              "` input is not compatible with allowed ranks; got ",
-                              rank,
-                              ".");
-    };
     const auto check_integral = [&](Inputs input, const char* name) {
         const auto& type = get_input_element_type(port(input));
         NODE_VALIDATION_CHECK(this,
@@ -89,110 +80,19 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
     };
     check_data_type();
 
-    check_rank(Inputs::QUERY, {3}, "query");
-    check_rank(Inputs::KEY, {3}, "key");
-    check_rank(Inputs::SEQLENS_K, {1}, "seqlens_k");
-    check_rank(Inputs::TOTAL_SEQUENCE_LENGTH, {0, 1}, "total_sequence_length");
-    const auto& total_ps = get_input_partial_shape(port(Inputs::TOTAL_SEQUENCE_LENGTH));
-    NODE_VALIDATION_CHECK(
-        this,
-        total_ps.rank().is_dynamic() || total_ps.rank().get_length() == 0 || total_ps[0].compatible(1),
-        "`total_sequence_length` must be a scalar or hold one element; got shape ",
-        total_ps,
-        ".");
     check_integral(Inputs::SEQLENS_K, "seqlens_k");
     check_integral(Inputs::TOTAL_SEQUENCE_LENGTH, "total_sequence_length");
 
-    const auto& q_ps = get_input_partial_shape(port(Inputs::QUERY));
-    const auto& k_ps = get_input_partial_shape(port(Inputs::KEY));
-    Dimension batch = Dimension::dynamic(), seq_len = Dimension::dynamic(), head_size = Dimension::dynamic();
-    if (q_ps.rank().is_static()) {
-        batch = q_ps[0];
-        seq_len = q_ps[1];
-        if (q_ps[2].is_static()) {
-            NODE_VALIDATION_CHECK(this,
-                                  q_ps[2].get_length() % m_config.num_heads == 0,
-                                  "`query` hidden size (",
-                                  q_ps[2],
-                                  ") must be divisible by num_heads (",
-                                  m_config.num_heads,
-                                  ")");
-            head_size = q_ps[2].get_length() / m_config.num_heads;
-        }
-    }
-    if (k_ps.rank().is_static()) {
-        NODE_VALIDATION_CHECK(this,
-                              Dimension::merge(batch, batch, k_ps[0]) && Dimension::merge(seq_len, seq_len, k_ps[1]) &&
-                                  Dimension::merge(head_size, head_size, k_ps[2]),
-                              "`key` shape ",
-                              k_ps,
-                              " must be [batch, sequence_length, head_size] of `query` ",
-                              q_ps);
-    }
-
-    const auto& seqlens_ps = get_input_partial_shape(port(Inputs::SEQLENS_K));
-    if (seqlens_ps.rank().is_static()) {
-        NODE_VALIDATION_CHECK(this,
-                              Dimension::merge(batch, batch, seqlens_ps[0]),
-                              "`seqlens_k` shape ",
-                              seqlens_ps,
-                              " must hold one length per batch entry of `query` ",
-                              q_ps);
-    }
-
-    Dimension past_len = 0;
     if (has_past()) {
-        check_rank(Inputs::PAST_KV, {4}, "past_kv");
         NODE_VALIDATION_CHECK(this,
                               element::Type::merge(kv_type, kv_type, get_input_element_type(port(Inputs::PAST_KV))),
                               "`past_kv` element type must match `query`");
         check_data_type();
-        const auto& past_ps = get_input_partial_shape(port(Inputs::PAST_KV));
-        past_len = Dimension::dynamic();
-        if (past_ps.rank().is_static()) {
-            NODE_VALIDATION_CHECK(this,
-                                  Dimension::merge(batch, batch, past_ps[0]) && past_ps[1].compatible(1) &&
-                                      Dimension::merge(head_size, head_size, past_ps[3]),
-                                  "`past_kv` shape ",
-                                  past_ps,
-                                  " must be [batch, 1, past_sequence_length, head_size]");
-            past_len = past_ps[2];
-        }
     }
 
-    if (head_size.is_static()) {
-        NODE_VALIDATION_CHECK(this,
-                              m_config.v_offset + m_config.v_head_size <= head_size.get_length(),
-                              "v_offset + v_head_size (",
-                              m_config.v_offset + m_config.v_head_size,
-                              ") must not exceed head_size (",
-                              head_size,
-                              ")");
-    }
-
-    // present length is max(total_sequence_length, past length); a growing cache grows by exactly S.
-    Dimension present_len;
-    const auto total_const = ov::util::get_constant_from_source(input_value(port(Inputs::TOTAL_SEQUENCE_LENGTH)));
-    if (past_len.is_static() && past_len.get_length() == 0) {
-        present_len = seq_len;
-    } else if (total_const && past_len.is_static()) {
-        const auto total = total_const->cast_vector<int64_t>().at(0);
-        NODE_VALIDATION_CHECK(
-            this,
-            total <= past_len.get_length() || seq_len.is_dynamic() || Dimension(total).compatible(past_len + seq_len),
-            "total_sequence_length (",
-            total,
-            ") must equal past_sequence_length + sequence_length when it exceeds the cache");
-        present_len = std::max(total, past_len.get_length());
-    } else if (past_len.is_static() && seq_len.is_static()) {
-        present_len = Dimension(past_len.get_length(), (past_len + seq_len).get_max_length());
-    } else {
-        present_len = Dimension::dynamic();
-    }
-
-    const auto out_hidden = Dimension(m_config.num_heads * m_config.v_head_size);
-    set_output_type(0, kv_type, PartialShape{batch, seq_len, out_hidden});
-    set_output_type(1, kv_type, PartialShape{batch, 1, present_len, head_size});
+    const auto output_shapes = shape_infer(this, ov::util::get_node_input_partial_shapes(*this));
+    set_output_type(0, kv_type, output_shapes[0]);
+    set_output_type(1, kv_type, output_shapes[1]);
 }
 
 bool MultiHeadLatentAttention::visit_attributes(AttributeVisitor& visitor) {
