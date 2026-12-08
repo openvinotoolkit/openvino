@@ -463,4 +463,59 @@ TEST_F(static_impls_ahead, trigger_takes_impl_created_ahead_for_equal_params) {
     }
 }
 
+// A primitive looks for another static impl only if one of its input layouts changes. Otherwise it keeps the impl it has, even if the
+// implementations cache has evicted the entry of that impl, so an impl created ahead for it would never be used
+TEST_F(static_impls_ahead, impls_are_not_created_ahead_for_primitives_that_keep_their_impl) {
+    const auto conv1_weights = make_weights({32, 16, 3, 3});
+    const auto conv2_weights = make_weights({32, 32, 3, 3});
+    const auto conv3_weights = make_weights({16, 32, 1, 1});
+    const auto deconv_weights = make_weights({16, 16, 2, 2});
+    auto make_topology = [&]() {
+        return topology(
+            input_layout("input", layout{ov::PartialShape{1, 16, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f16, format::bfyx}),
+            data("conv1_weights", conv1_weights),
+            // With a stride of 2, 25 and 26 rows both give 13 rows, 27 rows give 14
+            convolution("conv1", input_info("input"), "conv1_weights", "", 1, {2, 2}, {1, 1}, {1, 1}, {1, 1}, false),
+            activation("relu1", input_info("conv1"), activation_func::relu),
+            data("conv2_weights", conv2_weights),
+            convolution("conv2", input_info("relu1"), "conv2_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false),
+            activation("relu2", input_info("conv2"), activation_func::relu),
+            data("conv3_weights", conv3_weights),
+            convolution("conv3", input_info("relu2"), "conv3_weights", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false),
+            data("deconv_weights", deconv_weights),
+            deconvolution("deconv", input_info("conv3"), "deconv_weights", "", {2, 2}, {0, 0}, {1, 1}),
+            reorder("output", input_info("deconv"), format::bfyx, data_types::f32));
+    };
+    auto config = get_test_default_config(get_test_engine());
+    // A single entry leaves out the impls of conv2 and conv3, so their cache misses do not tell that they need a new impl
+    config.set_property(ov::intel_gpu::impls_cache_capacity(1));
+    auto net = build_network(make_topology(), 2, config);
+    auto ref_net = build_network(make_topology(), 0);
+
+    struct step {
+        int64_t height;
+        int64_t width;
+        bool downstream_layouts_change;
+    };
+    for (const auto& [height, width, downstream_layouts_change] : std::vector<step>{{25, 24, true}, {26, 24, false}, {27, 24, true}}) {
+        const auto input = make_input(height, width);
+        const auto created_before = net->get_static_impls_created_ahead();
+        const auto used_before = net->get_static_impls_used_ahead();
+        const auto expected = run(*ref_net, input);
+        ASSERT_EQ(expected, run(*net, input)) << height << "x" << width;
+
+        const auto created = net->get_static_impls_created_ahead() - created_before;
+        const auto used = net->get_static_impls_used_ahead() - used_before;
+        if (downstream_layouts_change) {
+            // All but conv1, which triggers the creation
+            EXPECT_EQ(created, 3u) << height << "x" << width;
+            EXPECT_EQ(used, 3u) << height << "x" << width;
+        } else {
+            // conv2, conv3 and deconv keep their impls
+            EXPECT_EQ(created, 0u) << height << "x" << width;
+            EXPECT_EQ(used, 0u) << height << "x" << width;
+        }
+    }
+}
+
 }  // namespace

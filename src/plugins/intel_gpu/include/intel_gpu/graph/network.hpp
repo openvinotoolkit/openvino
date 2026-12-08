@@ -116,6 +116,10 @@ public:
     void create_static_impls_ahead(const primitive_inst& trigger);
     /// @brief Returns the impl that create_static_impls_ahead() created in the current execution for @p params, or nullptr
     std::unique_ptr<primitive_impl> take_static_impl_created_ahead(const kernel_impl_params& params);
+    /// @brief Number of impls that create_static_impls_ahead() has created so far
+    size_t get_static_impls_created_ahead() const {
+        return _static_impls_created_ahead;
+    }
     /// @brief Number of impls created ahead that execution has taken so far
     size_t get_static_impls_used_ahead() const {
         return _static_impls_used_ahead;
@@ -298,6 +302,7 @@ private:
     // Impls created ahead in the current execution and not taken yet. They are kept out of the implementations cache, so it
     // can neither evict them before use nor keep the ones of wrongly predicted params.
     std::unordered_map<kernel_impl_params, std::unique_ptr<primitive_impl>, kernel_impl_params::Hasher> _static_impls_ahead;
+    size_t _static_impls_created_ahead = 0;
     size_t _static_impls_used_ahead = 0;
     std::list<std::shared_ptr<primitive_inst>> _data_outputs;
 

@@ -1193,11 +1193,14 @@ std::vector<predicted_static_impl> predict_static_impls(const std::list<std::sha
         }
 
         auto params = *inst->get_impl_params();
+        bool inputs_changed = false;
         for (size_t i = 0; i < deps.size() && i < params.input_layouts.size(); ++i) {
             const auto* dep = deps[i].first;
             const auto port = static_cast<size_t>(deps[i].second);
             auto dep_layouts = output_layouts.find(dep);
-            params.input_layouts[i] = dep_layouts != output_layouts.end() ? dep_layouts->second.at(port) : dep->get_impl_params()->get_output_layout(port);
+            auto input_layout = dep_layouts != output_layouts.end() ? dep_layouts->second.at(port) : dep->get_impl_params()->get_output_layout(port);
+            inputs_changed = inputs_changed || params.input_layouts[i] != input_layout;
+            params.input_layouts[i] = std::move(input_layout);
         }
         if (params.weights_layout.has_value() && (node.is_type<convolution>() || node.is_type<deconvolution>())) {
             const auto& weights_pshape = params.get_input_layout(node.get_primitive()->input.size()).get_partial_shape();
@@ -1262,6 +1265,12 @@ std::vector<predicted_static_impl> predict_static_impls(const std::list<std::sha
         predicted_nodes.insert(inst);
 
         if (!inst->can_create_static_impl_ahead()) {
+            continue;
+        }
+        // As in primitive_inst::prepare_primitive(), a primitive looks for another impl only if an input layout changes. Otherwise it
+        // keeps its live static impl, even if the implementations cache has evicted it, and would not use an impl created ahead
+        if (!inputs_changed && inst->get_impl() != nullptr && !inst->get_impl()->is_dynamic()) {
+            GPU_DEBUG_TRACE_DETAIL << inst->id() << ": keeps its static impl, none is created ahead" << std::endl;
             continue;
         }
         // Static impl lookup params as in get_primitive_impl_for_params(): no fake alignment for convolution/deconvolution,
@@ -1344,6 +1353,7 @@ void network::create_static_impls_ahead(const primitive_inst& trigger) {
             ++created;
         }
     }
+    _static_impls_created_ahead += created;
     GPU_DEBUG_TRACE_DETAIL << trigger.id() << ": created " << created << " of " << to_create.size() << " predicted static impls ahead" << std::endl;
 }
 
