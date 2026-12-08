@@ -12,6 +12,7 @@
 #include "intel_gpu/runtime/utils.hpp"
 #include "scaled_dot_product_attention_inst.h"
 #include "sdpa_base.hpp"
+#include "sdpa_ocl_utils.hpp"
 #include "sdpa_opt.hpp"
 
 namespace ov::intel_gpu::ocl {
@@ -60,30 +61,22 @@ JitConstants SDPAOptGeneratorBase::get_jit_constants_base(const kernel_impl_para
         GPU_DEBUG_TRACE_DETAIL << "k_head_size = " << k_head_size << ", v_head_size = " << v_head_size << "\n";
 
         size_t data_inputs_num = get_data_inputs_num(*desc);
-        size_t attn_mask_idx = ScaledDotProductAttentionInputIdx::ATTN_MASK;
         const bool has_attn_mask_input = sdpa_has_runtime_attn_mask_input(params);
         if (desc->attn_mask_val.has_value()) {
             jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", desc->attn_mask_val.value());
             jit.make("HAS_ATTN_MASK_INPUT", 0);
         } else {
             jit.make("HAS_ATTN_MASK_INPUT", has_attn_mask_input ? 1 : 0);
-            if (has_attn_mask_input) {
-                const auto& attn_mask_layout = params.get_input_layout(attn_mask_idx);
-                // Enable clamping only if attn_mask dtype differs from softmax_accumulator_type(f32)
-                if (attn_mask_layout.data_type != data_types::f32) {
-                    jit.make("CLAMP_ATTN_MASK_INPUT", 1);
-                }
-            }
         }
         size_t scale_idx = ScaledDotProductAttentionInputIdx::SCALE;
         if ((data_inputs_num > scale_idx) && (!desc->scale_val.has_value())) {
             jit.make("HAS_SCALE_INPUT", 1);
         } else if (desc->scale_val.has_value()) {
             jit.make("STATIC_SCALE_VALUE", desc->scale_val.value());
-            jit.make("STATIC_SCALE_VALUE_INV", 1.0f / desc->scale_val.value());
+            jit.make("STATIC_SCALE_VALUE_INV", 1.0F / desc->scale_val.value());
         } else {
             jit.make("STATIC_SCALE_VALUE_INV", std::sqrt(static_cast<float>(k_head_size)));
-            jit.make("STATIC_SCALE_VALUE", 1.0f / std::sqrt(static_cast<float>(k_head_size)));
+            jit.make("STATIC_SCALE_VALUE", 1.0F / std::sqrt(static_cast<float>(k_head_size)));
         }
         if (info.supports_immad && broadcast_axis == -1 && k_head_size >= 128) {
             jit.make("LOAD_KEY_LEFTOVERS_IN_CALC_LOOP", 1);
@@ -117,6 +110,9 @@ JitConstants SDPAOptGeneratorBase::get_jit_constants_base(const kernel_impl_para
             auto extended_input_q_transpose_order = extend_order_in_num_heads_dim(desc->input_q_transpose_order);
             auto extended_input_k_transpose_order = extend_order_in_num_heads_dim(desc->input_k_transpose_order);
             auto extended_input_v_transpose_order = extend_order_in_num_heads_dim(desc->input_v_transpose_order);
+            if (extended_input_v_transpose_order.back() != 3 && stage != SDPAStage::FINALIZATION) {
+                jit.make("V_HEAD_STRIDED", 1);
+            }
             const auto q_batch = get_batch_size(params.get_input_layout(0), extended_input_q_transpose_order);
             const auto k_batch = get_batch_size(params.get_input_layout(1), extended_input_k_transpose_order);
             const auto v_batch = get_batch_size(params.get_input_layout(2), extended_input_v_transpose_order);
@@ -209,6 +205,20 @@ JitConstants SDPAOptGeneratorSingleToken::get_jit_constants(const kernel_impl_pa
     auto jit = SDPAOptGeneratorBase::get_jit_constants_base(params, SDPAStage::SINGLE_TOKEN);
     jit.make("SDPA_STAGE_0", 1);
     jit.make("TARGET_SEQ_LEN_BLOCK_SIZE", 1);
+    // A transposed f16 V: on xe_hpg this stage serves the one-query steps of such an op (SDPAOptImpl::execute()); elsewhere
+    // sdpa_ocl does, and the stage keeps its block read.
+    if (opt_single_token_reads_transposed_v(params) && !m_indirect) {
+        jit.make("V_TRANSPOSED_READ", 1);
+    }
+    // Per-channel compressed KV likewise (xe_hpg, SDPAOptImpl::execute()). SDPA_OCL_NEG_X5 (negative control, as for
+    // sdpa_ocl): 1 = K scale of the neighbouring channel, 2 = V scale / zp of the neighbouring column, 4 = the transposed
+    // 4-bit V's nibbles swapped.
+    if (opt_single_token_reads_per_channel(params) && !m_indirect) {
+        jit.make("KV_COMP_PER_CHANNEL", 1);
+        if (const int neg = sdpa_ocl_utils::env_int("SDPA_OCL_NEG_X5", 0); neg != 0) {
+            jit.make("NEG_X5", neg);
+        }
+    }
     return jit;
 }
 
@@ -300,6 +310,7 @@ JitConstants SDPAOptGeneratorFinalization::get_jit_constants(const kernel_impl_p
     auto jit = SDPAOptGeneratorBase::get_jit_constants_base(params, SDPAStage::FINALIZATION);
     jit.make("SDPA_STAGE_1", 1);
     jit.make("TARGET_SEQ_LEN_BLOCK_SIZE", get_target_seq_len_block_size());
+    jit.make("MAX_PARTITIONS_NUM", get_max_partitions_num());
     return jit;
 }
 

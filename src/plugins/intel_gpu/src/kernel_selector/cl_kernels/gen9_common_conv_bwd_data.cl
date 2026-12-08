@@ -32,6 +32,7 @@ __attribute__((reqd_work_group_size(LWS_0, LWS_1, LWS_2))) // attr:no-format
 REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE) // attr:no-format
 #endif
 KERNEL(gen9_common_conv_bwd_data_kernel)(
+        OPTIONAL_SHAPE_INFO_ARG
         const  __global INPUT0_TYPE *diff_dst,
         __global OUTPUT_TYPE * restrict diff_src,
         const __global FILTER_TYPE *wei

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-set(TARGET_NAME "openvino_intel_gpu_ocl_v2_obj${OV_GPU_SUFFIX}")
+set(TARGET_NAME "openvino_intel_gpu_ocl_v2_backend${OV_GPU_SUFFIX}")
 
 # Path which points to root directory where code generated elements are created
 # (specific to build configuration).
@@ -102,6 +102,12 @@ ov_gpu_add_backend_target(
 )
 
 ov_build_target_faster(${TARGET_NAME} PCH)
+
+# TEMP(ttft32): build without the sdpa_ocl getenv switches (see sdpa/sdpa_ocl_utils.hpp).
+option(SDPA_OCL_NO_GETENV "TEMP(ttft32): build without the sdpa_ocl getenv switches; OFF restores them" ON)
+if(SDPA_OCL_NO_GETENV)
+    target_compile_definitions(${TARGET_NAME} PRIVATE SDPA_OCL_NO_GETENV)
+endif()
 
 if(OV_GPU_RT STREQUAL "SYCL")
     # Some sources include oneDNN headers that require SYCL backend support.

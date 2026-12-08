@@ -14,7 +14,6 @@
 #include <future>
 #include <mutex>
 #include <optional>
-#include <thread>
 #include <tuple>
 
 #include "memory_prefetch.hpp"
@@ -62,7 +61,7 @@ inline util::AlignedRegion make_madvise_region(const void* data, size_t mapping_
         return {};
     } else {
         const auto available = mapping_size - offset;
-        const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+        const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
         return util::align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
     }
 }
@@ -113,24 +112,29 @@ class MapHolder final : public MappedMemory {
     size_t m_size = 0;
     std::optional<uint64_t> m_id;
     HandleHolder m_handle;
-    // Tasks adopted from hint_prefetch_async()'s token; joined before unmapping (see ~MapHolder).
+    // Handles shared with hint_prefetch()'s caller; joined before unmapping (see ~MapHolder).
     std::mutex m_pending_prefetch_mutex;
-    std::vector<std::future<void>> m_pending_prefetch;
+    std::vector<util::PrefetchToken> m_pending_prefetch;
 
-    void adopt_pending_prefetch(std::vector<std::future<void>>&& tasks) {
-        std::lock_guard<std::mutex> lock(m_pending_prefetch_mutex);
-        // Reap already-finished futures so the vector doesn't grow without bound across repeated
-        // hint_prefetch_async() calls over this mapping's lifetime.
-        m_pending_prefetch.erase(std::remove_if(m_pending_prefetch.begin(),
-                                                m_pending_prefetch.end(),
-                                                [](std::future<void>& task) {
-                                                    return !task.valid() || task.wait_for(std::chrono::seconds(0)) ==
-                                                                                std::future_status::ready;
-                                                }),
-                                 m_pending_prefetch.end());
-        m_pending_prefetch.insert(m_pending_prefetch.end(),
-                                  std::make_move_iterator(tasks.begin()),
-                                  std::make_move_iterator(tasks.end()));
+    void adopt_pending_prefetch(util::PrefetchToken task) noexcept {
+        if (task.valid()) {
+            try {
+                std::lock_guard<std::mutex> lock(m_pending_prefetch_mutex);
+                // Reap already-finished handles so the vector doesn't grow without bound across repeated
+                // hint_prefetch() calls over this mapping's lifetime.
+                m_pending_prefetch.erase(std::remove_if(m_pending_prefetch.begin(),
+                                                        m_pending_prefetch.end(),
+                                                        [](util::PrefetchToken& pending) {
+                                                            return !pending.valid() ||
+                                                                   pending.wait_for(std::chrono::seconds(0)) ==
+                                                                       std::future_status::ready;
+                                                        }),
+                                         m_pending_prefetch.end());
+                m_pending_prefetch.push_back(std::move(task));
+            } catch (const std::exception&) {
+                task.wait();
+            }
+        }
     }
 
     void wait_for_pending_prefetch() noexcept {
@@ -166,7 +170,7 @@ public:
             throw std::runtime_error("Can not get file size for fd=" + std::to_string(fd));
         }
         const auto file_size = static_cast<size_t>(sb.st_size);
-        m_size = (size == auto_size) ? file_size - offset : size;
+        m_size = (size == std::dynamic_extent) ? file_size - offset : size;
         if (offset + m_size > file_size || offset + m_size < offset) {
             throw std::runtime_error("Requested mapping range exceeds file size for fd=" + std::to_string(fd));
         }
@@ -221,23 +225,16 @@ public:
         }
     }
 
-    void hint_prefetch(size_t offset, size_t size) noexcept override {
-        constexpr size_t one_mb = 1024 * 1024;
-        // Below 4 MiB the overhead of spawning threads exceeds the benefit; skip.
-        if (const auto region = util::make_madvise_region(m_data, m_size, offset, size); region.m_length > 4 * one_mb) {
-            const auto num_threads = std::min<size_t>(10, std::thread::hardware_concurrency());
-            const auto aligned_size = util::align_size_up(region.m_length, util::get_system_page_size());
-            util::vm_prefetch(reinterpret_cast<void*>(region.m_address), aligned_size, num_threads);
-        }
-    }
-
-    void hint_prefetch_async(size_t offset, size_t size) override {
+    util::PrefetchToken hint_prefetch(size_t offset, size_t size) noexcept override {
         if (const auto region = util::clamp_align_region(m_data, m_size, offset, size);
             region.m_length > util::default_parallel_io_threshold) {
-            auto token = util::vm_prefetch_async(reinterpret_cast<void*>(region.m_address),
-                                                 region.m_length,
-                                                 util::prefetch_thread_count(region.m_length));
-            adopt_pending_prefetch(token.detach());
+            auto future = util::vm_prefetch_async(reinterpret_cast<void*>(region.m_address),
+                                                  region.m_length,
+                                                  util::prefetch_thread_count(region.m_length));
+            adopt_pending_prefetch(future);
+            return future;
+        } else {
+            return {};
         }
     }
 };
@@ -245,7 +242,6 @@ public:
 std::shared_ptr<MappedMemory> load_mmap_object(const std::filesystem::path& path,
                                                size_t offset,
                                                size_t size,
-                                               bool /* no_placeholder */,
                                                MmapMode mode) {
     auto holder = std::make_shared<MapHolder>();
     holder->set(path, offset, size, mode);
