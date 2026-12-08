@@ -406,6 +406,21 @@ struct WEIGHTS_PATH final : OptionBase<WEIGHTS_PATH, std::string> {
     }
 };
 
+// Plugin-only: consumed by the plugin when converting the user custom ops, never sent to the compiler
+struct CUSTOM_KERNEL_CONFIG_PATH final : OptionBase<CUSTOM_KERNEL_CONFIG_PATH, std::string> {
+    static std::string_view key() {
+        return ov::intel_npu::custom_kernel_config_path.name();
+    }
+
+    static std::string defaultValue() {
+        return "";
+    }
+
+    static OptionMode mode() {
+        return OptionMode::RunTime;
+    }
+};
+
 struct NUM_STREAMS final : OptionBase<NUM_STREAMS, ov::streams::Num> {
     static std::string_view key() {
         return ov::num_streams.name();

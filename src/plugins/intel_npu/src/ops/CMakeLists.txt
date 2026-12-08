@@ -8,10 +8,12 @@ set(TARGET_EXPORT_NAME npu_ops)
 
 set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/intel_npu/ops/flash_attention_tile.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/intel_npu/ops/npu_custom_op.cpp
 )
 
 set(HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/ops/flash_attention_tile.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/intel_npu/ops/npu_custom_op.hpp
 )
 
 add_library(${TARGET_NAME} STATIC ${SOURCES} ${HEADERS})

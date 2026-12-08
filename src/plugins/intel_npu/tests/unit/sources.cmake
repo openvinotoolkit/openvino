@@ -15,12 +15,14 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/vcl_provider_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/vcl_version_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/config.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/convert_to_npu_custom_op_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/fake_backend_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/flash_attention_tile_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_text.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_text.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_version.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/metadata/metadata_wrappers.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/npu_custom_op_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/offline_compilation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/ze_graph_ext_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp

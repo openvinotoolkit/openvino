@@ -5,6 +5,7 @@
 #include "openvino/core/extension.hpp"
 
 #include "intel_npu/ops/flash_attention_tile.hpp"
+#include "intel_npu/ops/npu_custom_op.hpp"
 #include "openvino/core/op_extension.hpp"
 #include "openvino/op/group_query_attention.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
@@ -20,6 +21,7 @@
     OP_EXTENSION(ov::op::internal::GroupQueryAttention) \
     OP_EXTENSION(ov::op::internal::DynamicQuantize)     \
     OP_EXTENSION(ov::op::internal::MOECompressed)       \
-    OP_EXTENSION(ov::intel_npu::op::FlashAttentionTile)
+    OP_EXTENSION(ov::intel_npu::op::FlashAttentionTile) \
+    OP_EXTENSION(ov::intel_npu::op::NPUCustomOp)
 
 OPENVINO_CREATE_EXTENSIONS(std::vector<ov::Extension::Ptr>({NPU_SUPPORTED_EXTENSIONS}));

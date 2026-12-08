@@ -10,6 +10,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/compiler_option_support_helper.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/compiled_model_property_manager.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/custom_kernels.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/executor.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/metadata.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plugin.hpp
@@ -24,6 +25,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiler_option_support_helper.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model_property_manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/custom_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/executor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/extension.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metadata.cpp

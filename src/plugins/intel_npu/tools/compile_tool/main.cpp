@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "intel_npu/ops/flash_attention_tile.hpp"
+#include "intel_npu/ops/npu_custom_op.hpp"
 #include "tools_helpers.hpp"
 
 static constexpr char help_message[] = "Optional. Print the usage message.";
@@ -478,7 +479,8 @@ int main(int argc, char* argv[]) {
             std::make_shared<ov::OpExtension<ov::op::internal::GroupQueryAttention>>(),
             std::make_shared<ov::OpExtension<ov::op::internal::DynamicQuantize>>(),
             std::make_shared<ov::OpExtension<ov::op::internal::MOECompressed>>(),
-            std::make_shared<ov::OpExtension<ov::intel_npu::op::FlashAttentionTile>>()});
+            std::make_shared<ov::OpExtension<ov::intel_npu::op::FlashAttentionTile>>(),
+            std::make_shared<ov::OpExtension<ov::intel_npu::op::NPUCustomOp>>()});
 
         std::cout << "Reading model" << std::endl;
         auto model = core.read_model(FLAGS_m);
