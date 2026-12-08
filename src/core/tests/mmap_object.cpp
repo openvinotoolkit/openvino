@@ -14,6 +14,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -80,6 +81,42 @@ TEST(MappedMemory, get_id_same_for_same_file) {
         EXPECT_EQ(mapped1->get_id(), mapped2->get_id());
     }
     // Clean up
+    std::filesystem::remove(file_path);
+}
+
+TEST(MappedMemory, load_from_handle_takes_handle_ownership) {
+    const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_handle_ownership";
+    std::string_view test_data = "Test data for handle ownership";
+    {
+        std::ofstream os(file_path, std::ios::binary);
+        os.write(test_data.data(), test_data.size());
+    }
+
+    const auto handle = utils::open_ro_file(file_path);
+    ASSERT_TRUE(utils::is_file_handle_open(handle));
+    {
+        auto mapped = load_mmap_object(handle);
+        ASSERT_NE(mapped, nullptr);
+        EXPECT_EQ(std::string_view(mapped->data_as<char>(), mapped->size()), test_data);
+    }
+    EXPECT_FALSE(utils::is_file_handle_open(handle));
+
+    std::filesystem::remove(file_path);
+}
+
+TEST(MappedMemory, load_from_handle_closes_handle_on_failure) {
+    const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_handle_ownership_failure";
+    std::string_view test_data = "Test data for handle ownership";
+    {
+        std::ofstream os(file_path, std::ios::binary);
+        os.write(test_data.data(), test_data.size());
+    }
+
+    const auto handle = utils::open_ro_file(file_path);
+    ASSERT_TRUE(utils::is_file_handle_open(handle));
+    EXPECT_ANY_THROW(std::ignore = load_mmap_object(handle, 0, test_data.size() + 1));
+    EXPECT_FALSE(utils::is_file_handle_open(handle));
+
     std::filesystem::remove(file_path);
 }
 
@@ -200,14 +237,11 @@ TEST_P(RangedMappingTest, compare_id) {
             other_mm_2 = load_mmap_object(other_file_path, offset_2, size_2);
             mm_1_ = load_mmap_object(m_file_path, offset_1, size_1);
         } else {
-            const auto handle = utils::open_ro_file(m_file_path);
-            mm_1 = load_mmap_object(handle, offset_1, size_1);
-            mm_2 = load_mmap_object(handle, offset_2, size_2);
-            const auto other_handle = utils::open_ro_file(other_file_path);
-            other_mm_1 = load_mmap_object(other_handle, offset_1, size_1);
-            other_mm_2 = load_mmap_object(other_handle, offset_2, size_2);
-            const auto handle_ = utils::open_ro_file(m_file_path);
-            mm_1_ = load_mmap_object(handle_, offset_1, size_1);
+            mm_1 = load_mmap_object(utils::open_ro_file(m_file_path), offset_1, size_1);
+            mm_2 = load_mmap_object(utils::open_ro_file(m_file_path), offset_2, size_2);
+            other_mm_1 = load_mmap_object(utils::open_ro_file(other_file_path), offset_1, size_1);
+            other_mm_2 = load_mmap_object(utils::open_ro_file(other_file_path), offset_2, size_2);
+            mm_1_ = load_mmap_object(utils::open_ro_file(m_file_path), offset_1, size_1);
         }
 
         ASSERT_NE(mm_1, nullptr);
@@ -276,7 +310,7 @@ TEST_F(ReadWriteMappingTest, writes_at_offset_leave_other_bytes_intact) {
     ASSERT_NE(expected, m_content);
 
     {
-        auto mm = load_mmap_object(m_file_path, k_offset, k_size, false, MmapMode::READ_WRITE);
+        auto mm = load_mmap_object(m_file_path, k_offset, k_size, MmapMode::READ_WRITE);
         std::fill_n(reinterpret_cast<uint8_t*>(mm->data()), k_size, uint8_t{0x5A});
     }
 
@@ -284,8 +318,8 @@ TEST_F(ReadWriteMappingTest, writes_at_offset_leave_other_bytes_intact) {
 }
 
 TEST_F(ReadWriteMappingTest, read_write_mappings_report_no_mapping_id) {
-    auto rw_whole = load_mmap_object(m_file_path, 0, auto_size, false, MmapMode::READ_WRITE);
-    auto rw_part = load_mmap_object(m_file_path, 128, 256, false, MmapMode::READ_WRITE);
+    auto rw_whole = load_mmap_object(m_file_path, 0, auto_size, MmapMode::READ_WRITE);
+    auto rw_part = load_mmap_object(m_file_path, 128, 256, MmapMode::READ_WRITE);
 
     ASSERT_NE(rw_whole, nullptr);
     ASSERT_NE(rw_part, nullptr);

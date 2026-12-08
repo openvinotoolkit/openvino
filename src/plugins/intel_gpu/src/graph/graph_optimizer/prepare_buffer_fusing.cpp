@@ -27,6 +27,10 @@
 #include "border_inst.h"
 #include "lora_inst.h"
 #include "mvn_inst.h"
+#include "paged_qsa_indexer_inst.h"
+#include "qsa_indexer_inst.h"
+#include "sparse_pa_inst.h"
+#include "sparse_sdpa_inst.h"
 #include "scaled_dot_product_attention_inst.h"
 
 #include "pass_manager.h"
@@ -83,6 +87,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
                                          std::vector<kernel_impl_params>& pred_params,
                                          bool is_runtime) {
     if (concat_node.is_output() || !concat_params.fused_desc.empty() || concat_node.is_in_shape_of_subgraph()) {
+        return false;
+    }
+    // do not optimize concat, that must be calculated in propagate_constants
+    if (concat_node.is_constant()) {
         return false;
     }
     bool do_runtime_buffer_fusing = true;
@@ -607,6 +615,10 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
         if (user->is_type<lora>()) {
+            return false;
+        }
+        // The QSA kernels address their activations as dense arrays.
+        if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
             return false;
         }
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
