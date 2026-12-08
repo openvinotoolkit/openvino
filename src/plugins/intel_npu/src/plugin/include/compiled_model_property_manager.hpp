@@ -42,7 +42,7 @@ private:
 
     const std::shared_ptr<IDevice> _device;
     std::shared_ptr<IGraph> _graph;
-    std::reference_wrapper<const HSMSectionsRegistry> _hsmSectionsRegistry;
+    std::reference_wrapper<HSMSectionsRegistry> _hsmSectionsRegistry;
     Logger& _logger;
 
     mutable std::mutex _mutex;

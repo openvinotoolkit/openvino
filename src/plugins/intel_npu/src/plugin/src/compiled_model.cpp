@@ -95,6 +95,8 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
         }
     }
 
+    sync_encryption_callbacks(_hsmSectionsRegistry, config);
+
     // Immediate-init path: when weights load is not deferred, initialize the graph now.
     // The deferred path (CREATE_EXECUTOR off or DEFER_WEIGHTS_LOAD on) is handled in create_infer_request().
     if (config.get<CREATE_EXECUTOR>() && !config.get<DEFER_WEIGHTS_LOAD>()) {
@@ -147,13 +149,7 @@ void CompiledModel::export_model(std::ostream& stream) const {
 
     const Config config = _propertiesManager->getConfig();
     if (!config.get<EXPORT_RAW_BLOB>()) {
-        // Work on a copy to not force mutability and ensure thread safety
-        HSMSectionsRegistry hsmSectionsRegistry = _hsmSectionsRegistry;
-        // The values found in the config right before exporting the model are the correct values. Doing this
-        // synchronization informs the sections whether or not encryption should happen, and what is the right callback
-        // for it.
-        sync_encryption_callbacks(hsmSectionsRegistry, config);
-        hsm::write_to(stream, hsmSectionsRegistry);
+        hsm::write_to(stream, _hsmSectionsRegistry);
         return;
     }
 

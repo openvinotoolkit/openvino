@@ -17,16 +17,7 @@ namespace {
 
 using namespace intel_npu;
 
-/**
- * @note @p hsmSectionsRegistry was made a copy on purpose, to prevent data races. The same registry is being held by
- * @ref CompiledModel .
- */
-std::string buildRuntimeRequirements(HSMSectionsRegistry hsmSectionsRegistry,
-                                     const Config& config,
-                                     const Logger& logger) {
-    // First update encryption flag section within the registry according to the content of the config
-    sync_encryption_callbacks(hsmSectionsRegistry, config);
-
+std::string buildRuntimeRequirements(const HSMSectionsRegistry& hsmSectionsRegistry, const Logger& logger) {
     // All the code needed to serialize the requirements is found inside "RuntimeRequirementsSection::encode".
     // Therefore, we'll build a RuntimeRequirementsSection and use it for convenience.
     const auto section =
@@ -260,6 +251,7 @@ void CompiledModelPropertyManager::registerProperties() {
         },
         [this](const ov::Any& value) {
             _config.update(ov::cache_encryption_callbacks.name(), value);
+            sync_encryption_callbacks(_hsmSectionsRegistry, _config);
         }
     );
     // QoS is not supported yet for dynamic graphs
@@ -370,7 +362,7 @@ void CompiledModelPropertyManager::registerProperties() {
             return _graph != nullptr && _graph->get_compatibility_descriptor().has_value();
         },
         [this](const ov::AnyMap&) {
-            return ov::Any(buildRuntimeRequirements(_hsmSectionsRegistry, _config, _logger));
+            return ov::Any(buildRuntimeRequirements(_hsmSectionsRegistry, _logger));
         },
         readOnlySetter);
     // clang-format on
@@ -392,8 +384,8 @@ void sync_encryption_callbacks(HSMSectionsRegistry& hsmSectionsRegistry, const C
 
         casted_section->set_flag(encryptionCallback != nullptr);
     } else {
-        // Although registering the section is not neccessary in the "false" case, we do so for the sake of consistency.
-        // This allows blobs to be "diff-equal" in both unencrypted scenarios.
+        // Although registering the section is not neccessary in the "false" case, we do so for the sake of
+        // consistency. This allows blobs to be "diff-equal" in both unencrypted scenarios.
         hsmSectionsRegistry.register_section(
             std::make_shared<EncryptedSchedulesFlagSection>(encryptionCallback != nullptr));
     }
