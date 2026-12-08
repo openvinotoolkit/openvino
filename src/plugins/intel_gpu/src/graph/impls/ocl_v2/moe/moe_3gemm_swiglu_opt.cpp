@@ -2057,11 +2057,7 @@ public:
         }
         if (split_les || compare) {
             experts.resize(token_num * static_cast<size_t>(max_topk));
-            if (stream.get_queue_type() == cldnn::QueueTypes::in_order) {
-                stream.finish();
-            } else {
-                stream.wait_for_events(events);
-            }
+            stream.wait_for_events(events);
             scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
         }
         if (predict && !predict_before_readback) {
