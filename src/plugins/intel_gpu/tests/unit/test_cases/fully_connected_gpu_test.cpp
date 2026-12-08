@@ -9272,6 +9272,71 @@ TEST(fully_connected_int8_osv32_gemv, multi_token_ks16_ks32_broadcast_peer_i8_f3
         }
     }
 }
+
+TEST(fully_connected_int8_osv32_gemv, wave_tail_k_split_and_uneven_k_guard) {
+    auto& engine = get_test_engine();
+    const auto& dev_info = engine.get_device_info();
+    const bool is_non_immad_igpu = (dev_info.dev_type == cldnn::device_type::integrated_gpu) && !dev_info.supports_immad && dev_info.max_work_group_size >= 128;
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto run_case = [&](size_t k, size_t n, std::initializer_list<int64_t> batches) {
+        auto w_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), static_cast<int64_t>(k)}, data_types::i8, format::bfyx});
+        auto sc_mem = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(n), 1}, data_types::f16, format::bfyx});
+        auto w_vals = rg.generate_random_1d<int8_t>(n * k, -64, 64);
+        auto sc_vals = rg.generate_random_1d<ov::float16>(n, 0.002f, 0.008f, 1000);
+        set_values(w_mem, w_vals);
+        set_values(sc_mem, sc_vals);
+
+        topology topo(input_layout("input", {ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(k)}, data_types::f16, format::bfyx}),
+                      data("weights", w_mem),
+                      data("scale", sc_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 2, 2));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+        network net(engine, topo, config);
+        for (int64_t m_dim : batches) {
+            const size_t m = static_cast<size_t>(m_dim);
+            auto in_mem = engine.allocate_memory({ov::PartialShape{m_dim, static_cast<int64_t>(k)}, data_types::f16, format::bfyx});
+            auto in_vals = rg.generate_random_1d<ov::float16>(m * k, -0.5f, 0.5f);
+            set_values(in_mem, in_vals);
+
+            net.set_input_data("input", in_mem);
+            auto outputs = net.execute();
+            net.get_program()->get_compilation_context().wait_all();
+            outputs = net.execute();
+
+            if (is_non_immad_igpu) {
+                bool saw_gemv = false;
+                for (const auto& kern : net.get_primitive("fc")->get_impl()->get_kernels()) {
+                    if (kern->get_id().find("fully_connected_gpu_gemv") != std::string::npos)
+                        saw_gemv = true;
+                }
+                EXPECT_TRUE(saw_gemv) << "k=" << k << " n=" << n << " m=" << m;
+            }
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_lock(outputs.at("fc").get_memory(), get_test_stream());
+            for (size_t row = 0; row < m; ++row) {
+                for (size_t o = 0; o < n; o += 47) {
+                    double ref = 0.0;
+                    for (size_t c = 0; c < k; ++c) {
+                        ref += static_cast<double>(static_cast<float>(in_vals[row * k + c])) * static_cast<double>(w_vals[o * k + c]);
+                    }
+                    ref *= static_cast<double>(static_cast<float>(sc_vals[o]));
+                    ASSERT_NEAR(static_cast<float>(out_lock[row * n + o]), static_cast<float>(ref), 0.05f) << "k=" << k << " n=" << n << " m=" << m << " row=" << row << " o=" << o;
+                }
+            }
+        }
+    };
+
+    // Wave-tail promotion case (N=3072 -> n_groups=96, K=1024 -> k_blocks=64) at B=1, 2 (KS=16 on 96-EU) and B=4 (2-phase SLM guard -> KS=8)
+    run_case(1024, 3072, {1, 2, 4});
+    // Non-multiple-of-16 k_blocks guard (K=640 -> k_blocks=40): ceil(40/16)=3 vs ceil(40/8)=5 prevents KS=16 regression
+    run_case(640, 3072, {2});
+}
 }  // namespace
 
 // fully_connected_gpu_gemv has no tail handling for a partial OFM tile (GWS[0] = OFM / ofm_per_work_item, LWS[0] = 16).

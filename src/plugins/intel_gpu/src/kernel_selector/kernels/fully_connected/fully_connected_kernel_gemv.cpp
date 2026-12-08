@@ -111,12 +111,47 @@ size_t get_gemv_k_split(const fully_connected_params& fc_params) {
     // at B>=2 (64..192 FMAs per 512B block), scale K-split through {8, 16, 32} until active subgroups cover
     // the device's hardware EU thread slots (e.g. 672 on 96-EU Xe-LP) so FMA and memory latency stay hidden.
     const size_t hw_threads = fc_params.engineInfo.maxThreadsPerDevice > 0 ? static_cast<size_t>(fc_params.engineInfo.maxThreadsPerDevice) : 672;
-    const size_t target_sgs = (in_bf.first <= 1) ? 256 : hw_threads;
+    const size_t threads_per_eu = fc_params.engineInfo.maxThreadsPerExecutionUnit > 0 ? static_cast<size_t>(fc_params.engineInfo.maxThreadsPerExecutionUnit) : 7;
+    const size_t bw_sgs = std::min<size_t>(256, hw_threads);
+    const size_t target_sgs = (in_bf.first <= 1) ? bw_sgs : hw_threads;
     const size_t max_lws_ks = fc_params.engineInfo.maxWorkGroupSize >= simd ? (fc_params.engineInfo.maxWorkGroupSize / simd) : 16;
 
+    // Concurrent workgroups per wave, accounting for integer per-subslice WG packing when geometry is known
+    // (e.g., 56 threads/subslice on Gen9/Gen11 packs 3 WGs at KS=16, not 3.5).
+    const auto concurrent_wgs = [&](size_t k_split) -> size_t {
+        if (fc_params.engineInfo.numSubSlices > 0 && fc_params.engineInfo.numEusPerSubSlice > 0) {
+            const size_t threads_per_ss = static_cast<size_t>(fc_params.engineInfo.numEusPerSubSlice) * threads_per_eu;
+            return static_cast<size_t>(fc_params.engineInfo.numSubSlices) * (threads_per_ss / k_split);
+        }
+        return hw_threads / k_split;
+    };
+
     size_t ks = 8;
-    if (n_groups * ks < target_sgs && k_blocks >= 16 && max_lws_ks >= 16) {
-        ks = 16;
+    if (k_blocks >= 16 && max_lws_ks >= 16) {
+        if (n_groups * ks < target_sgs) {
+            ks = 16;
+        } else if (in_bf.first <= 3 && k_blocks >= 32) {
+            // Wave-tail mitigation: when n_groups barely spills past 1..2 full waves at KS=8 and leaves an
+            // under-filled tail wave (< target_sgs active subgroups), compare effective wave cost at KS=16
+            // (including ceil(k_blocks / ks) per-thread K-iteration balance) and promote if >= 10% cheaper.
+            const size_t wgs8 = concurrent_wgs(8);
+            const size_t wgs16 = concurrent_wgs(16);
+            if (wgs8 > 0 && wgs16 > 0 && n_groups > wgs8 && n_groups < 3 * wgs8) {
+                const size_t rem8 = n_groups % wgs8;
+                if (rem8 > 0 && rem8 * 8 < target_sgs) {
+                    const size_t floor8 = (target_sgs + 7) / 8;
+                    const size_t floor16 = (target_sgs + 15) / 16;
+                    const size_t waves8 = (n_groups / wgs8) * wgs8 + std::max(rem8, floor8);
+                    const size_t rem16 = n_groups % wgs16;
+                    const size_t waves16 = (n_groups / wgs16) * wgs16 + (rem16 > 0 ? std::max(rem16, floor16) : 0);
+                    const size_t k_iters8 = (k_blocks + 7) / 8;
+                    const size_t k_iters16 = (k_blocks + 15) / 16;
+                    if (waves16 * (2 * k_iters16) * 10 <= waves8 * k_iters8 * 9) {
+                        ks = 16;
+                    }
+                }
+            }
+        }
     }
     if (in_bf.first > 1 && n_groups * ks < target_sgs && k_blocks >= 32 && max_lws_ks >= 32) {
         ks = 32;
