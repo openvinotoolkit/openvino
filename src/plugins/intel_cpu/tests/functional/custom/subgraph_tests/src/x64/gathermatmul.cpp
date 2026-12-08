@@ -3,10 +3,14 @@
 //
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "custom/subgraph_tests/src/classes/moe.hpp"
+#include "openvino/core/parallel.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 using namespace CPUTestUtils;
 namespace ov {
@@ -516,15 +520,55 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_parallel_requests,
                                             ::testing::Values(true)),  // use_matmul_decompression_impl
                          MoECompressedWeightsParallelRequestsTest::getTestCaseName);
 
+namespace {
+// True when the GatherMatmul nodes must take the AMX bf16 expert-parallel path: an AMX CPU, bf16 inference and the
+// threadpool runtime, which the one-core GEMMs need.
+bool expert_parallel_expected(const ov::AnyMap& configuration) {
+#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
+    const auto precision = configuration.find(ov::hint::inference_precision.name());
+    return ov::with_cpu_x86_avx512_core_amx_bf16() && precision != configuration.end() &&
+           precision->second.as<ov::element::Type>() == ov::element::bf16;
+#else
+    (void)configuration;
+    return false;
+#endif
+}
+
+// The expert-parallel path and the per-gather-index loop give the same values, so a comparison with the reference
+// passes on either one. Each GatherMatmul node of the last inference must report the implementation of the
+// expert-parallel GEMMs, an AMX one. The per-gather-index loop reports an "unknown" one.
+void expect_expert_parallel_path(const ov::CompiledModel& compiled_model) {
+    size_t gather_matmuls = 0;
+    for (const auto& node : compiled_model.get_runtime_model()->get_ops()) {
+        const auto& rt_info = node->get_rt_info();
+        if (rt_info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() != "GatherMatmul") {
+            continue;
+        }
+        gather_matmuls++;
+        const auto impl_type = rt_info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+        EXPECT_NE(impl_type.find("amx"), std::string::npos)
+            << node->get_friendly_name() << " reports " << impl_type
+            << ": the expert-parallel path was not selected, so the per-gather-index loop ran";
+    }
+    EXPECT_GT(gather_matmuls, 0u) << "the runtime model has no GatherMatmul node";
+}
+}  // namespace
+
 TEST_P(MoESubgraphRowPatternTest, CompareWithRefs) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
     run();
+    if (expert_parallel_expected(configuration)) {
+        expect_expert_parallel_path(compiledModel);
+    }
     check_results();
 }
 
 TEST_P(MoECompressedWeightsRowPatternTest, CompareWithRefs) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
     run();
+    if (expert_parallel_expected(configuration)) {
+        expect_expert_parallel_path(compiledModel);
+    }
     check_results();
 }
 

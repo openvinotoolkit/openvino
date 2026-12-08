@@ -571,9 +571,11 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
     auto scratchPadDesc = creatorsMap.at(LayoutType::ncsp)->createSharedDesc(ov::element::u8, Shape({totalSize}));
     m_tmpInpBuffer = m_context->getScratchPad()->createScratchPadMem(scratchPadDesc);
 
-    // The GEMMs are created in execute(), each sized to the rows its gather index receives, so the oneDNN
-    // primitive that will run is not known here. DNNL_VERBOSE reports the implementation.
-    m_implType = impl_desc_type::unknown;
+    // The expert-parallel path runs only its one-core GEMMs, created once for all task heights: report the
+    // implementation of the first one, so that the execution graph shows which path the node took. The
+    // per-gather-index loop creates its GEMMs in execute(), each sized to the rows its gather index receives, so the
+    // oneDNN primitive that will run is not known here. DNNL_VERBOSE reports the implementation.
+    m_implType = m_expertParallelOk ? m_epGemms.front()->get_impl_type() : impl_desc_type::unknown;
     return true;
 }
 
