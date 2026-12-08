@@ -43,12 +43,6 @@ protected:
     utils::ReductionType reductionType;
 
 private:
-#if defined(OV_CPU_WITH_ACL)
-    // Whether an f16 reduction that accumulates runs on the AArch64 f16 executor (f32 accumulation), rather than on
-    // f32 ACL tensors.
-    bool runsOnF16Executor(std::vector<int> axes, const ov::PartialShape& shape) const;
-#endif
-
     ElementType netPrecision;
 };
 
