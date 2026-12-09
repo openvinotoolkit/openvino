@@ -7,93 +7,221 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <type_traits>
+#include <numeric>
+#include <vector>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
-#include "openvino/core/type/bfloat16.hpp"
-#include "openvino/core/type/float16.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/equal.hpp"
+#include "openvino/op/reduce_logical_and.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/util/broadcast_base.hpp"
+#include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/symbolic_transformations/utils.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
+namespace v1 = ov::op::v1;
 namespace v13 = ov::op::v13;
 
 namespace ov::pass {
 
 namespace {
 
-template <typename T>
-bool is_all_zero_float(const v0::Constant& constant, size_t count) {
-    const auto* data = constant.get_data_ptr<T>();
-    if (!data) {
+bool dim_is_one(const ov::Dimension& dim) {
+    return dim.is_static() && dim.get_length() == 1;
+}
+
+bool is_nop_mask_constant(const std::shared_ptr<v0::Constant>& constant) {
+    const auto& const_et = constant->get_element_type();
+    const auto& shape = constant->get_shape();
+    if (ov::shape_size(shape) == 0 || !constant->get_data_ptr()) {
         return false;
     }
-    auto is_zero = [](const T& val) {
-        if constexpr (std::is_same_v<T, double>) {
-            return val == 0.0;
-        } else {
-            return static_cast<float>(val) == 0.0f;
+
+    // Check element 0 via folded OV ops (O(1)). When all elements are bitwise identical
+    // (cached on Constant, the common case for exported no-op masks), this avoids materializing
+    // a full-size Equal output tensor.
+    const auto first_elem = std::make_shared<v0::Constant>(const_et, Shape{}, constant->get_data_ptr());
+    std::shared_ptr<v0::Constant> zero_const;
+    if (const_et == element::boolean) {
+        if (!first_elem->cast_vector<bool>()[0]) {
+            return false;
         }
+    } else {
+        zero_const = v0::Constant::create(const_et, Shape{}, {0});
+        const auto first_eq =
+            ov::as_type_ptr<v0::Constant>(ov::op::util::make_try_fold<v1::Equal>(first_elem, zero_const));
+        if (!first_eq || !first_eq->cast_vector<bool>()[0]) {
+            return false;
+        }
+    }
+
+    if (constant->get_all_data_elements_bitwise_identical() || shape.empty()) {
+        return true;
+    }
+
+    // Fallback for non-bitwise-identical constants (e.g. mixed +0.0 / -0.0 floats): evaluate
+    // element-wise comparison and logical-AND reduction via folded OV ops.
+    std::shared_ptr<Node> eq_node = constant;
+    if (const_et != element::boolean) {
+        eq_node = ov::op::util::make_try_fold<v1::Equal>(constant, zero_const);
+        if (!ov::is_type<v0::Constant>(eq_node)) {
+            return false;
+        }
+    }
+    std::vector<int64_t> axes(shape.size());
+    std::iota(axes.begin(), axes.end(), 0);
+    const auto axes_const = v0::Constant::create(element::i64, Shape{axes.size()}, axes);
+    const auto all_nop =
+        ov::as_type_ptr<v0::Constant>(ov::op::util::make_try_fold<v1::ReduceLogicalAnd>(eq_node, axes_const, false));
+    return all_nop && all_nop->cast_vector<bool>()[0];
+}
+
+// Proves that `bcast` cannot reject any runtime target_shape accepted by the rest of the model,
+// so bypassing it cannot silently accept inputs that the original Broadcast would have rejected.
+bool is_broadcast_compatible_with_source(const ov::op::util::BroadcastBase& bcast) {
+    const auto& src_ps = bcast.get_input_partial_shape(0);
+    const auto& target_shape_ps = bcast.get_input_partial_shape(1);
+    const auto& out_ps = bcast.get_output_partial_shape(0);
+    if (!src_ps.is_static() || !target_shape_ps.is_static() || target_shape_ps.size() != 1 ||
+        out_ps.rank().is_dynamic()) {
+        return false;
+    }
+
+    const auto src_shape = src_ps.to_shape();
+    const int64_t src_rank = static_cast<int64_t>(src_shape.size());
+    const int64_t target_rank = target_shape_ps[0].get_length();
+    const int64_t out_rank = out_ps.rank().get_length();
+    const auto& mode = bcast.get_broadcast_spec();
+
+    ov::PartialShape target_ps;
+    bool target_ps_evaluated = false;
+    bool target_ps_valid = false;
+    auto get_target_ps = [&]() -> const ov::PartialShape* {
+        if (!target_ps_evaluated) {
+            target_ps_evaluated = true;
+            target_ps_valid = ov::util::evaluate_as_partial_shape(bcast.input_value(1), target_ps) &&
+                              target_ps.rank().is_static() && target_ps.rank().get_length() == target_rank;
+        }
+        return target_ps_valid ? &target_ps : nullptr;
     };
-    if (!is_zero(data[0])) {
-        return false;
-    }
-    if (constant.get_all_data_elements_bitwise_identical()) {
+
+    switch (mode.m_type) {
+    case op::BroadcastType::NUMPY: {
+        if (target_rank != out_rank || src_rank > out_rank) {
+            return false;
+        }
+        const int64_t offset = out_rank - src_rank;
+        for (int64_t i = 0; i < src_rank; ++i) {
+            if (src_shape[i] == 1) {
+                continue;
+            }
+            const auto& out_dim = out_ps[offset + i];
+            if (!out_dim.is_static() || out_dim.get_length() != static_cast<int64_t>(src_shape[i])) {
+                return false;
+            }
+        }
         return true;
     }
-    return std::all_of(data + 1, data + count, is_zero);
-}
-
-bool is_all_true_bool(const v0::Constant& constant, size_t count) {
-    const auto* data = constant.get_data_ptr<uint8_t>();
-    if (!data || data[0] == 0) {
-        return false;
-    }
-    if (constant.get_all_data_elements_bitwise_identical()) {
+    case op::BroadcastType::BIDIRECTIONAL: {
+        if (out_rank != std::max(src_rank, target_rank)) {
+            return false;
+        }
+        const int64_t src_pad = out_rank - src_rank;
+        const int64_t target_pad = out_rank - target_rank;
+        for (int64_t i = 0; i < src_rank; ++i) {
+            if (src_shape[i] == 1) {
+                continue;
+            }
+            const int64_t out_idx = src_pad + i;
+            if (out_idx < target_pad) {
+                continue;
+            }
+            const auto* tps = get_target_ps();
+            if (!tps) {
+                return false;
+            }
+            const auto& target_dim = (*tps)[out_idx - target_pad];
+            if (!target_dim.is_static() ||
+                (target_dim.get_length() != 1 && target_dim.get_length() != static_cast<int64_t>(src_shape[i]))) {
+                return false;
+            }
+        }
         return true;
     }
-    return std::all_of(data + 1, data + count, [](uint8_t v) {
-        return v != 0;
-    });
-}
-
-bool is_nop_mask_constant(const v0::Constant& constant, const element::Type& mask_et) {
-    const size_t count = ov::shape_size(constant.get_shape());
-    if (count == 0) {
-        return false;
+    case op::BroadcastType::PDPD: {
+        if (target_rank != out_rank) {
+            return false;
+        }
+        const int64_t start_axis = (mode.m_axis == -1) ? (target_rank - src_rank) : mode.m_axis;
+        if (start_axis < 0 || start_axis + src_rank > target_rank) {
+            return false;
+        }
+        for (int64_t i = 0; i < src_rank; ++i) {
+            if (src_shape[i] == 1) {
+                continue;
+            }
+            const auto* tps = get_target_ps();
+            if (!tps) {
+                return false;
+            }
+            const auto& target_dim = (*tps)[start_axis + i];
+            if (!target_dim.is_static() ||
+                (target_dim.get_length() != 1 && target_dim.get_length() != static_cast<int64_t>(src_shape[i]))) {
+                return false;
+            }
+        }
+        return true;
     }
-    const auto& const_et = constant.get_element_type();
-    if (mask_et == element::boolean) {
-        return const_et == element::boolean && is_all_true_bool(constant, count);
+    case op::BroadcastType::NONE: {
+        if (bcast.get_input_size() < 3 || target_rank != out_rank) {
+            return false;
+        }
+        const auto axes_const = ov::util::get_constant_from_source(bcast.input_value(2));
+        if (!axes_const || axes_const->get_shape().size() != 1) {
+            return false;
+        }
+        const auto axes = axes_const->cast_vector<int64_t>();
+        for (size_t i = 0; i < axes.size(); ++i) {
+            if (axes[i] < 0 || axes[i] >= out_rank) {
+                return false;
+            }
+            if (i > 0 && axes[i] <= axes[i - 1]) {
+                return false;
+            }
+        }
+        if (src_rank == 0) {
+            if (axes.empty()) {
+                return true;
+            }
+            return axes.size() == 1 && dim_is_one(out_ps[axes[0]]);
+        }
+        if (static_cast<int64_t>(axes.size()) != src_rank) {
+            return false;
+        }
+        for (int64_t i = 0; i < src_rank; ++i) {
+            if (src_shape[i] == 1) {
+                continue;
+            }
+            const auto& out_dim = out_ps[axes[i]];
+            if (!out_dim.is_static() || out_dim.get_length() != static_cast<int64_t>(src_shape[i])) {
+                return false;
+            }
+        }
+        return true;
     }
-    if (!mask_et.is_real() || !const_et.is_real()) {
-        return false;
-    }
-    switch (const_et) {
-    case element::f32:
-        return is_all_zero_float<float>(constant, count);
-    case element::f16:
-        return is_all_zero_float<ov::float16>(constant, count);
-    case element::bf16:
-        return is_all_zero_float<ov::bfloat16>(constant, count);
-    case element::f64:
-        return is_all_zero_float<double>(constant, count);
     default:
         return false;
     }
-}
-
-bool dim_is_one(const ov::Dimension& dim) {
-    return dim.is_static() && dim.get_length() == 1;
 }
 
 // Verifies that removing or collapsing `attn_mask` to a scalar cannot change SDPA output shape
@@ -105,9 +233,6 @@ bool is_mask_shape_non_broadcasting(const ov::PartialShape& q_ps,
     const int64_t mask_rank = mask_ps.rank().get_length();
     if (mask_rank == 0) {
         return true;
-    }
-    if (mask_rank < 2) {
-        return false;
     }
 
     const int64_t q_rank = q_ps.rank().get_length();
@@ -156,25 +281,74 @@ bool is_mask_shape_non_broadcasting(const ov::PartialShape& q_ps,
 EliminateNopSDPAMask::EliminateNopSDPAMask() {
     MATCHER_SCOPE(EliminateNopSDPAMask);
 
+    const auto is_bool = pattern::type_matches(element::boolean);
+    const auto is_supported_float =
+        pattern::type_matches_any({element::f16, element::bf16, element::f32, element::f64});
+    const auto is_valid_mask_rank = pattern::rank_equals(0) || pattern::rank_more_than(1);
+    const auto is_non_empty_const = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto& ps = output.get_partial_shape();
+            return ps.is_static() && ov::shape_size(ps.to_shape()) > 0;
+        },
+        "is_non_empty_const");
+    const auto broadcast_is_compatible = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto bcast = ov::as_type_ptr<ov::op::util::BroadcastBase>(output.get_node_shared_ptr());
+            return bcast && is_broadcast_compatible_with_source(*bcast);
+        },
+        "broadcast_is_compatible_with_source");
+    const auto preserves_output_type_without_mask = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto* node = output.get_node();
+            const auto& out_et = output.get_element_type();
+            return node->get_input_element_type(0) == out_et || node->get_input_element_type(1) == out_et ||
+                   node->get_input_element_type(2) == out_et;
+        },
+        "preserves_output_type_without_mask");
+    const auto mask_is_not_canonical_scalar = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto mask_out = output.get_node()->input_value(3);
+            return !(ov::is_type<v0::Constant>(mask_out.get_node_shared_ptr()) &&
+                     mask_out.get_element_type() == output.get_element_type() &&
+                     mask_out.get_partial_shape() == PartialShape{});
+        },
+        "mask_is_not_canonical_scalar");
+
     auto q_m = pattern::any_input(pattern::rank_more_than(2));
     auto k_m = pattern::any_input(pattern::rank_more_than(2));
     auto v_m = pattern::any_input(pattern::rank_more_than(2));
 
-    auto const_m = pattern::wrap_const();
-    auto pre_convert_m = pattern::optional<v0::Convert>({const_m});
-    auto bcast_2in_m = pattern::wrap_type<ov::op::util::BroadcastBase>({pre_convert_m, pattern::any_input()});
-    auto bcast_3in_m =
-        pattern::wrap_type<ov::op::util::BroadcastBase>({pre_convert_m, pattern::any_input(), pattern::any_input()});
-    auto bcast_or_const_m = pre_convert_m | bcast_2in_m | bcast_3in_m;
-    auto post_convert_m = pattern::optional<v0::Convert>({bcast_or_const_m});
+    auto make_typed_mask = [&](const pattern::op::Predicate& et_pred,
+                               std::shared_ptr<Node>& out_const) -> std::shared_ptr<Node> {
+        out_const = pattern::wrap_type<v0::Constant>(et_pred && is_non_empty_const);
+        auto pre_convert = pattern::optional<v0::Convert>({out_const}, et_pred);
+        auto bcast_2in = pattern::wrap_type<ov::op::util::BroadcastBase>({pre_convert, pattern::any_input()},
+                                                                         broadcast_is_compatible);
+        auto bcast_3in =
+            pattern::wrap_type<ov::op::util::BroadcastBase>({pre_convert, pattern::any_input(), pattern::any_input()},
+                                                            broadcast_is_compatible);
+        auto bcast_or_src = pre_convert | bcast_2in | bcast_3in;
+        auto post_convert = pattern::optional<v0::Convert>({bcast_or_src}, et_pred);
+        return std::make_shared<pattern::op::Label>(element::dynamic,
+                                                    PartialShape::dynamic(),
+                                                    et_pred && is_valid_mask_rank,
+                                                    OutputVector{post_convert});
+    };
 
-    auto sdpa_4_m =
-        pattern::wrap_type<v13::ScaledDotProductAttention>({q_m, k_m, v_m, post_convert_m}, {{"causal", false}});
+    std::shared_ptr<Node> bool_const_m;
+    std::shared_ptr<Node> float_const_m;
+    auto mask_m = make_typed_mask(is_bool, bool_const_m) | make_typed_mask(is_supported_float, float_const_m);
+
+    auto sdpa_4_m = pattern::wrap_type<v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m},
+                                                                       preserves_output_type_without_mask,
+                                                                       {{"causal", false}});
     auto sdpa_5_m =
-        pattern::wrap_type<v13::ScaledDotProductAttention>({q_m, k_m, v_m, post_convert_m, pattern::any_input()},
+        pattern::wrap_type<v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m, pattern::any_input()},
+                                                           is_supported_float && mask_is_not_canonical_scalar,
                                                            {{"causal", false}});
     auto sdpa_6_m = pattern::wrap_type<v13::ScaledDotProductAttention>(
-        {q_m, k_m, v_m, post_convert_m, pattern::any_input(), pattern::any_input()},
+        {q_m, k_m, v_m, mask_m, pattern::any_input(), pattern::any_input()},
+        is_supported_float && mask_is_not_canonical_scalar,
         {{"causal", false}});
     auto sdpa_m = sdpa_4_m | sdpa_5_m | sdpa_6_m;
 
@@ -187,62 +361,36 @@ EliminateNopSDPAMask::EliminateNopSDPAMask() {
             return false;
         }
 
-        const auto mask_out = sdpa->input_value(3);
-        const auto& mask_ps = mask_out.get_partial_shape();
-        if (mask_ps.rank().is_dynamic()) {
-            return false;
-        }
-
-        const auto& mask_et = mask_out.get_element_type();
-        if (mask_et != element::boolean && !mask_et.is_real()) {
-            return false;
-        }
-
-        if (pattern_map.count(pre_convert_m)) {
-            const auto& pre_et = pattern_map.at(pre_convert_m).get_element_type();
-            if (mask_et == element::boolean ? pre_et != element::boolean : !pre_et.is_real()) {
-                return false;
-            }
-        }
-
-        const size_t input_size = sdpa->get_input_size();
-        const auto target_et = sdpa->get_output_element_type(0);
-        if (input_size >= 5) {
-            if (target_et.is_dynamic() || !target_et.is_real()) {
-                return false;
-            }
-            // Already canonical scalar 0.0 constant of the matching floating-point type: keep pass idempotent.
-            if (ov::is_type<v0::Constant>(mask_out.get_node_shared_ptr()) && mask_et == target_et &&
-                mask_ps == PartialShape{}) {
-                return false;
-            }
-        }
-
         if (!is_mask_shape_non_broadcasting(sdpa->get_input_partial_shape(0),
                                             sdpa->get_input_partial_shape(1),
                                             sdpa->get_input_partial_shape(2),
-                                            mask_ps)) {
+                                            sdpa->get_input_partial_shape(3))) {
             return false;
         }
 
-        const auto mask_const = ov::as_type_ptr<v0::Constant>(pattern_map.at(const_m).get_node_shared_ptr());
+        const auto const_it =
+            pattern_map.count(bool_const_m) ? pattern_map.find(bool_const_m) : pattern_map.find(float_const_m);
+        OPENVINO_ASSERT(const_it != pattern_map.end(), "EliminateNopSDPAMask: expected matched mask Constant");
+        const auto mask_const = ov::as_type_ptr<v0::Constant>(const_it->second.get_node_shared_ptr());
         OPENVINO_ASSERT(mask_const, "EliminateNopSDPAMask: matched constant is expected to be v0::Constant");
-        if (!is_nop_mask_constant(*mask_const, mask_et)) {
+        if (!is_nop_mask_constant(mask_const)) {
             return false;
         }
 
-        if (input_size == 4) {
+        if (sdpa->get_input_size() == 4) {
             auto new_sdpa = std::make_shared<v13::ScaledDotProductAttention>(sdpa->input_value(0),
                                                                              sdpa->input_value(1),
                                                                              sdpa->input_value(2),
                                                                              false);
+            OPENVINO_ASSERT(new_sdpa->get_output_element_type(0) == sdpa->get_output_element_type(0),
+                            "EliminateNopSDPAMask: 3-input SDPA output element type mismatch");
             new_sdpa->set_friendly_name(sdpa->get_friendly_name());
             ov::copy_runtime_info(sdpa, new_sdpa);
             ov::replace_node(sdpa, new_sdpa);
             return true;
         }
 
-        auto zero_mask = v0::Constant::create(target_et, Shape{}, {0});
+        auto zero_mask = v0::Constant::create(sdpa->get_output_element_type(0), Shape{}, {0});
         ov::copy_runtime_info(sdpa, zero_mask);
         sdpa->input(3).replace_source_output(zero_mask);
         sdpa->validate_and_infer_types();

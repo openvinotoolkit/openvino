@@ -702,3 +702,304 @@ TEST_F(EliminateNopSDPAMaskTest, Negative_AlreadyCanonicalScalarZeroWithScale) {
     auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
     model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
 }
+
+// ----------------------------- Broadcast compatibility & dynamic-type regressions -----------------------------
+
+TEST_F(TransformationTestsF, EliminateNopSDPAMask_Negative_NumpyBroadcastNonUnitConstToDynamicTarget) {
+    // [16, 16] all-true constant broadcast in NUMPY mode to [1, 1, Q[-2], K[-2]] fails at runtime
+    // when sequence lengths are e.g. 8, so the Broadcast must NOT be eliminated.
+    const PartialShape qkv_shape{1, 6, Dimension::dynamic(), 64};
+    auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+
+    auto q_shape_of = std::make_shared<v3::ShapeOf>(q);
+    auto k_shape_of = std::make_shared<v3::ShapeOf>(k);
+    auto axis = v0::Constant::create(element::i64, Shape{}, {0});
+    auto seq_idx = v0::Constant::create(element::i64, Shape{1}, {2});
+    auto l_dim = std::make_shared<v8::Gather>(q_shape_of, seq_idx, axis);
+    auto s_dim = std::make_shared<v8::Gather>(k_shape_of, seq_idx, axis);
+    auto ones = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+    auto mask_target_shape = std::make_shared<v0::Concat>(OutputVector{ones, l_dim, s_dim}, 0);
+    auto non_unit_true = make_nop_const(element::boolean, Shape{16, 16});
+    auto mask = std::make_shared<v3::Broadcast>(non_unit_true, mask_target_shape, op::BroadcastType::NUMPY);
+
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    manager.set_per_pass_validation(false);
+    manager.register_pass<ov::pass::SymbolicPropagation>();
+    manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+}
+
+TEST_F(TransformationTestsF, EliminateNopSDPAMask_Negative_BidirectionalBroadcastNonUnitConstToDynamicTarget) {
+    const PartialShape qkv_shape{1, 6, Dimension::dynamic(), 64};
+    auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+
+    auto q_shape_of = std::make_shared<v3::ShapeOf>(q);
+    auto k_shape_of = std::make_shared<v3::ShapeOf>(k);
+    auto axis = v0::Constant::create(element::i64, Shape{}, {0});
+    auto seq_idx = v0::Constant::create(element::i64, Shape{1}, {2});
+    auto l_dim = std::make_shared<v8::Gather>(q_shape_of, seq_idx, axis);
+    auto s_dim = std::make_shared<v8::Gather>(k_shape_of, seq_idx, axis);
+    auto ones = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+    auto mask_target_shape = std::make_shared<v0::Concat>(OutputVector{ones, l_dim, s_dim}, 0);
+    auto non_unit_true = make_nop_const(element::boolean, Shape{16, 16});
+    auto mask = std::make_shared<v3::Broadcast>(non_unit_true, mask_target_shape, op::BroadcastType::BIDIRECTIONAL);
+
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    manager.set_per_pass_validation(false);
+    manager.register_pass<ov::pass::SymbolicPropagation>();
+    manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+}
+
+TEST_F(TransformationTestsF, EliminateNopSDPAMask_Negative_PdpdBroadcastNonUnitConstToDynamicTarget) {
+    const PartialShape qkv_shape{1, 6, Dimension::dynamic(), 64};
+    auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+
+    auto q_shape_of = std::make_shared<v3::ShapeOf>(q);
+    auto k_shape_of = std::make_shared<v3::ShapeOf>(k);
+    auto axis = v0::Constant::create(element::i64, Shape{}, {0});
+    auto seq_idx = v0::Constant::create(element::i64, Shape{1}, {2});
+    auto l_dim = std::make_shared<v8::Gather>(q_shape_of, seq_idx, axis);
+    auto s_dim = std::make_shared<v8::Gather>(k_shape_of, seq_idx, axis);
+    auto ones = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+    auto mask_target_shape = std::make_shared<v0::Concat>(OutputVector{ones, l_dim, s_dim}, 0);
+    auto non_unit_true = make_nop_const(element::boolean, Shape{16, 16});
+    auto mask = std::make_shared<v3::Broadcast>(non_unit_true,
+                                                mask_target_shape,
+                                                op::BroadcastModeSpec(op::BroadcastType::PDPD, -1));
+
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    manager.set_per_pass_validation(false);
+    manager.register_pass<ov::pass::SymbolicPropagation>();
+    manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+}
+
+TEST_F(TransformationTestsF, EliminateNopSDPAMask_Negative_ExplicitBroadcastNonUnitConstToDynamicTarget) {
+    const PartialShape qkv_shape{1, 6, Dimension::dynamic(), 64};
+    auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+
+    auto q_shape_of = std::make_shared<v3::ShapeOf>(q);
+    auto k_shape_of = std::make_shared<v3::ShapeOf>(k);
+    auto axis = v0::Constant::create(element::i64, Shape{}, {0});
+    auto seq_idx = v0::Constant::create(element::i64, Shape{1}, {2});
+    auto l_dim = std::make_shared<v8::Gather>(q_shape_of, seq_idx, axis);
+    auto s_dim = std::make_shared<v8::Gather>(k_shape_of, seq_idx, axis);
+    auto ones = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+    auto mask_target_shape = std::make_shared<v0::Concat>(OutputVector{ones, l_dim, s_dim}, 0);
+    auto axes_mapping = v0::Constant::create(element::i64, Shape{2}, {2, 3});
+    auto non_unit_true = make_nop_const(element::boolean, Shape{16, 16});
+    auto mask =
+        std::make_shared<v3::Broadcast>(non_unit_true, mask_target_shape, axes_mapping, op::BroadcastType::EXPLICIT);
+
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    manager.set_per_pass_validation(false);
+    manager.register_pass<ov::pass::SymbolicPropagation>();
+    manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Negative_ExplicitBroadcastDynamicAxesMapping) {
+    const PartialShape qkv_shape{1, 6, 16, 64};
+    auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto axes_mapping = std::make_shared<v0::Parameter>(element::i64, Shape{2});
+    auto target_shape = v0::Constant::create(element::i64, Shape{4}, {1, 1, 16, 16});
+    auto unit_true = make_nop_const(element::boolean, Shape{1, 1});
+    auto mask = std::make_shared<v3::Broadcast>(unit_true, target_shape, axes_mapping, op::BroadcastType::EXPLICIT);
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v, axes_mapping});
+}
+
+TEST_F(TransformationTestsF, EliminateNopSDPAMask_Negative_ExplicitBroadcastScalarWithDynamicMappedAxis) {
+    const PartialShape qkv_shape{Dimension::dynamic(), 6, 16, 64};
+    auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+
+    auto q_shape_of = std::make_shared<v3::ShapeOf>(q);
+    auto axis = v0::Constant::create(element::i64, Shape{}, {0});
+    auto batch_idx = v0::Constant::create(element::i64, Shape{1}, {0});
+    auto b_dim = std::make_shared<v8::Gather>(q_shape_of, batch_idx, axis);
+    auto rest = v0::Constant::create(element::i64, Shape{3}, {1, 16, 16});
+    auto mask_target_shape = std::make_shared<v0::Concat>(OutputVector{b_dim, rest}, 0);
+    auto axes_mapping = v0::Constant::create(element::i64, Shape{1}, {0});
+    auto scalar_true = make_nop_const(element::boolean, Shape{});
+    auto mask =
+        std::make_shared<v3::Broadcast>(scalar_true, mask_target_shape, axes_mapping, op::BroadcastType::EXPLICIT);
+
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    manager.set_per_pass_validation(false);
+    manager.register_pass<ov::pass::SymbolicPropagation>();
+    manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+}
+
+TEST_F(TransformationTestsF, EliminateNopSDPAMask_Positive_ExplicitBroadcastOnesToDynamicSymbolicTarget) {
+    const PartialShape q_shape{Dimension::dynamic(), 6, Dimension::dynamic(), 64};
+    const PartialShape k_shape{Dimension::dynamic(), 6, Dimension::dynamic(), 64};
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f16, q_shape);
+        auto k = std::make_shared<v0::Parameter>(element::f16, k_shape);
+        auto v = std::make_shared<v0::Parameter>(element::f16, k_shape);
+
+        auto q_shape_of = std::make_shared<v3::ShapeOf>(q);
+        auto k_shape_of = std::make_shared<v3::ShapeOf>(k);
+        auto axis = v0::Constant::create(element::i64, Shape{}, {0});
+        auto seq_idx = v0::Constant::create(element::i64, Shape{1}, {2});
+        auto l_dim = std::make_shared<v8::Gather>(q_shape_of, seq_idx, axis);
+        auto s_dim = std::make_shared<v8::Gather>(k_shape_of, seq_idx, axis);
+        auto ones = v0::Constant::create(element::i64, Shape{2}, {1, 1});
+        auto mask_target_shape = std::make_shared<v0::Concat>(OutputVector{ones, l_dim, s_dim}, 0);
+        auto axes_mapping = v0::Constant::create(element::i64, Shape{2}, {2, 3});
+        auto unit_true = make_nop_const(element::boolean, Shape{1, 1});
+        auto mask =
+            std::make_shared<v3::Broadcast>(unit_true, mask_target_shape, axes_mapping, op::BroadcastType::EXPLICIT);
+
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+        manager.set_per_pass_validation(false);
+        manager.register_pass<ov::pass::SymbolicPropagation>();
+        manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f16, q_shape);
+        auto k = std::make_shared<v0::Parameter>(element::f16, k_shape);
+        auto v = std::make_shared<v0::Parameter>(element::f16, k_shape);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Positive_NumpyBroadcastStaticMatchingNonUnitConst) {
+    const PartialShape qkv_shape{1, 6, 16, 64};
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto non_unit_true = make_nop_const(element::boolean, Shape{16, 16});
+        auto target_shape = v0::Constant::create(element::i64, Shape{4}, {1, 1, 16, 16});
+        auto mask = std::make_shared<v3::Broadcast>(non_unit_true, target_shape, op::BroadcastType::NUMPY);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Negative_DynamicTypedQKVWithFloatZeroMask_FourInputs) {
+    // Original SDPA infers f32 output from the f32 mask; removing it would lose the f32 output type.
+    const PartialShape qkv_shape{1, 6, 16, 64};
+    auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+    auto mask = make_nop_const(element::f32, Shape{1, 1, 16, 16});
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Positive_DynamicTypedQKVWithBoolTrueMask_FourInputs) {
+    // Boolean mask does not constrain SDPA output element type (stays dynamic), so removal preserves it.
+    const PartialShape qkv_shape{1, 6, 16, 64};
+    {
+        auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto mask = make_nop_const(element::boolean, Shape{1, 1, 16, 16});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Positive_DynamicTypedQKVWithFloatZeroMaskAndScale_FiveInputs) {
+    // Replacing the f32 mask with scalar f32 0.0 keeps the f32 output element type.
+    const PartialShape qkv_shape{1, 6, 16, 64};
+    {
+        auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto mask = make_nop_const(element::f32, Shape{1, 1, 16, 16});
+        auto scale = v0::Constant::create(element::f32, Shape{}, {0.125f});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, scale, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto zero_mask = v0::Constant::create(element::f32, Shape{}, {0.0f});
+        auto scale = v0::Constant::create(element::f32, Shape{}, {0.125f});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Positive_MixedDynamicAndStaticQKVWithFloatZeroMask_FourInputs) {
+    const PartialShape qkv_shape{1, 6, 16, 64};
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f32, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto mask = make_nop_const(element::f32, Shape{1, 1, 16, 16});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f32, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
+
+TEST_F(EliminateNopSDPAMaskTest, Negative_F64AllIdenticalSmallNonZero) {
+    const PartialShape qkv_shape{1, 2, 2, 8};
+    auto q = std::make_shared<v0::Parameter>(element::f64, qkv_shape);
+    auto k = std::make_shared<v0::Parameter>(element::f64, qkv_shape);
+    auto v = std::make_shared<v0::Parameter>(element::f64, qkv_shape);
+    std::vector<double> vals{1e-300, 1e-300, 1e-300, 1e-300};
+    auto mask = v0::Constant::create(element::f64, Shape{1, 1, 2, 2}, vals);
+    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+    model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+}
+
+TEST_F(EliminateNopSDPAMaskTest, MixedPositiveAndNegativeZeroF16Mask) {
+    const PartialShape qkv_shape{1, 4, 2, 8};
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto mask = v0::Constant::create(element::f16, Shape{1, 1, 2, 2}, std::vector<float>{0.0f, -0.0f, -0.0f, 0.0f});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, false);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
