@@ -14,6 +14,7 @@
 #include "openvino/runtime/exec_model_info.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "utils/fusing_test_utils.hpp"
 
 using namespace CPUTestUtils;
 
@@ -104,6 +105,7 @@ protected:
         inputs.insert({funcInput.get_node_shared_ptr(), tensor});
     }
 
+#if defined(OPENVINO_ARCH_ARM64)
     void checkIntegerFullyConnectedWithF32Output() {
         const auto runtime_model = compiledModel.get_runtime_model();
         size_t expected_fc_count = 0;
@@ -132,6 +134,7 @@ protected:
             << " FullyConnected to use integer precision with an f32 output; observed FC paths: "
             << ov::test::utils::vec2str(observed_fc_paths);
     }
+#endif
 };
 
 TEST_P(FCAndFQ, CompareWithRefs) {
@@ -139,7 +142,10 @@ TEST_P(FCAndFQ, CompareWithRefs) {
     // This used to SIGSEGV in compile_model(), so completing run() is itself part of the check.
     run();
 
+    CheckPluginRelatedResults(compiledModel, "FullyConnected");
+#if defined(OPENVINO_ARCH_ARM64)
     checkIntegerFullyConnectedWithF32Output();
+#endif
 }
 
 // On ARM variants where this functional graph cannot form a FullyConnected, the path assertion reports that directly.
