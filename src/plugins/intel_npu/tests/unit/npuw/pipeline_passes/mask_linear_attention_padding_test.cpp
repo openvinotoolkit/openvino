@@ -574,7 +574,7 @@ TEST_F(MaskLinearAttentionPaddingTest, PaddedChunkWithPleConvHistoryMatchesUnpad
         GTEST_SKIP() << "CPU plugin is required to execute the models";
     }
     const uint32_t chunk = 8u;
-    const uint32_t padding = 3u;
+    const uint32_t padding = 5u;
     ASSERT_LT(padding, chunk);
 
     auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
@@ -590,7 +590,7 @@ TEST_F(MaskLinearAttentionPaddingTest, PaddedChunkWithPleConvHistoryMatchesUnpad
     const auto padded = run(padded_model, chunk, padding, past);
 
     ASSERT_FALSE(reference.empty());
-    float diff_without_pass = 0.f;
+    float ple_conv_diff_without_pass = 0.f;
     for (const auto& [name, expected] : reference) {
         ASSERT_TRUE(padded.count(name)) << name;
         if (name == "logits") {
@@ -602,15 +602,16 @@ TEST_F(MaskLinearAttentionPaddingTest, PaddedChunkWithPleConvHistoryMatchesUnpad
                                   ov::Coordinate{1, t.get_shape()[1], vocab});
             };
             EXPECT_LT(max_abs_diff(last(expected), last(padded.at(name))), 1e-4f) << name;
-            diff_without_pass =
-                std::max(diff_without_pass, max_abs_diff(last(expected), last(padded_without_pass.at(name))));
         } else {
             EXPECT_LT(max_abs_diff(expected, padded.at(name)), 1e-4f) << name;
-            diff_without_pass = std::max(diff_without_pass, max_abs_diff(expected, padded_without_pass.at(name)));
+            if (name.find("cache_params.present.ple_conv") != std::string::npos) {
+                ple_conv_diff_without_pass =
+                    std::max(ple_conv_diff_without_pass, max_abs_diff(expected, padded_without_pass.at(name)));
+            }
         }
     }
-    // The comparison is only meaningful if the unmasked model is actually wrong.
-    EXPECT_GT(diff_without_pass, 1e-3f);
+    // The comparison is only meaningful if the unmasked model is actually wrong on the returned PLE history.
+    EXPECT_GT(ple_conv_diff_without_pass, 1e-3f) << "the returned PLE history must differ without the rewrite";
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, FullChunkIsUnchanged) {
@@ -646,9 +647,6 @@ TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePass) {
 // history-repositioning ScatterUpdate (".../pad_aware") per ple_conv state in the prefill sub-model.
 TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePassToPleConvStates) {
     RecordingFactory recorder;
-    // Stay stateful and rename the conv variable ids to the Qwen4 PLE convention: the compilation
-    // pipeline runs StatefulToStateless itself, and converting here first would leave no beam_idx
-    // for that pass to remove.
     auto base = ov::test::npuw::build_hybrid_llm_test_model();
     for (const auto& variable : base->get_variables()) {
         auto info = variable->get_info();
@@ -664,12 +662,16 @@ TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePassToPle
 
     const auto& prefill = require_sub_model(recorder, "_prefill");
     EXPECT_EQ(count_masked_loop_inputs(prefill.model), 2u * count_inputs(prefill.model, "cache_params.past.ssm"));
+    // Guard the count-based expectation below against a vacuous pass: it is only meaningful
+    // if the pipeline actually kept PLE convolution ports in the prefill sub-model.
+    const auto n_ple_conv = count_inputs(prefill.model, "cache_params.past.ple_conv");
+    ASSERT_GT(n_ple_conv, 0u);
     const auto ops = prefill.model->get_ops();
     const size_t n_pad_aware =
         std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& op) {
             return op->get_friendly_name().find("/pad_aware") != std::string::npos;
         });
-    EXPECT_EQ(n_pad_aware, count_inputs(prefill.model, "cache_params.past.ple_conv"));
+    EXPECT_EQ(n_pad_aware, n_ple_conv);
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, WholePrefillDoesNotApplyThePass) {

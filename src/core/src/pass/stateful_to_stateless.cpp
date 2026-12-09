@@ -81,6 +81,15 @@ struct Variable {
             input_name = create_name(past_type, past_idx, prefix, "past");
             output_name = create_name(present_type, present_idx, prefix, "present");
 
+            // ple_conv is a state kind newly recognized by this convention: before, such variables
+            // fell through to the input_restored/output_restored fallback below. Keep the fallback
+            // names as additional port aliases so callers that bind by the legacy names keep
+            // resolving the same port.
+            if (past_type == "ple_conv" || present_type == "ple_conv") {
+                legacy_input_name = "input_restored." + variable_name;
+                legacy_output_name = "output_restored." + variable_name;
+            }
+
             if (past_idx == present_idx && past_idx.length() <= std::numeric_limits<int>::digits10 &&
                 past_type == present_type && (past_type == "key" || past_type == "value")) {
                 // NB: We enumerate only key and value caches to restore KVCache order.
@@ -119,6 +128,10 @@ struct Variable {
     std::string variable_name;  // original variable_id
     std::string input_name;     // restored name of input
     std::string output_name;    // restored name of output
+    // Legacy fallback names for state kinds newly recognized by this pass (empty for kinds
+    // that always resolved to conventional names): kept as additional port aliases.
+    std::string legacy_input_name;
+    std::string legacy_output_name;
 };
 
 typedef std::vector<Variable> Variables;
@@ -214,12 +227,18 @@ bool ov::pass::StatefulToStateless::run_on_model(const std::shared_ptr<ov::Model
         auto parameter = std::make_shared<v0::Parameter>(future_param->get_output_element_type(0),
                                                          future_param->get_output_partial_shape(0));
         ov::op::util::set_name(*parameter, variable_id.input_name);
+        if (!variable_id.legacy_input_name.empty()) {
+            parameter->output(0).get_tensor().add_names({variable_id.legacy_input_name});
+        }
 
         replace_node(future_param, parameter);
 
         auto assign = assigns_by_var_id[variable_id.variable_name];
         auto result = std::make_shared<v0::Result>(assign->input_value(0));
         ov::op::util::set_name(*result, variable_id.output_name);
+        if (!variable_id.legacy_output_name.empty()) {
+            result->output(0).get_tensor().add_names({variable_id.legacy_output_name});
+        }
 
         model->remove_sink(assign);  // Don't do replace_node(assign, result)! It will lead to silently incorrect model.
         model->remove_variable(model->get_variable_by_id(variable_id.variable_name));

@@ -484,6 +484,15 @@ TEST(StatefulToStatelessTest, PleConvNamesAndShapesArePreserved) {
         EXPECT_TRUE(has_output_with_name(model, "cache_params.present.conv.0"));
         EXPECT_EQ(model->input("cache_params.past.ple_conv.0").get_partial_shape(), (ov::PartialShape{-1, 16, 9}));
         EXPECT_EQ(model->input("cache_params.past.ple_conv.0").get_element_type(), ov::element::f32);
+        // The ple_conv kind is newly recognized by the lin-cache convention: such states used to
+        // take the input_restored/output_restored fallback names, which stay resolvable as aliases
+        // of the same ports.
+        ASSERT_TRUE(has_input_with_name(model, "input_restored." + variable_name));
+        EXPECT_TRUE(has_output_with_name(model, "output_restored." + variable_name));
+        EXPECT_EQ(model->input("input_restored." + variable_name).get_node(),
+                  model->input("cache_params.past.ple_conv.0").get_node());
+        EXPECT_EQ(model->output("output_restored." + variable_name).get_node(),
+                  model->output("cache_params.present.ple_conv.0").get_node());
     }
 }
 

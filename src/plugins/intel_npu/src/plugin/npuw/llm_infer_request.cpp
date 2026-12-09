@@ -1555,18 +1555,20 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
             }
 
             // Qwen4: stage the current chunk of ngram_embeddings right-aligned on the token axis, the
-            // same as input_ids above (the caller tensor is delta-relative during a continued
-            // prefill). The token count must match the prompt, otherwise the per-token stride and
-            // the chunk size would be computed from mismatched lengths and overflow the staging
-            // tensor.
+            // same as input_ids above. This is ordinary chunked prefill: num_stored_tokens counts
+            // the previous chunks of the same prompt, and a continuation never reaches this point
+            // because linear-state ports disable continuous prefill (see
+            // LLMCompiledModel::can_continue_prefill), so the continuation base is always zero
+            // here. The n-gram token count must match the prompt, so that the chunk offsets select
+            // the embeddings of the same tokens as input_ids.
             if (ngram_embeddings) {
-                OPENVINO_ASSERT(ngram_embeddings->get_shape().size() == 4u &&
-                                    ngram_embeddings->get_shape()[1] == input_prompt_len,
-                                "ngram_embeddings must be a rank-4 tensor whose token axis matches the prompt: "
-                                "expected ",
-                                input_prompt_len,
-                                " tokens, got shape ",
-                                ngram_embeddings->get_shape());
+                OPENVINO_ASSERT(
+                    ngram_embeddings->get_shape().size() == 4u && ngram_embeddings->get_shape()[1] == input_prompt_len,
+                    "ngram_embeddings must be a rank-4 tensor whose token axis matches the prompt: "
+                    "expected ",
+                    input_prompt_len,
+                    " tokens, got shape ",
+                    ngram_embeddings->get_shape());
                 auto ngram_in_tensor =
                     m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::ngram_embeddings));
                 ov::npuw::util::fill_tensor_bytes(ngram_in_tensor, 0u);
