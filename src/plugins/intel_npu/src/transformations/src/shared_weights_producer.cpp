@@ -4,7 +4,6 @@
 
 #include "shared_weights_producer.hpp"
 
-#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -30,7 +29,6 @@ SharedWeightsResult assign_shared_weight_to_model_if_possible(const std::shared_
     auto shared_device_contexts = ov::DeviceIDParser::get_hetero_devices(shared_weight_property.as<std::string>());
     SharedWeightsAssigner::Options options;
     options.shared_device_contexts = std::move(shared_device_contexts);
-    options.preserve_weightless_cache_attr = (std::getenv("NO_WEIGHTLESS_ATTR") == nullptr);
     SharedWeightsAssigner assigner(std::move(options));
     auto collect_result = assigner.collect_and_partition(model);
 

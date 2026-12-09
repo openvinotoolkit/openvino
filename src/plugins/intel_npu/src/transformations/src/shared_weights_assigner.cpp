@@ -108,8 +108,9 @@ SharedWeightsAssigner::SharedWeightsAssigner(Options options) : m_options(std::m
 SharedWeightsAssigner::CollectResult SharedWeightsAssigner::collect_and_partition(
     const std::shared_ptr<ov::Model>& model) {
     OPENVINO_ASSERT(model, "Model for assigning shared weights must not be null");
-    OPENVINO_ASSERT(m_options.single_weight_shared_source_size_max > 0,
-                    "single_weight_shared_source_size_max must be greater than zero");
+    OPENVINO_ASSERT(
+        !m_options.single_weight_shared_source_size_max || *m_options.single_weight_shared_source_size_max > 0,
+        "single_weight_shared_source_size_max must be greater than zero");
 
     CollectResult result;
 
@@ -125,11 +126,12 @@ SharedWeightsAssigner::CollectResult SharedWeightsAssigner::collect_and_partitio
 SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sharing(
     PartitionedConstants&& partitioned_constants) {
     // Take ownership: from here on the caller's container is empty and this function holds the only references,
-    // so the original constants are released when this function returns.
-    const PartitionedConstants owned_partitions = std::move(partitioned_constants);
+    // so each original constant is released as soon as its replacement is in the model, not at function exit.
+    // This keeps the peak extra memory close to one source buffer instead of a full copy of all shared weights.
+    PartitionedConstants owned_partitions = std::move(partitioned_constants);
 
     SharedSourcesWithConstants shared_sources;
-    for (const auto& partition : owned_partitions) {
+    for (auto& partition : owned_partitions) {
         auto shared_source = make_shared_source(partition);
         // By consideration with ov::Core, the constant ID is a weight offset in the shared source buffer
         // The offset allows distinguishing between different constants within the same shared source buffer.
@@ -138,7 +140,7 @@ SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sha
         // 2. keeps consecutive constants properly ordered within the shared source buffer.
         size_t constant_id = 0;
         std::vector<SharedConstant> shared_constants;
-        for (const auto& constant : partition) {
+        for (auto& constant : partition) {
             auto const_descriptor =
                 ::ov::create_base_descriptor(shared_source->get_descriptor()->get_id(), constant_id, shared_source);
             auto constant_shared_buffer = std::make_shared<::ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
@@ -162,7 +164,10 @@ SharedSourcesWithConstants SharedWeightsAssigner::mutate_model_with_constant_sha
             ov::replace_node(constant, shared_constant);
             ov::weight_sharing::Extension::hint_evict(*constant);
             shared_constants.push_back(shared_constant);
+            // Drop our reference to the original: its data can be freed now (unless other holders remain).
+            constant.reset();
         }
+        partition.clear();
         shared_sources.emplace_back(std::move(shared_source), std::move(shared_constants));
     }
     return shared_sources;
@@ -177,8 +182,12 @@ bool SharedWeightsAssigner::constant_can_be_shared(const ov::op::v0::Constant& c
         return false;
     }
 
-    if (constant.get_byte_size() < m_min_relocate_bytes ||
-        get_constant_aligned_size(constant) > m_options.single_weight_shared_source_size_max) {
+    if (constant.get_byte_size() < m_min_relocate_bytes) {
+        return false;
+    }
+    // Without a per-source limit every constant gets its own source, so there is nothing to exceed.
+    if (m_options.single_weight_shared_source_size_max &&
+        get_constant_aligned_size(constant) > *m_options.single_weight_shared_source_size_max) {
         return false;
     }
 
@@ -225,11 +234,20 @@ std::tuple<std::vector<SharedConstant>, size_t> SharedWeightsAssigner::collect_w
 
 PartitionedConstants SharedWeightsAssigner::partition_constants_by_size(std::vector<SharedConstant>&& constants) const {
     PartitionedConstants partitioned_constants;
+    if (!m_options.single_weight_shared_source_size_max) {
+        // No per-source limit: one source per constant.
+        partitioned_constants.reserve(constants.size());
+        for (auto&& constant : constants) {
+            partitioned_constants.push_back({std::move(constant)});
+        }
+        return partitioned_constants;
+    }
+
     std::vector<SharedConstant> current_partition;
     size_t current_partition_size = 0;
     for (auto&& constant : constants) {
         size_t constant_size = get_constant_aligned_size(*constant);
-        const size_t max_source_size = m_options.single_weight_shared_source_size_max;
+        const size_t max_source_size = *m_options.single_weight_shared_source_size_max;
         // constant_can_be_shared() filters out constants larger than the limit; the subtraction below relies on it
         OPENVINO_ASSERT(constant_size <= max_source_size,
                         "Aligned constant size (",

@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -25,8 +26,9 @@ namespace transformations {
 /**
  * @brief Collects model constants eligible for sharing and replaces them with constants backed by shared sources.
  *
- * Constants smaller than the system page size, larger than the configured per-source limit, or requiring
- * conversion for a configured device context are not shared.
+ * Constants smaller than the system page size, larger than the configured per-source limit (if any), or requiring
+ * conversion for a configured device context are not shared. Without a per-source limit each constant is placed
+ * into its own source.
  */
 class SharedWeightsAssigner {
 public:
@@ -35,7 +37,11 @@ public:
         /// Device contexts whose data type requirements are considered when selecting constants.
         std::vector<std::string> shared_device_contexts;
         /// Maximum aligned size, in bytes, of one shared source buffer.
-        size_t single_weight_shared_source_size_max = std::numeric_limits<size_t>::max();
+        /// When empty (default), every constant gets its own source whose size is the page-aligned size of the
+        /// constant, so the constant offset within its source is always 0. Set an explicit value to pack several
+        /// constants into one source; use std::numeric_limits<size_t>::max() to put all eligible constants of the
+        /// model into a single source.
+        std::optional<size_t> single_weight_shared_source_size_max;
         /// Whether to copy the weightless-cache runtime attribute to replacement constants.
         bool preserve_weightless_cache_attr = true;
         /// Generates source IDs for newly allocated shared source buffers.

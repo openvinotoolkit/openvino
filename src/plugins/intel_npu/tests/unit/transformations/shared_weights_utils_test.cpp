@@ -4,9 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -73,7 +75,8 @@ std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> collect_n
     return result;
 }
 
-ov::intel_npu::transformations::SharedWeightsAssigner::Options make_options(size_t max_source_size) {
+ov::intel_npu::transformations::SharedWeightsAssigner::Options make_options(
+    std::optional<size_t> max_source_size = std::nullopt) {
     ov::intel_npu::transformations::SharedWeightsAssigner::Options options;
     options.single_weight_shared_source_size_max = max_source_size;
     options.preserve_weightless_cache_attr = true;
@@ -83,9 +86,94 @@ ov::intel_npu::transformations::SharedWeightsAssigner::Options make_options(size
     return options;
 }
 
-TEST(SharedWeightsAssignerTest, OptionsDefaultToMaximumSharedSourceSize) {
+TEST(SharedWeightsAssignerTest, OptionsDefaultToNoSharedSourceSizeLimit) {
     const ov::intel_npu::transformations::SharedWeightsAssigner::Options options{};
-    EXPECT_EQ(options.single_weight_shared_source_size_max, std::numeric_limits<size_t>::max());
+    EXPECT_FALSE(options.single_weight_shared_source_size_max.has_value());
+}
+
+TEST(SharedWeightsAssignerTest, EmptySourceSizeLimitUsesOneSourcePerConstant) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size, original_by_name);
+    const size_t model_constants_count = original_by_name.size();
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+    auto collect_result = assigner.collect_and_partition(model);
+
+    ASSERT_EQ(collect_result.partitioned_constants.size(), model_constants_count);
+    ASSERT_EQ(collect_result.statistic.partition_constant_counts.size(), model_constants_count);
+    for (const auto count : collect_result.statistic.partition_constant_counts) {
+        EXPECT_EQ(count, 1u);
+    }
+
+    auto shared_sources_with_constants =
+        assigner.mutate_model_with_constant_sharing(std::move(collect_result.partitioned_constants));
+    ASSERT_EQ(shared_sources_with_constants.size(), model_constants_count);
+    for (const auto& [source, constants] : shared_sources_with_constants) {
+        EXPECT_EQ(source->size(), page_size);
+        ASSERT_EQ(constants.size(), 1u);
+        // Single constant per source: its offset (constant ID) is always 0.
+        EXPECT_EQ(constants.front()->get_data_ptr(), source->data_as<char>());
+        EXPECT_EQ(ov::weight_sharing::Extension::get_constant_source_buffer(*constants.front()), source);
+    }
+}
+
+TEST(SharedWeightsAssignerTest, EmptySourceSizeLimitSharesLargeConstants) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    // A constant bigger than any small explicit limit is still shared when no limit is set.
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size * 4, original_by_name);
+
+    ov::intel_npu::transformations::SharedWeightsAssigner limited(make_options(page_size));
+    EXPECT_EQ(limited.collect_and_partition(model).statistic.constant_cannot_be_shared_count, original_by_name.size());
+
+    ov::intel_npu::transformations::SharedWeightsAssigner unlimited(make_options());
+    auto result = unlimited.collect_and_partition(model);
+    EXPECT_EQ(result.statistic.constant_cannot_be_shared_count, 0u);
+    EXPECT_EQ(result.partitioned_constants.size(), original_by_name.size());
+}
+
+TEST(SharedWeightsAssignerTest, ExplicitMaxLimitPacksAllConstantsIntoOneSource) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size, original_by_name);
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options(std::numeric_limits<size_t>::max()));
+    auto collect_result = assigner.collect_and_partition(model);
+    ASSERT_EQ(collect_result.partitioned_constants.size(), 1u);
+    EXPECT_EQ(collect_result.partitioned_constants.front().size(), original_by_name.size());
+}
+
+TEST(SharedWeightsAssignerTest, ZeroSourceSizeLimitIsRejected) {
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(static_cast<size_t>(ov::util::get_system_page_size()), original_by_name);
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options(0));
+    EXPECT_THROW(assigner.collect_and_partition(model), ov::Exception);
+}
+
+TEST(SharedWeightsAssignerTest, OriginalConstantsAreReleasedAfterMutation) {
+    const size_t page_size = static_cast<size_t>(ov::util::get_system_page_size());
+
+    std::unordered_map<std::string, std::shared_ptr<ov::op::v0::Constant>> original_by_name;
+    auto model = make_test_model(page_size, original_by_name);
+    std::vector<std::weak_ptr<ov::op::v0::Constant>> originals;
+    for (const auto& [name, constant] : original_by_name) {
+        originals.push_back(constant);
+    }
+    original_by_name.clear();
+
+    ov::intel_npu::transformations::SharedWeightsAssigner assigner(make_options());
+    auto collect_result = assigner.collect_and_partition(model);
+    auto shared_sources_with_constants =
+        assigner.mutate_model_with_constant_sharing(std::move(collect_result.partitioned_constants));
+
+    EXPECT_TRUE(collect_result.partitioned_constants.empty());
+    for (const auto& original : originals) {
+        EXPECT_TRUE(original.expired());
+    }
 }
 
 TEST(SharedWeightsAssignerTest, CollectAndPartitionProvidesStatsWithoutMutation) {
@@ -216,21 +304,25 @@ TEST(SharedWeightsProducerTest, ReturnsSourcesAndContextForSharedConstants) {
     auto [sources, context] =
         ov::intel_npu::transformations::assign_shared_weight_to_model_if_possible(model, std::string("NPU"));
 
-    ASSERT_EQ(sources.size(), 1u);
+    // The producer does not set a per-source limit, so every constant gets its own source.
+    ASSERT_EQ(sources.size(), original_by_name.size());
     ASSERT_NE(context, nullptr);
     ASSERT_EQ(context->m_runtime_sources.size(), sources.size());
-    EXPECT_EQ(sources.front()->size(), original_by_name.size() * page_size);
-    const auto source_id = sources.front()->get_descriptor()->get_id();
-    EXPECT_EQ(context->m_runtime_sources.at(source_id).m_weights.lock(), sources.front());
-    ASSERT_EQ(context->m_weight_registry.count(source_id), 1u);
-    EXPECT_EQ(context->m_weight_registry.at(source_id).size(), original_by_name.size());
+    for (const auto& source : sources) {
+        EXPECT_EQ(source->size(), page_size);
+        const auto source_id = source->get_descriptor()->get_id();
+        EXPECT_EQ(context->m_runtime_sources.at(source_id).m_weights.lock(), source);
+        ASSERT_EQ(context->m_weight_registry.count(source_id), 1u);
+        EXPECT_EQ(context->m_weight_registry.at(source_id).size(), 1u);
+    }
 
     auto current_by_name = collect_named_constants(model);
     ASSERT_EQ(current_by_name.size(), original_by_name.size());
     for (const auto& [name, original] : original_by_name) {
         const auto& constant = current_by_name.at(name);
         EXPECT_NE(constant, original);
-        EXPECT_EQ(ov::weight_sharing::Extension::get_constant_source_buffer(*constant), sources.front());
+        const auto source_buffer = ov::weight_sharing::Extension::get_constant_source_buffer(*constant);
+        EXPECT_NE(std::find(sources.begin(), sources.end(), source_buffer), sources.end());
     }
 }
 
