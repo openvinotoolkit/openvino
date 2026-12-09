@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 553,
+  "total": 554,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5983,6 +5983,17 @@
       "title": "PyTorch Layer Tests fail downloading OpenVINO wheels artifact with GetSignedArtifactURL ECONNRESET",
       "category": "Network",
       "signature_hash": "7d9ad33e171e91e4",
+      "pr_number": "40882"
+    },
+    {
+      "investigation_id": "2026-12-09-19-51-17-100-48367762123",
+      "run_id": "48367762123",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48367762123",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-09T19:51:17Z",
+      "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
+      "category": "Network",
+      "signature_hash": "3e1b5f493929bf46",
       "pr_number": "40882"
     }
   ]

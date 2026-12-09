@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-19-51-17-100-48367762123",
+  "timestamp": "2026-12-09T19:51:17Z",
+  "run_id": "48367762123",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48367762123",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40882",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40882",
+  "author": "sungeunk",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
+  "signature": "urlopen error winerror 10061 no connection could be made because the target machine actively refused it|Network",
+  "signature_hash": "3e1b5f493929bf46",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5010",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow Models Tests - NPU compile-only (convert_model)' failed: test_convert_model_precommit[NPU-imagenet/mobilenet_v1_100_224] could not download the model from www.kaggle.com (URLError WinError 10061); 1 failed, 7 passed, 7 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because NPU Models Tests failed (downstream consequence, no independent fault)"
+    }
+  ],
+  "key_errors": [
+    "E           URLError: <urlopen error [WinError 10061] No connection could be made because the target machine actively refused it>",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\mobilenet_v1_100_224\\classification-https:\\www.kaggle.com\\models\\google\\mobilenet-v1\\...] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 167.99s (0:02:47) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The NPU Models Tests job (runner aks-win-4-cores-8gb-test) runs the TF Hub precommit conversion test, which calls hub.load() on a www.kaggle.com model URL from load_model(). The HTTPS request in tensorflow_hub's resolver was refused at the TCP level (WinError 10061, actively refused), which points to outbound network/egress or upstream availability on the Windows NPU runner pool. The failure happens in test setup, before any NPU compile or GPU code runs, so it is unrelated to the code under test (PR #40882 only changes src/plugins/intel_gpu/src/plugin/plugin.cpp). The overall status job then fails as a downstream consequence. The same Kaggle download test failed earlier with a DNS error (errno 11001) in pattern 688d70acdbdfc8ce, so this download path is a recurring Network source on this runner pool. A rerun (attempt 2, triggered by github-actions[bot]) was already in progress at investigation time.",
+  "reproduction_steps": "N/A - depends on the Windows NPU runner's network path to www.kaggle.com; not reproducible locally without the same egress policy.",
+  "recommended_actions": [
+    "Wait for rerun attempt 2 of run 48367762123 to finish; if it passes, no code change is needed.",
+    "Check outbound connectivity from aks-win-4-cores-8gb-test runners to www.kaggle.com. WinError 10061 is an explicit refusal, not a timeout, so escalate to infrastructure if it recurs.",
+    "Route TF Hub/Kaggle model downloads through the existing proxy or a pre-cached model artifact (as is done for Hugging Face via setup_hf_proxy), so NPU precommit tests do not depend on kaggle.com availability.",
+    "If the proxy route is not feasible, add retry with backoff or a network-availability skip to the TF Hub precommit test."
+  ],
+  "prevention_strategies": "Keep external model downloads in CI behind a proxy or cache with a pinned artifact. Treat kaggle.com/hf.co connection errors as Network failures in the rerunner list, and track them per runner pool so a regional or egress problem shows up as one recurring signature rather than separate PR failures.",
+  "historical_context": "Pattern 688d70acdbdfc8ce (NPU Models Tests, Kaggle TF Hub download, urlopen errno 11001 getaddrinfo failed, Network) has count 3, last seen 2026-11-21, affected PRs 40088, 38762, 38400. This run is a different error (TCP refused, WinError 10061), so it gets its own signature. The error text 'No connection could be made' is already in .github/scripts/workflow_rerun/errors_to_look_for.json (ticket 171953), so no new rerun proposal is needed. Pattern dfd265b1c0ea3af5 (EasyOCR DNS failure in the same NPU job) is also Network."
+}

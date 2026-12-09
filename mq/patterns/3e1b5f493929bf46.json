@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "urlopen error winerror 10061 no connection could be made because the target machine actively refused it|Network",
+  "signature_hash": "3e1b5f493929bf46",
+  "title": "NPU Models Tests fail downloading TF Hub Kaggle model - connection refused (WinError 10061)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-09T19:51:17Z",
+  "last_seen": "2026-12-09T19:51:17Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48367762123"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40882"
+  ],
+  "recent_timestamps": [
+    "2026-12-09T19:51:17Z"
+  ],
+  "rerun_search_string": "No connection could be made"
+}
