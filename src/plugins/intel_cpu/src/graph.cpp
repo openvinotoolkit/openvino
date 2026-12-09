@@ -418,6 +418,7 @@ static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::ve
             live.emplace_back(begin, end);
         }
     }
+    ConstantEvictionPlan::coalesce(live);
     return live;
 }
 

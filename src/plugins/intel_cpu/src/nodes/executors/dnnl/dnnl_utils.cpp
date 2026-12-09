@@ -15,7 +15,6 @@
 #include <unordered_map>
 
 #include "cache/multi_cache.h"
-#include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "dnnl_extension_utils.h"
 #include "memory_desc/cpu_memory_desc_utils.h"

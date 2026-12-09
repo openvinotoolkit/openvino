@@ -5,7 +5,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -17,6 +19,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/util/mmap_object.hpp"
 #include "snippets/op/subgraph.hpp"
 
 namespace ov::intel_cpu {
@@ -91,6 +94,7 @@ public:
                 m_candidates.emplace(range.constant.get(), range.constant);
             }
         }
+        coalesce(bodyRanges);
         m_sources = std::move(sources);
         m_bodyRanges = std::move(bodyRanges);
     }
@@ -118,10 +122,20 @@ public:
         }
     }
 
-    // Evicts, once, the complete pages of every source outside the ranges the graph still reads.
+    // Sorts and merges overlapping ranges and ranges less than a page apart: such a gap holds no page to evict.
+    static void coalesce(AddressRanges& ranges) {
+        std::sort(ranges.begin(), ranges.end());
+        coalesceSorted(ranges);
+    }
+
+    // Evicts, once, the complete pages of every source in the gaps between the ranges the graph still reads.
+    // `live` must be coalesced.
     void evictUnread(AddressRanges live) {
+        const auto liveSize = static_cast<std::ptrdiff_t>(live.size());
         live.insert(live.end(), m_bodyRanges.begin(), m_bodyRanges.end());
-        std::sort(live.begin(), live.end());
+        std::inplace_merge(live.begin(), live.begin() + liveSize, live.end());
+        coalesceSorted(live);
+        // The ranges are disjoint, so their ends are sorted too and each source binary-searches its first range.
         for (const auto& entry : m_sources) {
             const auto& source = entry.second;
             const auto sourceEnd = source.begin + source.size;
@@ -131,14 +145,13 @@ public:
                     ov::wsh::Extension::hint_evict_full_pages(*source.view, cursor - source.begin, end - cursor);
                 }
             };
-            for (const auto& [begin, end] : live) {
-                if (begin >= sourceEnd) {
-                    break;
-                }
-                if (end > cursor) {
-                    evictUpTo(begin);
-                    cursor = std::min(end, sourceEnd);
-                }
+            const auto first =
+                std::lower_bound(live.begin(), live.end(), source.begin, [](const auto& range, auto value) {
+                    return range.second <= value;
+                });
+            for (auto it = first; it != live.end() && it->first < sourceEnd; ++it) {
+                evictUpTo(it->first);
+                cursor = std::min(it->second, sourceEnd);
             }
             evictUpTo(sourceEnd);
         }
@@ -147,6 +160,19 @@ public:
     }
 
 private:
+    static void coalesceSorted(AddressRanges& ranges) {
+        const auto page = static_cast<uintptr_t>(ov::util::get_system_page_size());
+        auto merged = ranges.begin();
+        for (auto it = ranges.begin(); it != ranges.end(); ++it) {
+            if (merged != ranges.begin() && it->first < std::prev(merged)->second + page) {
+                std::prev(merged)->second = std::max(std::prev(merged)->second, it->second);
+            } else {
+                *merged++ = *it;
+            }
+        }
+        ranges.erase(merged, ranges.end());
+    }
+
     // A layout miss rereads a repacked source, so only large constants are worth it.
     static constexpr size_t minRepackBytes = 1U << 20;
     struct Pending {
