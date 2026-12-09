@@ -2938,3 +2938,135 @@ TEST(permute_gpu_dynamic, shape_agnostic_021_to_fsv16_f16) {
 TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
     test_permute_dynamic_to_fsv16({0, 3, 1, 2}, {1, -1, -1, 24}, {{1, 4, 6, 24}, {1, 7, 3, 24}, {1, 4, 6, 24}});
 }
+
+namespace {
+// Runs a planar F-Y swap on one dynamic network over several shapes, optionally with a fused multiply, and checks that
+// the shape-agnostic permute_f_y_axes kernel serves all of them, including F and Y that are not multiples of its tile.
+// With expect_f_y_axes == false it checks that another kernel serves them.
+template <typename T>
+void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov::PartialShape& dyn_shape,
+                                   const std::vector<ov::Shape>& shapes, bool fuse_multiply,
+                                   bool expect_f_y_axes = true) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto dt = ov::element::from<T>();
+    const auto fmt = format::get_default_format(dyn_shape.size());
+    ov::PartialShape out_dyn_shape;
+    for (auto o : order) {
+        out_dyn_shape.push_back(dyn_shape[o]);
+    }
+
+    topology topology(input_layout("input", layout{dyn_shape, dt, fmt}), permute("permute", input_info("input"), order));
+    if (fuse_multiply) {
+        topology.add(input_layout("scale", layout{out_dyn_shape, dt, fmt}),
+                     eltwise("mul", input_info("permute"), input_info("scale"), eltwise_mode::prod),
+                     reorder("out", input_info("mul"), fmt, dt));
+    } else {
+        topology.add(reorder("out", input_info("permute"), fmt, dt));
+    }
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    for (const auto& shape : shapes) {
+        ov::Shape out_shape;
+        for (auto o : order) {
+            out_shape.push_back(shape[o]);
+        }
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), dt, fmt});
+        // Integers get distinct values over a wider range; floats keep steps of 1/8 in [-8, 8].
+        auto input_data = std::is_integral<T>::value ? rg.generate_random_1d<T>(input->count(), 0, 100, 1)
+                                                     : rg.generate_random_1d<T>(input->count(), -8, 8);
+        set_values(input, input_data);
+        network.set_input_data("input", input);
+        std::vector<T> scale_data;
+        if (fuse_multiply) {
+            auto scale = engine.allocate_memory(layout{ov::PartialShape(out_shape), dt, fmt});
+            scale_data = rg.generate_random_1d<T>(scale->count(), -2, 2);
+            set_values(scale, scale_data);
+            network.set_input_data("scale", scale);
+        }
+
+        auto outputs = network.execute();
+        auto permute_inst = network.get_primitive("permute");
+        auto impl = permute_inst->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_TRUE(impl->is_dynamic()) << "shape " << shape;
+        if (expect_f_y_axes) {
+            ASSERT_EQ(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
+        } else {
+            ASSERT_NE(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
+        }
+        ASSERT_EQ(permute_inst->get_node().has_fused_primitives(), fuse_multiply);
+        ASSERT_EQ(outputs.at("out").get_layout().get_partial_shape(), ov::PartialShape(out_shape));
+
+        const auto in_strides = ov::row_major_strides(shape);
+        const auto out_strides = ov::row_major_strides(out_shape);
+        cldnn::mem_lock<T, mem_lock_type::read> output_ptr(outputs.at("out").get_memory(), get_test_stream());
+        for (size_t out_idx = 0; out_idx < ov::shape_size(out_shape); ++out_idx) {
+            size_t in_idx = 0;
+            for (size_t d = 0; d < out_shape.size(); ++d) {
+                in_idx += (out_idx / out_strides[d] % out_shape[d]) * in_strides[order[d]];
+            }
+            T expected = input_data[in_idx];
+            if (fuse_multiply) {
+                expected = static_cast<T>(static_cast<float>(expected) * static_cast<float>(scale_data[out_idx]));
+            }
+            ASSERT_EQ(output_ptr[out_idx], expected) << "shape " << shape << ", out_idx " << out_idx;
+        }
+    }
+}
+
+template <typename T>
+void test_permute_f_y_axes_dynamic_all(bool fuse_multiply) {
+    // F dynamic, Y a multiple of the tile (LFM3-VL conv block, first Transpose).
+    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, -1, 48}, {{1, 37, 48}, {2, 16, 48}, {1, 5, 48}}, fuse_multiply);
+    // Y dynamic (LFM3-VL conv block, second Transpose).
+    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {1, 48, -1}, {{1, 48, 37}, {1, 48, 3}, {1, 48, 64}}, fuse_multiply);
+    // Everything dynamic, F and Y not multiples of the tile, single rows and columns.
+    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, -1, -1}, {{2, 19, 23}, {1, 1, 17}, {3, 33, 1}}, fuse_multiply);
+    // x > 1: the copy along X (LFM3-VL attention Transposes).
+    test_permute_f_y_axes_dynamic<T>({0, 2, 1, 3}, {-1, -1, 4, 8}, {{1, 13, 4, 8}, {2, 3, 4, 8}}, fuse_multiply);
+}
+}  // namespace
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_f16) {
+    test_permute_f_y_axes_dynamic_all<ov::float16>(false);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_f32) {
+    test_permute_f_y_axes_dynamic_all<float>(false);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_multiply_f16) {
+    test_permute_f_y_axes_dynamic_all<ov::float16>(true);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_multiply_f32) {
+    test_permute_f_y_axes_dynamic_all<float>(true);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_bf16) {
+    test_permute_f_y_axes_dynamic_all<ov::bfloat16>(false);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_i8) {
+    test_permute_f_y_axes_dynamic_all<int8_t>(false);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_u8) {
+    test_permute_f_y_axes_dynamic_all<uint8_t>(false);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_i32) {
+    test_permute_f_y_axes_dynamic_all<int32_t>(false);
+}
+
+// X selects the kernel variant when the shape-agnostic kernel is compiled, so a dynamic X or an odd X > 1 needs another
+// kernel.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_dynamic_or_odd_x) {
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, -1}, {{1, 13, 4, 8}, {2, 3, 5, 1}}, false, false);
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, 4, 5}, {{1, 13, 4, 5}, {2, 3, 4, 5}}, false, false);
+}

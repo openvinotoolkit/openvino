@@ -17,6 +17,9 @@ namespace {
 
 constexpr size_t cSimpleMemCopyOpDivider = 4UL;
 constexpr size_t c3DTransposeBufHeight = 4UL;
+// The shape-agnostic kernel does not know F and Y at compile time. With x == 1 it uses this tile and handles F and Y
+// that are not multiples of it; with x > 1 (memory copy along X) only X, which must be static, sets the block size.
+constexpr size_t cShapeAgnosticTileSize = 16UL;
 
 size_t GetDivisor(const size_t input_size) {
     for (size_t d : {16, 8, 4, 2}) {
@@ -41,6 +44,9 @@ size_t GetFeatureBlockSize(const permute_params& params) {
 }
 
 size_t GetTileHeight(const permute_params& params) {
+    if (params.is_shape_agnostic) {
+        return params.inputs[0].X().v == 1 ? cShapeAgnosticTileSize : GetDivisor(params.inputs[0].X().v);
+    }
     size_t min_divisor{};
     if (params.inputs[0].X().v == 1) {
         min_divisor = std::min(GetDivisor(params.inputs[0].Feature().v), GetDivisor(params.inputs[0].Y().v));
@@ -81,7 +87,7 @@ size_t GetTileWidth(const permute_params& params) {
     }
 
     if (params.inputs[0].X().v == 1) {
-        return std::min(params.inputs[0].Y().v, min_divisor);
+        return params.is_shape_agnostic ? min_divisor : std::min(params.inputs[0].Y().v, min_divisor);
     }
     return std::min(GetDivisor(params.inputs[0].X().v), min_divisor);
 }
@@ -120,6 +126,7 @@ ParamsKey PermuteKernel_f_y_axes::GetSupportedKey() const {
     k.EnableTensorOffset();
     k.EnableTensorPitches();
     k.EnableBatching();
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
@@ -172,7 +179,11 @@ static inline std::vector<size_t> GetGWS(const permute_params& params) {
     std::vector<size_t> gws;
     auto block_size = IsSimpleMemCopyOperation(params) ? GetTileWidth(params) : GetTileSize(params);
     if (params.inputs[0].X().v == 1) {
-        gws = {in.X().v, in.Y().v / block_size, (in.Batch().v * in.Feature().v)};
+        if (params.is_shape_agnostic) {
+            gws = {in.X().v, CeilDiv(in.Y().v, block_size), in.Batch().v * Align(in.Feature().v, block_size)};
+        } else {
+            gws = {in.X().v, in.Y().v / block_size, (in.Batch().v * in.Feature().v)};
+        }
     } else {
         if (Is3DTranspose(params)) {
             gws = {in.X().v / block_size, in.Y().v / GetFeatureBlockSize(params), (in.Batch().v * in.Feature().v)};
@@ -185,6 +196,10 @@ static inline std::vector<size_t> GetGWS(const permute_params& params) {
 
 CommonDispatchData PermuteKernel_f_y_axes::SetDefault(const permute_params& params) const {
     CommonDispatchData dispatchData;
+    if (params.has_dynamic_tensors()) {
+        // The shape-agnostic kernel gets its dispatch data from the runtime shapes (update_dispatch_data_func).
+        return dispatchData;
+    }
     dispatchData.gws = GetGWS(params);
     if (IsSimpleMemCopyOperation(params)) {
         auto in_layout = params.inputs[0].GetLayout();
@@ -223,6 +238,20 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
     const auto in_layout = in.GetLayout();
     const auto& out = params.outputs[0];
     const auto& out_layout = out.GetLayout();
+
+    if (params.is_shape_agnostic) {
+        // Planar layout only. X must be static: it selects the tile transpose (x == 1) or the copy along X (x > 1).
+        if (in_layout != DataLayout::bfyx || out_layout != DataLayout::bfyx || in.X().is_dynamic) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        if (in.X().v > 1 && GetDivisor(in.X().v) == 1) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        if (!is_swapping_f_with_y(params.order)) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        return true;
+    }
 
     const auto feature_div = GetDivisor(in.Feature().v);
     const auto y_div = GetDivisor(in.Y().v);
