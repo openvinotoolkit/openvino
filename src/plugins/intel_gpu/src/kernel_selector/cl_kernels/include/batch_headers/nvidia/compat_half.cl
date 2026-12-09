@@ -7,7 +7,7 @@
 // leaves most of the half built-ins out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets,
 // vloadN / vstoreN, prefetch and the relational built-ins. It also defines the cl_khr_fp16 macro (see below).
 //
-// Only the forms the kernels are known to call are provided. Among those left out:
+// The file covers the forms the kernels are known to call, not the whole of cl_khr_fp16. Among those left out:
 // - vloadN from __private memory, and vstoreN to __local or __private memory
 // - select() on a half scalar with an unsigned mask (uchar, ushort, uint, ulong)
 // - the scalar isgreater and islessequal, and the relational built-ins other than isgreater, islessequal, isinf,
@@ -31,8 +31,9 @@
 // headers that test it to declare their half code (common.cl, int2_utils.cl, int4_utils.cl, sub_group_shuffle.cl).
 // This does not make the compiler conform to cl_khr_fp16. A driver that defines the macro itself skips this #define;
 // the overloads below may then collide with the driver's own half built-ins and must be revisited. They are not put
-// under #ifndef cl_khr_fp16 either: the half8 -> float8 and fma workarounds among them fix compiler behaviour rather
-// than missing built-ins, and would drop out silently while the compiler still needs them.
+// under #ifndef cl_khr_fp16 either, as two of them would drop out silently while still needed: the half8 -> float8
+// workaround fixes compiler behaviour, not a missing built-in, and the half fma has to round once, which nothing
+// guarantees of a half fma the driver might add.
 #ifndef cl_khr_fp16
 #define cl_khr_fp16 1
 #endif
@@ -134,8 +135,9 @@ OV_NV_CONVERT_FLOAT8(ulong)
 // --------------------------------------------------------------------------------------------------------------------
 // Math built-ins
 // --------------------------------------------------------------------------------------------------------------------
-// Every overload computes in float and rounds the result back to half. Each arity has a per-width helper (_VEC) and a
-// front macro that adds the scalar form and instantiates the helper for widths 2, 3, 4, 8 and 16.
+// Every overload computes in float and rounds the result back to half, except fma (see below). Each arity has a
+// per-width helper (_VEC) and a front macro that adds the scalar form and instantiates the helper for widths 2, 3, 4,
+// 8 and 16.
 
 #define OV_NV_H_UNARY_VEC(fn,w) \
 static inline half##w __attribute__((overloadable)) fn(half##w x){return __builtin_convertvector(fn(convert_float##w(x)),half##w);}
