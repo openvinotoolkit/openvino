@@ -31,9 +31,6 @@ public:
     explicit InsertVocabSub128(std::vector<Vocab>& shifted);
 };
 
-// Vocabularies of the LM head outputs in the [V, H] layout (MatMul with transpose_b), of any precision.
-std::vector<Vocab> find_lm_head_vocabs(const std::shared_ptr<ov::Model>& model);
-
 // Shifts the embedding Gather that reads one of `lm_head_vocabs`, with the same dequantization pattern as
 // InsertVocabSub128. CutLMHead gives the LM head model its own copy of the dequantization nodes, so the
 // Gather in the other models has to be shifted separately. Partitioning uses one i8 closure for the

@@ -387,14 +387,18 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
 
 // The LM head reading its vocabulary as inputs computes the rows with an f16-subnormal scale as zero when the
 // compiler dynamic quantization is off (e.g. Mistral-7B v0.2, gpt-oss-20b).
+// The scale is the constant of the asymmetric dequantization Multiply(Subtract(weight, zero point), scale).
 bool lm_head_has_f16_subnormal_scale(const std::shared_ptr<ov::Model>& lm_head_model) {
-    const auto vocabs = ov::npuw::find_lm_head_vocabs(lm_head_model);
-    const auto has_subnormal_scale = [](const ov::npuw::Vocab& vocab) {
-        return ov::npuw::util::has_f16_subnormal(vocab.scale);
-    };
-    if (std::any_of(vocabs.begin(), vocabs.end(), has_subnormal_scale)) {
-        LOG_INFO("LM head weights-as-inputs is off: the LM head has f16-subnormal scales.");
-        return true;
+    for (const auto& node : lm_head_model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::v1::Multiply>(node) ||
+            !ov::is_type<ov::op::v1::Subtract>(node->get_input_node_shared_ptr(0))) {
+            continue;
+        }
+        const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+        if (ov::npuw::util::has_f16_subnormal(scale)) {
+            LOG_INFO("LM head weights-as-inputs is off: the LM head has f16-subnormal scales.");
+            return true;
+        }
     }
     return false;
 }

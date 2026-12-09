@@ -291,15 +291,6 @@ void log_vocab_names(const char* label, const Vocab& vocab) {
 
 }  // namespace
 
-std::vector<ov::npuw::Vocab> ov::npuw::find_lm_head_vocabs(const std::shared_ptr<ov::Model>& model) {
-    std::vector<Vocab> vocabs;
-    std::size_t matched = 0;
-    ov::pass::GraphRewrite rewrite;
-    rewrite.add_matcher<CollectVocabCandidates>(vocabs, matched, true);
-    rewrite.run_on_model(model);
-    return vocabs;
-}
-
 ov::npuw::DetectVocabSharing::DetectVocabSharing(bool& shared) : m_shared(shared) {}
 
 bool ov::npuw::DetectVocabSharing::run_on_model(const std::shared_ptr<ov::Model>& model) {
