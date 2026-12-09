@@ -16,6 +16,7 @@
 #include <vector>
 #include <type_traits>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -523,10 +524,6 @@ static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
     const auto head_size = q[2].get_length();
     return head_size == k[2].get_length() && head_size == v[2].get_length() && cldnn::paged_attention::sdpa_ocl_plain_3d_head_ok(head_size);
 }
-
-namespace cldnn {
-extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-}  // namespace cldnn
 
 namespace ov::intel_gpu {
 
