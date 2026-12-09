@@ -8,6 +8,7 @@
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "program_helpers.h"
 #include "alias_analysis.h"
+#include "class_level_memory_dependencies.h"
 #include "stateless_kv_inst.h"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
@@ -60,6 +61,11 @@ void basic_memory_dependencies::run(program& p) {
     size_t owner_diff_count = 0;
     // The defect B owner marking only matters for the class-level pool admission of unified_pool; the legacy mode keeps the exact base marking.
     const bool mark_sum_owner = memory_mode_unified(p);
+    // unified_pool with the sum root pool active: only the sum WRITERS are marked here. The chain roots / owners are marked by the backfill of
+    // class_level_memory_dependencies (every one of them except the promoted sum roots), computed from the same helper. The predicate reads the
+    // in-place conflict report, the config and the queue type only: it cannot change between this pass and class_level_memory_dependencies.
+    const bool defer_root_marks = class_level::sum_root_pool_active(p);
+    std::set<const program_node*> deferred_local;  // B4 bookkeeping only (what the marking would already have written)
 #ifdef ALIAS_B4_DEBUG_CHECKS
     // Defect B transition (Phase 0.5a): nodes marked only by the new owner resolution, with their can_share_buffer before the mark.
     struct owner_only_mark {
@@ -116,28 +122,19 @@ void basic_memory_dependencies::run(program& p) {
             // F5: runs after the single re-freeze point, so the answer is "frozen AND live" (M8 in get_reused_eltwmem_idx) and agrees
             // with the dst bindings of the network. Only the in-place sum is handled here; an in-place mul is bound as a restriction
             // carry-over in pass_manager.h (add_memory_dependency chain) and is not a pool-exempt writer.
-            const int32_t reused_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*node);
-            bool reused_is_sum = false;
-            if (reused_idx != -1) {
-                for (const auto& fused_op : node->get_fused_primitives()) {
-                    if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
-                        fused_op.outer_dep_start_idx == reused_idx && fused_op.typed_desc<eltwise>()->mode == eltwise_mode::sum) {
-                        reused_is_sum = true;
-                        break;
-                    }
-                }
-            }
-            if (reused_is_sum) {
-                auto& eltw_node = node->get_dependency(static_cast<size_t>(reused_idx));
+            // The writer / root / owner resolution lives in onednn_eltwise_fusing_helpers::sum_writer_root_marks (shared with the class-level sum census).
+            if (const auto marks = onednn_eltwise_fusing_helpers::sum_writer_root_marks(*node)) {
+                auto& eltw_node = *marks->eltw_dep;
                 node->can_share_buffer(false);
                 // Walk up the in-place chain to mark the root buffer owner as non-shareable. An eltw_node that owns
                 // its buffer stays in the pool: add_memory_dependency extends its restrictions through this node.
-                auto* root = &eltw_node;
-                while (root->can_be_optimized() && !root->get_dependencies().empty()) {
-                    root = &root->get_dependency(0);
-                }
+                auto* root = marks->legacy_root;
                 if (root != &eltw_node) {
-                    root->can_share_buffer(false);
+                    if (defer_root_marks) {
+                        deferred_local.insert(root);
+                    } else {
+                        root->can_share_buffer(false);
+                    }
 #ifdef ALIAS_B4_DEBUG_CHECKS
                     legacy_marked.insert(root);
 #endif
@@ -147,18 +144,17 @@ void basic_memory_dependencies::run(program& p) {
                 // instead of the holder. The owner by edge direction (slot step first) is the real allocator; mark it as well. The old
                 // marking is kept so that no node becomes poolable (neutral transition; unified_pool only). An eltw_node that owns its buffer stays in the pool.
                 // SUNSET: P1-C deletes the old walk above and keeps only this owner-based marking.
-                program_node* owner = mark_sum_owner ? const_cast<program_node*>(
-                    program_helpers::resolve_buffer_owner(eltw_node,
-                                                         program_helpers::view_resolution::settled_only,
-                                                         /*collect_path=*/false,
-                                                         /*start_port=*/node->get_dependency_with_port(static_cast<size_t>(reused_idx)).second)
-                        .owner) : root;
+                program_node* owner = mark_sum_owner ? marks->owner : root;
                 if (owner != root && owner != &eltw_node) {
                     ++owner_diff_count;
 #ifdef ALIAS_B4_DEBUG_CHECKS
-                    owner_only_marks.push_back({owner, !owner->can_share_buffer()});
+                    owner_only_marks.push_back({owner, !owner->can_share_buffer() || deferred_local.count(owner) != 0});
 #endif
-                    owner->can_share_buffer(false);
+                    if (defer_root_marks) {
+                        deferred_local.insert(owner);
+                    } else {
+                        owner->can_share_buffer(false);
+                    }
                 }
 
                 for (const auto& user : node->get_users()) {

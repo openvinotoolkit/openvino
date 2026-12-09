@@ -25,6 +25,7 @@
 #include "alias_analysis.h"
 #include "alias_validation.h"
 #include "exec_axis.h"
+#include "class_level_memory_dependencies.h"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/primitives/activation.hpp"
@@ -1096,8 +1097,15 @@ TEST(inplace_conflict_resolution, C2b_middle_link_downgraded_new_root_is_not_poo
     EXPECT_EQ(rep->kept, 1u);
     expect_downgraded(*prog, "W1", outer_dep(*prog, "W1"));
     expect_kept(*prog, "W2", outer_dep(*prog, "W2"));
-    // W1 is now the root of the {W1 -> W2} chain: not poolable (basic_memory_dependencies marks the root and the writer)
-    EXPECT_FALSE(prog->get_node("W1").can_share_buffer()) << "the new chain root must stay off the pool";
+    // W1 is now the root of the {W1 -> W2} chain. Legacy: not poolable (basic_memory_dependencies marks the root and the writer). unified_pool and the
+    // class promoted: the new root is the pool class root, can_share_buffer is true and the route is POOL_AS_ROOT; the writer stays off the pool either way.
+    if (class_level::sum_root_pool_active(*prog) && prog->get_node("W1").is_pool_class_root()) {
+        EXPECT_TRUE(prog->get_node("W1").can_share_buffer()) << "a promoted new chain root enters the pool";
+        EXPECT_EQ(primitive_inst::allocation_route(prog->get_node("W1"), 0, prog->get_node("W1").can_be_optimized()),
+                  primitive_inst::alloc_route::POOL_AS_ROOT);
+    } else {
+        EXPECT_FALSE(prog->get_node("W1").can_share_buffer()) << "the new chain root must stay off the pool";
+    }
     EXPECT_FALSE(prog->get_node("W2").can_share_buffer());
     network net(prog, 0);
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
