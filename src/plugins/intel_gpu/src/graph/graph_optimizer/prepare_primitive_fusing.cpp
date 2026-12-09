@@ -249,6 +249,13 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
         auto& dep_node = node->get_dependency(0);
 
         if (experimental_mixed && dep_node.is_type<fully_connected>()) {
+            const auto& forced_impls = p.get_config().get_force_implementations();
+            const auto forced_impl = forced_impls.find(dep_node.id());
+            const bool compatible_forcing =
+                forced_impl == forced_impls.end() ||
+                ((forced_impl->second.kernel_name.empty() || forced_impl->second.kernel_name == "fully_connected_gpu_swiglu_mixed") &&
+                 (forced_impl->second.impl_type == impl_types::any || forced_impl->second.impl_type == impl_types::ocl) &&
+                 (forced_impl->second.output_format == format::any || forced_impl->second.output_format == format::bfyx));
             const auto fc = dep_node.as<fully_connected>().get_primitive();
             const auto input_layout = dep_node.get_input_layout(0);
             const auto weight_layout = dep_node.get_input_layout(1);
@@ -267,8 +274,8 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
             if (output_shape.is_static() && output_shape.size() == 3) {
                 output_shape.push_back(1);
             }
-            if (!dep_node.is_output() && dep_node.get_users().size() == 1 && dep_node.get_fused_primitives().empty() && !fc->bias.is_valid() &&
-                !fc->compressed_weights && fc->weights_transposed && fc->input_size == 3 && input_layout.data_type == data_types::f32 &&
+            if (compatible_forcing && !dep_node.is_output() && dep_node.get_users().size() == 1 && dep_node.get_fused_primitives().empty() &&
+                !fc->bias.is_valid() && !fc->compressed_weights && fc->weights_transposed && fc->input_size == 3 && input_layout.data_type == data_types::f32 &&
                 weight_layout.data_type == data_types::f16 && output_layout.data_type == data_types::f32 && input_layout.format == format::bfyx &&
                 output_layout.format == format::bfyx && input_shape.is_static() && input_shape.size() == 4 && input_shape[0] == 1 && input_shape[1] == 1 &&
                 input_shape[3] == 1 && weight_shape.is_static() && weight_shape.size() == 4 && weight_shape[1] == input_shape[2] && weight_shape[2] == 1 &&

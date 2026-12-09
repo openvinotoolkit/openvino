@@ -1723,6 +1723,83 @@ TEST(smoke_fully_connected_mixed_swiglu, reordered_weights_fusion_and_decline) {
     }
 }
 
+TEST(smoke_fully_connected_mixed_swiglu, respects_forced_fc_implementation) {
+    auto& engine = get_test_engine();
+    if (!ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Required FP16 and subgroup features are unavailable";
+    }
+
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 64;
+    auto input = engine.allocate_memory({data_types::f32, format::bfyx, tensor(1, 1, 1, width)});
+    auto weights = engine.allocate_memory({data_types::f16, format::bfyx, tensor(2 * outputs, width, 1, 1)});
+    std::vector<float> input_data(width);
+    std::vector<ov::float16> weight_data(2 * outputs * width);
+    for (size_t i = 0; i < width; ++i) {
+        input_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.1F;
+    }
+    for (size_t i = 0; i < weight_data.size(); ++i) {
+        weight_data[i] = ov::float16(static_cast<float>(static_cast<int>((i * 3 + i / width) % 13) - 6) * 0.02F);
+    }
+    set_values(input, input_data);
+    set_values(weights, weight_data);
+    std::vector<std::tuple<bool, std::string, format::type, impl_types, bool>> cases{
+        {false, "fully_connected_gpu_bf_tiled", format::bfyx, impl_types::ocl, false},
+        {true, "fully_connected_gpu_bf_tiled", format::bfyx, impl_types::ocl, false},
+        {true, "fully_connected_gpu_swiglu_mixed", format::bfyx, impl_types::ocl, true},
+        {true, "", format::bfyx, impl_types::ocl, true},
+        {true, "", format::byxf, impl_types::ocl, false}};
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    if (engine.get_device_info().supports_immad) {
+        cases.emplace_back(true, "", format::bfyx, impl_types::onednn, false);
+    }
+#endif
+    for (const auto& [enabled, kernel, output_format, impl_type, fused] : cases) {
+        for (size_t gate_index : {size_t{0}, size_t{1}}) {
+            SCOPED_TRACE(::testing::Message() << "enabled=" << enabled << " kernel=" << kernel << " format=" << output_format << " impl=" << impl_type
+                                              << " gate=" << gate_index);
+            topology graph;
+            graph.add(input_layout("input", input->get_layout()));
+            graph.add(data("weights", weights));
+            graph.add(fully_connected("fc", input_info("input"), "weights", "", data_types::f32, 3, 2));
+            graph.add(swiglu("swiglu", input_info("fc"), 2, outputs, ov::op::internal::GLU::GluType::Swish, gate_index, tensor(1, 1, 1, outputs)));
+            graph.add(reorder("output", input_info("swiglu"), format::bfyx, data_types::f32));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::optimize_data(true));
+            config.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+            ov::intel_gpu::ImplementationDesc impl = {output_format, kernel, impl_type};
+            config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", impl}}));
+            network net(engine, graph, config);
+            net.set_input_data("input", input);
+            const auto primitives = net.get_primitives_info();
+            ASSERT_TRUE(std::any_of(primitives.begin(), primitives.end(), [&](const primitive_info& info) {
+                return !info.kernel_id.empty() &&
+                       (kernel.empty() ? info.original_id == "fc" || (fused && info.kernel_id.find("fully_connected_gpu_swiglu_mixed") != std::string::npos)
+                                       : info.kernel_id.find(kernel) != std::string::npos);
+            }));
+            EXPECT_EQ(std::any_of(primitives.begin(),
+                                  primitives.end(),
+                                  [](const primitive_info& info) {
+                                      return info.kernel_id.find("swiglu_gpu") != std::string::npos;
+                                  }),
+                      !fused);
+            const auto result = net.execute();
+            ASSERT_EQ(result.size(), size_t{1});
+            const auto actual = get_output_values_to_float(net, result.begin()->second);
+            ASSERT_EQ(actual.size(), outputs);
+            for (size_t row = 0; row < outputs; ++row) {
+                double gate = 0.0;
+                double up = 0.0;
+                for (size_t col = 0; col < width; ++col) {
+                    gate += static_cast<double>(weight_data[(gate_index * outputs + row) * width + col]) * input_data[col];
+                    up += static_cast<double>(weight_data[((1 - gate_index) * outputs + row) * width + col]) * input_data[col];
+                }
+                EXPECT_NEAR(actual[row], gate / (1.0 + std::exp(-gate)) * up, 2e-6);
+            }
+        }
+    }
+}
+
 TEST(smoke_fully_connected_mixed_swiglu, selector_respects_graph_shape_boundaries) {
     struct TestKernel : kernel_selector::FullyConnected_swiglu_mixed {
         using FullyConnected_swiglu_mixed::Validate;
