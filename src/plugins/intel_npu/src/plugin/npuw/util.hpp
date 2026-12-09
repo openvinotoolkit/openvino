@@ -13,6 +13,7 @@
 
 #include "llm_compiled_model_utils.hpp"
 #include "logging.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
@@ -430,6 +431,10 @@ inline std::optional<int> isPastKeyValuesValue(const std::string& str) {
 std::optional<int> isPresentKeyValuesKey(const std::string& str);
 std::optional<int> isPresentKeyValuesValue(const std::string& str);
 bool isKVCacheName(const std::string& str);
+
+// The smallest positive normal f16 value, 2^-14. Smaller non-zero magnitudes are subnormal.
+// NB: std::numeric_limits<ov::float16>::min() is 2^-15, a subnormal.
+inline constexpr ov::float16 f16_min_normal = ov::float16::from_bits(0x0400);
 
 namespace constants {
 inline constexpr const char* past_key_values = "past_key_values";

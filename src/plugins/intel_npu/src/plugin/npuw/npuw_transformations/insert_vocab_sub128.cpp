@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../logging.hpp"
+#include "../util.hpp"
 #include "cut_lm_head.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -305,9 +306,9 @@ bool ov::npuw::has_f16_subnormal_scale(const Vocab& vocab) {
     if (!vocab.scale) {
         return false;
     }
-    constexpr float f16_min_normal = 6.103515625e-05f;  // 2^-14
+    const float f16_min_normal = ov::npuw::util::f16_min_normal;
     const auto values = vocab.scale->cast_vector<float>();
-    return std::any_of(values.begin(), values.end(), [](float value) {
+    return std::any_of(values.begin(), values.end(), [f16_min_normal](float value) {
         const float magnitude = std::fabs(value);
         return magnitude != 0.0f && magnitude < f16_min_normal;
     });
