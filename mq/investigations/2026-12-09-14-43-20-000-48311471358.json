@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-14-43-20-000-48311471358",
+  "timestamp": "2026-12-09T14:43:20Z",
+  "run_id": "48311471358",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48311471358",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40805",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40805",
+  "author": "praasz",
+  "category": "Code Issue",
+  "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "MSVC C3481 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found in fuse_moe_shared_expert.cpp; cascading C3493/C2326/C2737; ninja build stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status gate fails because the Build job failed (exit code 1)"
+    }
+  ],
+  "key_errors": [
+    "~~~text\nfuse_moe_shared_expert.cpp(181): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found\nfuse_moe_shared_expert.cpp(184): error C3493: 'moe_m' cannot be implicitly captured because no default capture mode has been specified\nfuse_moe_shared_expert.cpp(186): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified\n~~~",
+    "~~~text\nfuse_moe_shared_expert.cpp(222): error C2737: 'shared_weights': const object must be initialized\nfuse_moe_shared_expert.cpp(260): error C2326: function cannot access 'gate_gate_wei_m'\nninja: build stopped: subcommand failed.\n~~~"
+  ],
+  "root_cause": "PR #40805 removes the OV_CAPTURE_CPY_AND_THIS macro, but src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp (a file added on master after the PR branched) still uses it as a lambda capture at line 181 (and line 92 on the base checkout). With the macro undefined, MSVC reports C3481 and the lambda has no captures, causing the cascading C3493/C2326/C2737 errors.",
+  "reproduction_steps": "N/A (MSVC build in CI). Locally: git grep -n OV_CAPTURE_CPY_AND_THIS -- src on the PR merge-group tree.",
+  "recommended_actions": [
+    "Rebase PR #40805 onto current master and replace the remaining OV_CAPTURE_CPY_AND_THIS captures in fuse_moe_shared_expert.cpp (lines ~92 and ~181) with the new capture form (e.g. [=, this]).",
+    "Run git grep -n OV_CAPTURE_CPY_AND_THIS on the rebased tree and confirm zero hits before re-queuing."
+  ],
+  "prevention_strategies": "When removing a widely used macro, grep the whole tree at the merge-group base and rebase right before merge; code added concurrently on master is not covered by the PR diff.",
+  "historical_context": "Same signature dd17ac9a421ab56a seen 5 times today on PRs #40805, #40680 and #40590 (Linux, Clang-tidy, Windows Debug/Release, Manylinux). No resolution recorded yet."
+}

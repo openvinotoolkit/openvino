@@ -4,10 +4,11 @@
   "signature_hash": "dd17ac9a421ab56a",
   "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
   "category": "Code Issue",
-  "count": 5,
+  "count": 6,
   "first_seen": "2026-12-09T10:08:22Z",
-  "last_seen": "2026-12-09T14:22:40Z",
+  "last_seen": "2026-12-09T14:43:20Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48311471358",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48311471102",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48311470471",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48276129416",
@@ -20,6 +21,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40590"
   ],
   "recent_timestamps": [
+    "2026-12-09T14:43:20Z",
     "2026-12-09T14:22:40Z",
     "2026-12-09T13:40:39Z",
     "2026-12-09T11:34:30Z",
