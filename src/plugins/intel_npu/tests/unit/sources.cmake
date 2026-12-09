@@ -35,6 +35,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/failsafe.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/fake_npu_remote_context.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/fake_npu_remote_context.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/fill_tensor_bounds_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/fold_const_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/gather_to_2d_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/host_gather_id_clamp_test.cpp
