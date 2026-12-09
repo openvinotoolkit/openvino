@@ -17,9 +17,24 @@
 
 #include "activation_inst.h"
 #include "graph/impls/ocl/primitive_base.hpp"
+#include "impls/ocl/kernel_selector_helper.h"
 #include "intel_gpu/op/swoosh.hpp"
+#include "kernel_selector/kernels/activation/activation_kernel_base.h"
+#include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/power.hpp"
+#include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/sin.hpp"
+#include "openvino/op/sqrt.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "random_generator.hpp"
 #include "test_utils.h"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -3002,3 +3017,210 @@ TEST(activation_f16_fw_gpu, softplus_fsv16_opt_large_input_finite) {
         ASSERT_NEAR(v, 15.0f, 0.02f) << "at i=" << i;
     }
 }
+
+namespace {
+
+// Kernel selector parameters that a fused activation gets in the OCL kernels.
+kernel_selector::base_activation_params fused_activation_params(activation_func func, float a, float b = 0.0f) {
+    auto desc = std::make_shared<activation>("act", input_info("input"), func, activation_additional_params{a, b});
+    auto converted = convert_fuse_params(std::make_shared<ActivationFuseParams>(desc));
+    auto activation_params = std::dynamic_pointer_cast<kernel_selector::activation_fuse_params>(converted);
+    EXPECT_NE(activation_params, nullptr);
+    return activation_params ? activation_params->param : kernel_selector::base_activation_params{};
+}
+
+}  // namespace
+
+// pow() is expensive in OpenCL even for a constant exponent, while x * x gives the same value for exponent 2
+// (e.g. the Snake activation of vocoders, sin(a * x)^2): the kernels get SQUARE for it.
+TEST(activation_gpu, fused_pow_with_exponent_two_is_square) {
+    const auto params = fused_activation_params(activation_func::pow, 2.0f);
+    EXPECT_EQ(params.function, kernel_selector::activation_function::SQUARE);
+    EXPECT_EQ(params.m, 2.0f);
+    EXPECT_EQ(params.n, 0.0f);
+}
+
+TEST(activation_gpu, fused_pow_with_other_exponent_stays_pow) {
+    for (float exponent : {3.0f, 0.5f, 1.0f, 0.0f, -2.0f, std::nextafter(2.0f, 3.0f), std::nextafter(2.0f, 1.0f)}) {
+        const auto params = fused_activation_params(activation_func::pow, exponent);
+        EXPECT_EQ(params.function, kernel_selector::activation_function::POW) << "exponent " << exponent;
+        EXPECT_EQ(params.m, exponent);
+    }
+}
+
+TEST(activation_gpu, fused_activation_other_functions_keep_their_mapping) {
+    EXPECT_EQ(fused_activation_params(activation_func::square, 2.0f).function, kernel_selector::activation_function::SQUARE);
+    EXPECT_EQ(fused_activation_params(activation_func::sqrt, 2.0f).function, kernel_selector::activation_function::SQRT);
+    EXPECT_EQ(fused_activation_params(activation_func::relu, 2.0f).function, kernel_selector::activation_function::RELU);
+    EXPECT_EQ(fused_activation_params(activation_func::clamp, -1.0f, 2.0f).function, kernel_selector::activation_function::CLAMP);
+}
+
+struct activation_pow_params {
+    data_types type;
+    bool is_dynamic;
+};
+
+class activation_pow_exponent_two_gpu_test : public ::testing::TestWithParam<activation_pow_params> {};
+
+// The activation primitive with pow and exponent 2 must give the square for every sign and magnitude.
+TEST_P(activation_pow_exponent_two_gpu_test, equals_square) {
+    const auto param = GetParam();
+    auto& engine = get_test_engine();
+
+    const std::vector<float> values = {-12.f, -3.f, -0.5f, 0.f, 0.25f, 1.f, 7.f, 100.f};
+    const layout in_layout{ov::PartialShape{1, 1, 2, 4}, param.type, format::bfyx};
+    auto input = engine.allocate_memory(in_layout);
+    if (param.type == data_types::f16) {
+        set_values<ov::float16>(input, std::vector<ov::float16>(values.begin(), values.end()));
+    } else {
+        set_values(input, values);
+    }
+
+    const layout topology_layout = param.is_dynamic ? layout{ov::PartialShape::dynamic(4), param.type, format::bfyx} : in_layout;
+    topology topology(input_layout("input", topology_layout), activation("pow", input_info("input"), activation_func::pow, {2.0f, 0.0f}));
+    ExecutionConfig config = get_test_default_config(engine);
+    if (param.is_dynamic) {
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    auto output = network.execute().at("pow").get_memory();
+
+    std::vector<float> result;
+    if (param.type == data_types::f16) {
+        mem_lock<ov::float16, mem_lock_type::read> ptr(output, get_test_stream());
+        result.assign(ptr.begin(), ptr.end());
+    } else {
+        mem_lock<float, mem_lock_type::read> ptr(output, get_test_stream());
+        result.assign(ptr.begin(), ptr.end());
+    }
+    ASSERT_EQ(result.size(), values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const float expected = values[i] * values[i];
+        EXPECT_NEAR(result[i], expected, expected * 2e-3f) << "x = " << values[i];
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         activation_pow_exponent_two_gpu_test,
+                         ::testing::Values(activation_pow_params{data_types::f32, false},
+                                           activation_pow_params{data_types::f32, true},
+                                           activation_pow_params{data_types::f16, false},
+                                           activation_pow_params{data_types::f16, true}),
+                         [](const ::testing::TestParamInfo<activation_pow_params>& info) {
+                             return std::string(info.param.type == data_types::f16 ? "f16" : "f32") + (info.param.is_dynamic ? "_dynamic" : "_static");
+                         });
+
+// Other exponents must not turn into a square.
+TEST(activation_f32_fw_gpu, pow_exponent_three_is_not_square) {
+    auto& engine = get_test_engine();
+    const layout in_layout{ov::PartialShape{1, 1, 1, 3}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, {-2.f, 1.5f, 3.f});
+
+    topology topology(input_layout("input", in_layout), activation("pow", input_info("input"), activation_func::pow, {3.0f, 0.0f}));
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input);
+    auto output = network.execute().at("pow").get_memory();
+
+    mem_lock<float, mem_lock_type::read> ptr(output, get_test_stream());
+    const std::vector<float> expected = {-8.f, 3.375f, 27.f};
+    ASSERT_EQ(ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(ptr[i], expected[i], 1e-4f);
+    }
+}
+
+class activation_snake_power_gpu_test : public ::testing::TestWithParam<bool> {};
+
+// The Snake activation of vocoders, x + 1/b * sin(a * x)^2, next to an RMSNorm-like subgraph that stays in f32 and
+// shares the exponent constant 2 with it. ConvertPrecision then leaves the constant in f32 and puts a Convert in front
+// of the Power of the f16 Snake, which no pass folds afterwards. The Power must still become an activation that is
+// fused into the Multiply + Sin before it, not a separate eltwise pow.
+TEST_P(activation_snake_power_gpu_test, exponent_behind_convert_is_fused) {
+    const bool is_dynamic = GetParam();
+    const size_t channels = 16;
+    const size_t frames = 40;
+
+    std::vector<float> alpha(channels);
+    std::vector<float> inv_beta(channels);
+    for (size_t c = 0; c < channels; ++c) {
+        alpha[c] = 0.5f + 0.1f * static_cast<float>(c);
+        inv_beta[c] = 1.0f / alpha[c];
+    }
+
+    auto make_model = [&]() {
+        const ov::PartialShape shape{1, static_cast<int64_t>(channels), is_dynamic ? ov::Dimension::dynamic() : ov::Dimension(frames)};
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+        auto exponent = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1}, {2.0f});
+
+        auto alpha_const = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, channels, 1}, alpha);
+        auto mul_alpha = std::make_shared<ov::op::v1::Multiply>(x, alpha_const);
+        mul_alpha->set_friendly_name("snake_mul_alpha");
+        auto sin = std::make_shared<ov::op::v0::Sin>(mul_alpha);
+        sin->set_friendly_name("snake_sin");
+        auto power = std::make_shared<ov::op::v1::Power>(sin, exponent);
+        power->set_friendly_name("snake_power");
+        auto inv_beta_const = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, channels, 1}, inv_beta);
+        auto mul_beta = std::make_shared<ov::op::v1::Multiply>(power, inv_beta_const);
+        mul_beta->set_friendly_name("snake_mul_beta");
+        auto snake = std::make_shared<ov::op::v1::Add>(x, mul_beta);
+        snake->set_friendly_name("snake_add");
+
+        auto rms_power = std::make_shared<ov::op::v1::Power>(x, exponent);
+        rms_power->set_friendly_name("rms_power");
+        ov::disable_conversion(rms_power, ov::element::f16);
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(rms_power, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), true);
+        auto eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1}, {1e-6f}));
+        auto rsqrt = std::make_shared<ov::op::v0::Sqrt>(eps);
+        auto rms = std::make_shared<ov::op::v1::Divide>(x, rsqrt);
+        return std::make_shared<ov::Model>(ov::OutputVector{snake, rms}, ov::ParameterVector{x});
+    };
+
+    ov::Core core;
+    auto compiled = core.compile_model(make_model(), get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f16));
+
+    // The runtime node that executes the Power must also execute the Multiply before it.
+    std::string power_node_names;
+    std::string all_node_names;
+    for (const auto& op : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& info = op->get_rt_info();
+        auto it = info.find(ov::exec_model_info::ORIGINAL_NAMES);
+        if (it == info.end()) {
+            continue;
+        }
+        const auto names = it->second.as<std::string>();
+        all_node_names += "[" + names + "] ";
+        if (names.find("snake_power") != std::string::npos) {
+            power_node_names = names;
+        }
+    }
+    ASSERT_FALSE(power_node_names.empty()) << "no runtime node for the Power: " << all_node_names;
+    EXPECT_NE(power_node_names.find("snake_mul_alpha"), std::string::npos)
+        << "the Power was not fused into the Multiply + Sin before it, runtime nodes: " << all_node_names;
+
+    // The Snake output is the activation of the inputs, to f16 precision.
+    ov::Tensor input(ov::element::f32, ov::Shape{1, channels, frames});
+    auto* in_ptr = input.data<float>();
+    for (size_t i = 0; i < input.get_size(); ++i) {
+        in_ptr[i] = 0.125f * static_cast<float>(static_cast<int>(i % 41) - 20);
+    }
+    auto request = compiled.create_infer_request();
+    request.set_input_tensor(input);
+    request.infer();
+    auto output = request.get_output_tensor(0);
+    ASSERT_EQ(output.get_shape(), input.get_shape());
+    const auto* out_ptr = output.data<const float>();
+    for (size_t c = 0; c < channels; ++c) {
+        for (size_t t = 0; t < frames; ++t) {
+            const double x = in_ptr[c * frames + t];
+            const double s = std::sin(static_cast<double>(alpha[c]) * x);
+            const double expected = x + static_cast<double>(inv_beta[c]) * s * s;
+            EXPECT_NEAR(out_ptr[c * frames + t], expected, 5e-2) << "c = " << c << ", t = " << t;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, activation_snake_power_gpu_test, ::testing::Values(false, true), [](const ::testing::TestParamInfo<bool>& info) {
+    return info.param ? "dynamic" : "static";
+});

@@ -112,6 +112,8 @@ kernel_selector::data_tensor convert_data_tensor(const layout& l, tensor view_of
 kernel_selector::weights_tensor convert_weights_tensor(const layout& l, bool is_grouped = false);
 layout from_weights_tensor(const kernel_selector::weights_tensor& l);
 kernel_selector::activation_function get_kernel_selector_activation_param(activation_func activation_func);
+// Kernel selector parameters of one activation; pow with exponent 2 becomes the cheaper square
+kernel_selector::base_activation_params get_kernel_selector_activation_params(activation_func activation_func, const activation_additional_params& params);
 
 template <typename T = std::uint32_t>
 kernel_selector::dim_tensor<T> convert_dim_vector(const tensor& t) {
