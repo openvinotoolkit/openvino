@@ -7,6 +7,8 @@
 // give the same results as the fully resident model. A prefill routes to more experts than there are slots, so it runs
 // in passes; single tokens fit the slots.
 
+#include <cstdlib>
+
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/node_builders/moe_builders.hpp"
@@ -46,6 +48,8 @@ protected:
 
     void SetUp() override {
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
+        // GPU_MOE_DISABLE_FUSION is a release-internal option: release builds take it from the environment only
+        set_disable_moe_fusion("1");
         core = ov::test::utils::PluginCache::get().core();
         const auto prefix = ov::test::utils::generateTestFilePrefix();
         xml_path = prefix + ".xml";
@@ -70,14 +74,24 @@ protected:
 
     void TearDown() override {
         ov::test::utils::removeIRFiles(xml_path, bin_path);
+        set_disable_moe_fusion(nullptr);
+    }
+
+    static void set_disable_moe_fusion(const char* value) {
+#ifdef _WIN32
+        _putenv_s("OV_GPU_MOE_DISABLE_FUSION", value ? value : "");
+#else
+        if (value)
+            ::setenv("OV_GPU_MOE_DISABLE_FUSION", value, 1);
+        else
+            ::unsetenv("OV_GPU_MOE_DISABLE_FUSION");
+#endif
     }
 
     ov::CompiledModel compile(size_t ratio) {
         auto model = core->read_model(xml_path, std::string{}, ov::AnyMap{ov::enable_mmap(GetParam().mmap)});
         // Without MoE fusion the experts stay GatherMatmulCompressed
-        return core->compile_model(model,
-                                   ov::test::utils::DEVICE_GPU,
-                                   {ov::intel_gpu::offload_ratio(ratio), {"GPU_MOE_DISABLE_FUSION", true}});
+        return core->compile_model(model, ov::test::utils::DEVICE_GPU, {ov::intel_gpu::offload_ratio(ratio)});
     }
 };
 
