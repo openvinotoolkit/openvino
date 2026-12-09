@@ -393,44 +393,27 @@ OV_NV_H_SELECT_VEC_ALL(16)
 #undef OV_NV_H_SELECT_VEC_ALL
 #undef OV_NV_H_SELECT_VEC
 
-// Scalar relational built-ins return int, as the OpenCL C specification requires.
-static inline int __attribute__((overloadable)) isinf(half x) {
-    ushort h = as_ushort(x);
-    return (h & (ushort)0x7FFF) == (ushort)0x7C00;
-}
-
-// The vector forms are used through the activation jit (RELU_NEGATIVE_SLOPE); shortN as above.
-#define OV_NV_H_ISINF(w) \
-static inline short##w __attribute__((overloadable)) isinf(half##w x){return convert_short##w(isinf(convert_float##w(x)));}
-OV_NV_H_ISINF(2) OV_NV_H_ISINF(3) OV_NV_H_ISINF(4) OV_NV_H_ISINF(8) OV_NV_H_ISINF(16)
-#undef OV_NV_H_ISINF
-
-// Used through the eltwise jit for MIN / MAX, where a half argument is otherwise ambiguous. The scalar form returns int
-// as the spec requires, the vector forms shortN as above.
-static inline int __attribute__((overloadable)) isnan(half x) {
-    ushort h = as_ushort(x);
-    return (h & (ushort)0x7FFF) > (ushort)0x7C00;
-}
-#define OV_NV_H_ISNAN(w) \
-static inline short##w __attribute__((overloadable)) isnan(half##w x){return convert_short##w(isnan(convert_float##w(x)));}
-OV_NV_H_ISNAN(2) OV_NV_H_ISNAN(3) OV_NV_H_ISNAN(4) OV_NV_H_ISNAN(8) OV_NV_H_ISNAN(16)
-#undef OV_NV_H_ISNAN
-
-// group_normalization_ref.cl calls isfinite on INPUT0_TYPE, and the eltwise jit emits isfinite for IsFinite and signbit
-// for IsInf, where a half argument is otherwise ambiguous. Both read the bits, so signbit also reports the sign of -0
-// and of a NaN. The scalar forms return int as the spec requires, the vector forms shortN (-1 where true) as above.
-static inline int __attribute__((overloadable)) isfinite(half x) {
-    ushort h = as_ushort(x);
-    return (h & (ushort)0x7FFF) < (ushort)0x7C00;
-}
-static inline int __attribute__((overloadable)) signbit(half x) {
-    return as_ushort(x) >> 15;
-}
-#define OV_NV_H_ISFINITE_SIGNBIT(w) \
-static inline short##w __attribute__((overloadable)) isfinite(half##w x){return (as_ushort##w(x) & (ushort##w)0x7FFF) < (ushort##w)0x7C00;} \
+// isinf, isnan, isfinite and signbit test the bits: the low 15 bits of a half are 0x7C00 for an infinity, above that
+// for a NaN and below it for a finite value, and bit 15 is the sign, so signbit also reports the sign of -0 and of a
+// NaN. The scalar forms return int (1 where true) as the OpenCL C specification requires, the vector forms shortN (-1
+// where true) as above. Without them a half argument is ambiguous; the kernels reach them through the activation jit
+// (isinf, RELU_NEGATIVE_SLOPE), the eltwise jit (isnan for MIN / MAX and IsNaN, isfinite for IsFinite, isinf and
+// signbit for IsInf) and group_normalization_ref.cl (isfinite on INPUT0_TYPE).
+#define OV_NV_H_CLASSIFY_VEC(fn, op, w) \
+static inline short##w __attribute__((overloadable)) fn(half##w x){return (as_ushort##w(x) & (ushort##w)0x7FFF) op (ushort##w)0x7C00;}
+#define OV_NV_H_CLASSIFY(fn, op) \
+static inline int __attribute__((overloadable)) fn(half x){return (as_ushort(x) & (ushort)0x7FFF) op (ushort)0x7C00;} \
+OV_NV_H_CLASSIFY_VEC(fn, op, 2) OV_NV_H_CLASSIFY_VEC(fn, op, 3) OV_NV_H_CLASSIFY_VEC(fn, op, 4) \
+OV_NV_H_CLASSIFY_VEC(fn, op, 8) OV_NV_H_CLASSIFY_VEC(fn, op, 16)
+OV_NV_H_CLASSIFY(isinf, ==)
+OV_NV_H_CLASSIFY(isnan, >)
+OV_NV_H_CLASSIFY(isfinite, <)
+#undef OV_NV_H_CLASSIFY
+#undef OV_NV_H_CLASSIFY_VEC
+static inline int __attribute__((overloadable)) signbit(half x){return as_ushort(x) >> 15;}
+#define OV_NV_H_SIGNBIT(w) \
 static inline short##w __attribute__((overloadable)) signbit(half##w x){return as_short##w(x) >> (short##w)15;}
-OV_NV_H_ISFINITE_SIGNBIT(2) OV_NV_H_ISFINITE_SIGNBIT(3) OV_NV_H_ISFINITE_SIGNBIT(4) OV_NV_H_ISFINITE_SIGNBIT(8)
-OV_NV_H_ISFINITE_SIGNBIT(16)
-#undef OV_NV_H_ISFINITE_SIGNBIT
+OV_NV_H_SIGNBIT(2) OV_NV_H_SIGNBIT(3) OV_NV_H_SIGNBIT(4) OV_NV_H_SIGNBIT(8) OV_NV_H_SIGNBIT(16)
+#undef OV_NV_H_SIGNBIT
 
 #endif // __NV_CL_C_VERSION
