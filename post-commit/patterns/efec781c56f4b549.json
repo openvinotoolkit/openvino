@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "iGPU gtest-parallel job cancelled mid-run by runner shutdown signal (context canceled; operation was canceled) during worker execution, about 8 minutes after start, before any test failure is logged|Infrastructure",
+  "signature_hash": "efec781c56f4b549",
+  "title": "iGPU unit and func tests cancelled mid-run by runner shutdown signal on self-hosted iGPU runners",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-09T03:45:40Z",
+  "last_seen": "2026-12-09T03:45:40Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48213511273"
+  ],
+  "affected_commits": [
+    "eab745d6efdb1a7ec7541d14ec282bbc54826cff"
+  ],
+  "recent_timestamps": [
+    "2026-12-09T03:45:40Z"
+  ]
+}

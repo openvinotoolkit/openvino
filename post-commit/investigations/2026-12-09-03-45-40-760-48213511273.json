@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-03-45-40-760-48213511273",
+  "timestamp": "2026-12-09T03:45:40Z",
+  "run_id": "48213511273",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48213511273",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "eab745d6efdb1a7ec7541d14ec282bbc54826cff",
+  "pr_number": "38730",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38730",
+  "author": "axinging",
+  "category": "Infrastructure",
+  "title": "iGPU unit and func tests cancelled mid-run by runner shutdown signal on self-hosted iGPU runners",
+  "signature": "iGPU gtest-parallel job cancelled mid-run by runner shutdown signal (context canceled; operation was canceled) during worker execution, about 8 minutes after start, before any test failure is logged|Infrastructure",
+  "signature_hash": "efec781c56f4b549",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Runner ov-dmz-05 received a shutdown signal at 03:15:13Z during gtest-parallel worker execution (started 03:07:08Z); job aborted with 'The operation was canceled'. No gtest FAILED lines logged."
+    },
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "failure",
+      "symptom": "Runner ov-dmz-03 received a shutdown signal at 03:15:04Z during gtest-parallel worker execution (started 03:06:50Z); job aborted with 'The operation was canceled'. No gtest FAILED lines logged."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate exits 1 with 'Process completed with exit code 1' because the two iGPU jobs failed."
+    }
+  ],
+  "key_errors": [
+    "job-148011455312.log: 2026-12-09T03:15:13.2247727Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "job-148011455312.log: 2026-12-09T03:15:13.2329030Z Worker execution: [........................................] 0/4",
+    "job-148011455312.log: 2026-12-09T03:15:13.2478295Z ##[error]The operation was canceled.",
+    "job-148011455450.log: 2026-12-09T03:15:04.6984538Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "job-148011455450.log: 2026-12-09T03:15:04.7068434Z Worker execution: [........................................] 0/23",
+    "job-148026602757.log: ci/gha_overall_status: ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Both iGPU jobs were terminated by the GitHub Actions runner agent, which logged 'The runner has received a shutdown signal' about 8 minutes after the gtest-parallel run started (unit on ov-dmz-05, func on ov-dmz-03). No gtest FAILED line, crash, or timeout appears before the signal, so the trigger is external to the test code: a runner service stop, a manual runner cancel, or a host-level interruption on the self-hosted iGPU machines. The startup line 'ERROR:conformance_utilities:/__w/openvino does not contain applicable directories to pattern: bin' is a benign warning printed before tests start and is not the cause. The commit (NPUW host_gather/quant_unpack_gather OOB guards, PR #38730, changes under src/plugins/intel_npu) does not touch the GPU test paths. This signature is distinct from pattern a9c74b1ea2c2e7f5, which covers jobs that run to the 80-minute timeout.",
+  "reproduction_steps": "N/A: the failure depends on a runner host shutdown and is not reproducible outside CI.",
+  "recommended_actions": [
+    "Check runner hosts ov-dmz-03 and ov-dmz-05 (iGPU label) for runner service restarts, host reboots, or manual cancels around 2026-12-09 03:15Z.",
+    "If a manual cancel or maintenance action caused the shutdown, no code change is needed; re-run the two iGPU jobs.",
+    "If the shutdown recurs on the same runner, take that runner out of the iGPU label pool and investigate its host.",
+    "Do not change test code for this signature; the logs show no test failure."
+  ],
+  "prevention_strategies": "Add runner health monitoring for the iGPU pool. Make the aggregate gate report runner-shutdown cancellations separately from test failures so they are not read as code regressions. Consider an automatic re-queue for jobs cancelled by a runner shutdown signal.",
+  "historical_context": "Related but distinct: pattern a9c74b1ea2c2e7f5 (iGPU unit tests cancelled at the 80-minute job timeout, 4 occurrences) and pattern a5c3320815892838 (no supported GPU devices on iGPU func tests, 5 occurrences). No prior record in this database cites the runner shutdown signal, so this is a new signature with count 1."
+}
