@@ -117,8 +117,9 @@ private:
             // Rounding can drop a NaN's only payload bits or carry its mantissa
             // into the exponent. Quiet the original NaN, preserving its sign,
             // then select it back after rounding.
-            h->uni_vorps(in, in, table_val("quiet_nan_bit"));
             h->uni_vblendvps(aux, aux, in, nan_mask);
+            h->uni_vandps(nan_mask, nan_mask, table_val("quiet_nan_bit"));
+            h->uni_vorps(aux, aux, nan_mask);
             h->uni_vpsrld(aux, aux, 16);
 
             // dword to word using truncation

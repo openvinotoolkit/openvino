@@ -433,6 +433,9 @@ def test_infer_bf16_input_from_int_array_rounds_like_constant(device, data, shar
         ([0xBF80C000], None),
         ([0x7F800000], np.array([0x7F80], dtype=np.uint16)),
         ([0x7F800001], np.array([0x7FC0], dtype=np.uint16)),
+        ([0xFF800001], np.array([0xFFC0], dtype=np.uint16)),
+        ([0x7FC00000], np.array([0x7FC0], dtype=np.uint16)),
+        ([0x7F800002], np.array([0x7FC0], dtype=np.uint16)),
     ],
 )
 def test_infer_bf16_input_rounds_like_constant(device, share_inputs, input_bits, expected_bits):
@@ -449,13 +452,7 @@ def test_infer_bf16_input_rounds_like_constant(device, share_inputs, input_bits,
         # OpenVINO Constant rejects inf and NaN values for bf16.
         expected = expected_bits
     actual = request.get_input_tensor(0).data.view(np.uint16)
-    nan_mask = np.isnan(data)
-    if np.any(nan_mask) and not np.array_equal(actual, expected):
-        assert np.array_equal(actual[~nan_mask], expected[~nan_mask])
-        assert np.all((actual[nan_mask] & 0x7F80) == 0x7F80)
-        assert np.all((actual[nan_mask] & 0x0040) != 0)
-    else:
-        assert np.array_equal(actual, expected)
+    assert np.array_equal(actual, expected)
 
 
 @pytest.mark.parametrize(("ov_type", "numpy_dtype"), [

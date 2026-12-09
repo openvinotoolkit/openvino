@@ -411,6 +411,8 @@ struct jit_bf16_conversion_test_kernel {
     struct Params {
         const float* src;
         dnnl::impl::bfloat16_t* dst;
+        dnnl::impl::bfloat16_t* second_dst;
+        float* source_copy;
     };
 
     jit_bf16_conversion_test_kernel() {
@@ -428,10 +430,14 @@ private:
 
             auto src_ptr = arg(&Params::src);
             auto dst_ptr = arg(&Params::dst);
+            auto second_dst_ptr = arg(&Params::second_dst);
+            auto source_copy_ptr = arg(&Params::source_copy);
             auto values = var<float[vector_size]>();
 
             load(values, src_ptr, vector_size);
             store(dst_ptr, values, vector_size);
+            store(second_dst_ptr, values, vector_size);
+            store(source_copy_ptr, values, vector_size);
 
             postamble();
         }
@@ -460,26 +466,33 @@ TEST(JitKernel, f32_to_bf16_generic_avx2_rounding_nan_and_overflow) {
         {{0x3f807fffU, 0x3f808000U, 0x3f808001U, 0x3f818000U, 0xbf807fffU, 0xbf808000U, 0xbf808001U, 0xbf818000U}},
         {{0x7f800000U, 0xff800000U, 0x00000000U, 0x80000000U, 0x7f800001U, 0xff800001U, 0x7fc12345U, 0xffc12345U}},
         {{0x7f7f7fffU, 0x7f7f8000U, 0xff7f7fffU, 0xff7f8000U, 0x7fff8000U, 0xffff8000U, 0x00000000U, 0x00000000U}},
-        {{0x00007fffU, 0x00008000U, 0x00008001U, 0x80007fffU, 0x80008000U, 0x80008001U, 0x00010000U, 0x80010000U}},
+        {{0x00007fffU, 0x00008000U, 0x00008001U, 0x80007fffU, 0x80008000U, 0x80008001U, 0x3f800000U, 0x80010000U}},
     }};
     const std::array<std::array<uint16_t, vector_size>, 4> expected_bits = {{
         {{0x3f80, 0x3f80, 0x3f81, 0x3f82, 0xbf80, 0xbf80, 0xbf81, 0xbf82}},
         {{0x7f80, 0xff80, 0x0000, 0x8000, 0x7fc0, 0xffc0, 0x7fc1, 0xffc1}},
         {{0x7f7f, 0x7f80, 0xff7f, 0xff80, 0x7fff, 0xffff, 0x0000, 0x0000}},
-        {{0x0000, 0x0000, 0x0001, 0x8000, 0x8000, 0x8001, 0x0001, 0x8001}},
+        {{0x0000, 0x0000, 0x0001, 0x8000, 0x8000, 0x8001, 0x3f80, 0x8001}},
     }};
     jit_bf16_conversion_test_kernel kernel;
     for (size_t batch = 0; batch < input_bits.size(); ++batch) {
         std::array<float, vector_size> input{};
         std::array<dnnl::impl::bfloat16_t, vector_size> output{};
+        std::array<dnnl::impl::bfloat16_t, vector_size> second_output{};
+        std::array<float, vector_size> source_copy{};
         for (size_t lane = 0; lane < vector_size; ++lane) {
             input[lane] = ov::intel_cpu::bit_cast<float>(input_bits[batch][lane]);
         }
-        kernel({input.data(), output.data()});
+        kernel({input.data(), output.data(), second_output.data(), source_copy.data()});
         for (size_t lane = 0; lane < output.size(); ++lane) {
             uint16_t actual_bits = 0;
             std::memcpy(&actual_bits, &output[lane], sizeof(actual_bits));
             EXPECT_EQ(actual_bits, expected_bits[batch][lane]) << "batch " << batch << ", lane " << lane;
+            uint16_t second_actual_bits = 0;
+            std::memcpy(&second_actual_bits, &second_output[lane], sizeof(second_actual_bits));
+            EXPECT_EQ(second_actual_bits, actual_bits) << "second store, batch " << batch << ", lane " << lane;
+            EXPECT_EQ(ov::intel_cpu::bit_cast<uint32_t>(source_copy[lane]), input_bits[batch][lane])
+                << "source changed, batch " << batch << ", lane " << lane;
         }
     }
 }
