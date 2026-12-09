@@ -3653,55 +3653,18 @@ TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCach
     for (size_t i = 0; i < element_count; ++i) {
         ASSERT_FLOAT_EQ(second_result[i], second_values[i]) << "Mismatch at index " << i;
     }
+
+    // Finally drop the mapping the entries were keyed on while keeping the address reserved and inaccessible.
+    ASSERT_NE(mmap(m_mapping, buffer_size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), MAP_FAILED);
+    ASSERT_THROW(ctx.create_tensor(ov::element::f32,
+                                   shape,
+                                   ov::intel_gpu::VirtualAddressMemory(m_mapping,
+                                                                       static_cast<int64_t>(buffer_size),
+                                                                       ov::intel_gpu::AccessMode::READ)),
+                 ov::Exception);
 }
 
-TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_reimportsRecycledMappingAfterTensorRelease) {
-    if (!supports_ocl_remote_context()) {
-        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
-    }
-    ov::Core core;
-    const ov::Shape shape{buffer_size / sizeof(float)};
-    const size_t element_count = ov::shape_size(shape);
-    std::vector<float> first_values(element_count);
-    std::vector<float> second_values(element_count);
-    for (size_t i = 0; i < element_count; ++i) {
-        first_values[i] = static_cast<float>(i + 1);
-        second_values[i] = -static_cast<float>(i + 1);
-    }
-    write_file(m_first_file, first_values);
-    write_file(m_second_file, second_values);
 
-    m_mapping = mmap(nullptr, buffer_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    ASSERT_NE(m_mapping, MAP_FAILED);
-
-    auto ctx = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
-    auto read_mapping = [&]() {
-        auto remote_tensor = ctx.create_tensor(
-            ov::element::f32,
-            shape,
-            ov::intel_gpu::VirtualAddressMemory(m_mapping,
-                                                static_cast<int64_t>(buffer_size),
-                                                ov::intel_gpu::AccessMode::READ));
-        ov::Tensor host_tensor(ov::element::f32, shape);
-        remote_tensor.copy_to(host_tensor);
-        return host_tensor;
-    };
-
-    {
-        ASSERT_NO_FATAL_FAILURE(map_over_reservation(m_first_file));
-        auto first_tensor_data = read_mapping();
-        for (size_t i = 0; i < element_count; ++i) {
-            ASSERT_FLOAT_EQ(first_tensor_data.data<float>()[i], first_values[i]) << "Mismatch at index " << i;
-        }
-    }
-
-    // The first remote tensor has been destroyed; import the new mapping at the exact same address.
-    ASSERT_NO_FATAL_FAILURE(map_over_reservation(m_second_file));
-    auto second_tensor_data = read_mapping();
-    for (size_t i = 0; i < element_count; ++i) {
-        ASSERT_FLOAT_EQ(second_tensor_data.data<float>()[i], second_values[i]) << "Mismatch at index " << i;
-    }
-}
 #endif  // !defined(_WIN32)
 
 
