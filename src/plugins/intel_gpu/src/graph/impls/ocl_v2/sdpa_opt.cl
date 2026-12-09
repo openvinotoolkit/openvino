@@ -2547,41 +2547,9 @@ KERNEL(sdpa_opt)(
 
         // QK*V calculation
         {
-#if IS_FLASHATTEN_V2
-            if (start_partition_idx > 0) {
-                for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
-                    output_acc[seq_idx] *= slm_update_factor[seq_idx];
-                }
-            }
-#else
-            SOFTMAX_ACCUMULATOR_TYPE scale_cur_lane = SOFTMAX_ACCUMULATOR_VAL_ONE;
-            {
-                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_prev = slm_exp_sum_prev[sglid];
-                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_cur = slm_exp_sum_cur[sglid];
-                const SOFTMAX_ACCUMULATOR_TYPE max_val_prev = slm_max_val_prev[sglid];
-                const SOFTMAX_ACCUMULATOR_TYPE max_val_cur = slm_max_val_cur[sglid];
-
-                const SOFTMAX_ACCUMULATOR_TYPE total_max = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_val_prev, max_val_cur);
-                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_prev = exp_sum_prev * native_exp(max_val_prev - total_max);
-                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_cur = exp_sum_cur * native_exp(max_val_cur - total_max);
-                const SOFTMAX_ACCUMULATOR_TYPE updated_total_exp_sum = updated_exp_sum_prev + updated_exp_sum_cur;
-
-                const bool rescale = (start_partition_idx > 0) && (updated_total_exp_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO);
-                const SOFTMAX_ACCUMULATOR_TYPE scale_prev_lane = rescale ? (updated_exp_sum_prev / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
-                scale_cur_lane = rescale ? (updated_exp_sum_cur / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
-                if (start_partition_idx > 0) {
-                    for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
-                        output_acc[seq_idx] *= sub_group_broadcast(scale_prev_lane, seq_idx);
-                    }
-                }
-
-                barrier(CLK_LOCAL_MEM_FENCE);
-                if (sgid == 0 && sglid < seq_idx_end) {
-                    slm_exp_sum_prev[sglid] = updated_total_exp_sum;
-                    slm_max_val_prev[sglid] = total_max;
-                }
-            }
-#endif
+            // Partition-local FP32 accumulator: avoids losing small partition contributions to ULP rounding
+            // when adding directly into a large running output_acc before later cancellation.
+            MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) acc_output_res = SOFTMAX_ACCUMULATOR_VAL_ZERO;
 #if IS_PAGED_ATTENTION
             const uint value_pitch = (V_HEAD_SIZE * NUM_KV_HEADS + INPUT2_PAD_BEFORE_FEATURE_NUM + INPUT2_PAD_AFTER_FEATURE_NUM);
 #else
@@ -2652,11 +2620,7 @@ KERNEL(sdpa_opt)(
 #endif
                     MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) qk_val;
                     unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-#if IS_FLASHATTEN_V2
                         qk_val[seq_idx] = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[seq_idx][seq_len + sglid]);
-#else
-                        qk_val[seq_idx] = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[seq_idx][seq_len + sglid]) * sub_group_broadcast(scale_cur_lane, seq_idx);
-#endif
                     }
 #if IS_KV_COMPRESSED
                     const uint comp_offset = GET_COMPRESSION_INDEX(VALUE_COMPRESSION_SCALE, b_idx, b1_idx / BROADCAST_GROUP_SIZE, start_partition_idx + seq_len + sglid, 0);
@@ -2693,7 +2657,7 @@ KERNEL(sdpa_opt)(
                         #endif
                         const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                         unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                            output_acc[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, output_acc[seq_idx]);
+                            acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, acc_output_res[seq_idx]);
                         }
                         #ifndef BEAM_TABLE_TYPE
                         value_offset += value_pitch;
@@ -2724,7 +2688,7 @@ KERNEL(sdpa_opt)(
                         #endif
                             const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                                output_acc[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, output_acc[seq_idx]);
+                                acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, acc_output_res[seq_idx]);
                             }
                         #ifndef BEAM_TABLE_TYPE
                             value_offset += value_pitch;
@@ -2781,11 +2745,7 @@ KERNEL(sdpa_opt)(
 
                     MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) qk_val;
                     unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-#if IS_FLASHATTEN_V2
                         qk_val[seq_idx] = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[seq_idx][seq_len * SUBGROUP_SIZE + sglid]);
-#else
-                        qk_val[seq_idx] = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[seq_idx][seq_len * SUBGROUP_SIZE + sglid]) * sub_group_broadcast(scale_cur_lane, seq_idx);
-#endif
                     }
                 #if defined(V_HEAD_SIZE_LEFTOVER) && !(IS_INT4_COMPRESSED && defined(V_HEAD_STRIDED))
                     // splitting to two cases for supressing reg spill : block_read & eltwise read
@@ -2815,7 +2775,7 @@ KERNEL(sdpa_opt)(
                 #endif
                         const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                         unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                            output_acc[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, output_acc[seq_idx]);
+                            acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, acc_output_res[seq_idx]);
                         }
                 #ifndef BEAM_TABLE_TYPE
                         value_offset += value_pitch;
@@ -2846,7 +2806,7 @@ KERNEL(sdpa_opt)(
                         #endif
                             const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                             unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                                output_acc[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, output_acc[seq_idx]);
+                                acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], i), value_val_f, acc_output_res[seq_idx]);
                             }
                         #ifndef BEAM_TABLE_TYPE
                             value_offset += value_pitch;
@@ -2861,11 +2821,7 @@ KERNEL(sdpa_opt)(
                 if (seq_len_leftovers_start != seq_len_end) {
                     MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) qk_val;
                     unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-#if IS_FLASHATTEN_V2
                         qk_val[seq_idx] = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[seq_idx][seq_len_leftovers_start + sglid]);
-#else
-                        qk_val[seq_idx] = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[seq_idx][seq_len_leftovers_start + sglid]) * sub_group_broadcast(scale_cur_lane, seq_idx);
-#endif
                     }
 #if IS_PAGED_ATTENTION
 #ifdef BROADCAST_GROUP_SIZE
@@ -2946,7 +2902,7 @@ KERNEL(sdpa_opt)(
 
                         const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
                         for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
-                            output_acc[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], seq_len_idx), value_val_f, output_acc[seq_idx]);
+                            acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], seq_len_idx), value_val_f, acc_output_res[seq_idx]);
                         }
 
 #ifndef BEAM_TABLE_TYPE
@@ -2956,8 +2912,49 @@ KERNEL(sdpa_opt)(
                 }
             }
 
+            // Rescale and merge this partition's local FP32 sum into output_acc once per partition.
+#if IS_FLASHATTEN_V2
             // protect slm_qk_vals as it is read in w*v stage and written in next round q*k stage (or final SG reduction).
             barrier(CLK_LOCAL_MEM_FENCE);
+
+            // Keep the explicit start_partition_idx > 0 guard: slm_update_factor can be 1 for an all-masked first block.
+            for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+                if (start_partition_idx > 0) {
+                    output_acc[seq_idx] = output_acc[seq_idx] * slm_update_factor[seq_idx] + acc_output_res[seq_idx];
+                } else {
+                    output_acc[seq_idx] = acc_output_res[seq_idx];
+                }
+            }
+#else /*!IS_FLASHATTEN_V2*/
+            {
+                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_prev = slm_exp_sum_prev[sglid];
+                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_cur = slm_exp_sum_cur[sglid];
+                const SOFTMAX_ACCUMULATOR_TYPE max_val_prev = slm_max_val_prev[sglid];
+                const SOFTMAX_ACCUMULATOR_TYPE max_val_cur = slm_max_val_cur[sglid];
+
+                // protect slm_qk_vals and slm_{exp_sum,max_val}_prev before updating them or starting the next Q*K round.
+                barrier(CLK_LOCAL_MEM_FENCE);
+
+                const SOFTMAX_ACCUMULATOR_TYPE total_max = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_val_prev, max_val_cur);
+                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_prev = exp_sum_prev * native_exp(max_val_prev - total_max);
+                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_cur = exp_sum_cur * native_exp(max_val_cur - total_max);
+                const SOFTMAX_ACCUMULATOR_TYPE updated_total_exp_sum = updated_exp_sum_prev + updated_exp_sum_cur;
+
+                const bool rescale = (start_partition_idx > 0) && (updated_total_exp_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO);
+                const SOFTMAX_ACCUMULATOR_TYPE scale_prev_lane = rescale ? (updated_exp_sum_prev / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
+                const SOFTMAX_ACCUMULATOR_TYPE scale_cur_lane = rescale ? (updated_exp_sum_cur / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
+
+                for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+                    output_acc[seq_idx] = output_acc[seq_idx] * sub_group_broadcast(scale_prev_lane, seq_idx) +
+                                          acc_output_res[seq_idx] * sub_group_broadcast(scale_cur_lane, seq_idx);
+                }
+
+                if (sgid == 0 && sglid < seq_idx_end) {
+                    slm_exp_sum_prev[sglid] = updated_total_exp_sum;
+                    slm_max_val_prev[sglid] = total_max;
+                }
+            }
+#endif /*!IS_FLASHATTEN_V2*/
         } /* end of QK*V calculation */
     } /* end of iter over source sequence length */
 

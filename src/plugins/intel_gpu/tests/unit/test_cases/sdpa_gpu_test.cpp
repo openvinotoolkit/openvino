@@ -8007,6 +8007,163 @@ INSTANTIATE_TEST_SUITE_P(
         sdpa_opt_pv_fp16_accumulation_params{true, 72U, 32U, 165U}),
     sdpa_opt_pv_fp16_accumulation_test::PrintToStringParamName);
 
+struct sdpa_opt_partition_cancellation_params {
+    bool flashattn_v2;
+    bool f32_output;
+    size_t head_size;
+    size_t seq_kv;
+};
+
+class sdpa_opt_partition_cancellation_test : public ::testing::TestWithParam<sdpa_opt_partition_cancellation_params> {
+public:
+    static std::string PrintToStringParamName(const ::testing::TestParamInfo<sdpa_opt_partition_cancellation_params>& info) {
+        const auto& p = info.param;
+        return std::string(p.flashattn_v2 ? "flashattn_v2" : "no_flashattn_v2") + "_" +
+               (p.f32_output ? "f32_output" : "f16_output") + "_d" + std::to_string(p.head_size) + "_kv" + std::to_string(p.seq_kv);
+    }
+};
+
+// Covers cross-partition cancellation where a large partition is followed by a small partition and later
+// canceled. Without partition-local FP32 accumulation, the small partition rounds away against the running
+// output_acc ULP and yields 0 instead of the exact representable result.
+TEST_P(sdpa_opt_partition_cancellation_test, preserves_late_partition_sum) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+
+    const size_t seq_q = 32U;
+    const size_t seq_kv = p.seq_kv;
+    const size_t head_size = p.head_size;
+    const ov::Shape q_shape{1U, 1U, seq_q, head_size};
+    const ov::Shape kv_shape{1U, 1U, seq_kv, head_size};
+    const layout q_layout(q_shape, data_types::f16, format::bfyx);
+    const layout kv_layout(kv_shape, data_types::f16, format::bfyx);
+
+    std::vector<ov::float16> q_data(q_layout.count(), ov::float16(0.0f));
+    std::vector<ov::float16> k_data(kv_layout.count(), ov::float16(0.0f));
+    std::vector<ov::float16> v_data(kv_layout.count(), ov::float16(0.0f));
+    for (size_t s = 0U; s < seq_kv; ++s) {
+        float val = 0.0f;
+        if (seq_kv == 384U) {
+            // 3 full partitions of 128 keys (SG_SCALE_FACTOR=2): [32768 x 128, 0.0625 x 128, -32768 x 128] -> 1/48
+            val = s < 128U ? 32768.0f : (s < 256U ? 0.0625f : -32768.0f);
+        } else {
+            // 2 full partitions of 128 keys + 8-key non-16-aligned tail (SG_SCALE_FACTOR=2):
+            // Part 0 (SG0 keys 0..63): 64 * 4096 = +262144 (2^18, ulp=0.03125)
+            // Part 1 (SG0 keys 128..191): 64 * 0.0078125 = +0.5 (each term < 0.5 ulp of Part 0)
+            // Part 2 (tail keys 256..263): 8 * (-32768) = -262144 -> 0.5 / 264 = 1/528
+            if (s < 64U) {
+                val = 4096.0f;
+            } else if (s >= 128U && s < 192U) {
+                val = 0.0078125f;
+            } else if (s >= 256U) {
+                val = -32768.0f;
+            }
+        }
+        for (size_t d = 0U; d < head_size; ++d) {
+            v_data[s * head_size + d] = ov::float16(val);
+        }
+    }
+
+    double reference = 0.0;
+    for (size_t s = 0U; s < seq_kv; ++s) {
+        reference += static_cast<double>(static_cast<float>(v_data[s * head_size])) / static_cast<double>(seq_kv);
+    }
+
+    auto q_mem = engine.allocate_memory(q_layout);
+    auto k_mem = engine.allocate_memory(kv_layout);
+    auto v_mem = engine.allocate_memory(kv_layout);
+    set_values(q_mem, q_data);
+    set_values(k_mem, k_data);
+    set_values(v_mem, v_data);
+
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_layout));
+    topo.add(input_layout("v", kv_layout));
+    auto sdpa = scaled_dot_product_attention("sdpa",
+                                             {input_info("q"), input_info("k"), input_info("v")},
+                                             false,
+                                             -1,
+                                             {0, 1, 2, 3},
+                                             {0, 1, 2, 3},
+                                             {0, 1, 2, 3},
+                                             {0, 1, 2, 3});
+    if (p.f32_output) {
+        sdpa.output_data_types = {optional_data_type{data_types::f32}};
+    }
+    topo.add(sdpa);
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, p.f32_output ? data_types::f32 : data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+    config.set_property(ov::intel_gpu::could_use_flashattn_v2(p.flashattn_v2));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
+
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+    net->set_input_data("q", q_mem);
+    net->set_input_data("k", k_mem);
+    net->set_input_data("v", v_mem);
+    auto out_mem = net->execute().at("result").get_memory();
+
+    std::string sdpa_id;
+    for (const auto& info : net->get_primitives_info()) {
+        if (info.type_id == "scaled_dot_product_attention") {
+            sdpa_id = info.original_id;
+        }
+    }
+    ASSERT_FALSE(sdpa_id.empty()) << "Expected an SDPA primitive";
+    const auto inst = net->get_primitive(sdpa_id);
+    ASSERT_NE(inst, nullptr);
+    const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    ASSERT_NE(kernels.find("sdpa_opt__multi_reg"), std::string::npos) << "Executed kernels: " << kernels;
+
+    ASSERT_EQ(out_mem->get_layout().get_shape(), q_shape);
+    double max_abs_diff = 0.0;
+    size_t first_nonfinite_idx = q_layout.count();
+    const auto check_values = [&](const auto& output) {
+        for (size_t i = 0U; i < q_layout.count(); ++i) {
+            const double got = static_cast<double>(static_cast<float>(output[i]));
+            if (!std::isfinite(got)) {
+                if (first_nonfinite_idx == q_layout.count()) {
+                    first_nonfinite_idx = i;
+                }
+                continue;
+            }
+            max_abs_diff = std::max(max_abs_diff, std::abs(got - reference));
+        }
+    };
+    if (p.f32_output) {
+        cldnn::mem_lock<float, mem_lock_type::read> output(out_mem, get_test_stream());
+        check_values(output);
+    } else {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output(out_mem, get_test_stream());
+        check_values(output);
+    }
+
+    RecordProperty("reference", std::to_string(reference));
+    RecordProperty("max_abs_diff", std::to_string(max_abs_diff));
+    ASSERT_EQ(first_nonfinite_idx, q_layout.count()) << "Non-finite output at index " << first_nonfinite_idx;
+    ASSERT_NEAR(max_abs_diff, 0.0, 2e-4) << "Partition-cancellation accumulation mismatch";
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_sdpa_opt_partition_cancellation,
+    sdpa_opt_partition_cancellation_test,
+    ::testing::Values(
+        // 3 full partitions of 128 keys (SG_SCALE_FACTOR=2)
+        sdpa_opt_partition_cancellation_params{false, false, 64U, 384U},
+        sdpa_opt_partition_cancellation_params{false, true, 64U, 384U},
+        sdpa_opt_partition_cancellation_params{true, false, 64U, 384U},
+        sdpa_opt_partition_cancellation_params{true, true, 64U, 384U},
+        // 2 full partitions of 128 keys + 8-key non-16-aligned tail (covers QK*V tail leftovers loop)
+        sdpa_opt_partition_cancellation_params{false, true, 64U, 264U},
+        sdpa_opt_partition_cancellation_params{true, true, 64U, 264U}),
+    sdpa_opt_partition_cancellation_test::PrintToStringParamName);
+
 // Covers FP32 SoftMax/P*V accumulation and cross-subgroup qk_local reduction in the single-token sdpa_opt kernel
 // across multiple partitions with a non-16-aligned KV tail (seq_kv=333 > 256, head_size=64 -> SG_SCALE_FACTOR=2).
 TEST(sdpa_gpu_custom, opt_single_token_fp16_accumulation_accuracy) {
