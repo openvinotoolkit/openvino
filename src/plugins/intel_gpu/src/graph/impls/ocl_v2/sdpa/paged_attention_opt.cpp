@@ -171,10 +171,60 @@ size_t get_max_context_len(const kernel_impl_params& params) {
     return paged_attention_max_len;
 }
 
-// The fallback kernel reads the KV cache once per query token, pa_small_q_opt.cl once per partition at a higher fixed
-// cost. Measured on Xe2/Xe3 for 3..16 tokens, the two cross where tokens^2 x context ~= 64K.
-inline bool prefer_gqa_multi_tokens_fallback_kernel(size_t max_tokens, size_t max_context_len) {
-    return max_tokens * max_tokens * max_context_len <= 64 * 1024;
+// Context the GENERATE and MIXED kernels walk: with a sliding window they skip the blocks before it.
+size_t get_effective_context_len(const kernel_impl_params& params, const PagedAttentionStage& stage, size_t max_context_len) {
+    const auto desc = params.typed_desc<paged_attention>();
+    // scores_output is only used in SnapKV path, and it doesn't yet handle the SWA block skip offset
+    const bool swa_partitions = stage == PagedAttentionStage::GENERATE || stage == PagedAttentionStage::MIXED;
+    if (desc->sliding_window == 0 || !swa_partitions || desc->has_scores_output()) {
+        return max_context_len;
+    }
+    // The window straddles one extra block when the length is not block-aligned:
+    //     aligned      |####|####|####|      3 blocks
+    //     unaligned      |##|####|####|##|   4 blocks
+    // num_of_partitions is shared by the batch, so size it for the unaligned case. In MIXED every token of a
+    // subsequence starts at the window of its first token, which adds up to the subsequence length.
+    const size_t extra_tokens = stage == PagedAttentionStage::MIXED ? get_max_subsequence_len(params) : 0;
+    const auto total_blocks = ceil_div(max_context_len, paged_attention_block_size);
+    const auto max_window_blocks = ceil_div(desc->sliding_window + extra_tokens, paged_attention_block_size) + 1;
+    return std::min(total_blocks, max_window_blocks) * paged_attention_block_size;
+}
+
+// pa_small_q_opt.cl vs the fallback (GQA multi-token path of paged_attention_opt.cl), fitted to this kernel on Arc B390
+// (12 Xe cores) and Arc Pro B70 (32 Xe cores). Group sizes dividing 8: the fallback reads the KV cache once per query
+// token, pa_small_q_opt.cl once per partition at a higher fixed cost; the two cross where tokens^2 x context ~= 64K.
+constexpr size_t gqa_multi_tokens_fallback_max_work = 64 * 1024;
+// Other group sizes: a pa_small_q_opt.cl work-group walks its partition serially, so the kernel only pays off once its
+// subgroups (subsequences x KV heads x partitions x subgroups per partition) fill c x the EUs. c is linear in the Xe
+// cores between the two fitted GPUs and clamped outside them.
+constexpr float gqa_multi_tokens_small_q_xe_cores_lo = 12.0f;
+constexpr float gqa_multi_tokens_small_q_xe_cores_hi = 32.0f;
+constexpr float gqa_multi_tokens_small_q_subgroups_per_eu_lo = 0.75f;
+constexpr float gqa_multi_tokens_small_q_subgroups_per_eu_hi = 0.90f;
+constexpr size_t eus_per_xe_core = 8;
+
+inline bool prefer_gqa_multi_tokens_fallback_kernel(const kernel_impl_params& params, size_t max_tokens) {
+    const auto desc = params.typed_desc<paged_attention>();
+    const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
+    const size_t max_context_len = get_max_context_len(params);
+    if (gqa_multi_tokens_rows_per_sg % kv_group_size == 0) {
+        return max_tokens * max_tokens * max_context_len <= gqa_multi_tokens_fallback_max_work;
+    }
+
+    const auto& info = params.get_device_info();
+    const float xe_cores = static_cast<float>(info.execution_units_count) / eus_per_xe_core;
+    const float t = std::clamp((xe_cores - gqa_multi_tokens_small_q_xe_cores_lo) /
+                                   (gqa_multi_tokens_small_q_xe_cores_hi - gqa_multi_tokens_small_q_xe_cores_lo),
+                               0.0f,
+                               1.0f);
+    const float subgroups_per_eu = gqa_multi_tokens_small_q_subgroups_per_eu_lo +
+                                   t * (gqa_multi_tokens_small_q_subgroups_per_eu_hi - gqa_multi_tokens_small_q_subgroups_per_eu_lo);
+
+    const size_t subsequences_num = params.input_layouts[PagedAttentionInputIdx::PAST_LENS].get_partial_shape()[0].get_length();
+    const auto effective_context_len = get_effective_context_len(params, PagedAttentionStage::MIXED, max_context_len);
+    const size_t small_q_subgroups = subsequences_num * desc->kv_heads_num * ceil_div(effective_context_len, seq_len_partition_size) *
+                                     ceil_div(max_tokens, get_gqa_multi_tokens_per_sg(params));
+    return static_cast<float>(small_q_subgroups) < subgroups_per_eu * static_cast<float>(info.execution_units_count);
 }
 
 // GQA multi-token path of paged_attention_opt.cl; the sink and scores output code there assumes one head per work-item
@@ -239,7 +289,7 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
         return GQAMultiTokensKernel::FALLBACK;
     }
 
-    if (forced != GQAMultiTokensKernel::SMALL_Q && prefer_gqa_multi_tokens_fallback_kernel(max_subsequence_len, get_max_context_len(params))) {
+    if (forced != GQAMultiTokensKernel::SMALL_Q && prefer_gqa_multi_tokens_fallback_kernel(params, max_subsequence_len)) {
         return GQAMultiTokensKernel::FALLBACK;
     }
 
@@ -1775,20 +1825,7 @@ public:
         rt_params->stage = stage;
         rt_params->partition_size = get_partitioning_size(params, desc->v_head_size, rt_params->stage);
 
-        auto effective_context_len = rt_params->max_context_len;
-        // scores_output is only used in SnapKV path, and it doesn't yet handle the SWA block skip offset
-        const bool swa_partitions = rt_params->stage == PagedAttentionStage::GENERATE || rt_params->stage == PagedAttentionStage::MIXED;
-        if (desc->sliding_window > 0 && swa_partitions && !desc->has_scores_output()) {
-            // The window straddles one extra block when the length is not block-aligned:
-            //     aligned      |####|####|####|      3 blocks
-            //     unaligned      |##|####|####|##|   4 blocks
-            // num_of_partitions is shared by the batch, so size it for the unaligned case. In MIXED every token of a
-            // subsequence starts at the window of its first token, which adds up to the subsequence length.
-            const size_t extra_tokens = rt_params->stage == PagedAttentionStage::MIXED ? get_max_subsequence_len(params) : 0;
-            const auto total_blocks = ceil_div(rt_params->max_context_len, paged_attention_block_size);
-            const auto max_window_blocks = ceil_div(desc->sliding_window + extra_tokens, paged_attention_block_size) + 1;
-            effective_context_len = std::min(total_blocks, max_window_blocks) * paged_attention_block_size;
-        }
+        const auto effective_context_len = get_effective_context_len(params, rt_params->stage, rt_params->max_context_len);
         rt_params->num_of_partitions = ceil_div(effective_context_len, rt_params->partition_size);
 
         if ((rt_params->stage == PagedAttentionStage::PREFILL || rt_params->stage == PagedAttentionStage::MIXED) && !params.is_dynamic()) {
