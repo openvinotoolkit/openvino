@@ -23,8 +23,10 @@ Report a verified violation of any rule below as a finding.
   it.
 - **Ownership.** A component-owned doc or skill needs its own CODEOWNERS line
   after `/**/*.md`, which otherwise routes it to docs maintainers only.
-- **Discoverability.** A new doc is linked from its component `README.md` or
-  `docs/dev/index.md`. A new skill's `description` says when to use it and
-  does not overlap an existing skill.
+- **Discoverability.** A new developer doc is linked from its component
+  `README.md` or `docs/dev/index.md` and, if it states coding conventions, from
+  the review reference of its component. A new skill reference is linked from
+  the skill that loads it, and a new skill's `description` says when to use it
+  and does not overlap an existing skill.
 - **Structure.** Follow the
   [developer documentation guide](../../../../docs/dev/dev_doc_guide.md).
