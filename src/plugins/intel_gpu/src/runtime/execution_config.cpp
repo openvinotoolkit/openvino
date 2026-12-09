@@ -398,6 +398,9 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
         });
     if (is_paged_attention_model && has_xattention && get_key_cache_quant_mode() == ov::internal::CacheQuantMode::BY_TOKEN) {
         m_kv_cache_precision = ov::element::i8;
+        if (is_set_by_user(ov::hint::kv_cache_precision)) {
+            m_user_properties[ov::hint::kv_cache_precision.name()] = ov::element::i8;
+        }
     }
 
     // Disable FlashAttn V2 online softmax tricks by default for non-LLMs.

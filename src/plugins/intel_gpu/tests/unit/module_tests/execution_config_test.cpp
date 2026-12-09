@@ -408,6 +408,31 @@ TEST(execution_config, kv_cache_xattention_by_token_u8_normalized_to_i8) {
     ASSERT_EQ(config.get_kv_cache_precision(), ov::element::i8);
 }
 
+TEST(execution_config, kv_cache_xattention_by_token_explicit_f16_normalized_to_i8) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::f32);
+    model->get_parameters().back()->set_friendly_name("xattention_block_size");
+
+    ExecutionConfig config;
+    config.set_user_property({ov::hint::kv_cache_precision(ov::element::f16), ov::internal::key_cache_quant_mode(ov::internal::CacheQuantMode::BY_TOKEN)});
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_kv_cache_precision(), ov::element::i8);
+}
+
+TEST(execution_config, kv_cache_xattention_by_token_rt_info_f16_normalized_to_i8) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::f32);
+    model->get_parameters().back()->set_friendly_name("xattention_block_size");
+    model->set_rt_info("f16", "runtime_options", ov::hint::kv_cache_precision.name());
+
+    ExecutionConfig config;
+    config.set_user_property(ov::internal::key_cache_quant_mode(ov::internal::CacheQuantMode::BY_TOKEN));
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_kv_cache_precision(), ov::element::i8);
+}
+
 TEST(execution_config, kv_cache_i4_normalized_to_u4) {
     auto& engine = get_test_engine();
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
