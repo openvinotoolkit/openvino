@@ -44,6 +44,11 @@ public:
     // must be rejected here.
     static bool supported(const kernel_impl_params& params);
 
+    // Decode of plain SDPA in key partitions, with the query heads of a KV group as the rows of one workgroup: the
+    // single-token stage then needs the sdpa_opt finalization stage whenever decode_partitions() is above 1.
+    static bool uses_decode_split(const kernel_impl_params& params);
+    static size_t decode_partitions(const kernel_impl_params& params);
+
 private:
     [[nodiscard]] JitConstants get_jit_constants(const kernel_impl_params& params) const override;
 
