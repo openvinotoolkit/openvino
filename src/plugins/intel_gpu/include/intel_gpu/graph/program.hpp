@@ -29,6 +29,7 @@ struct program_node;
 class layout_optimizer;
 class pass_manager;
 class alias_analysis;
+struct inplace_conflict_report;
 class base_pass;
 class program_wrapper;
 class kernels_cache;
@@ -50,6 +51,7 @@ struct program {
     friend class reorder_inputs;                    // to be removed when possible
     friend class remove_redundant_reorders;         // to be removed when possible
     friend class post_optimize_weights;             // to be removed when possible
+    friend class refreeze_onednn_inplace_post_ops;  // publishes the inplace_conflict_report
     friend class prepare_primitive_fusing_through;  // to be removed when possible
     friend class reorder_transfer;                  // to be removed when possible
     friend class fuse_constant_transposes;          // to be removed when possible
@@ -160,6 +162,8 @@ public:
     bool is_internal_program() const { return is_internal; }
     // Phase 0.5a: alias classes of the compiled graph; built once in prepare_memory_dependencies (nullptr before it, and when it is skipped).
     const alias_analysis* get_alias_analysis() const { return _alias_analysis.get(); }
+    // Record of the last resolve_inplace_conflicts run (counters / log; nullptr before post_optimize_graph ran the pass).
+    const inplace_conflict_report* get_inplace_conflict_report() const { return _inplace_conflict_report.get(); }
     const nodes_ordering& get_processing_order() const;
     nodes_ordering& get_processing_order();
     const std::vector<primitive_id>& get_allocating_order(bool forced_update = false);
@@ -334,6 +338,7 @@ private:
     std::vector<primitive_id> allocating_order;
     std::unique_ptr<pass_manager> pm;
     std::unique_ptr<alias_analysis> _alias_analysis;
+    std::unique_ptr<inplace_conflict_report> _inplace_conflict_report;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     bool is_internal = false;
     bool _is_body_program = false;

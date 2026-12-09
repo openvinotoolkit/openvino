@@ -25,8 +25,17 @@
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "alias_analysis.h"
+#include "alias_validation.h"
+#include "exec_axis.h"
 #include "class_level_memory_dependencies.h"
 #include "intel_gpu/graph/tensor_conversion.hpp"
+
+// Debug assertion D6 of resolve_inplace_conflicts (zero Release cost); I-1a-4 lives in add_onednn_optimization_attributes.cpp under the same macro.
+#ifndef INPLACE_CONFLICT_DEBUG_CHECKS
+#    ifndef NDEBUG
+#        define INPLACE_CONFLICT_DEBUG_CHECKS 1
+#    endif
+#endif
 
 
 #include "allocation_order.hpp"
@@ -805,6 +814,23 @@ void program::prepare_memory_dependencies() {
     if (memory_mode_unified(*this)) {
         _alias_analysis = std::make_unique<alias_analysis>(alias_analysis::build(*this));
     }
+#ifdef INPLACE_CONFLICT_DEBUG_CHECKS
+    // D6 (Debug): after refreeze_onednn_inplace_post_ops every surviving oneDNN sum writer is war-Safe on the final graph (the graph does not
+    // change between the pass and this point). Covers onednn_sum and onednn_mul.
+    if (_alias_analysis && _config.get_queue_type() == QueueTypes::in_order && !is_internal_program() && !is_body_program()) {
+        const auto axis = exec_axis::build(*this);
+        if (axis.valid()) {
+            const auto unsafe = find_unsafe_surviving_inplace_writers(*_alias_analysis, axis);
+            if (!unsafe.empty()) {
+                std::string msg;
+                for (const auto& a : unsafe) {
+                    msg += " [" + a.writer->id() + " dep " + std::to_string(a.mem_dep) + " reasons " + std::to_string(a.r.reasons) + "]";
+                }
+                OPENVINO_THROW("[GPU] 1a D6: a surviving oneDNN in-place sum / mul is not war-Safe after resolve_inplace_conflicts:", msg);
+            }
+        }
+    }
+#endif
     // P1-B-S: class-level pool identity of static in-place concat holders. No-op unless memory_optimization_mode=unified_pool.
     apply_opt_pass<class_level_memory_dependencies>();
     // Publish sorted restriction vectors before runtime consumers can access them.
