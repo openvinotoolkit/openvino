@@ -73,6 +73,14 @@ std::string ConcatSDPTest::getTestCaseName(const testing::TestParamInfo<ConcatSD
     return result.str();
 }
 
+bool ConcatSDPTest::isFp16Supported() const {
+    return ov::with_cpu_x86_avx512_core_fp16();
+}
+
+bool ConcatSDPU8ZeroPointTest::isFp16Supported() const {
+    return ov::intel_cpu::hasHardwareSupport(ElementType::f16);
+}
+
 void ConcatSDPTest::SetUp() {
     const auto& [inType, inputShapes, cacheCfg, hasShapeOf, headNumQ, headNumKV] = this->GetParam();
     m_cacheCfg = cacheCfg;
@@ -84,7 +92,7 @@ void ConcatSDPTest::SetUp() {
     if (inType == ElementType::bf16 && !ov::with_cpu_x86_bfloat16()) {
         GTEST_SKIP() << "Host has no native bf16 support.";
     }
-    if (inType == ElementType::f16 && !ov::intel_cpu::hasHardwareSupport(ElementType::f16)) {
+    if (inType == ElementType::f16 && !isFp16Supported()) {
         GTEST_SKIP() << "Host has no native f16 support.";
     }
 
@@ -249,18 +257,16 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
             }
             return tensor;
         };
-        // Keep the control key's unscaled query-key score within the FP16 range.
+        // A small query keeps the control logit at zero and makes the fallback logit observable.
         inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t) {
-                           return ov::float16(0.01F);
+                           return ov::float16(2e-6F);
                        })});
         inputs.insert({params[1], fill_fp16(params[1], kv_shape, [idx](size_t i) {
                            if (idx == 0) {
-                               // The first key has a broad range and a representable zero point.
-                           return ov::float16(i % 64 == 63 ? -58976.0F : -60000.0F);
+                               // Symmetric endpoints give a representable zero point and zero key sum.
+                               return ov::float16(i % 2 == 0 ? -1.0F : 1.0F);
                            }
-                           // The second key has a large positive zero point after u8 quantization.
-                           // Its score is close to the first key's score, so it materially affects
-                           // the two-key softmax weights.
+                           // The second key retains its large positive zero point, triggering the FP32 fallback.
                            return ov::float16(i % 2 == 0 ? -59968.0F : -60000.0F);
                        })});
         inputs.insert({params[2], fill_fp16(params[2], kv_shape, [idx](size_t i) {
@@ -376,11 +382,12 @@ TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
     };
     expect_finite(actual);
     ASSERT_EQ(actual.size(), 2u);
-    // The first key dequantizes to 63 * -60000 + -58976 = -3838976.
-    // The second key has 32 values each of -60000 and -59968, also summing to -3838976.
-    // The constant query therefore gives equal logits, so decode output must average both V rows.
-    // Returning zero for the second score instead would make its logit 0 while the first is
-    // approximately -23994 after scaling, selecting only the second V row.
+    // The control key has zero sum, so its score is 0. The second key sums to -3838976;
+    // with query FP16(2e-6) and attention scale 1/sqrt(64), its scaled score is about -0.9725.
+    // This keeps both values observable and makes an FP16 overflow in the fallback path fail.
+    const float query_value = static_cast<float>(ov::float16(2e-6F));
+    const float second_logit = query_value * -3838976.0F / 8.0F;
+    const float second_weight = std::exp(second_logit) / (1.0F + std::exp(second_logit));
     for (size_t iter = 0; iter < actual.size(); ++iter) {
         ASSERT_EQ(actual[iter].size(), 1u);
         const auto& output = actual[iter].front();
@@ -388,7 +395,7 @@ TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
         for (size_t i = 0; i < output.get_size(); ++i) {
             const bool even_feature = i % 64 % 2 == 0;
             const float expected = iter == 0 ? (even_feature ? 0.0F : 1.0F)
-                                             : (even_feature ? 1.5F : 3.0F);
+                                             : (even_feature ? 3.0F * second_weight : 1.0F + 4.0F * second_weight);
             EXPECT_NEAR(static_cast<float>(values[i]), expected, 0.02F)
                 << "iteration " << iter << ", feature " << i;
         }

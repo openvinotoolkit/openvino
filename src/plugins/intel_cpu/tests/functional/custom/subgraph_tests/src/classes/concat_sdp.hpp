@@ -47,6 +47,7 @@ public:
     static std::string getTestCaseName(const testing::TestParamInfo<ConcatSDPTestParams>& obj);
 
 protected:
+    virtual bool isFp16Supported() const;
     void SetUp() override;
     void run() override;
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
@@ -66,7 +67,10 @@ protected:
     std::set<size_t> m_resetBefore;
 };
 
-class ConcatSDPU8ZeroPointTest : public ConcatSDPTest {};
+class ConcatSDPU8ZeroPointTest : public ConcatSDPTest {
+protected:
+    bool isFp16Supported() const override;
+};
 
 // Same subgraph as ConcatSDPTest, but the iteration list is split into several conversations
 // by `reset_state` calls, with a different batch in each conversation
