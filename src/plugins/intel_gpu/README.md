@@ -71,8 +71,7 @@ This is a
 compiler transformation, not a new GPU kernel; model inputs, outputs, weights
 and exported XML/BIN files are unchanged.
 Q/K/V projections, short convolutions, output normalization and gating remain
-outside the fused recurrence. The option retains its historical `CHUNKED` name,
-but the pass recognizes recurrent `Loop` graphs.
+outside the fused recurrence.
 
 The recurrent matcher accepts batch-one FP16/FP32 loops over the
 complete, positive static token count, with key/value head widths divisible
@@ -112,13 +111,13 @@ benchmark_app -m video_prefill.xml -d GPU -api sync -hint latency -nireq 1 \
     -niter 3 -pc -report_type average_counters -report_folder gdn-report
 ```
 
-`OV_GPU_ENABLE_CHUNKED_GDN_FUSION=NO` disables this pass for debugging and
+`OV_GPU_ENABLE_RECURRENT_GDN_FUSION=NO` disables this pass for debugging and
 same-build comparisons. It is an internal environment option, not a public
 `compile_model` property or `-load_config` key. Profiling with fusion enabled must show executed
 `PagedGatedDeltaNet` entries with `ocl::paged_gated_delta_net::opt` execution
 types. The unchanged action-native `video_prefill.xml` has seven live recurrent
 regions (blocks 3, 7, 11, 15, 19, 23 and 27).
-For the control, set only `OV_GPU_ENABLE_CHUNKED_GDN_FUSION=NO` and keep the
+For the control, set only `OV_GPU_ENABLE_RECURRENT_GDN_FUSION=NO` and keep the
 same runtime, inputs and inference precision. To isolate recurrence fusion from
 shape-inference selection, set `OV_GPU_ALLOW_NEW_SHAPE_INFER=YES` for both runs.
 

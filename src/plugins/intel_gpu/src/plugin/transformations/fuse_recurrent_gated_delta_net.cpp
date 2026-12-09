@@ -383,7 +383,7 @@ std::shared_ptr<ov::op::internal::PagedGatedDeltaNet> replace_stateless_gdn(
     auto output = reshape(fused, {1, tokens, heads, value_width});
     ov::copy_runtime_info(nodes, {q.get_node_shared_ptr(), k.get_node_shared_ptr(), v.get_node_shared_ptr(),
                                  g.get_node_shared_ptr(), beta.get_node_shared_ptr(), fused, output.get_node_shared_ptr()});
-    fused->get_rt_info()[chunked_gdn_stateless] = true;
+    fused->get_rt_info()[recurrent_gdn_stateless] = true;
     fused->set_friendly_name(root->get_friendly_name() + "/PagedGatedDeltaNet");
     output.get_node_shared_ptr()->set_friendly_name(root->get_friendly_name());
     ov::replace_node(root, output.get_node_shared_ptr());

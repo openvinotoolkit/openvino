@@ -1171,7 +1171,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
-        if (config.get_enable_chunked_gdn_fusion()) {
+        if (config.get_enable_recurrent_gdn_fusion()) {
             manager.register_pass<ov::intel_gpu::FuseRecurrentGatedDeltaNet>();
         }
         manager.register_pass<ov::pass::GatedDeltaNetFusion>();

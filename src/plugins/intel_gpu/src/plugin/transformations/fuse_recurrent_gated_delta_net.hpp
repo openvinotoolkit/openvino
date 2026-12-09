@@ -8,7 +8,7 @@
 
 namespace ov::intel_gpu {
 
-inline constexpr char chunked_gdn_stateless[] = "gpu::chunked_gdn_stateless";
+inline constexpr char recurrent_gdn_stateless[] = "gpu::recurrent_gdn_stateless";
 
 class FuseRecurrentGatedDeltaNet : public ov::pass::MatcherPass {
 public:

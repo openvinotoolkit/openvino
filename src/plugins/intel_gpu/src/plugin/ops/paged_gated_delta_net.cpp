@@ -26,11 +26,11 @@ static void CreatePagedGatedDeltaNetOp(ProgramBuilder& p, const std::shared_ptr<
 
     auto inputs = p.GetInputInfo(op);
     const std::string layer_name = layer_type_name_ID(op);
-    if (op->get_rt_info().count(chunked_gdn_stateless)) {
-        OPENVINO_ASSERT(p.use_new_shape_infer(), "Stateless chunked GDN requires new shape inference");
+    if (op->get_rt_info().count(recurrent_gdn_stateless)) {
+        OPENVINO_ASSERT(p.use_new_shape_infer(), "Stateless recurrent GDN requires new shape inference");
         const auto state_shape = op->get_input_shape(3);
         OPENVINO_ASSERT(state_shape.size() == 4 && state_shape[0] == 2,
-                        "Stateless chunked GDN requires separate initial and final state slots");
+                        "Stateless recurrent GDN requires separate initial and final state slots");
         const cldnn::layout state_layout(op->get_input_partial_shape(3),
                                         cldnn::element_type_to_data_type(op->get_input_element_type(3)),
                                         cldnn::format::bfyx);

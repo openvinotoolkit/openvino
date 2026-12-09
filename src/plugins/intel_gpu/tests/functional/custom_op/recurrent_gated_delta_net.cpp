@@ -20,7 +20,7 @@ namespace {
 class GDNEnvironment {
 public:
     GDNEnvironment() {
-        for (const auto* name : {"OV_GPU_ENABLE_CHUNKED_GDN_FUSION", "OV_GPU_ALLOW_NEW_SHAPE_INFER"}) {
+        for (const auto* name : {"OV_GPU_ENABLE_RECURRENT_GDN_FUSION", "OV_GPU_ALLOW_NEW_SHAPE_INFER"}) {
             const auto* value = std::getenv(name);
             previous.push_back({name, value != nullptr, value ? value : ""});
             set(name, nullptr);
@@ -267,7 +267,7 @@ TEST(RecurrentGatedDeltaNetGPU, DefaultFusionNumericalParityRepeatAndExportImpor
         ov::Core core;
         const ov::AnyMap properties{ov::hint::inference_precision(type), ov::num_streams(1),
                                     ov::enable_profiling(true)};
-        GDNEnvironment::set("OV_GPU_ENABLE_CHUNKED_GDN_FUSION", "NO");
+        GDNEnvironment::set("OV_GPU_ENABLE_RECURRENT_GDN_FUSION", "NO");
         auto baseline = core.compile_model(model, "GPU", properties).create_infer_request();
         std::mt19937 generator(17);
         std::uniform_real_distribution<float> random(-0.5f, 0.5f);
@@ -287,7 +287,7 @@ TEST(RecurrentGatedDeltaNetGPU, DefaultFusionNumericalParityRepeatAndExportImpor
         baseline.infer();
         check_profile(baseline, 0);
         const auto expected = baseline.get_output_tensor();
-        GDNEnvironment::set("OV_GPU_ENABLE_CHUNKED_GDN_FUSION", nullptr);
+        GDNEnvironment::set("OV_GPU_ENABLE_RECURRENT_GDN_FUSION", nullptr);
         auto compiled = core.compile_model(model, "GPU", properties);
         auto request = compiled.create_infer_request();
         auto compare = [&](ov::InferRequest& candidate) {
