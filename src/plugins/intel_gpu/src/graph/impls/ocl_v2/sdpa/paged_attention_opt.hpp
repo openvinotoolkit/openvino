@@ -40,6 +40,7 @@ struct PagedAttentionRuntimeParams : public ImplRuntimeParams {
     size_t paged_attention_snap_kv_tokens;
     bool use_micro_sdpa = false;
     bool use_gqa_kernel = false;
+    bool use_short_single_token = false;
     GQAMultiTokensKernel gqa_multi_tokens_kernel = GQAMultiTokensKernel::NONE;
     size_t query_block_size = 16;
 };

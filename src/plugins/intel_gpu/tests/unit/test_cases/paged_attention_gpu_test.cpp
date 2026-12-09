@@ -1707,3 +1707,61 @@ INSTANTIATE_TEST_SUITE_P(smoke_kv_cache_by_channel_large_head, kv_cache_by_chann
     paged_attention_test_params{ {{1, 10}, {1, 14}}, 2, 2, 512, 512, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2 },
 }));
 
+static paged_attention_test_params make_xe3p_wide_head_pa_params(std::vector<SubsequenceDescriptor> subsequences,
+                                                      int num_heads,
+                                                      int num_kv_heads,
+                                                      int head_size,
+                                                      int sliding_window = 0,
+                                                      bool u4_by_channel = true) {
+    paged_attention_test_params p{
+        std::move(subsequences),
+        num_heads,
+        num_kv_heads,
+        head_size,
+        head_size,
+        16,
+        sliding_window,
+        u4_by_channel ? ENABLE_CACHE_COMPRESSION : DISABLE_CACHE_COMPRESSION,
+        u4_by_channel ? ov::internal::CacheQuantMode::BY_CHANNEL : ov::internal::CacheQuantMode::BY_TOKEN,
+        DYNAMIC_INPUT_PAD,
+        DISABLE_SCORES,
+        DISABLE_ROTATION,
+        DISABLE_FA_V2,
+    };
+    if (u4_by_channel) {
+        p.kv_cache_precision = ov::element::u4;
+    }
+    return p;
+}
+
+// Coverage for Xe3p wide-head-dim (64/128/256/512) sdpa_micro_prefill (with SWA + token_type_ids)
+// and low-KV-head (kv_heads = 1/2/8) adaptive-partition decode + register-only finalization.
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_xe3p_wide_head, paged_attention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // Prefill: h64 (MiniCPM4-0.5B 16/2 & Llama-3.2-1B 32/8), h128 (32/8), h256 (Gemma-4 SWA + token_type_ids), h512 (Gemma-4 full-attn)
+    make_xe3p_wide_head_pa_params({{300, 0}}, 16, 2, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{300, 0}}, 32, 8, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{300, 0}}, 32, 8, 128, 0, true),
+    make_xe3p_wide_head_pa_params({{300, 0}}, 8, 1, 256, 128, true),
+    with_token_type_ids(make_xe3p_wide_head_pa_params({{300, 0}}, 16, 8, 256, 256, true), gen_tokens_ids_test_data(300, 2, 48)),
+    make_xe3p_wide_head_pa_params({{540, 0}}, 8, 1, 512, 0, true),
+    make_xe3p_wide_head_pa_params({{540, 0}}, 16, 2, 512, 0, false),
+
+    // Decode: < 4K adaptive partition sizes (64/128), >= 4K GQA/p256 256-token partitions,
+    // multi-subgroup finalization (1/2/4 SGs/WG), SWA effective_context_len GQA guard, u4 BY_CHANNEL wide-head dequant
+    make_xe3p_wide_head_pa_params({{1, 1065}}, 16, 2, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 4200}}, 16, 2, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 6500}}, 16, 2, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 12500}}, 16, 2, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 4200}, {1, 1024}}, 16, 2, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 1004}}, 32, 8, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 4200}}, 32, 8, 64, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 1024}}, 32, 8, 128, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 1020}}, 8, 1, 256, 512, true),
+    make_xe3p_wide_head_pa_params({{1, 4500}}, 8, 1, 256, 512, true),
+    make_xe3p_wide_head_pa_params({{1, 4200}}, 8, 1, 256, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 1024}}, 16, 8, 256, 1024, true),
+    make_xe3p_wide_head_pa_params({{1, 600}}, 8, 1, 512, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 4200}}, 8, 1, 512, 0, true),
+    make_xe3p_wide_head_pa_params({{1, 600}}, 16, 2, 512, 0, true),
+}));
+

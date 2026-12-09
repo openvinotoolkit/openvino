@@ -19,10 +19,9 @@
     #define STORE_QUERY_TO_SLM 1
 #endif
 
-// Disable outer QK loop unrolling to prevent register spill in the non-SLM path.
-// Full unroll with K_HEAD_SIZE=128, SUBGROUP_SIZE=16 produces 8 live k_vals copies
-// (16 GRF each = 128 GRF total), exceeding the hardware limit (measured SPILL=1088 bytes).
-#if !defined(STORE_QUERY_TO_SLM) && K_HEAD_SIZE >= 128
+// Disable outer QK loop unrolling when K_HEAD_SIZE >= 128 to prevent register spill
+// across both non-SLM and SLM (wide head / GQA) paths.
+#if K_HEAD_SIZE >= 128
     #define DISABLE_QK_LOOP_UNROLL
 #endif
 
@@ -355,56 +354,53 @@ KERNEL(pa_sdpa_opt)(
             // INT4 BY_CHANNEL: dim order {0,1,3,2}: [blocks, heads, head_size, packed_block+scales]
             // Each column (head dim) = COMP_K_OFFSET packed bytes + 4 bytes scale/zp.
             // Token sglid's u4 value is at packed byte sglid/2, nibble sglid%2.
-            // Lane sglid represents token sglid, reads its nibble from each column.
-            MAKE_VECTOR_TYPE(INPUT0_TYPE, KEY_VEC_SIZE) k_vals[K_HEAD_SIZE / KEY_VEC_SIZE];
-            {
-                unroll_for (uint qk_idx = 0; qk_idx < K_HEAD_SIZE / KEY_VEC_SIZE; qk_idx++) {
-                    // Pre-read scale/zp: lane sglid reads scale for head dim (qk_idx*16 + sglid)
-                    const uint comp_head_dim = qk_idx * KEY_VEC_SIZE + sglid;
-                    const uint comp_col_base = key_block_offset + comp_head_dim * hidden_stride;
-                    INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(key_cache + comp_col_base + PACKED_K_BLOCK_SIZE);
-                    INPUT0_TYPE comp_scale = comp_ptr[0];
-                    INPUT0_TYPE comp_zp = comp_ptr[1];
+            // Fuse dequant + Q*K accumulation per 16-dim chunk so k_vals uses 1 vector (8 GRFs)
+            // instead of K_HEAD_SIZE/16 live vectors (up to 256 GRFs at K_HEAD_SIZE=512).
+            const uint sglid_byte_offset = sglid / U4_ELEMS_PER_BYTE;
+            const uint is_odd_lane = sglid % U4_ELEMS_PER_BYTE;
+#ifdef DISABLE_QK_LOOP_UNROLL
+            for (uint qk_idx = 0; qk_idx < K_HEAD_SIZE / KEY_VEC_SIZE; qk_idx++) {
+#else
+            unroll_for (uint qk_idx = 0; qk_idx < K_HEAD_SIZE / KEY_VEC_SIZE; qk_idx++) {
+#endif
+                // Pre-read scale/zp: lane sglid reads scale for head dim (qk_idx*16 + sglid)
+                const uint comp_head_dim = qk_idx * KEY_VEC_SIZE + sglid;
+                const uint comp_col_base = key_block_offset + comp_head_dim * hidden_stride;
+                INPUT0_TYPE* comp_ptr = (INPUT0_TYPE*)(key_cache + comp_col_base + PACKED_K_BLOCK_SIZE);
+                INPUT0_TYPE comp_scale = comp_ptr[0];
+                INPUT0_TYPE comp_zp = comp_ptr[1];
 
-                    // Optimized: process 2 adjacent head dims per iteration to halve memory reads
-                    // and eliminate redundant unpack + branch operations.
-                    const uint sglid_byte_offset = sglid / U4_ELEMS_PER_BYTE;
-                    const uint is_odd_lane = sglid % U4_ELEMS_PER_BYTE;
-                    unroll_for (uint i = 0; i < KEY_VEC_SIZE; i += 2) {
-                        const uint head_dim0 = qk_idx * KEY_VEC_SIZE + i;
-                        const uint head_dim1 = head_dim0 + 1;
+                MAKE_VECTOR_TYPE(INPUT0_TYPE, KEY_VEC_SIZE) k_vals;
+                unroll_for (uint i = 0; i < KEY_VEC_SIZE; i += 2) {
+                    const uint head_dim0 = qk_idx * KEY_VEC_SIZE + i;
+                    const uint head_dim1 = head_dim0 + 1;
 
-                        const uint col_base0 = key_block_offset + head_dim0 * hidden_stride;
-                        const uint col_base1 = key_block_offset + head_dim1 * hidden_stride;
-                        char packed0 = key_cache[col_base0 + sglid_byte_offset];
-                        char packed1 = key_cache[col_base1 + sglid_byte_offset];
-                        char u4_val0 = is_odd_lane ? ((uchar)packed0 >> 4) : (packed0 & 0x0F);
-                        char u4_val1 = is_odd_lane ? ((uchar)packed1 >> 4) : (packed1 & 0x0F);
+                    const uint col_base0 = key_block_offset + head_dim0 * hidden_stride;
+                    const uint col_base1 = key_block_offset + head_dim1 * hidden_stride;
+                    char packed0 = key_cache[col_base0 + sglid_byte_offset];
+                    char packed1 = key_cache[col_base1 + sglid_byte_offset];
+                    char u4_val0 = is_odd_lane ? ((uchar)packed0 >> 4) : (packed0 & 0x0F);
+                    char u4_val1 = is_odd_lane ? ((uchar)packed1 >> 4) : (packed1 & 0x0F);
 
-                        k_vals[qk_idx][i]     = ((INPUT0_TYPE)u4_val0 - _sub_group_shuffle(comp_zp, i))     * _sub_group_shuffle(comp_scale, i);
-                        k_vals[qk_idx][i + 1] = ((INPUT0_TYPE)u4_val1 - _sub_group_shuffle(comp_zp, i + 1)) * _sub_group_shuffle(comp_scale, i + 1);
-                    }
+                    k_vals[i]     = ((INPUT0_TYPE)u4_val0 - _sub_group_shuffle(comp_zp, i))     * _sub_group_shuffle(comp_scale, i);
+                    k_vals[i + 1] = ((INPUT0_TYPE)u4_val1 - _sub_group_shuffle(comp_zp, i + 1)) * _sub_group_shuffle(comp_scale, i + 1);
                 }
-            }
 
-            #if STORE_QUERY_TO_SLM
-                unroll_for (uint qk_idx = 0; qk_idx < K_HEAD_SIZE / KEY_VEC_SIZE; qk_idx++) {
+                #if STORE_QUERY_TO_SLM
                     unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                         SOFTMAX_ACCUMULATOR_TYPE q_val = slm_query[q_idx * K_HEAD_SIZE + qk_idx * KEY_VEC_SIZE + sglid];
                         unroll_for (uint i = 0; i < KEY_VEC_SIZE; i++) {
-                            GET_VECTOR_ELEMENT(qk_acc, q_idx) = mad(sub_group_broadcast(q_val, i), TO_SOFTMAX_ACCUMULATOR_TYPE(k_vals[qk_idx][i]), GET_VECTOR_ELEMENT(qk_acc, q_idx));
+                            GET_VECTOR_ELEMENT(qk_acc, q_idx) = mad(sub_group_broadcast(q_val, i), TO_SOFTMAX_ACCUMULATOR_TYPE(k_vals[i]), GET_VECTOR_ELEMENT(qk_acc, q_idx));
                         }
                     }
-                }
-            #else
-                unroll_for (uint qk_idx = 0; qk_idx < K_HEAD_SIZE / KEY_VEC_SIZE; qk_idx++) {
+                #else
                     unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                         unroll_for (uint i = 0; i < KEY_VEC_SIZE; i++) {
-                            qk_acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(q_val[qk_idx], i)), TO_SOFTMAX_ACCUMULATOR_TYPE(k_vals[qk_idx][i]), qk_acc);
+                            qk_acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(q_val[qk_idx], i)), TO_SOFTMAX_ACCUMULATOR_TYPE(k_vals[i]), qk_acc);
                         }
                     }
-                }
-            #endif
+                #endif
+            }
 
 #else  // !(IS_KV_COMPRESSED && IS_INT4_COMPRESSED && defined(IS_KEY_BY_CHANNEL))
             #define KEY_BLOCK_UNCOMPRESSED MAKE_VECTOR_TYPE(INPUT0_TYPE, KEY_VEC_SIZE)
@@ -544,19 +540,33 @@ KERNEL(pa_sdpa_opt)(
 
     {
         // SoftMax calculation
-        if (sglid < QUERIES_PER_WI) {
-            const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(sglid, 0);
-            slm_qk_max_vals[head_idx * SUBGROUPS_PER_WG + sgid] = GET_VECTOR_ELEMENT(qk_max, head_idx);
+        if (sglid == 0) {
+            unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+                slm_qk_max_vals[q_idx * SUBGROUPS_PER_WG + sgid] = GET_VECTOR_ELEMENT(qk_max, q_idx);
+            }
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
 
         qk_max = SOFTMAX_ACCUMULATOR_VAL_MIN;
+#if SUBGROUPS_PER_WG <= SUBGROUP_SIZE
         if (sglid < SUBGROUPS_PER_WG) {
             unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
                 GET_VECTOR_ELEMENT(qk_max, q_idx) = slm_qk_max_vals[q_idx * SUBGROUPS_PER_WG + sglid];
             }
         }
+#else
+        unroll_for (uint sg_chunk = 0; sg_chunk < CEIL_DIV(SUBGROUPS_PER_WG, SUBGROUP_SIZE); sg_chunk++) {
+            const uint sg_idx = sg_chunk * SUBGROUP_SIZE + sglid;
+            if (sg_idx < SUBGROUPS_PER_WG) {
+                unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+                    GET_VECTOR_ELEMENT(qk_max, q_idx) = SOFTMAX_ACCUMULATOR_MAX_FUNC(
+                        GET_VECTOR_ELEMENT(qk_max, q_idx),
+                        slm_qk_max_vals[q_idx * SUBGROUPS_PER_WG + sg_idx]);
+                }
+            }
+        }
+#endif
 
         // Final max value after reduction across of all SG and WI
         unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
@@ -604,20 +614,32 @@ KERNEL(pa_sdpa_opt)(
             GET_VECTOR_ELEMENT(exp_sum, q_idx) = sub_group_reduce_add(GET_VECTOR_ELEMENT(exp_sum, q_idx));
         }
 
-        if (sglid < QUERIES_PER_WI) {
-            const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(sglid, 0);
-            slm_exp_sum_vals[head_idx * SUBGROUPS_PER_WG + sgid] = GET_VECTOR_ELEMENT(exp_sum, head_idx);
+        if (sglid == 0) {
+            unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+                slm_exp_sum_vals[q_idx * SUBGROUPS_PER_WG + sgid] = GET_VECTOR_ELEMENT(exp_sum, q_idx);
+            }
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
 
         exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
 
+#if SUBGROUPS_PER_WG <= SUBGROUP_SIZE
         if (sglid < SUBGROUPS_PER_WG) {
             unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
-               GET_VECTOR_ELEMENT(exp_sum, q_idx) = slm_exp_sum_vals[q_idx * SUBGROUPS_PER_WG + sglid];
+                GET_VECTOR_ELEMENT(exp_sum, q_idx) = slm_exp_sum_vals[q_idx * SUBGROUPS_PER_WG + sglid];
             }
         }
+#else
+        unroll_for (uint sg_chunk = 0; sg_chunk < CEIL_DIV(SUBGROUPS_PER_WG, SUBGROUP_SIZE); sg_chunk++) {
+            const uint sg_idx = sg_chunk * SUBGROUP_SIZE + sglid;
+            if (sg_idx < SUBGROUPS_PER_WG) {
+                unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+                    GET_VECTOR_ELEMENT(exp_sum, q_idx) += slm_exp_sum_vals[q_idx * SUBGROUPS_PER_WG + sg_idx];
+                }
+            }
+        }
+#endif
 
         // Final sum of all exp_sum values
         unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
@@ -661,16 +683,15 @@ KERNEL(pa_sdpa_opt)(
 #else
             const uint stats_heads_num = HEADS_PER_WI;
 #endif
-            if (seq_len > SEQ_LEN_PARTITION_SIZE) {
-                for (uint q_idx = sgid; q_idx < stats_heads_num; q_idx += SUBGROUPS_PER_WG) {
-                    const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(q_idx, 0);
-                    const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                                 (head_num_idx + head_idx) * total_partitions_num +
-                                                 partition_idx;
-                    exp_sums[exp_sums_offset] = GET_VECTOR_ELEMENT(exp_sum, head_idx);
-
-                    const uint max_logits_offset = exp_sums_offset;
-                    max_logits[max_logits_offset] = GET_VECTOR_ELEMENT(qk_max, head_idx);
+            if (seq_len > SEQ_LEN_PARTITION_SIZE && sglid == 0) {
+                unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
+                    if (q_idx < stats_heads_num && (q_idx % SUBGROUPS_PER_WG) == sgid) {
+                        const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
+                                                     (head_num_idx + q_idx) * total_partitions_num +
+                                                     partition_idx;
+                        exp_sums[exp_sums_offset] = GET_VECTOR_ELEMENT(exp_sum, q_idx);
+                        max_logits[exp_sums_offset] = GET_VECTOR_ELEMENT(qk_max, q_idx);
+                    }
                 }
             }
 
@@ -1069,6 +1090,8 @@ KERNEL(pa_sdpa_opt)(
 #error Unexpected SOFTMAX_ACCUMULATOR data type size
 #endif
 
+#define MAX_FINALIZATION_SGS 4
+
 REQD_SUB_GROUP_SIZE(SUBGROUP_SIZE)
 KERNEL(pa_sdpa_finalization_stage)(
 #if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
@@ -1094,12 +1117,19 @@ KERNEL(pa_sdpa_finalization_stage)(
     const __global OUTPUT_TYPE* tmp_out,
 #if MULTI_TOKENS_PROCESSING
     const __global int* gws_subseq_mapping,
-#endif
     const uint total_partitions_num) {
+#else
+    const uint total_partitions_num,
+    const uint runtime_partition_size) {
+#endif
     const uint seq_idx = get_global_id(0);
     const uint head_num_idx = get_global_id(1);
-    const uint head_size_idx = get_global_id(2);
+    const uint v_group_idx = get_group_id(2);
     const uint sglid = get_sub_group_local_id();
+    const uint sgid = get_sub_group_id();
+    const uint num_sgs = get_num_sub_groups();
+    const uint head_size_group_idx = v_group_idx * SUBGROUP_SIZE;
+    const uint head_size_idx = head_size_group_idx + sglid;
 
 #if MULTI_TOKENS_PROCESSING
     const int subsequence_idx = gws_subseq_mapping[seq_idx];
@@ -1124,115 +1154,116 @@ KERNEL(pa_sdpa_finalization_stage)(
 #else
     const uint effective_seq_len = seq_len;
 #endif
-    const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, SEQ_LEN_PARTITION_SIZE), total_partitions_num);
+#if MULTI_TOKENS_PROCESSING
+    const uint partition_size = SEQ_LEN_PARTITION_SIZE;
+#else
+    const uint partition_size = runtime_partition_size;
+#endif
+    const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, partition_size), total_partitions_num);
 
     if (num_of_partitions <= 1) {
         /* Short path, no need any actions for currently processing sequence */
         return;
-    } else if (num_of_partitions <= SUBGROUP_SIZE * REG_VERSION_MAX_VALUES_PER_WI) {
-        /* Registers kernel version, can handle up to SEQ_LEN_PARTITION_SIZE(256) * SUBGROUP_SIZE(16) * REG_VERSION_MAX_VALUES_PER_WI(24) = 98304 tokens */
-        SOFTMAX_ACCUMULATOR_TYPE exp_sum[REG_VERSION_MAX_VALUES_PER_WI] = {SOFTMAX_ACCUMULATOR_VAL_ZERO};
-        SOFTMAX_ACCUMULATOR_TYPE max_logit[REG_VERSION_MAX_VALUES_PER_WI] = {SOFTMAX_ACCUMULATOR_VAL_MIN};
-        SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
-        SOFTMAX_ACCUMULATOR_TYPE local_max_logit = SOFTMAX_ACCUMULATOR_VAL_MIN;
-
-        const uint iters_num = CEIL_DIV(num_of_partitions, SUBGROUP_SIZE);
-        for (uint i = 0; i < iters_num; i++) {
-            const uint partition_idx = i * SUBGROUP_SIZE + sglid;
-            const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                         head_num_idx * total_partitions_num + partition_idx;
-            const uint max_logit_offset = exp_sums_offset;
-
-            if (partition_idx < num_of_partitions) {
-                exp_sum[i] = exp_sums[exp_sums_offset];
-                max_logit[i] = max_logits[max_logit_offset];
-                local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, max_logit[i]);
-            }
-        }
-
-        SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
-
-        // Update exp_sum with respect to the global maximum
-        for (uint i = 0; i < iters_num; i++) {
-            const uint partition_idx = i * SUBGROUP_SIZE + sglid;
-            if (partition_idx < num_of_partitions) {
-                exp_sum[i] = exp_sum[i] * native_exp(max_logit[i] - global_max);
-                local_exp_sum += exp_sum[i];
-            }
-        }
-
-        SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
-
-        SOFTMAX_ACCUMULATOR_TYPE acc = 0.0f;
-        for (uint partition_num = 0; partition_num < num_of_partitions; partition_num++) {
-            const uint tmp_out_offset = seq_idx * (HEADS_NUM * total_partitions_num * V_HEAD_SIZE) +
-                                        head_num_idx * (total_partitions_num * V_HEAD_SIZE) +
-                                        partition_num * V_HEAD_SIZE +
-                                        head_size_idx;
-            OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
-            acc += TO_SOFTMAX_ACCUMULATOR_TYPE(out_val) * TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(exp_sum[partition_num / SUBGROUP_SIZE], partition_num % SUBGROUP_SIZE)) / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
-        }
-        const uint out_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
-                                head_num_idx * V_HEAD_SIZE +
-                                head_size_idx;
-
-        output[out_offset] = TO_OUTPUT_TYPE(acc);
-    } else {
-        /* Global memory kernel version, can handle any number of tokens */
-        SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
-        SOFTMAX_ACCUMULATOR_TYPE local_max_logit = SOFTMAX_ACCUMULATOR_VAL_MIN;
-
-        const uint iters_num = CEIL_DIV(num_of_partitions, SUBGROUP_SIZE);
-        for (uint i = 0; i < iters_num; i++) {
-            const uint partition_idx = i * SUBGROUP_SIZE + sglid;
-            const uint max_logit_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                          head_num_idx * total_partitions_num + partition_idx;
-
-            if (partition_idx < num_of_partitions) {
-                local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, max_logits[max_logit_offset]);
-            }
-        }
-
-        SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
-
-        // Calculate global sum
-        for (uint i = 0; i < iters_num; i++) {
-            const uint partition_idx = i * SUBGROUP_SIZE + sglid;
-            const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                         head_num_idx * total_partitions_num + partition_idx;
-            const uint max_logit_offset = exp_sums_offset;
-
-            if (partition_idx < num_of_partitions) {
-                local_exp_sum += exp_sums[exp_sums_offset] * native_exp(max_logits[max_logit_offset] - global_max);
-            }
-        }
-
-        SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
-
-        SOFTMAX_ACCUMULATOR_TYPE acc = 0.0f;
-        for (uint partition_num = 0; partition_num < num_of_partitions; partition_num++) {
-            const uint tmp_out_offset = seq_idx * (HEADS_NUM * total_partitions_num * V_HEAD_SIZE) +
-                                        head_num_idx * (total_partitions_num * V_HEAD_SIZE) +
-                                        partition_num * V_HEAD_SIZE +
-                                        head_size_idx;
-
-            const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                         head_num_idx * total_partitions_num + partition_num;
-            const uint max_logit_offset = exp_sums_offset;
-
-            SOFTMAX_ACCUMULATOR_TYPE new_exp_sum = exp_sums[exp_sums_offset] * native_exp(max_logits[max_logit_offset] - global_max);
-
-            OUTPUT_TYPE out_val = tmp_out[tmp_out_offset];
-            acc += TO_SOFTMAX_ACCUMULATOR_TYPE(out_val) * new_exp_sum / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum);
-        }
-        const uint out_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
-                                head_num_idx * V_HEAD_SIZE +
-                                head_size_idx;
-
-        output[out_offset] = TO_OUTPUT_TYPE(acc);
     }
+
+    __local SOFTMAX_ACCUMULATOR_TYPE slm_sg_max[MAX_FINALIZATION_SGS];
+    __local SOFTMAX_ACCUMULATOR_TYPE slm_sg_sum[MAX_FINALIZATION_SGS];
+    __local SOFTMAX_ACCUMULATOR_TYPE slm_sg_acc[MAX_FINALIZATION_SGS * SUBGROUP_SIZE];
+
+    /* Register-only chunked reduction across arbitrary num_of_partitions
+     * (with multi-subgroup partition reduction when num_sgs > 1):
+     * avoids private-array ScratchSpace spills (exp_sum[24]/max_logit[24]),
+     * coalesces tmp_out reads via subgroup block_read, skips zero-weight partitions,
+     * and performs a single division at the end. */
+    const uint stats_base = seq_idx * HEADS_NUM * total_partitions_num +
+                            head_num_idx * total_partitions_num;
+
+    SOFTMAX_ACCUMULATOR_TYPE local_max_logit = SOFTMAX_ACCUMULATOR_VAL_MIN;
+    for (uint partition_idx = sgid * SUBGROUP_SIZE + sglid;
+         partition_idx < num_of_partitions;
+         partition_idx += num_sgs * SUBGROUP_SIZE) {
+        local_max_logit = SOFTMAX_ACCUMULATOR_MAX_FUNC(local_max_logit, max_logits[stats_base + partition_idx]);
+    }
+    SOFTMAX_ACCUMULATOR_TYPE global_max = sub_group_reduce_max(local_max_logit);
+    if (num_sgs > 1) {
+        if (sglid == 0) {
+            slm_sg_max[sgid] = global_max;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        global_max = (sglid < num_sgs) ? slm_sg_max[sglid] : SOFTMAX_ACCUMULATOR_VAL_MIN;
+        global_max = sub_group_reduce_max(global_max);
+    }
+
+    const uint tmp_out_group_base = seq_idx * (HEADS_NUM * total_partitions_num * V_HEAD_SIZE) +
+                                    head_num_idx * (total_partitions_num * V_HEAD_SIZE) +
+                                    head_size_group_idx;
+
+    SOFTMAX_ACCUMULATOR_TYPE local_exp_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+    SOFTMAX_ACCUMULATOR_TYPE acc = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+
+    for (uint p_base = sgid * SUBGROUP_SIZE; p_base < num_of_partitions; p_base += num_sgs * SUBGROUP_SIZE) {
+        const uint p_idx = p_base + sglid;
+        SOFTMAX_ACCUMULATOR_TYPE w = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+        if (p_idx < num_of_partitions) {
+            const SOFTMAX_ACCUMULATOR_TYPE p_sum = exp_sums[stats_base + p_idx];
+            // Use != 0 rather than > 0 so legitimately masked empty partitions (p_sum == 0) are skipped,
+            // while NaN-poisoned unwritten buffers (NaN != 0 is true in IEEE-754) still propagate NaN.
+            if (p_sum != SOFTMAX_ACCUMULATOR_VAL_ZERO) {
+                w = p_sum * native_exp(max_logits[stats_base + p_idx] - global_max);
+            }
+        }
+        local_exp_sum += w;
+
+        if (p_base + SUBGROUP_SIZE <= num_of_partitions) {
+            unroll_for (uint k = 0; k < SUBGROUP_SIZE; k++) {
+                const SOFTMAX_ACCUMULATOR_TYPE w_k = TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(w, k));
+                if (w_k != SOFTMAX_ACCUMULATOR_VAL_ZERO) {
+                    const OUTPUT_TYPE out_val = BLOCK_READN(OUTPUT_TYPE, 1, tmp_out, tmp_out_group_base + (p_base + k) * V_HEAD_SIZE);
+                    acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(out_val), w_k, acc);
+                }
+            }
+        } else {
+            const uint rem = num_of_partitions - p_base;
+            for (uint k = 0; k < rem; k++) {
+                const SOFTMAX_ACCUMULATOR_TYPE w_k = TO_SOFTMAX_ACCUMULATOR_TYPE(sub_group_broadcast(w, k));
+                if (w_k != SOFTMAX_ACCUMULATOR_VAL_ZERO) {
+                    const OUTPUT_TYPE out_val = BLOCK_READN(OUTPUT_TYPE, 1, tmp_out, tmp_out_group_base + (p_base + k) * V_HEAD_SIZE);
+                    acc = mad(TO_SOFTMAX_ACCUMULATOR_TYPE(out_val), w_k, acc);
+                }
+            }
+        }
+    }
+
+    SOFTMAX_ACCUMULATOR_TYPE global_sum = sub_group_reduce_add(local_exp_sum);
+    if (num_sgs > 1) {
+        if (sglid == 0) {
+            slm_sg_sum[sgid] = global_sum;
+        }
+        slm_sg_acc[sgid * SUBGROUP_SIZE + sglid] = acc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sgid != 0) {
+            return;
+        }
+        global_sum = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+        acc = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+        for (uint s = 0; s < num_sgs; s++) {
+            global_sum += slm_sg_sum[s];
+            acc += slm_sg_acc[s * SUBGROUP_SIZE + sglid];
+        }
+    }
+
+    const SOFTMAX_ACCUMULATOR_TYPE inv_global_sum = (global_sum != SOFTMAX_ACCUMULATOR_VAL_ZERO)
+        ? ((SOFTMAX_ACCUMULATOR_TYPE)1.0f / TO_SOFTMAX_ACCUMULATOR_TYPE(global_sum))
+        : SOFTMAX_ACCUMULATOR_VAL_ZERO;
+
+    const uint out_offset = seq_idx * (HEADS_NUM * V_HEAD_SIZE) +
+                            head_num_idx * V_HEAD_SIZE +
+                            head_size_idx;
+
+    output[out_offset] = TO_OUTPUT_TYPE(acc * inv_global_sum);
 }
 
+#undef MAX_FINALIZATION_SGS
 #endif
 
 #ifdef SDPA_STAGE_2

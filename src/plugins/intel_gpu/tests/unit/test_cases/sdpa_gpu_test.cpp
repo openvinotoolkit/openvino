@@ -5021,4 +5021,165 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_opt_f32_output_scale_input,
                                            sdpa_opt_f32_output_scale_input_params{-16, false}),
                          sdpa_opt_f32_output_scale_input_test::PrintToStringParamName);
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+struct sdpa_micro_wide_head_params {
+    int head_size;
+    int num_heads;
+    int kv_heads;
+    int seq_q;
+    int seq_kv;
+    int sliding_window;
+    bool is_causal;
+};
+
+class sdpa_micro_wide_head_test : public ::testing::TestWithParam<sdpa_micro_wide_head_params> {
+public:
+    static std::string PrintToStringParamName(const testing::TestParamInfo<sdpa_micro_wide_head_params>& info) {
+        const auto& p = info.param;
+        return "d" + std::to_string(p.head_size) + "_h" + std::to_string(p.num_heads) + "x" +
+               std::to_string(p.kv_heads) + "_q" + std::to_string(p.seq_q) + "_kv" +
+               std::to_string(p.seq_kv) + "_sw" + std::to_string(p.sliding_window) +
+               (p.is_causal ? "_causal" : "_full");
+    }
+};
+
+TEST_P(sdpa_micro_wide_head_test, matches_reference_and_selects_micro) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    const auto& device_info = engine.get_device_info();
+    if (!device_info.supports_immad || device_info.arch < cldnn::gpu_arch::xe_hpc) {
+        GTEST_SKIP() << "sdpa_micro wide-head test requires XeHPC+ systolic (IMMAD) support";
+    }
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+
+    const ov::Shape q_shape{1, static_cast<size_t>(p.num_heads), static_cast<size_t>(p.seq_q), static_cast<size_t>(p.head_size)};
+    const ov::Shape kv_shape{1, static_cast<size_t>(p.kv_heads), static_cast<size_t>(p.seq_kv), static_cast<size_t>(p.head_size)};
+    const layout q_layout(q_shape, data_types::f16, format::bfyx);
+    const layout kv_layout(kv_shape, data_types::f16, format::bfyx);
+
+    const auto q_data = rg.generate_random_1d<ov::float16>(q_layout.count(), -0.5f, 0.5f);
+    const auto k_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -0.5f, 0.5f);
+    const auto v_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -0.5f, 0.5f);
+
+    auto q_mem = engine.allocate_memory(q_layout);
+    auto k_mem = engine.allocate_memory(kv_layout);
+    auto v_mem = engine.allocate_memory(kv_layout);
+    set_values(q_mem, q_data);
+    set_values(k_mem, k_data);
+    set_values(v_mem, v_data);
+
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_layout));
+    topo.add(input_layout("v", kv_layout));
+    auto prim = scaled_dot_product_attention("sdpa",
+                                             {input_info("q"), input_info("k"), input_info("v")},
+                                             p.is_causal,
+                                             -1,
+                                             {0, 1, 2, 3},
+                                             {0, 1, 2, 3},
+                                             {0, 1, 2, 3},
+                                             {0, 1, 2, 3},
+                                             {},
+                                             false,
+                                             /*causal_lower_right=*/true);
+    prim.sliding_window = p.sliding_window;
+    topo.add(prim);
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::enable_sdpa_micro(true));
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+    net->set_input_data("q", q_mem);
+    net->set_input_data("k", k_mem);
+    net->set_input_data("v", v_mem);
+    auto output = net->execute().at("result").get_memory();
+
+    std::string sdpa_id;
+    for (const auto& info : net->get_primitives_info()) {
+        if (info.type_id == "scaled_dot_product_attention") {
+            sdpa_id = info.original_id;
+            break;
+        }
+    }
+    ASSERT_FALSE(sdpa_id.empty());
+    const auto inst = net->get_primitive(sdpa_id);
+    const auto entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    ASSERT_NE(entries.find("sdpa_micro"), std::string::npos) << "Expected sdpa_micro, got: " << entries;
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(p.head_size));
+    const int gqa_ratio = p.num_heads / p.kv_heads;
+    const int causal_offset = p.seq_kv - p.seq_q;
+    std::vector<double> expected(q_layout.count(), 0.0);
+    std::vector<double> scores(p.seq_kv);
+    for (int h = 0; h < p.num_heads; ++h) {
+        const int kvh = h / gqa_ratio;
+        for (int q_idx = 0; q_idx < p.seq_q; ++q_idx) {
+            const int abs_q = q_idx + causal_offset;
+            double max_s = -std::numeric_limits<double>::infinity();
+            for (int k_idx = 0; k_idx < p.seq_kv; ++k_idx) {
+                const bool masked = (p.is_causal && k_idx > abs_q) ||
+                                    (p.sliding_window > 0 && p.is_causal && (abs_q - k_idx) >= p.sliding_window);
+                if (masked) {
+                    scores[k_idx] = -std::numeric_limits<double>::infinity();
+                    continue;
+                }
+                double dot = 0.0;
+                const auto* qp = &q_data[(static_cast<size_t>(h) * p.seq_q + q_idx) * p.head_size];
+                const auto* kp = &k_data[(static_cast<size_t>(kvh) * p.seq_kv + k_idx) * p.head_size];
+                for (int d = 0; d < p.head_size; ++d) {
+                    dot += static_cast<double>(qp[d]) * static_cast<double>(kp[d]);
+                }
+                scores[k_idx] = dot * scale;
+                max_s = std::max(max_s, scores[k_idx]);
+            }
+            double sum = 0.0;
+            for (int k_idx = 0; k_idx < p.seq_kv; ++k_idx) {
+                scores[k_idx] = std::isinf(scores[k_idx]) ? 0.0 : std::exp(scores[k_idx] - max_s);
+                sum += scores[k_idx];
+            }
+            auto* out_row = &expected[(static_cast<size_t>(h) * p.seq_q + q_idx) * p.head_size];
+            for (int k_idx = 0; k_idx < p.seq_kv; ++k_idx) {
+                if (scores[k_idx] == 0.0)
+                    continue;
+                const double w = scores[k_idx] / sum;
+                const auto* vp = &v_data[(static_cast<size_t>(kvh) * p.seq_kv + k_idx) * p.head_size];
+                for (int d = 0; d < p.head_size; ++d) {
+                    out_row[d] += w * static_cast<double>(vp[d]);
+                }
+            }
+        }
+    }
+
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(output, get_test_stream());
+    ASSERT_EQ(out_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(out_ptr[i])) << "Non-finite output at index " << i;
+        ASSERT_NEAR(out_ptr[i], static_cast<float>(expected[i]), 5e-3f) << "Mismatch at index " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_sdpa_micro_wide_head,
+    sdpa_micro_wide_head_test,
+    ::testing::Values(
+        // Native Xe3p h64 (64x128 WG tile, 8 SGs/WG): multi-tile causal + sliding window + unaligned tails
+        sdpa_micro_wide_head_params{64, 8, 2, 193, 193, 0, true},
+        sdpa_micro_wide_head_params{64, 8, 2, 193, 257, 64, true},
+        // Native Xe3p h128 regression guard (128x128 WG tile, 16 SGs/WG)
+        sdpa_micro_wide_head_params{128, 8, 2, 160, 160, 0, true},
+        // Native Xe3p h256 (256x64 WG tile, 16 SGs/WG): Gemma-4 sliding window & full causal
+        sdpa_micro_wide_head_params{256, 8, 1, 150, 600, 128, true},
+        sdpa_micro_wide_head_params{256, 4, 2, 195, 195, 0, true},
+        // Native Xe3p h512 (256x64 WG tile, 32 SGs/WG, 256-GRF, S_max_slm bounds): Gemma-4 full-attn multi-tile K & Q
+        sdpa_micro_wide_head_params{512, 8, 1, 131, 560, 0, true},
+        sdpa_micro_wide_head_params{512, 4, 1, 96, 560, 0, true},
+        sdpa_micro_wide_head_params{512, 4, 2, 67, 560, 256, true},
+        sdpa_micro_wide_head_params{512, 2, 1, 64, 544, 0, false}),
+    sdpa_micro_wide_head_test::PrintToStringParamName);
+#endif
+
 } // namespace

@@ -578,45 +578,6 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
     }
 #endif
 
-    /* Load Q tile, destined for SLM */
-    q_tile_type Q_tile;
-    uint q0_copy = q_tile_sg_n * sg_ij;
-#ifdef BLOCK_Q
-    tile_load_block_rem_q(
-            &Q_tile, (global uint *)Q, q, ldq >> 1, 0, wg_j0 + q0_copy);
-#elif Q_ALIGN >= 4
-    tile_load(&Q_tile, (global uint *)Q, (d + 1) >> 1, q, ldq >> 1, 0,
-            wg_j0 + q0_copy);
-#else
-    tile_load_packed_half(&Q_tile, Q, d, q, ldq, 0, wg_j0 + q0_copy);
-#endif
-
-#if FOLD_KEY_SCALES_INTO_Q
-    /* Fold the per-channel key scales into Q instead of dequantizing K in the KQ micro-kernel:
-     *   sum_d K_int8[m,d] * kscale[d] * Q[n,d] == sum_d K_int8[m,d] * (kscale[d] * Q[n,d])
-     * See sdpa_gen_micro.cpp for why. Q_tile packs pairs of halves along d into uints, spread over
-     * the subgroup: tile row i0 (channels 2*i0 and 2*i0+1) lives in lane (i0 % SUBGROUP_SIZE) at
-     * slot (i0 / SUBGROUP_SIZE). K_scales is already offset to this head. Channels past d are
-     * padding; K is zero there, so leaving them unscaled keeps their contribution zero. */
-    {
-        const int q_fold_lane = get_sub_group_local_id();
-#pragma unroll
-        for (int q_fold_t = 0; q_fold_t < (D_MAX / 2) / SUBGROUP_SIZE; q_fold_t++) {
-            const int q_fold_i0 = q_fold_t * SUBGROUP_SIZE + q_fold_lane;
-            const int q_fold_d0 = 2 * q_fold_i0;
-            if (q_fold_d0 >= d)
-                continue;
-            const half2 q_fold_s = (half2)(K_scales[q_fold_d0 / KEY_GROUP_SIZE],
-                    (q_fold_d0 + 1 < d) ? K_scales[(q_fold_d0 + 1) / KEY_GROUP_SIZE] : (half)0.0h);
-#pragma unroll
-            for (int q_fold_j = 0; q_fold_j < q_tile_sg_n; q_fold_j++) {
-                Q_tile.x[q_fold_j][q_fold_t]
-                        = as_uint(as_half2(Q_tile.x[q_fold_j][q_fold_t]) * q_fold_s);
-            }
-        }
-    }
-#endif
-
 #if WITH_SCALE
         /* Load scale */
     #if INVERT_SCALE
@@ -668,96 +629,133 @@ KERNEL(micro_sdpa)(OPTIONAL_SHAPE_INFO_ARG
     #endif
 #endif
 
+    {
+        /* Load Q tile, destined for SLM (scoped so Q_tile registers are freed before A_tile) */
+        q_tile_type Q_tile;
+        uint q0_copy = q_tile_sg_n * sg_ij;
+#ifdef BLOCK_Q
+        tile_load_block_rem_q(
+                &Q_tile, (global uint *)Q, q, ldq >> 1, 0, wg_j0 + q0_copy);
+#elif Q_ALIGN >= 4
+        tile_load(&Q_tile, (global uint *)Q, (d + 1) >> 1, q, ldq >> 1, 0,
+                wg_j0 + q0_copy);
+#else
+        tile_load_packed_half(&Q_tile, Q, d, q, ldq, 0, wg_j0 + q0_copy);
+#endif
+
+#if FOLD_KEY_SCALES_INTO_Q
+        /* Fold the per-channel key scales into Q instead of dequantizing K in the KQ micro-kernel:
+         *   sum_d K_int8[m,d] * kscale[d] * Q[n,d] == sum_d K_int8[m,d] * (kscale[d] * Q[n,d])
+         * See sdpa_gen_micro.cpp for why. Q_tile packs pairs of halves along d into uints, spread over
+         * the subgroup: tile row i0 (channels 2*i0 and 2*i0+1) lives in lane (i0 % SUBGROUP_SIZE) at
+         * slot (i0 / SUBGROUP_SIZE). K_scales is already offset to this head. Channels past d are
+         * padding; K is zero there, so leaving them unscaled keeps their contribution zero. */
+        {
+            const int q_fold_lane = get_sub_group_local_id();
+#pragma unroll
+            for (int q_fold_t = 0; q_fold_t < (D_MAX / 2) / SUBGROUP_SIZE; q_fold_t++) {
+                const int q_fold_i0 = q_fold_t * SUBGROUP_SIZE + q_fold_lane;
+                const int q_fold_d0 = 2 * q_fold_i0;
+                if (q_fold_d0 >= d)
+                    continue;
+                const half2 q_fold_s = (half2)(K_scales[q_fold_d0 / KEY_GROUP_SIZE],
+                        (q_fold_d0 + 1 < d) ? K_scales[(q_fold_d0 + 1) / KEY_GROUP_SIZE] : (half)0.0h);
+#pragma unroll
+                for (int q_fold_j = 0; q_fold_j < q_tile_sg_n; q_fold_j++) {
+                    Q_tile.x[q_fold_j][q_fold_t]
+                            = as_uint(as_half2(Q_tile.x[q_fold_j][q_fold_t]) * q_fold_s);
+                }
+            }
+        }
+#endif
+
 #if PREFETCH_K0
-    cooperative_prefetch_2d_k(
-            /* ptr */ K + (size_t)window_k_begin * (TRANSPOSE_K ? 1 : ldk),
-            /* r */ d,
-            /* c */ causal_k - window_k_begin,
-            /* rmax */ PREFETCH_D_MAX,
-            /* cmax */ ugemm_kq_wg_tile_m,
-            /* ld */ ldk,
-            /* sg_id */ sg_ij,
-            /* n_sg */ sg_per_wg,
-            /* sg_size */ SUBGROUP_SIZE,
-            /* cache */ LSC_LDCC_L1C_L3C);
+        cooperative_prefetch_2d_k(
+                /* ptr */ K + (size_t)window_k_begin * (TRANSPOSE_K ? 1 : ldk),
+                /* r */ d,
+                /* c */ causal_k - window_k_begin,
+                /* rmax */ PREFETCH_D_MAX,
+                /* cmax */ ugemm_kq_wg_tile_m,
+                /* ld */ ldk,
+                /* sg_id */ sg_ij,
+                /* n_sg */ sg_per_wg,
+                /* sg_size */ SUBGROUP_SIZE,
+                /* cache */ LSC_LDCC_L1C_L3C);
 
 /* Under FOLD_KEY_SCALES_INTO_Q the k-loop never reads the key scales or zero points: the scales were
    consumed once, above, when folding them into the Q tile, and the zero points are dropped. */
 #if (KEY_SCALES == QUANTIZE_2D) && !FOLD_KEY_SCALES_INTO_Q
   #if IS_KEY_BY_CHANNEL
-    /* Broadcast: prefetch only the single row of scale groups */
-    cooperative_prefetch_2d_maybe_rem(
-            /* ptr */ K_scales,
-            /* r */ 1,
-            /* c */ num_key_groups,
-            /* rmax */ 1,
-            /* cmax */ D_MAX / KEY_GROUP_SIZE,
-            /* ld */ ldkq,
-            /* sg_id */ sg_ij,
-            /* n_sg */ sg_per_wg,
-            /* sg_size */ SUBGROUP_SIZE,
-            /* cache */ LSC_LDCC_L1C_L3C);
+        /* Broadcast: prefetch only the single row of scale groups */
+        cooperative_prefetch_2d_maybe_rem(
+                /* ptr */ K_scales,
+                /* r */ 1,
+                /* c */ num_key_groups,
+                /* rmax */ 1,
+                /* cmax */ D_MAX / KEY_GROUP_SIZE,
+                /* ld */ ldkq,
+                /* sg_id */ sg_ij,
+                /* n_sg */ sg_per_wg,
+                /* sg_size */ SUBGROUP_SIZE,
+                /* cache */ LSC_LDCC_L1C_L3C);
   #else
-    cooperative_prefetch_2d_maybe_rem(
-            /* ptr */ K_scales + window_k_begin,
-            /* r */ causal_k - window_k_begin,
-            /* c */ num_key_groups,
-            /* rmax */ ugemm_kq_wg_tile_m,
-            /* cmax */ D_MAX / KEY_GROUP_SIZE,
-            /* ld */ ldkq,
-            /* sg_id */ sg_ij,
-            /* n_sg */ sg_per_wg,
-            /* sg_size */ SUBGROUP_SIZE,
-            /* cache */ LSC_LDCC_L1C_L3C);
+        cooperative_prefetch_2d_maybe_rem(
+                /* ptr */ K_scales + window_k_begin,
+                /* r */ causal_k - window_k_begin,
+                /* c */ num_key_groups,
+                /* rmax */ ugemm_kq_wg_tile_m,
+                /* cmax */ D_MAX / KEY_GROUP_SIZE,
+                /* ld */ ldkq,
+                /* sg_id */ sg_ij,
+                /* n_sg */ sg_per_wg,
+                /* sg_size */ SUBGROUP_SIZE,
+                /* cache */ LSC_LDCC_L1C_L3C);
   #endif
 #endif
 #if (KEY_ZERO_POINTS == QUANTIZE_2D) && !FOLD_KEY_SCALES_INTO_Q
   #if IS_KEY_BY_CHANNEL
-    cooperative_prefetch_2d_maybe_rem(
-            /* ptr */ K_zp,
-            /* r */ 1,
-            /* c */ num_key_groups,
-            /* rmax */ 1,
-            /* cmax */ D_MAX / KEY_GROUP_SIZE,
-            /* ld */ ldkq,
-            /* sg_id */ sg_ij,
-            /* n_sg */ sg_per_wg,
-            /* sg_size */ SUBGROUP_SIZE,
-            /* cache */ LSC_LDCC_L1C_L3C);
+        cooperative_prefetch_2d_maybe_rem(
+                /* ptr */ K_zp,
+                /* r */ 1,
+                /* c */ num_key_groups,
+                /* rmax */ 1,
+                /* cmax */ D_MAX / KEY_GROUP_SIZE,
+                /* ld */ ldkq,
+                /* sg_id */ sg_ij,
+                /* n_sg */ sg_per_wg,
+                /* sg_size */ SUBGROUP_SIZE,
+                /* cache */ LSC_LDCC_L1C_L3C);
   #else
-    cooperative_prefetch_2d_maybe_rem(
-            /* ptr */ K_zp + window_k_begin,
-            /* r */ causal_k - window_k_begin,
-            /* c */ num_key_groups,
-            /* rmax */ ugemm_kq_wg_tile_m,
-            /* cmax */ D_MAX / KEY_GROUP_SIZE,
-            /* ld */ ldkq,
-            /* sg_id */ sg_ij,
-            /* n_sg */ sg_per_wg,
-            /* sg_size */ SUBGROUP_SIZE,
-            /* cache */ LSC_LDCC_L1C_L3C);
+        cooperative_prefetch_2d_maybe_rem(
+                /* ptr */ K_zp + window_k_begin,
+                /* r */ causal_k - window_k_begin,
+                /* c */ num_key_groups,
+                /* rmax */ ugemm_kq_wg_tile_m,
+                /* cmax */ D_MAX / KEY_GROUP_SIZE,
+                /* ld */ ldkq,
+                /* sg_id */ sg_ij,
+                /* n_sg */ sg_per_wg,
+                /* sg_size */ SUBGROUP_SIZE,
+                /* cache */ LSC_LDCC_L1C_L3C);
   #endif
 #endif
 #endif
 
-    /* Initialize S column sums in SLM to -inf */
-    const uint n_col_sg = DIV_UP(ugemm_kq_wg_tile_n, SUBGROUP_SIZE * sg_per_wg);
-    const float neg_inf = -INFINITY;
+        /* Initialize S column maxes in SLM to -inf without writing past ugemm_kq_wg_tile_n */
+        for (uint q_col = sg_ij * SUBGROUP_SIZE + get_sub_group_local_id();
+                q_col < ugemm_kq_wg_tile_n;
+                q_col += SUBGROUP_SIZE * sg_per_wg) {
+            S_max_slm[q_col] = -INFINITY;
+        }
 
-#pragma unroll
-    for (int q = 0; q < n_col_sg; q++)
-        intel_sub_group_block_write(
-                (local uint *)&S_max_slm[(q + sg_ij * n_col_sg)
-                        * SUBGROUP_SIZE],
-                as_uint(neg_inf));
+        /* Store Q tile to SLM */
+        tile_store_t_sys_src1(
+                Q_tile, (local uint *)&Q_slm[0], D_MAX / 2, q0_copy, 0);
+    }
 
     /* Clear accumulator */
     a_tile_type A_tile;
     tile_fill(A_tile, 0.0f);
-
-    /* Store Q tile to SLM */
-    tile_store_t_sys_src1(
-            Q_tile, (local uint *)&Q_slm[0], D_MAX / 2, q0_copy, 0);
 
     /* Clear S column sums/maxes */
     s_sum_tile_type S_sum_tile;

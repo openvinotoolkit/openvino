@@ -8,6 +8,9 @@
 // For example, intel_gpu/runtime/utils.hpp will causes compiling error in hash<dnnl::impl::primitive_hashing::key_t>
 #include "sdpa_gen_micro.hpp"
 #include "paged_attention_opt.hpp"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include "gpu/intel/engine.hpp"
+#endif
 
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "openvino/core/type/float16.hpp"
@@ -36,6 +39,36 @@ size_t get_subgroup_size(gpu_arch arch) {
 
 // Host payload (cross-thread argument bytes) of the sdpa_micro kernel; needs ~140 bytes at least.
 constexpr int host_argument_bytes = 256;
+
+inline int compute_host_live_bytes(int unroll_m_kq, int unroll_n_kq, int unroll_m_vs, int unroll_n_vs) {
+    const int kq_c_bytes = unroll_m_kq * unroll_n_kq * static_cast<int>(sizeof(float));
+    const int vs_c_bytes = unroll_m_vs * unroll_n_vs * static_cast<int>(sizeof(float));
+    const int softmax_bytes = 3 * unroll_n_kq * static_cast<int>(sizeof(float));
+    return kq_c_bytes + vs_c_bytes + softmax_bytes;
+}
+
+inline bool should_use_large_grf(const device_info& dev_info, int sg_per_wg, int host_live_bytes) {
+    const size_t subgroup_size = get_subgroup_size(dev_info.arch);
+    return (dev_info.arch >= gpu_arch::xe3p) && (sg_per_wg <= 32) &&
+           (static_cast<size_t>(sg_per_wg) * subgroup_size <= dev_info.max_work_group_size / 2) &&
+           (3 * host_live_bytes > 128 * 64);
+}
+
+inline bool query_efficient_64bit(const kernel_impl_params& params) {
+    auto& engine = params.get_program().get_engine();
+    if (engine.get_device_info().arch < gpu_arch::xe3p) {
+        return false;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    engine.create_onednn_engine(params.get_program().get_config());
+    const auto* gpu_engine =
+        dnnl::impl::utils::downcast<const dnnl::impl::gpu::intel::engine_t*>(engine.get_onednn_engine().get());
+    if (gpu_engine != nullptr && gpu_engine->device_info() != nullptr) {
+        return gpu_engine->device_info()->is_efficient_64bit();
+    }
+#endif
+    return false;
+}
 
 inline size_t get_d_max(size_t head_size) {
     for (size_t i = 32; i <= 1024; i *= 2) {
@@ -478,23 +511,29 @@ sdpa_config_t xe3_fma_q_h64_2nd = {16, 16, 16, 16, 8, 4, 8, 4};
 sdpa_config_t xe3_fma_h32_pa = {16, 16, 16, 16, 2, 2, 2, 2};
 
 // PagedAttention generate_mixed block-size-16 records.
+sdpa_config_t xe3_h64 = {32, 32, 32, 32, 2, 4, 2, 4};
+sdpa_config_t xe3_q_h64 = {32, 32, 32, 16, 4, 2, 2, 4};
 sdpa_config_t xe3_h64_pa = {16, 16, 16, 16, 4, 4, 4, 4};
 
 sdpa_config_t xe3_h128 = {32, 32, 32, 32, 4, 4, 4, 4};
 sdpa_config_t xe3_h128_pa_sw0 = {16, 16, 16, 16, 8, 1, 8, 1};
 sdpa_config_t xe3_h128_pa = {16, 16, 16, 16, 16, 4, 16, 4};
+sdpa_config_t xe3_h128_pa_integrated = {16, 16, 16, 16, 8, 2, 8, 2};
+sdpa_config_t xe3_h128_pa_int4 = {16, 16, 16, 16, 8, 4, 8, 4};
 sdpa_config_t xe3_h128_2nd = {32, 32, 32, 32, 4, 1, 4, 1};
 sdpa_config_t xe3_q_h128 = {32, 32, 32, 32, 4, 4, 4, 4};
 sdpa_config_t xe3_q_h128_2nd = {32, 32, 32, 32, 4, 1, 4, 1};
 
+sdpa_config_t xe3_h256 = {32, 32, 32, 32, 8, 2, 8, 2};
 sdpa_config_t xe3_h256_2nd = {32, 32, 32, 32, 8, 1, 8, 1};
 sdpa_config_t xe3_h256_pa = {16, 16, 16, 16, 16, 1, 16, 1};
+sdpa_config_t xe3_h256_pa_int4 = {16, 16, 16, 16, 16, 2, 16, 2};
 sdpa_config_t xe3_q_h256 = {32, 32, 32, 32, 8, 2, 8, 2};
 sdpa_config_t xe3_q_h256_2nd = {32, 32, 32, 32, 8, 1, 8, 1};
 
 sdpa_config_t xe2_h256_pa_mixed = {16, 32, 32, 32, 8, 2, 8, 2};
 
-sdpa_config_t xe3_h512 = {32, 16, 32, 16, 16, 2, 16, 2};
+sdpa_config_t xe3_h512 = {16, 32, 32, 32, 16, 2, 16, 2};
 sdpa_config_t xe3_h512_pa = {16, 16, 16, 16, 16, 2, 16, 2};
 sdpa_config_t xe3_h512_2nd = {32, 16, 32, 16, 16, 1, 16, 1};
 sdpa_config_t xe3_fma_q_h512 = {16, 16, 32, 16, 16, 1, 16, 1};
@@ -968,7 +1007,16 @@ choose_config_xe2(int head_size, int seq, bool thin_q, bool quantized, bool is_i
 }
 
 sdpa_config_t*
-choose_config_xe3p(int head_size, int seq, bool thin_q, bool quantized, bool is_integrated, bool is_pa, bool is_prefill, int sliding_window, int v_head_size) {
+choose_config_xe3p(int head_size,
+                   int seq,
+                   bool thin_q,
+                   bool quantized,
+                   bool is_int4_kv_cache,
+                   bool is_integrated,
+                   bool is_pa,
+                   bool is_prefill,
+                   int sliding_window,
+                   int v_head_size) {
     if (is_pa && !is_prefill && !thin_q) {
         if (head_size > 32 && head_size <= 64) {
             return &xe3_h64_pa;
@@ -977,10 +1025,16 @@ choose_config_xe3p(int head_size, int seq, bool thin_q, bool quantized, bool is_
             return &xe3_fma_h32_pa;
         }
         if (head_size <= 128) {
-            return sliding_window == 0 ? &xe3_h128_pa_sw0 : &xe3_h128_pa;
+            if (is_int4_kv_cache) {
+                return &xe3_h128_pa_int4;
+            }
+            if (sliding_window == 0) {
+                return &xe3_h128_pa_sw0;
+            }
+            return is_integrated ? &xe3_h128_pa_integrated : &xe3_h128_pa;
         }
         if (head_size <= 256) {
-            return &xe3_h256_pa;
+            return is_int4_kv_cache ? &xe3_h256_pa_int4 : &xe3_h256_pa;
         }
         if (head_size <= 512) {
             return &xe3_h512_pa;
@@ -994,8 +1048,11 @@ choose_config_xe3p(int head_size, int seq, bool thin_q, bool quantized, bool is_
             return &xe3_fma_h32;
         }
     }
-    if (head_size <= 64 && thin_q) {
-        return quantized ? &xe3_fma_q_h64_2nd : &xe3_fma_h64_2nd;
+    if (head_size <= 64) {
+        if (thin_q) {
+            return quantized ? &xe3_fma_q_h64_2nd : &xe3_fma_h64_2nd;
+        }
+        return quantized ? &xe3_q_h64 : &xe3_h64;
     }
     if (head_size <= 128) {
         if (thin_q) {
@@ -1007,10 +1064,7 @@ choose_config_xe3p(int head_size, int seq, bool thin_q, bool quantized, bool is_
         if (thin_q) {
             return quantized ? &xe3_q_h256_2nd : &xe3_h256_2nd;
         }
-        if (quantized) {
-            return &xe3_q_h256;
-        }
-        return choose_config_xe2(head_size, seq, thin_q, quantized, is_integrated, is_pa, is_prefill, v_head_size, gpu_arch::xe3p);
+        return quantized ? &xe3_q_h256 : &xe3_h256;
     }
     if (head_size <= 512) {
         if (thin_q) {
@@ -1155,9 +1209,20 @@ KernelData SDPAMicroGenerator::get_kernel_data(const kernel_impl_params& params)
     shim_options.decorator = "vs";
     kd.code->jit += micro::generate_shim(gemms[vs_id], micro::HostLanguage::OpenCL_C, shim_options);
 
-    bool need_256_grf = false;
-    if (gemms[kq_id].grfMin > 128 || gemms[vs_id].grfMin > 128) {
-        need_256_grf = true;
+    const int host_live_bytes = compute_host_live_bytes(gemms[kq_id].getSetting("sg_tile_m"),
+                                                        gemms[kq_id].getSetting("sg_tile_n"),
+                                                        gemms[vs_id].getSetting("sg_tile_m"),
+                                                        gemms[vs_id].getSetting("sg_tile_n"));
+    const int sg_per_wg_kq = gemms[kq_id].getSetting("sg_per_wg_m") * gemms[kq_id].getSetting("sg_per_wg_n");
+    const int sg_per_wg_vs = gemms[vs_id].getSetting("sg_per_wg_m") * gemms[vs_id].getSetting("sg_per_wg_n");
+    const int sg_per_wg = std::max(sg_per_wg_kq, sg_per_wg_vs);
+    const size_t subgroup_size = get_subgroup_size(device_info.arch);
+    const bool can_use_256_grf =
+        sg_per_wg <= 32 && (static_cast<size_t>(sg_per_wg) * subgroup_size <= device_info.max_work_group_size / 2);
+    bool need_256_grf = can_use_256_grf &&
+                        (should_use_large_grf(device_info, sg_per_wg, host_live_bytes) ||
+                         gemms[kq_id].grfMin > 128 || gemms[vs_id].grfMin > 128);
+    if (need_256_grf) {
         kd.code->options += " -cl-intel-256-GRF-per-thread";
     }
 
@@ -1173,7 +1238,7 @@ KernelData SDPAMicroGenerator::get_kernel_data(const kernel_impl_params& params)
         shim_options.decorator = "vcs";
         kd.code->jit += micro::generate_shim(gemms[vcs_id], micro::HostLanguage::OpenCL_C, shim_options);
 
-        if (!need_256_grf && (gemms[kcq_id].grfMin > 128 || gemms[vcs_id].grfMin > 128)) {
+        if (can_use_256_grf && !need_256_grf && (gemms[kcq_id].grfMin > 128 || gemms[vcs_id].grfMin > 128)) {
             kd.code->options += " -cl-intel-256-GRF-per-thread";
         }
 
@@ -1870,6 +1935,12 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
 
     bool is_quantized =
         (K.data_type == ov::element::u8 || K.data_type == ov::element::i8) || (V.data_type == ov::element::u8 || V.data_type == ov::element::i8);
+    // INT4 cache is byte-backed, so use its logical precision rather than the physical layout type.
+    // Note: in PagedAttention prefill, Q/K/V are uncompressed FP16/BF16 inputs rather than the INT4 KV cache.
+    const auto kv_cache_precision = is_paged_attention ? params.get_program().get_config().get_kv_cache_precision()
+                                                       : params.typed_desc<scaled_dot_product_attention>()->quantization_attributes.quantization_dt;
+    const bool is_int4_kv_cache = data_type_traits::is_i4_u4(kv_cache_precision);
+    const bool use_int4_kv_problem = is_int4_kv_cache && (!is_paged_attention || !is_prefill);
     int32_t nkeys_v = static_cast<int32_t>(n_keys.is_dynamic() ? 0 : n_keys.get_length());
 
     GPU_DEBUG_TRACE_DETAIL << "k_head_size = " << k_head_size << ", nkeys_v = " << nkeys_v << "\n";
@@ -1896,6 +1967,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
                                     nkeys_v,
                                     thin_q,
                                     is_quantized,
+                                    use_int4_kv_problem,
                                     is_integrated,
                                     is_paged_attention,
                                     is_prefill,
@@ -1929,26 +2001,35 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
                            << config->wg_n_kq << ", " << config->wg_m_vs << ", " << config->wg_n_vs << ", " << std::endl;
     OPENVINO_ASSERT(config != nullptr);
 
-    /* Get device information */
-    micro::HWInformation hw_info;
+    /* Get device information.
+     * Sub-byte INT4 KV-cache SLM dequantization in gemmstone requires XeHPC register banking
+     * (raHW = XeHPC when !isEfficient64Bit), whereas FP16/BF16/INT8 problems (including PA prefill)
+     * use native Xe3p 64-bit addressing and register banking. */
+    micro::HWInformation hw_info{};
     hw_info.euCount = device_info.execution_units_count;
     hw_info.gmdid = device_info.ip_version;
     hw_info.systolicAvailable = device_info.supports_immad;
+    hw_info.isEfficient64Bit = !use_int4_kv_problem && query_efficient_64bit(params);
 
-    /* Host kernel facts: the microkernel registers must not overlap the host thread payload */
-    const micro::HostPayload host{static_cast<int>(get_subgroup_size(device_info.arch)), host_argument_bytes};
+    /* Host kernel facts: the microkernel registers must not overlap the host thread payload,
+     * and on Xe3p host live tiles (A_tile + S_tile + softmax state)
+     * over 1/3 of 128 GRFs spill in IGC unless 256-GRF mode is selected. When sg_per_wg <= 32, 256-GRF mode
+     * uses up to all 32 hardware threads per Xe core with zero thread-occupancy loss. */
+    const int sg_per_wg = std::max(config->wg_m_kq * config->wg_n_kq, config->wg_m_vs * config->wg_n_vs);
+    const int host_live_bytes =
+        compute_host_live_bytes(config->unroll_m_kq, config->unroll_n_kq, config->unroll_m_vs, config->unroll_n_vs);
+    const bool large_grf = should_use_large_grf(device_info, sg_per_wg, host_live_bytes);
+
+    const micro::HostPayload host{static_cast<int>(get_subgroup_size(device_info.arch)),
+                                  host_argument_bytes,
+                                  large_grf ? host_live_bytes : 0};
 
     /* Set up GEMMProblem structure for first GEMM: K^T * Q */
     micro::GEMMProblem problem;
     problem.Ta_ext = convert_type(K.data_type);
     problem.Tb_ext = convert_type(Q.data_type);
 
-    // INT4 cache is byte-backed, so use its logical precision rather than the physical layout type.
-    const auto kv_cache_precision = is_paged_attention ? params.get_program().get_config().get_kv_cache_precision()
-                                                       : params.typed_desc<scaled_dot_product_attention>()->quantization_attributes.quantization_dt;
-    const bool is_int4_kv_cache = data_type_traits::is_i4_u4(kv_cache_precision);
-
-    if (is_int4_kv_cache && (!is_paged_attention || !is_prefill)) {
+    if (use_int4_kv_problem) {
         problem.Ta_ext = convert_type(kv_cache_precision);
     }
 
@@ -2053,8 +2134,11 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
         const auto paged_attention_block_size = static_cast<int>(paged_attention::block_size);
         if (is_int4_kv_cache) {
             // INT4 BY_CHANNEL Layout::N: lda = packed_block_bytes + scales
-            // = block_size * u4 + 4 = 16 * 0.5 + 4 = 12 bytes
-            problem_kq.A.setAlignment(paged_attention_block_size * problem.Ta_ext + 4);
+            // = block_size * u4 + 4 = 16 * 0.5 + 4 = 12 bytes.
+            // On Xe3p block2DMinAlignment drops from 16 to 4, which would select hardware Block2DTranspose
+            // on 4-bit nibbles (unsupported); cap alignment below 4 on Xe3p to keep SLM Block dequantization.
+            const int align_kq = paged_attention_block_size * problem.Ta_ext + 4;
+            problem_kq.A.setAlignment(device_info.arch == gpu_arch::xe3p ? 2 : align_kq);
         } else {
             problem_kq.A.setAlignment(paged_attention_block_size * problem.Ta);
             if (is_quantized && pa_desc->is_key_by_channel) {
@@ -2085,9 +2169,32 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
     reqs_kq.push_back(micro::StrategyRequirement::WGM == config->wg_m_kq);
     reqs_kq.push_back(micro::StrategyRequirement::WGN == config->wg_n_kq);
 
+    const bool clamp_xe3p_int4_slm = use_int4_kv_problem && device_info.arch == gpu_arch::xe3p;
+    void (*adjust_kq_base)(micro::GEMMStrategy&) = large_grf
+        ? +[](micro::GEMMStrategy& strategy) {
+              strategy.GRFs = std::max(strategy.GRFs, 256);
+          }
+        : nullptr;
+    void (*adjust_kq)(micro::GEMMStrategy&) = clamp_xe3p_int4_slm
+        ? (large_grf
+               ? +[](micro::GEMMStrategy& strategy) {
+                     strategy.GRFs = std::max(strategy.GRFs, 256);
+                     if (strategy.slmB) {
+                         strategy.kb_load = std::min(strategy.kb_load, 16);
+                         strategy.unrollKSLM = std::min(strategy.unrollKSLM, 16);
+                     }
+                 }
+               : +[](micro::GEMMStrategy& strategy) {
+                     if (strategy.slmB) {
+                         strategy.kb_load = std::min(strategy.kb_load, 16);
+                         strategy.unrollKSLM = std::min(strategy.unrollKSLM, 16);
+                     }
+                 })
+        : adjust_kq_base;
+
     /* Ask microkernel provider for microkernel */
     try {
-        gemm_kq = micro::select_gemm_microkernel(opts_kq, host, hw_info, sizes, problem_kq, reqs_kq);
+        gemm_kq = micro::select_gemm_microkernel(opts_kq, host, hw_info, sizes, problem_kq, reqs_kq, adjust_kq);
     } catch (const std::runtime_error& ex) {
         GPU_DEBUG_TRACE_DETAIL << "Can't create KQ sdpa_micro kernel: " << ex.what() << "\n";
         throw;
@@ -2113,7 +2220,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
 
         /* Ask microkernel provider for microkernel */
         try {
-            gemm_kcq = micro::select_gemm_microkernel(opts_kq, host, hw_info, sizes, problem_kcq, reqs_kq);
+            gemm_kcq = micro::select_gemm_microkernel(opts_kq, host, hw_info, sizes, problem_kcq, reqs_kq, adjust_kq_base);
         } catch (const std::runtime_error& ex) {
             GPU_DEBUG_TRACE_DETAIL << "Can't create KcQ sdpa_micro kernel: " << ex.what() << "\n";
             throw;
@@ -2128,7 +2235,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
     /* Update for second GEMM: V*S */
     auto problem_vs = problem;
     problem_vs.Ta_ext = convert_type(V.data_type);
-    if (is_int4_kv_cache && (!is_paged_attention || !is_prefill)) {
+    if (use_int4_kv_problem) {
         problem_vs.Ta_ext = convert_type(kv_cache_precision);
     }
     const bool transpose_v = micro_is_v_transposed(params);
@@ -2216,8 +2323,10 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
     problem_vs.C.layout = micro::MatrixLayout::N;
 
     if (is_int4_kv_cache && is_paged_attention && !is_prefill) {
-        // INT4 V: ldv = packed_head_bytes + scales = v_head_size * u4 + 4 = 68
-        problem_vs.A.setAlignment(static_cast<int>(v_head_size * problem_vs.Ta_ext) + 4);
+        // INT4 V: ldv = packed_head_bytes + scales = v_head_size * u4 + 4 = 68.
+        // Cap alignment below Xe3p's 4-byte Block2D threshold so 4-bit V uses SLM Block dequantization.
+        const int align_vs = static_cast<int>(v_head_size * problem_vs.Ta_ext) + 4;
+        problem_vs.A.setAlignment(device_info.arch == gpu_arch::xe3p ? 2 : align_vs);
     } else if (transpose_v) {
         problem_vs.A.setAlignment(problem_vs.Ta_ext.size());
     } else {
@@ -2239,10 +2348,34 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
     reqs_vs.push_back(micro::StrategyRequirement::WGM == config->wg_m_vs);
     reqs_vs.push_back(micro::StrategyRequirement::WGN == config->wg_n_vs);
 
-    auto adjust_vs = [](micro::GEMMStrategy& strategy) {
-        /* Enable dpasw */
-        strategy.dpasw |= strategy.fused;
-    };
+    void (*adjust_vs_base)(micro::GEMMStrategy&) = large_grf
+        ? +[](micro::GEMMStrategy& strategy) {
+              /* Enable dpasw */
+              strategy.dpasw |= strategy.fused;
+              strategy.GRFs = std::max(strategy.GRFs, 256);
+          }
+        : +[](micro::GEMMStrategy& strategy) {
+              /* Enable dpasw */
+              strategy.dpasw |= strategy.fused;
+          };
+    void (*adjust_vs)(micro::GEMMStrategy&) = clamp_xe3p_int4_slm
+        ? (large_grf
+               ? +[](micro::GEMMStrategy& strategy) {
+                     strategy.dpasw |= strategy.fused;
+                     strategy.GRFs = std::max(strategy.GRFs, 256);
+                     if (strategy.slmA) {
+                         strategy.ka_load = std::min(strategy.ka_load, 16);
+                         strategy.unrollKSLM = std::min(strategy.unrollKSLM, 16);
+                     }
+                 }
+               : +[](micro::GEMMStrategy& strategy) {
+                     strategy.dpasw |= strategy.fused;
+                     if (strategy.slmA) {
+                         strategy.ka_load = std::min(strategy.ka_load, 16);
+                         strategy.unrollKSLM = std::min(strategy.unrollKSLM, 16);
+                     }
+                 })
+        : adjust_vs_base;
     /* Ask microkernel provider for microkernel */
     try {
         gemm_vs = micro::select_gemm_microkernel(opts_vs, host, hw_info, sizes, problem_vs, reqs_vs, adjust_vs);
@@ -2273,7 +2406,7 @@ void SDPAMicroGenerator::init_microkernels(const kernel_impl_params& params,
 
         /* Ask microkernel provider for microkernel */
         try {
-            gemm_vcs = micro::select_gemm_microkernel(opts_vs, host, hw_info, sizes, problem_vcs, reqs_vs, adjust_vs);
+            gemm_vcs = micro::select_gemm_microkernel(opts_vs, host, hw_info, sizes, problem_vcs, reqs_vs, adjust_vs_base);
         } catch (const std::runtime_error& ex) {
             GPU_DEBUG_TRACE_DETAIL << "Can't create VcS sdpa_micro kernel: " << ex.what() << "\n";
             throw;
