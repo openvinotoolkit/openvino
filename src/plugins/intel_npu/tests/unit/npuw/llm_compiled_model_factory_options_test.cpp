@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -163,6 +164,66 @@ TEST(LLMMoEAutoRoutingTest, UsesDeviceOnlyForSupportedSingleTokenGraphs) {
     }
 }
 
+TEST(LLMMoEAutoRoutingTest, LnlDefaultsToDeviceOnlyForSingleTokenGenerate) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 4, (7 << 16) | 29);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    for (const size_t tokens : {size_t{1}, size_t{8}}) {
+        SCOPED_TRACE(tokens);
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", std::to_string(tokens)}};
+        RecordingFactory recorder;
+        ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                            plugin,
+                                            props,
+                                            recorder.make_factory());
+        const auto* generate = recorder.find_contains("_kv");
+        const auto* prefill = recorder.find_suffix("_prefill");
+        ASSERT_NE(generate, nullptr);
+        ASSERT_NE(prefill, nullptr);
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(),
+                  tokens == 1 ? MoEHint::DEVICE_ROUTED : MoEHint::HOST_ROUTED);
+        EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), tokens == 1 ? "YES" : "NO");
+        EXPECT_EQ(prefill->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
+        const ov::npuw::moe::BatchedMoEPattern pattern;
+        const auto generate_ops = generate->model->get_ops();
+        EXPECT_EQ(std::any_of(generate_ops.begin(),
+                              generate_ops.end(),
+                              [&](const auto& op) {
+                                  return pattern.match(op).has_value();
+                              }),
+                  tokens != 1);
+    }
+}
+
+TEST(LLMMoEAutoRoutingTest, LnlRespectsExplicitGenerateRouting) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 4, (8 << 16) | 3);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    for (const auto& test : {std::pair<const char*, MoEHint>{"HOST_ROUTED", MoEHint::HOST_ROUTED},
+                             {"DEVICE_ROUTED", MoEHint::DEVICE_ROUTED}}) {
+        SCOPED_TRACE(test.first);
+        ov::AnyMap props{{"NPUW_LLM", "YES"},
+                         {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                         {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                         {"NPUW_LLM_PREFILL_MOE_HINT", "HOST_ROUTED"},
+                         {"NPUW_LLM_GENERATE_MOE_HINT", test.first}};
+        RecordingFactory recorder;
+        ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                            plugin,
+                                            props,
+                                            recorder.make_factory());
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(), test.second);
+        const auto* generate = recorder.find_contains("_kv");
+        const auto* prefill = recorder.find_suffix("_prefill");
+        ASSERT_NE(generate, nullptr);
+        ASSERT_NE(prefill, nullptr);
+        EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(),
+                  test.second == MoEHint::DEVICE_ROUTED ? "YES" : "NO");
+        EXPECT_EQ(prefill->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
+    }
+}
+
 TEST(LLMMoEAutoRoutingTest, NameHintAloneDoesNotSelectDeviceRouting) {
     constexpr int64_t compiler_8_3 = (8 << 16) | 3;
     auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, compiler_8_3);
@@ -188,7 +249,13 @@ TEST(LLMMoEAutoRoutingTest, RetainsArchitectureAndCompilerEligibilityGates) {
                              Case{"6010", (7 << 16) | 28, false},
                              Case{"6010", (7 << 16) | 29, true},
                              Case{"NPU6010", (8 << 16) | 3, true},
-                             Case{"4000", (8 << 16) | 3, false}}) {
+                             Case{"4000", (7 << 16) | 28, false},
+                             Case{"4000", (7 << 16) | 29, true},
+                             Case{"4000", (8 << 16) | 3, true},
+                             Case{"NPU4000", (8 << 16) | 3, true},
+                             Case{"VPU4000", (8 << 16) | 3, true},
+                             Case{"3720", (8 << 16) | 3, false},
+                             Case{"5020", (8 << 16) | 3, false}}) {
         SCOPED_TRACE(test.arch + "/" + std::to_string(test.compiler));
         auto plugin = std::make_shared<ArchAwarePlugin>(test.arch, 3, test.compiler);
         auto core = attach_mock_core_with_npu_device(plugin);
@@ -200,6 +267,8 @@ TEST(LLMMoEAutoRoutingTest, RetainsArchitectureAndCompilerEligibilityGates) {
                                             recorder.make_factory());
         const auto* generate = recorder.find_contains("_kv");
         ASSERT_NE(generate, nullptr);
+        EXPECT_EQ(compiled.get_property("NPUW_LLM_GENERATE_MOE_HINT").as<MoEHint>(),
+                  test.device_routed ? MoEHint::DEVICE_ROUTED : MoEHint::HOST_ROUTED);
         EXPECT_EQ(generate->props.at("NPUW_UNFOLD_IREQS").as<std::string>(), test.device_routed ? "YES" : "NO");
         const auto* prefill = recorder.find_suffix("_prefill");
         ASSERT_NE(prefill, nullptr);
@@ -253,8 +322,8 @@ TEST(LLMMoEAutoRoutingTest, DoesNotDuplicateExistingExpertTag) {
     }
 }
 
-TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
-    auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, (8 << 16) | 3);
+void expect_mixed_unsupported_blocks_keep_host(const std::string& arch) {
+    auto plugin = std::make_shared<ArchAwarePlugin>(arch, 3, (8 << 16) | 3);
     auto core = attach_mock_core_with_npu_device(plugin);
     auto model = ov::test::npuw::build_qwen3_moe_llm_test_model();
     const ov::npuw::moe::BatchedMoEPattern pattern;
@@ -297,6 +366,13 @@ TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
         if (call.friendly_name.find("_kv") != std::string::npos) {
             EXPECT_EQ(call.props.at("NPUW_UNFOLD_IREQS").as<std::string>(), "NO");
         }
+    }
+}
+
+TEST(LLMMoEAutoRoutingTest, MixedSupportedAndUnsupportedBlocksKeepHostRouting) {
+    for (const std::string arch : {"4000", "5010"}) {
+        SCOPED_TRACE(arch);
+        expect_mixed_unsupported_blocks_keep_host(arch);
     }
 }
 
@@ -1321,6 +1397,8 @@ struct Sub128Shifts {
     std::size_t prefill = 0;
     std::size_t generate = 0;
     std::size_t lm_head = 0;
+    std::size_t generate_models = 0;
+    std::size_t lm_head_models = 0;
 };
 
 class LLMCompiledModelSharedVocabularyTest : public LLMCompiledModelFactoryOptionsTest {
@@ -1347,8 +1425,10 @@ protected:
                 shifts.prefill += count;
             } else if (name.find("_kv") != std::string::npos) {
                 shifts.generate += count;
+                ++shifts.generate_models;
             } else if (name.find("_lm_head") != std::string::npos) {
                 shifts.lm_head += count;
+                ++shifts.lm_head_models;
             }
         }
         return shifts;
@@ -1384,12 +1464,25 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, WhisperDoesNotUseSharedVocabularyWi
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-// With the default stage configs the vocabulary is a closure; only the separate LM head model is shifted.
-TEST_F(LLMCompiledModelSharedVocabularyTest, SharedHeadModelIsShiftedWithDefaultConfigs) {
+// With the default stage configs the vocabulary is a closure. The LM head model and the embedding Gather in
+// the prefill and generate models are all shifted, so that they share one i8 table.
+TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsShiftedInAllStagesWithDefaultConfigs) {
     const auto shifts = compile_llm({});
     EXPECT_EQ(shifts.lm_head, 2u);
-    EXPECT_EQ(shifts.prefill, 0u);
-    EXPECT_EQ(shifts.generate, 0u);
+    EXPECT_EQ(shifts.prefill, 2u);
+    EXPECT_EQ(shifts.generate_models, 1u);
+    EXPECT_EQ(shifts.generate, 2u);
+}
+
+// Every generate model variant reads the vocabulary, so each of them is shifted.
+TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsShiftedInEveryGenerateVariant) {
+    const auto shifts = compile_llm({{"NPUW_LLM_GENERATE_PYRAMID", "YES"},
+                                     {"NPUW_LLM_MAX_PROMPT_LEN", "2048"},
+                                     {"NPUW_LLM_MIN_RESPONSE_LEN", "128"}});
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 2u);
+    EXPECT_GT(shifts.generate_models, 1u);
+    EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
 }
 
 // NPUW_CWAI is used only without NPUW_FOLD and does not run Partitioner::optimize(), which resolves the shifts.
@@ -1505,6 +1598,112 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedHeadModelIsNotShiftedIfHeadHa
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
 }
+
+// Where the vocabulary closure options are set: for all stages or in the config of one stage.
+enum class VocabOptionScope { AllStages, Prefill, Generate, LmHead };
+
+struct VocabGateOptions {
+    bool shared_head;  // NPUW_LLM_SHARED_HEAD
+    VocabOptionScope scope;
+    bool fold;
+    bool funcall_for_all;
+    bool host_gather;
+    bool explicit_shared;  // NPUW_LLM_VOCAB_ASYM_SHARED=YES set by the user
+};
+
+using VocabGateParam = std::tuple<bool, VocabOptionScope, bool, bool, bool, bool>;
+
+class LLMCompiledModelVocabGateOptionsTest : public LLMCompiledModelSharedVocabularyTest,
+                                             public ::testing::WithParamInterface<VocabGateParam> {
+protected:
+    static VocabGateOptions options(const VocabGateParam& param) {
+        return {std::get<0>(param),
+                std::get<1>(param),
+                std::get<2>(param),
+                std::get<3>(param),
+                std::get<4>(param),
+                std::get<5>(param)};
+    }
+
+public:
+    static std::string getTestCaseName(const ::testing::TestParamInfo<VocabGateParam>& info) {
+        const auto opts = options(info.param);
+        static const std::map<VocabOptionScope, std::string> scope_names = {{VocabOptionScope::AllStages, "AllStages"},
+                                                                            {VocabOptionScope::Prefill, "Prefill"},
+                                                                            {VocabOptionScope::Generate, "Generate"},
+                                                                            {VocabOptionScope::LmHead, "LmHead"}};
+        const auto yes_no = [](bool value) {
+            return value ? "YES" : "NO";
+        };
+        std::ostringstream name;
+        name << "SharedHead" << yes_no(opts.shared_head) << "_" << scope_names.at(opts.scope) << "_Fold"
+             << yes_no(opts.fold) << "_FuncallForAll" << yes_no(opts.funcall_for_all) << "_HostGather"
+             << yes_no(opts.host_gather) << (opts.explicit_shared ? "_ExplicitShared" : "");
+        return name.str();
+    }
+};
+
+// The vocabulary is shared only with a separate LM head model (NPUW_LLM_SHARED_HEAD) and only if it is a
+// closure in every stage: NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and NPUW_HOST_GATHER in the prefill, generate and
+// LM head configs. Any of them turned off, for all stages or in one stage config, keeps the Sub128 shifts out
+// of every stage, also with an explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES. Otherwise all three stages are
+// shifted: the LM head alone would keep the u8 embedding table next to the i8 one and save no memory.
+TEST_P(LLMCompiledModelVocabGateOptionsTest, ShiftsAllStagesOrNone) {
+    const auto opts = options(GetParam());
+    const auto yes_no = [](bool value) {
+        return value ? "YES" : "NO";
+    };
+    const ov::AnyMap closure_options = {{"NPUW_FOLD", yes_no(opts.fold)},
+                                        {"NPUW_FUNCALL_FOR_ALL", yes_no(opts.funcall_for_all)},
+                                        {"NPUW_HOST_GATHER", yes_no(opts.host_gather)}};
+    ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", yes_no(opts.shared_head)}};
+    switch (opts.scope) {
+    case VocabOptionScope::AllStages:
+        props.insert(closure_options.begin(), closure_options.end());
+        break;
+    case VocabOptionScope::Prefill:
+        props["++NPUW_LLM_PREFILL_CONFIG"] = closure_options;
+        break;
+    case VocabOptionScope::Generate:
+        props["++NPUW_LLM_GENERATE_CONFIG"] = closure_options;
+        break;
+    case VocabOptionScope::LmHead:
+        props["++NPUW_LLM_SHARED_HEAD_CONFIG"] = closure_options;
+        break;
+    }
+    if (opts.explicit_shared) {
+        props["NPUW_LLM_VOCAB_ASYM_SHARED"] = "YES";
+    }
+
+    // compile_llm() always sets NPUW_LLM_SHARED_HEAD=YES, so the model is compiled directly.
+    const auto shifts =
+        compile_with_shared_vocabulary(build_llm_model(), "model.embed_tokens.weight", "lm_head", props);
+
+    ASSERT_EQ(shifts.lm_head_models, opts.shared_head ? 1u : 0u);
+    ASSERT_GE(shifts.generate_models, 1u);
+    if (opts.shared_head && opts.fold && opts.funcall_for_all && opts.host_gather) {
+        EXPECT_EQ(shifts.lm_head, 2u);
+        EXPECT_EQ(shifts.prefill, 2u);
+        EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
+    } else {
+        EXPECT_EQ(shifts.lm_head, 0u);
+        EXPECT_EQ(shifts.prefill, 0u);
+        EXPECT_EQ(shifts.generate, 0u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(StagesAndOptions,
+                         LLMCompiledModelVocabGateOptionsTest,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Values(VocabOptionScope::AllStages,
+                                                              VocabOptionScope::Prefill,
+                                                              VocabOptionScope::Generate,
+                                                              VocabOptionScope::LmHead),
+                                            ::testing::Bool(),
+                                            ::testing::Bool(),
+                                            ::testing::Bool(),
+                                            ::testing::Bool()),
+                         LLMCompiledModelVocabGateOptionsTest::getTestCaseName);
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperPreparationAddsKvCacheInputsAndPresentOutputs) {
     auto model = build_whisper_decoder_model();

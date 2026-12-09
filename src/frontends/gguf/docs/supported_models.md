@@ -29,6 +29,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `ernie4_5-moe` | ERNIE-4.5-21B-A3B-PT Q4_K_M | Interleaved MoE, biased selection, normalized weights, shared experts |
 | `exaone-moe` | K-EXAONE-236B-A23B Q2_K | Dense lead, shared/routed experts, RoPE on SWA layers only |
 | `exaone4` | EXAONE-4.0-1.2B Q4_K_M | Post-norm-only attention and FFN |
+| `flint` | Flint Q4_0, requantized from unsloth/flint-GGUF Q8_0 | Dense lead, sigmoid-routed and shared experts, attention sinks, SWA, RoPE only on listed layers; routed activations are rescaled to stay within F16 range |
 | `gemma` | gemma-2b Q4_K_M | GeGLU, multi-query attention |
 | `gemma2` | gemma-2-2b-it Q4_K_M | Post-norms, SWA, attention and final soft-caps |
 | `gemma3` | gemma-3-1b-it Q4_0 | Post-norms, final soft-cap, separate global/local RoPE scaling |
@@ -38,6 +39,8 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `gpt-oss` | gpt-oss-20b Q4_0 | MoE, attention sinks, SWA, OAI gated activation; CPU expands MXFP4 experts to F32 at compile time (about 120 GiB for 20B) |
 | `hunyuan-dense` | Hunyuan-0.5B-Instruct Q8_0 | Learned QK-norm after RoPE |
 | `hunyuan-moe` | Hunyuan-A13B-Instruct Q2_K | QK-norm after RoPE, routed and shared experts |
+| `inkling2` | — | Inkling 2 Small backbone; clipped NoPE attention, relative bias, short convolutions, depth mixing and SITU MoE; F32 CPU oracle fixture |
+| `inkling2_loop` | Inkling-2-Mini Q8_0 | Shared-weight gated loop with independent per-pass state; fixed/varying-pass F32 CPU oracle fixtures |
 | `jais2` | Jais-2-8B-Chat Q4_K_M | Biased LayerNorm, ungated ReLU² FFN |
 | `lfm2` | LFM2-350M / LFM2.5-1.2B-Instruct Q4_0; LFM2.5-Encoder-230M/350M, -Embedding-350M, -ColBERT-350M Q8_0 | LFM2 / LFM2.5 dense hybrid short convolution and GQA, QK-norm, tied head; noncausal encoders with pooling and `dense_2` projection |
 | `lfm2.audio_vocoder` | LFM2.5-Audio-1.5B Q4_0 ([audio components](mmproj.md#lfm2-audio-components)) | Standalone speech component; accepts the existing publisher architecture string |
@@ -47,7 +50,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `llama-embed` | Llama-Nemotron-Embed-1B-v2 Q4_K_M | Per-token embeddings; mean/first/last pooling; causal or bidirectional |
 | `maincoder` | Maincoder-1B Q4_K_M | NORMAL RoPE, QK-norm after RoPE |
 | `mamba2` | Mamba2-2.7B Q8_0 | Mamba 2 mixer, tied or separate output; one-sequence greedy decoding |
-| `mellum` | Mellum2-12B-A2.5B-Instruct Q4_K_M | MoE with normalized expert weights |
+| `mellum` | Mellum2-12B-A2.5B-Instruct Q4_K_M; Mellum2.1-12B-A2.5B-Instruct Q4_K_M | MoE with normalized expert weights; YaRN on full-attention layers only, plain RoPE on sliding layers |
 | `minicpm` | MiniCPM-2B-sft Q4_0 | Embedding/residual scales, inverse logit scale |
 | `minimax-m2` | MiniMax-M2.1-REAP-50 Q2_K | Full-width QK-norm, partial RoPE, normalized experts; see [memory limits](quantization.md#memory-and-packaging-limits) |
 | `mistral3` | Devstral Small 2 24B; Ministral-3-3B-Instruct-2512 Q4_K_M | Dense, NORMAL RoPE, attention temperature |
@@ -59,12 +62,13 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `qwen2` | Qwen2.5-0.5B-Instruct Q4_0 | qwen2 / qwen2.5 |
 | `qwen3` | Qwen3-0.6B Q4_0 | QK-norm before RoPE |
 | `qwen3tts` | Qwen3TTS represented F32 | Speech decoder; projector and codec are separate components |
-| `qwen35` | Qwen3.5-4B Q4_0; Ternary-Bonsai-2-27B PQ2_0 | Hybrid GatedDeltaNet + attention, interleaved M-RoPE, folded Hadamard weights; batching and beam search with SDPA and PA |
+| `qwen35` | Qwen3.5-4B Q4_0; Ternary-Bonsai-2-27B PQ2_0; Ternary-Bonsai-2-4B/9B PQ2_0-MTP-Q8_0; MiniCPM-OCR-Jev F16 / Q8_0 / Q4_K_M | Hybrid GatedDeltaNet + attention, interleaved M-RoPE, folded Hadamard weights, embedded NextN MTP draft; batching and beam search with SDPA and PA; `cls.output` classifier head (MiniCPM-OCR-Jev) |
 | `qwen35moe` | Qwen3.6-35B-A3B Q4_K_M / Q4_0 | Hybrid GatedDeltaNet, separate or fused routed experts, shared expert |
 | `qwen3moe` | Qwen3-0.9B-A0.6B Q4_K_M | NEOX RoPE, per-head QK-norm, normalized experts |
 | `qwen3vl` | Qwen3-VL-2B Q4_0 | Interleaved multimodal RoPE and DeepStack inputs |
 | `qwen3vlmoe` | Qwen3-Omni-30B-A3B Q4_K_M | Multimodal RoPE and routed experts |
 | `smollm3` | SmolLM3-3B Q4_K_M | NORMAL RoPE, skipped on every fourth layer |
+| `spark2_5` | Spark-X2.5-1.7B Q4_K_M / Q8_0, Spark-X2.5-4B Q4_K_M | Fused QKV, per-head sigmoid output gate, GeGLU, three sliding layers then one global layer with partial RoPE |
 
 ### Runtime limitations
 
@@ -78,6 +82,12 @@ Tested models list real checkpoints and their quantization. `—` means no check
   (`lfm3.attention.causal=false`) whole-prompt logits; the LFM2 Decision head
   (`lfm2.decision.block_count`) is unsupported. D1 has no GenAI adaptation; its iterative denoising
   sampler is left to the application.
+- **Classifier head:** MiniCPM-OCR-Jev class scores were compared with llama.cpp `e087c6c4e` on
+  its three bundled examples, using the same image embeddings and M-RoPE positions. With F16 weights,
+  CPU F32 inference matches llama.cpp CPU within 4e-4 per logit; on a Panther Lake iGPU, F32
+  inference matches within 4e-4 and the default precision within 0.012 of llama.cpp Vulkan. Q8_0 and
+  Q4_K_M differ by up to 0.05 and 0.21 per logit through quantized arithmetic, keeping every decision.
+  A GGUF application pipeline is not connected yet.
 - **Quantization and memory:** see [quantization.md](quantization.md).
 
 ## llama.cpp cgraph path
@@ -100,6 +110,41 @@ pins the backend revision and runs its operator tests plus state scenarios on ge
 `llama`, `qwen2` and `qwen3` models only.
 
 Checkpoints used `Q2_K`, `Q4_0`, `Q4_K_M`, `Q6_K` and `Q8_0`; other formats are covered by unit tests only.
+
+## Inkling 2
+
+Inkling 2 Small and Mini use `inkling2` and `inkling2_loop`. They share one builder: clipped
+NoPE attention with RMS-normalized V, a learned relative-position bias, a query-dependent
+attention sink, static and input-dependent short convolutions, depth-wise residual mixing,
+sigmoid-routed SITU experts and padded-vocabulary trimming. Mini unrolls the metadata loop
+count into one graph; the passes share weights and keep independent attention and convolution
+states.
+
+Design decisions:
+- The relative bias is gathered from a per-token table by clamped query-key distance. Key
+  positions are kept in an extra i32 state, so cached decode and reset need no extra inputs.
+- Sliding-window masks are halved before the bias is added, so masked logits stay finite in
+  F16.
+- Q/K/relative clipping uses `ReduceL2` and keeps llama.cpp's `1e-6` denominator epsilon only
+  for thresholds below 1. For larger thresholds, including the released models' 8 and 22.6,
+  it changes the clip factor by at most `1e-6 / threshold`, and dropping it keeps the chain
+  out of F32 on GPU.
+- Input-dependent convolution taps are extra one-hot channels of the same `SSM_CONV`, reusing
+  the regular convolution state.
+- Experts are emitted as a direct expert-major `GatherMatmul`.
+
+Limitations:
+- Inference uses the stateful SDPA model on CPU and GPU, single-sequence and greedy.
+  `SDPAToPagedAttention` does not support the model, so GenAI must use the SDPA attention
+  backend.
+- GPU decode is slow because the GPU plugin does not yet fuse SDPA with an attention sink.
+- GenAI raw-text input requires the Inkling pretokenizer and a Tokenizers build providing
+  `BPETokenizerIgnoreMerges`; otherwise supply pretokenized input. The published chat template
+  is not supported, so set `GenerationConfig.apply_chat_template` to `false`.
+- `IQ4_NL` is not supported; use a format such as `Q8_0` or `BF16`.
+- Speculative/MTP components are not supported.
+
+The `inkling2v` image encoder is described in [mmproj.md](mmproj.md#inkling-2-vision).
 
 ## LFM2 and LFM2.5 coverage
 
