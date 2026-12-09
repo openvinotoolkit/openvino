@@ -50,9 +50,8 @@ ov::Output<ov::Node> convert_boolean_mask(const ov::Output<ov::Node>& mask,
 
 /// \brief Alignment mode for the causal mask offset.
 enum class CausalKind {
-    NONE,    // offset 0: query i attends key j iff j <= i
-    PAST,    // offset = seq_kv - seq_q (internal KV cache, bottom-right alignment)
-    NONPAD,  // per-batch offset = nonpad[b] - seq_q (external KV cache)
+    NONE,  // offset 0: query i attends key j iff j <= i
+    PAST,  // offset = seq_kv - seq_q (internal KV cache, bottom-right alignment)
 };
 
 /// \brief Returns the sequence length (dimension 2) of a 4D attention tensor as an i64 scalar.
@@ -60,8 +59,9 @@ ov::Output<ov::Node> get_sequence_length(const ov::Output<ov::Node>& input);
 
 /// \brief Build an additive band (sliding-window) mask.
 ///
-/// Query i attends key j iff -left <= j - (i + offset) <= right; a negative bound leaves that side
-/// unbounded, and at least one bound must be non-negative. A causal mask is the band with right = 0.
+/// Query i attends key j iff offset - left <= j - i <= offset + right, i.e. key j lies within [p - left, p + right]
+/// of the absolute query position p = offset + i. A negative window size leaves that side unbounded, and at least
+/// one side must be bounded. A causal mask is the band with left = -1 and right = 0.
 ///
 /// \param Q                 Query tensor of shape (B, heads, seq_q, head_size).
 /// \param K                 Key tensor of shape (B, heads, seq_kv, head_size).
@@ -78,22 +78,17 @@ ov::Output<ov::Node> build_window_mask(const ov::Output<ov::Node>& Q,
                                        int64_t right,
                                        float mask_filter_value = -std::numeric_limits<float>::infinity());
 
-/// \brief Build an additive causal mask with opset-24 bottom-right alignment.
-///
-/// For CausalKind::NONPAD the offset varies per batch and the result has shape (B, 1, seq_q, seq_kv);
-/// otherwise the result is (seq_q, seq_kv) and broadcasts over batch and heads.
+/// \brief Build an additive causal mask with bottom-right alignment.
 ///
 /// \param Q                 Query tensor of shape (B, heads, seq_q, head_size).
 /// \param K                 Key tensor of shape (B, heads, seq_kv, head_size).
-/// \param kind              Offset alignment mode (NONE / PAST / NONPAD).
+/// \param kind              Offset alignment mode (NONE / PAST).
 /// \param mask_filter_value Value assigned to masked positions (default: -inf).
-/// \param nonpad            Per-batch non-pad KV length (only used for CausalKind::NONPAD).
-/// \return A float additive mask broadcastable over the attention scores.
+/// \return A float additive mask of shape (seq_q, seq_kv) that broadcasts over batch and heads.
 ov::Output<ov::Node> build_causal_mask(const ov::Output<ov::Node>& Q,
                                        const ov::Output<ov::Node>& K,
                                        CausalKind kind = CausalKind::NONE,
-                                       float mask_filter_value = -std::numeric_limits<float>::infinity(),
-                                       const ov::Output<ov::Node>& nonpad = {});
+                                       float mask_filter_value = -std::numeric_limits<float>::infinity());
 
 /// \brief Build manual attention decomposition following ONNX opset-24 semantics.
 ///

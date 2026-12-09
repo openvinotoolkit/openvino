@@ -78,9 +78,9 @@ ov::Output<ov::Node> get_sequence_length(const ov::Output<ov::Node>& input) {
     return std::make_shared<v0::Squeeze>(get_dimensions(std::make_shared<v3::ShapeOf>(input), {2}), zero);
 }
 
-// Build an additive band mask: query i attends key j iff -left <= j - (i + offset) <= right, a negative bound
-// leaving that side open. A scalar (or absent) offset yields (seq_q, seq_kv); a per-batch (B,) offset yields
-// (B, 1, seq_q, seq_kv).
+// Build an additive band mask: query i attends key j iff offset - left <= j - i <= offset + right, a negative
+// window size leaving that side open. A scalar (or absent) offset yields (seq_q, seq_kv); a per-batch (B,) offset
+// yields (B, 1, seq_q, seq_kv).
 ov::Output<ov::Node> build_window_mask(const ov::Output<ov::Node>& Q,
                                        const ov::Output<ov::Node>& K,
                                        const ov::Output<ov::Node>& offset,
@@ -94,29 +94,35 @@ ov::Output<ov::Node> build_window_mask(const ov::Output<ov::Node>& Q,
     auto col = std::make_shared<v4::Range>(zero, get_sequence_length(K), one, ov::element::i64);  // (seq_kv,)
     auto row = std::make_shared<v4::Range>(zero, get_sequence_length(Q), one, ov::element::i64);  // (seq_q,)
 
-    // rel[i, j] = col[j] - row[i] - offset  -> (seq_q, seq_kv) or (B, seq_q, seq_kv)
-    auto axis0 = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+    // diff[i, j] = col[j] - row[i]  -> (seq_q, seq_kv)
     auto axis1 = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
-    auto row_2d = std::make_shared<v0::Unsqueeze>(row, axis1);               // (seq_q, 1)
-    ov::Output<ov::Node> rel = std::make_shared<v1::Subtract>(col, row_2d);  // (seq_q, seq_kv)
+    auto row_2d = std::make_shared<v0::Unsqueeze>(row, axis1);
+    ov::Output<ov::Node> diff = std::make_shared<v1::Subtract>(col, row_2d);
 
+    // Bounds are offset + right and offset - left, kept as small (scalar or (B, 1, 1)) tensors.
+    ov::Output<ov::Node> base = offset;
     const bool per_batch = offset.get_node() && offset.get_partial_shape().rank() != ov::Rank(0);
     if (per_batch) {
         auto offset_shape = v0::Constant::create(ov::element::i64, ov::Shape{3}, {-1, 1, 1});
-        auto offset_3d = std::make_shared<v1::Reshape>(offset, offset_shape, false);  // (B, 1, 1)
-        rel = std::make_shared<v1::Subtract>(std::make_shared<v0::Unsqueeze>(rel, axis0), offset_3d);
-    } else if (offset.get_node()) {
-        rel = std::make_shared<v1::Subtract>(rel, offset);
+        base = std::make_shared<v1::Reshape>(offset, offset_shape, false);  // (B, 1, 1)
+        auto axis0 = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+        diff = std::make_shared<v0::Unsqueeze>(diff, axis0);  // (1, seq_q, seq_kv)
     }
+    auto make_bound = [&base](int64_t delta) -> ov::Output<ov::Node> {
+        auto delta_const = v0::Constant::create(ov::element::i64, ov::Shape{}, {delta});
+        if (!base.get_node())
+            return delta_const;
+        if (delta == 0)
+            return base;
+        return std::make_shared<v1::Add>(base, delta_const);
+    };
 
     ov::Output<ov::Node> allowed;
     if (right >= 0) {
-        auto upper = v0::Constant::create(ov::element::i64, ov::Shape{}, {right});
-        allowed = std::make_shared<v1::LessEqual>(rel, upper);
+        allowed = std::make_shared<v1::LessEqual>(diff, make_bound(right));
     }
     if (left >= 0) {
-        auto lower_bound = v0::Constant::create(ov::element::i64, ov::Shape{}, {-left});
-        auto lower = std::make_shared<v1::GreaterEqual>(rel, lower_bound);
+        auto lower = std::make_shared<v1::GreaterEqual>(diff, make_bound(-left));
         allowed = allowed.get_node() ? std::make_shared<v1::LogicalAnd>(allowed, lower)->output(0) : lower->output(0);
     }
     if (per_batch) {
@@ -126,18 +132,14 @@ ov::Output<ov::Node> build_window_mask(const ov::Output<ov::Node>& Q,
     return convert_boolean_mask(allowed, Q.get_element_type(), mask_filter_value);
 }
 
-// Build an additive causal mask with bottom-right alignment. For CausalKind::NONPAD the offset varies per batch and
-// the result has shape (B, 1, seq_q, seq_kv); otherwise the result is (seq_q, seq_kv) and broadcasts over batch and
-// heads.
+// Build an additive causal mask with bottom-right alignment. The result is (seq_q, seq_kv) and broadcasts over batch
+// and heads.
 ov::Output<ov::Node> build_causal_mask(const ov::Output<ov::Node>& Q,
                                        const ov::Output<ov::Node>& K,
                                        CausalKind kind,
-                                       float mask_filter_value,
-                                       const ov::Output<ov::Node>& nonpad) {
+                                       float mask_filter_value) {
     ov::Output<ov::Node> offset;
-    if (kind == CausalKind::NONPAD) {
-        offset = std::make_shared<v1::Subtract>(nonpad, get_sequence_length(Q));  // (B,)
-    } else if (kind == CausalKind::PAST) {
+    if (kind == CausalKind::PAST) {
         offset = std::make_shared<v1::Subtract>(get_sequence_length(K), get_sequence_length(Q));  // scalar
     }
     return build_window_mask(Q, K, offset, /*left=*/-1, /*right=*/0, mask_filter_value);
