@@ -184,66 +184,70 @@ if(ENABLE_ONEDNN_FOR_GPU)
             set(ONEDNN_ENABLE_LTO ${ENABLE_LTO})
         endif()
 
+        set(onednn_build_byproducts "${onednn_lib_path}")
         if(OV_TIDY_STAGED_ONEDNN_LIBRARY)
             if(NOT OV_TIDY_STAGED_ONEDNN_HEADERS OR NOT EXISTS "${onednn_lib_path}")
                 message(FATAL_ERROR "The staged oneDNN library is required for the SYCL clang-tidy link")
             endif()
-        else()
-            ExternalProject_Add(onednn_gpu_build${SUFFIX}
-                # Directory Options:
-                PREFIX "${ONEDNN_PREFIX_DIR}"
-                SOURCE_DIR "${ONEDNN_GPU_DIR}"
-                BINARY_DIR "${ONEDNN_BUILD_DIR}"
-                INSTALL_DIR "${ONEDNN_INSTALL_DIR}"
-                # Configure Step Options:
-                CMAKE_ARGS
-                    ${cmake_extra_args}
-                    "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=${ONEDNN_ENABLE_LTO}"
-                    "-DCMAKE_POLICY_DEFAULT_CMP0069=NEW"
-                    "-DDNNL_TARGET_ARCH=${ONEDNN_TARGET_ARCH}"
-                    "-DDNNL_CPU_RUNTIME=NONE"
-                    "-DDNNL_GPU_RUNTIME=${ONEDNN_GPU_RT}"
-                    "-DDNNL_GPU_VENDOR=${GPU_VENDOR}"
-                    "-DDNNL_LIBRARY_NAME=${onednn_lib_name}"
-                    "-DCMAKE_INSTALL_PREFIX=${ONEDNN_INSTALL_DIR}"
-                    "-DCMAKE_INSTALL_LIBDIR=lib"
-                    "-DDNNL_ENABLE_CONCURRENT_EXEC=ON"
-                    "-DDNNL_ENABLE_PRIMITIVE_CACHE=ON"
-                    "-DDNNL_ENABLE_WORKLOAD=INFERENCE"
-                    "-DDNNL_ENABLE_JIT_PROFILING=${BUILD_SHARED_LIBS}"
-                    "-DDNNL_ENABLE_ITT_TASKS=${BUILD_SHARED_LIBS}"
-                    "-DDNNL_BUILD_TESTS=OFF"
-                    "-DDNNL_BUILD_EXAMPLES=OFF"
-                    "-DDNNL_BLAS_VENDOR=NONE"
-                    "-DDNNL_LIBRARY_TYPE=STATIC"
-                    "-DDNNL_EXPERIMENTAL_PROFILING=ON"
-                    "-DONEDNN_BUILD_GRAPH=OFF"
-                    "-DDNNL_EXPERIMENTAL_GROUPED_MEMORY=ON"
-                    # Conan calls cmake with default value for CMP0091, so we have to bypass it to oneDNN build
-                    # because we bypass conan_toolchain.cmake via CMAKE_TOOLCHAIN_FILE
-                    "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW"
-                CMAKE_CACHE_ARGS
-                    # The arguments below requires list to be passed as argument
-                    # which doesn't work properly when passed to CMAKE_ARGS.
-                    # Thus we pass it via CMAKE_CACHE_ARGS
-                    ${onednn_gpu_cache_args}
-                # Build Step Options:
-                BUILD_BYPRODUCTS ${onednn_lib_path}
-                BUILD_ALWAYS ${ONEDNN_GPU_BUILD_ALWAYS}
-                # Target Options:
-                EXCLUDE_FROM_ALL ON
-            )
+            # The staged link reads the verified archive directly. A byproduct
+            # edge would schedule the external build even with staged headers.
+            unset(onednn_build_byproducts)
+        endif()
 
-            if(WIN32 AND NOT BUILD_SHARED_LIBS)
-                ExternalProject_Add_Step(onednn_gpu_build${SUFFIX} post-build
-                    COMMAND ${CMAKE_COMMAND}
-                        -D "BUILD_DIR=${ONEDNN_BUILD_DIR}/src"
-                        -D "OUTPUT_DIR=${OPENVINO_STATIC_PDB_OUTPUT_DIRECTORY}"
-                        -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_pdb.cmake"
-                    COMMENT "Copy oneDNN for GPU PDB files"
-                    DEPENDEES install  # Ensures this runs after install
-                )
-            endif()
+        ExternalProject_Add(onednn_gpu_build${SUFFIX}
+            # Directory Options:
+            PREFIX "${ONEDNN_PREFIX_DIR}"
+            SOURCE_DIR "${ONEDNN_GPU_DIR}"
+            BINARY_DIR "${ONEDNN_BUILD_DIR}"
+            INSTALL_DIR "${ONEDNN_INSTALL_DIR}"
+            # Configure Step Options:
+            CMAKE_ARGS
+                ${cmake_extra_args}
+                "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=${ONEDNN_ENABLE_LTO}"
+                "-DCMAKE_POLICY_DEFAULT_CMP0069=NEW"
+                "-DDNNL_TARGET_ARCH=${ONEDNN_TARGET_ARCH}"
+                "-DDNNL_CPU_RUNTIME=NONE"
+                "-DDNNL_GPU_RUNTIME=${ONEDNN_GPU_RT}"
+                "-DDNNL_GPU_VENDOR=${GPU_VENDOR}"
+                "-DDNNL_LIBRARY_NAME=${onednn_lib_name}"
+                "-DCMAKE_INSTALL_PREFIX=${ONEDNN_INSTALL_DIR}"
+                "-DCMAKE_INSTALL_LIBDIR=lib"
+                "-DDNNL_ENABLE_CONCURRENT_EXEC=ON"
+                "-DDNNL_ENABLE_PRIMITIVE_CACHE=ON"
+                "-DDNNL_ENABLE_WORKLOAD=INFERENCE"
+                "-DDNNL_ENABLE_JIT_PROFILING=${BUILD_SHARED_LIBS}"
+                "-DDNNL_ENABLE_ITT_TASKS=${BUILD_SHARED_LIBS}"
+                "-DDNNL_BUILD_TESTS=OFF"
+                "-DDNNL_BUILD_EXAMPLES=OFF"
+                "-DDNNL_BLAS_VENDOR=NONE"
+                "-DDNNL_LIBRARY_TYPE=STATIC"
+                "-DDNNL_EXPERIMENTAL_PROFILING=ON"
+                "-DONEDNN_BUILD_GRAPH=OFF"
+                "-DDNNL_EXPERIMENTAL_GROUPED_MEMORY=ON"
+                # Conan calls cmake with default value for CMP0091, so we have to bypass it to oneDNN build
+                # because we bypass conan_toolchain.cmake via CMAKE_TOOLCHAIN_FILE
+                "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW"
+            CMAKE_CACHE_ARGS
+                # The arguments below requires list to be passed as argument
+                # which doesn't work properly when passed to CMAKE_ARGS.
+                # Thus we pass it via CMAKE_CACHE_ARGS
+                ${onednn_gpu_cache_args}
+            # Build Step Options:
+            BUILD_BYPRODUCTS ${onednn_build_byproducts}
+            BUILD_ALWAYS ${ONEDNN_GPU_BUILD_ALWAYS}
+            # Target Options:
+            EXCLUDE_FROM_ALL ON
+        )
+
+        if(WIN32 AND NOT BUILD_SHARED_LIBS)
+            ExternalProject_Add_Step(onednn_gpu_build${SUFFIX} post-build
+                COMMAND ${CMAKE_COMMAND}
+                    -D "BUILD_DIR=${ONEDNN_BUILD_DIR}/src"
+                    -D "OUTPUT_DIR=${OPENVINO_STATIC_PDB_OUTPUT_DIRECTORY}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/copy_pdb.cmake"
+                COMMENT "Copy oneDNN for GPU PDB files"
+                DEPENDEES install  # Ensures this runs after install
+            )
         endif()
         set(LIB_INCLUDE_DIRS "${ONEDNN_INSTALL_DIR}/include"
                              "${ONEDNN_GPU_DIR}/src"
