@@ -233,18 +233,27 @@ shared tests and documentation according to the behavior exercised or described.
 
 | Changed paths or behavior | Reference |
 | --- | --- |
+| Installed or developer-package headers, exported symbols, interfaces implemented by plugins or extensions, public properties, serialized or cache formats, language-binding APIs, installed CMake package contracts | [Public API review skill](../ov-public-api-review/SKILL.md), plus [Bindings and public APIs](references/bindings.md) to check the language bindings |
 | `src/core/`, `src/inference/` | [Runtime and core](references/runtime.md) |
 | `src/common/transformations/`, `src/common/low_precision_transformations/`, `src/common/offline_transformations/`, `src/common/snippets/`, `src/core/src/pass/`, `src/core/src/pattern/`, `src/core/include/openvino/pass/`, transformation passes and tests under frontends or plugins, `src/bindings/python/tests/test_transformations/` | [Transformations](references/transformations.md), plus owning-component guidance |
 | `src/plugins/intel_gpu/`, `src/inference/include/openvino/runtime/intel_gpu/`, Intel GPU tests, kernels, selection, runtime, memory, layouts, caching, precision, or platform enablement | [Plugins](references/plugins.md); also apply [Bindings and public APIs](references/bindings.md) for public API or user-visible contract changes |
 | `src/plugins/`, including plugin-local tests | [Plugins](references/plugins.md) |
 | `src/tests/functional/` shared operator and inference behavior tests | [Runtime and core](references/runtime.md) and [Plugins](references/plugins.md), as exercised |
 | `src/frontends/`, `src/bindings/python/src/openvino/frontend/` (including PyTorch and JAX decoders), `src/bindings/python/src/pyopenvino/frontend/`, framework conversion tests in `tests/layer_tests/` and `tests/model_hub_tests/` | [Frontends](references/frontend.md); also apply [Bindings and public APIs](references/bindings.md) for Python API or language-boundary changes |
-| `src/bindings/`, public API changes under `src/core/include/` or `src/inference/include/` | [Bindings and public APIs](references/bindings.md) |
+| `src/bindings/` | [Bindings and public APIs](references/bindings.md) |
 | `.github/workflows/`, `.github/actions/`, `.github/scripts/`, `.github/dockerfiles/`, Smart CI and dependency configuration under `.github/`, dependency manifests and integration changes | [CI, build, and dependencies](references/ci.md) |
 | `cmake/`, `CMakeLists.txt`, `*.cmake`, and `*.cmake.in` at any depth, toolchain files | [CMake and build system](references/cmake.md), plus [CI, build, and dependencies](references/ci.md) for dependency changes |
+| Any `*.cpp`, `*.hpp`, `*.h`, `*.inl` file | [C++](references/cpp.md) after the component rows above; the component guide wins on conflict. Coding conventions: [C++ conventions](../../../docs/dev/coding_style.md#c-conventions) |
+| Any C++ change that matches a known LTO-only issue pattern (for example inserting temporary or moved `std::string` into `std::unordered_set` or `std::unordered_map`), and any new `-Wno-stringop-*` or other warning suppression for LTO builds | [LTO-only issues](../ov-lto-issues/SKILL.md) |
 
 This skill defines the common evidence and reporting contract. Component
 references add domain-specific checks and explicit requirements.
+
+Precedence: a component reference, component documentation, or a `.clang-tidy`
+applying to the changed file overrides the common guides (`references/cpp.md`
+and the generic checks here) where they conflict. Report component-guide
+findings first, then common-guide findings. A violation of `references/cpp.md`
+takes the severity of its consequence, not the at-least-medium floor below.
 
 Distinguish:
 

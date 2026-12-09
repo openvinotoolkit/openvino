@@ -24,6 +24,8 @@ Install OpenVINO™ Runtime via Homebrew
     
     For production deployments and product integration, we recommend using officially supported distribution channels (for example, official S3 archives or PyPI packages), which provide validated builds and defined guarantees.
 
+    Packages in this community channel may become available some time after the official OpenVINO release. If the latest OpenVINO version is not yet available, use an official distribution channel or the previous version.
+
 Installing OpenVINO Runtime
 ###########################
 
