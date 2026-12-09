@@ -161,32 +161,13 @@ ov::Shape getInitialDynamicTensorShape(const intel_npu::IODescriptor& descriptor
         return descriptor.shapeFromIRModel->get_shape();
     }
 
-    // No user tensor was provided for a dynamic, non-related output: allocate a small placeholder shape instead of
-    // the compiler-reported maximum. This avoids an eager host allocation sized at the maximum. It is safe only
-    // because predict_output_shapes() passes a null tensor for this exact case (no user tensor, no related
-    // descriptor): the VM runtime then predicts shapes against the compiler max bound taken directly from graph
-    // metadata, never against this placeholder tensor's declared shape. prepare_outputs() grows the tensor (via
-    // set_shape()) to the real predicted shape before every inference, so the placeholder shape is never used for
-    // execution either.
-    auto clamp_min_shape = [](const ov::PartialShape& shape) {
-        const auto minShape = shape.get_min_shape();
-        ov::Shape result;
-        result.reserve(minShape.size());
-        for (const auto& dim : minShape) {
-            result.push_back(dim == 0 ? 1 : dim);
-        }
-        return result;
-    };
-
-    if (descriptor.shapeFromIRModel.has_value() && descriptor.shapeFromIRModel->is_dynamic()) {
-        return clamp_min_shape(*descriptor.shapeFromIRModel);
-    }
-
-    if (descriptor.shapeFromCompiler.rank().is_static()) {
-        return clamp_min_shape(descriptor.shapeFromCompiler);
-    }
-
-    return descriptor.shapeFromCompiler.get_shape();
+    // No user tensor was provided for a dynamic tensor: declare the compiler-reported maximum shape rather than a
+    // minimum/clamped shape. The compiled graph's bytecode can assume a minimum spatial extent (e.g. a convolution
+    // kernel window or a loop trip count) that a clamped minimum shape does not guarantee, which can crash during
+    // shape prediction (buffer.subview) or actual inference (scf.for backtracking assertions). allocate_tensor()
+    // uses ZeroTensor::create_lazy() for the output case so this large declared shape does not force an eager host
+    // allocation.
+    return descriptor.shapeFromCompiler.get_max_shape();
 }
 
 }  // namespace
@@ -208,7 +189,16 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
         }
     }
 
-    auto tensor = std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput);
+    // Defer the host allocation for a plain dynamic output with no user tensor and no related descriptor: it is
+    // declared at the (possibly huge) compiler max shape purely to satisfy VM shape-prediction/execution
+    // correctness, but prepare_outputs() always resizes it to the real predicted shape (via set_shape()) before the
+    // buffer is ever read or written, so allocating the max shape up front would be wasted (and can OOM).
+    const bool deferAllocation =
+        !isInput && userTensor == nullptr && !descriptor.relatedDescriptorIndex.has_value();
+
+    auto tensor = deferAllocation
+                      ? ZeroTensor::create_lazy(_initStructs, descriptor.precision, allocatedTensorShape, isInput)
+                      : std::make_shared<ZeroTensor>(_initStructs, descriptor.precision, allocatedTensorShape, isInput);
 
     if (isInput) {
         if (get_user_input(index) == nullptr) {
@@ -282,16 +272,12 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
             if (userTensor != nullptr) {
                 // If userTensor is set, use userTensor to update memref handle in prediction
                 outputTensors[i] = userTensor._ptr;
-            } else if (_metadata.outputs.at(i).relatedDescriptorIndex.has_value()) {
-                // Plugin-owned, related-descriptor outputs (e.g. state tensors) are always allocated at the
-                // compiler max shape and may carry real data the VM needs for prediction, so use the tensor itself.
-                outputTensors[i] = _levelZeroOutputTensors.at(i);
             } else {
-                // Plugin-owned output with no related descriptor: the Level Zero tensor may be allocated below the
-                // compiler max shape (see getInitialDynamicTensorShape). A null entry lets the pipeline fall back to
-                // the graph metadata max shape for prediction, decoupling the declared prediction bound from this
-                // tensor's actual (possibly smaller) backing buffer.
-                outputTensors[i] = nullptr;
+                // If userTensor is not set, use levelZeroTensor. getInitialDynamicTensorShape() always declares the
+                // compiler max shape for this case (via allocate_tensor()'s normal or create_lazy() construction), so
+                // its get_shape() is a safe, consistent bound to predict against even when the backing memory
+                // allocation has been deferred.
+                outputTensors[i] = _levelZeroOutputTensors.at(i);
             }
         }
 

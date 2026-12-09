@@ -58,6 +58,37 @@ ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_struct
 }
 
 ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+                       const ov::element::Type element_type,
+                       const ov::Shape& shape,
+                       const bool is_input,
+                       LazyAllocationTag)
+    : _init_structs(init_structs),
+      _logger("ZeroTensor", Logger::global().level()),
+      _element_type{element_type},
+      _shape{shape},
+      _strides{},
+      _strides_once{},
+      _is_input(is_input) {
+    OPENVINO_ASSERT(_element_type.is_static());
+    const auto byte_size = ov::util::get_memory_size_safe(element_type, shape);
+    OPENVINO_ASSERT(byte_size, "Cannot allocate memory for type: ", element_type, " and shape: ", shape);
+    _logger.debug("ZeroTensor lazy allocate - shape=%s bytes=%zu is_input=%d (memory allocation deferred)",
+                  shape.to_string().c_str(),
+                  byte_size.value(),
+                  is_input);
+
+    _bytes_capacity = get_byte_size();
+    // _mem_ref/_ptr stay null and _can_be_reused stays false until set_shape() or allocate_data() runs.
+}
+
+std::shared_ptr<ZeroTensor> ZeroTensor::create_lazy(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
+                                                    const ov::element::Type element_type,
+                                                    const ov::Shape& shape,
+                                                    const bool is_input) {
+    return std::shared_ptr<ZeroTensor>(new ZeroTensor(init_structs, element_type, shape, is_input, LazyAllocationTag{}));
+}
+
+ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                        const ov::SoPtr<ov::ITensor>& user_tensor)
     : _init_structs(init_structs),
       _logger("ZeroTensor", Logger::global().level()),
