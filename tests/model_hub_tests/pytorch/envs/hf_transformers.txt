@@ -10,8 +10,10 @@ hf_transfer==0.1.9
 sentencepiece==0.2.1
 sacremoses==0.1.1
 soundfile==0.12.1
-pandas==2.2.3
-av==13.0.0
+pandas==2.2.3; python_version < "3.14"
+pandas==2.3.3; python_version >= "3.14"
+av==13.0.0; python_version < "3.14"
+av==16.0.1; python_version >= "3.14"
 
 # requirements for specific HF models
 # - hf-tiny-model-private/tiny-random-RoFormerForCausalLM
