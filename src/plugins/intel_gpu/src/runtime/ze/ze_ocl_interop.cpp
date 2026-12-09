@@ -208,7 +208,7 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
             return image;
         }
     }
-    OPENVINO_THROW("[GPU] No image handle belongs to the selected ZE device or one of its parent devices");
+    OPENVINO_THROW("[GPU] No image handle belongs to the selected ZE device");
 }
 
 std::vector<ze_image_handle_t> ze_ocl_interop::get_ze_images(cl_mem ocl_mem) {
