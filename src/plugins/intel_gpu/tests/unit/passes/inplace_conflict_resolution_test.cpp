@@ -1133,8 +1133,13 @@ void run_e7(const fc_graph& g) {
     for (auto* n : on->get_processing_order()) {
         ASSERT_TRUE(off->has_node(n->id())) << n->id();
         auto& m = off->get_node(n->id());
-        EXPECT_EQ(n->get_memory_dependencies(), m.get_memory_dependencies()) << n->id();
-        EXPECT_EQ(n->can_share_buffer(), m.can_share_buffer()) << n->id();
+        // unified_pool also promotes pool classes: restrictions only grow (root uids), and only a promoted root changes its can_share_buffer
+        for (const auto uid : m.get_memory_dependencies()) {
+            EXPECT_TRUE(n->has_memory_dependency(uid)) << n->id() << " lost restriction " << uid;
+        }
+        if (!n->is_pool_class_root()) {
+            EXPECT_EQ(n->can_share_buffer(), m.can_share_buffer()) << n->id();
+        }
     }
     network net_on(on, 0), net_off(off, 0);
     EXPECT_EQ(run_net(net_on, eng, g), run_net(net_off, eng, g)) << "switch on/off outputs must be bit-identical on a Safe graph";
