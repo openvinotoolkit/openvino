@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <sstream>
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/file_utils.hpp"
@@ -15,11 +18,14 @@
 #include "common_test_utils/subgraph_builders/read_concat_split_assign.hpp"
 #include "common_test_utils/subgraph_builders/single_concat_with_constant.hpp"
 #include "common_test_utils/subgraph_builders/ti_with_lstm_cell.hpp"
+#include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "common_test_utils/test_common.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
-#include "openvino/op/convolution.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
@@ -30,7 +36,6 @@
 #include "ov_ops/type_relaxed.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
 #include "shared_test_classes/subgraph/weights_decompression_params.hpp"
-#include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #ifndef _WIN32
 #    include <unistd.h>
 #endif
@@ -40,6 +45,77 @@
 #endif
 
 namespace {
+
+#if GTEST_HAS_DEATH_TEST
+void check_copied_gpu_ports() {
+    const auto* device = ov::test::utils::DEVICE_GPU;
+    const ov::Shape shape{1, 4};
+    auto parameter = ov::as_type_ptr<ov::op::v0::Parameter>(ov::op::v0::Parameter(ov::element::f32, shape).clone_with_new_inputs({}));
+    parameter->output(0).set_names({"input_tensor"});
+    auto relu = std::make_shared<ov::op::v0::Relu>(parameter);
+    relu->output(0).set_names({"output_tensor"});
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{parameter});
+    const auto cache = std::filesystem::path(ov::test::utils::generateTestFilePrefix() + "_port_lifetime");
+    std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+    const ov::AnyMap config{ov::cache_dir(cache.string()), ov::hint::inference_precision(ov::element::f32)};
+    {
+        ov::Core core;
+        auto compiled = core.compile_model(model, device, config);
+        ASSERT_FALSE(compiled.get_property(ov::loaded_from_cache));
+        compiled.export_model(blob);
+    }
+
+    // The copied input is the only remaining handle to the imported parameter.
+    {
+        const auto port = [&] {
+            ov::Core core;
+            blob.seekg(0);
+            auto imported = core.import_model(blob, device);
+            return imported.input();
+        }();
+        EXPECT_EQ(port.get_partial_shape(), ov::PartialShape(shape));
+        EXPECT_EQ(port.get_element_type(), ov::element::f32);
+        EXPECT_EQ(port.get_names().count("input_tensor"), 1);
+    }
+
+    // Exercise the public cache lookup and inference, then keep only the output.
+    {
+        const auto port = [&] {
+            ov::Core core;
+            auto compiled = core.compile_model(model, device, config);
+            EXPECT_TRUE(compiled.get_property(ov::loaded_from_cache));
+            auto request = compiled.create_infer_request();
+            ov::Tensor input(ov::element::f32, shape);
+            const std::vector<float> values{-2.f, -1.f, 1.f, 2.f};
+            std::copy(values.begin(), values.end(), input.data<float>());
+            request.set_input_tensor(input);
+            request.infer();
+            const auto output = request.get_output_tensor();
+            const auto* data = output.data<const float>();
+            EXPECT_EQ(std::vector<float>(data, data + output.get_size()), (std::vector<float>{0.f, 0.f, 1.f, 2.f}));
+            return compiled.output();
+        }();
+        EXPECT_EQ(port.get_partial_shape(), ov::PartialShape(shape));
+        EXPECT_EQ(port.get_element_type(), ov::element::f32);
+        EXPECT_EQ(port.get_names().count("output_tensor"), 1);
+    }
+
+    std::filesystem::remove_all(cache);
+}
+
+TEST(smoke_ImportedGpuPortDeathTest, CopiedPortsSurviveCompiledModelAndCore) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    // Re-execute once so an unrelated Core in the test process cannot pin the plugin.
+    ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+    EXPECT_EXIT(
+        {
+            check_copied_gpu_ports();
+            std::exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS),
+        "");
+}
+#endif
 
 enum class Import_API {
     IMPORT_EXPORT,
