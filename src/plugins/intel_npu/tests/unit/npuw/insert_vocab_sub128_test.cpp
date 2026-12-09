@@ -27,9 +27,8 @@ namespace {
 
 using namespace ov;
 
-// More rows than the tiny-constant threshold of partitioning, so the zero point becomes a closure.
-constexpr size_t kVocab = 32;
-constexpr size_t kHidden = 4;
+constexpr size_t kVocab = 4;
+constexpr size_t kHidden = 2;
 
 // A u8 asymmetric [V, H] vocabulary with a per-row zero point and scale.
 npuw::Vocab make_vocab(uint8_t weight_value = 200) {
@@ -189,79 +188,6 @@ TEST(InsertVocabSub128ReportTest, ReportsNothingForAShiftedVocabulary) {
 
     EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(make_vocab(), true)));
     EXPECT_TRUE(shifted.empty());
-}
-
-// A zero point that is not per vocabulary row is not checked by the scale guard, so it is not shifted.
-TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithBroadcastZeroPoint) {
-    for (const auto& zerop_shape : {Shape{1, 1}, Shape{1, kHidden}}) {
-        auto vocab = make_vocab();
-        vocab.zerop =
-            op::v0::Constant::create(element::u8, zerop_shape, std::vector<uint8_t>(shape_size(zerop_shape), 128));
-        std::vector<npuw::Vocab> shifted;
-
-        EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false))) << zerop_shape;
-        EXPECT_TRUE(shifted.empty()) << zerop_shape;
-    }
-}
-
-TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithScalarZeroPoint) {
-    auto vocab = make_vocab();
-    vocab.zerop = op::v0::Constant::create(element::u8, Shape{}, {128});
-    std::vector<npuw::Vocab> shifted;
-
-    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));
-    EXPECT_TRUE(shifted.empty());
-}
-
-// Partitioning keeps tiny constants in the function body, so ConvertDQVocab would get no i8 closure
-// for a vocabulary with a few rows, even if the weight itself is not tiny. It is not shifted.
-TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithTinyZeroPoint) {
-    constexpr size_t rows = 8;
-    const npuw::Vocab vocab{
-        op::v0::Constant::create(element::u8, Shape{rows, kHidden}, std::vector<uint8_t>(rows * kHidden, 200)),
-        op::v0::Constant::create(element::u8, Shape{rows, 1}, std::vector<uint8_t>(rows, 128)),
-        op::v0::Constant::create(element::f16, Shape{rows, 1}, std::vector<float>(rows, 0.5f))};
-    std::vector<npuw::Vocab> shifted;
-
-    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));
-    EXPECT_TRUE(shifted.empty());
-}
-
-// DetectVocabSharing compares only a [V, 1] zero point, so a dense one is not shifted.
-TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithDenseZeroPoint) {
-    auto vocab = make_vocab();
-    vocab.zerop =
-        op::v0::Constant::create(element::u8, Shape{kVocab, kHidden}, std::vector<uint8_t>(kVocab * kHidden, 128));
-    std::vector<npuw::Vocab> shifted;
-
-    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(make_lm_head_model(vocab, false)));
-    EXPECT_TRUE(shifted.empty());
-}
-
-// ConvertDQVocab lowers only f16 and f32 Converts, so a vocabulary converted to another type is not shifted.
-TEST(InsertVocabSub128ReportTest, KeepsVocabularyWithIntegerConverts) {
-    const auto vocab = make_vocab();
-    const auto weight = std::make_shared<op::v0::Convert>(vocab.weight, element::i32);
-    const auto zerop = std::make_shared<op::v0::Convert>(vocab.zerop, element::i32);
-    const auto subtract = std::make_shared<op::v1::Subtract>(weight, zerop);
-    const auto scale = op::v0::Constant::create(element::i32, Shape{kVocab, 1}, std::vector<int32_t>(kVocab, 2));
-    const auto scaled = std::make_shared<op::v1::Multiply>(subtract, scale);
-    const auto output = std::make_shared<op::v0::Convert>(scaled, element::f32);
-    const auto hidden = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, kHidden});
-    const auto matmul = std::make_shared<op::v0::MatMul>(hidden, output, false, true);
-    const auto model = std::make_shared<Model>(OutputVector{matmul}, ParameterVector{hidden});
-    std::vector<npuw::Vocab> shifted;
-
-    EXPECT_FALSE(npuw::InsertVocabSub128(shifted).run_on_model(model));
-    EXPECT_TRUE(shifted.empty());
-}
-
-TEST(InsertVocabSub128ReportTest, KeepsEmbeddingWithBroadcastZeroPoint) {
-    auto vocab = make_vocab();
-    vocab.zerop = op::v0::Constant::create(element::u8, Shape{1, 1}, {128});
-
-    EXPECT_FALSE(
-        npuw::InsertEmbeddingSub128(std::vector<npuw::Vocab>{vocab}).run_on_model(make_embedding_model(vocab, false)));
 }
 
 // The sequence of LLMCompiledModel: the LM head model is shifted first, then the embedding of the other

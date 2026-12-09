@@ -403,7 +403,7 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
 // The LM head reading its vocabulary as inputs computes the rows with an f16-subnormal scale as zero when the
 // compiler dynamic quantization is off (e.g. Mistral-7B v0.2, gpt-oss-20b).
 bool lm_head_has_f16_subnormal_scale(const std::shared_ptr<ov::Model>& lm_head_model) {
-    const auto vocabs = ov::npuw::find_asym_lm_head_vocabs(lm_head_model);
+    const auto vocabs = ov::npuw::find_lm_head_vocabs(lm_head_model);
     if (std::any_of(vocabs.begin(), vocabs.end(), ov::npuw::has_f16_subnormal_scale)) {
         LOG_INFO("LM head weights-as-inputs is off: the LM head has f16-subnormal scales.");
         return true;

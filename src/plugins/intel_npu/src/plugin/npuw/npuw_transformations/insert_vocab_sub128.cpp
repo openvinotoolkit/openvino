@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "../logging.hpp"
-#include "../partitioning/traits.hpp"
 #include "cut_lm_head.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -85,43 +84,18 @@ void insert_sub128_shifts(const std::shared_ptr<ov::op::v1::Subtract>& subtract)
 
 // Dequantization of a u8 asymmetric vocabulary, shared by the LM head and the embedding matchers:
 //   (Convert(W) - Convert(Z)) * S [-> Convert]
-// W is a 2D u8 table, Z is a u8 zero point per vocabulary row ([V, 1], as DetectVocabSharing
-// compares), S is per row ([V, 1]). The Converts produce f16 or f32, the only types ConvertDQVocab
-// lowers. A vocabulary that is already shifted does not match: the shifts sit between the Converts
-// and the Subtract.
-//
-// A scalar or broadcast zero point is not shifted. Partitioning keeps tiny constants in
-// the function body instead of making them closures, so ConvertDQVocab would not see an i8 vocabulary.
+// W is a 2D u8 table, Z is u8, S is per row ([V, 1]). A vocabulary that is already shifted does not
+// match: the shifts sit between the Converts and the Subtract.
 struct AsymVocabDQ {
     AsymVocabDQ() {
-        using ov::npuw::partitioning::traits::is_tiny_shape;
-        const auto u8_table = [](const ov::Output<ov::Node>& output) {
-            return output.get_element_type() == ov::element::u8 && output.get_shape().size() == 2 &&
-                   !is_tiny_shape(output.get_shape());
-        };
-        const auto per_row_shape = [](const ov::Output<ov::Node>& output) {
-            const auto& shape = output.get_shape();
-            return shape.size() == 2 && shape[1] == 1 && !is_tiny_shape(shape);
-        };
-        const auto lowered_type = [](const ov::Output<ov::Node>& output) {
-            return output.get_element_type() == ov::element::f16 || output.get_element_type() == ov::element::f32;
-        };
-        weight = opp::wrap_type<ov::op::v0::Constant>(u8_table);
-        zerop = opp::wrap_type<ov::op::v0::Constant>([=](const ov::Output<ov::Node>& output) {
-            return output.get_element_type() == ov::element::u8 && per_row_shape(output);
-        });
-        scale = opp::wrap_type<ov::op::v0::Constant>(per_row_shape);
-        const auto weight_convert = opp::wrap_type<ov::op::v0::Convert>({weight}, lowered_type);
-        const auto zerop_convert = opp::wrap_type<ov::op::v0::Convert>({zerop}, lowered_type);
+        weight = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8) && opp::rank_equals(2));
+        zerop = opp::wrap_type<ov::op::v0::Constant>(opp::type_matches(ov::element::u8));
+        scale = opp::wrap_type<ov::op::v0::Constant>(opp::shape_matches("?, 1"));
+        const auto weight_convert = opp::wrap_type<ov::op::v0::Convert>({weight});
+        const auto zerop_convert = opp::wrap_type<ov::op::v0::Convert>({zerop});
         subtract = opp::wrap_type<ov::op::v1::Subtract>({weight_convert, zerop_convert});
         const auto scaled = opp::wrap_type<ov::op::v1::Multiply>({subtract, scale});
         output = opp::optional<ov::op::v0::Convert>({scaled});
-    }
-
-    // The zero point has one row per vocabulary row. This needs two matched values, so it can't be a
-    // predicate of a single pattern node.
-    bool per_row(const opp::PatternValueMap& values) const {
-        return values.at(zerop).get_shape()[0] == values.at(weight).get_shape()[0];
     }
 
     Vocab vocab(const opp::PatternValueMap& values) const {
@@ -142,23 +116,6 @@ struct AsymVocabDQ {
     std::shared_ptr<ov::Node> output;
 };
 
-// The u8 asymmetric LM head: the vocabulary MatMul in the [V, H] layout that forms an LM-head result.
-// Only this layout can share storage with the embedding table, so DetectVocabSharing never opens the
-// gate for another layout.
-struct AsymLMHead {
-    AsymLMHead() {
-        const auto matmul = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), dq.output},
-                                                               {{"transpose_a", false}, {"transpose_b", true}});
-        const ov::npuw::patterns::LMHeadTerminal terminal(matmul);
-        result = opp::wrap_type<ov::op::v0::Result>({terminal.output}, [](const ov::Output<ov::Node>& output) {
-            return output.get_node_shared_ptr()->get_rt_info().count("manually_added_output") == 0;
-        });
-    }
-
-    AsymVocabDQ dq;
-    std::shared_ptr<ov::Node> result;
-};
-
 // diagnostics warnings on OPENVINO_MATCHER_PASS_RTTI() definition: visibility hidden
 #ifdef __GNUC__
 #    pragma GCC diagnostic push
@@ -172,40 +129,29 @@ public:
     explicit InsertVocabSub128Matcher(std::vector<Vocab>* shifted) {
         MATCHER_SCOPE(InsertVocabSub128);
 
-        const AsymLMHead head;
+        const AsymVocabDQ dq;
+        // Only the [V, H] layout can share storage with the embedding table, so DetectVocabSharing
+        // never opens the gate for another layout.
+        const auto matmul = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), dq.output},
+                                                               {{"transpose_a", false}, {"transpose_b", true}});
+
+        // Only vocabulary MatMuls that form an LM-head result are eligible for Sub128 insertion.
+        const ov::npuw::patterns::LMHeadTerminal terminal(matmul);
+        const auto result =
+            opp::wrap_type<ov::op::v0::Result>({terminal.output}, [](const ov::Output<ov::Node>& output) {
+                return output.get_node_shared_ptr()->get_rt_info().count("manually_added_output") == 0;
+            });
+
         auto callback = [=](opp::Matcher& matcher) {
             const auto& values = matcher.get_pattern_value_map();
-            if (!head.dq.per_row(values)) {
-                return false;
-            }
-            head.dq.shift(values);
+            dq.shift(values);
             if (shifted) {
-                shifted->push_back(head.dq.vocab(values));
+                shifted->push_back(dq.vocab(values));
             }
             return true;
         };
 
-        register_matcher(std::make_shared<opp::Matcher>(head.result, matcher_name), std::move(callback));
-    }
-};
-
-class FindAsymLMHeadMatcher final : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("ov::npuw::FindAsymLMHeadMatcher");
-
-    explicit FindAsymLMHeadMatcher(std::vector<Vocab>& found) {
-        MATCHER_SCOPE(FindAsymLMHead);
-
-        const AsymLMHead head;
-        auto callback = [=, &found](opp::Matcher& matcher) {
-            const auto& values = matcher.get_pattern_value_map();
-            if (head.dq.per_row(values)) {
-                found.push_back(head.dq.vocab(values));
-            }
-            return false;
-        };
-
-        register_matcher(std::make_shared<opp::Matcher>(head.result, matcher_name), std::move(callback));
+        register_matcher(std::make_shared<opp::Matcher>(result, matcher_name), std::move(callback));
     }
 };
 
@@ -221,9 +167,6 @@ public:
 
         auto callback = [=](opp::Matcher& matcher) {
             const auto& values = matcher.get_pattern_value_map();
-            if (!dq.per_row(values)) {
-                return false;
-            }
             // Only the Gather over the vocabulary of the LM head: other u8 tables (for example, per-layer
             // embeddings) are not shared with it.
             const auto vocab = dq.vocab(values);
@@ -258,14 +201,6 @@ ov::npuw::InsertVocabSub128::InsertVocabSub128(std::vector<Vocab>& shifted) {
 
 ov::npuw::InsertEmbeddingSub128::InsertEmbeddingSub128(const std::vector<Vocab>& lm_head_vocabs) {
     add_matcher<InsertEmbeddingSub128Matcher>(lm_head_vocabs);
-}
-
-std::vector<ov::npuw::Vocab> ov::npuw::find_asym_lm_head_vocabs(const std::shared_ptr<ov::Model>& model) {
-    std::vector<Vocab> found;
-    ov::pass::GraphRewrite rewrite;
-    rewrite.add_matcher<FindAsymLMHeadMatcher>(found);
-    rewrite.run_on_model(model);
-    return found;
 }
 
 namespace {
@@ -357,6 +292,15 @@ void log_vocab_names(const char* label, const Vocab& vocab) {
 
 }  // namespace
 
+std::vector<ov::npuw::Vocab> ov::npuw::find_lm_head_vocabs(const std::shared_ptr<ov::Model>& model) {
+    std::vector<Vocab> vocabs;
+    std::size_t matched = 0;
+    ov::pass::GraphRewrite rewrite;
+    rewrite.add_matcher<CollectVocabCandidates>(vocabs, matched, true);
+    rewrite.run_on_model(model);
+    return vocabs;
+}
+
 bool ov::npuw::has_f16_subnormal_scale(const Vocab& vocab) {
     if (!vocab.scale) {
         return false;
@@ -387,7 +331,8 @@ bool ov::npuw::DetectVocabSharing::run_on_model(const std::shared_ptr<ov::Model>
     // that does not share the embedding vocabulary would be marked too, so detection stops here.
     if (lm_head_count > 1) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but the model has "
-                 << lm_head_count << " LM-head outputs. Only one LM head is supported. Vocabulary sharing is skipped.");
+                 << lm_head_count
+                 << " LM-head outputs. Only one LM head is supported. Sub128 graph transformations are skipped.");
         return false;
     }
 
@@ -403,18 +348,18 @@ bool ov::npuw::DetectVocabSharing::run_on_model(const std::shared_ptr<ov::Model>
 
     if (embedding_vocabs.empty() && lm_head_vocabs.empty()) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but no embedding Gather or LM-head MatMul "
-                 "vocabulary was detected. Vocabulary sharing is skipped.");
+                 "vocabulary was detected. Sub128 graph transformations are skipped.");
     } else if (embedding_vocabs.empty()) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but no embedding Gather vocabulary was detected. "
-                 "Vocabulary sharing is skipped.");
+                 "Sub128 graph transformations are skipped.");
         log_vocab_names("LM-head candidate:", lm_head_vocabs.front());
     } else if (lm_head_vocabs.empty()) {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but no LM-head MatMul vocabulary was detected. "
-                 "Vocabulary sharing is skipped.");
+                 "Sub128 graph transformations are skipped.");
         log_vocab_names("Embedding candidate:", embedding_vocabs.front());
     } else {
         LOG_WARN("NPUW_LLM_VOCAB_ASYM_SHARED is enabled, but embedding and LM-head vocabularies are "
-                 "not backed by the same storage. Vocabulary sharing is skipped.");
+                 "not backed by the same storage. Sub128 graph transformations are skipped.");
         log_vocab_names("Embedding candidate:", embedding_vocabs.front());
         log_vocab_names("LM-head candidate:", lm_head_vocabs.front());
     }

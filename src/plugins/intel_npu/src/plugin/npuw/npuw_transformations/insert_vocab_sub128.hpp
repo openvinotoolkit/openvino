@@ -31,8 +31,8 @@ public:
     explicit InsertVocabSub128(std::vector<Vocab>& shifted);
 };
 
-// The vocabularies that InsertVocabSub128 would shift, without shifting them.
-std::vector<Vocab> find_asym_lm_head_vocabs(const std::shared_ptr<ov::Model>& model);
+// Vocabularies of the LM head outputs in the [V, H] layout (MatMul with transpose_b), of any precision.
+std::vector<Vocab> find_lm_head_vocabs(const std::shared_ptr<ov::Model>& model);
 
 // True if a scale of the vocabulary is f16-subnormal (non-zero and below 2^-14). The LM head that reads its
 // vocabulary as inputs computes such rows as zero when the compiler dynamic quantization is off.
