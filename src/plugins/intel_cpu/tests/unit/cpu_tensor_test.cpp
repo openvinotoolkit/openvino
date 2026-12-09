@@ -340,6 +340,16 @@ TEST_F(CPUTensorTest, throwsForNonUnitInnermostStrideOfSubByteType) {
     OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("dense innermost"));
 }
 
+TEST_F(CPUTensorTest, throwsForNonByteAlignedOuterStrideOfSubByteType) {
+    // 9 u4 elements per row would be a 4.5 byte row stride
+    Shape shape{2, 8};
+    auto strides = ov::Strides({9, 1});
+
+    auto memptr = create_memory(create_memdesc(ov::element::u4, shape, strides));
+    std::shared_ptr<ov::ITensor> t = std::make_shared<ov::intel_cpu::Tensor>(memptr);
+    OV_EXPECT_THROW(t->get_strides(), ov::Exception, testing::HasSubstr("not byte-aligned"));
+}
+
 TEST_F(CPUTensorTest, reportsCorrectByteStridesForDenseMultiDimSubByteTensor) {
     Shape shape{1, 3, 4, 8};
     auto strides = ov::Strides({96, 32, 8, 1});

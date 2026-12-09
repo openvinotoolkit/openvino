@@ -108,6 +108,14 @@ void Tensor::update_strides() const {
                         m_element_type,
                         " and shape ",
                         ov_shape);
+        // outer strides must span whole bytes (the product wraps mod 2^N, which keeps it exact mod 8)
+        for (size_t i = 0; i + 1 < strides.size(); ++i) {
+            OPENVINO_ASSERT(strides[i] * m_element_type.bitwidth() % CHAR_BIT == 0,
+                            "Sub-byte tensor outer element stride ",
+                            strides[i],
+                            " is not byte-aligned for type ",
+                            m_element_type);
+        }
         if (strides.back() != 0) {
             OPENVINO_ASSERT(strides.back() == 1,
                             "Sub-byte tensor must have a dense innermost dimension, got element stride ",
