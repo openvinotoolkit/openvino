@@ -4,7 +4,6 @@
 
 #include "kernel_generator.hpp"
 
-#include <algorithm>
 #include <cctype>
 
 #include "common_utils/kernel_generator_base.hpp"
@@ -19,18 +18,6 @@ namespace ov::intel_gpu::ocl {
 
 bool supports_sub_groups(const cldnn::program_node& node) {
     return node.get_program().get_engine().get_device_info().supports_sub_groups();
-}
-
-bool supports_sub_group_size(const cldnn::device_info& info, size_t sub_group_size) {
-    if (!info.supports_sub_groups() || !info.supports_intel_required_subgroup_size) {
-        return false;
-    }
-    const auto& simd_sizes = info.supported_simd_sizes;
-    return std::find(simd_sizes.begin(), simd_sizes.end(), sub_group_size) != simd_sizes.end();
-}
-
-bool supports_sub_group_size(const cldnn::program_node& node, size_t sub_group_size) {
-    return supports_sub_group_size(node.get_program().get_engine().get_device_info(), sub_group_size);
 }
 
 JitConstants KernelGenerator::make_tensors_jit_constants(const RuntimeParams& params) {

@@ -23,8 +23,7 @@ struct PA_KV_reorder : public ImplementationManager {
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        // The kernel is compiled with SUBGROUP_SIZE 16 (subgroup_size in pa_kv_reorder.cpp).
-        if (!supports_sub_group_size(node, 16)) {
+        if (!supports_sub_groups(node)) {
             return false;
         }
         if (node.has_fused_primitives()) {

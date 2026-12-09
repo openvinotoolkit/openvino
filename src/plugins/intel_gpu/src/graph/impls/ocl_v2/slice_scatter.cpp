@@ -77,15 +77,15 @@ struct ParamConfig {
     ov::element::Type step_data_type = ov::element::i64;
     ov::element::Type axes_data_type = ov::element::i64;
     size_t input_rank = 4;
-    // Whether the device can run the opt kernel, which is compiled with a required sub-group size of SIMD_SIZE. The ref
-    // kernel uses no sub-groups, so it serves devices without them (NVIDIA) as it serves a step other than 1.
+    // Whether the device can run the opt kernel, which uses sub-group built-ins. The ref kernel uses no sub-groups, so it
+    // serves devices without them (NVIDIA) as it serves a step other than 1.
     bool opt_kernel_supported = false;
 };
 
 ParamConfig getParamConfig(const program_node& node, const RuntimeParams& params) {
     ParamConfig config;
     config.input_rank = params.get_input_layout(kData).get_partial_shape().size();
-    config.opt_kernel_supported = supports_sub_group_size(node, SIMD_SIZE);
+    config.opt_kernel_supported = supports_sub_groups(node);
     const auto& deps = node.get_dependencies();
     const auto& strm = node.get_program().get_stream();
 
