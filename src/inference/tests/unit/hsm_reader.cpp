@@ -323,6 +323,7 @@ TEST(HsmReaderTest, common_sections_absent_when_manifest_is_empty) {
     EXPECT_FALSE(reader->section(hsm::model_id_tag).has_value());
     EXPECT_FALSE(reader->section(hsm::model_tag).has_value());
     EXPECT_FALSE(reader->section(hsm::runtime_requirements_tag).has_value());
+    EXPECT_FALSE(reader->section(hsm::weights_tag).has_value());
 }
 
 TEST(HsmReaderTest, runtime_requirements_section_reads_opaque_payload) {
@@ -778,7 +779,9 @@ TEST(HsmReaderTest, tag_reserved_lookup_finds_nothing_when_id_or_reserved_bytes_
     EXPECT_TRUE(reader->decode_all(hsm::any_device_id, wanted, decoder).empty());
 
     // Same tag id, different reserved bytes only.
-    blob = make_container({{make_inline_entry(hsm::any_device_id, hsm::model_id_tag, {}, std::array<uint8_t, 4>{0xAA, 0xAA, 0xAA, 0xAA}), {}}});
+    blob = make_container(
+        {{make_inline_entry(hsm::any_device_id, hsm::model_id_tag, {}, std::array<uint8_t, 4>{0xAA, 0xAA, 0xAA, 0xAA}),
+          {}}});
     reader = hsm::Reader::open(blob.data(), blob.size());
     ASSERT_TRUE(reader.has_value());
     EXPECT_FALSE(reader->section(hsm::any_device_id, wanted).has_value());
