@@ -5,11 +5,12 @@
 //
 // Common base of the NVIDIA compatibility prelude, the nvidia/compat_*.cl files that kernels_cache.cpp prepends to
 // every batch built for the NVIDIA SYCL backend, ahead of the batch headers. This file holds the extension pragmas
-// the later files share; code and macros used by a single feature belong in that feature's file.
+// the later files share and the notes on the work-item built-ins, which every kernel uses; code and macros used by a
+// single feature belong in that feature's file.
 //
 // The prelude is emitted in the order of nvidia_prelude_names:
 //     nvidia/compat_common.cl   this file
-//     nvidia/compat_half.cl     cl_khr_fp16 macro, half limits, math, conversions, as_*, vload/vstore, relational
+//     nvidia/compat_half.cl     cl_khr_fp16 macro and the half built-ins the compiler lacks
 //     nvidia/compat_wg.cl       work-group collectives
 // Each file relies only on the ones before it, and lists them instead of #including them: primitive_db_gen.py strips
 // #include from batch headers, and its dependency sort fails on include graphs that reach a header along two paths.

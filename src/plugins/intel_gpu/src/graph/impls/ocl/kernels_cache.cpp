@@ -315,8 +315,8 @@ std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
     // The NVIDIA compatibility prelude, split by feature. Emitted in this order: each header relies only
     // on the ones listed before it (see the "Depends on" notes at the top of each file).
     static const char* const nvidia_prelude_names[] = {
-        "compat_common",  // shared extension pragmas, linear ids
-        "compat_half",    // cl_khr_fp16 macro, half limits, math, conversions, reinterprets, relational
+        "compat_common",  // shared extension pragmas, notes on the work-item built-ins
+        "compat_half",    // cl_khr_fp16 macro and the half built-ins the compiler lacks
         "compat_wg",      // work-group collectives
     };
     std::vector<std::string> prelude;
