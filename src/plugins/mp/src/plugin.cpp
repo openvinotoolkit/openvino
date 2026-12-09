@@ -20,9 +20,6 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/paged_causal_conv1d.hpp"
-#include "openvino/op/paged_gated_delta_net.hpp"
-#include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/icore.hpp"
@@ -85,31 +82,6 @@ void check_parallelism(const MPConfig& config) {
                     " ",
                     parallelism,
                     " is not supported yet; supported: TENSOR");
-}
-
-void reject_linear_attention(const ov::Model& model) {
-    constexpr const char* unsupported = "[MP] does not support models with linear-attention state yet.";
-    for (const auto& op : model.get_ops()) {
-        const bool linear_attention = ov::is_type_any_of<ov::op::internal::PagedGatedDeltaNet,
-                                                         ov::op::internal::PagedCausalConv1D,
-                                                         ov::op::internal::PagedSelectiveSSM>(op);
-        OPENVINO_ASSERT(!linear_attention,
-                        unsupported,
-                        " Found ",
-                        op->get_type_name(),
-                        " '",
-                        op->get_friendly_name(),
-                        "'.");
-    }
-    for (const auto& input : model.inputs()) {
-        for (const auto& name : input.get_names()) {
-            OPENVINO_ASSERT(name.find("_state_table.") == std::string::npos,
-                            unsupported,
-                            " Found the state input '",
-                            name,
-                            "'.");
-        }
-    }
 }
 
 /// Diagnostic (MP_TP_SHARD_ONLY=1): strip every collective from a shard so it can
@@ -501,7 +473,6 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
     auto device_names = cfg.resolve_device_names();
     check_parallelism(cfg);
-    reject_linear_attention(*model);
     const bool shard_only = cfg.shard_only();
     if (!shard_only) {
         check_collective_support(device_names, cfg);
@@ -567,7 +538,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                                            std::move(device_names),
                                            std::move(device_keys),
                                            std::move(report->sharded_variables),
-                                           report->kv_replicas,
+                                           shard_only ? 1u : report->kv_replicas,
                                            /*loaded_from_cache=*/false,
                                            cfg);
 }

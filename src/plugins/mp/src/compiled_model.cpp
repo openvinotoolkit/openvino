@@ -197,9 +197,9 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
 
     if (name == ov::plugin_managed_cache.name()) {
-        // Absent on models that do not use a paged-attention cache: a caller
+        // Absent on models that do not use a plugin-managed cache: a caller
         // finding nothing here has to keep allocating the cache itself.
-        OPENVINO_ASSERT(m_cache_controller, "[MP] This model has no paged-attention cache to hand over");
+        OPENVINO_ASSERT(m_cache_controller, "[MP] This model has no plugin-managed cache to hand over");
         return ov::PluginManagedCache(m_cache_controller);
     }
 

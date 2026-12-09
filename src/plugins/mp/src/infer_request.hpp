@@ -32,12 +32,12 @@ public:
 
     void infer() override;
 
-    /// Outputs go to rank 0's request; the paged-attention cache ports are bound by the plugin
+    /// Outputs go to rank 0's request; plugin-managed cache ports are bound by the plugin
     /// (ov::plugin_managed_cache) and refused here.
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override;
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
 
-    /// The caller is not expected to supply the paged-attention cache: that
+    /// The caller is not expected to supply plugin-managed caches: that
     /// memory belongs to the plugin, which binds it per rank. Every other
     /// input still has to carry a tensor before an inference starts; rank 0 checks the outputs.
     void check_tensors() const override;
@@ -73,7 +73,7 @@ private:
     mutable std::mutex m_state_mutex;
     mutable std::vector<ov::SoPtr<ov::IVariableState>> m_fanout_states;
 
-    /// Per user input: whether it names a paged-attention cache port.
+    /// Per user input: whether it names a plugin-managed cache port.
     /// Those are filled from the cache controller, not from the caller's tensors.
     std::vector<uint8_t> m_cache_input;
 

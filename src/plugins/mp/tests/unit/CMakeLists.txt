@@ -9,9 +9,11 @@ ov_add_test_target(
     SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/analyzer_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/annotations_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/cache_controller_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/verifier_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../src/cache_controller.cpp
     INCLUDES
         ${CMAKE_CURRENT_SOURCE_DIR}/../common
         ${CMAKE_CURRENT_SOURCE_DIR}/../../include

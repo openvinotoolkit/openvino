@@ -30,6 +30,8 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/plugin_managed_cache.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
+#include <cstdlib>
+#include "openvino/util/container_util.hpp"
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
@@ -482,6 +484,408 @@ TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
 
     EXPECT_THROW(cache.zero_blocks(kv_group, {blocks}), ov::Exception);
 }
+
+#ifdef ENABLE_MP_DEBUG_CAPS
+
+/// Synthetic hybrid model combining:
+/// - Layer 0: full attention (PagedAttentionExtension, key_cache.0 / value_cache.0) + tiled 3-GEMM MoE (gated shared expert)
+/// - Layer 1: replicated linear attention (PagedCausalConv1D conv_state_table.1 + PagedGatedDeltaNet gated_delta_state_table.1)
+std::shared_ptr<ov::Model> make_hybrid_pa_la_moe_model(const BlockConfig& pa_cfg) {
+    ov::ParameterVector params;
+    auto named_param = [&](const std::string& name, ov::element::Type et, const ov::PartialShape& shape) {
+        auto p = std::make_shared<ov::op::v0::Parameter>(et, shape);
+        p->set_friendly_name(name);
+        p->output(0).set_names({name});
+        params.push_back(p);
+        return p;
+    };
+
+    const auto H = static_cast<int64_t>(pa_cfg.hidden);
+    const size_t q_features = pa_cfg.num_heads * pa_cfg.head_dim;
+
+    auto data = named_param("input", ov::element::f32, ov::PartialShape{ov::Dimension::dynamic(), 1, H});
+
+    // Layer 0: PagedAttentionExtension (same head-layout pattern as make_paged_attention_block)
+    const auto [q, k, v] = make_qkv(data, pa_cfg);
+    auto reshape_2d = [&](const ov::Output<ov::Node>& x, size_t features) {
+        return std::make_shared<ov::op::v1::Reshape>(
+            x,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, static_cast<int64_t>(features)}),
+            false);
+    };
+    auto q_heads = transpose_heads(reshape_to_heads(q, pa_cfg.num_heads, pa_cfg.head_dim, pa_cfg.infer_heads));
+    auto k_heads = transpose_heads(reshape_to_heads(k, pa_cfg.num_kv_heads, pa_cfg.head_dim, pa_cfg.infer_heads));
+    auto v_heads = transpose_heads(reshape_to_heads(v, pa_cfg.num_kv_heads, pa_cfg.head_dim, pa_cfg.infer_heads));
+    auto flatten = [](const ov::Output<ov::Node>& heads) {
+        auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, -1});
+        return std::make_shared<ov::op::v1::Reshape>(transpose_heads(heads), shape, /*special_zero=*/true);
+    };
+    auto q_2d = flatten(q_heads);
+    auto k_2d = flatten(k_heads);
+    auto v_2d = flatten(v_heads);
+
+    auto key_cache = named_param("key_cache.0", ov::element::dynamic, ov::PartialShape::dynamic(4));
+    auto value_cache = named_param("value_cache.0", ov::element::dynamic, ov::PartialShape::dynamic(4));
+    auto past_lens = named_param("past_lens", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto subsequence_begins = named_param("subsequence_begins", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto block_indices = named_param("block_indices", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto block_indices_begins =
+        named_param("block_indices_begins", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto max_context_len = named_param("max_context_len", ov::element::i32, ov::PartialShape{});
+
+    auto scalar_i32 = [](int32_t value) {
+        return ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, std::vector<int32_t>{value});
+    };
+    auto empty_i32 = []() {
+        return ov::op::v0::Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+    };
+    auto empty_f32 = []() {
+        return ov::op::v0::Constant::create(ov::element::f32, ov::Shape{0}, std::vector<float>{});
+    };
+
+    const ov::OutputVector pa_args{
+        q_2d,
+        k_2d,
+        v_2d,
+        key_cache,
+        value_cache,
+        past_lens,
+        subsequence_begins,
+        block_indices,
+        block_indices_begins,
+        ov::op::v0::Constant::create(ov::element::f32,
+                                     ov::Shape{},
+                                     std::vector<float>{1.0f / std::sqrt(static_cast<float>(pa_cfg.head_dim))}),
+        scalar_i32(0),
+        empty_f32(),
+        max_context_len,
+        empty_i32(),
+        empty_i32(),
+        empty_i32(),
+        empty_f32(),
+        empty_f32(),
+        scalar_i32(0),
+        scalar_i32(0),
+        empty_f32(),
+        scalar_i32(0),
+        empty_i32(),
+        empty_i32(),
+        empty_i32(),
+        empty_i32(),
+        ov::op::v0::Constant::create(ov::element::u8, ov::Shape{0}, std::vector<uint8_t>{}),
+        empty_i32(),
+    };
+    auto pa = std::make_shared<ov::op::PagedAttentionExtension>(pa_args);
+    pa->set_friendly_name("paged_attention.0");
+    pa->get_rt_info()["num_k_heads"] = pa_cfg.num_kv_heads;
+    pa->get_rt_info()["num_v_heads"] = pa_cfg.num_kv_heads;
+    pa->get_rt_info()["k_head_size"] = pa_cfg.head_dim;
+    pa->get_rt_info()["v_head_size"] = pa_cfg.head_dim;
+
+    auto key_shape = std::make_shared<ov::op::v3::ShapeOf>(k_heads, ov::element::i64);
+    auto head_dim = std::make_shared<ov::op::v0::Unsqueeze>(
+        std::make_shared<ov::op::v8::Gather>(
+            key_shape,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1}),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0})),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0}));
+    auto restored = std::make_shared<ov::op::v1::Reshape>(
+        pa->output(0),
+        std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}),
+                             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}),
+                             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}),
+                             head_dim},
+            0),
+        /*special_zero=*/true);
+    auto pa_3d = std::make_shared<ov::op::v1::Reshape>(
+        transpose_heads(restored),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 1, static_cast<int64_t>(q_features)}),
+        /*special_zero=*/true);
+    auto out_proj = make_projection(pa_3d, q_features, pa_cfg.hidden, pa_cfg, false, 4);
+    auto after_attn_3d = std::make_shared<ov::op::v1::Add>(data, out_proj);
+    auto after_attn = reshape_2d(after_attn_3d, pa_cfg.hidden);
+
+    // Layer 0 MoE: Tiled 3-GEMM MoE with gated shared expert (2D [-1, H]).
+    MoEConfig moe_cfg;
+    moe_cfg.hidden = pa_cfg.hidden;
+    moe_cfg.num_experts = 4;
+    moe_cfg.top_k = 2;
+    moe_cfg.moe_intermediate = 64;
+    moe_cfg.shared_expert = true;
+    moe_cfg.shared_expert_gated = true;
+    moe_cfg.weights_precision = ov::element::f32;
+    moe_cfg.activation_precision = ov::element::f32;
+    moe_cfg.group_size = -1;
+    auto moe_out = make_tiled_3gemm_moe_subgraph(after_attn, moe_cfg, "layer0_");
+    auto after_moe = std::make_shared<ov::op::v1::Add>(after_attn, moe_out);
+
+    // Layer 1: Replicated linear attention (PagedCausalConv1D + PagedGatedDeltaNet).
+    const size_t la_heads = 4;
+    const size_t la_k_dim = 16;
+    const size_t la_v_dim = 16;
+    const size_t qkv_dim = la_heads * (2 * la_k_dim + la_v_dim);
+    const size_t z_dim = la_heads * la_v_dim;
+
+    auto make_lin = [&](const ov::Output<ov::Node>& in, size_t in_dim, size_t out_dim, int32_t seed, const std::string& name) {
+        auto w = make_moe_weight({out_dim, in_dim}, -1, ov::element::f32, ov::element::f32, true, seed);
+        auto mm = std::make_shared<ov::op::v0::MatMul>(in, w, false, true);
+        mm->set_friendly_name(name);
+        return mm;
+    };
+
+    auto la_block_indices = named_param("la.block_indices", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto la_block_begins =
+        named_param("la.block_indices_begins", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto la_past_lens = named_param("la.past_lens", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    auto la_cache_interval = named_param("la.cache_interval", ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+
+    auto in_proj_qkv = make_lin(after_moe, pa_cfg.hidden, qkv_dim, 401, "la_in_proj_qkv");
+    auto in_proj_a = make_lin(after_moe, pa_cfg.hidden, la_heads, 402, "la_in_proj_a");
+    auto in_proj_b = make_lin(after_moe, pa_cfg.hidden, la_heads, 403, "la_in_proj_b");
+    auto in_proj_z = make_lin(after_moe, pa_cfg.hidden, z_dim, 404, "la_in_proj_z");
+
+    auto conv_state = named_param("conv_state_table.1",
+                                  ov::element::dynamic,
+                                  ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(qkv_dim), 4});
+    auto conv_w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{qkv_dim, 1, 4}, std::vector<float>(qkv_dim * 4, 0.05f));
+    auto conv_b = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{qkv_dim}, std::vector<float>(qkv_dim, 0.0f));
+    auto conv = std::make_shared<ov::op::internal::PagedCausalConv1D>(
+        ov::OutputVector{in_proj_qkv, conv_state, conv_w, conv_b, subsequence_begins, la_block_indices, la_block_begins, la_past_lens, la_cache_interval});
+    auto conv_act = std::make_shared<ov::op::v4::Swish>(conv);
+
+    auto qkv_split = std::make_shared<ov::op::v1::VariadicSplit>(
+        conv_act,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1}),
+        ov::op::v0::Constant::create(ov::element::i64,
+                                     ov::Shape{3},
+                                     std::vector<int64_t>{static_cast<int64_t>(la_heads * la_k_dim),
+                                                          static_cast<int64_t>(la_heads * la_k_dim),
+                                                          static_cast<int64_t>(la_heads * la_v_dim)}));
+    auto reshape_la_3d = [&](const ov::Output<ov::Node>& t, size_t d) {
+        return std::make_shared<ov::op::v1::Reshape>(
+            t,
+            ov::op::v0::Constant::create(ov::element::i64,
+                                         ov::Shape{3},
+                                         std::vector<int64_t>{-1, static_cast<int64_t>(la_heads), static_cast<int64_t>(d)}),
+            false);
+    };
+    auto q_la = reshape_la_3d(qkv_split->output(0), la_k_dim);
+    auto k_la = reshape_la_3d(qkv_split->output(1), la_k_dim);
+    auto v_la = reshape_la_3d(qkv_split->output(2), la_v_dim);
+
+    auto dt_bias = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{la_heads}, std::vector<float>(la_heads, 0.1f));
+    auto a_scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{la_heads}, std::vector<float>(la_heads, -0.5f));
+    auto gate_la = std::make_shared<ov::op::v1::Multiply>(
+        std::make_shared<ov::op::v4::SoftPlus>(std::make_shared<ov::op::v1::Add>(in_proj_a, dt_bias)),
+        a_scale);
+    auto beta_la = std::make_shared<ov::op::v0::Sigmoid>(in_proj_b);
+
+    auto gdn_state = named_param("gated_delta_state_table.1",
+                                 ov::element::dynamic,
+                                 ov::PartialShape{ov::Dimension::dynamic(),
+                                                  static_cast<int64_t>(la_heads),
+                                                  static_cast<int64_t>(la_v_dim),
+                                                  static_cast<int64_t>(la_k_dim)});
+    auto gdn = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(
+        ov::OutputVector{q_la, k_la, v_la, gdn_state, gate_la, beta_la, subsequence_begins, la_block_indices, la_block_begins, la_past_lens, la_cache_interval});
+    auto gdn_flat = reshape_2d(gdn->output(0), z_dim);
+    auto z_gated = std::make_shared<ov::op::v1::Multiply>(gdn_flat, std::make_shared<ov::op::v4::Swish>(in_proj_z));
+    auto la_out = make_lin(z_gated, z_dim, pa_cfg.hidden, 405, "la_out_proj");
+    auto out = std::make_shared<ov::op::v1::Add>(after_moe, la_out);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, params, "HybridPALaMoESmoke");
+}
+
+// Single-GPU smoke test (OV_MP_TP_SHARD_ONLY=1) exercising the full MP Hybrid Cache lifecycle
+// (KEY_VALUE + LINEAR_ATTENTION_STATE) on a synthetic PA + PagedCausalConv1D + PagedGatedDeltaNet + MoE model.
+class ScopedShardOnlyEnv {
+public:
+    ScopedShardOnlyEnv() {
+        if (const char* prev = std::getenv(kName)) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+#ifdef _WIN32
+        _putenv_s(kName, "1");
+#else
+        setenv(kName, "1", 1);
+#endif
+    }
+    ~ScopedShardOnlyEnv() {
+#ifdef _WIN32
+        _putenv_s(kName, m_had_prev ? m_prev.c_str() : "");
+#else
+        if (m_had_prev) {
+            setenv(kName, m_prev.c_str(), 1);
+        } else {
+            unsetenv(kName);
+        }
+#endif
+    }
+
+private:
+    static constexpr const char* kName = "OV_MP_TP_SHARD_ONLY";
+    bool m_had_prev = false;
+    std::string m_prev;
+};
+
+TEST(MPHybridCacheShardOnlyTest, HybridCacheLifecycleAndPrefillDecodeSmoke) {
+    if (rank_devices().empty())
+        GTEST_SKIP() << "need at least 1 " << rank_device_type() << " device";
+
+    ScopedShardOnlyEnv shard_only_env;
+
+    const std::string dev = rank_device(0);
+    const std::string mp_dev = "MP:" + dev + "," + dev;
+
+    BlockConfig pa_cfg;
+    pa_cfg.hidden = 64;
+    pa_cfg.num_heads = 4;
+    pa_cfg.num_kv_heads = 2;
+    pa_cfg.head_dim = 16;
+
+    auto model = make_hybrid_pa_la_moe_model(pa_cfg);
+
+    ov::Core core;
+    auto compiled = core.compile_model(
+        model,
+        mp_dev,
+        ov::AnyMap{
+            tensor_parallel(),
+            ov::device::properties(rank_device_type(),
+                                   ov::hint::inference_precision(ov::element::f16),
+                                   ov::hint::kv_cache_precision(ov::element::f16)),
+        });
+
+    ASSERT_TRUE(ov::util::contains(compiled.get_property(ov::supported_properties), ov::plugin_managed_cache.name()));
+    auto cache = compiled.get_property(ov::plugin_managed_cache);
+    ASSERT_TRUE(static_cast<bool>(cache));
+
+    const auto groups = cache.get_groups();
+    ASSERT_EQ(groups.size(), 2u);
+    EXPECT_EQ(groups[0].kind, ov::CacheKind::KEY_VALUE);
+    EXPECT_GT(groups[0].block_size, 0u);
+    EXPECT_GT(groups[0].block_size_in_bytes, 0u);
+    EXPECT_EQ(groups[0].tensors.size(), 2u);
+
+    EXPECT_EQ(groups[1].kind, ov::CacheKind::LINEAR_ATTENTION_STATE);
+    EXPECT_EQ(groups[1].block_size, 1u);
+    EXPECT_GT(groups[1].block_size_in_bytes, 0u);
+    EXPECT_EQ(groups[1].tensors.size(), 2u);
+
+    EXPECT_GT(cache.get_available_memory(), 0u);
+
+    auto request = compiled.create_infer_request();
+
+    // set_tensor / get_tensor rejected on both KV and LA state ports.
+    for (const auto& group : groups) {
+        for (const auto& t : group.tensors) {
+            ov::Tensor host(t.element_type, t.shape.get_min_shape());
+            EXPECT_THROW(request.set_tensor(t.name, host), ov::Exception) << t.name;
+            EXPECT_THROW(request.get_tensor(t.name), ov::Exception) << t.name;
+        }
+    }
+
+    auto set_i32 = [&](const std::string& name, const std::vector<int32_t>& values) {
+        ov::Tensor t(ov::element::i32, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int32_t>());
+        request.set_tensor(name, t);
+    };
+    auto set_scalar_i32 = [&](const std::string& name, int32_t value) {
+        ov::Tensor t(ov::element::i32, ov::Shape{});
+        *t.data<int32_t>() = value;
+        request.set_tensor(name, t);
+    };
+
+    const size_t kv_block_size = groups[0].block_size;
+    constexpr int32_t prefill_tokens = 8;
+    const size_t kv_blocks = (static_cast<size_t>(prefill_tokens) + kv_block_size) / kv_block_size + 1;
+
+    auto setup_prefill = [&]() {
+        request.set_tensor("input", make_paged_block_input(pa_cfg, static_cast<size_t>(prefill_tokens), 1));
+        set_i32("past_lens", {0});
+        set_i32("subsequence_begins", {0, prefill_tokens});
+        set_i32("block_indices", {0, 1});
+        set_i32("block_indices_begins", {0, 2});
+        set_scalar_i32("max_context_len", prefill_tokens);
+        set_i32("la.block_indices", {0, 0});
+        set_i32("la.block_indices_begins", {0, 2});
+        set_i32("la.past_lens", {0});
+        set_i32("la.cache_interval", {0});
+    };
+
+    auto setup_decode = [&]() {
+        request.set_tensor("input", make_paged_block_input(pa_cfg, 1, 2));
+        set_i32("past_lens", {prefill_tokens});
+        set_i32("subsequence_begins", {0, 1});
+        set_i32("block_indices", {0, 1});
+        set_i32("block_indices_begins", {0, 2});
+        set_scalar_i32("max_context_len", prefill_tokens + 1);
+        set_i32("la.block_indices", {0, 0});
+        set_i32("la.block_indices_begins", {0, 2});
+        set_i32("la.past_lens", {prefill_tokens});
+        set_i32("la.cache_interval", {0});
+    };
+
+    auto expect_finite_output = [&](size_t expected_tokens) {
+        const auto out = request.get_output_tensor(0);
+        ov::Tensor host(out.get_element_type(), out.get_shape());
+        out.copy_to(host);
+        ASSERT_EQ(host.get_shape(), (ov::Shape{expected_tokens, pa_cfg.hidden}));
+        for (size_t i = 0; i < host.get_size(); ++i) {
+            ASSERT_TRUE(std::isfinite(host.data<float>()[i])) << "non-finite output at " << i;
+        }
+    };
+
+    // infer() must fail when 0/2 or 1/2 groups are allocated.
+    setup_prefill();
+    EXPECT_THROW(request.infer(), ov::Exception);
+
+    cache.allocate(0, kv_blocks, true);
+    EXPECT_THROW(request.infer(), ov::Exception);
+    cache.deallocate(0);
+
+    cache.allocate(1, 2, true);
+    EXPECT_THROW(request.infer(), ov::Exception);
+
+    // Allocate group 0 as well -> both groups allocated -> prefill + decode succeed cleanly!
+    cache.allocate(0, kv_blocks, true);
+    EXPECT_EQ(cache.get_num_allocated_blocks(0), kv_blocks);
+    EXPECT_EQ(cache.get_num_allocated_blocks(1), 2u);
+
+    setup_prefill();
+    EXPECT_NO_THROW(request.infer());
+    expect_finite_output(static_cast<size_t>(prefill_tokens));
+
+    // Exercise copy_blocks & zero_blocks on both groups before decode.
+    EXPECT_NO_THROW(cache.copy_blocks(0, {{0, {1}}}));
+    EXPECT_NO_THROW(cache.copy_blocks(1, {{0, {1}}}));
+    EXPECT_NO_THROW(cache.zero_blocks(1, {1}));
+
+    setup_decode();
+    EXPECT_NO_THROW(request.infer());
+    expect_finite_output(1);
+
+    // deallocate() + re-allocate() lifecycle.
+    cache.deallocate(0);
+    cache.deallocate(1);
+    EXPECT_EQ(cache.get_num_allocated_blocks(0), 0u);
+    EXPECT_EQ(cache.get_num_allocated_blocks(1), 0u);
+    setup_prefill();
+    EXPECT_THROW(request.infer(), ov::Exception);
+
+    cache.allocate(0, kv_blocks + 1, true);
+    cache.allocate(1, 3, true);
+    setup_prefill();
+    EXPECT_NO_THROW(request.infer());
+    expect_finite_output(static_cast<size_t>(prefill_tokens));
+    setup_decode();
+    EXPECT_NO_THROW(request.infer());
+    expect_finite_output(1);
+}
+
+#endif  // ENABLE_MP_DEBUG_CAPS
 
 }  // namespace
 }  // namespace ov::mp::tp::tests

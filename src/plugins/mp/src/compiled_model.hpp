@@ -82,7 +82,7 @@ public:
         return m_state_replicas;
     }
 
-    /// The paged-attention cache this model owns, or null when the model does
+    /// The plugin-managed cache this model owns, or null when the model does
     /// not use one. Shared by every infer request of this model: one cache,
     /// one scheduler driving it.
     const CacheControllerPtr& get_cache_controller() const {

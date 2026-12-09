@@ -84,7 +84,9 @@ TEST(MPDeviceNameTest, RejectsSeveralStreams) {
                     HasSubstr("one stream per device"));
 }
 
-TEST(MPDeviceNameTest, RejectsLinearAttentionState) {
+// Linear-attention models are no longer rejected up front by MP; they proceed to
+// device/collective validation and TP analysis (where TPShardingVerifier enforces Replicated inputs).
+TEST(MPDeviceNameTest, DoesNotRejectLinearAttentionStateUpFront) {
     ov::Core core;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
     auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
@@ -93,7 +95,7 @@ TEST(MPDeviceNameTest, RejectsLinearAttentionState) {
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{sum}, ov::ParameterVector{x, state});
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + "," + named(1), tensor_parallel()),
                     ov::Exception,
-                    HasSubstr("[MP] does not support models with linear-attention state yet."));
+                    ::testing::Not(HasSubstr("linear-attention state yet")));
 }
 
 // The kind of parallelism has no default: what the model is split into depends on it.

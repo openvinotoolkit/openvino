@@ -302,7 +302,7 @@ void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::
         return;
     }
     OPENVINO_ASSERT(!is_cache_port(port), "[MP] '", port.get_any_name(),
-                    "' is a paged-attention cache input managed by the plugin: allocate it through "
+                    "' is a plugin-managed cache input: allocate it through "
                     "ov::plugin_managed_cache instead of setting a tensor");
     ov::ISyncInferRequest::set_tensor(port, tensor);
 }
@@ -316,8 +316,8 @@ ov::SoPtr<ov::ITensor> InferRequest::get_tensor(const ov::Output<const ov::Node>
         return tensor;
     }
     OPENVINO_ASSERT(!is_cache_port(port), "[MP] '", port.get_any_name(),
-                    "' is a paged-attention cache input managed by the plugin; it is split across the ranks "
-                    "and has no tensor of its own");
+                    "' is a plugin-managed cache input; its storage is owned per rank by the plugin "
+                    "and has no single tensor of its own");
     return ov::ISyncInferRequest::get_tensor(port);
 }
 
