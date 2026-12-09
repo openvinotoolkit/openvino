@@ -1133,7 +1133,7 @@ const layout* runtime_scale_layout(const kernel_impl_params& params);  // with t
 bool per_channel_kv_supported(const kernel_impl_params& params);       // with supported() below
 
 // The same kernel serves plain SDPA PREFILL (q > 1) at the hpg_plain_head_ok() heads, causal (either alignment) only
-// without a mask, and without a runtime scalar mask, a runtime scale, a sink, a sliding window or a compressed KV
+// without a tensor mask, and without a runtime scalar mask, a runtime scale, a sink, a sliding window or a compressed KV
 // cache but the per-channel one (HPG_PC), when Q, K, V and the output are rank-4 tensors (f16; K / V of that cache i8,
 // or 4-bit in i8 / u8 bytes) whose head dimension is innermost and unpadded (every row starts at a multiple of the head
 // size), or V transposed (value order {..,3,2}, transposed_v_reader_ok(): read by value rows, whose start the kernel
@@ -1151,10 +1151,11 @@ bool hpg_plain_prefill_ok(const kernel_impl_params& params, size_t k_head_size, 
         return false;
     }
     const auto desc = params.typed_desc<scaled_dot_product_attention>();
-    // Causal with a mask is not taken: the kernel's mask row is the query's key position, which the lower-right
-    // alignment shifts. Nor a sliding window: the plain window with that shift is not covered by the xe_hpg tests.
+    // Causal with a tensor mask is not taken: the kernel's mask row is the query's key position, which the lower-right
+    // alignment shifts. A const scalar mask under is_causal (the placeholder before an explicit scale) is dropped by
+    // add_mask_jit(). Nor a sliding window: the plain window with that shift is not covered by the xe_hpg tests.
     // A compressed K / V only per channel (HPG_PC, per_channel_kv_supported()): i8 or 4-bit, transposed V included.
-    const bool causal_with_mask = desc->is_causal && (desc->attn_mask_val.has_value() || sdpa_has_runtime_attn_mask_input(params));
+    const bool causal_with_mask = desc->is_causal && sdpa_has_runtime_attn_mask_input(params);
     const bool pc = desc->is_kv_compressed && SDPABase::has_per_channel_compressed_kv(params) && per_channel_kv_supported(params);
     if (causal_with_mask || (desc->attn_mask_val.has_value() && !std::isfinite(*desc->attn_mask_val)) || has_scalar_runtime_attn_mask_input(params) ||
         runtime_scale_layout(params) != nullptr || desc->has_sink_input || (desc->is_kv_compressed && !pc) || desc->sliding_window != 0) {

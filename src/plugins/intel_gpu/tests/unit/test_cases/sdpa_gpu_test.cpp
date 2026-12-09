@@ -512,6 +512,8 @@ struct sdpa_causal_mask_check {
     // Q in [-q_range, q_range]: a wider range sharpens the softmax, so a score wrongly left at 0 or a dropped key
     // shows up element-wise.
     float q_range = 1.0f;
+    // On xe_hpg, the is_causal side must run the PREFILL kernel (HPG_PA_PREFILL, hpg_plain_prefill_ok()).
+    bool hpg_prefill = false;
 };
 
 // Test that an explicit causal attention mask produces the same result as is_causal=true.
@@ -634,7 +636,16 @@ static void run_sdpa_causal_mask(int batch,
             net->set_input_data("zero_mask", zero_mask_mem);
             net->set_input_data("scale", scale_mem);
         }
-        return net->execute().at("result").get_memory();
+        auto out = net->execute().at("result").get_memory();
+        if (check.hpg_prefill && engine.get_device_info().arch == gpu_arch::xe_hpg && tests::expected_dpas_backend(engine) == tests::dpas_backend::ocl) {
+            const auto& node = net->get_primitive("sdpa")->get_node();
+            bool hpg = false;
+            for (const auto& s : node.type()->create_impl(node)->get_kernels_source()) {
+                hpg = hpg || (s != nullptr && s->get_str().find("HPG_PA_PREFILL 1") != std::string::npos);
+            }
+            EXPECT_TRUE(hpg) << "xe_hpg: the is_causal side does not run the PREFILL kernel";
+        }
+        return out;
     };
 
     auto ref_mem = make_ref_output();
@@ -701,7 +712,9 @@ TEST(sdpa_gpu_causal_mask, decode_40q_40kv_512seq) {
 }
 
 TEST(sdpa_gpu_causal_mask, prefill_scale_40q_8kv_512q_1024kv) {
-    run_sdpa_causal_mask(1, 40, 8, 512, 1024, 128, true, {}, 0.0625f);
+    sdpa_causal_mask_check check;
+    check.hpg_prefill = true;
+    run_sdpa_causal_mask(1, 40, 8, 512, 1024, 128, true, check, 0.0625f);
 }
 
 TEST(sdpa_gpu_causal_mask, decode_scale_40q_8kv_1024kv) {
