@@ -37,6 +37,8 @@ size_t weight_bytes(const std::shared_ptr<ov::Node>& matmul) {
     return bytes;
 }
 
+}  // namespace
+
 // In graph order, so the same model is numbered the same every time.
 void number_collectives(const ov::Model& model) {
     uint64_t next = 0;
@@ -52,8 +54,6 @@ void number_collectives(const ov::Model& model) {
         it->second = role;
     }
 }
-
-}  // namespace
 
 TPLayerAnalyzer::TPLayerAnalyzer(const TPAnalyzerConfig& config, TPAnalysisReportPtr report)
     : m_config(config),

@@ -579,4 +579,138 @@ TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
     enable_soft_names_comparison();
 }
 
+
+TEST(TPRankPassesTest, InsertsAllReduceOnAddNodePreservingNamesAndRtInfo) {
+    auto a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto add = std::make_shared<ov::op::v1::Add>(a, b);
+    add->set_friendly_name("moe_add");
+    add->output(0).set_names({"moe_output_tensor"});
+    add->get_rt_info()["custom_marker"] = std::string("keep_me");
+    ProjectionRole role(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "TPTiled3GemmMoEBlock");
+    role.collective_id = 3;
+    set_role(add, role);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{a, b});
+
+    EXPECT_TRUE(TPInsertCollectives(1, 2).run_on_model(model));
+    // Idempotent on a second run.
+    EXPECT_FALSE(TPInsertCollectives(1, 2).run_on_model(model));
+
+    EXPECT_EQ(count_ops_of_type(model, all_reduce), 1u);
+    auto ar = ov::as_type_ptr<ov::op::internal::TPAllReduce>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(ar, nullptr);
+    EXPECT_EQ(ar->get_friendly_name(), "tp_allreduce/moe_add");
+    EXPECT_EQ(ar->get_collective_id(), 3u);
+    EXPECT_EQ(ar->get_group_rank(), 1u);
+    EXPECT_EQ(ar->get_group_size(), 2u);
+    EXPECT_EQ(ar->output(0).get_names(), std::unordered_set<std::string>({"moe_output_tensor"}));
+    EXPECT_TRUE(add->output(0).get_names().empty());
+    EXPECT_EQ(get_role(*ar), nullptr);
+    ASSERT_NE(ar->get_rt_info().find("custom_marker"), ar->get_rt_info().end());
+    EXPECT_EQ(ar->get_rt_info().at("custom_marker").as<std::string>(), "keep_me");
+
+    strip_annotations(*model);
+    EXPECT_EQ(get_role(*add), nullptr);
+}
+
+TEST(TPRankPassesTest, InsertsAllReduceOnReduceSumNodePreservingNamesAndRtInfo) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 1, 4});
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto rsum = std::make_shared<ov::op::v1::ReduceSum>(x, axes, false);
+    rsum->set_friendly_name("moe_reduce_sum");
+    rsum->output(0).set_names({"routed_output_tensor"});
+    rsum->get_rt_info()["custom_marker"] = std::string("keep_reduce");
+    ProjectionRole role(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "TPTiled3GemmMoEBlock");
+    role.collective_id = 4;
+    set_role(rsum, role);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{rsum}, ov::ParameterVector{x});
+
+    EXPECT_TRUE(TPInsertCollectives(0, 4).run_on_model(model));
+    EXPECT_FALSE(TPInsertCollectives(0, 4).run_on_model(model));
+
+    EXPECT_EQ(count_ops_of_type(model, all_reduce), 1u);
+    auto ar = ov::as_type_ptr<ov::op::internal::TPAllReduce>(model->get_result()->get_input_node_shared_ptr(0));
+    ASSERT_NE(ar, nullptr);
+    EXPECT_EQ(ar->get_friendly_name(), "tp_allreduce/moe_reduce_sum");
+    EXPECT_EQ(ar->get_collective_id(), 4u);
+    EXPECT_EQ(ar->get_group_rank(), 0u);
+    EXPECT_EQ(ar->get_group_size(), 4u);
+    EXPECT_EQ(ar->output(0).get_names(), std::unordered_set<std::string>({"routed_output_tensor"}));
+    EXPECT_TRUE(rsum->output(0).get_names().empty());
+    EXPECT_EQ(get_role(*ar), nullptr);
+    ASSERT_NE(ar->get_rt_info().find("custom_marker"), ar->get_rt_info().end());
+    EXPECT_EQ(ar->get_rt_info().at("custom_marker").as<std::string>(), "keep_reduce");
+
+    strip_annotations(*model);
+    EXPECT_EQ(get_role(*rsum), nullptr);
+}
+
+TEST(TPRankPassesTest, NumbersAndInsertsCollectivesDeterministicallyOnMixedAnchorNodes) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{4, 4}, sequence(16));
+
+    // Anchor 0: MatMul with ALL_REDUCE
+    auto o_proj = std::make_shared<ov::op::v0::MatMul>(x, w, false, true);
+    o_proj->set_friendly_name("o_proj");
+    o_proj->output(0).set_names({"attn_out"});
+    set_role(o_proj, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+
+    // Non-collective roles: must not consume collective_id or get a collective op
+    auto router = std::make_shared<ov::op::v0::MatMul>(o_proj, w, false, true);
+    router->set_friendly_name("router");
+    set_role(router, ProjectionRole(ShardStrategy::REPLICATED, Collective::NONE, 0, "test"));
+
+    auto routed_down = std::make_shared<ov::op::v0::MatMul>(router, w, false, true);
+    routed_down->set_friendly_name("routed_down");
+    set_role(routed_down, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::NONE, 0, "test"));
+
+    // Anchor 1: ReduceSum with ALL_REDUCE
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto routed_sum = std::make_shared<ov::op::v1::ReduceSum>(routed_down, axes, true);
+    routed_sum->set_friendly_name("routed_sum");
+    routed_sum->output(0).set_names({"routed_sum_out"});
+    set_role(routed_sum, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+
+    // Anchor 2: Add with ALL_REDUCE
+    auto moe_add = std::make_shared<ov::op::v1::Add>(routed_sum, o_proj);
+    moe_add->set_friendly_name("moe_add");
+    moe_add->output(0).set_names({"moe_add_out"});
+    set_role(moe_add, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{moe_add}, ov::ParameterVector{x});
+
+    // Numbering twice must produce identical deterministic IDs in topological graph order.
+    number_collectives(*model);
+    ASSERT_NE(get_role(*o_proj), nullptr);
+    ASSERT_NE(get_role(*routed_sum), nullptr);
+    ASSERT_NE(get_role(*moe_add), nullptr);
+    EXPECT_EQ(get_role(*o_proj)->collective_id, 0u);
+    EXPECT_EQ(get_role(*routed_sum)->collective_id, 1u);
+    EXPECT_EQ(get_role(*moe_add)->collective_id, 2u);
+    EXPECT_EQ(get_role(*router)->collective_id, 0u);
+    EXPECT_EQ(get_role(*routed_down)->collective_id, 0u);
+
+    number_collectives(*model);
+    EXPECT_EQ(get_role(*o_proj)->collective_id, 0u);
+    EXPECT_EQ(get_role(*routed_sum)->collective_id, 1u);
+    EXPECT_EQ(get_role(*moe_add)->collective_id, 2u);
+
+    EXPECT_TRUE(TPInsertCollectives(0, 2).run_on_model(model));
+    strip_annotations(*model);
+
+    std::vector<std::pair<std::string, uint64_t>> inserted;
+    for (const auto& op : model->get_ordered_ops()) {
+        EXPECT_EQ(get_role(*op), nullptr) << op->get_friendly_name();
+        if (const auto ar = ov::as_type_ptr<ov::op::internal::TPAllReduce>(op))
+            inserted.emplace_back(ar->get_friendly_name(), ar->get_collective_id());
+    }
+    const std::vector<std::pair<std::string, uint64_t>> expected{
+        {"tp_allreduce/o_proj", 0u},
+        {"tp_allreduce/routed_sum", 1u},
+        {"tp_allreduce/moe_add", 2u},
+    };
+    EXPECT_EQ(inserted, expected);
+    EXPECT_EQ(model->get_result()->input_value(0).get_names(), std::unordered_set<std::string>({"moe_add_out"}));
+}
+
 }  // namespace ov::mp::tp::tests

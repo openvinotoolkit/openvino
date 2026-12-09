@@ -48,6 +48,10 @@ struct TPAnalysisReport {
 
 using TPAnalysisReportPtr = std::shared_ptr<TPAnalysisReport>;
 
+/// Numbers every node carrying a non-NONE ProjectionRole in graph order, so every rank model and
+/// compilation of the model assign deterministic collective ids.
+void number_collectives(const ov::Model& model);
+
 /// Pass 1 of tensor parallelism: decides how every rank cuts the model, without cutting it.
 ///
 /// Runs the block passes below, numbers the collectives in graph order (so every rank model and every
