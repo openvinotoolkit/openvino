@@ -113,12 +113,13 @@ void PagedQSAIndexer::validate_and_infer_types() {
                            InputIdx::Q_NORM_WEIGHT,
                            InputIdx::K_NORM_WEIGHT}) {
         const auto& in_et = get_input_element_type(idx);
-        NODE_VALIDATION_CHECK(this,
-                              element::Type::merge(activation_et, activation_et, in_et),
-                              "PagedQSAIndexer expects all floating-point activation inputs to share one element type; input ",
-                              idx,
-                              " is ",
-                              in_et);
+        NODE_VALIDATION_CHECK(
+            this,
+            element::Type::merge(activation_et, activation_et, in_et),
+            "PagedQSAIndexer expects all floating-point activation inputs to share one element type; input ",
+            idx,
+            " is ",
+            in_et);
     }
     NODE_VALIDATION_CHECK(this,
                           activation_et.is_dynamic() || activation_et.is_real(),
@@ -126,9 +127,8 @@ void PagedQSAIndexer::validate_and_infer_types() {
                           activation_et);
 
     element::Type cache_et = element::dynamic;
-    for (const auto idx : {InputIdx::BLOCK_INDEX_KEYS_CACHE,
-                           InputIdx::INDEX_KEY_CACHE,
-                           InputIdx::INDEX_BLOCK_ROPE_CACHE}) {
+    for (const auto idx :
+         {InputIdx::BLOCK_INDEX_KEYS_CACHE, InputIdx::INDEX_KEY_CACHE, InputIdx::INDEX_BLOCK_ROPE_CACHE}) {
         const auto& in_et = get_input_element_type(idx);
         NODE_VALIDATION_CHECK(this,
                               element::Type::merge(cache_et, cache_et, in_et),

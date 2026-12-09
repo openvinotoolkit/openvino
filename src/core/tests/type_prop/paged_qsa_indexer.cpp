@@ -199,7 +199,8 @@ TEST(type_prop, paged_qsa_indexer_allows_different_activation_and_cache_precisio
 TEST(type_prop, paged_qsa_indexer_rejects_different_cache_precisions) {
     auto inputs = make_paged_qsa_indexer_inputs();
     inputs[PagedQSAIndexer::InputIdx::INDEX_KEY_CACHE] =
-        std::make_shared<Parameter>(element::f16, inputs[PagedQSAIndexer::InputIdx::INDEX_KEY_CACHE].get_partial_shape());
+        std::make_shared<Parameter>(element::f16,
+                                    inputs[PagedQSAIndexer::InputIdx::INDEX_KEY_CACHE].get_partial_shape());
 
     EXPECT_THROW(std::ignore = std::make_shared<PagedQSAIndexer>(inputs, make_paged_qsa_indexer_config()),
                  NodeValidationFailure);
