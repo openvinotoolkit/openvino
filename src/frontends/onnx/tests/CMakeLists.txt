@@ -71,6 +71,8 @@ set(SRC
     float_types_tests.cpp
     gather_block_quantized_tests.cpp
     graph_iterator.cpp
+    graph_iterator_c.cpp
+    graph_iterator_c_client.c
     library_extension.cpp
     load_from.cpp
     onnx_editor.cpp

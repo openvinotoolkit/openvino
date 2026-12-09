@@ -239,6 +239,7 @@ set(ONNX_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_cache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator_c.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator_proto.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/model.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/node.cpp
@@ -278,6 +279,7 @@ set(ONNX_FRONTEND_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/src/core/decoder_proto.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_cache.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator_c.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/graph_iterator_proto.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/model.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/core/node.hpp
@@ -321,6 +323,7 @@ set(ONNX_FRONTEND_PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/extension/conversion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/extension/op.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/frontend.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/graph_iterator.h
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/graph_iterator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/node_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/frontend/onnx/visibility.hpp
