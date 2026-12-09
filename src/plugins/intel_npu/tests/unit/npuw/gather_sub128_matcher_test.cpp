@@ -408,7 +408,8 @@ TwoLmHeadModel make_two_lm_head_model(bool tied_u8, bool extra_pretransposed = f
     return {model, tied_weight, tied_zero_point, extra_weight, extra_zero_point};
 }
 
-// Same gate as in LLMCompiledModel when NPUW_LLM_VOCAB_ASYM_SHARED=YES. Returns the detection result.
+// Same detection and Sub128 insertion as in LLMCompiledModel when the vocabulary is shared. Returns the detection
+// result.
 bool run_vocab_asym_shared_gate(const std::shared_ptr<ov::Model>& model) {
     bool shared = false;
     ov::npuw::DetectVocabSharing(shared).run_on_model(model);

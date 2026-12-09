@@ -1571,15 +1571,8 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsUsedWithNewCompil
     EXPECT_EQ(shifts.lm_head, 2u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiIsUsedWithOldCompiler) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
-}
-
 // NPU37XX (MTL) lowers the asymmetric weights-as-inputs LM head to SHAVE-only DynamicDequantize even with a
-// new compiler, so the LM head weights-as-inputs is off there by default. An explicit YES is kept.
+// new compiler, so the LM head weights-as-inputs is off there.
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxEvenWithNewCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
@@ -1589,44 +1582,17 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedOnNpu37xxE
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiIsUsedOnNpu37xx) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 2u);
-}
-
-// An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES on a shared vocabulary skips the compiler and platform checks
-// as before NPUW_LLM_LM_HEAD_ASYM_WAI, unless NPUW_LLM_LM_HEAD_ASYM_WAI is set explicitly too.
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsUsedWithOldCompilerAndOnNpu37xx) {
+// An explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES does not skip the compiler and platform checks.
+TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyIsNotUsedWithOldCompilerOrOnNpu37xx) {
     for (const auto& [platform, compiler] :
          {std::pair{"5020", ONEAPI_MAKE_VERSION(8, 2)}, std::pair{"3720", ONEAPI_MAKE_VERSION(8, 6)}}) {
         m_plugin = std::make_shared<ArchAwarePlugin>(platform, 1, compiler);
         const auto core = attach_mock_core_with_npu_device(m_plugin);
         const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-        EXPECT_EQ(shifts.lm_head, 2u) << platform;
-        EXPECT_EQ(shifts.prefill, 2u) << platform;
-        EXPECT_EQ(shifts.generate, 2u * shifts.generate_models) << platform;
+        EXPECT_EQ(shifts.lm_head, 0u) << platform;
+        EXPECT_EQ(shifts.prefill, 0u) << platform;
+        EXPECT_EQ(shifts.generate, 0u) << platform;
     }
-}
-
-// The explicit NPUW_LLM_VOCAB_ASYM_SHARED=YES skips the checks only if the embedding is shifted too. If the
-// embedding is not a closure in one stage, the LM head alone follows the compiler and platform checks.
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitSharedVocabularyDoesNotBypassChecksWithoutEmbeddingClosure) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto shifts = compile_llm({{"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"},
-                                     {"++NPUW_LLM_GENERATE_CONFIG", ov::AnyMap{{"NPUW_FUNCALL_FOR_ALL", "NO"}}}});
-    EXPECT_EQ(shifts.lm_head, 0u);
-    EXPECT_EQ(shifts.prefill, 0u);
-    EXPECT_EQ(shifts.generate, 0u);
-}
-
-TEST_F(LLMCompiledModelSharedVocabularyTest, ExplicitLmHeadWaiOffWinsOverExplicitSharedVocabulary) {
-    const auto shifts = compile_llm({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "NO"}, {"NPUW_LLM_VOCAB_ASYM_SHARED", "YES"}});
-    EXPECT_EQ(shifts.lm_head, 0u);
-    EXPECT_EQ(shifts.prefill, 0u);
-    EXPECT_EQ(shifts.generate, 0u);
 }
 
 // The compiler that matters is the one of the final LM head config, not the top-level one: the plugin
@@ -1791,10 +1757,6 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, OnlyLmHeadIsShifted) {
     EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
-}
-
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfTurnedOff) {
-    EXPECT_EQ(compile_untied({{"NPUW_LLM_LM_HEAD_ASYM_WAI", "NO"}}).lm_head, 0u);
 }
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
