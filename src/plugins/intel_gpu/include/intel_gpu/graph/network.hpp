@@ -68,6 +68,9 @@ private:
 
 class primitive_inst;
 class ICompilationContext;
+#ifdef GPU_DEBUG_CONFIG
+class buffer_inspect_gpu_context;
+#endif
 
 struct network {
 public:
@@ -81,12 +84,6 @@ public:
             bool is_internal = false,
             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor = nullptr);
 
-    network(engine& engine,
-            const std::set<std::shared_ptr<program_node>>& nodes,
-            const ExecutionConfig& config,
-            std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-            bool is_internal);
-
     network(program::ptr program, uint16_t stream_id = 0);
 
     network(program::ptr program, stream::ptr stream, uint16_t stream_id);
@@ -98,12 +95,6 @@ public:
                              const ExecutionConfig& config = {},
                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor = nullptr,
                              bool is_internal = false);
-
-    static ptr build_network(engine& engine,
-                             const std::set<std::shared_ptr<program_node>>& nodes,
-                             const ExecutionConfig& config,
-                             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                             bool is_internal);
 
     static ptr allocate_network(stream::ptr stream,
                                 program::ptr program,
@@ -117,6 +108,22 @@ public:
     program::cptr get_program() const { return _program; }
     program::ptr get_program() { return _program; }
     engine& get_engine() const { return _engine; }
+
+    /// @brief Called when @p trigger has to create its static impl synchronously. Predicts the layouts of the following nodes from
+    /// the current ones the way update_shape() computes them and, if at least two of those that
+    /// primitive_inst::can_create_static_impl_ahead() need a new static impl, creates them on a few threads and waits for them.
+    /// The impls are kept for take_static_impl_created_ahead() until the next execution starts.
+    void create_static_impls_ahead(const primitive_inst& trigger);
+    /// @brief Returns the impl that create_static_impls_ahead() created in the current execution for @p params, or nullptr
+    std::unique_ptr<primitive_impl> take_static_impl_created_ahead(const kernel_impl_params& params);
+    /// @brief Number of impls that create_static_impls_ahead() has created so far
+    size_t get_static_impls_created_ahead() const {
+        return _static_impls_created_ahead;
+    }
+    /// @brief Number of impls created ahead that execution has taken so far
+    size_t get_static_impls_used_ahead() const {
+        return _static_impls_used_ahead;
+    }
 
     void reset_execution(bool wait = true) const;
     event::ptr set_input_data(const primitive_id& id, memory::ptr data, bool need_to_check_memory_to_set = true);
@@ -287,6 +294,16 @@ private:
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
+    // Set when create_static_impls_ahead() is enabled and some primitive can_create_static_impl_ahead()
+    bool _create_static_impls_ahead = false;
+    // Primitives whose layouts create_static_impls_ahead() predicted in the current execution: a cache miss among them does
+    // not predict again
+    std::set<const primitive_inst*> _static_impls_ahead_predicted;
+    // Impls created ahead in the current execution and not taken yet. They are kept out of the implementations cache, so it
+    // can neither evict them before use nor keep the ones of wrongly predicted params.
+    std::unordered_map<kernel_impl_params, std::unique_ptr<primitive_impl>, kernel_impl_params::Hasher> _static_impls_ahead;
+    size_t _static_impls_created_ahead = 0;
+    size_t _static_impls_used_ahead = 0;
     std::list<std::shared_ptr<primitive_inst>> _data_outputs;
 
     ov::intel_gpu::VariablesMap _variables_states;
@@ -309,6 +326,11 @@ private:
     void prepare_record_replay();
     void build_exec_order();
     void allocate_primitive_instance(program_node const& node);
+    // A temporary instance of a node that may belong to another program, outside the execution order, and its removal.
+    // Only propagate_constants runs such instances.
+    std::shared_ptr<primitive_inst> add_detached_instance(const program_node& node);
+    void remove_detached_instance(const primitive_id& id);
+    friend class propagate_constants;
     void transfer_memory_to_device(std::shared_ptr<primitive_inst> instance, program_node const& node);
     void add_to_exec_order(const primitive_id& id);
     std::shared_ptr<primitive_inst> find_primitive(const primitive_id& id) const;
@@ -325,6 +347,8 @@ private:
 
 #ifdef GPU_DEBUG_CONFIG
     mutable int64_t iteration = 0;
+    // State of the GPU statistics kernel of OV_GPU_VALIDATE_OUTPUT_BUFFER (kernel objects and params / partials buffers of this network)
+    mutable std::shared_ptr<buffer_inspect_gpu_context> _buffer_inspect_gpu_ctx;
     friend class NetworkDebugHelper;
     friend class NodeDebugHelper;
 #endif

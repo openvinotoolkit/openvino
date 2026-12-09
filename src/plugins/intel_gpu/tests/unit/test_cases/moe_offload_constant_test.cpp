@@ -27,7 +27,7 @@ using namespace ov::intel_gpu;
 static std::shared_ptr<ov::op::v0::Constant> make_file_backed_const(ov::element::Type type, const ov::Shape& shape) {
     const auto byte_size = ov::util::get_memory_size(type, ov::shape_size(shape));
     auto weights_file = std::make_shared<ov::AlignedBuffer>(byte_size);
-    auto view = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights_file->get_ptr<char>(),
+    auto view = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights_file->data_as<char>(),
                                                                                        byte_size,
                                                                                        weights_file,
                                                                                        ov::create_base_descriptor(1, 0, weights_file));
@@ -465,8 +465,8 @@ TEST(moe_offload_constant, weights_file_offset_is_checked_against_the_file) {
     // Bytes 64..191 of the file, viewed as read with mmap
     constexpr size_t offset = 64, size = 128;
     auto weights_file = std::make_shared<ov::AlignedBuffer>(file_data.size());
-    std::copy(file_data.begin(), file_data.end(), weights_file->get_ptr<char>());
-    auto view = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights_file->get_ptr<char>() + offset,
+    std::copy(file_data.begin(), file_data.end(), weights_file->data_as<char>());
+    auto view = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights_file->data_as<char>() + offset,
                                                                                        size,
                                                                                        weights_file,
                                                                                        ov::create_base_descriptor(1, 0, weights_file));
@@ -475,9 +475,9 @@ TEST(moe_offload_constant, weights_file_offset_is_checked_against_the_file) {
 
     // The same bytes read without mmap into a buffer of their own: the offset is in the IR attribute
     auto region = std::make_shared<ov::AlignedBuffer>(size);
-    std::copy_n(file_data.begin() + offset, size, region->get_ptr<char>());
+    std::copy_n(file_data.begin() + offset, size, region->data_as<char>());
     auto region_view =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(region->get_ptr<char>(), size, region, ov::create_base_descriptor(2, 0, region));
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(region->data_as<char>(), size, region, ov::create_base_descriptor(2, 0, region));
     ov::op::v0::Constant read_constant(ov::element::u8, ov::Shape{size}, region_view);
     OV_EXPECT_THROW(get_weights_file_offset(read_constant, path), ov::Exception, testing::HasSubstr("cannot be located"));
     read_constant.get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] = ov::WeightlessCacheAttribute(size, offset, ov::element::u8);
