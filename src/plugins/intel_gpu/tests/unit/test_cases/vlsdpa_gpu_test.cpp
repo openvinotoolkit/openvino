@@ -14,6 +14,7 @@
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"

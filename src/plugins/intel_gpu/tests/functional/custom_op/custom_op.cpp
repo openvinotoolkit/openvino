@@ -132,9 +132,7 @@ TEST_F(CustomOpInputWorkSizeTest, smoke_UsesInputFeatureCount) {
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{custom}, ov::ParameterVector{parameter});
 
     ov::Core core;
-    auto compiled = core.compile_model(model,
-                                       ov::test::utils::DEVICE_GPU,
-                                       {{"CONFIG_FILE", (directory / "custom.xml").string()}});
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, {{"CONFIG_FILE", (directory / "custom.xml").string()}});
     auto request = compiled.create_infer_request();
     ov::Tensor input(ov::element::f32, input_shape);
     for (size_t i = 0; i < input.get_size(); ++i) {
