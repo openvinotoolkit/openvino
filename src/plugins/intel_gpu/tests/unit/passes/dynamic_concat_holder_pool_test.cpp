@@ -913,11 +913,12 @@ TEST(dynamic_concat_holder_pool, td17_member_uid_and_holder_block) {
         if (is_fused(net)) {
             // later (lifetime-disjoint) pool users of the same block are legal; what must hold is that the holder is a record user and that the
             // predecessors (own uid) are not users of it
-            const auto uids = net.get_memory_pool().get_user_uids(*net.get_primitive("C")->output_memory_ptr(), net.get_id());
-            const size_t c_uid = net.get_primitive("C")->get_node().get_unique_id();
-            EXPECT_NE(std::find(uids.begin(), uids.end(), c_uid), uids.end()) << "the holder is a user of its block";
+            const auto records_of = [&](const std::string& id) {
+                return net.get_memory_pool().count_records_with_user(net.get_primitive(id)->get_node().get_unique_id(), net.get_id());
+            };
+            EXPECT_GE(records_of("C"), 1u) << "the holder is a user of its block";
             for (auto id : {"P1", "P2"}) {
-                EXPECT_EQ(std::find(uids.begin(), uids.end(), net.get_primitive(id)->get_node().get_unique_id()), uids.end()) << id << " is not a pool user";
+                EXPECT_EQ(records_of(id), 0u) << id << " is not a pool user";
             }
         }
     });
