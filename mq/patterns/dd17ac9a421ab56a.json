@@ -2,18 +2,21 @@
   "schema_version": "1.0",
   "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
   "signature_hash": "dd17ac9a421ab56a",
-  "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp after macro removal",
+  "title": "GPU plugin clang-tidy build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
   "category": "Code Issue",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-09T10:08:22Z",
-  "last_seen": "2026-12-09T10:08:22Z",
+  "last_seen": "2026-12-09T10:43:47Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48275987419",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48274955918"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40590",
     "https://github.com/openvinotoolkit/openvino/pull/40805"
   ],
   "recent_timestamps": [
+    "2026-12-09T10:43:47Z",
     "2026-12-09T10:08:22Z"
   ],
   "rerun_search_string": null

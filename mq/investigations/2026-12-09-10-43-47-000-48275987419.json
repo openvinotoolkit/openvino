@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-10-43-47-000-48275987419",
+  "timestamp": "2026-12-09T10:43:47Z",
+  "run_id": "48275987419",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48275987419",
+  "workflow_name": "Clang-tidy static analysis (Ubuntu 24.04, Python 3.12, Clang-18, Clang-tidy-18)",
+  "pr_number": "40590",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40590",
+  "author": "mmikolajcz",
+  "category": "Code Issue",
+  "title": "GPU plugin clang-tidy build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build-gpu / Build",
+      "conclusion": "failure",
+      "symptom": "clang-tidy 18 reports 14 errors in intel_gpu fuse_moe_shared_expert.cpp (undeclared OV_CAPTURE_CPY_AND_THIS, follow-on lambda capture errors) and the CMake build stops"
+    },
+    {
+      "name": "ci/gha_overall_status_clang_tidy",
+      "conclusion": "failure",
+      "symptom": "aggregate status job exits 1 because Build-gpu / Build failed"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/openvino/src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp:181:43: error: use of undeclared identifier 'OV_CAPTURE_CPY_AND_THIS' [clang-diagnostic-error]",
+    "fuse_moe_shared_expert.cpp:184:81: error: variable 'moe_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "fuse_moe_shared_expert.cpp:186:13: error: 'this' cannot be implicitly captured in this context [clang-diagnostic-error]",
+    "fuse_moe_shared_expert.cpp:260:40: error: variable 'gate_gate_wei_m' cannot be implicitly captured in a lambda with no capture-default specified [clang-diagnostic-error]",
+    "6209 warnings and 14 errors generated.",
+    "ninja: build stopped: cannot make progress due to previous errors."
+  ],
+  "root_cause": "The merge-group tree (head 28ece9c6, base 48aece0) builds src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp with a matcher callback that uses the OV_CAPTURE_CPY_AND_THIS macro, but the macro is not declared in that translation unit. The only definition is in src/common/util/include/openvino/util/pp.hpp (lines 62-64), reached through transformations/utils/utils.hpp in the local checkout (bd8ff150). Every other diagnostic (moe_m, this, shared_*_m not captured) is a knock-on effect of the undeclared macro. The same signature was first recorded today in run 48274955918 (PR 40805, Linux GCC build). PR 40590 changes only src/core/src/op/ngram_hash_function.cpp and src/core/tests/type_prop/ngram_hash_function.cpp, so the cause is on master, not in this PR. The exact master commit that removed the definition or the include could not be identified: commit 28ece9c6 and master commits are not readable in this environment (integrity filter, no fetch access). Confidence is Medium on the exact cause and High that this is a deterministic compile error, not a transient failure.",
+  "reproduction_steps": "Check out 28ece9c6 (or the merge-group base 48aece0), configure with clang-tidy enabled using clang-18 and clang-tidy-18 (ENABLE_CLANG_TIDY=ON, --tidy=clang-tidy-18), then build the target openvino_intel_gpu_plugin. Not reproducible from the local checkout because 28ece9c6 is not available here.",
+  "recommended_actions": [
+    "Compare master at 48aece0 against the local checkout bd8ff150 for changes to src/common/util/include/openvino/util/pp.hpp and to src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp (includes and the matcher callback at about line 181).",
+    "Fix on master: either restore the OV_CAPTURE_CPY_AND_THIS definition or its include in the GPU translation unit, or replace the macro in fuse_moe_shared_expert.cpp with an explicit capture list (for example [=, this] under C++20).",
+    "Owners of the pp.hpp change and of fuse_moe_shared_expert.cpp should land the fix on master. Do not modify PR 40590, whose diff does not touch these files.",
+    "Re-queue PR 40590 once master is green for the clang-tidy job."
+  ],
+  "prevention_strategies": "Before removing or moving a shared macro in src/common/util/include/openvino/util/pp.hpp, grep the whole src tree for each macro name and confirm every translation unit still includes the header that defines it. Run the clang-tidy job on the master base before merging changes to shared utility headers.",
+  "historical_context": "Same signature dd17ac9a421ab56a was recorded earlier today in run 48274955918 (PR 40805, Linux Ubuntu 24.04 Python 3.12, GCC wording 'was not declared in this scope'). The clang wording differs but the underlying error is identical, so both are collapsed into one pattern on purpose. That earlier run hypothesised that PR 40805 removes the macro; this is still unverified."
+}
