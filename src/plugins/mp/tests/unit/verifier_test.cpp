@@ -8,11 +8,11 @@
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/ops.hpp"
+#include "tp_test_models.hpp"
+#include "transformation_test_utils.hpp"
 #include "openvino/op/paged_causal_conv1d.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/paged_selective_ssm.hpp"
-#include "tp_test_models.hpp"
-#include "transformation_test_utils.hpp"
 
 namespace ov::mp::tp::tests {
 namespace {
@@ -282,6 +282,8 @@ TEST(TPShardingVerifierTest, RejectsAFusedSplitWithGlobalLengths) {
                     AllOf(HasSubstr("(VariadicSplit)"), HasSubstr("is not its share of the global part")));
 }
 
+
+// ---- From qwen35-mp-t02 ----
 
 TEST(TPShardingVerifierTest, ProvesCombinedMoEPartialLinearityChain) {
     auto x = input();
@@ -741,5 +743,58 @@ TEST(TPShardingVerifierTest, RejectsNonReplicatedInputsToPagedSelectiveSSM) {
                               HasSubstr("PagedSelectiveSSM requires all inputs to be Replicated")));
     }
 }
+
+
+// ---- From qwen35-mp-t03 ----
+// Gated Output Attention: VariadicSplit on non-split axis 3 with ShapeOf-computed split lengths
+// keeps both (Q, gate) split along the head axis, and Multiply(attn_out, Sigmoid(gate)) matches.
+TEST(TPShardingVerifierTest, ProvesGatedOutputAttentionDynamicVariadicSplitAndMultiply) {
+    BlockConfig config;
+    config.num_heads = 32;
+    config.num_kv_heads = 2;
+    config.head_dim = 64;
+    config.intermediate = 512;
+    config.group_size = 32;
+    config.stateful = true;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    for (const uint32_t world_size : {2u, 4u, 8u}) {
+        SCOPED_TRACE("world" + std::to_string(world_size));
+        auto model = make_transformer_block(config);
+        OV_ASSERT_NO_THROW(analyze(model, world_size));
+    }
+}
+
+// If the gate flatten Reshape keeps the global feature count unannotated, the verifier refuses it.
+TEST(TPShardingVerifierTest, RejectsUnannotatedGateReshape) {
+    BlockConfig config;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    auto model = make_transformer_block(config);
+    analyze(model, 2);
+
+    bool cleared = false;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (node->get_friendly_name() == "gate_reshape") {
+            node->get_input_node_ptr(1)->get_rt_info().erase(ShardAnnotation::get_type_info_static());
+            cleared = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(cleared);
+    const auto o_features = std::to_string(config.num_heads * config.head_dim);
+    OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
+                    ov::Exception,
+                    AllOf(HasSubstr("Sharding verification failed"),
+                          HasSubstr("\"gate_reshape\" (Reshape)"),
+                          HasSubstr("holds " + o_features + " for the split output axis 2")));
+}
+
 
 }  // namespace ov::mp::tp::tests

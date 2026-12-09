@@ -12,8 +12,10 @@
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/op/tp_gather.hpp"
+#include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
@@ -413,6 +415,209 @@ TEST(TPAnalyzerTest, ReportsTheCopyATiedLmHeadAdds) {
     // At least half of the u4 table itself.
     EXPECT_GE(on_two, vocab * BlockConfig{}.hidden / 2 / 2);
     EXPECT_EQ(analyze(tied(), 4)->lm_head_copy_bytes, on_two / 2);
+}
+
+TEST(TPAnalyzerTest, RecognizesGatedOutputAttention) {
+    for (const auto split : {GateSplit::VARIADIC_CONSTANT, GateSplit::VARIADIC_DYNAMIC, GateSplit::SPLIT}) {
+        for (const bool paged : {false, true}) {
+            SCOPED_TRACE((paged ? "paged_" : "sdpa_") + std::to_string(static_cast<int>(split)));
+            BlockConfig config;
+            config.attn_output_gate = true;
+            config.gate_split = split;
+            config.q_branch_reshape = true;
+            config.qk_norm = true;
+            config.with_bias = true;
+            config.stateful = !paged;
+
+            auto model = paged ? make_paged_attention_block(config) : make_transformer_block(config);
+            const auto report = analyze(model, 2);
+
+            EXPECT_EQ(report->attention_blocks, 1u);
+            EXPECT_EQ(report->mlp_blocks, 1u);
+            EXPECT_EQ(report->num_heads, static_cast<int64_t>(config.num_heads));
+            EXPECT_EQ(report->num_kv_heads, static_cast<int64_t>(config.num_kv_heads));
+            EXPECT_EQ(report->head_dim, static_cast<int64_t>(config.head_dim));
+            EXPECT_TRUE(report->unclaimed.empty());
+            const auto claimed = roles(model);
+            EXPECT_EQ(claimed.size(), 7u);
+            EXPECT_EQ(row_parallel(claimed), 2u);
+        }
+    }
+}
+
+TEST(TPAnalyzerTest, RecognizesGatedOutputAttentionWithFewKvHeads) {
+    // Qwen3.5 geometry: Q=32, KV=2, head_dim=256, int4 group_size=128 at N=2, 4, 8.
+    BlockConfig config;
+    config.hidden = 256;
+    config.num_heads = 32;
+    config.num_kv_heads = 2;
+    config.head_dim = 256;
+    config.intermediate = 1024;
+    config.group_size = 128;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    for (const bool paged : {false, true}) {
+        config.stateful = !paged;
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE((paged ? "paged_world" : "sdpa_world") + std::to_string(world_size));
+            auto model = paged ? make_paged_attention_block(config) : make_transformer_block(config);
+            const auto report = analyze(model, world_size);
+
+            EXPECT_EQ(report->attention_blocks, 1u);
+            EXPECT_EQ(report->num_heads, 32);
+            EXPECT_EQ(report->num_kv_heads, 2);
+            EXPECT_EQ(report->head_dim, 256);
+            EXPECT_EQ(report->kv_replicas, world_size > 2 ? world_size / 2 : 1u);
+            EXPECT_TRUE(report->unclaimed.empty());
+            EXPECT_EQ(roles(model).size(), 7u);
+            for (uint32_t rank = 0; rank < world_size; ++rank)
+                EXPECT_NO_THROW(rank_model(model, rank, world_size)) << "rank " << rank;
+        }
+    }
+}
+
+TEST(TPAnalyzerTest, RecognizesGatedOutputAttentionAfterSDPAToPagedAttention) {
+    // Run real SDPAToPagedAttention on a synthetic stateful Qwen3.5-like gated attention model.
+    BlockConfig config;
+    config.hidden = 256;
+    config.num_heads = 32;
+    config.num_kv_heads = 2;
+    config.head_dim = 64;
+    config.intermediate = 512;
+    config.group_size = 32;
+    config.stateful = true;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    auto make_stateful_for_pa = [&]() {
+        const auto base = make_transformer_block(config);
+        // Replace the generic "input" parameter with input_ids -> Gather(embedding) and insert
+        // beam_idx Gather on the KV ReadValues, matching optimum-intel exports for SDPAToPagedAttention.
+        auto input_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1, -1});
+        input_ids->set_friendly_name("input_ids");
+        input_ids->output(0).set_names({"input_ids"});
+        auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
+        beam_idx->set_friendly_name("beam_idx");
+        beam_idx->output(0).set_names({"beam_idx"});
+        auto table = ov::op::v0::Constant::create(ov::element::f32,
+                                                  ov::Shape{16, config.hidden},
+                                                  std::vector<float>(16 * config.hidden, 0.05f));
+        auto axis0 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0});
+        auto embeds = std::make_shared<ov::op::v8::Gather>(table, input_ids, axis0);
+        auto old_input = base->get_parameters()[0];
+        old_input->output(0).replace(embeds->output(0));
+
+        for (const auto& op : base->get_ordered_ops()) {
+            if (auto rv = ov::as_type_ptr<ov::op::v6::ReadValue>(op)) {
+                auto info = rv->get_variable()->get_info();
+                info.data_shape[0] = ov::Dimension::dynamic();
+                rv->get_variable()->update(info);
+                const auto targets = rv->output(0).get_target_inputs();
+                auto gathered = std::make_shared<ov::op::v8::Gather>(rv->output(0), beam_idx, axis0);
+                for (const auto& t : targets)
+                    t.replace_source_output(gathered->output(0));
+            } else if (auto mul = ov::as_type_ptr<ov::op::v1::Multiply>(op)) {
+                // StateManagementPattern matches Unsqueeze -> v3::Broadcast -> Reshape for GQA repeat_kv.
+                if (ov::is_type<ov::op::v0::Unsqueeze>(mul->get_input_node_ptr(0)) &&
+                    ov::is_type<ov::op::v0::Constant>(mul->get_input_node_ptr(1))) {
+                    const auto group = static_cast<int64_t>(config.num_heads / config.num_kv_heads);
+                    auto bshape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{1, 1, group, 1, 1});
+                    auto bcst = std::make_shared<ov::op::v3::Broadcast>(mul->input_value(0),
+                                                                        bshape,
+                                                                        ov::op::BroadcastType::BIDIRECTIONAL);
+                    mul->output(0).replace(bcst->output(0));
+                }
+            } else if (auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op)) {
+                // StateManagementPattern matches 4-, 5-, or 6-input SDPA (with attention mask).
+                auto mask = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1, 1}, {0.0f});
+                auto sdpa4 = std::make_shared<ov::op::v13::ScaledDotProductAttention>(sdpa->input_value(0),
+                                                                                      sdpa->input_value(1),
+                                                                                      sdpa->input_value(2),
+                                                                                      mask,
+                                                                                      /*causal=*/true);
+                sdpa->output(0).replace(sdpa4->output(0));
+            }
+        }
+
+        auto model = std::make_shared<ov::Model>(base->get_results(),
+                                                 base->get_sinks(),
+                                                 ov::ParameterVector{input_ids, beam_idx},
+                                                 "TPTestGatedSDPAToPA");
+        model->validate_nodes_and_infer_types();
+        ov::pass::SDPAToPagedAttention().run_on_model(model);
+        return model;
+    };
+
+    for (const uint32_t world_size : {2u, 4u, 8u}) {
+        SCOPED_TRACE("world" + std::to_string(world_size));
+        auto model = make_stateful_for_pa();
+        ASSERT_EQ(count_ops_of_type(model, ov::op::PagedAttentionExtension::get_type_info_static()), 1u);
+
+        const auto report = analyze(model, world_size);
+        EXPECT_EQ(report->attention_blocks, 1u);
+        EXPECT_EQ(report->mlp_blocks, 1u);
+        EXPECT_EQ(report->num_heads, 32);
+        EXPECT_EQ(report->num_kv_heads, 2);
+        EXPECT_EQ(report->head_dim, 64);
+        EXPECT_EQ(report->kv_replicas, world_size > 2 ? world_size / 2 : 1u);
+        EXPECT_TRUE(report->unclaimed.empty());
+        EXPECT_EQ(roles(model).size(), 7u);
+
+        for (uint32_t rank = 0; rank < world_size; ++rank) {
+            const auto shard = rank_model(model, rank, world_size);
+            EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPAllReduce::get_type_info_static()), 2u);
+            for (const auto& op : shard->get_ordered_ops()) {
+                if (!ov::is_type<ov::op::PagedAttentionExtension>(op))
+                    continue;
+                EXPECT_EQ(op->get_input_partial_shape(0)[1].get_length(), static_cast<int64_t>(32 / world_size * 64));
+                EXPECT_EQ(op->get_input_partial_shape(1)[1].get_length(), 64);
+                EXPECT_EQ(op->get_rt_info().at("num_k_heads").as<int64_t>(), 1);
+                EXPECT_EQ(op->get_rt_info().at("num_v_heads").as<int64_t>(), 1);
+            }
+        }
+    }
+}
+
+TEST(TPAnalyzerTest, Recognizes3DGatedOutputPagedAttention) {
+    BlockConfig config;
+    config.hidden = 256;
+    config.num_heads = 32;
+    config.num_kv_heads = 2;
+    config.head_dim = 64;
+    config.intermediate = 512;
+    config.group_size = 32;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    for (const uint32_t world_size : {2u, 4u, 8u}) {
+        SCOPED_TRACE("world" + std::to_string(world_size));
+        auto model = make_3d_gated_paged_attention_block(config);
+        const auto report = analyze(model, world_size);
+
+        EXPECT_EQ(report->attention_blocks, 1u);
+        EXPECT_EQ(report->num_heads, 32);
+        EXPECT_EQ(report->num_kv_heads, 2);
+        EXPECT_EQ(report->head_dim, 64);
+        EXPECT_EQ(report->kv_replicas, world_size > 2 ? world_size / 2 : 1u);
+        EXPECT_TRUE(report->unclaimed.empty());
+        for (uint32_t rank = 0; rank < world_size; ++rank) {
+            const auto shard = rank_model(model, rank, world_size);
+            for (const auto& op : shard->get_ordered_ops()) {
+                if (!ov::is_type<ov::op::PagedAttentionExtension>(op))
+                    continue;
+                EXPECT_EQ(op->get_input_partial_shape(0)[1].get_length(), static_cast<int64_t>(32 / world_size * 64));
+                EXPECT_EQ(op->get_input_partial_shape(1)[1].get_length(), 64);
+                EXPECT_EQ(op->get_rt_info().at("num_k_heads").as<int64_t>(), 1);
+            }
+        }
+    }
 }
 
 }  // namespace ov::mp::tp::tests
