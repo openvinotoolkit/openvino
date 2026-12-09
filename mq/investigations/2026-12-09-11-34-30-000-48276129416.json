@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-11-34-30-000-48276129416",
+  "timestamp": "2026-12-09T11:34:30Z",
+  "run_id": "48276129416",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48276129416",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40680",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40680",
+  "author": "almilosz",
+  "category": "Code Issue",
+  "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "MSVC reports C3481 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found plus follow-on C3493/C2326 errors in intel_gpu fuse_moe_shared_expert.cpp; ninja stops"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "aggregate status job exits 1 because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_shared_expert.cpp(181): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found",
+    "fuse_moe_shared_expert.cpp(184): error C3493: 'moe_m' cannot be implicitly captured because no default capture mode has been specified",
+    "fuse_moe_shared_expert.cpp(186): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified",
+    "fuse_moe_shared_expert.cpp(222): error C2737: 'shared_weights': const object must be initialized",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "The matcher callback in src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp (line ~181) uses the OV_CAPTURE_CPY_AND_THIS macro, which is not defined in the merge-group tree, so MSVC treats it as a capture variable name and every later capture error is a knock-on effect. The macro is defined in src/common/util/include/openvino/util/pp.hpp and was previously reached through a transitive include. PR 40680 only changes .claude/skills/code-review/references/bindings.md, so the cause is on master (the file was last changed by commit b6847089, GPU moe shared expert perf, #40707), not in this PR. The same signature was recorded in the Linux GCC and clang-tidy jobs earlier today. The local checkout is older than the merge-group tree, so the exact missing include could not be confirmed. Confidence is Medium on the exact cause and High that this is a deterministic compile error.",
+  "reproduction_steps": "Build target openvino_intel_gpu_plugin from the merge-group base of master with MSVC (VS 2022, Release, Windows). The same error reproduces on Linux GCC and clang-18.",
+  "recommended_actions": [
+    "Add #include \"openvino/util/pp.hpp\" to fuse_moe_shared_expert.cpp, or replace OV_CAPTURE_CPY_AND_THIS with an explicit capture list.",
+    "Land the fix on master; GPU plugin owners of #40707 should handle it.",
+    "Re-queue PR 40680 once master builds green. Do not modify PR 40680."
+  ],
+  "prevention_strategies": "Include the header that defines each macro directly instead of relying on transitive includes, and build the GPU plugin on all three platforms before merging changes to it.",
+  "historical_context": "Signature dd17ac9a421ab56a was first seen earlier today in the Linux GCC job (run 48274955918, PR 40805) and the clang-tidy job (run 48275987419, PR 40590). This is the third occurrence, now also on Windows MSVC."
+}
