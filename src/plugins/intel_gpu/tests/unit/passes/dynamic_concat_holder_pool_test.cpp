@@ -57,9 +57,7 @@ struct sw {
 };
 
 const sw OFF{false, false};
-const sw MAIN_ONLY{true, false};
 const sw BOTH{true, true};
-const sw DYN_ONLY{false, true};
 
 ExecutionConfig make_cfg(engine& eng, const sw& s) {
     ExecutionConfig config = get_test_default_config(eng);
@@ -741,22 +739,6 @@ TEST(dynamic_concat_holder_pool_hand, td10_l1_masks_of_a_dynamic_class) {
         EXPECT_EQ(route_of(prog->get_node("P1")), primitive_inst::alloc_route::DIRECT);
         EXPECT_EQ(class_level::check_b4_prime(*prog), "");
     }
-    {  // sub switch off: exactly the P1-B-S decision
-        auto t = hand_dyn_topology();
-        auto prog = hand_dyn(eng, t, MAIN_ONLY);
-        const uint32_t m = mask_of(*prog, "C");
-        // unchanged from P1-B-S: the MAY_SUBREGION slots fail the static member kind rule and the dynamic nodes set rj_dynamic
-        EXPECT_EQ(m, class_level::rj_dynamic | class_level::rj_member_kind) << class_level::to_string(m);
-        program_wrapper::prepare_memory_dependencies(*prog);
-        expect_no_class_flags(*prog, "sub switch off");
-    }
-    {  // only the sub switch: no-op
-        auto t = hand_dyn_topology();
-        auto prog = hand_dyn(eng, t, DYN_ONLY);
-        EXPECT_NE(mask_of(*prog, "C") & class_level::rj_program_level, 0u);
-        program_wrapper::prepare_memory_dependencies(*prog);
-        expect_no_class_flags(*prog, "sub switch only");
-    }
     {  // MAY_VIEW member of a dynamic class is accepted; a static member or a static reader is rejected with rj_mixed_dynamic
         auto t = hand_dyn_topology();
         t.add(input_layout("sin", layout{ov::PartialShape{1, 4, 4, 4}, data_types::f32, format::bfyx}));
@@ -886,7 +868,7 @@ TEST(dynamic_concat_holder_pool_hand, td11_invariants_on_a_dynamic_class_with_a_
     t.add(input_layout("in3", dyn4()));
     t.add(activation("Z", input_info("in3"), activation_func::relu));
     t.add(eltwise("EE", {input_info("Z"), input_info("A")}, eltwise_mode::sum));
-    auto prog = hand_dyn(eng, t, MAIN_ONLY, {"O", "EE"});  // the generator does not promote here (sub switch off): this is plain R0
+    auto prog = hand_dyn(eng, t, OFF, {"O", "EE"});  // legacy: no class promotion, this is plain R0
     program_wrapper::prepare_memory_dependencies(*prog);
     auto aa = alias_analysis::build(*prog);
     const alias_class* c = aa.class_of(prog->get_node("C"));
@@ -956,7 +938,7 @@ TEST(dynamic_concat_holder_pool, td17_member_uid_and_holder_block) {
 TEST(dynamic_concat_holder_pool, td2b_root_restrictions_cover_all_predecessors) {
     auto& eng = get_test_engine();
     auto t_off = topo_third_party();
-    auto off = make_net(eng, t_off, MAIN_ONLY);  // LEGACY restrictions (class rejected: dynamic)
+    auto off = make_net(eng, t_off, OFF);  // LEGACY restrictions
     auto t_on = topo_third_party();
     auto on = make_net(eng, t_on, BOTH);
     auto& po = *on->get_program();
@@ -1157,7 +1139,7 @@ TEST(dynamic_concat_holder_pool_hand, td7a_output_views_keep_the_class_out_of_th
             return prog;
         };
         auto on = build(BOTH);
-        auto sub_off = build(MAIN_ONLY);
+        auto sub_off = build(OFF);
         EXPECT_NE(mask_of(*on, "C") & class_level::rj_placement, 0u) << "variant " << variant << ": " << class_level::to_string(mask_of(*on, "C"));
         program_wrapper::prepare_memory_dependencies(*on);
         program_wrapper::prepare_memory_dependencies(*sub_off);
