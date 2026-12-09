@@ -365,14 +365,12 @@ bool vocab_is_closure(const ov::AnyMap& stage_config) {
 
 // The LM head can read its u8 asymmetric vocabulary as an i8 weights-as-inputs closure, with the zero point and the
 // scale as inputs too. Otherwise it becomes several times slower. The target platform and the compiler are the ones
-// selected by the final LM head config (NPU_PLATFORM, DEVICE_ID, NPU_COMPILER_TYPE), which can differ from the
-// top-level ones.
+// resolved like in the LM head compilation: NPU_PLATFORM, DEVICE_ID and NPU_COMPILER_TYPE of the final LM head
+// config, then the plugin-wide NPU_PLATFORM, then the detected device. They can differ from the top-level ones,
+// and the head can be compiled offline for an explicit NPU_PLATFORM.
 bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
                                const std::optional<NPUDesc>& npudesc,
                                const ov::AnyMap& lm_head_config) {
-    if (!npudesc.has_value()) {
-        return true;
-    }
     ov::AnyMap target;
     for (const auto& key :
          {ov::intel_npu::compiler_type.name(), ov::intel_npu::platform.name(), ov::device::id.name()}) {
@@ -380,18 +378,40 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
             target.emplace(key, it->second.as<std::string>());
         }
     }
-    auto arch = npudesc->arch;
-    const auto platform_it = target.find(ov::intel_npu::platform.name());
-    if (platform_it != target.end() && platform_it->second.as<std::string>() != ov::intel_npu::Platform::AUTO_DETECT) {
-        arch = platform_it->second.as<std::string>();
+    std::string platform{ov::intel_npu::Platform::AUTO_DETECT};
+    try {
+        if (const auto it = target.find(ov::intel_npu::platform.name()); it != target.end()) {
+            platform = it->second.as<std::string>();
+        } else if (const auto value = plugin->get_property(ov::intel_npu::platform.name(), ov::AnyMap{});
+                   !value.empty()) {
+            platform = value.as<std::string>();
+        }
+    } catch (const ov::Exception& ex) {
+        LOG_INFO("LM head weights-as-inputs is off: the target platform is unknown: " << ex.what());
+        return false;
+    }
+    std::string arch;
+    if (platform != ov::intel_npu::Platform::AUTO_DETECT) {
+        arch = platform;
+    } else if (!npudesc.has_value()) {
+        // No device and no NPU_PLATFORM: the head can't be compiled for a known target, keep the default.
+        return true;
     } else if (const auto device_it = target.find(ov::device::id.name()); device_it != target.end()) {
         arch = plugin->get_property(ov::device::architecture.name(), ov::AnyMap{*device_it}).as<std::string>();
+    } else {
+        arch = npudesc->arch;
     }
     if (!platform_supports_asym_wai(arch)) {
         LOG_INFO("LM head weights-as-inputs is off: the NPU37XX compiler keeps its dequantization on SHAVE.");
         return false;
     }
-    const auto compiler_ver = plugin->get_property(ov::intel_npu::compiler_version.name(), target).as<int64_t>();
+    int64_t compiler_ver = 0;
+    try {
+        compiler_ver = plugin->get_property(ov::intel_npu::compiler_version.name(), target).as<int64_t>();
+    } catch (const ov::Exception& ex) {
+        LOG_INFO("LM head weights-as-inputs is off: the compiler version is unknown: " << ex.what());
+        return false;
+    }
     if (!compiler_supports_dynamic_zp_decomposition(compiler_ver)) {
         LOG_INFO("LM head weights-as-inputs is off: it needs NPU compiler 8.5 or newer, the compiler is "
                  << ONEAPI_VERSION_MAJOR(compiler_ver) << "." << ONEAPI_VERSION_MINOR(compiler_ver) << ".");
@@ -404,7 +424,10 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
 // compiler dynamic quantization is off (e.g. Mistral-7B v0.2, gpt-oss-20b).
 bool lm_head_has_f16_subnormal_scale(const std::shared_ptr<ov::Model>& lm_head_model) {
     const auto vocabs = ov::npuw::find_lm_head_vocabs(lm_head_model);
-    if (std::any_of(vocabs.begin(), vocabs.end(), ov::npuw::has_f16_subnormal_scale)) {
+    const auto has_subnormal_scale = [](const ov::npuw::Vocab& vocab) {
+        return ov::npuw::util::has_f16_subnormal(vocab.scale);
+    };
+    if (std::any_of(vocabs.begin(), vocabs.end(), has_subnormal_scale)) {
         LOG_INFO("LM head weights-as-inputs is off: the LM head has f16-subnormal scales.");
         return true;
     }
@@ -1680,7 +1703,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         } else {
             LOG_INFO("LM head has no u8 asymmetric vocabulary - Sub128 insertion is skipped.");
         }
-        if (shift_embeddings) {
+        if (shift_embeddings && !lm_head_vocabs.empty()) {
             // InsertEmbeddingSub128 shifts only a Gather that reads one of the shifted LM head vocabularies.
             for (const auto& embedding_model : generate_model_variants) {
                 ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(embedding_model);

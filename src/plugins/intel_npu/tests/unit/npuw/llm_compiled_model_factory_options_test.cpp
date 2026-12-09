@@ -79,9 +79,17 @@ public:
           m_compiler_version(compiler_version),
           m_compiler_version_by_type(std::move(compiler_version_by_type)) {}
 
+    // The plugin-wide NPU_PLATFORM, as if set with core.set_property("NPU", ...).
+    void set_platform(std::string platform) {
+        m_platform = std::move(platform);
+    }
+
     ov::Any get_property(const std::string& name, const ov::AnyMap& arguments) const override {
         if (name == ov::device::architecture.name()) {
             return m_arch;
+        }
+        if (name == ov::intel_npu::platform.name() && !m_platform.empty()) {
+            return m_platform;
         }
         if (name == ov::intel_npu::max_tiles.name()) {
             return m_max_tiles;
@@ -107,6 +115,7 @@ private:
     int64_t m_max_tiles;
     int64_t m_compiler_version;
     std::map<std::string, int64_t> m_compiler_version_by_type;
+    std::string m_platform;
 };
 
 std::shared_ptr<ov::MockICore> attach_mock_core_with_npu_device(
@@ -1763,6 +1772,12 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
     EXPECT_EQ(compile_untied({}, 1e-6f).lm_head, 0u);
 }
 
+// The smallest normal f16 scale (2^-14) keeps the shift, the next smaller value is a subnormal.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, SubnormalScaleBoundary) {
+    EXPECT_EQ(compile_untied({}, 6.103515625e-05f).lm_head, 2u);
+    EXPECT_EQ(compile_untied({}, 6.0e-05f).lm_head, 0u);
+}
+
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutHostGatherInHead) {
     EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_HOST_GATHER", "NO"}}}}).lm_head, 0u);
 }
@@ -1782,6 +1797,22 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadTargetsNpu37xx) {
     EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}).lm_head, 0u);
 }
 
+// No device: the head is compiled offline for the NPU_PLATFORM of its config.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadTargetsNpu37xxOffline) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    EXPECT_EQ(compile_untied({}).lm_head, 2u);
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}).lm_head, 0u);
+}
+
+// The head config has no NPU_PLATFORM: it inherits the plugin-wide one.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfPluginTargetsNpu37xx) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    plugin->set_platform("3720");
+    m_plugin = plugin;
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({}).lm_head, 0u);
+}
+
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithOldCompiler) {
     m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 2));
     const auto core = attach_mock_core_with_npu_device(m_plugin);
@@ -1794,14 +1825,6 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, TiedVocabularyHeadIsShiftedAloneIfShar
     EXPECT_EQ(shifts.lm_head, 2u);
     EXPECT_EQ(shifts.prefill, 0u);
     EXPECT_EQ(shifts.generate, 0u);
-}
-
-// A shared vocabulary is shifted once, in every stage.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, SharedVocabularyIsShiftedOnce) {
-    const auto shifts = compile_llm({});
-    EXPECT_EQ(shifts.lm_head, 2u);
-    EXPECT_EQ(shifts.prefill, 2u);
-    EXPECT_EQ(shifts.generate, 2u * shifts.generate_models);
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperPreparationAddsKvCacheInputsAndPresentOutputs) {

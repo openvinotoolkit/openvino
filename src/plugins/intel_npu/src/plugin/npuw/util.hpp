@@ -13,7 +13,6 @@
 
 #include "llm_compiled_model_utils.hpp"
 #include "logging.hpp"
-#include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
@@ -38,6 +37,10 @@ ov::Tensor tensor_from_const(const std::shared_ptr<ov::Node>& node);
 // In case of working with memory which will be detached later (Constant will be freed),
 // we need to explicitly create a tensor which owns the memory during the execution.
 ov::Tensor copy_tensor_from_const(const std::shared_ptr<ov::Node>& node);
+
+// True if a value of the constant is f16-subnormal: non-zero and below 2^-14 in magnitude.
+// False for a null constant.
+bool has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant);
 
 bool starts_with(const std::string& str, const std::string& prefix);
 
@@ -431,10 +434,6 @@ inline std::optional<int> isPastKeyValuesValue(const std::string& str) {
 std::optional<int> isPresentKeyValuesKey(const std::string& str);
 std::optional<int> isPresentKeyValuesValue(const std::string& str);
 bool isKVCacheName(const std::string& str);
-
-// The smallest positive normal f16 value, 2^-14. Smaller non-zero magnitudes are subnormal.
-// NB: std::numeric_limits<ov::float16>::min() is 2^-15, a subnormal.
-inline constexpr ov::float16 f16_min_normal = ov::float16::from_bits(0x0400);
 
 namespace constants {
 inline constexpr const char* past_key_values = "past_key_values";

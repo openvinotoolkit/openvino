@@ -8,6 +8,7 @@
 #include <cctype>
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <intel_npu/config/config.hpp>
 #include <iomanip>
 #include <openvino/core/parallel.hpp>
@@ -1646,4 +1647,18 @@ std::shared_ptr<ov::op::v0::Parameter> ov::npuw::util::find_mask_parameter(const
         return std::static_pointer_cast<ov::op::v0::Parameter>(mask_in_node);
     }
     return nullptr;
+}
+
+bool ov::npuw::util::has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant) {
+    if (!constant) {
+        return false;
+    }
+    // The smallest positive normal f16 value, 2^-14.
+    // NB: std::numeric_limits<ov::float16>::min() is 2^-15, a subnormal.
+    const float f16_min_normal = ov::float16::from_bits(0x0400);
+    const auto values = constant->cast_vector<float>();
+    return std::any_of(values.begin(), values.end(), [f16_min_normal](float value) {
+        const float magnitude = std::fabs(value);
+        return magnitude != 0.0f && magnitude < f16_min_normal;
+    });
 }

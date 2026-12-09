@@ -5,13 +5,11 @@
 #include "insert_vocab_sub128.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "../logging.hpp"
-#include "../util.hpp"
 #include "cut_lm_head.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
@@ -300,18 +298,6 @@ std::vector<ov::npuw::Vocab> ov::npuw::find_lm_head_vocabs(const std::shared_ptr
     rewrite.add_matcher<CollectVocabCandidates>(vocabs, matched, true);
     rewrite.run_on_model(model);
     return vocabs;
-}
-
-bool ov::npuw::has_f16_subnormal_scale(const Vocab& vocab) {
-    if (!vocab.scale) {
-        return false;
-    }
-    const float f16_min_normal = ov::npuw::util::f16_min_normal;
-    const auto values = vocab.scale->cast_vector<float>();
-    return std::any_of(values.begin(), values.end(), [f16_min_normal](float value) {
-        const float magnitude = std::fabs(value);
-        return magnitude != 0.0f && magnitude < f16_min_normal;
-    });
 }
 
 ov::npuw::DetectVocabSharing::DetectVocabSharing(bool& shared) : m_shared(shared) {}
