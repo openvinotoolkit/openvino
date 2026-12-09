@@ -63,7 +63,8 @@ ov::Any PluginConfig::get_property(const std::string& name, OptionVisibility all
     }
 
     auto option = get_option_ptr(name);
-    OPENVINO_ASSERT((allowed_visibility & option->get_visibility()) == option->get_visibility(),
+    const auto visibility = property_visibility(option->get_visibility());
+    OPENVINO_ASSERT((property_visibility(allowed_visibility) & visibility) == visibility,
                     "Couldn't get unknown property: ",
                     name);
 
@@ -83,7 +84,8 @@ void PluginConfig::set_user_property(const ov::AnyMap& config, OptionVisibility 
 
     for (auto& [name, val] : config) {
         auto option = get_option_ptr(name);
-        if ((allowed_visibility & option->get_visibility()) != option->get_visibility()) {
+        const auto visibility = property_visibility(option->get_visibility());
+        if ((property_visibility(allowed_visibility) & visibility) != visibility) {
             OPENVINO_THROW("Couldn't set unknown property: ", name);
         }
         if (!option->is_valid_value(val)) {
@@ -139,7 +141,6 @@ bool PluginConfig::visit_attributes(ov::AttributeVisitor& visitor) {
 void PluginConfig::apply_env_options() {
     ov::AnyMap env_properties = read_env();
     cleanup_unsupported(env_properties);
-    filter_external_options(env_properties);
     for (auto& [name, val] : env_properties) {
         util::log_message("Non default env value for " + name + " = " + val.as<std::string>());
     }
@@ -150,7 +151,6 @@ void PluginConfig::apply_config_options(std::string_view device_name, const std:
     if (!config_path.empty()) {
         ov::AnyMap config_properties = read_config_file(config_path, device_name);
         cleanup_unsupported(config_properties);
-        filter_external_options(config_properties);
         for (auto& [name, val] : config_properties) {
             util::log_message("Non default config value for " + name + " = " + val.as<std::string>());
         }
@@ -225,6 +225,9 @@ void PluginConfig::cleanup_unsupported(ov::AnyMap& config) const {
             return o.first == name;
         });
         if (opt_it == m_options_map.end() || opt_it->second->get_visibility() == OptionVisibility::DEBUG_GLOBAL) {
+            it = config.erase(it);
+        } else if (opt_it->second->get_visibility() == OptionVisibility::RELEASE_EXPLICIT) {
+            util::log_message("Ignoring external configuration for " + name + "; use an explicit property instead");
             it = config.erase(it);
         } else {
             ++it;

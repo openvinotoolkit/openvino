@@ -17,7 +17,6 @@
 #include "intel_gpu/runtime/stream.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/core/log_util.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/grouped_matmul.hpp"
@@ -216,13 +215,6 @@ bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     PluginConfig::finalize(ctx.get(), nullptr);
-}
-
-void ExecutionConfig::filter_external_options(ov::AnyMap& options) const {
-    const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
-    if (options.erase(option.name()) != 0) {
-        ov::util::log_message(std::string("Ignoring external configuration for ") + option.name() + "; use an explicit GPU-wide or per-model property instead");
-    }
 }
 
 void ExecutionConfig::apply_weightless_options() {

@@ -44,7 +44,6 @@ struct ExecutionConfig : public ov::PluginConfig {
     bool visit_attributes(ov::AttributeVisitor& visitor);
 
 protected:
-    void filter_external_options(ov::AnyMap& options) const override;
     void finalize_impl(const IRemoteContext* context) override;
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
     void apply_rt_info(const IRemoteContext* context, const ov::RTMap& rt_info, bool is_llm, bool is_paged_attention_model, bool has_lora);
