@@ -9882,6 +9882,142 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_nonpad) {
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset24_qk_mode3_softmax_precision_float16) {
+    // FLOAT16 softmax precision rounds these probabilities differently from FLOAT32. Mode 3 returns the
+    // probabilities, while Y verifies that the same rounded values are used for the attention output.
+    auto model = convert_model("attention_opset24_qk_mode3_softmax_precision_float16.onnx");
+    ASSERT_EQ(model->get_output_size(), 2);
+    EXPECT_EQ(model->output(0).get_element_type(), element::f32);
+    EXPECT_EQ(model->output(1).get_element_type(), element::f32);
+
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f});  // Q: (1, 1, 1, 1)
+    test_case.add_input<float>({0.0f, 1.0f});  // K: (1, 1, 2, 1)
+    test_case.add_input<float>({0.0f, 1.0f});  // V: (1, 1, 2, 1)
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.73095703125f});
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {0.26904296875f, 0.73095703125f});
+    test_case.run_with_tolerance_as_fp(1e-6f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_mask_nonpad) {
+    // Attention-25 non-causal window (left=1, right=1) with an external cache and a rank-3 (heads, q, kv)
+    // float mask: per-batch offset = nonpad - seq_q = [0, 2] and the (B, 1, q, kv) window mask broadcasts
+    // against the head mask.
+    auto model = convert_model("attention_opset25_window_mask_nonpad.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    // Q: (2, 2, 3, 2)
+    test_case.add_input<float>({-0.431719f, -1.392874f, 0.311571f, -0.013235f, 1.449708f,  0.298153f,
+                                -0.829896f, -1.596159f, 0.613438f, -0.317597f, -0.073997f, -0.608631f,
+                                -1.999873f, 0.908241f,  0.482980f, 0.221878f,  0.664029f,  -1.245807f,
+                                1.968879f,  -0.318649f, 0.359768f, 0.746171f,  -2.724859f, 1.675379f});
+    // K: (2, 2, 5, 2)
+    test_case.add_input<float>({0.056233f,  -1.699245f, -0.361357f, 2.729750f, -0.238849f, -1.423958f, -0.164901f,
+                                0.385372f,  -0.620366f, -0.602932f, 1.181076f, 0.833703f,  -0.005874f, -0.069044f,
+                                0.146354f,  -0.433386f, -0.010127f, 0.136516f, 1.476761f,  -1.166480f, 0.940036f,
+                                1.672792f,  -0.856898f, 0.185986f,  0.251807f, -0.162204f, -0.478272f, -0.999731f,
+                                -2.212051f, 0.574151f,  -3.272524f, 0.509714f, 0.914891f,  -1.032935f, 0.562836f,
+                                0.715068f,  0.716203f,  -0.444513f, 0.350313f, 0.202487f});
+    // V: (2, 2, 5, 2)
+    test_case.add_input<float>({-0.807595f, -0.526557f, 0.649292f,  -0.540208f, 0.450641f, 0.094713f,  -0.234247f,
+                                0.114594f,  0.341170f,  0.072357f,  0.183245f,  0.692184f, -0.163906f, 0.215269f,
+                                -0.188799f, 0.415668f,  -0.111798f, 0.722783f,  1.117622f, -1.386274f, 1.406525f,
+                                1.192743f,  -0.771200f, 2.403416f,  0.240951f,  0.531411f, 1.710177f,  -0.622358f,
+                                -1.102328f, -0.322182f, 0.179700f,  0.398526f,  0.709614f, 1.704269f,  -0.771785f,
+                                -1.208938f, 0.320137f,  -0.022156f, -0.069172f, -1.362387f});
+    // attn_mask: (2, 3, 5)
+    test_case.add_input<float>({0.675049f,  0.657406f,  -0.282822f, 2.719757f,  -1.184054f, 1.023757f,
+                                -0.576065f, -0.854379f, -1.169278f, 1.033599f,  -0.605936f, -0.482487f,
+                                -0.402067f, 0.430660f,  1.180388f,  0.359208f,  1.289235f,  1.390918f,
+                                -0.385057f, 0.374298f,  0.944249f,  0.803606f,  0.181938f,  1.640372f,
+                                -0.158450f, -0.135480f, 0.444681f,  -0.078230f, -0.911525f, 1.182092f});
+    // nonpad_kv_seqlen: (2,)
+    test_case.add_input<int64_t>({3, 5});
+    // Y: (2, 2, 3, 2)
+    test_case.add_expected_output<float>(
+        Shape{2, 2, 3, 2},
+        {-0.787153f, -0.526749f, -0.476264f, -0.461114f, 0.582036f,  -0.325248f, -0.140900f, 0.246874f,
+         0.002105f,  0.489047f,  -0.174051f, 0.296943f,  0.908618f,  0.342141f,  -0.517473f, -0.172269f,
+         1.176148f,  -0.565362f, 0.250653f,  0.726117f,  -0.007918f, -0.498463f, -0.058460f, -1.325509f});
+    test_case.run_with_tolerance_as_fp(1e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_softmax_precision) {
+    // Attention-25 causal window (left=1) on the manual path (softcap=1.5, qk_matmul_output_mode=3) with
+    // softmax_precision=DOUBLE: the softmax runs in f64 and is cast back to f32.
+    auto model = convert_model("attention_opset25_window_softmax_precision.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    // Q: (1, 2, 4, 3)
+    test_case.add_input<float>({0.130409f,  1.072994f, 1.295540f,  -1.100732f, 0.674474f, -0.360101f,
+                                0.384637f,  0.748627f, -0.584910f, -0.841594f, 0.134952f, -0.180170f,
+                                -0.380386f, 0.462040f, -0.022630f, 0.610363f,  0.766956f, -0.552962f,
+                                -0.393257f, 0.432021f, 0.361142f,  0.292042f,  1.563526f, 1.627654f});
+    // K: (1, 2, 4, 3)
+    test_case.add_input<float>({-1.512509f, 0.163705f,  -0.108880f, -0.857918f, -1.475806f, -2.079685f,
+                                -0.193248f, -0.373471f, 0.291547f,  -0.225576f, 0.809838f,  1.168950f,
+                                -0.639414f, -0.498146f, 1.347793f,  -0.801831f, 1.734153f,  2.088470f,
+                                -0.294686f, 0.149467f,  0.443523f,  -1.194337f, 2.082065f,  -2.073997f});
+    // V: (1, 2, 4, 3)
+    test_case.add_input<float>({-0.008604f, -0.318292f, 2.031203f,  0.124819f,  -1.399824f, 0.561146f,
+                                0.344528f,  1.324734f,  -1.703700f, 1.021099f,  1.108161f,  -0.624097f,
+                                -0.895647f, -0.620975f, 1.097657f,  0.832252f,  -0.455065f, 0.904186f,
+                                1.306247f,  -0.288401f, 1.199575f,  -0.388868f, -0.342720f, -0.121019f});
+    // Y: (1, 2, 4, 3)
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 4, 3},
+        {-0.008604f, -0.318292f, 2.031203f, 0.041407f,  -0.723685f, 1.480179f,  0.225197f,  -0.155059f,
+         -0.473591f, 0.685625f,  1.215547f, -1.159412f, -0.895647f, -0.620975f, 1.097657f,  0.223119f,
+         -0.513553f, 0.972390f,  0.988371f, -0.400171f, 1.001478f,  0.763179f,  -0.305803f, 0.776493f});
+    // qk_matmul_output: (1, 2, 4, 4)
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 4, 4},
+        {1.000000f, 0.000000f, 0.000000f, 0.000000f, 0.625168f, 0.374832f, 0.000000f, 0.000000f,
+         0.000000f, 0.543131f, 0.456869f, 0.000000f, 0.000000f, 0.000000f, 0.495844f, 0.504156f,
+         1.000000f, 0.000000f, 0.000000f, 0.000000f, 0.352528f, 0.647472f, 0.000000f, 0.000000f,
+         0.000000f, 0.670631f, 0.329369f, 0.000000f, 0.000000f, 0.000000f, 0.679628f, 0.320372f});
+    test_case.run_with_tolerance_as_fp(1e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_past_fully_masked) {
+    // Attention-25 window (left=0, right=0) with an internal KV cache on the SDPA path: query i attends only
+    // key 2+i, so queries 1 and 2 have no visible key (seq_kv=3) and yield zero rows.
+    auto model = convert_model("attention_opset25_window_past_fully_masked.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    // Q: (1, 1, 3, 2)
+    test_case.add_input<float>({0.306634f, -2.051779f, -1.050999f, -2.338908f, 0.637408f, 1.266028f});
+    // K: (1, 1, 1, 2)
+    test_case.add_input<float>({1.459945f, -1.962082f});
+    // V: (1, 1, 1, 2)
+    test_case.add_input<float>({0.052830f, -1.184392f});
+    // past_key: (1, 1, 2, 2)
+    test_case.add_input<float>({-1.352038f, -0.573622f, -1.301161f, 2.044911f});
+    // past_value: (1, 1, 2, 2)
+    test_case.add_input<float>({-1.483091f, -0.995290f, -0.181237f, 0.045532f});
+    // Y: (1, 1, 3, 2)
+    test_case.add_expected_output<float>(Shape{1, 1, 3, 2},
+                                         {0.052830f, -1.184392f, 0.000000f, 0.000000f, 0.000000f, 0.000000f});
+    test_case.run_with_tolerance_as_fp(1e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_large) {
+    // Attention-25 window with right_window_size=INT64_MAX and an internal KV cache (offset 2): the right
+    // side behaves as unbounded (no int64 overflow of offset + right), the left side keeps keys >= 1+i.
+    auto model = convert_model("attention_opset25_window_large.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    // Q: (1, 1, 2, 2)
+    test_case.add_input<float>({0.409240f, 0.306313f, -0.985481f, 0.085502f});
+    // K: (1, 1, 2, 2)
+    test_case.add_input<float>({-0.462332f, 0.588204f, 0.836533f, -0.274267f});
+    // V: (1, 1, 2, 2)
+    test_case.add_input<float>({1.934746f, -2.443907f, 1.434407f, -0.025446f});
+    // past_key: (1, 1, 2, 2)
+    test_case.add_input<float>({-0.074047f, 0.330057f, 0.448682f, 0.009183f});
+    // past_value: (1, 1, 2, 2)
+    test_case.add_input<float>({-0.520368f, -0.408668f, -0.111161f, 0.758404f});
+    // Y: (1, 1, 2, 2)
+    test_case.add_expected_output<float>(Shape{1, 1, 2, 2}, {1.054732f, -0.477854f, 1.795937f, -1.772953f});
+    test_case.run_with_tolerance_as_fp(1e-4f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_invalid_window) {
     EXPECT_THROW(convert_model("attention_opset25_invalid_window.onnx"), ov::Exception);
 }

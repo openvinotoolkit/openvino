@@ -4,6 +4,7 @@
 
 #include "utils/attention.hpp"
 
+#include <algorithm>
 #include <limits>
 
 #include "core/null_node.hpp"
@@ -123,10 +124,10 @@ struct PreparedQKV {
     bool q_is_3d = false;
 };
 
-// Shared prologue for ONNX Attention opset-23/-24: validates input ranks, reshapes 3D inputs to 4D,
+// Shared prologue for ONNX Attention opset-23/-24/-25: validates input ranks, reshapes 3D inputs to 4D,
 // concatenates the KV cache along the sequence axis, captures present_key/present_value (before head
 // expansion) and expands K/V heads for grouped-query attention. This logic is identical across the
-// two opset versions; only the mask construction and attention core differ.
+// opset versions; only the mask construction and attention core differ.
 PreparedQKV prepare_qkv(const ov::frontend::onnx::Node& node,
                         const ov::OutputVector& inputs,
                         bool has_past_key,
@@ -272,6 +273,10 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
                          right_window_size >= -1,
                          "right_window_size must be -1 or non-negative, got: ",
                          right_window_size);
+        // Sizes beyond any sequence length act as unbounded; clamping keeps offset +/- size within int64.
+        constexpr int64_t max_window_size = std::numeric_limits<int32_t>::max();
+        left_window_size = std::min(left_window_size, max_window_size);
+        right_window_size = std::min(right_window_size, max_window_size);
     }
     const bool has_window = left_window_size >= 0 || right_window_size >= 0;
 
@@ -324,12 +329,12 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
             "), got: ",
             attn_mask.get_element_type());
         if (attn_mask.get_element_type() == ov::element::boolean) {
-            // opset-24 always converts; opset-23 only when the manual path will be taken.
+            // opset-24+ always converts; opset-23 only when the manual path will be taken.
             bool must_convert = is_opset24 || softcap > 0.0f || qk_matmul_output_mode >= 0 || is_causal;
             if (must_convert)
                 attn_mask = convert_boolean_mask(attn_mask, compute_type);
         }
-        if (is_opset24)  // opset-24 pads mask last dim to total seq_kv length
+        if (is_opset24)  // opset-24+ pads mask last dim to total seq_kv length
             attn_mask = pad_attn_mask_last_dim(attn_mask, K);
     } else {
         auto zero_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
@@ -378,7 +383,7 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
     ov::Output<ov::Node> Y;
     ov::Output<ov::Node> qk_debug_output;
 
-    // opset-24 forces the manual path when nonpad_kv_seqlen is present. The SDPA path does not honor
+    // opset-24+ forces the manual path when nonpad_kv_seqlen is present. The SDPA path does not honor
     // softmax_precision: OpenVINO SDPA implementations accumulate the softmax in f32 already.
     if (softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad) {
         auto results = build_manual_attention(Q,
