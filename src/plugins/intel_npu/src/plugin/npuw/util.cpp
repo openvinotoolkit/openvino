@@ -1277,9 +1277,9 @@ bool ov::npuw::util::matchQSAStateString(const std::string& input, const std::st
 }
 
 bool ov::npuw::util::starts_with_past_lincache(const std::string& input_name) {
-    static constexpr const char* past_lin_caches[] = {
-        "cache_params.past.conv", "cache_params.past.ple_conv", "cache_params.past.ssm"
-    };
+    static constexpr const char* past_lin_caches[] = {"cache_params.past.conv",
+                                                      "cache_params.past.ple_conv",
+                                                      "cache_params.past.ssm"};
     for (const auto* prefix : past_lin_caches) {
         if (ov::npuw::util::starts_with(input_name, prefix)) {
             return true;

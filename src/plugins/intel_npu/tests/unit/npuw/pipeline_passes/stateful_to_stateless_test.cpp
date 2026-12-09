@@ -466,14 +466,14 @@ TEST(StatefulToStatelessTest, PleConvNamesAndShapesArePreserved) {
                              ? make_cache_state(beam_idx, variable_name, ov::element::f32, {-1, 16, 9}, {1, 16, 9})
                              : make_cache_state(variable_name, ov::element::f32, {-1, 16, 9}, {1, 16, 9});
         auto conv_state = make_cache_state(beam_idx,
-                                          "cache_params.past.conv.0cache_params.present.conv.0",
-                                          ov::element::f32,
-                                          {-1, 16, 4},
-                                          {1, 16, 4});
-        auto model = std::make_shared<ov::Model>(
-            ov::ResultVector{std::make_shared<ov::op::v0::Result>(ple_state.output)},
-            ov::SinkVector{ple_state.assign, conv_state.assign},
-            ov::ParameterVector{beam_idx});
+                                           "cache_params.past.conv.0cache_params.present.conv.0",
+                                           ov::element::f32,
+                                           {-1, 16, 4},
+                                           {1, 16, 4});
+        auto model =
+            std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(ple_state.output)},
+                                        ov::SinkVector{ple_state.assign, conv_state.assign},
+                                        ov::ParameterVector{beam_idx});
 
         ASSERT_NO_THROW(ov::pass::StatefulToStateless().run_on_model(model));
         EXPECT_TRUE(model->get_sinks().empty());

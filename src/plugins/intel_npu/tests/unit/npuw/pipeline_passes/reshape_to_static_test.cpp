@@ -194,7 +194,7 @@ TEST_F(ReshapeToStaticPassTest, NgramEmbeddingsPreserveLayerAndEmbeddingAxes) {
     auto ngram = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 3, 16});
     ngram->output(0).set_names({"ngram_embeddings"});
     auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(ngram)},
-                                           ov::ParameterVector{ngram});
+                                             ov::ParameterVector{ngram});
     for (const uint32_t input_size : {128u, 1u}) {
         ASSERT_TRUE(ov::npuw::ReshapeToStatic(input_size, 256, {0, 2}, 0).run_on_model(model));
         EXPECT_EQ(model->input("ngram_embeddings").get_shape(), (ov::Shape{1, input_size, 3, 16}));
