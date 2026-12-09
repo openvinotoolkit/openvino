@@ -3,12 +3,12 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
-// Common base of the NVIDIA compatibility prelude: extension pragmas and feature macros the later compat_*.cl files
-// share; code used by a single feature belongs in that feature's file.
+// Common base of the NVIDIA compatibility prelude: the extension pragmas the later compat_*.cl files share; code and
+// macros used by a single feature belong in that feature's file.
 //
 // kernels_cache.cpp puts the prelude ahead of the batch headers, in the order of nvidia_prelude_names:
 //     nvidia/compat_common.cl   this file
-//     nvidia/compat_half.cl     half limits, math, conversions, reinterprets, vload/vstore, relational
+//     nvidia/compat_half.cl     cl_khr_fp16 macro, half limits, math, conversions, as_*, vload/vstore, relational
 //     nvidia/compat_wg.cl       work-group collectives
 // Each file relies only on the ones before it, and lists them instead of #including them: primitive_db_gen.py strips
 // #include from batch headers, and its dependency sort fails on include graphs that reach a header along two paths.
@@ -23,13 +23,10 @@
 
 #ifdef __NV_CL_C_VERSION
 
+// half needs this pragma: without it the compiler rejects the type. compat_half.cl and compat_wg.cl both declare half
+// code, so it lives here; the cl_khr_fp16 macro is defined in compat_half.cl, whose built-ins it relies on.
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
-// The NVIDIA compiler accepts half once the pragma enables it, but does not define the cl_khr_fp16 macro, which the
-// common batch headers test to declare their half code (common.cl, int2_utils.cl, int4_utils.cl,
-// sub_group_shuffle.cl); sycl_device_detector.cpp lists only devices with aspect::fp16.
-#ifndef cl_khr_fp16
-#define cl_khr_fp16 1
-#endif
+
 // Work-item ids.
 // The work-item built-ins are used as the compiler provides them. NVVM expands each call into reads of %tid, %ntid,
 // %ctaid and the %envreg registers the NVIDIA OpenCL runtime fills in. cuLaunchKernel never sets the latter, so they

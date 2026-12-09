@@ -3,15 +3,31 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
-// half support for the native NVIDIA OpenCL compiler, which enables cl_khr_fp16 but leaves most of the half built-ins
-// out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets, vloadN / vstoreN, prefetch and the
-// relational built-ins. The half atomics of cl_ext_float_atomics are not provided, as no kernel uses them: a kernel
-// that does fails to compile.
+// half support for the native NVIDIA OpenCL compiler, which accepts half once the cl_khr_fp16 pragma enables it but
+// leaves most of the half built-ins out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets,
+// vloadN / vstoreN, prefetch and the relational built-ins. It also defines the cl_khr_fp16 macro (see below). The
+// half atomics of cl_ext_float_atomics are not provided, as no kernel uses them: a kernel that does fails to compile.
 //
 // Depends on:
-//     nvidia/compat_common.cl   cl_khr_fp16
+//     nvidia/compat_common.cl   the cl_khr_fp16 pragma
 
 #ifdef __NV_CL_C_VERSION
+
+// --------------------------------------------------------------------------------------------------------------------
+// cl_khr_fp16 macro
+// --------------------------------------------------------------------------------------------------------------------
+// NVIDIA ships cl_khr_fp16 as experimental: the pragma enables half and its arithmetic, but the driver does not report
+// the extension in CL_DEVICE_EXTENSIONS, the compiler does not define the cl_khr_fp16 macro, and most half built-ins
+// are missing (NVIDIA OpenCL release notes, e.g. 536.67). This file supplies the built-ins the kernels use and
+// sycl_device_detector.cpp lists only devices with aspect::fp16, so the macro is defined here for the common batch
+// headers that test it to declare their half code (common.cl, int2_utils.cl, int4_utils.cl, sub_group_shuffle.cl).
+// This does not make the compiler conform to cl_khr_fp16. A driver that defines the macro itself skips this #define;
+// the overloads below may then collide with the driver's own half built-ins and must be revisited. They are not put
+// under #ifndef cl_khr_fp16 either: the half8 -> float8 and fma workarounds among them fix compiler behaviour rather
+// than missing built-ins, and would drop out silently while the compiler still needs them.
+#ifndef cl_khr_fp16
+#define cl_khr_fp16 1
+#endif
 
 // --------------------------------------------------------------------------------------------------------------------
 // Limits

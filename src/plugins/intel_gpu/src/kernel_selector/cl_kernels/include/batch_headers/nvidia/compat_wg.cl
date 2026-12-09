@@ -25,7 +25,7 @@
 // collective; each call ends with a barrier, so consecutive calls can reuse the shared buffer.
 //
 // Depends on:
-//     nvidia/compat_common.cl   cl_khr_fp16 (the half overloads)
+//     nvidia/compat_common.cl   the cl_khr_fp16 pragma (the half overloads; they need no compat_half.cl built-in)
 
 #ifdef __NV_CL_C_VERSION
 
