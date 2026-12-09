@@ -809,7 +809,6 @@ def main():
     parser.add_argument("--embedding-oracle")
     parser.add_argument("--out-dir", type=Path, default=Path(__file__).parent / "test_data/arch_accuracy")
     parser.add_argument("--architectures", nargs="+", default=list(CASES))
-    parser.add_argument("--header-dir", type=Path, help="also write header-only conversion fixtures")
     args = parser.parse_args()
     if not args.embedding_oracle and any(CASES[arch].get("embedding_output") or CASES[arch].get("classifier")
                                          for arch in args.architectures):
@@ -878,16 +877,6 @@ def main():
             finite = logits[np.isfinite(logits)]
             assert not np.isnan(logits).any() and np.linalg.norm(finite) > 0
             save_npz(args.out_dir / f"{arch}.npz", {"model": np.fromfile(model, dtype=np.uint8), "logits": logits, **extra})
-            if args.header_dir:
-                from gen_arch_fixtures import strip_to_header
-                args.header_dir.mkdir(parents=True, exist_ok=True)
-                filename = f"{arch}.gguf.hdr"
-                _, data_bytes, _ = strip_to_header(model, args.header_dir / filename)
-                manifest = args.header_dir / "manifest.txt"
-                lines = manifest.read_text().splitlines() if manifest.exists() else []
-                lines = [line for line in lines if not line.startswith(filename + " ")]
-                lines.append(f"{filename} {data_bytes} convert")
-                manifest.write_text("\n".join(lines) + "\n")
             print(f"{arch}: {model.stat().st_size} bytes, reference logits {logits.shape}", flush=True)
 
 
