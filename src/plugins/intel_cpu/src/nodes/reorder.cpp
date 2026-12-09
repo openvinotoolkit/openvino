@@ -8,6 +8,7 @@
 #include <oneapi/dnnl/dnnl_types.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -149,7 +150,7 @@ void Reorder::initSupportedPrimitiveDescriptors() {
                    config.inConfs[0].getMemDesc()->hasLayoutType(LayoutType::ncsp) &&
                    config.outConfs[0].getMemDesc()->hasLayoutType(LayoutType::nspc) &&
                    config.inConfs[0].getMemDesc()->getPrecision() == config.outConfs[0].getMemDesc()->getPrecision() &&
-                   config.inConfs[0].getMemDesc()->getPrecision().size() == 1) {
+                   config.inConfs[0].getMemDesc()->getPrecision().bitwidth() == CHAR_BIT) {
             // oneDNN doesn't provide JIT reorder impl for non-avx2 targets so we fallback on simple c++ implementation
             // which shows better perf
             isNcsp2NspcCase = true;

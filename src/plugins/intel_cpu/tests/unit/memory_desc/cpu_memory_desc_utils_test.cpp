@@ -14,6 +14,7 @@
 
 #include "memory_desc/cpu_blocked_memory_desc.h"
 #include "nodes/common/blocked_desc_creator.h"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/strides.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -191,4 +192,13 @@ TEST(CpuBlockedMemoryDescTest, U1NspcDescriptorPacksWholeBytesPerPixel) {
         EXPECT_EQ(desc.getCurrentMemSize(), pixels * ((channels + 7) / 8));
         EXPECT_EQ(desc.getStrides().at(2), (channels + 7) / 8 * 8);
     }
+}
+
+TEST(CpuBlockedMemoryDescTest, U1NspcChannelPaddingSurvivesCloneWithNewDims) {
+    const auto& nspcCreator = BlockedDescCreator::getCommonCreators().at(LayoutType::nspc);
+    const auto desc = nspcCreator->createDesc(ov::element::u1, Shape{ov::PartialShape{1, 5, -1, -1}});
+    const auto cloned = desc.cloneWithNewDims({1, 5, 1, 16});
+
+    EXPECT_EQ(cloned->getCurrentMemSize(), 16U);
+    EXPECT_EQ(cloned->as<CpuBlockedMemoryDesc>()->getStrides().at(2), 8U);
 }

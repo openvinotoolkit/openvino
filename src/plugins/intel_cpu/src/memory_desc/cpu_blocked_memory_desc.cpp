@@ -302,8 +302,15 @@ MemoryDescPtr CpuBlockedMemoryDesc::cloneWithNewDimsImp(const VectorDims& dims) 
 
     VectorDims newBlockedDims(order.size());
 
-    for (size_t i = 0; i < dims.size(); ++i) {
-        newBlockedDims[i] = dims[order[i]];
+    const auto rank = dims.size();
+    for (size_t i = 0; i < rank; ++i) {
+        const auto idx = order[i];
+        // an unblocked dim padded at creation (whole-byte u1 channels) keeps its padding while it is unchanged
+        const bool keepPadding = dims[idx] == shape.getDims()[idx] && blockedDims[i] != Shape::UNDEFINED_DIM &&
+                                 std::none_of(order.begin() + rank, order.end(), [idx](size_t o) {
+                                     return o == idx;
+                                 });
+        newBlockedDims[i] = keepPadding ? blockedDims[i] : dims[idx];
     }
 
     for (size_t i = dims.size(); i < order.size(); ++i) {
