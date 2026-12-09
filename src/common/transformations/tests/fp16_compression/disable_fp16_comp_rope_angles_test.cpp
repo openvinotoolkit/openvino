@@ -16,9 +16,11 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -60,6 +62,7 @@
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "openvino/op/util/variable.hpp"
 #include "openvino/op/util/variable_context.hpp"
+#include "openvino/op/util/variable_value.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
@@ -181,6 +184,16 @@ std::shared_ptr<v0::Convert> converted_to_f16(const ov::Output<ov::Node>& output
     auto convert = std::make_shared<v0::Convert>(output, ov::element::f16);
     ov::pass::disable_constant_folding(convert);
     return convert;
+}
+
+// The Clamp to the f16 range, kept in f32, that the other consumers of a kept ReadValue read: converted to f16 after it
+// (AlignMixedFP32FP16Types), the state is saturated to the f16 range as ConvertPrecision saturates a Constant, NaN kept
+std::shared_ptr<ov::Node> clamped_to_f16(const ov::Output<ov::Node>& state) {
+    auto clamp = std::make_shared<v0::Clamp>(state,
+                                             static_cast<double>(std::numeric_limits<ov::float16>::lowest()),
+                                             static_cast<double>(std::numeric_limits<ov::float16>::max()));
+    keep(clamp);
+    return clamp;
 }
 
 // position_ids -> Unsqueeze/Convert(f32) (in either order, the Convert absent for float positions) -> angles ->
@@ -341,14 +354,14 @@ public:
     }
 };
 
-// The model as the body of a Loop with one iteration; the model inputs are invariant inputs of the Loop
+// The model as the body of a Loop with one iteration, with its sinks; the model inputs are invariant inputs of the Loop
 std::shared_ptr<ov::Model> wrap_in_loop(const std::shared_ptr<ov::Model>& body_model,
                                         bool transformations_allowed = true) {
     ov::ResultVector body_results{
         std::make_shared<v0::Result>(v0::Constant::create(ov::element::boolean, ov::Shape{}, {true}))};
     const auto& results = body_model->get_results();
     body_results.insert(body_results.end(), results.begin(), results.end());
-    const auto body = std::make_shared<ov::Model>(body_results, body_model->get_parameters());
+    const auto body = std::make_shared<ov::Model>(body_results, body_model->get_sinks(), body_model->get_parameters());
 
     const auto trip_count = v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
     const auto condition = v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
@@ -2792,8 +2805,8 @@ constexpr const char* state_init_names[] = {"AddOfParameter", "Constant", "None"
 // ReadValue(initializer) -> Unsqueeze -> * frequencies -> Sin, Cos -> Sin + Cos, and Assign(ReadValue + 1), with a v3
 // or v6 ReadValue/Assign. With reference, the marks of the pass: the ReadValue, the Assign and the update Add are kept
 // in f32 with the angle chain, and so is a followed initializer. with_other_consumer: the ReadValue also feeds a
-// Multiply with a model input, which is not marked and reads the ReadValue itself (a ReadValue is never copied: its
-// other consumers read the f32 state through a Convert to f16, and a copy would be a second reader of the variable).
+// Multiply with a model input, which is not marked; with reference, it reads the state saturated to the f16 range (see
+// clamped_to_f16).
 std::shared_ptr<ov::Model> make_state_positions_model(bool v3_state,
                                                       StateInit init,
                                                       bool with_other_consumer,
@@ -2856,7 +2869,7 @@ std::shared_ptr<ov::Model> make_state_positions_model(bool v3_state,
     if (with_other_consumer) {
         auto y = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
         parameters.push_back(y);
-        outputs.push_back(std::make_shared<v1::Multiply>(read_value, y));
+        outputs.push_back(std::make_shared<v1::Multiply>(reference ? clamped_to_f16(read_value) : read_value, y));
     }
     return std::make_shared<ov::Model>(outputs, ov::SinkVector{assign}, parameters);
 }
@@ -2882,8 +2895,10 @@ TEST_P(DisableFP16CompForRopeAnglesStateTest, MarksStateOfPositions) {
     model_ref = make_state_positions_model(v3_state, init, false, true);
 }
 
-// Another consumer of the ReadValue is not marked, and reads the ReadValue itself.
-TEST_P(DisableFP16CompForRopeAnglesStateTest, LeavesOtherConsumerOfStateUnmarked) {
+// Another consumer of the ReadValue is not marked, and reads the state through a Clamp to the f16 range kept in f32,
+// then a Convert to f16: saturated as ConvertPrecision saturates a Constant initializer (100000 is 65504), not a
+// run-time Convert of the f32 state (inf, and 0 * inf = NaN).
+TEST_P(DisableFP16CompForRopeAnglesStateTest, ClampsStateForOtherConsumer) {
     comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
     const auto& [v3_state, init] = GetParam();
     model = make_state_positions_model(v3_state, init, true, false);
@@ -2900,6 +2915,246 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                                          StateParams{true, StateInit::Constant},
                                          StateParams{true, StateInit::MatMul}),
                          DisableFP16CompForRopeAnglesStateTest::getTestCaseName);
+
+namespace {
+
+// A v6 state of float positions kept in f32 by the pass, as in make_state_positions_model: ReadValue(Constant 2049) ->
+// Unsqueeze -> * inv_freq -> Sin, Cos -> Sin + Cos, and Assign(ReadValue + 1); with reference, the marks of the pass
+struct StatePositions {
+    std::shared_ptr<ov::op::util::Variable> variable;
+    std::shared_ptr<ov::Node> read_value;
+    std::shared_ptr<ov::Node> next;  // the update ReadValue + 1
+    std::shared_ptr<ov::op::Sink> assign;
+    ov::Output<ov::Node> angles;  // Sin + Cos
+};
+
+StatePositions make_state_positions(bool reference) {
+    StatePositions state;
+    state.variable = std::make_shared<ov::op::util::Variable>(
+        ov::op::util::VariableInfo{ov::PartialShape{1, -1}, ov::element::f32, "positions"});
+    state.read_value =
+        std::make_shared<v6::ReadValue>(v0::Constant::create(ov::element::f32, ov::Shape{1, 1}, {2049.0f}),
+                                        state.variable);
+    auto unsqueeze = std::make_shared<v0::Unsqueeze>(state.read_value, i64_constant({-1}));
+    auto angles =
+        std::make_shared<v1::Multiply>(unsqueeze,
+                                       v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
+    auto sin = std::make_shared<v0::Sin>(angles);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    state.next = std::make_shared<v1::Add>(state.read_value, v0::Constant::create(ov::element::f32, {}, {1.0f}));
+    state.assign = std::make_shared<v6::Assign>(state.next, state.variable);
+    if (reference) {
+        keep_all({state.read_value, unsqueeze, angles, sin, cos, state.next, state.assign});
+    }
+    state.angles = std::make_shared<v1::Add>(sin, cos);
+    return state;
+}
+
+// make_state_positions, with the state also read by y * ReadValue and y * (ReadValue + 1). With reference, both read
+// one Clamp of the ReadValue (clamped_to_f16): the first directly, the second through a copy of the kept update
+// without the mark of the pass, on a copy of its Constant. pre_kept_update: the update is kept in f32 before the pass
+// (disable_conversion(node, f16)), and its copy keeps that mark.
+std::shared_ptr<ov::Model> make_state_read_by_copy_model(bool reference, bool pre_kept_update = false) {
+    const auto state = make_state_positions(reference);
+    if (pre_kept_update) {
+        ov::disable_conversion(state.next, ov::element::f16);
+    }
+    auto y = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+    ov::Output<ov::Node> read = state.read_value, update = state.next;
+    if (reference) {
+        read = clamped_to_f16(state.read_value);
+        update = std::make_shared<v1::Add>(read, v0::Constant::create(ov::element::f32, {}, {1.0f}));
+        if (pre_kept_update) {
+            ov::disable_conversion(update.get_node_shared_ptr(), ov::element::f16);
+        }
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{state.angles,
+                                                        std::make_shared<v1::Multiply>(read, y),
+                                                        std::make_shared<v1::Multiply>(update, y)},
+                                       ov::SinkVector{state.assign},
+                                       ov::ParameterVector{y});
+}
+
+// Integer positions -> Convert (kept in f32 with disable_conversion(node, f16) before the pass) -> Unsqueeze -> *
+// inv_freq -> Sin, Cos; the Convert also feeds another Multiply. With reference, the kept chain marked (the Convert
+// with both marks) and the other Multiply reading a copy of the Convert with only the mark of the original: the node
+// it reads without the pass, with inputs not computed in f32 by the pass.
+std::shared_ptr<ov::Model> make_pre_kept_positions_model(bool reference) {
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto convert = std::make_shared<v0::Convert>(position_ids, ov::element::f32);
+    ov::disable_conversion(convert, ov::element::f16);
+    auto unsqueeze = std::make_shared<v0::Unsqueeze>(convert, i64_constant({-1}));
+    auto angles =
+        std::make_shared<v1::Multiply>(unsqueeze,
+                                       v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
+    auto sin = std::make_shared<v0::Sin>(angles);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    std::shared_ptr<ov::Node> other_convert = convert;
+    if (reference) {
+        other_convert = std::make_shared<v0::Convert>(position_ids, ov::element::f32);
+        ov::disable_conversion(other_convert, ov::element::f16);
+        keep_all({convert, unsqueeze, angles, sin, cos});
+    }
+    auto other = std::make_shared<v1::Multiply>(other_convert, v0::Constant::create(ov::element::f32, {}, {3.0f}));
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Add>(sin, cos), other},
+                                       ov::ParameterVector{position_ids});
+}
+
+}  // namespace
+
+// The other consumers of a kept ReadValue read one Clamp of it, the copy of a kept node included: the ReadValue is not
+// copied, so the copy reads the Clamp.
+TEST_F(DisableFP16CompForRopeAnglesTest, ClampsStateOnceForConsumersAndCopies) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    model = make_state_read_by_copy_model(false);
+    model_ref = make_state_read_by_copy_model(true);
+}
+
+// The same with the update kept in f32 before the pass: its copy, with that mark, reads the Clamp too.
+TEST_F(DisableFP16CompForRopeAnglesTest, ClampsStateForCopyOfNodeKeptBefore) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    model = make_state_read_by_copy_model(false, true);
+    model_ref = make_state_read_by_copy_model(true, true);
+}
+
+// Another ReadValue of the kept variable, which does not lead to angles: the state is f32, so it is kept with its
+// followed initializer, and its consumer reads it through a Clamp. Both ReadValues have another consumer, and each
+// reads the Clamp of its own ReadValue: at the first inference, each ReadValue gives its own initializer.
+TEST_F(DisableFP16CompForRopeAnglesTest, KeepsOtherReadValueOfStateVariable) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+    const auto getModel = [](bool reference) {
+        const auto state = make_state_positions(reference);
+        auto start = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+        auto y = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+        auto z = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+        auto initializer = std::make_shared<v1::Add>(start, v0::Constant::create(ov::element::f32, {}, {1.0f}));
+        auto other_read_value = std::make_shared<v6::ReadValue>(initializer, state.variable);
+        ov::Output<ov::Node> read = state.read_value, other_read = other_read_value;
+        if (reference) {
+            keep_all({initializer, other_read_value});
+            read = clamped_to_f16(state.read_value);
+            other_read = clamped_to_f16(other_read_value);
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{state.angles,
+                                                            std::make_shared<v1::Multiply>(read, z),
+                                                            std::make_shared<v1::Multiply>(other_read, y)},
+                                           ov::SinkVector{state.assign},
+                                           ov::ParameterVector{start, y, z});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// A ShapeOf of the kept ReadValue reads only its shape: no Clamp, the ShapeOf is marked and reads the ReadValue.
+TEST_F(DisableFP16CompForRopeAnglesTest, LeavesShapeOfStateUnclamped) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    const auto getModel = [](bool reference) {
+        const auto state = make_state_positions(reference);
+        auto shape = std::make_shared<v3::ShapeOf>(state.read_value);
+        if (reference) {
+            keep(shape);
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{state.angles, shape},
+                                           ov::SinkVector{state.assign},
+                                           ov::ParameterVector{});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+namespace {
+
+// make_state_positions, with the ReadValue also read by a Result, a Convert to i32 and y * ReadValue. With reference,
+// y * ReadValue reads the Clamp of the ReadValue (clamped_to_f16), and so do the Result and the Convert with
+// clamped; otherwise they read the ReadValue and are marked.
+std::shared_ptr<ov::Model> make_state_output_model(bool reference, bool clamped) {
+    const auto state = make_state_positions(reference);
+    auto y = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+    ov::Output<ov::Node> read = state.read_value, value_read = state.read_value;
+    if (reference) {
+        value_read = clamped_to_f16(state.read_value);
+        if (clamped) {
+            read = value_read;
+        }
+    }
+    auto positions = std::make_shared<v0::Result>(read);
+    auto integer_positions = std::make_shared<v0::Convert>(read, ov::element::i32);
+    if (reference && !clamped) {
+        keep_all({positions, integer_positions});
+    }
+    return std::make_shared<ov::Model>(
+        ov::ResultVector{std::make_shared<v0::Result>(state.angles),
+                         positions,
+                         std::make_shared<v0::Result>(integer_positions),
+                         std::make_shared<v0::Result>(std::make_shared<v1::Multiply>(value_read, y))},
+        ov::SinkVector{state.assign},
+        ov::ParameterVector{y});
+}
+
+}  // namespace
+
+// A Result and a Convert of the kept ReadValue: ConvertPrecision with the CPU flags gives them the f32 state as it is
+// without the pass (wrap_into_original_type inserts no Convert to f16 in front of them), so they read the ReadValue
+// itself, marked, with no Clamp; another consumer reads the Clamp.
+TEST_F(DisableFP16CompForRopeAnglesTest, LeavesResultAndConvertOfStateUnclamped) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    model = make_state_output_model(false, false);
+    model_ref = make_state_output_model(true, false);
+}
+
+// The same in the body of a Loop: without the pass, ConvertPrecision converts the variables and Results of a body to
+// f16, so the Result and the Convert read the f16 state, saturated as the other consumers, through the Clamp.
+TEST_F(DisableFP16CompForRopeAnglesTest, ClampsStateForResultAndConvertInBody) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    model = wrap_in_loop(make_state_output_model(false, false));
+    model_ref = wrap_in_loop(make_state_output_model(true, true));
+}
+
+// A node already kept in f32 before the pass and kept by it, with another consumer: that consumer reads a copy without
+// the (f32, f16) mark of the pass, which keeps the mark of the original.
+TEST_F(DisableFP16CompForRopeAnglesTest, CopiesNodeKeptBeforeWithItsMark) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    model = make_pre_kept_positions_model(false);
+    model_ref = make_pre_kept_positions_model(true);
+}
+
+// Running the pass twice (registered by the fixture and here) on the state read by a copy: the same model as one run,
+// with one Clamp and one copy (the second run finds the ReadValue and the update kept, and their other consumers
+// reading the Clamp and the copy, which are not kept).
+TEST_F(DisableFP16CompForRopeAnglesTest, ClampsAndCopiesOnceWhenRunTwice) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+    model = make_state_read_by_copy_model(false);
+    model_ref = make_state_read_by_copy_model(true);
+}
+
+// The same with the update kept in f32 before the pass: the second run does not take its copy, which keeps that mark,
+// for a kept node.
+TEST_F(DisableFP16CompForRopeAnglesTest, ClampsAndCopiesNodeKeptBeforeOnceWhenRunTwice) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+    model = make_state_read_by_copy_model(false, true);
+    model_ref = make_state_read_by_copy_model(true, true);
+}
+
+// The Clamp alone is a change, and a second run makes none.
+TEST_F(RopeAnglesMarksTest, ReportsClampOnceAsChange) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    model = make_state_positions_model(false, StateInit::Constant, true, false);
+    EXPECT_TRUE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model));
+    EXPECT_FALSE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model));
+    model_ref = make_state_positions_model(false, StateInit::Constant, true, true);
+}
+
+// Running the pass twice on the node kept before with another consumer: one copy, as one run.
+TEST_F(DisableFP16CompForRopeAnglesTest, CopiesNodeKeptBeforeOnceWhenRunTwice) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+    model = make_pre_kept_positions_model(false);
+    model_ref = make_pre_kept_positions_model(true);
+}
 
 namespace {
 
@@ -3024,10 +3279,131 @@ TEST(DisableFP16CompForRopeAnglesStateConversionTest, EvaluatesStateInFP32AtEver
     }
 }
 
-// The other consumers of the nodes kept in f32 (except the Sin/Cos, a ReadValue or Assign, and a node already kept in
-// f32) read unmarked copies, so that ConvertPrecision converts them exactly as without the pass: a Constant clamped to
-// the f16 range (not a run-time Convert of the f32 value, inf above 65504), an integer Convert straight to f16
-// (saturated). The copies read the same inputs that are not copied.
+namespace {
+
+// How the state of make_large_state_model gets its first value
+enum class LargeStateInit {
+    Constant,   // a Constant initializer of 100000
+    Parameter,  // a model input initializer, fed 100000
+    SetState,   // no initializer (v6), the state set to 100000 before the first inference
+};
+
+constexpr const char* large_state_init_names[] = {"Constant", "Parameter", "SetState"};
+
+// A state of positions beyond the f16 maximum (100000, then + 1 at each inference): ReadValue -> Unsqueeze -> * 1e-4 ->
+// Sin, Cos -> Sin + Cos, Assign(ReadValue + 1), and the other consumers x * ReadValue, x * (ReadValue + 1) and the
+// ReadValue as a model output. x is the first model input.
+std::shared_ptr<ov::Model> make_large_state_model(LargeStateInit init) {
+    const ov::Shape shape{1, 1};
+    auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+    ov::ParameterVector parameters{x};
+    const auto variable =
+        std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{shape, ov::element::f32, "positions"});
+    std::shared_ptr<ov::Node> read_value;
+    switch (init) {
+    case LargeStateInit::Constant:
+        read_value =
+            std::make_shared<v6::ReadValue>(v0::Constant::create(ov::element::f32, shape, {100000.0f}), variable);
+        break;
+    case LargeStateInit::Parameter:
+        parameters.push_back(std::make_shared<v0::Parameter>(ov::element::f32, shape));
+        read_value = std::make_shared<v6::ReadValue>(parameters.back(), variable);
+        break;
+    case LargeStateInit::SetState:
+        read_value = std::make_shared<v6::ReadValue>(variable);
+        break;
+    }
+    auto angles = std::make_shared<v1::Multiply>(std::make_shared<v0::Unsqueeze>(read_value, i64_constant({-1})),
+                                                 filled_constant(ov::element::f32, {1, 1, half_dim}, 1e-4f));
+    auto next = std::make_shared<v1::Add>(read_value, v0::Constant::create(ov::element::f32, {}, {1.0f}));
+    auto assign = std::make_shared<v6::Assign>(next, variable);
+    return std::make_shared<ov::Model>(ov::OutputVector{std::make_shared<v1::Add>(std::make_shared<v0::Sin>(angles),
+                                                                                  std::make_shared<v0::Cos>(angles)),
+                                                        std::make_shared<v1::Multiply>(read_value, x),
+                                                        std::make_shared<v1::Multiply>(next, x),
+                                                        read_value},
+                                       ov::SinkVector{assign},
+                                       parameters);
+}
+
+}  // namespace
+
+// After ConvertPrecision with the CPU flags, Model::evaluate over three inferences with x = 0, the state 100000 + i:
+// - the angles are computed from the f32 state (100000 is inf in f16, and its Sin NaN);
+// - x * ReadValue and x * (ReadValue + 1) are 0, never NaN: they read the state saturated to 65504, as without the pass
+//   for a Constant initializer (ConvertPrecision clamps it to 65504, and 65504 + 1 is 65504 in f16), not a run-time
+//   Convert of the f32 state (inf, 0 * inf = NaN). Without the pass, a model input initializer or a set state is inf
+//   in f16 (NaN).
+// - the Result of the ReadValue is the f32 state, as in the f32 model. Without the pass, the variable and the model
+//   input stay f32 too, but the initializer and the update are converted to f16: the Result reads 65504 (Constant), inf
+//   (model input) or 100000 then inf (set state).
+// Then, for the set state, one inference with the state set to NaN: every output is NaN, as without the pass (the Clamp
+// keeps NaN, so x * ReadValue is 0 * NaN).
+TEST(DisableFP16CompForRopeAnglesStateConversionTest, SaturatesStateForOtherConsumers) {
+    for (const auto init : {LargeStateInit::Constant, LargeStateInit::Parameter, LargeStateInit::SetState}) {
+        SCOPED_TRACE(large_state_init_names[static_cast<int>(init)]);
+        const auto model = make_large_state_model(init);
+        convert_state_model(model, false);
+        EXPECT_EQ(count_ops_of_type<v0::Clamp>(model), 1u);
+        ov::EvaluationContext context;
+        context.emplace("VariableContext", ov::op::util::VariableContext());
+        const auto set_state = [&](float value) {
+            ov::Tensor state(ov::element::f32, ov::Shape{1, 1});
+            state.data<float>()[0] = value;
+            context.at("VariableContext")
+                .as<ov::op::util::VariableContext>()
+                .set_variable_value(model->get_variables()[0],
+                                    std::make_shared<ov::op::util::VariableValue>(state, false));
+        };
+        const auto infer = [&](ov::TensorVector& outputs) {
+            ov::TensorVector inputs;
+            for (const auto& parameter : model->get_parameters()) {
+                ASSERT_EQ(parameter->get_element_type(), ov::element::f32);
+                ov::Tensor input(ov::element::f32, ov::Shape{1, 1});
+                input.data<float>()[0] = inputs.empty() ? 0.0f : 100000.0f;
+                inputs.push_back(input);
+            }
+            outputs = ov::TensorVector(4);
+            ASSERT_TRUE(model->evaluate(outputs, inputs, context));
+            for (const auto& output : outputs) {
+                ASSERT_EQ(output.get_element_type(), ov::element::f32);
+                ASSERT_GT(output.get_size(), 0u);
+            }
+        };
+        if (init == LargeStateInit::SetState) {
+            set_state(100000.0f);
+        }
+        for (int step = 0; step < 3; ++step) {
+            SCOPED_TRACE("inference " + std::to_string(step));
+            ov::TensorVector outputs;
+            ASSERT_NO_FATAL_FAILURE(infer(outputs));
+            const float state = 100000.0f + static_cast<float>(step);
+            const double angle = static_cast<double>(state) * static_cast<double>(1e-4f);
+            for (size_t i = 0; i < outputs[0].get_size(); ++i) {
+                EXPECT_NEAR(outputs[0].data<float>()[i], std::sin(angle) + std::cos(angle), 5e-3);
+            }
+            EXPECT_EQ(outputs[1].data<float>()[0], 0.0f);
+            EXPECT_EQ(outputs[2].data<float>()[0], 0.0f);
+            EXPECT_EQ(outputs[3].data<float>()[0], state);
+        }
+        if (init == LargeStateInit::SetState) {
+            SCOPED_TRACE("inference with a NaN state");
+            set_state(std::numeric_limits<float>::quiet_NaN());
+            ov::TensorVector outputs;
+            ASSERT_NO_FATAL_FAILURE(infer(outputs));
+            for (size_t i = 0; i < outputs.size(); ++i) {
+                for (size_t j = 0; j < outputs[i].get_size(); ++j) {
+                    EXPECT_TRUE(std::isnan(outputs[i].data<float>()[j])) << "output " << i;
+                }
+            }
+        }
+    }
+}
+
+// The other consumers of the nodes kept in f32 (except the Sin/Cos, a ReadValue, which they read through a Clamp, and
+// an Assign) read unmarked copies, so that ConvertPrecision converts them exactly as without the pass: a Constant
+// clamped to the f16 range (not a run-time Convert of the f32 value, inf above 65504), an integer Convert straight to
+// f16 (saturated). The copies read the same inputs that are not copied.
 
 namespace {
 
@@ -3261,6 +3637,27 @@ TEST_F(RopeAnglesMarksTest, MovesTensorNamesToCopy) {
     model_ref = make_positions_output_model(true);
 }
 
+// The copy is the node of the model without the pass, so it takes the friendly name of the original (the name of the
+// output Convert under names_compatibility_mode, the name in the execution graph), and the original kept in f32 takes
+// the suffix "_f32".
+TEST(DisableFP16CompForRopeAnglesNamesTest, NamesCopyAsOriginal) {
+    const auto model = make_shared_positions_model(false);
+    const auto other = model->get_results()[1]->get_input_node_shared_ptr(0);
+    const auto unsqueeze = other->get_input_node_shared_ptr(0);
+    const auto convert = unsqueeze->get_input_node_shared_ptr(0);
+    unsqueeze->set_friendly_name("positions");
+    convert->set_friendly_name("positions_float");
+    EXPECT_TRUE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model));
+    const auto unsqueeze_copy = other->get_input_node_shared_ptr(0);
+    const auto convert_copy = unsqueeze_copy->get_input_node_shared_ptr(0);
+    ASSERT_NE(unsqueeze_copy, unsqueeze);
+    ASSERT_NE(convert_copy, convert);
+    EXPECT_EQ(unsqueeze_copy->get_friendly_name(), "positions");
+    EXPECT_EQ(convert_copy->get_friendly_name(), "positions_float");
+    EXPECT_EQ(unsqueeze->get_friendly_name(), "positions_f32");
+    EXPECT_EQ(convert->get_friendly_name(), "positions_float_f32");
+}
+
 namespace {
 
 // How the other consumer x * scale of the shared scale (make_shared_scale_model) gets no Convert to f16 from
@@ -3268,11 +3665,9 @@ namespace {
 enum class OriginalReader {
     PrecisionSensitiveInput,  // the scale input of the Multiply is precision sensitive
     ConsumerKeptInF32,        // the Multiply is kept in f32 (by MarkSugraphsToKeepInMixedPrecision)
-    NodeKeptInF32,            // the scale is kept in f32 before the pass: x * scale reads it through a run-time Convert
-                              // even without the pass
 };
 
-constexpr const char* original_reader_names[] = {"PrecisionSensitiveInput", "ConsumerKeptInF32", "NodeKeptInF32"};
+constexpr const char* original_reader_names[] = {"PrecisionSensitiveInput", "ConsumerKeptInF32"};
 
 std::shared_ptr<ov::Model> make_original_reader_model(OriginalReader reader, bool reference) {
     auto model = make_shared_scale_model(reference ? SharedScale::MarksOnly : SharedScale::Original);
@@ -3283,9 +3678,6 @@ std::shared_ptr<ov::Model> make_original_reader_model(OriginalReader reader, boo
         break;
     case OriginalReader::ConsumerKeptInF32:
         ov::disable_conversion(other, ov::element::f16);
-        break;
-    case OriginalReader::NodeKeptInF32:
-        ov::disable_conversion(other->get_input_node_shared_ptr(1), ov::element::f16);
         break;
     }
     return model;
@@ -3310,10 +3702,21 @@ TEST_P(DisableFP16CompForRopeAnglesOriginalReaderTest, ReadsOriginal) {
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          DisableFP16CompForRopeAnglesOriginalReaderTest,
-                         testing::Values(OriginalReader::PrecisionSensitiveInput,
-                                         OriginalReader::ConsumerKeptInF32,
-                                         OriginalReader::NodeKeptInF32),
+                         testing::Values(OriginalReader::PrecisionSensitiveInput, OriginalReader::ConsumerKeptInF32),
                          DisableFP16CompForRopeAnglesOriginalReaderTest::getTestCaseName);
+
+// The scale is kept in f32 before the pass (x * scale reads it through a run-time Convert without the pass too): x *
+// scale reads a copy all the same, with the mark of the original, so that it reads the node it reads without the pass.
+TEST_F(DisableFP16CompForRopeAnglesTest, CopiesConstantKeptBeforeWithItsMark) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    model = make_shared_scale_model(SharedScale::Original);
+    ov::disable_conversion(shared_scale_multiplies(model).second->get_input_node_shared_ptr(1), ov::element::f16);
+    model_ref = make_shared_scale_model(SharedScale::Copied);
+    const auto [angles, other] = shared_scale_multiplies(model_ref);
+    ov::disable_conversion(angles->get_input_node_shared_ptr(1), ov::element::f16);
+    ov::disable_conversion(other->get_input_node_shared_ptr(1), ov::element::f16);
+}
 
 // After ConvertPrecision and ConstantFolding: the angles read the f32 scale 100000, x * scale the f16 Constant clamped
 // to 65504, with no Convert (a run-time Convert of 100000 to f16 gives inf, and 0 * inf = NaN).

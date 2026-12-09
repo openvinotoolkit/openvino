@@ -3401,13 +3401,10 @@ StateNodes make_state(const std::string& id, KeptStateNodes kept, OutputVector& 
     return state;
 }
 
-// ConvertPrecision(f32 -> f16) with the inputs and outputs converted, so the variables too
-void convert_with_variables(const std::shared_ptr<Model>& model) {
+// ConvertPrecision(f32 -> f16, or to another type) with the inputs and outputs converted, so the variables too
+void convert_with_variables(const std::shared_ptr<Model>& model, element::Type type = element::f16) {
     pass::Manager manager;
-    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
-                                                  type_to_fuse_map{},
-                                                  true,
-                                                  true);
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, type}}, type_to_fuse_map{}, true, true);
     manager.run_passes(model);
 }
 
@@ -3458,4 +3455,78 @@ TEST(TransformationTests, ConvertPrecision_KeepsVariableOfKeptReadValueOrAssign)
             EXPECT_EQ(kept.assign->get_input_element_type(0), element::f32);
         }
     }
+}
+
+// The variable rule matches only the (f32, f16) entry that DisableFP16CompForRopeAngles sets: a ReadValue that carries
+// only the disable_conversion(node, f16) mark (e.g. set by MarkSugraphsToKeepInMixedPrecision on a precision sensitive
+// path) leaves its variable converted to f16 as before that rule, written by the f16 update of the unmarked Assign.
+// Kept f32 for that mark, the variable would be written by an f16 update: the model would not validate.
+TEST(TransformationTests, ConvertPrecision_ConvertsVariableOfReadValueWithoutF32ToF16Mark) {
+    auto variable =
+        std::make_shared<op::util::Variable>(op::util::VariableInfo{PartialShape{1}, element::f32, "state"});
+    auto read_value = std::make_shared<op::v6::ReadValue>(variable);
+    disable_conversion(read_value, element::f16);
+    auto start = std::make_shared<v0::Parameter>(element::f32, PartialShape{1});
+    auto next = std::make_shared<v1::Multiply>(start, v0::Constant::create(element::f32, Shape{}, {2.0f}));
+    auto assign = std::make_shared<op::v6::Assign>(next, variable);
+    auto model = std::make_shared<Model>(OutputVector{read_value}, SinkVector{assign}, ParameterVector{start});
+
+    OV_ASSERT_NO_THROW(convert_with_variables(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(variable->get_info().data_type, element::f16);
+    EXPECT_EQ(read_value->get_output_element_type(0), element::f16);
+    EXPECT_EQ(assign->get_input_element_type(0), element::f16);
+}
+
+// The variable rule applies to f32 -> f16 only: under f32 -> bf16, the (f32, f16) mark does not keep the ReadValue and
+// the Assign in f32 (the node filter removes only the f32 -> f16 entry), so their variable is converted to bf16 as an
+// unmarked one. Kept f32, it would be read by a bf16 ReadValue and written by a bf16 update: the model would not
+// validate.
+TEST(TransformationTests, ConvertPrecision_ConvertsVariableOfKeptStateToBF16) {
+    OutputVector outputs;
+    SinkVector sinks;
+    const auto kept = make_state("kept", KeptStateNodes::All, outputs, sinks);
+    const auto converted = make_state("converted", KeptStateNodes::None, outputs, sinks);
+    auto model = std::make_shared<Model>(outputs, sinks, ParameterVector{});
+
+    OV_ASSERT_NO_THROW(convert_with_variables(model, element::bf16));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    for (const auto& state : {kept, converted}) {
+        SCOPED_TRACE(state.variable->get_info().variable_id);
+        EXPECT_EQ(state.variable->get_info().data_type, element::bf16);
+        EXPECT_EQ(state.read_value->get_output_element_type(0), element::bf16);
+        EXPECT_EQ(state.assign->get_input_element_type(0), element::bf16);
+    }
+}
+
+// The variable rule keeps only an f32 variable: under {f32: f16, f64: f32}, an f64 variable whose ReadValue and Assign
+// carry the (f32, f16) mark is converted to f32 as an unmarked one, since the mark removes only the f32 -> f16 entry of
+// their map and they are converted to f32. Kept f64, it would be written by an f32 update: the model would not
+// validate.
+TEST(TransformationTests, ConvertPrecision_ConvertsNonF32VariableOfKeptState) {
+    auto variable =
+        std::make_shared<op::util::Variable>(op::util::VariableInfo{PartialShape{1}, element::f64, "state"});
+    auto read_value = std::make_shared<op::v6::ReadValue>(variable);
+    auto next = std::make_shared<v1::Multiply>(read_value, v0::Constant::create(element::f64, Shape{}, {2.0}));
+    auto assign = std::make_shared<op::v6::Assign>(next, variable);
+    disable_conversion(read_value, element::f32, element::f16);
+    disable_conversion(assign, element::f32, element::f16);
+    // An f32 tensor, so that the f32 -> f16 entry is used (ConvertPrecision drops the entries of unused types)
+    auto input = std::make_shared<v0::Parameter>(element::f32, PartialShape{1});
+    auto model = std::make_shared<Model>(OutputVector{next, input}, SinkVector{assign}, ParameterVector{input});
+
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(
+        precisions_map{{element::f32, element::f16}, {element::f64, element::f32}},
+        type_to_fuse_map{},
+        true,
+        true);
+    OV_ASSERT_NO_THROW(manager.run_passes(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(variable->get_info().data_type, element::f32);
+    EXPECT_EQ(read_value->get_output_element_type(0), element::f32);
+    EXPECT_EQ(assign->get_input_element_type(0), element::f32);
 }

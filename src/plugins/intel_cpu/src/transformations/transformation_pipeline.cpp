@@ -571,8 +571,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     if (config.inferencePrecision == ov::element::f16) {
         // Runtime RoPE angle tables (positions -> ... -> Sin/Cos) are kept in f32: in f16 the angles are off by up to
         // 1 rad from position 2048. Node-local (f32, f16) marks, which ConvertPrecision and AlignMixedFP32FP16Types
-        // honor; the other consumers of a kept node read an unmarked copy. Right before ConvertPrecision, so no pass in
-        // between drops the marks.
+        // honor; the other consumers of a kept node read a copy of it, or a Clamp of a kept ReadValue. Right before
+        // ConvertPrecision (without convert_input_output_precision, which the pass assumes), so no pass in between
+        // drops the marks.
         CPU_REGISTER_PASS_COMMON(manager, ov::pass::DisableFP16CompForRopeAngles);
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
