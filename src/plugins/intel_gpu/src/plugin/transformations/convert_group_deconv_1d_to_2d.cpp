@@ -35,7 +35,8 @@ ConvertGroupConvBackpropData1DTo2D::ConvertGroupConvBackpropData1DTo2D() {
 
         const auto last_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
         auto data = std::make_shared<ov::op::v0::Unsqueeze>(deconv->input_value(0), last_axis);
-        auto weights = std::make_shared<ov::op::v0::Unsqueeze>(deconv->input_value(1), last_axis);
+        // Constant weights and output shape fold to constants here, so no foldable sub-graph is left behind
+        auto weights = ov::op::util::make_try_fold<ov::op::v0::Unsqueeze>(deconv->input_value(1), last_axis);
 
         auto strides = deconv->get_strides();
         auto dilations = deconv->get_dilations();
@@ -55,7 +56,7 @@ ConvertGroupConvBackpropData1DTo2D::ConvertGroupConvBackpropData1DTo2D() {
         if (deconv->get_input_size() == 3) {
             const auto& output_shape = deconv->input_value(2);
             auto unit = ov::op::v0::Constant::create(output_shape.get_element_type(), ov::Shape{1}, {1});
-            auto output_shape_2d = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{output_shape, unit}, 0);
+            auto output_shape_2d = ov::op::util::make_try_fold<ov::op::v0::Concat>(ov::OutputVector{output_shape, unit}, 0);
             new_ops.push_back(output_shape_2d);
             deconv_2d = std::make_shared<ov::op::v1::GroupConvolutionBackpropData>(data,
                                                                                    weights,

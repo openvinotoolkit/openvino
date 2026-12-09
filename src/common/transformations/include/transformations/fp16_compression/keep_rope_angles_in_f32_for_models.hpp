@@ -6,8 +6,7 @@
 
 #include <vector>
 
-#include "openvino/pass/graph_rewrite.hpp"
-#include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pass.hpp"
 #include "transformations_visibility.hpp"
 
 namespace ov {
@@ -30,20 +29,27 @@ namespace pass {
  * excluded) are marked with disable_conversion(f16), which ConvertPrecision honors under f16. The Sin/Cos pair is also
  * marked with disable_conversion(f32, bf16): Sin/Cos survive later fusions of the angle chain, and the CPU plugin
  * keeps a continuous f32 region around them under bf16. Run it before ConvertPrecision and before fusions.
+ *
+ * It is a ModelPass because the markup reaches nodes outside the matched pattern (the Cos sibling and the angle
+ * sub-graph producers). The graph is not changed, only rt_info.
  */
-class TRANSFORMATIONS_API KeepRopeAnglesInF32ForModels : public ov::pass::GraphRewrite {
+class TRANSFORMATIONS_API KeepRopeAnglesInF32ForModels : public ov::pass::ModelPass {
 public:
     enum class Model {
         LTX2,  // Lightricks LTX-2 / LTX-2.3 (diffusers LTX2AudioVideoRotaryPosEmbed)
     };
 
-    OPENVINO_GRAPH_REWRITE_RTTI("KeepRopeAnglesInF32ForModels");
+    OPENVINO_MODEL_PASS_RTTI("KeepRopeAnglesInF32ForModels");
     explicit KeepRopeAnglesInF32ForModels(const std::vector<Model>& models);
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+
+private:
+    std::vector<Model> m_models;
 };
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief LTX-2 matcher of KeepRopeAnglesInF32ForModels.
+ * @brief LTX-2 part of KeepRopeAnglesInF32ForModels.
  *
  * Matches the fractional RoPE of diffusers LTX2AudioVideoRotaryPosEmbed, where the positions are normalized to [0, 1]
  * and mapped to [-1, 1] before the frequency product:
@@ -53,10 +59,10 @@ public:
  *
  * with freqs = theta ^ linspace(0, 1, N) * pi / 2, either as that sub-graph or constant-folded (freqs[0] == pi / 2).
  */
-class TRANSFORMATIONS_API KeepLTX2RopeAnglesInF32 : public ov::pass::MatcherPass {
+class TRANSFORMATIONS_API KeepLTX2RopeAnglesInF32 : public ov::pass::ModelPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("KeepLTX2RopeAnglesInF32");
-    KeepLTX2RopeAnglesInF32();
+    OPENVINO_MODEL_PASS_RTTI("KeepLTX2RopeAnglesInF32");
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 
 }  // namespace pass

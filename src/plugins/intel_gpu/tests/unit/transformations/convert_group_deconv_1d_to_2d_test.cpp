@@ -52,15 +52,13 @@ std::shared_ptr<ov::Model> make_1d(bool with_output_shape) {
 
 std::shared_ptr<ov::Model> make_1d_as_2d(bool with_output_shape) {
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 8, -1});
-    auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{8, 1, 1, 12}, {0.5f});
     auto last_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
     auto data_2d = std::make_shared<ov::op::v0::Unsqueeze>(data, last_axis);
-    auto weights_2d = std::make_shared<ov::op::v0::Unsqueeze>(weights, last_axis);
+    // Constant weights and output shape are folded by the transformation
+    auto weights_2d = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{8, 1, 1, 12, 1}, {0.5f});
     std::shared_ptr<ov::Node> deconv;
     if (with_output_shape) {
-        auto output_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {64});
-        auto unit = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
-        auto output_shape_2d = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{output_shape, unit}, 0);
+        auto output_shape_2d = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {64, 1});
         deconv = std::make_shared<ov::op::v1::GroupConvolutionBackpropData>(data_2d,
                                                                             weights_2d,
                                                                             output_shape_2d,
@@ -86,12 +84,16 @@ TEST_F(TransformationTestsF, ConvertGroupConvBackpropData1DTo2D) {
     model = make_1d(false);
     manager.register_pass<ConvertGroupConvBackpropData1DTo2D>();
     model_ref = make_1d_as_2d(false);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
 
 TEST_F(TransformationTestsF, ConvertGroupConvBackpropData1DTo2D_OutputShape) {
     model = make_1d(true);
     manager.register_pass<ConvertGroupConvBackpropData1DTo2D>();
     model_ref = make_1d_as_2d(true);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
 
 TEST_F(TransformationTestsF, ConvertGroupConvBackpropData1DTo2D_2D_NoOp) {

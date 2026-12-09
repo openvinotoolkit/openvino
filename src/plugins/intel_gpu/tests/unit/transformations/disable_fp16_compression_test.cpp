@@ -22,6 +22,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/pass/manager.hpp"
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 
@@ -237,4 +238,19 @@ TEST_F(DisableFP16CompForDirectMultiplySinCosTest, LayoutOpsBetweenMultiplyAndSi
 
 TEST_F(DisableFP16CompForDirectMultiplySinCosTest, LayoutOpsWithoutCos_NoOp) {
     model = make_direct_sin_cos_model(false, ov::element::f32, 0, true);
+}
+
+// The comparator checks only the rt_info keys of the reference, so it does not see extra markup on a no-op case.
+// Check the result directly: without Cos, no node may have f16 conversion disabled.
+TEST(DisableFP16CompForDirectMultiplySinCosNoOp, WithoutCos_KeepsF16Enabled) {
+    for (const bool layout_ops : {false, true}) {
+        auto model = make_direct_sin_cos_model(false, ov::element::f32, 0, layout_ops);
+        ov::pass::Manager manager;
+        manager.register_pass<DisableFP16CompForDirectMultiplySinCos>();
+        manager.run_passes(model);
+        for (const auto& node : model->get_ops()) {
+            EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f16))
+                << node->get_friendly_name() << ", layout_ops=" << layout_ops;
+        }
+    }
 }

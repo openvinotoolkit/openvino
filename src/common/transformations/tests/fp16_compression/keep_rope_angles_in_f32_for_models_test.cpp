@@ -22,6 +22,7 @@
 #include "openvino/op/sin.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/pass/manager.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -132,23 +133,30 @@ TEST_F(TransformationTestsF, KeepRopeAnglesInF32ForModels_LTX2_FreqsFolded) {
     comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
 }
 
-TEST_F(TransformationTestsF, KeepRopeAnglesInF32ForModels_ModelNotListed) {
-    model = ltx2_rope(Freqs::Graph, false);
-    manager.register_pass<pass::KeepRopeAnglesInF32ForModels>(std::vector<RopeModel>{});
-    model_ref = ltx2_rope(Freqs::Graph, false);
-    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+// The comparator checks only the rt_info keys of the reference, so it does not see extra markup on a negative case.
+// These tests run the pass and check the result directly: f16 and f32 -> bf16 conversion stay enabled everywhere.
+namespace {
+
+void expect_no_precision_markup(const std::shared_ptr<ov::Model>& model, const std::vector<RopeModel>& rope_models) {
+    pass::Manager manager;
+    manager.register_pass<pass::KeepRopeAnglesInF32ForModels>(rope_models);
+    manager.run_passes(model);
+    for (const auto& node : model->get_ops()) {
+        EXPECT_FALSE(is_conversion_disabled(node, element::f16)) << node->get_friendly_name();
+        EXPECT_FALSE(is_conversion_disabled(node, element::f32, element::bf16)) << node->get_friendly_name();
+    }
 }
 
-TEST_F(TransformationTestsF, KeepRopeAnglesInF32ForModels_LTX2_OtherFrequenciesNotMatched) {
-    model = ltx2_rope(Freqs::NotLtx, false);
-    manager.register_pass<pass::KeepRopeAnglesInF32ForModels>(std::vector<RopeModel>{RopeModel::LTX2});
-    model_ref = ltx2_rope(Freqs::NotLtx, false);
-    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+}  // namespace
+
+TEST(KeepRopeAnglesInF32ForModels, ModelNotListed) {
+    expect_no_precision_markup(ltx2_rope(Freqs::Graph, false), {});
 }
 
-TEST_F(TransformationTestsF, KeepRopeAnglesInF32ForModels_LTX2_GenericRopeNotMatched) {
-    model = generic_rope();
-    manager.register_pass<pass::KeepRopeAnglesInF32ForModels>(std::vector<RopeModel>{RopeModel::LTX2});
-    model_ref = generic_rope();
-    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+TEST(KeepRopeAnglesInF32ForModels, LTX2_OtherFrequenciesNotMatched) {
+    expect_no_precision_markup(ltx2_rope(Freqs::NotLtx, false), {RopeModel::LTX2});
+}
+
+TEST(KeepRopeAnglesInF32ForModels, LTX2_GenericRopeNotMatched) {
+    expect_no_precision_markup(generic_rope(), {RopeModel::LTX2});
 }

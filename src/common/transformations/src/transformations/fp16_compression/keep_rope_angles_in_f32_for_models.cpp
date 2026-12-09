@@ -26,6 +26,7 @@
 #include "openvino/op/util/convolution_base.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/shape_of_base.hpp"
+#include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
@@ -147,8 +148,10 @@ bool keep_angle_chain_in_f32(const std::shared_ptr<ov::Node>& angle) {
 
 namespace ov::pass {
 
-KeepLTX2RopeAnglesInF32::KeepLTX2RopeAnglesInF32() {
-    MATCHER_SCOPE(KeepLTX2RopeAnglesInF32);
+// A ModelPass, not a MatcherPass: the markup reaches the Cos sibling of the matched Sin and the producers of the whole
+// angle sub-graph, which lie outside the matched pattern. The graph itself is not changed, only rt_info.
+bool KeepLTX2RopeAnglesInF32::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(KeepLTX2RopeAnglesInF32);
     using namespace ov::pass::pattern;
 
     // (grid * 2 - 1) * freqs -> transpose(-1, -2) + flatten (a Reshape for a single position axis) -> Sin
@@ -158,9 +161,12 @@ KeepLTX2RopeAnglesInF32::KeepLTX2RopeAnglesInF32() {
     auto layout = wrap_type<v1::Transpose, v1::Reshape>({angles, any_input()});
     auto flat = optional<v1::Reshape>({layout, any_input()});
     auto sin = wrap_type<v0::Sin>({flat});
+    Matcher matcher(sin, "KeepLTX2RopeAnglesInF32");
 
-    matcher_pass_callback callback = [=](Matcher& m) {
-        const auto& pm = m.get_pattern_value_map();
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<v0::Sin>(node) || !matcher.match(node->output(0)))
+            continue;
+        const auto& pm = matcher.get_pattern_value_map();
         const auto scaled_node = pm.at(scaled).get_node_shared_ptr();
         const auto centered_node = pm.at(centered).get_node_shared_ptr();
         const auto angles_node = pm.at(angles).get_node_shared_ptr();
@@ -168,23 +174,25 @@ KeepLTX2RopeAnglesInF32::KeepLTX2RopeAnglesInF32() {
         if (!other_operand_value(scaled_node, nullptr, value) || !is_close(value, 2.0f) ||
             !other_operand_value(centered_node, scaled_node.get(), value) || !is_close(value, -1.0f) ||
             !is_ltx2_frequencies(other_operand(angles_node, centered_node.get())))
-            return false;
-        keep_angle_chain_in_f32(pm.at(sin).get_node_shared_ptr()->get_input_node_shared_ptr(0));
-        return false;
-    };
-
-    auto m = std::make_shared<Matcher>(sin, matcher_name);
-    this->register_matcher(m, callback);
+            continue;
+        keep_angle_chain_in_f32(node->get_input_node_shared_ptr(0));
+    }
+    return false;
 }
 
-KeepRopeAnglesInF32ForModels::KeepRopeAnglesInF32ForModels(const std::vector<Model>& models) {
-    for (const auto model : models) {
-        switch (model) {
+KeepRopeAnglesInF32ForModels::KeepRopeAnglesInF32ForModels(const std::vector<Model>& models) : m_models(models) {}
+
+bool KeepRopeAnglesInF32ForModels::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(KeepRopeAnglesInF32ForModels);
+    bool changed = false;
+    for (const auto rope_model : m_models) {
+        switch (rope_model) {
         case Model::LTX2:
-            add_matcher<KeepLTX2RopeAnglesInF32>();
+            changed = KeepLTX2RopeAnglesInF32().run_on_model(model) || changed;
             break;
         }
     }
+    return changed;
 }
 
 }  // namespace ov::pass
