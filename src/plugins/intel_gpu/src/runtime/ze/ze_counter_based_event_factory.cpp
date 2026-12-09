@@ -7,7 +7,7 @@
 #include "ze_resource.hpp"
 #include "ze_counter_based_event.hpp"
 
-#include "compute_runtime/zex_event.h"
+#include "level_zero/zex_event.h"
 
 #include <mutex>
 
