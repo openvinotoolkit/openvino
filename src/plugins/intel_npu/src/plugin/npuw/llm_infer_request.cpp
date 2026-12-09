@@ -995,7 +995,6 @@ void ov::npuw::LLMInferRequest::zero_prefill_staging() {
         uu::fill_tensor_bytes(m_prefill_request->get_tensor(per_layer_port->second), 0u);
     }
 
-    // Qwen4: Clear ngram_embeddings if present
     if (auto ngram_port = m_prefill_in_ports.find(layer_names::ngram_embeddings);
         ngram_port != m_prefill_in_ports.end()) {
         uu::fill_tensor_bytes(m_prefill_request->get_tensor(ngram_port->second), 0u);
