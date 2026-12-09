@@ -1835,6 +1835,7 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
         bias,
         shared_projection,
         shared_split,
+        shared_swish,
         beta,
         width,
         f32_weights,
@@ -1850,6 +1851,7 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
                                  Case::bias,
                                  Case::shared_projection,
                                  Case::shared_split,
+                                 Case::shared_swish,
                                  Case::beta,
                                  Case::width,
                                  Case::f32_weights,
@@ -1911,8 +1913,13 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
                     results.push_back(projection);
                 } else if (test_case == Case::shared_split) {
                     results.push_back(split->output(0));
+                } else if (test_case == Case::shared_swish) {
+                    results.push_back(swish);
                 }
                 auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{input});
+                if (test_case == Case::shared_swish) {
+                    EXPECT_FALSE(ov::intel_gpu::is_experimental_mixed_swiglu(projection));
+                }
                 auto compiled = core.compile_model(model,
                                                    "GPU",
                                                    ov::hint::inference_precision(ov::element::f32),
@@ -1929,6 +1936,9 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
                     request.infer();
                     const auto actual = request.get_output_tensor(0);
                     ASSERT_EQ(actual.get_size(), outputs);
+                    if (test_case == Case::shared_swish) {
+                        ASSERT_EQ(request.get_output_tensor(1).get_size(), outputs);
+                    }
                     for (size_t row = 0; row < outputs; ++row) {
                         double gate = test_case == Case::bias ? 0.125 : 0.0;
                         double up = gate;
@@ -1939,6 +1949,9 @@ TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallb
                         const auto expected = gate / (1.0 + std::exp(-beta * gate)) * up;
                         EXPECT_TRUE(std::isfinite(actual.data<const float>()[row]));
                         EXPECT_NEAR(actual.data<const float>()[row], expected, 2e-6);
+                        if (test_case == Case::shared_swish) {
+                            EXPECT_NEAR(request.get_output_tensor(1).data<const float>()[row], gate / (1.0 + std::exp(-gate)), 2e-6);
+                        }
                     }
                     size_t fused = 0;
                     for (const auto& info : request.get_profiling_info()) {
