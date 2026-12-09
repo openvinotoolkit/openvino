@@ -84,9 +84,21 @@ public:
         m_platform = std::move(platform);
     }
 
+    // The devices by DEVICE_ID with their architecture. Once set, the architecture query of another ID throws, as
+    // in the NPU plugin.
+    void set_devices(std::map<std::string, std::string> arch_by_id) {
+        m_arch_by_id = std::move(arch_by_id);
+    }
+
     ov::Any get_property(const std::string& name, const ov::AnyMap& arguments) const override {
         if (name == ov::device::architecture.name()) {
-            return m_arch;
+            const auto id = arguments.find(ov::device::id.name());
+            if (id == arguments.end() || m_arch_by_id.empty()) {
+                return m_arch;
+            }
+            const auto device = m_arch_by_id.find(id->second.as<std::string>());
+            OPENVINO_ASSERT(device != m_arch_by_id.end(), "No NPU device ", id->second.as<std::string>());
+            return device->second;
         }
         if (name == ov::intel_npu::platform.name() && !m_platform.empty()) {
             return m_platform;
@@ -116,6 +128,7 @@ private:
     int64_t m_compiler_version;
     std::map<std::string, int64_t> m_compiler_version_by_type;
     std::string m_platform;
+    std::map<std::string, std::string> m_arch_by_id;
 };
 
 std::shared_ptr<ov::MockICore> attach_mock_core_with_npu_device(
@@ -1353,73 +1366,70 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperInt8DisablesWsStageOptions) {
     }
 }
 
-// Makes the embedding and the LM head of a synthetic model read one u8 asymmetric vocabulary, as in
-// an INT4 model with tied weights. As in a real IR, each reader
-// has its own dequantization over the same constants.
-void share_u8_asym_vocabulary(const std::shared_ptr<ov::Model>& model,
-                              const std::string& embedding_weight_name,
-                              const std::string& head_name) {
-    std::shared_ptr<ov::Node> embedding_weight;
-    std::shared_ptr<ov::Node> head;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (node->get_friendly_name() == embedding_weight_name) {
-            embedding_weight = node;
-        } else if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
-            head = node;
-        }
-    }
-    ASSERT_NE(embedding_weight, nullptr);
-    ASSERT_NE(head, nullptr);
-    const auto vocab_shape = embedding_weight->get_output_shape(0);
-    ASSERT_EQ(head->get_input_shape(1), vocab_shape);
+// u8 asymmetric weights with a per-channel zero point and scale, as in an INT4 IR.
+struct U8AsymWeights {
+    std::shared_ptr<ov::op::v0::Constant> weight;
+    std::shared_ptr<ov::op::v0::Constant> zero_point;
+    std::shared_ptr<ov::op::v0::Constant> scale;
 
-    const ov::Shape channel_shape{vocab_shape[0], 1};
-    auto weight = ov::op::v0::Constant::create(ov::element::u8,
-                                               vocab_shape,
-                                               std::vector<uint8_t>(ov::shape_size(vocab_shape), 200));
-    auto zero_point =
-        ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(vocab_shape[0], 128));
-    auto scale =
-        ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(vocab_shape[0], 0.01f));
-    auto dequantize = [&]() -> ov::Output<ov::Node> {
+    U8AsymWeights(const ov::Shape& shape, float scale_value) {
+        const ov::Shape channel_shape{shape[0], 1};
+        weight = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(ov::shape_size(shape), 200));
+        zero_point = ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(shape[0], 128));
+        scale =
+            ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(shape[0], scale_value));
+    }
+
+    // A new dequantization of these constants, as each reader has in a real IR.
+    ov::Output<ov::Node> dequantize() const {
         auto weight_f32 = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
         auto zero_point_f32 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
         ov::mark_as_decompression(weight_f32);
         ov::mark_as_decompression(zero_point_f32);
         auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_f32, zero_point_f32);
         return std::make_shared<ov::op::v1::Multiply>(shifted, scale);
-    };
-    for (const auto& reader : embedding_weight->output(0).get_target_inputs()) {
-        reader.replace_source_output(dequantize());
     }
-    head->input(1).replace_source_output(dequantize());
+};
+
+std::shared_ptr<ov::Node> find_lm_head_matmul(const std::shared_ptr<ov::Model>& model, const std::string& head_name) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
+// Makes the embedding and the LM head of a synthetic model read one u8 asymmetric vocabulary, as in
+// an INT4 model with tied weights.
+void share_u8_asym_vocabulary(const std::shared_ptr<ov::Model>& model,
+                              const std::string& embedding_weight_name,
+                              const std::string& head_name) {
+    std::shared_ptr<ov::Node> embedding_weight;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (node->get_friendly_name() == embedding_weight_name) {
+            embedding_weight = node;
+        }
+    }
+    const auto head = find_lm_head_matmul(model, head_name);
+    ASSERT_NE(embedding_weight, nullptr);
+    ASSERT_NE(head, nullptr);
+    const auto vocab_shape = embedding_weight->get_output_shape(0);
+    ASSERT_EQ(head->get_input_shape(1), vocab_shape);
+
+    const U8AsymWeights vocabulary(vocab_shape, 0.01f);
+    for (const auto& reader : embedding_weight->output(0).get_target_inputs()) {
+        reader.replace_source_output(vocabulary.dequantize());
+    }
+    head->input(1).replace_source_output(vocabulary.dequantize());
 }
 
 // Gives the LM head of a synthetic model its own u8 asymmetric weights, as in an INT4 model with untied
 // weights. The embedding is not changed.
 void make_untied_u8_asym_head(const std::shared_ptr<ov::Model>& model, const std::string& head_name, float scale) {
-    std::shared_ptr<ov::Node> head;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<ov::op::v0::MatMul>(node) && node->get_friendly_name() == head_name + "/MatMul") {
-            head = node;
-        }
-    }
+    const auto head = find_lm_head_matmul(model, head_name);
     ASSERT_NE(head, nullptr);
-    const auto vocab_shape = head->get_input_shape(1);
-    const ov::Shape channel_shape{vocab_shape[0], 1};
-    auto weight = ov::op::v0::Constant::create(ov::element::u8,
-                                               vocab_shape,
-                                               std::vector<uint8_t>(ov::shape_size(vocab_shape), 200));
-    auto zero_point =
-        ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(vocab_shape[0], 128));
-    auto scale_const =
-        ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(vocab_shape[0], scale));
-    auto weight_f32 = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
-    auto zero_point_f32 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
-    ov::mark_as_decompression(weight_f32);
-    ov::mark_as_decompression(zero_point_f32);
-    auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_f32, zero_point_f32);
-    head->input(1).replace_source_output(std::make_shared<ov::op::v1::Multiply>(shifted, scale_const));
+    head->input(1).replace_source_output(U8AsymWeights(head->get_input_shape(1), scale).dequantize());
 }
 
 std::size_t count_sub128_shifts(const std::shared_ptr<ov::Model>& model) {
@@ -1802,6 +1812,29 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadTargetsNpu37xxOffline)
     m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
     EXPECT_EQ(compile_untied({}).lm_head, 2u);
     EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}).lm_head, 0u);
+}
+
+// A DEVICE_ID without a device is an offline target: the NPU plugin compiles the head for the platform of the ID.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadDeviceIdIsNpu37xx) {
+    const ov::AnyMap head_on_3720 = {{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"DEVICE_ID", "3720"}}}};
+    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    plugin->set_devices({{"0", "5020"}});
+    m_plugin = plugin;
+    EXPECT_EQ(compile_untied(head_on_3720).lm_head, 0u);
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"DEVICE_ID", "0"}}}}).lm_head, 2u);
+    EXPECT_EQ(compile_untied(head_on_3720).lm_head, 0u);
+}
+
+// Core passes the ID of NPU.3720 in NPUW_DEVICES to the NPU plugin as DEVICE_ID.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfNpuwDevicesTargetsNpu37xx) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    plugin->set_devices({{"0", "5020"}});
+    m_plugin = plugin;
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_DEVICES", "NPU,CPU"}}}}).lm_head, 2u);
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_DEVICES", "NPU.3720,CPU"}}}}).lm_head,
+              0u);
 }
 
 // The head config has no NPU_PLATFORM: it inherits the plugin-wide one.

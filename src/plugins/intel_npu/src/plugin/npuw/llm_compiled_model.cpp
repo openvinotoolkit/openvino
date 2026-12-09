@@ -55,6 +55,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
 #include "openvino/pass/validate.hpp"
+#include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -173,7 +174,6 @@ bool platform_supports_asym_wai(const std::string& arch) {
 using ov::npuw::util::extract_npu_descriptor;
 using ov::npuw::util::get_default_common_config;
 using ov::npuw::util::NPUDesc;
-using ov::npuw::util::query_compiler_version;
 
 std::optional<ov::Any> pop_option(ov::AnyMap& config, const std::string& option_name) {
     if (auto it = config.find(option_name); it != config.end()) {
@@ -363,20 +363,41 @@ bool vocab_is_closure(const ov::AnyMap& stage_config) {
            stage_cfg.get<::intel_npu::NPUW_HOST_GATHER>();
 }
 
+// The DEVICE_ID the LM head is compiled with: its own one, or the ID of the first NPU in NPUW_DEVICES, e.g. 3720 of
+// NPU.3720, which Core passes to the NPU plugin as DEVICE_ID.
+std::optional<std::string> lm_head_device_id(const ov::AnyMap& lm_head_config) {
+    if (const auto it = lm_head_config.find(ov::device::id.name()); it != lm_head_config.end()) {
+        return it->second.as<std::string>();
+    }
+    if (const auto it = lm_head_config.find("NPUW_DEVICES"); it != lm_head_config.end()) {
+        for (const auto& device : ov::DeviceIDParser::get_hetero_devices(it->second.as<std::string>())) {
+            const ov::DeviceIDParser parser(device);
+            if (parser.get_device_name() == "NPU") {
+                const auto id = parser.get_device_id();
+                return id.empty() ? std::nullopt : std::make_optional(id);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 // The LM head can read its u8 asymmetric vocabulary as an i8 weights-as-inputs closure, with the zero point and the
-// scale as inputs too. Otherwise it becomes several times slower. The target platform and the compiler are the ones
-// resolved like in the LM head compilation: NPU_PLATFORM, DEVICE_ID and NPU_COMPILER_TYPE of the final LM head
-// config, then the plugin-wide NPU_PLATFORM, then the detected device. They can differ from the top-level ones,
-// and the head can be compiled offline for an explicit NPU_PLATFORM.
+// scale as inputs too. Otherwise it becomes several times slower. The target platform and the compiler are resolved
+// like in the LM head compilation: NPU_PLATFORM of the final LM head config or the plugin-wide one, then the device
+// of its DEVICE_ID (a DEVICE_ID without a device is an offline target), then the detected device. They can differ
+// from the top-level ones.
 bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
                                const std::optional<NPUDesc>& npudesc,
                                const ov::AnyMap& lm_head_config) {
     ov::AnyMap target;
-    for (const auto& key :
-         {ov::intel_npu::compiler_type.name(), ov::intel_npu::platform.name(), ov::device::id.name()}) {
+    for (const auto& key : {ov::intel_npu::compiler_type.name(), ov::intel_npu::platform.name()}) {
         if (const auto it = lm_head_config.find(key); it != lm_head_config.end()) {
             target.emplace(key, it->second.as<std::string>());
         }
+    }
+    const auto device_id = lm_head_device_id(lm_head_config);
+    if (device_id.has_value()) {
+        target.emplace(ov::device::id.name(), *device_id);
     }
     std::string platform{ov::intel_npu::Platform::AUTO_DETECT};
     try {
@@ -393,11 +414,18 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
     std::string arch;
     if (platform != ov::intel_npu::Platform::AUTO_DETECT) {
         arch = platform;
+    } else if (device_id.has_value()) {
+        try {
+            arch =
+                plugin->get_property(ov::device::architecture.name(), ov::AnyMap{{ov::device::id.name(), *device_id}})
+                    .as<std::string>();
+        } catch (const std::exception&) {
+            // No such device: the NPU plugin compiles offline for the platform of the ID, e.g. 3720 of 3720.1.
+            arch = device_id->substr(0, device_id->rfind('.'));
+        }
     } else if (!npudesc.has_value()) {
         // No device and no NPU_PLATFORM: the head can't be compiled for a known target, keep the default.
         return true;
-    } else if (const auto device_it = target.find(ov::device::id.name()); device_it != target.end()) {
-        arch = plugin->get_property(ov::device::architecture.name(), ov::AnyMap{*device_it}).as<std::string>();
     } else {
         arch = npudesc->arch;
     }
