@@ -658,11 +658,11 @@ sum_root_marks_index collect_sum_root_marks(const program& p, std::vector<progra
         }
         if (marked_nodes != nullptr) {
             // exactly the nodes basic_memory_dependencies marks non-shareable: an eltw dependency that owns its buffer stays in the pool (it is its own
-            // chain root), the owner is marked only when it differs from the root and from that dependency
+            // chain root); the owner is marked when it differs from the root
             if (m->legacy_root != m->eltw_dep && seen.insert(m->legacy_root).second) {
                 marked_nodes->push_back(m->legacy_root);
             }
-            if (m->owner != m->legacy_root && m->owner != m->eltw_dep && seen.insert(m->owner).second) {
+            if (m->owner != m->legacy_root && seen.insert(m->owner).second) {
                 marked_nodes->push_back(m->owner);
             }
         }

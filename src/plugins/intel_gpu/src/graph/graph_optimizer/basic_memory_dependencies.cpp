@@ -142,10 +142,10 @@ void basic_memory_dependencies::run(program& p) {
 
                 // Defect B (concat in the chain): the walk above steps to dep(0) of an in-place concat, i.e. to its first predecessor
                 // instead of the holder. The owner by edge direction (slot step first) is the real allocator; mark it as well. The old
-                // marking is kept so that no node becomes poolable (neutral transition; unified_pool only). An eltw_node that owns its buffer stays in the pool.
-                // SUNSET: P1-C deletes the old walk above and keeps only this owner-based marking.
+                // marking is kept so that no node becomes poolable (neutral transition; unified_pool only). When the dependency is itself the holder of an
+                // in-place concat, the owner is that dependency: it is a static can_be_optimized node, i.e. already outside the pool in the legacy mode.
                 program_node* owner = mark_sum_owner ? marks->owner : root;
-                if (owner != root && owner != &eltw_node) {
+                if (owner != root) {
                     ++owner_diff_count;
 #ifdef ALIAS_B4_DEBUG_CHECKS
                     owner_only_marks.push_back({owner, !owner->can_share_buffer() || deferred_local.count(owner) != 0});
