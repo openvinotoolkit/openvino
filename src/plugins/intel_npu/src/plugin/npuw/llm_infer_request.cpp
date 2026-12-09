@@ -1918,26 +1918,31 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                        ".\nPlease adjust it.");
     }
 
-    // Lazy variant switch: if the previous step exhausted the active variant's capacity,
-    // switch now before preparing inputs for this step. Guarded by m_generate_initialized
-    // because on the first step KV data is still in the prefill model and hasn't been
-    // copied to the generate model yet by on_generate_kv_init().
-    if (m_generate_initialized && kvcache_desc.num_stored_tokens >= get_current_variant_capacity()) {
-        if (!try_switch_to_larger_variant()) {
-            OPENVINO_THROW("KV-Cache is full: num_stored_tokens=",
-                           kvcache_desc.num_stored_tokens,
-                           " capacity=",
-                           get_current_variant_capacity());
-        }
-    }
-
-    // Eagle3: Check for sampling result from external pipeline via VariableState
+    // Eagle3: Check for sampling result from external pipeline via VariableState.
+    // Runs before the capacity check so that it sees the KV length after rejected tokens are dropped.
     if (m_eagle3_ext.is_eagle3_model() && m_generate_initialized) {
         m_eagle3_ext.process_sampling_result_from_state(m_kvcache_request,
                                                         m_kvcache_in_ports,
                                                         kvcache_desc.num_stored_tokens,
                                                         kvcache_desc.v_tensors_transposed_gen,
                                                         kvcache_desc.dim);
+    }
+
+    // Lazy variant switch: this step writes input_tokens_len new KV entries, which must fit into
+    // the active variant's past KV extent, so switch before preparing inputs if they would not.
+    // Guarded by m_generate_initialized because on the first step KV data is still in the prefill
+    // model and hasn't been copied to the generate model yet by on_generate_kv_init().
+    if (m_generate_initialized) {
+        while (kvcache_desc.num_stored_tokens + input_tokens_len > get_current_variant_capacity()) {
+            if (!try_switch_to_larger_variant()) {
+                OPENVINO_THROW("KV-Cache is full: num_stored_tokens=",
+                               kvcache_desc.num_stored_tokens,
+                               " input_tokens_len=",
+                               input_tokens_len,
+                               " capacity=",
+                               get_current_variant_capacity());
+            }
+        }
     }
 
     m_llm_profile["N/generate:1.prepare"].record([&]() {
