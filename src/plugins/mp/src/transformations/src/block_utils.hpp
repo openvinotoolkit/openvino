@@ -45,7 +45,7 @@ struct WeightAxes {
     int64_t in_features;
 };
 
-/// Throws for a transposed activation or a weight that is not 2D.
+/// Throws for a transposed activation or a weight that is not 2D or 3D.
 WeightAxes weight_axes(const std::shared_ptr<ov::Node>& matmul);
 
 /// Static size of a weight axis, 0 when dynamic.

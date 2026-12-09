@@ -17,8 +17,10 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/op/tp_gather.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "tp_test_models.hpp"
+#include "transformations/src/block_utils.hpp"
 #include "transformation_test_utils.hpp"
 
 namespace ov::mp::tp::tests {
@@ -577,6 +579,406 @@ TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
     model_ref = lm_head(false, true);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     enable_soft_names_comparison();
+}
+
+namespace {
+
+/// Builds a 4D int4 compressed MoE weight chain:
+/// `Const[E, out, G, gs] -> Convert(f16) -> Subtract(Convert(zp[E, out, G, 1])) -> Multiply(scale[E, out, G, 1]) -> Reshape[E, out, G*gs]`
+/// with deterministic raw nibble values and WeightlessCacheAttribute attached to every weight constant.
+struct MoE4DGraph {
+    std::shared_ptr<ov::Model> model;
+    std::shared_ptr<ov::Node> matmul;
+    std::shared_ptr<ov::op::v0::Constant> weight;
+    std::shared_ptr<ov::op::v0::Constant> zp;
+    std::shared_ptr<ov::op::v0::Constant> scale;
+};
+
+MoE4DGraph make_moe_4d_projection(ov::element::Type et,
+                                  size_t experts,
+                                  size_t out_dim,
+                                  size_t num_groups,
+                                  size_t group_size) {
+    const size_t in_dim = num_groups * group_size;
+    const ov::Shape w_shape{experts, out_dim, num_groups, group_size};
+    const size_t w_elems = ov::shape_size(w_shape);
+    auto w_buf = std::make_shared<ov::AlignedBuffer>((w_elems + 1) / 2);
+    auto* w_bytes = reinterpret_cast<uint8_t*>(w_buf->data());
+    for (size_t i = 0; i < w_buf->size(); ++i)
+        w_bytes[i] = static_cast<uint8_t>(((i * 37 + 11) & 0xF) | ((((i * 53 + 7) & 0xF)) << 4));
+    auto weight = std::make_shared<ov::op::v0::Constant>(et, w_shape, w_buf);
+    weight->set_friendly_name("moe_w");
+    weight->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(weight->get_byte_size(), 128, et);
+
+    const ov::Shape q_shape{experts, out_dim, num_groups, 1};
+    const size_t q_elems = ov::shape_size(q_shape);
+    auto zp_buf = std::make_shared<ov::AlignedBuffer>((q_elems + 1) / 2);
+    auto* zp_bytes = reinterpret_cast<uint8_t*>(zp_buf->data());
+    for (size_t i = 0; i < zp_buf->size(); ++i)
+        zp_bytes[i] = static_cast<uint8_t>(((i * 13 + 3) & 0xF) | ((((i * 29 + 5) & 0xF)) << 4));
+    auto zp = std::make_shared<ov::op::v0::Constant>(et, q_shape, zp_buf);
+    zp->set_friendly_name("moe_zp");
+    zp->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(zp->get_byte_size(), 4096, et);
+
+    std::vector<ov::float16> scale_vals(q_elems);
+    for (size_t i = 0; i < q_elems; ++i)
+        scale_vals[i] = ov::float16(static_cast<float>((i % 17) + 1) * 0.25f);
+    auto scale = ov::op::v0::Constant::create(ov::element::f16, q_shape, scale_vals);
+    scale->set_friendly_name("moe_scale");
+    scale->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+        ov::WeightlessCacheAttribute(scale->get_byte_size(), 8192, ov::element::f16);
+
+    auto cvt_w = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f16);
+    auto cvt_zp = std::make_shared<ov::op::v0::Convert>(zp, ov::element::f16);
+    auto sub = std::make_shared<ov::op::v1::Subtract>(cvt_w, cvt_zp);
+    auto mul = std::make_shared<ov::op::v1::Multiply>(sub, scale);
+    auto shape_c = ov::op::v0::Constant::create(
+        ov::element::i64,
+        ov::Shape{3},
+        std::vector<int64_t>{static_cast<int64_t>(experts),
+                             static_cast<int64_t>(out_dim),
+                             static_cast<int64_t>(in_dim)});
+    shape_c->set_friendly_name("moe_shape");
+    auto reshape = std::make_shared<ov::op::v1::Reshape>(mul, shape_c, false);
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{experts, 2, in_dim});
+    auto mm = std::make_shared<ov::op::v0::MatMul>(x, reshape, false, true);
+    mm->set_friendly_name("moe_proj");
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{mm}, ov::ParameterVector{x});
+    return {model, mm, weight, zp, scale};
+}
+
+std::shared_ptr<ov::op::v0::Constant> find_constant_prefix(const std::shared_ptr<ov::Model>& model,
+                                                           const std::string& prefix) {
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto c = ov::as_type_ptr<ov::op::v0::Constant>(op);
+            c && c->get_friendly_name().rfind(prefix, 0) == 0)
+            return c;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+TEST(TPRankPasses3DTest, Shards3DBatchedWeightsAcrossWorldSizes) {
+    constexpr size_t E = 4;
+    constexpr size_t OUT = 32;
+    constexpr size_t IN = 16;
+    constexpr size_t T = 2;
+
+    for (const auto et : {ov::element::f32, ov::element::f16}) {
+        for (const bool transpose_b : {true, false}) {
+            for (const auto strategy : {ShardStrategy::COLUMN_PARALLEL, ShardStrategy::ROW_PARALLEL}) {
+                for (const uint32_t world_size : {2u, 4u, 8u}) {
+                    SCOPED_TRACE(std::string(et.get_type_name()) + "_tb" + std::to_string(transpose_b) + "_" +
+                                 (strategy == ShardStrategy::COLUMN_PARALLEL ? "col" : "row") + "_w" +
+                                 std::to_string(world_size));
+                    const ov::Shape w_shape = transpose_b ? ov::Shape{E, OUT, IN} : ov::Shape{E, IN, OUT};
+                    std::vector<float> w_vals(ov::shape_size(w_shape));
+                    for (size_t i = 0; i < w_vals.size(); ++i)
+                        w_vals[i] = static_cast<float>(i % 251) - 100.f;
+                    auto weight = ov::op::v0::Constant::create(et, w_shape, w_vals);
+                    weight->set_friendly_name("w3d");
+                    weight->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                        ov::WeightlessCacheAttribute(weight->get_byte_size(), 64, et);
+
+                    const size_t split_dim = strategy == ShardStrategy::COLUMN_PARALLEL ? OUT : IN;
+                    const int64_t split_axis =
+                        (strategy == ShardStrategy::COLUMN_PARALLEL) ? (transpose_b ? 1 : 2) : (transpose_b ? 2 : 1);
+
+                    // Keep activation feature dim dynamic so row-parallel slicing passes validate_nodes_and_infer_types.
+                    auto x = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{E, T, -1});
+                    auto mm = std::make_shared<ov::op::v0::MatMul>(x, weight, false, transpose_b);
+                    mm->set_friendly_name("mm3d");
+
+                    std::shared_ptr<ov::Node> out_node = mm;
+                    std::vector<float> b_vals(E * OUT);
+                    for (size_t i = 0; i < b_vals.size(); ++i)
+                        b_vals[i] = static_cast<float>(i);
+                    if (strategy == ShardStrategy::COLUMN_PARALLEL) {
+                        auto bias = ov::op::v0::Constant::create(et, ov::Shape{E, 1, OUT}, b_vals);
+                        bias->set_friendly_name("b3d");
+                        out_node = std::make_shared<ov::op::v1::Add>(mm, bias);
+                    }
+                    auto analyzed = std::make_shared<ov::Model>(ov::OutputVector{out_node}, ov::ParameterVector{x});
+
+                    const std::vector<Segment> segments{{split_dim, 1}};
+                    blocks::annotate_projection(mm,
+                                                strategy,
+                                                segments,
+                                                strategy == ShardStrategy::ROW_PARALLEL ? Collective::ALL_REDUCE
+                                                                                        : Collective::NONE,
+                                                world_size,
+                                                "test_3d");
+
+                    for (uint32_t rank = 0; rank < world_size; ++rank) {
+                        auto cloned = analyzed->clone();
+                        auto stats = std::make_shared<TPShardingStats>();
+                        TPWeightShardingPass(rank, world_size, stats).run_on_model(cloned);
+
+                        auto sliced_w = find_constant_prefix(cloned, "w3d");
+                        ASSERT_NE(sliced_w, nullptr);
+                        ov::Shape expected_shape = w_shape;
+                        expected_shape[split_axis] /= world_size;
+                        EXPECT_EQ(sliced_w->get_shape(), expected_shape);
+
+                        // outer >= E = 4 > 1: copy path, WeightlessCacheAttribute must be dropped.
+                        EXPECT_EQ(stats->views, 0u);
+                        EXPECT_GE(stats->copies, 1u);
+                        EXPECT_EQ(sliced_w->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()),
+                                  0u);
+
+                        const auto range = rank_ranges(segments, rank, world_size).front();
+                        std::vector<float> expected_w;
+                        for (size_t e = 0; e < w_shape[0]; ++e) {
+                            for (size_t d1 = 0; d1 < w_shape[1]; ++d1) {
+                                for (size_t d2 = 0; d2 < w_shape[2]; ++d2) {
+                                    const size_t coord = split_axis == 1 ? d1 : d2;
+                                    if (coord >= range.offset && coord < range.offset + range.length)
+                                        expected_w.push_back(w_vals[(e * w_shape[1] + d1) * w_shape[2] + d2]);
+                                }
+                            }
+                        }
+                        EXPECT_EQ(sliced_w->cast_vector<float>(), expected_w) << "rank " << rank;
+
+                        if (strategy == ShardStrategy::COLUMN_PARALLEL) {
+                            auto sliced_b = find_constant_prefix(cloned, "b3d");
+                            ASSERT_NE(sliced_b, nullptr);
+                            EXPECT_EQ(sliced_b->get_shape(), (ov::Shape{E, 1, OUT / world_size}));
+                            std::vector<float> expected_b;
+                            for (size_t e = 0; e < E; ++e) {
+                                for (size_t o = range.offset; o < range.offset + range.length; ++o)
+                                    expected_b.push_back(b_vals[e * OUT + o]);
+                            }
+                            EXPECT_EQ(sliced_b->cast_vector<float>(), expected_b) << "rank " << rank;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // E = 1, axis = 1: outer == 1 produces a zero-copy view and updates WeightlessCacheAttribute.
+    {
+        const ov::Shape w_shape{1, OUT, IN};
+        auto weight = ov::op::v0::Constant::create(ov::element::f16, w_shape, sequence(ov::shape_size(w_shape)));
+        weight->set_friendly_name("w1e");
+        constexpr size_t base_offset = 1024;
+        weight->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+            ov::WeightlessCacheAttribute(weight->get_byte_size(), base_offset, ov::element::f16);
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, T, IN});
+        auto mm = std::make_shared<ov::op::v0::MatMul>(x, weight, false, true);
+        auto analyzed = std::make_shared<ov::Model>(ov::OutputVector{mm}, ov::ParameterVector{x});
+        blocks::annotate_projection(mm, ShardStrategy::COLUMN_PARALLEL, {{OUT, 1}}, Collective::NONE, 4, "test_1e");
+
+        auto cloned = analyzed->clone();
+        auto stats = std::make_shared<TPShardingStats>();
+        TPWeightShardingPass(2, 4, stats).run_on_model(cloned);
+        EXPECT_EQ(stats->views, 1u);
+        EXPECT_EQ(stats->copies, 0u);
+        auto sliced_w = find_constant_prefix(cloned, "w1e");
+        ASSERT_NE(sliced_w, nullptr);
+        const auto it = sliced_w->get_rt_info().find(ov::WeightlessCacheAttribute::get_type_info_static());
+        ASSERT_NE(it, sliced_w->get_rt_info().end());
+        const auto attr = it->second.as<ov::WeightlessCacheAttribute>();
+        EXPECT_EQ(attr.original_size, weight->get_byte_size() / 4);
+        EXPECT_EQ(attr.bin_offset, base_offset + 2 * (weight->get_byte_size() / 4));
+    }
+}
+
+TEST(TPRankPasses3DTest, Shards4DCompressedInt4MoEWeightChains) {
+    constexpr size_t E = 4;
+    constexpr size_t GS = 128;
+
+    for (const auto et : {ov::element::u4, ov::element::i4}) {
+        // Gate/Up: [E, 1024, 24, 128] -> [E, 1024, 3072], sharded on axis 1 (out_features).
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE("gate_up_" + std::string(et.get_type_name()) + "_w" + std::to_string(world_size));
+            auto g = make_moe_4d_projection(et, E, 1024, 24, GS);
+            blocks::annotate_projection(g.matmul,
+                                        ShardStrategy::COLUMN_PARALLEL,
+                                        {{1024, 1}},
+                                        Collective::NONE,
+                                        world_size,
+                                        "moe_gate");
+            const auto* src_w = static_cast<const uint8_t*>(g.weight->get_data_ptr());
+            const auto* src_zp = static_cast<const uint8_t*>(g.zp->get_data_ptr());
+            const auto src_scale = g.scale->cast_vector<ov::float16>();
+            const size_t local_out = 1024 / world_size;
+            const size_t w_row_bytes = 24 * GS / 2;
+            const size_t zp_row_bytes = 24 / 2;
+
+            for (uint32_t rank = 0; rank < world_size; ++rank) {
+                auto cloned = g.model->clone();
+                TPWeightShardingPass(rank, world_size).run_on_model(cloned);
+
+                auto sw = find_constant_prefix(cloned, "moe_w");
+                auto szp = find_constant_prefix(cloned, "moe_zp");
+                auto sscale = find_constant_prefix(cloned, "moe_scale");
+                auto sshape = find_constant_prefix(cloned, "moe_shape");
+                ASSERT_NE(sw, nullptr);
+                ASSERT_NE(szp, nullptr);
+                ASSERT_NE(sscale, nullptr);
+                ASSERT_NE(sshape, nullptr);
+
+                EXPECT_EQ(sw->get_shape(), (ov::Shape{E, local_out, 24, GS}));
+                EXPECT_EQ(szp->get_shape(), (ov::Shape{E, local_out, 24, 1}));
+                EXPECT_EQ(sscale->get_shape(), (ov::Shape{E, local_out, 24, 1}));
+                EXPECT_EQ(sshape->cast_vector<int64_t>(),
+                          (std::vector<int64_t>{static_cast<int64_t>(E), static_cast<int64_t>(local_out), 3072}));
+                EXPECT_EQ(cloned->get_results()[0]->get_output_partial_shape(0),
+                          (ov::PartialShape{E, 2, static_cast<int64_t>(local_out)}));
+
+                // Non-view copies (outer >= E = 4) must drop WeightlessCacheAttribute.
+                EXPECT_EQ(sw->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+                EXPECT_EQ(szp->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+                EXPECT_EQ(sscale->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+
+                // Byte-exact comparison of packed 4-bit weights, zero points, and f16 scales.
+                const auto* dst_w = static_cast<const uint8_t*>(sw->get_data_ptr());
+                const auto* dst_zp = static_cast<const uint8_t*>(szp->get_data_ptr());
+                const auto dst_scale = sscale->cast_vector<ov::float16>();
+                for (size_t e = 0; e < E; ++e) {
+                    const size_t src_e_off = (e * 1024 + rank * local_out) * w_row_bytes;
+                    const size_t dst_e_off = e * local_out * w_row_bytes;
+                    EXPECT_EQ(std::memcmp(dst_w + dst_e_off, src_w + src_e_off, local_out * w_row_bytes), 0)
+                        << "weight mismatch rank=" << rank << " e=" << e;
+
+                    const size_t src_zp_off = (e * 1024 + rank * local_out) * zp_row_bytes;
+                    const size_t dst_zp_off = e * local_out * zp_row_bytes;
+                    EXPECT_EQ(std::memcmp(dst_zp + dst_zp_off, src_zp + src_zp_off, local_out * zp_row_bytes), 0)
+                        << "zp mismatch rank=" << rank << " e=" << e;
+
+                    for (size_t o = 0; o < local_out; ++o) {
+                        for (size_t grp = 0; grp < 24; ++grp) {
+                            EXPECT_EQ(dst_scale[(e * local_out + o) * 24 + grp],
+                                      src_scale[(e * 1024 + rank * local_out + o) * 24 + grp]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Down: [E, 3072, 8, 128] -> [E, 3072, 1024], sharded on axis 2 (in_features, group_size=128).
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE("down_" + std::string(et.get_type_name()) + "_w" + std::to_string(world_size));
+            auto g = make_moe_4d_projection(et, E, 3072, 8, GS);
+            // Dynamic activation input feature dim so row-parallel model validates after weight slicing.
+            g.model->get_parameters()[0]->set_partial_shape(ov::PartialShape{E, 2, -1});
+            g.model->validate_nodes_and_infer_types();
+            blocks::annotate_projection(g.matmul,
+                                        ShardStrategy::ROW_PARALLEL,
+                                        {{1024, GS}},
+                                        Collective::ALL_REDUCE,
+                                        world_size,
+                                        "moe_down");
+            const auto* src_w = static_cast<const uint8_t*>(g.weight->get_data_ptr());
+            const auto src_zp = g.zp->cast_vector<int>();
+            const auto src_scale = g.scale->cast_vector<ov::float16>();
+            const size_t local_g = 8 / world_size;
+            const size_t w_group_bytes = GS / 2;
+
+            for (uint32_t rank = 0; rank < world_size; ++rank) {
+                auto cloned = g.model->clone();
+                TPWeightShardingPass(rank, world_size).run_on_model(cloned);
+
+                auto sw = find_constant_prefix(cloned, "moe_w");
+                auto szp = find_constant_prefix(cloned, "moe_zp");
+                auto sscale = find_constant_prefix(cloned, "moe_scale");
+                auto sshape = find_constant_prefix(cloned, "moe_shape");
+                ASSERT_NE(sw, nullptr);
+                ASSERT_NE(szp, nullptr);
+                ASSERT_NE(sscale, nullptr);
+                ASSERT_NE(sshape, nullptr);
+
+                EXPECT_EQ(sw->get_shape(), (ov::Shape{E, 3072, local_g, GS}));
+                EXPECT_EQ(szp->get_shape(), (ov::Shape{E, 3072, local_g, 1}));
+                EXPECT_EQ(sscale->get_shape(), (ov::Shape{E, 3072, local_g, 1}));
+                EXPECT_EQ(sshape->cast_vector<int64_t>(),
+                          (std::vector<int64_t>{static_cast<int64_t>(E), 3072, static_cast<int64_t>(local_g * GS)}));
+                EXPECT_EQ(cloned->get_results()[0]->get_output_partial_shape(0), (ov::PartialShape{E, 2, 3072}));
+
+                EXPECT_EQ(sw->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+                EXPECT_EQ(szp->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+                EXPECT_EQ(sscale->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+
+                // Byte-exact weight check and exact element check on zp (note: world_size=8 => local_g=1,
+                // which hits the nibble-unaligned copy path on zp!).
+                const auto* dst_w = static_cast<const uint8_t*>(sw->get_data_ptr());
+                const auto dst_zp = szp->cast_vector<int>();
+                const auto dst_scale = sscale->cast_vector<ov::float16>();
+                for (size_t eo = 0; eo < E * 3072; ++eo) {
+                    const size_t src_off = (eo * 8 + rank * local_g) * w_group_bytes;
+                    const size_t dst_off = eo * local_g * w_group_bytes;
+                    EXPECT_EQ(std::memcmp(dst_w + dst_off, src_w + src_off, local_g * w_group_bytes), 0)
+                        << "weight mismatch rank=" << rank << " eo=" << eo;
+                    for (size_t grp = 0; grp < local_g; ++grp) {
+                        EXPECT_EQ(dst_zp[eo * local_g + grp], src_zp[eo * 8 + rank * local_g + grp]);
+                        EXPECT_EQ(dst_scale[eo * local_g + grp], src_scale[eo * 8 + rank * local_g + grp]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(TPRankPasses3DTest, CutsNibbleUnaligned4DConstants) {
+    struct Case {
+        ov::Shape shape;
+        int64_t axis;
+        uint32_t world_size;
+    };
+    const std::vector<Case> cases{
+        // Axis 2, inner=1, odd range length=3 & offset=3 (nibble-unaligned per-row copy).
+        {ov::Shape{3, 5, 6, 1}, 2, 2},
+        // Axis 1, odd inner=3*5=15, odd range length*inner=15 & offset*inner=15,30,45.
+        {ov::Shape{3, 4, 3, 5}, 1, 4},
+    };
+    for (const auto et : {ov::element::u4, ov::element::i4}) {
+        for (const auto& c : cases) {
+            SCOPED_TRACE(std::string(et.get_type_name()) + "_axis" + std::to_string(c.axis));
+            std::vector<int> values(ov::shape_size(c.shape));
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = et == ov::element::u4 ? static_cast<int>(i % 16) : static_cast<int>(i % 16) - 8;
+
+            auto constant = ov::op::v0::Constant::create(et, c.shape, values);
+            constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                ov::WeightlessCacheAttribute(constant->get_byte_size(), 256, et);
+            auto model = std::make_shared<ov::Model>(ov::OutputVector{constant}, ov::ParameterVector{});
+            const std::vector<Segment> segments{{c.shape[c.axis], 1}};
+            set_shard(constant, ShardAnnotation(ShardStrategy::ROW_PARALLEL, c.axis, segments, "nibble4d"));
+
+            size_t outer = 1;
+            for (int64_t d = 0; d < c.axis; ++d)
+                outer *= c.shape[d];
+            size_t inner = 1;
+            for (size_t d = static_cast<size_t>(c.axis) + 1; d < c.shape.size(); ++d)
+                inner *= c.shape[d];
+
+            for (uint32_t rank = 0; rank < c.world_size; ++rank) {
+                auto cloned = model->clone();
+                auto stats = std::make_shared<TPShardingStats>();
+                TPWeightShardingPass(rank, c.world_size, stats).run_on_model(cloned);
+                auto sliced =
+                    ov::as_type_ptr<ov::op::v0::Constant>(cloned->get_results()[0]->get_input_node_shared_ptr(0));
+                ASSERT_NE(sliced, nullptr);
+                EXPECT_EQ(stats->copies, 1u);
+                EXPECT_EQ(stats->views, 0u);
+                EXPECT_EQ(sliced->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()), 0u);
+
+                const auto range = rank_ranges(segments, rank, c.world_size).front();
+                std::vector<int> expected;
+                for (size_t o = 0; o < outer; ++o) {
+                    const size_t base = (o * c.shape[c.axis] + range.offset) * inner;
+                    for (size_t k = 0; k < range.length * inner; ++k)
+                        expected.push_back(values[base + k]);
+                }
+                EXPECT_EQ(sliced->cast_vector<int>(), expected) << "rank " << rank;
+            }
+        }
+    }
 }
 
 }  // namespace ov::mp::tp::tests

@@ -15,6 +15,15 @@ namespace mp {
 namespace tp {
 namespace {
 
+size_t device_bytes_for_elements(ov::element::Type type, size_t elements) {
+    if (type == ov::element::f32 || type == ov::element::f64)
+        return elements * 2;
+    const size_t bitwidth = type.bitwidth();
+    if (bitwidth >= 8)
+        return elements * (bitwidth / 8);
+    return (elements * bitwidth + 7) / 8;
+}
+
 size_t device_bytes(const ov::op::v0::Constant& constant) {
     const auto type = constant.get_element_type();
     if (type == ov::element::f32 || type == ov::element::f64)
@@ -51,10 +60,19 @@ RankWeights rank_weights(const ov::Model& analyzed, uint32_t world_size) {
             std::accumulate(segments.begin(), segments.end(), size_t{0}, [](size_t sum, const Segment& s) {
                 return sum + s.length;
             });
-        for (uint32_t rank = 0; rank < world_size; ++rank)
-            weights.per_rank[rank] += total == 0 ? bytes
-                                                 : bytes / total * rank_length(segments, rank, world_size) +
-                                                   bytes % total * rank_length(segments, rank, world_size) / total;
+        const size_t elements = ov::shape_size(constant->get_shape());
+        const auto type = constant->get_element_type();
+        for (uint32_t rank = 0; rank < world_size; ++rank) {
+            if (total == 0) {
+                weights.per_rank[rank] += bytes;
+            } else if (elements % total == 0 && type != ov::element::string) {
+                const size_t rank_elems = elements / total * rank_length(segments, rank, world_size);
+                weights.per_rank[rank] += device_bytes_for_elements(type, rank_elems);
+            } else {
+                const size_t len = rank_length(segments, rank, world_size);
+                weights.per_rank[rank] += bytes / total * len + bytes % total * len / total;
+            }
+        }
     }
     for (auto& bytes : weights.per_rank)
         bytes += weights.replicated;

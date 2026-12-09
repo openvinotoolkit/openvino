@@ -122,13 +122,14 @@ WeightAxes weight_axes(const std::shared_ptr<ov::Node>& matmul) {
                     matmul->get_friendly_name(),
                     "' transposes its activation input, which is not supported");
     const auto& weight_shape = matmul->input(1).get_partial_shape();
-    OPENVINO_ASSERT(weight_shape.rank().is_static() && weight_shape.rank().get_length() == 2,
+    const int64_t rank = weight_shape.rank().is_static() ? weight_shape.rank().get_length() : -1;
+    OPENVINO_ASSERT(rank == 2 || rank == 3,
                     "[MP][TP] Projection '",
                     matmul->get_friendly_name(),
                     "' has a weight of shape ",
                     weight_shape,
-                    "; only 2D weights can be sharded (batched MatMul is not supported yet)");
-    return mm->get_transpose_b() ? WeightAxes{0, 1} : WeightAxes{1, 0};
+                    "; only 2D and 3D weights can be sharded");
+    return mm->get_transpose_b() ? WeightAxes{rank - 2, rank - 1} : WeightAxes{rank - 1, rank - 2};
 }
 
 int64_t weight_dim(const std::shared_ptr<ov::Node>& matmul, int64_t axis) {
@@ -174,22 +175,28 @@ ReshapeAxisSpan map_reshape_axis_span(const std::shared_ptr<ov::Node>& reshape,
                                       int64_t full_size) {
     const auto out_ps = reshape->get_output_partial_shape(0);
     const auto in_ps = reshape->get_input_partial_shape(0);
-    if (!in_ps.rank().is_static() || !out_ps.rank().is_static())
+    if (!in_ps.rank().is_static() || !out_ps.rank().is_static() || output_axis < 0 ||
+        output_axis >= out_ps.rank().get_length())
         return {};
 
     size_t out_before = 1;
-    for (int64_t d = 0; d < output_axis && d < out_ps.rank().get_length(); ++d) {
+    size_t out_trailing_ones = 0;
+    for (int64_t d = 0; d < output_axis; ++d) {
         if (!out_ps[d].is_static())
             return {};
-        out_before *= out_ps[d].get_length();
+        const auto len = out_ps[d].get_length();
+        out_before *= len;
+        out_trailing_ones = (len == 1) ? out_trailing_ones + 1 : 0;
     }
 
     size_t cum = 1;
+    size_t in_trailing_ones = 0;
     for (int64_t d = 0; d < in_ps.rank().get_length(); ++d) {
         if (!in_ps[d].is_static())
             return {};
-        if (cum == out_before) {
-            const auto in_dim = static_cast<int64_t>(in_ps[d].get_length());
+        const auto len = in_ps[d].get_length();
+        if (cum == out_before && !(in_trailing_ones < out_trailing_ones && len == 1)) {
+            const auto in_dim = static_cast<int64_t>(len);
             if (in_dim == full_size)
                 return {d, in_dim, 1};
             int64_t trailing = 1;
@@ -202,7 +209,8 @@ ReshapeAxisSpan map_reshape_axis_span(const std::shared_ptr<ov::Node>& reshape,
             }
             return {};
         }
-        cum *= in_ps[d].get_length();
+        cum *= len;
+        in_trailing_ones = (len == 1) ? in_trailing_ones + 1 : 0;
     }
     return {};
 }
@@ -247,6 +255,17 @@ void privatize(ov::Input<ov::Node> input) {
     input.replace_source_output(copy->output(source.get_index()));
 }
 
+/// Maps `axis` of a binary elementwise op's output onto `port` under NumPy right-aligned
+/// broadcasting. Returns a negative index when `port` has fewer dimensions and does not carry `axis`.
+int64_t broadcast_input_axis(const std::shared_ptr<ov::Node>& node, size_t port, int64_t axis) {
+    const auto& out_rank = node->get_output_partial_shape(0).rank();
+    const auto& in_rank = node->get_input_partial_shape(port).rank();
+    if (!out_rank.is_static() || !in_rank.is_static())
+        return axis;
+    const int64_t shift = out_rank.get_length() - in_rank.get_length();
+    return shift > 0 ? axis - shift : axis;
+}
+
 /// Walks the chain like the rank slicing will; with `annotate` false only checks it can be cut.
 /// Returns why it cannot be cut at every rank's boundary, empty when it can.
 std::string walk_chain(ov::Input<ov::Node> input,
@@ -256,6 +275,8 @@ std::string walk_chain(ov::Input<ov::Node> input,
                        uint32_t world_size,
                        const std::string& block,
                        bool annotate) {
+    if (axis < 0)
+        return {};
     if (annotate)
         privatize(input);
     const auto node = input.get_source_output().get_node_shared_ptr();
@@ -264,7 +285,7 @@ std::string walk_chain(ov::Input<ov::Node> input,
     if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
         const auto& shape = constant->get_shape();
         // Constants that do not carry the axis (a per-tensor scale) are left whole.
-        if (axis < 0 || axis >= static_cast<int64_t>(shape.size()) || static_cast<int64_t>(shape[axis]) != full_size)
+        if (axis >= static_cast<int64_t>(shape.size()) || static_cast<int64_t>(shape[axis]) != full_size)
             return {};
         if (annotate)
             set_shard(constant, ShardAnnotation(strategy, axis, segments, block));
@@ -275,8 +296,20 @@ std::string walk_chain(ov::Input<ov::Node> input,
         return walk_chain(node->input(0), axis, segments, strategy, world_size, block, annotate);
 
     if (ov::is_type_any_of<ov::op::v1::Subtract, ov::op::v1::Multiply, ov::op::v1::Add>(node)) {
-        const auto problem = walk_chain(node->input(0), axis, segments, strategy, world_size, block, annotate);
-        return problem.empty() ? walk_chain(node->input(1), axis, segments, strategy, world_size, block, annotate)
+        const auto problem = walk_chain(node->input(0),
+                                        broadcast_input_axis(node, 0, axis),
+                                        segments,
+                                        strategy,
+                                        world_size,
+                                        block,
+                                        annotate);
+        return problem.empty() ? walk_chain(node->input(1),
+                                            broadcast_input_axis(node, 1, axis),
+                                            segments,
+                                            strategy,
+                                            world_size,
+                                            block,
+                                            annotate)
                                : problem;
     }
 
@@ -346,6 +379,8 @@ void check_weight_types(ov::Input<ov::Node> input) {
 }  // namespace
 
 int64_t chain_granularity(const ov::Output<ov::Node>& output, int64_t axis, int64_t full_size) {
+    if (axis < 0)
+        return 1;
     const auto node = output.get_node_shared_ptr();
 
     if (ov::is_type<ov::op::v0::Constant>(node))
@@ -355,8 +390,8 @@ int64_t chain_granularity(const ov::Output<ov::Node>& output, int64_t axis, int6
         return chain_granularity(node->input_value(0), axis, full_size);
 
     if (ov::is_type_any_of<ov::op::v1::Subtract, ov::op::v1::Multiply, ov::op::v1::Add>(node)) {
-        const int64_t lhs = chain_granularity(node->input_value(0), axis, full_size);
-        const int64_t rhs = chain_granularity(node->input_value(1), axis, full_size);
+        const int64_t lhs = chain_granularity(node->input_value(0), broadcast_input_axis(node, 0, axis), full_size);
+        const int64_t rhs = chain_granularity(node->input_value(1), broadcast_input_axis(node, 1, axis), full_size);
         if (lhs == 0 || rhs == 0)
             return 0;
         return std::lcm(lhs, rhs);
