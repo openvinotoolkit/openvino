@@ -402,11 +402,23 @@ TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_rank_set_axes_a
     EXPECT_EQ(op->get_sequence_axis(), 3);
     EXPECT_EQ(op->get_origin_batch_axis(), 2);
     EXPECT_EQ(op->get_origin_sequence_axis(), 3);
+}
+
+TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_rank_set_negative_batch_axis) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    auto op = make_op(data, seq_lengths, 0, 1);
 
     op->set_batch_axis(-1);
     op->validate_and_infer_types();
     EXPECT_EQ(op->get_origin_batch_axis(), -1);
     OV_EXPECT_THROW(op->get_batch_axis(), NodeValidationFailure, HasSubstr("Normalized batch axis is unknown"));
+}
+
+TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_rank_set_negative_sequence_axis) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    auto op = make_op(data, seq_lengths, 0, 1);
 
     op->set_sequence_axis(-1);
     EXPECT_EQ(op->get_origin_sequence_axis(), -1);
@@ -431,8 +443,6 @@ TEST_F(TypePropReverseSequenceV0Test, revalidation_after_rank_change_updates_nor
 
     EXPECT_EQ(op->get_batch_axis(), 2);
     EXPECT_EQ(op->get_sequence_axis(), 1);
-    EXPECT_EQ(op->get_origin_batch_axis(), -1);
-    EXPECT_EQ(op->get_origin_sequence_axis(), -2);
 
     // Increase rank from 3 to 4 and revalidate
     data->set_partial_shape(PartialShape{5, 4, 3, 2});

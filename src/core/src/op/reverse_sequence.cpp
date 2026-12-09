@@ -55,10 +55,9 @@ void op::v0::ReverseSequence::validate_and_infer_types() {
     }
     m_normalized_seq_axis = data_rank.is_static() ? ov::util::try_normalize_axis(m_seq_axis, data_rank, *this)
                                                   : static_cast<size_t>(m_seq_axis);
-    m_normalized_batch_axis =
-        data_rank.is_static()
-            ? ov::util::try_normalize_axis(m_batch_axis, data_rank, *this)
-            : (m_batch_axis >= 0 ? static_cast<size_t>(m_batch_axis) : UNKNOWN_NORMALIZED_AXIS);
+    m_normalized_batch_axis = data_rank.is_static()
+                                  ? ov::util::try_normalize_axis(m_batch_axis, data_rank, *this)
+                                  : (m_batch_axis >= 0 ? static_cast<size_t>(m_batch_axis) : UNKNOWN_NORMALIZED_AXIS);
 }
 
 std::shared_ptr<Node> op::v0::ReverseSequence::clone_with_new_inputs(const OutputVector& new_args) const {
@@ -72,9 +71,7 @@ void op::v0::ReverseSequence::set_batch_axis(int64_t batch_axis) {
 }
 
 size_t op::v0::ReverseSequence::get_batch_axis() const {
-    NODE_VALIDATION_CHECK(this,
-                          m_normalized_batch_axis != UNKNOWN_NORMALIZED_AXIS,
-                          "Normalized batch axis is unknown");
+    NODE_VALIDATION_CHECK(this, m_normalized_batch_axis != UNKNOWN_NORMALIZED_AXIS, "Normalized batch axis is unknown");
     return m_normalized_batch_axis;
 }
 
