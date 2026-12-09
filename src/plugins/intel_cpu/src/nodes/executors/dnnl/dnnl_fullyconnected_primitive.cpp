@@ -20,6 +20,7 @@
 
 #include "config.h"
 #include "cpu_memory.h"
+#include "cpu_shape.h"
 #include "cpu_types.h"
 #include "dnnl_extension_utils.h"
 #include "dnnl_postops_composer.h"
@@ -27,6 +28,7 @@
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "memory_desc/dnnl_blocked_memory_desc.h"
 #include "memory_desc/dnnl_memory_desc.h"
+#include "nodes/common/cpu_convert.h"
 #include "nodes/executors/dnnl/dnnl_aliases.hpp"
 #include "nodes/executors/dnnl/dnnl_shape_agnostic_data.hpp"
 #include "nodes/executors/dnnl/dnnl_utils.hpp"
@@ -96,7 +98,10 @@ std::shared_ptr<DnnlFCPrimitive> DnnlFCPrimitive::create(const MemoryArgs& memor
                                                          const DnnlShapeAgnosticDataPtr& shapeAgnosticData) {
     const auto& srcDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_SRC)->getDescPtr());
     const auto& weiDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_WEI)->getDescPtr());
-    const auto& biaDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_BIAS)->getDescPtr());
+    const auto& biaDesc = MemoryDescUtils::convertToDnnlMemoryDesc(
+        shapeAgnosticData->m_primAttrs.cpuArgs.count(DNNL_ARG_BIAS) != 0U
+            ? shapeAgnosticData->m_primAttrs.cpuArgs.at(DNNL_ARG_BIAS)->getDescPtr()
+            : memory.at(ARG_BIAS)->getDescPtr());
     const auto& dstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_DST)->getDescPtr());
 
     Key dnnlFCKey{srcDesc,
@@ -256,6 +261,46 @@ static bool useDynamicQuantizationImpl(size_t dqGroupSize,
     return true;
 }
 
+// On ARM, ConvertFullyConnectedBias moves bias before dequantization in accumulator units,
+// whereas oneDNN applies weight scales before adding bias. Pre-scale accumulator bias into f32.
+static MemoryPtr scaleAccumulatorBias(const MemoryPtr& biasMem,
+                                      const std::vector<float>& dqScales,
+                                      const dnnl::engine& engine) {
+    const auto biasCount = biasMem->getDesc().getShape().getElementsCount();
+    OPENVINO_ASSERT(dqScales.size() == 1U || dqScales.size() == biasCount,
+                    "Unexpected dqScales size: ",
+                    dqScales.size(),
+                    ", expected 1 or ",
+                    biasCount);
+
+    DnnlBlockedMemoryDesc scaledBiasDesc(ov::element::f32, biasMem->getShape());
+    auto scaledBiasMem = std::make_shared<Memory>(engine, scaledBiasDesc);
+    auto* dst = scaledBiasMem->getDataAs<float>();
+
+    const auto biasPrc = biasMem->getPrecision();
+    if (biasPrc == ov::element::i32) {
+        const auto* src = biasMem->getDataAs<const int32_t>();
+        for (size_t i = 0; i < biasCount; ++i) {
+            const float scale = dqScales.size() > 1U ? dqScales[i] : dqScales[0];
+            dst[i] = static_cast<float>(static_cast<double>(src[i]) * static_cast<double>(scale));
+        }
+    } else if (biasPrc == ov::element::f32) {
+        const auto* src = biasMem->getDataAs<const float>();
+        for (size_t i = 0; i < biasCount; ++i) {
+            const float scale = dqScales.size() > 1U ? dqScales[i] : dqScales[0];
+            dst[i] = src[i] * scale;
+        }
+    } else {
+        cpu_parallel_convert(biasMem->getData(), dst, biasPrc, ov::element::f32, biasCount);
+        for (size_t i = 0; i < biasCount; ++i) {
+            const float scale = dqScales.size() > 1U ? dqScales[i] : dqScales[0];
+            dst[i] *= scale;
+        }
+    }
+
+    return scaledBiasMem;
+}
+
 static DnnlPrimitiveAttrs createPrimitiveAttrs(const FCAttrs& attrs,
                                                const MemoryArgs& memory,
                                                const ExecutorContext::CPtr& context,
@@ -313,7 +358,16 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const FCAttrs& attrs,
         dnnlpoc.setDynamicQuantizationParams(attrs.dynamicQuantizationGroupSize);
     }
 
-    return dnnlpoc.compose();
+    auto primAttrs = dnnlpoc.compose();
+
+    const auto& biasMem = memory.at(ARG_BIAS);
+    if (isINT8 && !attrs.dqScales.empty() && !biasMem->getDesc().empty()) {
+        auto scaledBiasMem = scaleAccumulatorBias(biasMem, attrs.dqScales, context->getEngine());
+        primAttrs.cpuArgs[DNNL_ARG_BIAS] = scaledBiasMem;
+        primAttrs.dnnlArgs[DNNL_ARG_BIAS] = scaledBiasMem->getPrimitive();
+    }
+
+    return primAttrs;
 }
 
 static dnnl::memory::desc normalizeDescriptor(const dnnl::memory::desc& desc) {
@@ -441,7 +495,6 @@ DnnlShapeAgnosticDataPtr DnnlFCPrimitive::createShapeAgnosticData(const FCAttrs&
     DEBUG_LOG("Creating shape agnostic data");
     auto srcDesc = memory.at(ARG_SRC)->getDescPtr();
     const auto& weiDesc = memory.at(ARG_WEI)->getDescPtr();
-    const auto& biasDesc = memory.at(ARG_BIAS)->getDescPtr();
     auto dstDesc = memory.at(ARG_DST)->getDescPtr();
 
     const auto useWeightsDecompression =
@@ -451,6 +504,9 @@ DnnlShapeAgnosticDataPtr DnnlFCPrimitive::createShapeAgnosticData(const FCAttrs&
         useDynamicQuantizationImpl(attrs.dynamicQuantizationGroupSize, srcDesc, weiDesc, memory);
 
     const auto postOpData = createPrimitiveAttrs(attrs, memory, context, useDynamicQuantization);
+    const auto& biasDesc = postOpData.cpuArgs.count(DNNL_ARG_BIAS) != 0U
+                               ? postOpData.cpuArgs.at(DNNL_ARG_BIAS)->getDescPtr()
+                               : memory.at(ARG_BIAS)->getDescPtr();
 
     if (!cacheWeights) {
         return std::make_shared<DnnlShapeAgnosticData>(postOpData);
