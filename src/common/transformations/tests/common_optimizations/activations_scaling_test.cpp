@@ -17,6 +17,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/gelu.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/group_normalization.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -118,6 +119,84 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayerTest_f32) {
 
         model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
     }
+}
+
+TEST_F(TransformationTestsF, ScaleDownSingleLayer_GroupConvolutionWithBias) {
+    float scale_factor = 16.f;
+    auto make_group_conv = [](const ov::Output<ov::Node>& data) {
+        auto weights_const = v0::Constant::create(ov::element::f16, ov::Shape{4, 1, 1, 3, 3}, {1});
+        return std::make_shared<v1::GroupConvolution>(data,
+                                                      weights_const,
+                                                      Strides{1, 1},
+                                                      CoordinateDiff{1, 1},
+                                                      CoordinateDiff{1, 1},
+                                                      Strides{1, 1});
+    };
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 4, 16, 16});
+        auto group_conv = make_group_conv(input);
+        auto bias_const = v0::Constant::create(ov::element::f16, ov::Shape{1, 4, 1, 1}, {2.3f});
+        auto add = std::make_shared<v1::Add>(group_conv, bias_const);
+        auto convert = std::make_shared<v0::Convert>(add, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
+
+        model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+        manager.register_pass<ov::pass::activations_scaling::ScaleDownSingleLayer>(scale_factor, ov::element::f16);
+    }
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 4, 16, 16});
+        auto scale_down_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {1.f / scale_factor});
+        auto scale_down = std::make_shared<v1::Multiply>(input, scale_down_const);
+        auto group_conv = make_group_conv(scale_down);
+        auto bias_const = v0::Constant::create(ov::element::f16, ov::Shape{1, 4, 1, 1}, {2.3f});
+        auto scale_down_bias = std::make_shared<v1::Multiply>(bias_const, scale_down_const);
+        auto add = std::make_shared<v1::Add>(group_conv, scale_down_bias);
+        auto scale_up_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {scale_factor});
+        auto scale_up = std::make_shared<v1::Multiply>(add, scale_up_const);
+        auto convert = std::make_shared<v0::Convert>(scale_up, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
+
+        model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, ScaleDownSingleLayer_ConvolutionBackpropDataWithOutputShape) {
+    float scale_factor = 16.f;
+    auto make_deconv = [](const ov::Output<ov::Node>& data) {
+        auto weights_const = v0::Constant::create(ov::element::f16, ov::Shape{4, 2, 3, 3}, {1});
+        auto output_shape = v0::Constant::create(ov::element::i64, ov::Shape{2}, {16, 16});
+        return std::make_shared<v1::ConvolutionBackpropData>(data,
+                                                             weights_const,
+                                                             output_shape,
+                                                             Strides{2, 2},
+                                                             CoordinateDiff{},
+                                                             CoordinateDiff{},
+                                                             Strides{1, 1},
+                                                             ov::op::PadType::SAME_UPPER);
+    };
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 4, 8, 8});
+        auto deconv = make_deconv(input);
+        auto convert = std::make_shared<v0::Convert>(deconv, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
+
+        model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+        manager.register_pass<ov::pass::activations_scaling::ScaleDownSingleLayer>(scale_factor, ov::element::f16);
+    }
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 4, 8, 8});
+        auto scale_down_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {1.f / scale_factor});
+        auto scale_down = std::make_shared<v1::Multiply>(input, scale_down_const);
+        auto deconv = make_deconv(scale_down);
+        auto scale_up_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {scale_factor});
+        auto scale_up = std::make_shared<v1::Multiply>(deconv, scale_up_const);
+        auto convert = std::make_shared<v0::Convert>(scale_up, ov::element::f32);
+        auto result = std::make_shared<v0::Result>(convert);
+
+        model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
 }
 
 TEST(ScaleDownSingleLayerRegression, PreserveF32OutputOfTypeRelaxedBiasAdd) {
