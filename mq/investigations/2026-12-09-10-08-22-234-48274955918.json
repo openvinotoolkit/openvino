@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-10-08-22-234-48274955918",
+  "timestamp": "2026-12-09T10:08:22Z",
+  "run_id": "48274955918",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48274955918",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40805",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40805",
+  "author": "praasz",
+  "category": "Code Issue",
+  "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp after macro removal",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "CMake build of openvino_intel_gpu_plugin fails in fuse_moe_shared_expert.cpp: OV_CAPTURE_CPY_AND_THIS undeclared, followed by cascading 'is not captured' errors; ninja stops."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Overall status gate fails with exit 1 because the Build job failed; no independent error."
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_shared_expert.cpp:181:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope\n  181 |     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {",
+    "fuse_moe_shared_expert.cpp:184:81: error: 'moe_m' is not captured",
+    "fuse_moe_shared_expert.cpp:186:36: error: cannot call member function 'bool ov::pass::PassBase::transformation_callback(const std::shared_ptr<const ov::Node>&)' without object",
+    "fuse_moe_shared_expert.cpp:282:99: error: no matching function for call to 'ov::Shape::Shape(<brace-enclosed initializer list>)'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "PR #40805 removes the OV_CAPTURE_CPY_AND_THIS workaround macro (src/common/util/include/openvino/util/pp.hpp). The merge-group tree still contains src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp, whose matcher callback lambda uses [OV_CAPTURE_CPY_AND_THIS]. Once the macro is undefined the lambda capture list is invalid, so the compiler stops and every local (moe_m, shared_gate_block, ...) reports 'not captured'. The failing file is at lines 181-282 in the merge-group build, while the local checkout (commit bd8ff15) has the same macro use at line 101, so the file differs between that checkout and the merge-group base. The PR diff could not be read (filtered by integrity policy), so it is unverified whether the PR left this file unchanged. Either way the merged tree still uses a macro the PR removes, and the build fails deterministically. This is a compile error, not a transient infrastructure failure.",
+  "reproduction_steps": "1. git checkout the merge-group base (master plus PR #40805), or master plus PR #40805 locally.\n2. Confirm: grep -rn OV_CAPTURE_CPY_AND_THIS src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp\n3. Build the GPU plugin: cmake --build build --target openvino_intel_gpu_plugin -j\n4. Expect the 'OV_CAPTURE_CPY_AND_THIS was not declared in this scope' error at the lambda in the matcher pass constructor.",
+  "recommended_actions": [
+    "Replace [OV_CAPTURE_CPY_AND_THIS] with the explicit capture [=, this] in src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp (matcher_pass_callback lambda, lines 181 and 282 area on the merge-group base).",
+    "Run: grep -rn OV_CAPTURE_CPY_AND_THIS src/ and replace every remaining use in the same way, or confirm the PR removed them all after rebasing on current master.",
+    "Rebase PR #40805 on current master and re-run the merge queue; the Build job must compile openvino_intel_gpu_plugin before the queue can merge it."
+  ],
+  "prevention_strategies": "Before removing a macro or workaround, grep the whole tree (src/, not only the PR diff) for its uses, including files added to master after the PR branch was created. Merge-queue runs catch this only after the combined tree is built, so rebase the PR on master right before queueing. Run a C++20-off build (the pre-change compiler path) for the GPU plugin as part of the PR validation.",
+  "historical_context": "Pattern dd17ac9a421ab56a is new. Related but different signatures already recorded: ccd816b048b85b86 (implicit 'this' capture deprecated in C++20, GPU matcher_pass_callback lambdas; PR 38909 and 39381) and 1a3dac07bf0e893a (ov::layout name clash in GPU MSDAOpt, PR 38701). No prior run recorded the undeclared OV_CAPTURE_CPY_AND_THIS macro error."
+}

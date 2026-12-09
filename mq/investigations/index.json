@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 543,
+  "total": 544,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5874,6 +5874,17 @@
       "category": "External Service",
       "signature_hash": "5e7a2444064aaf30",
       "pr_number": "40863"
+    },
+    {
+      "investigation_id": "2026-12-09-10-08-22-234-48274955918",
+      "run_id": "48274955918",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48274955918",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-09T10:08:22Z",
+      "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp after macro removal",
+      "category": "Code Issue",
+      "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "40805"
     }
   ]
 }
