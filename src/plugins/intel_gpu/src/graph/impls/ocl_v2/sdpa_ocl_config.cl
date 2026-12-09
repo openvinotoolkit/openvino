@@ -63,7 +63,8 @@
 // S; with large logits it comes out positive, exp2 overflows and a row with a later visible key tile turns NaN.
 // Saturating exp2 to [0, 1] equals capping the argument at 0. Only a mask can saturate a score, so builds without one keep
 // plain exp2 (bit-identical). See "Masks" in the docs.
-#if WITH_ATTN_MASK || defined(STATIC_SCALAR_ATTN_MASK_VALUE) || defined(HAS_SCALAR_ATTN_MASK)
+#if WITH_ATTN_MASK || defined(STATIC_SCALAR_ATTN_MASK_VALUE) || defined(HAS_STATIC_SCALAR_ATTN_MASK) || \
+    defined(HAS_SCALAR_ATTN_MASK)
 #  define SDPA_SOFTMAX_EXP(x) clamp(native_exp2(x), 0.0f, 1.0f)
 #else
 #  define SDPA_SOFTMAX_EXP(x) native_exp2(x)

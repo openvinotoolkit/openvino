@@ -35,18 +35,18 @@ class TRANSFORMATIONS_API EliminateNopSDPAMask;
  *   │   │   │          │                  │   │   │
  *   │   │   │   [Convert/Broadcast]       │   │   │
  *   └───┴───┴──────────┘                  └───┴───┘
- *     ┌────────┴────────┐               ┌─────┴─────┐
- *     │ SDPA (causal=0) │               │   SDPA    │
- *     └─────────────────┘               └───────────┘
+ *     ┌────────┴────────┐             ┌────────┴────────┐
+ *     │ SDPA (causal=0) │             │ SDPA (causal=0) │
+ *     └─────────────────┘             └─────────────────┘
  *
  * Before (5 or 6 inputs):              After (5 or 6 inputs):
  *
  *   Q   K   V   Const(all-true/0)  scale [sink]    Q   K   V   Const(0.0, [])  scale [sink]
  *   │   │   │          │             │     │       │   │   │         │           │     │
  *   │   │   │   [Convert/Broadcast]  │     │       └───┴───┴─────────┴───────────┴─────┘
- *   └───┴───┴──────────┴─────────────┴─────┘                 ┌───────┴───────┐
- *                ┌─────┴───────────┐                         │ SDPA (causal) │
- *                │ SDPA (causal=0) │                         └───────────────┘
+ *   └───┴───┴──────────┴─────────────┴─────┘                ┌────────┴────────┐
+ *                ┌─────┴───────────┐                        │ SDPA (causal=0) │
+ *                │ SDPA (causal=0) │                        └─────────────────┘
  *                └─────────────────┘
  *
  * The mask is simplified only when removing or collapsing it to a scalar cannot change SDPA shape

@@ -230,14 +230,26 @@ bool is_mask_shape_non_broadcasting(const ov::PartialShape& q_ps,
                                     const ov::PartialShape& k_ps,
                                     const ov::PartialShape& v_ps,
                                     const ov::PartialShape& mask_ps) {
-    const int64_t mask_rank = mask_ps.rank().get_length();
-    if (mask_rank == 0) {
-        return true;
+    if (q_ps.rank().is_dynamic() || k_ps.rank().is_dynamic() || v_ps.rank().is_dynamic() ||
+        mask_ps.rank().is_dynamic()) {
+        return false;
     }
 
     const int64_t q_rank = q_ps.rank().get_length();
     const int64_t k_rank = k_ps.rank().get_length();
     const int64_t v_rank = v_ps.rank().get_length();
+    if (q_rank < 3 || k_rank < 3 || v_rank < 3) {
+        return false;
+    }
+
+    const int64_t mask_rank = mask_ps.rank().get_length();
+    if (mask_rank == 0) {
+        return true;
+    }
+    if (mask_rank < 2) {
+        return false;
+    }
+
     const int64_t qkv_max_rank = std::max({q_rank, k_rank, v_rank});
     if (mask_rank > qkv_max_rank) {
         return false;
@@ -291,12 +303,27 @@ EliminateNopSDPAMask::EliminateNopSDPAMask() {
             return ps.is_static() && ov::shape_size(ps.to_shape()) > 0;
         },
         "is_non_empty_const");
+    const auto is_nop_const = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto constant = ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr());
+            return constant && is_nop_mask_constant(constant);
+        },
+        "is_nop_mask_constant");
     const auto broadcast_is_compatible = pattern::op::Predicate(
         [](const Output<Node>& output) -> bool {
             const auto bcast = ov::as_type_ptr<ov::op::util::BroadcastBase>(output.get_node_shared_ptr());
             return bcast && is_broadcast_compatible_with_source(*bcast);
         },
         "broadcast_is_compatible_with_source");
+    const auto mask_shape_is_non_broadcasting = pattern::op::Predicate(
+        [](const Output<Node>& output) -> bool {
+            const auto* node = output.get_node();
+            return is_mask_shape_non_broadcasting(node->get_input_partial_shape(0),
+                                                  node->get_input_partial_shape(1),
+                                                  node->get_input_partial_shape(2),
+                                                  node->get_input_partial_shape(3));
+        },
+        "mask_shape_is_non_broadcasting");
     const auto preserves_output_type_without_mask = pattern::op::Predicate(
         [](const Output<Node>& output) -> bool {
             const auto* node = output.get_node();
@@ -318,10 +345,9 @@ EliminateNopSDPAMask::EliminateNopSDPAMask() {
     auto k_m = pattern::any_input(pattern::rank_more_than(2));
     auto v_m = pattern::any_input(pattern::rank_more_than(2));
 
-    auto make_typed_mask = [&](const pattern::op::Predicate& et_pred,
-                               std::shared_ptr<Node>& out_const) -> std::shared_ptr<Node> {
-        out_const = pattern::wrap_type<v0::Constant>(et_pred && is_non_empty_const);
-        auto pre_convert = pattern::optional<v0::Convert>({out_const}, et_pred);
+    auto make_typed_mask = [&](const pattern::op::Predicate& et_pred) -> std::shared_ptr<Node> {
+        auto const_m = pattern::wrap_type<v0::Constant>(et_pred && is_non_empty_const && is_nop_const);
+        auto pre_convert = pattern::optional<v0::Convert>({const_m}, et_pred);
         auto bcast_2in = pattern::wrap_type<ov::op::util::BroadcastBase>({pre_convert, pattern::any_input()},
                                                                          broadcast_is_compatible);
         auto bcast_3in =
@@ -335,45 +361,27 @@ EliminateNopSDPAMask::EliminateNopSDPAMask() {
                                                     OutputVector{post_convert});
     };
 
-    std::shared_ptr<Node> bool_const_m;
-    std::shared_ptr<Node> float_const_m;
-    auto mask_m = make_typed_mask(is_bool, bool_const_m) | make_typed_mask(is_supported_float, float_const_m);
+    auto mask_m = make_typed_mask(is_bool) | make_typed_mask(is_supported_float);
 
-    auto sdpa_4_m = pattern::wrap_type<v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m},
-                                                                       preserves_output_type_without_mask,
-                                                                       {{"causal", false}});
-    auto sdpa_5_m =
-        pattern::wrap_type<v13::ScaledDotProductAttention>({q_m, k_m, v_m, mask_m, pattern::any_input()},
-                                                           is_supported_float && mask_is_not_canonical_scalar,
-                                                           {{"causal", false}});
+    auto sdpa_4_m = pattern::wrap_type<v13::ScaledDotProductAttention>(
+        {q_m, k_m, v_m, mask_m},
+        preserves_output_type_without_mask && mask_shape_is_non_broadcasting,
+        {{"causal", false}});
+    auto sdpa_5_m = pattern::wrap_type<v13::ScaledDotProductAttention>(
+        {q_m, k_m, v_m, mask_m, pattern::any_input()},
+        is_supported_float && mask_is_not_canonical_scalar && mask_shape_is_non_broadcasting,
+        {{"causal", false}});
     auto sdpa_6_m = pattern::wrap_type<v13::ScaledDotProductAttention>(
         {q_m, k_m, v_m, mask_m, pattern::any_input(), pattern::any_input()},
-        is_supported_float && mask_is_not_canonical_scalar,
+        is_supported_float && mask_is_not_canonical_scalar && mask_shape_is_non_broadcasting,
         {{"causal", false}});
     auto sdpa_m = sdpa_4_m | sdpa_5_m | sdpa_6_m;
 
     matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
-        const auto& pattern_map = m.get_pattern_value_map();
         const auto sdpa = ov::as_type_ptr<v13::ScaledDotProductAttention>(m.get_match_root());
         OPENVINO_ASSERT(sdpa, "EliminateNopSDPAMask: matched root is expected to be v13::ScaledDotProductAttention");
 
         if (transformation_callback(sdpa)) {
-            return false;
-        }
-
-        if (!is_mask_shape_non_broadcasting(sdpa->get_input_partial_shape(0),
-                                            sdpa->get_input_partial_shape(1),
-                                            sdpa->get_input_partial_shape(2),
-                                            sdpa->get_input_partial_shape(3))) {
-            return false;
-        }
-
-        const auto const_it =
-            pattern_map.count(bool_const_m) ? pattern_map.find(bool_const_m) : pattern_map.find(float_const_m);
-        OPENVINO_ASSERT(const_it != pattern_map.end(), "EliminateNopSDPAMask: expected matched mask Constant");
-        const auto mask_const = ov::as_type_ptr<v0::Constant>(const_it->second.get_node_shared_ptr());
-        OPENVINO_ASSERT(mask_const, "EliminateNopSDPAMask: matched constant is expected to be v0::Constant");
-        if (!is_nop_mask_constant(mask_const)) {
             return false;
         }
 

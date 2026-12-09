@@ -210,76 +210,87 @@ INSTANTIATE_TEST_SUITE_P(EliminateNopSDPAMask,
                              return info.param.name;
                          });
 
+struct EliminateFiveInputCase {
+    std::string name;
+    element::Type data_et;
+    element::Type mask_et;
+    element::Type scale_et;
+    PartialShape qkv_shape;
+    Shape mask_shape;
+};
+
+class EliminateNopSDPAMaskFiveInputPositive : public TransformationTestsF,
+                                              public testing::WithParamInterface<EliminateFiveInputCase> {
+public:
+    EliminateNopSDPAMaskFiveInputPositive() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        comparator.enable(FunctionsComparator::NAMES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<ov::pass::EliminateNopSDPAMask>();
+    }
+};
+
+TEST_P(EliminateNopSDPAMaskFiveInputPositive, CollapsesMaskToScalarZero) {
+    const auto& p = GetParam();
+    const std::string friendly_name = "sdpa_" + p.name;
+    {
+        auto q = std::make_shared<v0::Parameter>(p.data_et, p.qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(p.data_et, p.qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(p.data_et, p.qkv_shape);
+        auto mask = make_nop_const(p.mask_et, p.mask_shape);
+        auto scale = v0::Constant::create(p.scale_et, Shape{}, {0.125f});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, scale, false);
+        sdpa->set_friendly_name(friendly_name);
+        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+    {
+        auto q = std::make_shared<v0::Parameter>(p.data_et, p.qkv_shape);
+        auto k = std::make_shared<v0::Parameter>(p.data_et, p.qkv_shape);
+        auto v = std::make_shared<v0::Parameter>(p.data_et, p.qkv_shape);
+        auto zero_mask = v0::Constant::create(p.scale_et, Shape{}, {0.0f});
+        auto scale = v0::Constant::create(p.scale_et, Shape{}, {0.125f});
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
+        sdpa->set_friendly_name(friendly_name);
+        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(EliminateNopSDPAMask,
+                         EliminateNopSDPAMaskFiveInputPositive,
+                         testing::Values(EliminateFiveInputCase{"bool_all_true_4d_bf16_depth_anything",
+                                                                element::bf16,
+                                                                element::boolean,
+                                                                element::bf16,
+                                                                PartialShape{1, 6, 37, 64},
+                                                                Shape{1, 1, 37, 37}},
+                                         EliminateFiveInputCase{"scalar_bool_true_f16",
+                                                                element::f16,
+                                                                element::boolean,
+                                                                element::f16,
+                                                                PartialShape{1, 6, 16, 64},
+                                                                Shape{}},
+                                         EliminateFiveInputCase{"non_scalar_float_zero_f16",
+                                                                element::f16,
+                                                                element::f16,
+                                                                element::f16,
+                                                                PartialShape{1, 6, 16, 64},
+                                                                Shape{1, 1, 16, 16}},
+                                         EliminateFiveInputCase{"dynamic_typed_qkv_float_zero_f32",
+                                                                element::dynamic,
+                                                                element::f32,
+                                                                element::f32,
+                                                                PartialShape{1, 6, 16, 64},
+                                                                Shape{1, 1, 16, 16}}),
+                         [](const testing::TestParamInfo<EliminateFiveInputCase>& info) {
+                             return info.param.name;
+                         });
+
 // ----------------------------- Standalone positive tests -----------------------------
-
-TEST_F(EliminateNopSDPAMaskTest, FiveInputs_BoolAllTrueToScalarZero_DepthAnythingPattern) {
-    comparator.enable(FunctionsComparator::NAMES);
-    const PartialShape qkv_shape{1, 6, 37, 64};
-    {
-        auto q = std::make_shared<v0::Parameter>(element::bf16, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::bf16, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::bf16, qkv_shape);
-        auto mask = make_nop_const(element::boolean, Shape{1, 1, 37, 37});
-        auto scale = v0::Constant::create(element::bf16, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, scale, false);
-        sdpa->set_friendly_name("depth_anything_sdpa");
-        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-    {
-        auto q = std::make_shared<v0::Parameter>(element::bf16, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::bf16, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::bf16, qkv_shape);
-        auto zero_mask = v0::Constant::create(element::bf16, Shape{}, {0.0f});
-        auto scale = v0::Constant::create(element::bf16, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
-        sdpa->set_friendly_name("depth_anything_sdpa");
-        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-}
-
-TEST_F(EliminateNopSDPAMaskTest, FiveInputs_ScalarBoolTrueToScalarZero) {
-    const PartialShape qkv_shape{1, 6, 16, 64};
-    {
-        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto mask = make_nop_const(element::boolean, Shape{});
-        auto scale = v0::Constant::create(element::f16, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, scale, false);
-        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-    {
-        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto zero_mask = v0::Constant::create(element::f16, Shape{}, {0.0f});
-        auto scale = v0::Constant::create(element::f16, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
-        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-}
-
-TEST_F(EliminateNopSDPAMaskTest, FiveInputs_NonScalarFloatZeroToScalarZero) {
-    const PartialShape qkv_shape{1, 6, 16, 64};
-    {
-        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto mask = make_nop_const(element::f16, Shape{1, 1, 16, 16});
-        auto scale = v0::Constant::create(element::f16, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, scale, false);
-        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-    {
-        auto q = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::f16, qkv_shape);
-        auto zero_mask = v0::Constant::create(element::f16, Shape{}, {0.0f});
-        auto scale = v0::Constant::create(element::f16, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
-        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-}
 
 TEST_F(EliminateNopSDPAMaskTest, SixInputs_WithScaleAndSink_BoolAllTrueToScalarZero) {
     const PartialShape qkv_shape{1, 6, 16, 64};
@@ -928,29 +939,6 @@ TEST_F(EliminateNopSDPAMaskTest, Positive_DynamicTypedQKVWithBoolTrueMask_FourIn
         auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
         auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
         auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, false);
-        model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-}
-
-TEST_F(EliminateNopSDPAMaskTest, Positive_DynamicTypedQKVWithFloatZeroMaskAndScale_FiveInputs) {
-    // Replacing the f32 mask with scalar f32 0.0 keeps the f32 output element type.
-    const PartialShape qkv_shape{1, 6, 16, 64};
-    {
-        auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
-        auto mask = make_nop_const(element::f32, Shape{1, 1, 16, 16});
-        auto scale = v0::Constant::create(element::f32, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, scale, false);
-        model = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
-    }
-    {
-        auto q = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
-        auto k = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
-        auto v = std::make_shared<v0::Parameter>(element::dynamic, qkv_shape);
-        auto zero_mask = v0::Constant::create(element::f32, Shape{}, {0.0f});
-        auto scale = v0::Constant::create(element::f32, Shape{}, {0.125f});
-        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale, false);
         model_ref = std::make_shared<ov::Model>(OutputVector{sdpa}, ParameterVector{q, k, v});
     }
 }
