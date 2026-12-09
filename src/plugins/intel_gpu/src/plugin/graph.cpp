@@ -37,6 +37,9 @@
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 #include "intel_gpu/primitives/tp_gather.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/primitives/paged_causal_conv1d.hpp"
+#include "intel_gpu/primitives/paged_gated_delta_net.hpp"
+#include "intel_gpu/primitives/paged_selective_ssm.hpp"
 #include "ze/mp/rank_communicator.hpp"
 #endif
 
@@ -337,66 +340,90 @@ void Graph::abort_collectives(const std::string& reason) const {
 
 std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const {
     using cldnn::paged_attention;
+    using cldnn::paged_causal_conv1d;
+    using cldnn::paged_gated_delta_net;
+    using cldnn::paged_selective_ssm;
+
     std::map<cldnn::primitive_id, size_t> port_of;
     for (const auto& [port, ids] : inputPrimitiveIDs) {
         for (const auto& id : ids)
             port_of.emplace(id, port);
     }
 
-    std::set<size_t> cache_ports;
-    size_t block_size = 0;
+    auto resolve_port = [&](const cldnn::primitive_id& prim_id, const cldnn::primitive_id& input_pid, const char* kind_label) -> size_t {
+        const auto it = port_of.find(input_pid);
+        OPENVINO_ASSERT(it != port_of.end(), "[GPU][MP] a ", kind_label, " input of ", prim_id, " is not an input of the model");
+        return it->second;
+    };
+
+    std::set<size_t> kv_cache_ports;
+    size_t kv_block_size = 0;
+    std::set<size_t> la_state_ports;
+
     for (const auto& id : m_network->get_executed_primitive_ids()) {
-        const auto prim = std::dynamic_pointer_cast<const paged_attention>(m_network->get_primitive(id)->desc());
-        if (!prim)
-            continue;
-        const size_t prim_block_size = prim->has_xattention ? paged_attention::block_size_xattn : paged_attention::block_size;
-        OPENVINO_ASSERT(block_size == 0 || block_size == prim_block_size,
-                        "[GPU][MP] the paged-attention operations of one model use different block sizes");
-        block_size = prim_block_size;
-        for (const auto idx : {paged_attention::KEY_CACHE, paged_attention::VALUE_CACHE}) {
-            const auto it = port_of.find(prim->input.at(idx).pid);
-            OPENVINO_ASSERT(it != port_of.end(), "[GPU][MP] a cache input of ", id, " is not an input of the model");
-            cache_ports.insert(it->second);
+        const auto desc = m_network->get_primitive(id)->desc();
+        if (const auto prim = std::dynamic_pointer_cast<const paged_attention>(desc)) {
+            const size_t prim_block_size = prim->has_xattention ? paged_attention::block_size_xattn : paged_attention::block_size;
+            OPENVINO_ASSERT(kv_block_size == 0 || kv_block_size == prim_block_size,
+                            "[GPU][MP] the paged-attention operations of one model use different block sizes");
+            kv_block_size = prim_block_size;
+            for (const auto idx : {paged_attention::KEY_CACHE, paged_attention::VALUE_CACHE}) {
+                kv_cache_ports.insert(resolve_port(id, prim->input.at(idx).pid, "cache"));
+            }
+        } else if (const auto prim = std::dynamic_pointer_cast<const paged_gated_delta_net>(desc)) {
+            la_state_ports.insert(resolve_port(id, prim->input.at(paged_gated_delta_net::RECURRENT_STATE_TABLE).pid, "linear-attention state"));
+        } else if (const auto prim = std::dynamic_pointer_cast<const paged_causal_conv1d>(desc)) {
+            la_state_ports.insert(resolve_port(id, prim->input.at(paged_causal_conv1d::CONV_STATE_TABLE).pid, "linear-attention state"));
+        } else if (const auto prim = std::dynamic_pointer_cast<const paged_selective_ssm>(desc)) {
+            la_state_ports.insert(resolve_port(id, prim->input.at(paged_selective_ssm::RECURRENT_STATE_TABLE).pid, "linear-attention state"));
         }
     }
-    if (cache_ports.empty())
-        return {};
 
-    ov::CacheGroupInfo group;
-    group.kind = ov::CacheKind::KEY_VALUE;
-    group.block_size = block_size;
-    for (const auto port : cache_ports) {
-        const auto& input = inputs.at(port);
-        const auto& shape = input.get_partial_shape();
-        OPENVINO_ASSERT(shape.rank().is_static() && shape.size() >= 2 && input.get_element_type().is_static(),
-                        "[GPU][MP] paged-attention cache input ", input.get_any_name(), " is not settled: ", shape, " ",
-                        input.get_element_type());
-        // Static only when the paged-attention op carries its head counts and sizes as runtime info.
-        const bool static_block = std::all_of(shape.begin() + 1, shape.end(), [](const ov::Dimension& d) {
-            return d.is_static();
-        });
-        OPENVINO_ASSERT(static_block, "[GPU][MP] paged-attention cache input ", input.get_any_name(), " has a dynamic dimension within a block: ", shape);
-        size_t block_elements = 1;
-        for (size_t d = 1; d < shape.size(); ++d)
-            block_elements *= static_cast<size_t>(shape[d].get_length());
-        group.block_size_in_bytes += (block_elements * input.get_element_type().bitwidth() + 7) / 8;
+    auto build_group = [&](ov::CacheKind kind, size_t block_size, const std::set<size_t>& ports, const char* label) -> ov::CacheGroupInfo {
+        ov::CacheGroupInfo group;
+        group.kind = kind;
+        group.block_size = block_size;
+        for (const auto port : ports) {
+            const auto& input = inputs.at(port);
+            const auto& shape = input.get_partial_shape();
+            OPENVINO_ASSERT(shape.rank().is_static() && shape.size() >= 2 && input.get_element_type().is_static(),
+                            "[GPU][MP] ", label, " input ", input.get_any_name(), " is not settled: ", shape, " ",
+                            input.get_element_type());
+            // Static only when the paged op carries its geometry (head counts/sizes or state dims).
+            const bool static_block = std::all_of(shape.begin() + 1, shape.end(), [](const ov::Dimension& d) {
+                return d.is_static();
+            });
+            OPENVINO_ASSERT(static_block, "[GPU][MP] ", label, " input ", input.get_any_name(), " has a dynamic dimension within a block: ", shape);
+            size_t block_elements = 1;
+            for (size_t d = 1; d < shape.size(); ++d)
+                block_elements *= static_cast<size_t>(shape[d].get_length());
+            group.block_size_in_bytes += (block_elements * input.get_element_type().bitwidth() + 7) / 8;
 
-        // SDPAToPagedAttention names a cache input <key|value>_cache.<layer>.
-        const auto name = input.get_any_name();
-        const auto dot = name.rfind('.');
-        OPENVINO_ASSERT(dot != std::string::npos && dot + 1 < name.size() &&
-                            std::all_of(name.begin() + dot + 1, name.end(), [](char c) {
-                                return std::isdigit(static_cast<unsigned char>(c)) != 0;
-                            }),
-                        "[GPU][MP] paged-attention cache input ", name, " does not end in its layer index");
-        ov::CacheTensorInfo tensor;
-        tensor.name = name;
-        tensor.layer = static_cast<size_t>(std::stoull(name.substr(dot + 1)));
-        tensor.element_type = input.get_element_type();
-        tensor.shape = shape;
-        group.tensors.push_back(std::move(tensor));
-    }
-    return {group};
+            // Paged-attention and linear-attention fusions name cache inputs <prefix>.<layer>,
+            // e.g. key_cache.N, value_cache.N, conv_state_table.N, gated_delta_state_table.N, selective_ssm_state_table.N.
+            const auto name = input.get_any_name();
+            const auto dot = name.rfind('.');
+            OPENVINO_ASSERT(dot != std::string::npos && dot + 1 < name.size() &&
+                                std::all_of(name.begin() + dot + 1, name.end(), [](char c) {
+                                    return std::isdigit(static_cast<unsigned char>(c)) != 0;
+                                }),
+                            "[GPU][MP] ", label, " input ", name, " does not end in its layer index");
+            ov::CacheTensorInfo tensor;
+            tensor.name = name;
+            tensor.layer = static_cast<size_t>(std::stoull(name.substr(dot + 1)));
+            tensor.element_type = input.get_element_type();
+            tensor.shape = shape;
+            group.tensors.push_back(std::move(tensor));
+        }
+        return group;
+    };
+
+    std::vector<ov::CacheGroupInfo> groups;
+    if (!kv_cache_ports.empty())
+        groups.push_back(build_group(ov::CacheKind::KEY_VALUE, kv_block_size, kv_cache_ports, "paged-attention cache"));
+    if (!la_state_ports.empty())
+        groups.push_back(build_group(ov::CacheKind::LINEAR_ATTENTION_STATE, 1, la_state_ports, "linear-attention state"));
+    return groups;
 }
 #endif
 

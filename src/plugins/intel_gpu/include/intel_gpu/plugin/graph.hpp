@@ -95,7 +95,8 @@ public:
     /// collective would otherwise wait for the timeout.
     void abort_collectives(const std::string& reason) const;
 
-    /// The model's paged-attention caches as one KEY_VALUE group (empty without paged attention);
+    /// The model's cache groups: paged-attention caches as one KEY_VALUE group and/or
+    /// paged linear-attention state tables as one LINEAR_ATTENTION_STATE group (empty without paged caches);
     /// `inputs` are the compiled model's inputs, by port index.
     std::vector<ov::CacheGroupInfo> get_cache_groups(const std::vector<ov::Output<const ov::Node>>& inputs) const;
 #endif
