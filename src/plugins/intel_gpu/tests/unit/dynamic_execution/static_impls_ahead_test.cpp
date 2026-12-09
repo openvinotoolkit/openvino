@@ -12,6 +12,7 @@
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
+#include <intel_gpu/primitives/shape_of.hpp>
 #include <set>
 #include <string>
 #include <utility>
@@ -463,8 +464,9 @@ TEST_F(static_impls_ahead, trigger_takes_impl_created_ahead_for_equal_params) {
     }
 }
 
-// A primitive looks for another static impl only if one of its input layouts changes. Otherwise it keeps the impl it has, even if the
-// implementations cache has evicted the entry of that impl, so an impl created ahead for it would never be used
+// A primitive looks for another static impl only if its input layouts or the output layout from shape inference change. Otherwise it
+// keeps the impl it has, even if the implementations cache has evicted the entry of that impl, so an impl created ahead for it would
+// never be used
 TEST_F(static_impls_ahead, impls_are_not_created_ahead_for_primitives_that_keep_their_impl) {
     const auto conv1_weights = make_weights({32, 16, 3, 3});
     const auto conv2_weights = make_weights({32, 32, 3, 3});
@@ -516,6 +518,77 @@ TEST_F(static_impls_ahead, impls_are_not_created_ahead_for_primitives_that_keep_
             EXPECT_EQ(used, 0u) << height << "x" << width;
         }
     }
+}
+
+// A deconvolution can get another output layout from the values of its output_shape input while its input layouts stay the same.
+// It then looks for another impl, which is created ahead like the others. The shapes come from shape_of nodes, which have CPU impls
+// and run before conv, the trigger.
+TEST_F(static_impls_ahead, deconvolutions_with_new_output_shape_are_created_ahead) {
+    auto& engine = get_test_engine();
+    if (!engine.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "Needs usm_host allocations";
+    }
+    const auto conv_weights = make_weights({16, 16, 3, 3});
+    const auto deconv_a_weights = make_weights({16, 16, 2, 2});
+    const auto deconv_b_weights = make_weights({16, 16, 2, 2});
+    // Keeps the shape of the input, and puts conv after the shape_of nodes in every processing order
+    auto pattern = engine.allocate_memory({ov::PartialShape{4}, data_types::i32, format::bfyx}, allocation_type::usm_host);
+    set_values<int32_t>(pattern, {0, 0, 0, 0});
+    const layout source_layout{ov::PartialShape{ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f16, format::bfyx};
+    auto make_topology = [&]() {
+        auto make_deconv = [](const primitive_id& id, const primitive_id& input, const primitive_id& weights, const primitive_id& output_shape) {
+            auto deconv = deconvolution(id, input_info(input), weights, "", {2, 2}, {0, 0}, {1, 1});
+            deconv.auto_pad = ov::op::PadType::SAME_UPPER;
+            deconv.output_shape_id = input_info(output_shape);
+            return deconv;
+        };
+        return topology(
+            input_layout("input", layout{ov::PartialShape{1, 16, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f16, format::bfyx}),
+            data("pattern", pattern),
+            reshape("pre", input_info("input"), input_info("pattern"), true, ov::PartialShape::dynamic(4)),
+            data("conv_weights", conv_weights),
+            // With a stride of 2, 25 and 26 rows both give 13 rows
+            convolution("conv", input_info("pre"), "conv_weights", "", 1, {2, 2}, {1, 1}, {1, 1}, {1, 1}, false),
+            input_layout("source_a", source_layout),
+            shape_of("shape_a", input_info("source_a"), data_types::i64),
+            data("deconv_a_weights", deconv_a_weights),
+            make_deconv("deconv_a", "conv", "deconv_a_weights", "shape_a"),
+            input_layout("source_b", source_layout),
+            shape_of("shape_b", input_info("source_b"), data_types::i64),
+            data("deconv_b_weights", deconv_b_weights),
+            make_deconv("deconv_b", "deconv_a", "deconv_b_weights", "shape_b"),
+            reorder("output", input_info("deconv_b"), format::bfyx, data_types::f32));
+    };
+    auto net = build_network(make_topology(), 2);
+    auto ref_net = build_network(make_topology(), 0);
+    for (const auto& id : {"deconv_a", "deconv_b"}) {
+        ASSERT_TRUE(net->get_primitive(id)->can_create_static_impl_ahead()) << id;
+    }
+
+    // Returns the number of impls created ahead that execution used. The output shape of deconv_a is the shape of source_a.
+    auto run_step = [&](int64_t height, const std::vector<int64_t>& shape_a, const std::vector<int64_t>& shape_b) {
+        const auto input = make_input(height, 24);
+        const auto source_a = make_random({ov::PartialShape{shape_a[0], shape_a[1]}, data_types::f16, format::bfyx}, 1.0, 8);
+        const auto source_b = make_random({ov::PartialShape{shape_b[0], shape_b[1]}, data_types::f16, format::bfyx}, 1.0, 8);
+        for (auto* n : {net.get(), ref_net.get()}) {
+            n->set_input_data("source_a", source_a);
+            n->set_input_data("source_b", source_b);
+        }
+        const auto used_before = net->get_static_impls_used_ahead();
+        const auto expected = run(*ref_net, input);
+        EXPECT_EQ(expected, run(*net, input)) << height << "x24";
+        return net->get_static_impls_used_ahead() - used_before;
+    };
+    // The first execution creates the static impl of the reshape, which can trigger a prediction as well
+    run_step(25, {26, 24}, {52, 48});
+    for (const auto& id : {"shape_a", "shape_b"}) {
+        ASSERT_TRUE(net->get_primitive(id)->get_impl() != nullptr && net->get_primitive(id)->get_impl()->is_cpu()) << id;
+    }
+    // conv has the same 13 rows with 25 and 26 rows, so its output does not change. Only the output shapes of the deconvolutions
+    // do, and conv, which gets a new impl, triggers the creation of the impls of both.
+    EXPECT_EQ(run_step(26, {25, 24}, {50, 48}), 2u);
+    // All impls are in the cache again
+    EXPECT_EQ(run_step(25, {26, 24}, {52, 48}), 0u);
 }
 
 }  // namespace

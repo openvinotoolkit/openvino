@@ -1162,6 +1162,18 @@ bool is_on_host(const memory::ptr& mem) {
     return type == allocation_type::usm_host || type == allocation_type::usm_shared || type == allocation_type::unknown;
 }
 
+// Static impl lookup params as in get_primitive_impl_for_params(): no fake alignment for convolution/deconvolution, weights with the
+// layout of their memory, no dynamic padding masks
+void set_static_lookup_params(const primitive_inst& inst, kernel_impl_params& params) {
+    params.weights_layout = optional_layout(inst.dep_memory_ptr(inst.get_node().get_primitive()->input.size())->get_layout());
+    for (auto& l : params.input_layouts) {
+        l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+    }
+    for (auto& l : params.output_layouts) {
+        l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+    }
+}
+
 // Walks the nodes after `from` in `exec_order` and computes their output layouts as primitive_inst::update_shape() would, from the
 // current layouts of the nodes up to `from`. Returns the static impl lookup params of the nodes that can_create_static_impl_ahead(),
 // and adds every node whose layouts it computed to `predicted_nodes`. A node is skipped, and so are its users, when its shape needs
@@ -1193,14 +1205,11 @@ std::vector<predicted_static_impl> predict_static_impls(const std::list<std::sha
         }
 
         auto params = *inst->get_impl_params();
-        bool inputs_changed = false;
         for (size_t i = 0; i < deps.size() && i < params.input_layouts.size(); ++i) {
             const auto* dep = deps[i].first;
             const auto port = static_cast<size_t>(deps[i].second);
             auto dep_layouts = output_layouts.find(dep);
-            auto input_layout = dep_layouts != output_layouts.end() ? dep_layouts->second.at(port) : dep->get_impl_params()->get_output_layout(port);
-            inputs_changed = inputs_changed || params.input_layouts[i] != input_layout;
-            params.input_layouts[i] = std::move(input_layout);
+            params.input_layouts[i] = dep_layouts != output_layouts.end() ? dep_layouts->second.at(port) : dep->get_impl_params()->get_output_layout(port);
         }
         if (params.weights_layout.has_value() && (node.is_type<convolution>() || node.is_type<deconvolution>())) {
             const auto& weights_pshape = params.get_input_layout(node.get_primitive()->input.size()).get_partial_shape();
@@ -1267,20 +1276,17 @@ std::vector<predicted_static_impl> predict_static_impls(const std::list<std::sha
         if (!inst->can_create_static_impl_ahead()) {
             continue;
         }
-        // As in primitive_inst::prepare_primitive(), a primitive looks for another impl only if an input layout changes. Otherwise it
-        // keeps its live static impl, even if the implementations cache has evicted it, and would not use an impl created ahead
-        if (!inputs_changed && inst->get_impl() != nullptr && !inst->get_impl()->is_dynamic()) {
-            GPU_DEBUG_TRACE_DETAIL << inst->id() << ": keeps its static impl, none is created ahead" << std::endl;
-            continue;
-        }
-        // Static impl lookup params as in get_primitive_impl_for_params(): no fake alignment for convolution/deconvolution,
-        // weights with the layout of their memory, no dynamic padding masks
-        params.weights_layout = optional_layout(inst->dep_memory_ptr(node.get_primitive()->input.size())->get_layout());
-        for (auto& l : params.input_layouts) {
-            l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
-        }
-        for (auto& l : params.output_layouts) {
-            l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+        set_static_lookup_params(*inst, params);
+        // As long as its params, the key of its live static impl, do not change, a primitive keeps that impl without looking for
+        // another one (primitive_inst::prepare_primitive()), even if the implementations cache has evicted it. An impl created
+        // ahead for it would not be used.
+        if (inst->get_impl() != nullptr && !inst->get_impl()->is_dynamic()) {
+            auto live_params = *inst->get_impl_params();
+            set_static_lookup_params(*inst, live_params);
+            if (live_params == params) {
+                GPU_DEBUG_TRACE_DETAIL << inst->id() << ": keeps its static impl, none is created ahead" << std::endl;
+                continue;
+            }
         }
         predicted.push_back({inst, std::move(params)});
     }
