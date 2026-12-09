@@ -12,6 +12,12 @@ namespace snippets {
 
 namespace {
 
+#if defined(OPENVINO_ARCH_X86_64)
+const bool snippets_available = ov::with_cpu_x86_avx2();
+#else
+const bool snippets_available = true;
+#endif
+
 static std::vector<utils::ActivationTypes> activations {
     utils::ActivationTypes::Relu, utils::ActivationTypes::Swish, utils::ActivationTypes::Gelu,
 };
@@ -41,8 +47,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_GatedMLP_f32,
                                             ::testing::Values(GatedMLPFunction::WeightFormat::FP32),
                                             ::testing::ValuesIn(activations),
                                             ::testing::Values(ov::element::f32),
-                                            ::testing::Values(1),
-                                            ::testing::Values(1),
+                                            ::testing::Values(snippets_available ? 1 : 4),
+                                            ::testing::Values(snippets_available ? 1 : 0),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU),
                                             ::testing::Values(CPUTestUtils::empty_plugin_config)),
                          GatedMLP::getTestCaseName);

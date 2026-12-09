@@ -4,8 +4,11 @@
 
 #include "low_precision_transformations/eliminate_fake_quantize_transformation.hpp"
 
-#include <vector>
 #include <gtest/gtest.h>
+
+#include <vector>
+
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -40,11 +43,20 @@ const std::vector<EliminateFakeQuantizeTransformationTestValues> testValues = {
     }
 };
 
+const auto cpuTestValues = [] {
+    auto values = testValues;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            value.expected.int8_convolutions = 0;
+        }
+    }
+    return values;
+}();
+
 INSTANTIATE_TEST_SUITE_P(smoke_LPT,
                          EliminateFakeQuantizeTransformation,
-                         ::testing::Combine(
-                             ::testing::Values(ov::test::utils::DEVICE_CPU),
-                             ::testing::ValuesIn(testValues)),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::ValuesIn(cpuTestValues)),
                          EliminateFakeQuantizeTransformation::getTestCaseName);
 
 }  // namespace

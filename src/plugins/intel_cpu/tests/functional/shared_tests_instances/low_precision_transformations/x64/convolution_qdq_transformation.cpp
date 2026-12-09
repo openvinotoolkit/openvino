@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "low_precision_transformations/convolution_qdq_transformation.hpp"
+
+#include <tuple>
 #include <vector>
 
-#include "low_precision_transformations/convolution_qdq_transformation.hpp"
-#include "low_precision_transformations/convolution_with_incorrect_weights.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "low_precision_transformations/convolution_with_incorrect_weights.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -247,17 +250,31 @@ const std::vector<LayerTestsDefinitions::ConvolutionQDqTransformationParam> para
     },
 };
 
+const auto cpuParams = [] {
+    auto values = params;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            value.expectedKernelType = "f32";
+        }
+    }
+    return values;
+}();
+
 const std::vector<ov::test::InputShape> shapes = {
     {{}, {{ 1, 3, 4, 4 }}},
     {{}, {{ 4, 3, 4, 4 }}},
     {{-1, 3, -1, -1}, {{ 1, 3, 4, 4 }, { 4, 3, 8, 8 }, { 1, 3, 4, 4 }}}
 };
 
-INSTANTIATE_TEST_SUITE_P(smoke_LPT, ConvolutionQDqTransformation,
-    ::testing::Combine(
-        ::testing::ValuesIn(netPrecisions),
-        ::testing::ValuesIn(shapes),
-        ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
-    ConvolutionQDqTransformation::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_LPT,
+                         ConvolutionQDqTransformation,
+                         ::testing::Combine(::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(shapes),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::ValuesIn(cpuParams)),
+                         [](const auto& info) {
+                             auto originalInfo = info;
+                             std::get<3>(originalInfo.param) = params.at(info.index % params.size());
+                             return ConvolutionQDqTransformation::getTestCaseName(originalInfo);
+                         });
 }  // namespace

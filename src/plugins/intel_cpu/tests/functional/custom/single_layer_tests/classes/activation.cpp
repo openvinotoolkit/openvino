@@ -300,7 +300,11 @@ TEST_P(ActivationLayerCPUTest, CompareWithRefs) {
 #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_RISCV64)
     const auto enforceSnippets = std::get<7>(this->GetParam());
     if (enforceSnippets) {
-        CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
+        size_t expectedSubgraphs = 1;
+    #if defined(OPENVINO_ARCH_X86_64)
+        expectedSubgraphs = ov::with_cpu_x86_avx2() ? 1 : 0;
+    #endif
+        CheckNumberOfNodesWithType(compiledModel, "Subgraph", expectedSubgraphs);
     }
 #endif
     CheckPluginRelatedResults(compiledModel, "Eltwise");

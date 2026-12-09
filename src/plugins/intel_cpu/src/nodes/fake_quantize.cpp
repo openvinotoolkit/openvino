@@ -112,9 +112,6 @@ struct jit_uni_binarization_kernel : public jit_uni_quantize_kernel, public jit_
         L(unrolled_loop_label);
         {
             auto [step, ur_ch] = [&]() {
-                if (isa == cpu::x64::sse41) {
-                    return std::make_pair(nbits / 2, nbits);
-                }
                 if (isa == cpu::x64::avx2) {
                     return std::make_pair(nbits, nbits / 2);
                 }
@@ -157,9 +154,6 @@ struct jit_uni_binarization_kernel : public jit_uni_quantize_kernel, public jit_
         L(main_loop_label);
         {
             auto [repeats, step] = [&]() {
-                if (isa == cpu::x64::sse41) {
-                    return std::make_pair(2, nbits / 2);
-                }
                 if (isa == cpu::x64::avx2) {
                     return std::make_pair(1, nbits);
                 }
@@ -239,8 +233,7 @@ struct jit_uni_binarization_kernel : public jit_uni_quantize_kernel, public jit_
     }
 
 private:
-    using Vmm =
-        typename conditional3<isa == cpu::x64::sse41, Xbyak::Xmm, isa == cpu::x64::avx2, Xbyak::Ymm, Xbyak::Zmm>::type;
+    using Vmm = typename conditional<isa == cpu::x64::avx2, Xbyak::Ymm, Xbyak::Zmm>::type;
 
     Vmm vmm_src(int idx) {
         return Vmm(idx);
@@ -307,8 +300,7 @@ struct jit_uni_quantization_kernel : public jit_uni_quantize_kernel, public jit_
     }
 
 private:
-    using Vmm =
-        typename conditional3<isa == cpu::x64::sse41, Xbyak::Xmm, isa == cpu::x64::avx2, Xbyak::Ymm, Xbyak::Zmm>::type;
+    using Vmm = typename conditional<isa == cpu::x64::avx2, Xbyak::Ymm, Xbyak::Zmm>::type;
 
     Vmm vmm_val(int idx) {
         return Vmm(idx + 0);
@@ -496,7 +488,7 @@ private:
 
         int simd_w = isa == cpu::x64::avx512_core ? 16 : 8;
         int tail_simd_w = 4;
-        int repeats = isa == cpu::x64::sse41 ? 2 : 1;
+        int repeats = 1;
 
         Label main_loop_label;
         Label tail_blk4_label;
@@ -630,7 +622,7 @@ private:
         constexpr unsigned simd_w = isa == cpu::x64::avx512_core ? 16 : 8;
         constexpr unsigned tail8_simd_w = 8;
         constexpr unsigned tail4_simd_w = 4;
-        constexpr int repeats = isa == cpu::x64::sse41 ? 2 : 1;
+        constexpr int repeats = 1;
 
         Label main_loop_label;
         Label tail_blk8_label;
@@ -1512,12 +1504,9 @@ void FakeQuantize::initSupportedPrimitiveDescriptors() {
         if (ov::with_cpu_x86_avx2()) {
             return impl_desc_type::jit_avx2;
         }
-        if (ov::with_cpu_x86_sse42()) {
-            return impl_desc_type::jit_sse42;
-        }
         return impl_desc_type::ref;
     }();
-    if (!ov::with_cpu_x86_sse42() || getAxis() != 1) {
+    if (!ov::with_cpu_x86_avx2() || getAxis() != 1) {
         impl_type = impl_desc_type::ref;
 
         if (!isBinarization()) {
@@ -1530,6 +1519,11 @@ void FakeQuantize::initSupportedPrimitiveDescriptors() {
     // reference implementation supports only planar format
     if (impl_type == impl_desc_type::ref) {
         dataFormats.push_back(LayoutType::ncsp);
+#if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            dataFormats = getDataFormats();
+        }
+#endif
     } else {
         dataFormats = getDataFormats();
     }
@@ -1711,8 +1705,10 @@ void FakeQuantize::executeReference() {
     auto srcDims = srcMemory->getStaticDims();
     auto dstDims = dstMemory->getStaticDims();
 
-    auto s_str = srcMemory->getDescWithType<BlockedMemoryDesc>()->getStrides();
-    auto d_str = dstMemory->getDescWithType<BlockedMemoryDesc>()->getStrides();
+    const auto srcDesc = srcMemory->getDescWithType<BlockedMemoryDesc>();
+    const auto dstDesc = dstMemory->getDescWithType<BlockedMemoryDesc>();
+    auto s_str = srcDesc->getStrides();
+    auto d_str = dstDesc->getStrides();
 
     const int N = srcDims[0];
     const int C = srcDims.size() > 1 ? srcDims[1] : 1;
@@ -1787,8 +1783,34 @@ void FakeQuantize::executeReference() {
         });
     } else {
         auto* dst = dstMemory->getDataAs<float>();
+#if defined(OPENVINO_ARCH_X86_64)
+        const bool useLogicalOffsets = !ov::with_cpu_x86_avx2();
+#else
+        const bool useLogicalOffsets = false;
+#endif
+        const auto logicalOffset = [](const BlockedMemoryDesc& desc, size_t logicalIndex) {
+            const auto& dims = desc.getShape().getStaticDims();
+            VectorDims coordinates(dims.size());
+            for (size_t axis = dims.size(); axis-- > 0;) {
+                coordinates[axis] = logicalIndex % dims[axis];
+                logicalIndex /= dims[axis];
+            }
+            const auto& blockDims = desc.getBlockDims();
+            const auto& order = desc.getOrder();
+            const auto& strides = desc.getStrides();
+            const auto& padding = desc.getOffsetPaddingToData();
+            size_t offset = desc.getOffsetPadding();
+            for (size_t block = blockDims.size(); block-- > 0;) {
+                const auto axis = order[block];
+                const auto coordinate = coordinates[axis] % blockDims[block];
+                coordinates[axis] /= blockDims[block];
+                offset += (coordinate + padding[block]) * strides[block];
+            }
+            return offset;
+        };
 
         cpu_parallel->parallel_for5d(N, C, D, H, W, [&](dim_t n, dim_t c, dim_t d, dim_t h, dim_t w) {
+            const size_t logicalIndex = ((((static_cast<size_t>(n) * C + c) * D + d) * H + h) * W + w);
             size_t src_off = n * s_str[0];
             if (srcDims.size() == 5) {
                 src_off += c * s_str[1] + d * s_str[2] + h * s_str[3] + w * s_str[4];
@@ -1798,6 +1820,9 @@ void FakeQuantize::executeReference() {
                 src_off += c * s_str[1] + h * s_str[2];
             } else if (srcDims.size() == 2) {
                 src_off += c * s_str[1];
+            }
+            if (useLogicalOffsets) {
+                src_off = logicalOffset(*srcDesc, logicalIndex);
             }
 
             float src_val = src[src_off];
@@ -1816,7 +1841,12 @@ void FakeQuantize::executeReference() {
 
             float dst_val = nstl::min(ch, nstl::max(cl, src_val));
             dst_val = dst_val * isc + ish;
+#if defined(OPENVINO_ARCH_X86_64)
+            // Scalar fallback must use ties-to-even like the reference op and JIT roundps.
+            dst_val = !ov::with_cpu_x86_avx2() ? std::nearbyint(dst_val) : roundf(dst_val);
+#else
             dst_val = roundf(dst_val);
+#endif
             dst_val = dst_val * osc + osh;
 
             size_t dst_off = n * d_str[0];
@@ -1828,6 +1858,9 @@ void FakeQuantize::executeReference() {
                 dst_off += c * d_str[1] + h * d_str[2];
             } else if (dstDims.size() == 2) {
                 dst_off += c * d_str[1];
+            }
+            if (useLogicalOffsets) {
+                dst_off = logicalOffset(*dstDesc, logicalIndex);
             }
 
             dst[dst_off] = dst_val;
@@ -2160,7 +2193,7 @@ void FakeQuantize::appendPostOpsImpl(dnnl::post_ops& ops, const VectorDims& post
     // if failed, fallback to append_quantization()
 
     // oneDNN quantization_injectors assumes that quantization data memory is always aligned on 16
-    // by length of AVX512 vector register which is also enough for AVX2 and SSE42 implementations.
+    // by length of AVX512 vector register which is also enough for AVX2 implementations.
     // Otherwise it can lead to buffer over-read and performance penalties due to denormals.
     const size_t bufferAlignment = 16;
 
@@ -2469,12 +2502,6 @@ FakeQuantize::FakeQuantizeJitExecutor::FakeQuantizeJitExecutor([[maybe_unused]] 
             pKernel = std::make_unique<jit_uni_binarization_kernel<cpu::x64::avx2>>(_jqp);
         } else {
             pKernel = std::make_unique<jit_uni_quantization_kernel<cpu::x64::avx2>>(_jqp);
-        }
-    } else if (ov::with_cpu_x86_sse42()) {
-        if (isBinarization) {
-            pKernel = std::make_unique<jit_uni_binarization_kernel<cpu::x64::sse41>>(_jqp);
-        } else {
-            pKernel = std::make_unique<jit_uni_quantization_kernel<cpu::x64::sse41>>(_jqp);
         }
     } else {
         OPENVINO_THROW("Can't create jit fake quantize kernel");

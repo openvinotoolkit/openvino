@@ -90,7 +90,7 @@ TEST_P(RMSNormNoGammaCPUTest, CompareWithRefs) {
         GTEST_SKIP() << "No bf16 hardware support";
     }
     run();
-    CheckNumberOfNodesWithType(compiledModel, "RMS", 1);
+    CheckNumberOfNodesWithType(compiledModel, "RMS", ov::with_cpu_x86_avx2() ? 1 : 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_RMSNormNoGamma_CPU,

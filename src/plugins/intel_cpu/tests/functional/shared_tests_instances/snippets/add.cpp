@@ -4,6 +4,7 @@
 
 #include "snippets/add.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -11,6 +12,14 @@ namespace snippets {
 
 
 namespace {
+size_t expectedSubgraphs() {
+#if defined(OPENVINO_ARCH_X86_64)
+        return ov::with_cpu_x86_avx2() ? 1 : 0;
+#else
+        return 1;
+#endif
+}
+
 // ===================================Add=========================================================//
 // These  inputs are needed to test static Loop optimizations (emit the whole tile, body with increments, set WA etc)
 std::vector<ov::test::InputShape> inShapesStatic1{{{}, {{1, 16, 29, 1}}},
@@ -29,7 +38,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise, Add,
                              ::testing::ValuesIn(inShapesStatic2),
                              ::testing::ValuesIn({ov::element::f32, ov::element::f16}),
                              ::testing::Values(1), // Add
-                             ::testing::Values(1), // Subgraph is created, since the inputs are followed by converts
+                             ::testing::Values(expectedSubgraphs()),
                              ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          Add::getTestCaseName);
 
@@ -52,7 +61,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise_Add, Add,
                                  ::testing::ValuesIn(inShapesDynamic2),
                                  ::testing::ValuesIn({ov::element::f32, ov::element::f16}),
                                  ::testing::Values(1),
-                                 ::testing::Values(1), // Subgraph is created, since the inputs are followed by converts
+                                 ::testing::Values(expectedSubgraphs()),
                                  ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          Add::getTestCaseName);
 
@@ -88,7 +97,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise, AddPair,
                                  ::testing::ValuesIn(inShapesAddPair),
                                  ::testing::ValuesIn({ov::element::f32, ov::element::f16}),
                                  ::testing::Values(1),
-                                 ::testing::Values(1), // Subgraph is created, since the inputs are followed by converts
+                                 ::testing::Values(expectedSubgraphs()),
                                  ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          AddPair::getTestCaseName);
 
@@ -105,7 +114,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise, AddConst,
                 ::testing::ValuesIn(inShapesConstAddConst),
                 ::testing::Values(ov::element::f32),
                 ::testing::Values(1), // Add
-                ::testing::Values(1), // Subgraph is created, since the inputs are followed by converts
+                ::testing::Values(expectedSubgraphs()),
                 ::testing::Values(ov::test::utils::DEVICE_CPU)),
         AddConst::getTestCaseName);
 
@@ -115,7 +124,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise_FP16, AddConst,
                 ::testing::ValuesIn(inShapesConstAddConst),
                 ::testing::Values(ov::element::f16),
                 ::testing::Values(1), // Add
-                ::testing::Values(1), // Subgraph is created, since the inputs are followed by converts
+                ::testing::Values(expectedSubgraphs()),
                 ::testing::Values(ov::test::utils::DEVICE_CPU)),
         AddConst::getTestCaseName);
 // ===================================AddRollConst=========================================================//
@@ -125,7 +134,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise, AddRollConst,
                 ::testing::ValuesIn(inShapesConstAddConst),
                 ::testing::Values(ov::element::f32),
                 ::testing::Values(2), // Add + roll after inputs
-                ::testing::Values(1), // Subgraph is created, since the inputs are followed by converts
+                ::testing::Values(expectedSubgraphs()),
                 ::testing::Values(ov::test::utils::DEVICE_CPU)),
         AddRollConst::getTestCaseName);
 
