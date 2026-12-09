@@ -131,7 +131,7 @@ struct LLMVariantSwitchTestAccess {
                          ov::SoPtr<ov::ITensor> attention_mask,
                          ov::SoPtr<ov::ITensor> position_ids) {
         req.m_generate_initialized = true;
-        req.infer_generate(std::move(input_ids), std::move(attention_mask), std::move(position_ids), {});
+        req.infer_generate(std::move(input_ids), std::move(attention_mask), std::move(position_ids), {}, {});
     }
 
     static ov::SoPtr<ov::ITensor> generate_attention_mask(const ov::npuw::LLMInferRequest& req) {
