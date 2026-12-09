@@ -53,45 +53,36 @@ const util::MemoryProperties& AlignedBuffer::get_properties() const noexcept {
     return instance;
 }
 
-void AlignedBuffer::hint_evict() noexcept {}
+void AlignedBuffer::hint_evict(size_t, size_t) noexcept {}
 
-util::PrefetchToken AlignedBuffer::hint_prefetch() noexcept {
+util::PrefetchToken AlignedBuffer::hint_prefetch(size_t, size_t) noexcept {
     return {};
 }
 
-void AlignedBuffer::hint_evict(size_t offset, size_t size) noexcept {}
+namespace {
+// The offset is relative to the buffer, which forwards it to the memory it is a view of.
+void evict_full_pages(AlignedBuffer& buffer, size_t offset, size_t size) noexcept {
+    const auto page = static_cast<size_t>(util::get_system_page_size());
+    const auto begin = reinterpret_cast<uintptr_t>(buffer.data()) + offset;
+    const auto head = (page - begin % page) % page;
+    if (head < size) {
+        if (const auto length = (size - head) / page * page; length != 0) {
+            buffer.hint_evict(offset + head, length);
+        }
+    }
+}
+}  // namespace
 
 void AlignedBuffer::hint_evict_full_pages() noexcept {
-    if (const auto descriptor = get_descriptor()) {
-        hint_evict_full_pages(descriptor->get_offset(), m_byte_size);
+    if (get_descriptor()) {
+        evict_full_pages(*this, 0, m_byte_size);
     }
 }
 
 void AlignedBuffer::hint_evict_full_pages(size_t source_offset, size_t size) noexcept {
     if (const auto descriptor = get_descriptor()) {
-        const auto page = static_cast<size_t>(util::get_system_page_size());
-        // The source buffer begins get_offset() bytes before this one.
-        const auto begin = reinterpret_cast<uintptr_t>(m_aligned_buffer) - descriptor->get_offset() + source_offset;
-        const auto head = (page - begin % page) % page;
-        if (head < size) {
-            if (const auto length = (size - head) / page * page; length != 0) {
-                hint_evict(source_offset + head, length);
-            }
-        }
+        const auto source = descriptor->get_source_buffer();
+        evict_full_pages(source ? *source : *this, source_offset, size);
     }
-}
-
-void AlignedBuffer::invoke_evict(AlignedBuffer& buffer, size_t offset, size_t size) noexcept {
-    buffer.hint_evict(offset, size);
-}
-
-util::PrefetchToken AlignedBuffer::hint_prefetch_async(size_t, size_t) const noexcept {
-    return {};
-}
-
-util::PrefetchToken AlignedBuffer::invoke_hint_prefetch_async(const AlignedBuffer& buffer,
-                                                              size_t offset,
-                                                              size_t size) noexcept {
-    return buffer.hint_prefetch_async(offset, size);
 }
 }  // namespace ov

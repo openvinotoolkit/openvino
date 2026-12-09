@@ -376,6 +376,20 @@ Example:
         </filters>
     </skip_config>
 
+    <skip_config>
+        <message>HostCompile_Interpreter compilation mode is not supported on NPU3720</message>
+        <enable_rules>
+            <device>3720</device>
+        </enable_rules>
+        <filters>
+            <filter>.*InferWithHostCompileTests.*</filter>
+            <filter>.*InferWithDefaultHostCompileTests.*</filter>
+            <filter>.*InferWithHostCompileUnboundedTests.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.*</filter>
+            <filter>.*NPUVMRuntimeCAPITest.*</filter>
+        </filters>
+    </skip_config>
+
     <!-- E#218923 -->
     <skip_config>
         <message>The tests crash when compiling MaxPool model on NPU4000 and NPU5010</message>
@@ -409,10 +423,22 @@ Example:
 
     <!-- C#199570  -->
     <skip_config>
-        <message>Tests with abnomally large durations</message>
+        <message>Tests with abnomally large durations, covered by the remaining HostCompile tests</message>
         <filters>
-            <filter>.*InferWithHostCompileMultithreadTests.*</filter>
-            <filter>.*InferWithHostCompileTests.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_PerThreadCompileCreateInfer.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_CrossRequestOutputMismatchIsRejected.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_MultiCompiledModelsMultiRequestsMultiInfer.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.MT_SingleCompileParallelZeroInputOutputTensorInfer.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileAndImportAndInfer.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileAndInferWithDecreasedSize.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileAndInferWithZeroTensor.*</filter>
+            <filter>.*InferWithHostCompileTests.SharedCommonQueue_BasicInferAndReuse.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileTimeConfig_ModelPriority.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileTimeConfig_WorkloadType.*</filter>
+            <filter>.*InferWithHostCompileTests.CompileTimeConfig_Turbo_.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_ModelPriority_SingleCompiledModel.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_WorkloadType_SingleCompiledModel.*</filter>
+            <filter>.*InferWithHostCompileTests.SetProperty_Priority_BetweenTwoRequests.*</filter>
         </filters>
     </skip_config>
 

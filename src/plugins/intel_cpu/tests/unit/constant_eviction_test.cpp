@@ -74,8 +74,7 @@ public:
     void hint_evict(size_t offset, size_t size) noexcept override {
         evictions.emplace_back(offset, size);
     }
-    void hint_prefetch(size_t /*offset*/, size_t /*size*/) noexcept override {}
-    ov::util::PrefetchToken hint_prefetch_async(size_t /*offset*/, size_t /*size*/) noexcept override {
+    ov::util::PrefetchToken hint_prefetch(size_t /*offset*/, size_t /*size*/) noexcept override {
         return {};
     }
 
