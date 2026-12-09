@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-16-31-04-122-48310306747",
+  "timestamp": "2026-12-09T16:31:04Z",
+  "run_id": "48310306747",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48310306747",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "29dae85380856eadaf948b92efe29e8e8c9796a7",
+  "pr_number": "40590",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40590",
+  "author": "mmikolajcz",
+  "category": "External Service",
+  "title": "OpenVINO JS Windows Electron E2E: npm install exceeds 50s mocha timeout, then electron not found and EBUSY cleanup",
+  "signature": "Mocha timeout of Nms exceeded in E2E electron-app 'should install dependencies' (npm install in demo-electron-app-project)|External Service",
+  "signature_hash": "8b4c1cd53ee92592",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "JS API (24)",
+      "conclusion": "failure",
+      "symptom": "E2E of openvino-node package: 'should install dependencies' times out after 50000ms; 'should run electron package and verify output' fails with 'electron' is not recognized; after-all hook fails with EBUSY on rmdir demo-electron-app-project"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exits 1 because JS API (24) failed; downstream symptom, not an independent defect"
+    }
+  ],
+  "key_errors": [
+    "1) E2E testing for OpenVINO as an Electron dependency.\n       should install dependencies:\n     Error: Timeout of 50000ms exceeded. For async tests and hooks, ensure \"done()\" is called; if returning a Promise, ensure it resolves. (C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\bindings\\js\\node\\tests\\e2e\\electron-app.test.js)",
+    "exec error: Error: Command failed: cd demo-electron-app-project && npm start\n'electron' is not recognized as an internal or external command,\noperable program or batch file.",
+    "3) E2E testing for OpenVINO as an Electron dependency.\n       \"after all\" hook for \"should run electron package and verify output\":\n     Error: EBUSY: resource busy or locked, rmdir 'C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\bindings\\js\\node\\demo-electron-app-project'",
+    "  0 passing (1m)\n  3 failing"
+  ],
+  "root_cause": "The 'should install dependencies' test runs 'npm install' in a copied demo app via child_process.exec under mocha this.timeout(50000) (tests/e2e/electron-app.test.js line 10). On the Windows JS API (24) runner the install did not finish within 50s (mocha started at 15:38:52, timed out at 15:39:42). Mocha fails the test but does not kill the child process, so the next test ran 'npm start' while electron was not yet installed ('electron' is not recognized), and the after-all cleanup (fs.promises.rm, lines 56-62) hit EBUSY because npm was still writing into demo-electron-app-project. The log does not show why npm install was slow, because exec() captures its output, so the slow external dependency (npm registry or Electron binary download) is not confirmed. The defect is a test that depends on a live network install under a 50s budget and does not stop its child process after a timeout.",
+  "reproduction_steps": "On a Windows host with the OpenVINO JS package present in src/bindings/js/node/bin: cd src/bindings/js/node and run 'npm run test:e2e' (mocha ./tests/e2e/electron-app.test.js). To check the install duration, time 'npm install' inside a copy of tests/e2e/demo-electron-app. Slow or blocked network access to the npm registry or the Electron binary host reproduces the 50s timeout.",
+  "recommended_actions": [
+    "Give the install step its own timeout (e.g., 300000 ms) instead of the shared 50000 ms suite budget in electron-app.test.js.",
+    "Keep the ChildProcess returned by exec() and kill it when the test times out, before the next test or the after-all hook runs; this removes the 'electron not recognized' race and the EBUSY cleanup error.",
+    "Skip 'should run electron package and verify output' when the install test failed, so the run reports one root error instead of three.",
+    "Log npm install stdout/stderr on failure so the next occurrence shows which network step was slow.",
+    "Consider npm install --no-audit --no-fund for the demo app to remove the registry audit call from the install path."
+  ],
+  "prevention_strategies": "Do not put network-dependent install steps under tight mocha timeouts. Give install steps generous, separate budgets, and always stop child processes on timeout so cleanup cannot race them. Treat 'Check status of all jobs' failures as downstream unless another job failed independently.",
+  "historical_context": "Closest prior records: 09126916fe54469f (2026-10-22, same test timed out at 50s, attributed to an npm audit 503; that cause is not in this log) and 52916b992a177470 (2026-11-05, @electron/get fetch failed while downloading the Electron binary). All three involve electron-app.test.js, so the test's timeout and cleanup design is a recurring weak point. This signature (8b4c1cd53ee92592) is new: first recorded occurrence. Maintainers may merge it with 09126916fe54469f if the audit cause is confirmed for this run."
+}

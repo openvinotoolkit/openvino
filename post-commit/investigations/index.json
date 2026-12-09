@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 208,
+  "total": 209,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2103,6 +2103,17 @@
       "category": "Infrastructure",
       "signature_hash": "efec781c56f4b549",
       "commit_sha": "eab745d6efdb1a7ec7541d14ec282bbc54826cff"
+    },
+    {
+      "investigation_id": "2026-12-09-16-31-04-122-48310306747",
+      "run_id": "48310306747",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48310306747",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-09T16:31:04Z",
+      "title": "OpenVINO JS Windows Electron E2E: npm install exceeds 50s mocha timeout, then electron not found and EBUSY cleanup",
+      "category": "External Service",
+      "signature_hash": "8b4c1cd53ee92592",
+      "commit_sha": "29dae85380856eadaf948b92efe29e8e8c9796a7"
     }
   ]
 }

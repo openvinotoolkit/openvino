@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "Mocha timeout of Nms exceeded in E2E electron-app 'should install dependencies' (npm install in demo-electron-app-project)|External Service",
+  "signature_hash": "8b4c1cd53ee92592",
+  "title": "OpenVINO JS Windows Electron E2E: npm install exceeds 50s mocha timeout, then electron not found and EBUSY cleanup",
+  "category": "External Service",
+  "count": 1,
+  "first_seen": "2026-12-09T16:31:04Z",
+  "last_seen": "2026-12-09T16:31:04Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48310306747"
+  ],
+  "affected_commits": [
+    "29dae85380856eadaf948b92efe29e8e8c9796a7"
+  ],
+  "recent_timestamps": [
+    "2026-12-09T16:31:04Z"
+  ]
+}
