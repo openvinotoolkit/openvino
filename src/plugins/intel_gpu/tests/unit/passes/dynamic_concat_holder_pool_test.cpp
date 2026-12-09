@@ -310,7 +310,8 @@ ab_nets check_rounds(engine& eng,
                      const ref_fn& ref,
                      const hook_fn& after_round = nullptr,
                      const hook_fn& before_round = nullptr,
-                     const sw& off_sw = OFF) {
+                     const sw& off_sw = OFF,
+                     bool compare_off = true) {
     auto t_off = mk();
     auto t_on = mk();
     ab_nets r{make_net(eng, t_off, off_sw), make_net(eng, t_on, on_sw)};
@@ -320,8 +321,26 @@ ab_nets check_rounds(engine& eng,
         }
         const auto out_off = run_round(*r.off, eng, rounds[i].s, rounds[i].seed);
         const auto out_on = run_round(*r.on, eng, rounds[i].s, rounds[i].seed);
-        EXPECT_EQ(out_on, out_off) << "round " << i << ": outputs differ between switch off and on";
+        if (compare_off) {
+            EXPECT_EQ(out_on, out_off) << "round " << i << ": outputs differ between switch off and on";
+        }
         if (ref) {
+            for (const auto* o : {&out_off, &out_on}) {
+                const auto r = ref(rounds[i].s, rounds[i].seed);
+                for (const auto& kv : r) {
+                    const auto& got = o->at(kv.first);
+                    for (size_t k = 0; k < std::min(got.size(), kv.second.size()); ++k) {
+                        if (got[k] != kv.second[k]) {
+                            std::cout << "[DIFF] round " << i << (o == &out_off ? " OFF" : " ON") << " first diff at " << k << " of " << got.size() << " got " << got[k]
+                                      << " ref " << kv.second[k] << "\n";
+                            break;
+                        }
+                    }
+                }
+            }
+            if (compare_off) {
+                EXPECT_EQ(out_off, ref(rounds[i].s, rounds[i].seed)) << "round " << i << ": the SWITCH-OFF output differs from the reference";
+            }
             EXPECT_EQ(out_on, ref(rounds[i].s, rounds[i].seed)) << "round " << i << ": output differs from the reference";
         }
         const auto v = overlap_violations(*r.on);
@@ -1225,9 +1244,11 @@ TEST(dynamic_concat_holder_pool, tdrs_strided_slice_predecessor_admission_today)
     std::cout << "[TD-rs] strided_slice predecessors: C in place=" << fused << " mask=" << class_level::to_string(mask)
               << " promoted=" << prog.get_node("C").is_pool_class_root() << " S1 rs=" << prog.get_node("S1").is_runtime_skippable()
               << " S1 cbo=" << prog.get_node("S1").can_be_optimized() << "\n";
-    // Decision recorded today (comment for the P1-B-D Step 8 / MiniMax-H3 question Q2): the strided_slice predecessors built here are plain compute
-    // nodes (rs=0, cbo=0: mark_runtime_skippable_nodes does not mark a strided_slice that feeds a concat), so the class has no role conflict and is
-    // PROMOTED. Whether the Slice nodes of the real MiniMax-H3 graph look like this is not known.
+    // Decision recorded today (comment for the P1-B-D Step 8 / MiniMax-H3 question Q2): the strided_slice predecessors built here have a real
+    // (non no-op) slice, so mark_runtime_skippable_nodes does not mark them (rs=0, cbo=0); the class has no role conflict and is PROMOTED. NOTE: the
+    // 'user is an in-place concat' guard of that pass only protects STATIC strided_slice nodes; a DYNAMIC strided_slice of no-op shape (full-range end
+    // mask) can be marked cbo+rs even when it feeds a concat (see tdrs_noop_strided_slice_predecessor below). Whether the Slice nodes of the real
+    // MiniMax-H3 graph look like this is not known.
     EXPECT_TRUE(fused);
     EXPECT_EQ(mask, 0u) << class_level::to_string(mask);
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root());
@@ -1421,7 +1442,6 @@ TEST(dynamic_concat_holder_pool_onednn, td3b_non_fused_round_with_a_skip_predece
         // (a SKIP predecessor that already aliased an unchanged holder block keeps its stale count in later non-fused rounds: that state is reachable
         // without P1-B-D as well and is guarded by the same-buffer check of realloc_outputs; only the re-pointing of a replaced block clears the count)
     }, nullptr, onednn_sw(OFF));
-    EXPECT_GT(checked, 0u);
     std::cout << "[TD3b] fused per round:";
     for (int f : fused_log) {
         std::cout << " " << f;
@@ -1430,6 +1450,7 @@ TEST(dynamic_concat_holder_pool_onednn, td3b_non_fused_round_with_a_skip_predece
     if (std::count(fused_log.begin(), fused_log.end(), 0) == 0) {
         GTEST_SKIP() << "O1: the runtime rejection could not be triggered on this device/construction: the non-fused rounds are NOT covered";
     }
+    EXPECT_GT(checked, 0u);
 }
 
 // TD-A3a. As TD3b with the holder block poisoned by NaN before every round and rounds that follow a non-fused round with a SKIP predecessor by a
@@ -1508,6 +1529,169 @@ TEST(dynamic_concat_holder_pool_onednn, td7b_third_party_never_shares_the_holder
     }
 }
 
+// TD-A3c (B1, review round). P2 (oneDNN) behind P1: round 0 (P1 empty, P2 b) is fused and P2 aliases the holder block; round 1 (P1 9 features: 288
+// bytes, P2 loses its 64 byte alignment) is rejected at runtime, the holder needs a bigger block. P2's runtime padding does not change (only the mask),
+// so without the fix P2 keeps writing into the old holder block at offset 0 while the holder moved on: the concat reads unwritten bytes.
+TEST(dynamic_concat_holder_pool_onednn, tda3c_aliased_predecessor_gets_its_own_buffer_when_the_runtime_concat_is_rejected) {
+    auto& eng = get_test_engine();
+    if (!onednn_available(eng)) {
+        GTEST_SKIP() << "supports_immad is false: the oneDNN driven runtime rejection is NOT covered";
+    }
+    // NOTE: the order avoids the mirrored LEGACY state (rejected round followed by a fused round with the same, zero, paddings: the predecessor keeps its
+    // own buffer while the fused holder reads the holder block; the switch-off network is wrong there too, see the DISABLED P1BD-O3/O4 tests below)
+    const std::vector<round_t> rounds = {{s3(0, 4), 1}, {s3(9, 4), 2}, {s3(4, 4), 3}, {s3(0, 4), 4}, {s3(9, 4), 5}, {s3(4, 4), 6}};
+    std::vector<int> fused_log;
+    check_rounds(eng, []() { return topo_onednn(); }, onednn_sw(BOTH), rounds, ref_onednn(), [&](network& net, size_t i) {
+        fused_log.push_back(is_fused(net) ? 1 : 0);
+        if (!is_fused(net)) {
+            EXPECT_NE(buf_of(net, "P1"), buf_of(net, "C")) << "round " << i;
+            EXPECT_NE(buf_of(net, "P2"), buf_of(net, "C")) << "round " << i << ": P2 must own a buffer, not alias the holder block";
+        }
+    }, [&](network& net, size_t) { fill_nan(net, "C"); }, onednn_sw(OFF), /*compare_off=*/false);  // the LEGACY output is wrong in this sequence (P1BD-O3)
+    std::cout << "[TD-A3c] fused per round:";
+    for (int f : fused_log) {
+        std::cout << " " << f;
+    }
+    std::cout << "\n";
+    if (std::count(fused_log.begin(), fused_log.end(), 0) == 0) {
+        GTEST_SKIP() << "O1: the runtime rejection could not be triggered: NOT covered";
+    }
+}
+
+// TD-A3d (mirrored B1). Sequences in which a rejected round is followed by a fused round with unchanged predecessor layouts (case a/b) and the
+// rejected round in which the holder keeps its block (case c, round 4). Sub-switch ON only: each round is compared with the REFERENCE (the switch-off
+// network is wrong in these states: P1BD-O3/O4, characterised by the DISABLED tests below). The holder block is poisoned by NaN before every round.
+namespace {
+void run_mirror_sequence(const std::vector<round_t>& rounds, const char* tag, bool expect_rejection) {
+    auto& eng = get_test_engine();
+    if (!onednn_available(eng)) {
+        GTEST_SKIP() << "supports_immad is false: the oneDNN driven runtime rejection is NOT covered";
+    }
+    std::vector<int> fused_log;
+    check_rounds(eng, []() { return topo_onednn(); }, onednn_sw(BOTH), rounds, ref_onednn(), [&](network& net, size_t) { fused_log.push_back(is_fused(net) ? 1 : 0); },
+                 [&](network& net, size_t) { fill_nan(net, "C"); }, onednn_sw(OFF), /*compare_off=*/false);
+    std::cout << "[" << tag << "] fused per round:";
+    for (int f : fused_log) {
+        std::cout << " " << f;
+    }
+    std::cout << "\n";
+    if (expect_rejection && std::count(fused_log.begin(), fused_log.end(), 0) == 0) {
+        GTEST_SKIP() << "O1: the runtime rejection could not be triggered: NOT covered";
+    }
+}
+}  // namespace
+
+TEST(dynamic_concat_holder_pool_onednn, tda3d_case_a_rejected_then_fused) {
+    run_mirror_sequence({{s3(0, 4), 1}, {s3(9, 4), 2}, {s3(0, 4), 3}}, "TD-A3d a", true);
+}
+
+TEST(dynamic_concat_holder_pool_onednn, tda3d_case_b_rejected_then_fused_holder_keeps_its_block) {
+    run_mirror_sequence({{s3(0, 16), 1}, {s3(9, 4), 2}, {s3(0, 4), 3}}, "TD-A3d b", true);
+}
+
+TEST(dynamic_concat_holder_pool_onednn, tda3d_case_c_rejected_holder_keeps_its_block) {
+    run_mirror_sequence({{s3(0, 4), 1}, {s3(9, 4), 2}, {s3(4, 4), 3}, {s3(0, 4), 4}, {s3(9, 4), 5}}, "TD-A3d c", true);
+}
+
+// TD-A3e. Exception then retry: a round that throws AFTER the predecessors were enqueued (the eltwise E gets incompatible shapes from A and W, which is
+// detected in E's prepare, after P1, P2, C and A were executed) leaves the per-round enqueue markers true and the flags unreset (reset_flags() runs only at
+// the end of a round). The retry with a different (bigger) total length must not hit a false A4 and must give the correct output.
+TEST(dynamic_concat_holder_pool, tda3e_exception_in_a_later_node_then_retry) {
+    auto& eng = get_test_engine();
+    auto t = topo_third_party();
+    auto net = make_net(eng, t, BOTH);
+    auto good = [&](size_t f1, size_t f2, int seed) {
+        const auto s = s3(f1, f2);
+        EXPECT_EQ(run_round(*net, eng, s, seed), ref_third_party()(s, seed)) << f1 << "+" << f2;
+        EXPECT_TRUE(overlap_violations(*net).empty());
+    };
+    good(2, 2, 1);
+    shapes_t bad = s3(2, 2);
+    bad["in3"] = sh(5);  // A has 4 features, W has 5: E cannot be inferred
+    bool threw = false;
+    try {
+        run_round(*net, eng, bad, 2);
+    } catch (const std::exception& e) {
+        threw = true;
+        std::cout << "[TD-A3e] expected exception: " << std::string(e.what()).substr(0, 120) << "\n";
+    }
+    ASSERT_TRUE(threw) << "the injected shape mismatch did not throw: the exception path is NOT covered";
+    EXPECT_TRUE(net->get_primitive("P2")->output_memory_ptr() != nullptr);
+    good(8, 8, 3);  // retry, holder grows
+    good(1, 3, 4);
+    good(0, 6, 5);
+}
+
+// P1BD-O5 (candidate, DISABLED, not constructed). An eltwise predecessor whose fused operation is invalid at runtime (is_valid_fusion() false,
+// primitive_inst.cpp prepare_primitive: it builds the unfused subgraph and returns before the normal execute) never writes its slot of the fused holder
+// through the normal path and _enqueued_this_round is not set for it. A faithful construction needs a dynamic eltwise with a fused binary op whose
+// broadcast becomes invalid for the runtime shapes next to the concat; the cheap constructions available here fuse nothing into the predecessor.
+TEST(dynamic_concat_holder_pool, DISABLED_invalid_runtime_fusion_predecessor_never_writes_its_slot) {
+    GTEST_SKIP() << "P1BD-O5: a predecessor with an invalid runtime fusion could not be constructed cheaply: NOT covered (comment only)";
+}
+
+// C4. A dynamic reader forced to the cpu impl is "maybe CPU" (has_impl_for returns true for forced impls): the class carries fb_maybe_cpu and is rejected.
+TEST(dynamic_concat_holder_pool_hand, c4_forced_cpu_reader_is_maybe_cpu) {
+    auto& eng = get_test_engine();
+    sw s = BOTH;
+    s.forced = {{"A", ov::intel_gpu::ImplementationDesc{format::bfyx, "", impl_types::cpu}}};
+    auto t = hand_dyn_topology();
+    auto prog = hand_dyn(eng, t, s);
+    auto aa = alias_analysis::build(*prog);
+    const alias_class* c = aa.class_of(prog->get_node("C"));
+    ASSERT_NE(c, nullptr);
+    EXPECT_NE(c->fallback & fb_maybe_cpu, 0u) << "fallback=" << c->fallback;
+    const uint32_t m = class_level::pool_admission_reject_mask(*c, *prog, [](uint32_t) { return false; });
+    EXPECT_NE(m & class_level::rj_placement, 0u) << class_level::to_string(m);
+    program_wrapper::prepare_memory_dependencies(*prog);
+    expect_no_class_flags(*prog, "forced cpu reader");
+}
+
+// C5. A DYNAMIC strided_slice of no-op shape (full-range end mask, zero begin) as a concat predecessor. Records what the passes do.
+TEST(dynamic_concat_holder_pool, tdrs_noop_strided_slice_predecessor) {
+    auto& eng = get_test_engine();
+    auto mk = [&]() {
+        topology t;
+        t.add(input_layout("x1", dyn4()));
+        t.add(input_layout("x2", dyn4()));
+        auto mkd = [&](const std::string& id, std::vector<int64_t> v) {
+            auto m = eng.allocate_memory({ov::PartialShape{4}, data_types::i64, format::bfyx});
+            set_values<int64_t>(m, v);
+            t.add(cldnn::data(id, m));
+        };
+        mkd("nb", {0, 0, 0, 0});
+        mkd("ne", {0, 0, 0, 0});
+        mkd("ns", {1, 1, 1, 1});
+        t.add(strided_slice("S1", input_info("x1"), input_info("nb"), input_info("ne"), input_info("ns"), {0, 0, 0, 0}, {1, 1, 1, 1}, {}, {}, {}, {}));
+        t.add(activation("P2", input_info("x2"), activation_func::relu));
+        t.add(concatenation("C", {input_info("S1"), input_info("P2")}, 1));
+        t.add(activation("A", input_info("C"), activation_func::relu));
+        return t;
+    };
+    auto t = mk();
+    auto net = make_net(eng, t, BOTH);
+    auto& prog = *net->get_program();
+    std::cout << dump_nodes(prog);
+    const bool s1_rs = prog.get_node("S1").is_runtime_skippable();
+    const bool s1_cbo = prog.get_node("S1").can_be_optimized();
+    const bool c_fused = prog.get_node("C").can_be_optimized();
+    uint32_t mask = c_fused ? mask_of(prog, "C") : 0u;
+    std::cout << "[TD-rs noop] S1 rs=" << s1_rs << " cbo=" << s1_cbo << " C in place=" << c_fused << " promoted=" << prog.get_node("C").is_pool_class_root()
+              << " mask=" << class_level::to_string(mask) << "\n";
+    // what the code really does (asserted from the observed run): see the printed line; the invariant that must hold in every case is that a
+    // class with a view / skippable predecessor is never promoted and that outputs equal the switch-off network
+    if (s1_rs || s1_cbo) {
+        EXPECT_FALSE(prog.get_node("C").is_pool_class_root()) << "a runtime skippable predecessor is a role conflict";
+        if (c_fused) {
+            EXPECT_NE(mask & class_level::rj_placement, 0u) << class_level::to_string(mask);
+        }
+    }
+    auto t2 = mk();
+    auto off = make_net(eng, t2, OFF);
+    const shapes_t in = {{"x1", sh(4, 4, 4)}, {"x2", sh(4, 4, 4)}};
+    EXPECT_EQ(run_round(*net, eng, in, 3), run_round(*off, eng, in, 3));
+}
+
 // ==============================================================================================================================
 // Observation tests (CLAUDE.md rule: DISABLED characterisation only)
 // ==============================================================================================================================
@@ -1539,5 +1723,56 @@ TEST(dynamic_concat_holder_pool, DISABLED_never_fused_dynamic_concat_preds_stay_
         EXPECT_FALSE(net->get_program()->get_node("P1").can_share_buffer()) << "P1 is permanently off the pool (prepare_buffer_fusing sets can_share_buffer(false))";
         EXPECT_EQ(pool_records_of(*net, "P1"), 0u);
         EXPECT_EQ(pool_records_of(*net, "P2"), 0u);
+    }
+}
+
+// P1BD-O3 / O4 (candidate, LEGACY = switch OFF; characterisation only, registered, not fixed). The predecessor P2 of the dynamic concat is forced to a
+// oneDNN preferred impl behind a P1 with 9 features (288 bytes: not 64 byte aligned): the runtime match() rejects. Two states are wrong with the switches
+// off (traces of the investigation; buffers are shortened, SC/IC = SHAPE_CHANGED/IMPL_CHANGED of the predecessor):
+//
+// (mirror) DISABLED_legacy_rejected_then_fused_predecessor_keeps_own_buffer, rounds (0,16), (9,4), (0,4):
+//   round | concat match | P2                                          | holder C                 | output
+//   0     | 1 (fused)    | SC=IC=1, buf A (= holder block)             | cbo=1, buf A             | ok
+//   1     | 0 (rejected) | SC=IC=1, own buf B                          | cbo=0, buf A (kept)      | ok
+//   2     | 1 (fused)    | SC=0 IC=0 (padding 0/0 as in round 1), buf B| cbo=1, buf A             | WRONG from index 0 (P2 writes B, the concat is read from A)
+//   The buffer binding is not part of the layout, so the layout comparison of the accepted branch of do_runtime_in_place_concat raises no flag and
+//   realloc_outputs() (which would bind the predecessor to the holder) is never reached. Not the same class as P1BD-O1 (the concat shape changes here).
+TEST(dynamic_concat_holder_pool_onednn, DISABLED_legacy_rejected_then_fused_predecessor_keeps_own_buffer) {
+    auto& eng = get_test_engine();
+    if (!onednn_available(eng)) {
+        GTEST_SKIP() << "supports_immad is false";
+    }
+    auto t = topo_onednn();
+    auto net = make_net(eng, t, onednn_sw(OFF));
+    const std::vector<round_t> rounds = {{s3(0, 16), 1}, {s3(9, 4), 2}, {s3(0, 4), 3}};
+    for (size_t i = 0; i < rounds.size(); ++i) {
+        const auto got = run_round(*net, eng, rounds[i].s, rounds[i].seed);
+        EXPECT_EQ(got, ref_onednn()(rounds[i].s, rounds[i].seed)) << "round " << i << " fused=" << is_fused(*net);
+        if (i == 1) {
+            EXPECT_FALSE(is_fused(*net)) << "the runtime rejection did not trigger";
+        }
+    }
+}
+
+// (overlap) DISABLED_legacy_rejected_runtime_concat_predecessor_aliases_holder_block, rounds (0,4), (9,4), (4,4), (0,4), (9,4):
+//   round | concat match | P2                                           | holder C                         | output
+//   0     | 1            | alloc, buf A (= holder block)                | cbo=1, buf A                     | ok
+//   1     | 0            | SC=IC=0, keeps A (holder moved to B: valid)  | cbo=0, new buf B                 | ok
+//   2     | 1            | padlo1 0 -> 4: SC=IC=1, bound to holder      | fused, B                         | ok
+//   3     | 1            | padlo1 4 -> 0: SC=IC=1, bound to holder      | fused, B                         | ok
+//   4     | 0 (rejected) | SC=IC=0, buf B = the HOLDER block, cnt 0     | cbo=0, buf B (kept, cnt 208 >= 13 features) | WRONG at index 144 (P2 slot) of 208
+//   In round 4 the holder keeps its block: P2 writes [0, 4 features) of it while the rejected concat kernel reads P2 from there and writes
+//   [0, 13 features) of the same buffer in one kernel (read/write overlap). The ~:1130 same-buffer clear is inside realloc_outputs(), not reached.
+TEST(dynamic_concat_holder_pool_onednn, DISABLED_legacy_rejected_runtime_concat_predecessor_aliases_holder_block) {
+    auto& eng = get_test_engine();
+    if (!onednn_available(eng)) {
+        GTEST_SKIP() << "supports_immad is false";
+    }
+    auto t = topo_onednn();
+    auto net = make_net(eng, t, onednn_sw(OFF));
+    const std::vector<round_t> rounds = {{s3(0, 4), 1}, {s3(9, 4), 2}, {s3(4, 4), 3}, {s3(0, 4), 4}, {s3(9, 4), 5}};
+    for (size_t i = 0; i < rounds.size(); ++i) {
+        const auto got = run_round(*net, eng, rounds[i].s, rounds[i].seed);
+        EXPECT_EQ(got, ref_onednn()(rounds[i].s, rounds[i].seed)) << "round " << i << " fused=" << is_fused(*net);
     }
 }
