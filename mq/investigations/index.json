@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 551,
+  "total": 552,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5962,6 +5962,17 @@
       "category": "Infrastructure",
       "signature_hash": "c0a049cd23cea298",
       "pr_number": "40868"
+    },
+    {
+      "investigation_id": "2026-12-09-18-53-51-675-48367761874",
+      "run_id": "48367761874",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48367761874",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-09T18:53:51Z",
+      "title": "test_complex_inv (TestComplexInv FP16 on CPU) fails with framework accuracy mismatch",
+      "category": "Flaky Test",
+      "signature_hash": "eb870183266cd648",
+      "pr_number": "40882"
     }
   ]
 }

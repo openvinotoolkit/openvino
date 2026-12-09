@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-18-53-51-675-48367761874",
+  "timestamp": "2026-12-09T18:53:51Z",
+  "run_id": "48367761874",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48367761874",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40882",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40882",
+  "author": "sungeunk",
+  "category": "Flaky Test",
+  "title": "test_complex_inv (TestComplexInv FP16 on CPU) fails with framework accuracy mismatch",
+  "signature": "AssertionError: Comparing with Framework failed ie_res framework_res|Flaky Test",
+  "signature_hash": "eb870183266cd648",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 4661 passed: test_tf_Inv.py::TestComplexInv::test_complex_inv[CPU, FP16, input_shape [3,4,5,6]] output mismatch vs TensorFlow"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow_tests/test_tf_Inv.py::TestComplexInv::test_complex_inv[ ie_device:CPU - precision:FP16 - params:{'input_shape': [3, 4, 5, 6]} ]",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'Imag:0': array([[[[-3.7988281e-01, 8.3068848e-02, -5.5615234e-01, ...",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/tf_layer_test_class.py:132: AssertionError",
+    "= 1 failed, 4661 passed, 1171 skipped, 20 xfailed, 116 xpassed, 49 warnings in 50.70s ="
+  ],
+  "root_cause": "TestComplexInv._prepare_input draws its inputs from an unseeded np.random.default_rng(), so every run tests different values. The failing case is FP16 on CPU, which the harness compares with a 5e-2 tolerance. The mismatch is likely input-dependent: the logged output contains large values (for example -2.6), where FP16 rounding may exceed that tolerance. This is a hypothesis, not verified by reproduction. The PR changes only src/plugins/intel_gpu/src/plugin/plugin.cpp and does not touch the CPU path exercised by this test.",
+  "reproduction_steps": "Run tests/layer_tests/tensorflow_tests/test_tf_Inv.py -k test_complex_inv on a CPU device with FP16 precision several times. Inputs are random on each run, so a single pass does not rule out the failure. Not verified locally.",
+  "recommended_actions": [
+    "Seed the RNG in TestComplexInv._prepare_input (tests/layer_tests/tensorflow_tests/test_tf_Inv.py) or generate inputs with a fixed seed so failures are reproducible.",
+    "Alternatively keep random inputs but keep |param_real + i*param_imag| away from zero, or use a per-case tolerance for the FP16 complex Inv test only.",
+    "Check the remediation rerun result: if the rerun passes, keep this classified as a flake and track the test in the flaky list."
+  ],
+  "prevention_strategies": "Do not use unseeded RNGs in layer tests. Use fixed seeds and deterministic inputs for numerical comparisons, and keep input ranges away from singularities for reciprocal-type ops.",
+  "historical_context": "Legacy pattern record 134f01149f41adcc uses the same assertion message (AssertionError: Comparing with Framework failed ie_res framework_res) for test_keras_lstm_flags_float32, classified Flaky Test with count 3. Its hash was computed with the job name included, so it does not follow the current job-agnostic rule and was left unchanged. A maintainer may want to consolidate the two records."
+}
