@@ -1445,6 +1445,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         merge_config_with(generate_config, dyn_attn_opts);
     }
 
+    if (!decompose_sdpa) {
+        merge_config_with(prefill_config, {{"NPUW_ONLINE_ISOLATE", "ATTN"}});
+    }
+
     // Note: with dynamic attention in EITHER STAGE, we have to
     // explicitly disable the run-time fallback to so extra ov::Model
     // references won't be held by the npuw::CompiledModel, resulting
