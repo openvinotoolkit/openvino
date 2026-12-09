@@ -292,6 +292,7 @@ TEST_P(BatchedMoEBoundaryTest, SharedPatternPreservesHostIsolationAndDeviceNumer
         const auto scatter = configure_score_boundary(graph, views, layout, reverse_multiply, scatter_v3);
         const auto topology = pattern.match(graph.reduction);
         ASSERT_TRUE(topology);
+        EXPECT_TRUE(pattern.has_expert_candidate(graph.reduction));
         EXPECT_EQ(topology->topk, graph.topk);
         EXPECT_EQ(topology->indices, graph.topk->output(1));
         EXPECT_EQ(topology->scores, scatter->input_value(2));
@@ -319,6 +320,61 @@ TEST_P(BatchedMoEBoundaryTest, SharedPatternPreservesHostIsolationAndDeviceNumer
             EXPECT_FALSE(ov::npuw::pass::DeviceRoutedMoETransform().run_on_model(graph.model));
             EXPECT_EQ(nodes, graph.model->get_ordered_ops());
         }
+    }
+}
+
+TEST(GenericMoETopologyTest, ExpertCandidateKeepsLenientChecksSeparateFromDeviceEligibility) {
+    const ov::npuw::moe::BatchedMoEPattern pattern;
+    for (const bool unsupported_expert : {false, true}) {
+        SCOPED_TRACE(unsupported_expert);
+        auto graph = make_moe(Routing::TOPK_SOFTMAX);
+        const auto topology = pattern.match(graph.reduction);
+        ASSERT_TRUE(topology);
+        if (unsupported_expert) {
+            const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(topology->expert_output.get_node_shared_ptr());
+            ASSERT_NE(reshape, nullptr);
+            const auto down = ov::as_type_ptr<ov::op::v0::MatMul>(reshape->get_input_node_shared_ptr(0));
+            ASSERT_NE(down, nullptr);
+            auto reverse =
+                std::make_shared<ov::op::v1::Reverse>(down->input_value(0),
+                                                      ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}),
+                                                      ov::op::v1::Reverse::Mode::INDEX);
+            down->input(0).replace_source_output(reverse);
+        } else {
+            auto intermediate = std::make_shared<ov::op::v0::Convert>(graph.topk->output(1), ov::element::f32);
+            auto indices = std::make_shared<ov::op::v0::Convert>(intermediate, ov::element::i32);
+            graph.scatter->input(1).replace_source_output(indices);
+        }
+        graph.model->validate_nodes_and_infer_types();
+        EXPECT_FALSE(pattern.match(graph.reduction));
+        EXPECT_TRUE(pattern.has_expert_candidate(graph.reduction));
+    }
+}
+
+TEST(GenericMoETopologyTest, ExpertCandidateRequiresTiledBatchedExperts) {
+    const ov::npuw::moe::BatchedMoEPattern pattern;
+    for (const bool invalid_tile : {false, true}) {
+        SCOPED_TRACE(invalid_tile);
+        auto graph = make_moe(Routing::TOPK_SOFTMAX);
+        const auto topology = pattern.match(graph.reduction);
+        ASSERT_TRUE(topology);
+        if (invalid_tile) {
+            topology->tile->input(1).replace_source_output(
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 1}));
+        } else {
+            const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(topology->expert_output.get_node_shared_ptr());
+            ASSERT_NE(reshape, nullptr);
+            const auto down = ov::as_type_ptr<ov::op::v0::MatMul>(reshape->get_input_node_shared_ptr(0));
+            ASSERT_NE(down, nullptr);
+            auto weight =
+                std::make_shared<ov::op::v8::Gather>(down->input_value(1),
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}),
+                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
+            down->input(1).replace_source_output(weight);
+            graph.model->validate_nodes_and_infer_types();
+        }
+        EXPECT_FALSE(pattern.match(graph.reduction));
+        EXPECT_FALSE(pattern.has_expert_candidate(graph.reduction));
     }
 }
 

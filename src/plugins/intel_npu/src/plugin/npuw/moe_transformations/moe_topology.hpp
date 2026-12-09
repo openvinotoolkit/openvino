@@ -54,6 +54,9 @@ public:
     bool has_expert_candidate(const std::shared_ptr<ov::Node>& reduction) const;
 
 private:
+    std::optional<BatchedMoE> extract_skeleton(ov::pass::pattern::Matcher& matcher,
+                                               bool require_integral_conversions) const;
+
     std::shared_ptr<ov::Node> m_topk;
     std::shared_ptr<ov::Node> m_scatter;
     std::shared_ptr<ov::Node> m_score_transpose;
