@@ -78,6 +78,17 @@ class TestFmodTypes(PytorchLayerTest):
 
 
 class TestFmodExactMultiples(PytorchLayerTest):
+    def _test_on_cpu_arm_xfail(self, model, kind, ie_device, precision, ir_version):
+        # The aarch64 emitters still compute x - q * y with a separate multiply (#38929), so only the
+        # comparison of the results is expected to fail there; conversion and compilation must still pass.
+        try:
+            self._test(model, kind, ie_device, precision, ir_version)
+        except AssertionError as e:
+            if ("Accuracy validation failed" in str(e) and ie_device == "CPU"
+                    and platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64')):
+                pytest.xfail("aarch64 CPU fmod is not exact yet (#38929)")
+            raise
+
     def _prepare_input(self):
         return (self.input_tensor,)
 
@@ -98,19 +109,38 @@ class TestFmodExactMultiples(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.xfail(condition=platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64'),
-                       reason='The aarch64 emitters still compute x - q * y with a separate multiply (#38929)')
     def test_fmod_exact_multiples(self, divisor, ie_device, precision, ir_version):
         self.input_tensor = (np.arange(-30, 31) * divisor).astype(np.float32)
-        self._test(*self.create_model(divisor), ie_device, precision, ir_version)
+        self._test_on_cpu_arm_xfail(*self.create_model(divisor), ie_device, precision, ir_version)
 
     # x / divisor is beyond float precision, so one quotient step is not enough.
     @pytest.mark.parametrize("divisor", [3.0, -7.0, 0.1])
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.xfail(condition=platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64'),
-                       reason='The aarch64 emitters still compute x - q * y with a separate multiply (#38929)')
     def test_fmod_large_quotients(self, divisor, ie_device, precision, ir_version):
         self.input_tensor = np.array([1073741824.0, 1e10, -1e10, 123456789e20, -3.4e38, 3.4e38], np.float32)
-        self._test(*self.create_model(divisor), ie_device, precision, ir_version)
+        self._test_on_cpu_arm_xfail(*self.create_model(divisor), ie_device, precision, ir_version)
+
+    # The same values repeated three times, so that the packed loop runs as well as the scalar tail on every x64
+    # instruction set, with lanes that need different numbers of steps. Compared with np.fmod, which is exact:
+    # torch's vectorized kernel gives NaN for -3.4e38 and 0.1, where x / divisor overflows.
+    @pytest.mark.parametrize("divisor", [3.0, -7.0, 0.1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_mod_large_quotients_packed(self, divisor, ie_device, precision, ir_version):
+        if ie_device != "CPU":
+            pytest.skip("checks the CPU plugin")
+        import openvino as ov
+        import openvino.opset13 as ops
+
+        x = np.tile(np.array([1073741824.0, 1e10, -1e10, 123456789e20, -3.4e38, 3.4e38], np.float32), 3)
+        y = np.float32(divisor)
+        param = ops.parameter(x.shape, np.float32)
+        model = ov.Model([ops.mod(param, ops.constant(y))], [param])
+        result = ov.Core().compile_model(model, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})([x])[0]
+        expected = np.fmod(x, y)
+        on_arm = platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64')
+        if on_arm and not np.array_equal(result, expected):
+            pytest.xfail("aarch64 CPU Mod is not exact yet (#38929)")
+        assert np.array_equal(result, expected), result

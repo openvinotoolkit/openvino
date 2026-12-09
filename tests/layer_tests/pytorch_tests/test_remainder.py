@@ -113,6 +113,17 @@ class TestRemainderTypes(PytorchLayerTest):
 
 
 class TestRemainderExactMultiples(PytorchLayerTest):
+    def _test_on_cpu_arm_xfail(self, model, kind, ie_device, precision, ir_version):
+        # The aarch64 emitters still compute x - q * y with a separate multiply (#38929), so only the
+        # comparison of the results is expected to fail there; conversion and compilation must still pass.
+        try:
+            self._test(model, kind, ie_device, precision, ir_version)
+        except AssertionError as e:
+            if ("Accuracy validation failed" in str(e) and ie_device == "CPU"
+                    and platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64')):
+                pytest.xfail("aarch64 CPU remainder is not exact yet (#38929)")
+            raise
+
     def _prepare_input(self):
         return (self.input_tensor,)
 
@@ -133,19 +144,64 @@ class TestRemainderExactMultiples(PytorchLayerTest):
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.xfail(condition=platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64'),
-                       reason='The aarch64 emitters still compute x - q * y with a separate multiply (#38929)')
     def test_remainder_exact_multiples(self, divisor, ie_device, precision, ir_version):
         self.input_tensor = (np.arange(-30, 31) * divisor).astype(np.float32)
-        self._test(*self.create_model(divisor), ie_device, precision, ir_version)
+        self._test_on_cpu_arm_xfail(*self.create_model(divisor), ie_device, precision, ir_version)
 
     # x / divisor is beyond float precision, so one quotient step is not enough.
     @pytest.mark.parametrize("divisor", [3.0, -7.0, 0.1])
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
-    @pytest.mark.xfail(condition=platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64'),
-                       reason='The aarch64 emitters still compute x - q * y with a separate multiply (#38929)')
     def test_remainder_large_quotients(self, divisor, ie_device, precision, ir_version):
         self.input_tensor = np.array([1073741824.0, 1e10, -1e10, 123456789e20, -3.4e38, 3.4e38], np.float32)
-        self._test(*self.create_model(divisor), ie_device, precision, ir_version)
+        self._test_on_cpu_arm_xfail(*self.create_model(divisor), ie_device, precision, ir_version)
+
+    # The same values repeated three times, so that the packed loop runs as well as the scalar tail on every x64
+    # instruction set, with lanes that need different numbers of steps. Compared with np.fmod, which is exact:
+    # torch's vectorized kernel gives NaN for -3.4e38 and 0.1, where x / divisor overflows.
+    @pytest.mark.parametrize("divisor", [3.0, -7.0, 0.1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_floor_mod_large_quotients_packed(self, divisor, ie_device, precision, ir_version):
+        if ie_device != "CPU":
+            pytest.skip("checks the CPU plugin")
+        import openvino as ov
+        import openvino.opset13 as ops
+
+        x = np.tile(np.array([1073741824.0, 1e10, -1e10, 123456789e20, -3.4e38, 3.4e38], np.float32), 3)
+        y = np.float32(divisor)
+        param = ops.parameter(x.shape, np.float32)
+        model = ov.Model([ops.floor_mod(param, ops.constant(y))], [param])
+        result = ov.Core().compile_model(model, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})([x])[0]
+        r = np.fmod(x, y)
+        expected = np.where(np.signbit(r) != np.signbit(y), r + y, r).astype(np.float32)
+        expected[r == 0] = np.copysign(np.float32(0), y)
+        on_arm = platform.machine() in ('arm', 'armv7l', 'aarch64', 'arm64', 'ARM64')
+        if on_arm and not np.array_equal(result, expected):
+            pytest.xfail("aarch64 CPU FloorMod is not exact yet (#38929)")
+        assert np.array_equal(result, expected), result
+
+    # A zero result has the sign of the divisor, whether FloorMod is constant-folded or computed by the plugin,
+    # so that a following division gives an infinity of the same sign either way.
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_floor_mod_zero_sign(self, ie_device, precision, ir_version):
+        if ie_device != "CPU":
+            pytest.skip("checks the CPU plugin")
+        import openvino as ov
+        import openvino.opset13 as ops
+
+        x = np.tile(np.array([-6.0, 6.0, -6.0, 6.0, 0.0, -0.0], np.float32), 3)
+        y = np.tile(np.array([-3.0, -3.0, 3.0, 3.0, -3.0, 3.0], np.float32), 3)
+        core = ov.Core()
+        param_x = ops.parameter(x.shape, np.float32)
+        param_y = ops.parameter(y.shape, np.float32)
+        computed_model = ov.Model([ops.floor_mod(param_x, param_y)], [param_x, param_y])
+        computed = core.compile_model(computed_model, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})([x, y])[0]
+        folded_model = ov.Model([ops.floor_mod(ops.constant(x), ops.constant(y))], [])
+        folded = core.compile_model(folded_model, ie_device)({})[0]
+
+        assert np.array_equal(computed, np.zeros_like(x)) and np.array_equal(folded, np.zeros_like(x))
+        assert np.array_equal(np.signbit(computed), np.signbit(y)), computed
+        assert np.array_equal(np.signbit(folded), np.signbit(y)), folded
