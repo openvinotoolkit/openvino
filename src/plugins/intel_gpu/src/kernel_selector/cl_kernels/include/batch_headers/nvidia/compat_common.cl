@@ -3,10 +3,11 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
-// Common base of the NVIDIA compatibility prelude: the extension pragmas the later compat_*.cl files share; code and
-// macros used by a single feature belong in that feature's file.
+// Common base of the NVIDIA compatibility prelude, the nvidia/compat_*.cl files that kernels_cache.cpp prepends to
+// every batch built for the NVIDIA SYCL backend, ahead of the batch headers. This file holds the extension pragmas
+// the later files share; code and macros used by a single feature belong in that feature's file.
 //
-// kernels_cache.cpp puts the prelude ahead of the batch headers, in the order of nvidia_prelude_names:
+// The prelude is emitted in the order of nvidia_prelude_names:
 //     nvidia/compat_common.cl   this file
 //     nvidia/compat_half.cl     cl_khr_fp16 macro, half limits, math, conversions, as_*, vload/vstore, relational
 //     nvidia/compat_wg.cl       work-group collectives
