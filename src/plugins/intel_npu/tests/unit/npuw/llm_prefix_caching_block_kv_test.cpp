@@ -49,9 +49,22 @@ protected:
     }
 };
 
-TEST_F(PrefixCacheBlockKv, BlockSizeFollowsThePrefillChunkSize) {
-    LLMKvTestPipeline pipeline(build_llm_test_model(), block_props());
+// A prefix block size smaller than the chunk is raised to it, so one cached block is one pool block.
+TEST_F(PrefixCacheBlockKv, PrefixBlockSizeIsAlignedToThePrefillChunkSize) {
+    auto props = prefix_props();
+    props["NPUW_LLM_PREFIX_CACHING_BLOCK_SIZE"] = std::to_string(kBlock / 2);
+    LLMKvTestPipeline pipeline(build_llm_test_model(), props);
     EXPECT_EQ(LLMBlockKvTestAccess::block_size(LLMBlockKvTestAccess::block_strategy(pipeline.request())), kBlock);
+
+    // Unaligned prefix blocks would make the store throw, as the pool holds full chunks only.
+    ASSERT_NO_THROW(pipeline.prefill(kTwoBlocks, 0));
+    ASSERT_NO_THROW(pipeline.prefill(kTwoBlocks, 0));
+
+    for (const auto& [layer_idx, layer] : managers(pipeline.request())) {
+        const auto id = layer.key_manager->get_allocated_blocks().at(0);
+        EXPECT_TRUE(KVCacheBlockManagerTestAccess::is_shared(*layer.key_manager, id)) << "layer " << layer_idx;
+        EXPECT_EQ(layer.key_manager->get_block_tokens(id), kBlock) << "layer " << layer_idx;
+    }
 }
 
 TEST_F(PrefixCacheBlockKv, StoredBlockReferencesThePoolTensorsAndSharesThem) {
@@ -204,6 +217,16 @@ TEST_F(PrefixCacheBlockKv, RejectedRestoreLeavesThePoolUntouched) {
     // A block another strategy produced is not understood.
     const auto foreign = std::make_shared<ov::npuw::KVBlock>(kBlock);
     EXPECT_THROW(strategy.apply_cached_prefix_blocks({foreign}), ov::Exception);
+    EXPECT_EQ(allocated_blocks(target.request()), 0u);
+
+    // A block with more tokens than the pool block holds would only fail at its injection.
+    auto oversized = std::make_shared<ov::npuw::PrefixBlockBlockKV>(kBlock);
+    for (const auto& [layer_idx, ref] : as_pool_block(block).get_layer_refs()) {
+        auto bad_ref = ref;
+        bad_ref.num_tokens = kBlock + 1;
+        oversized->add_layer_ref(layer_idx, std::move(bad_ref));
+    }
+    EXPECT_THROW(strategy.apply_cached_prefix_blocks({block, oversized}), ov::Exception);
     EXPECT_EQ(allocated_blocks(target.request()), 0u);
 
     // The restore has to precede the first prefill chunk.

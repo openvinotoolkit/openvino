@@ -676,6 +676,13 @@ void LLMBlockKVCacheStrategy::apply_cached_prefix_blocks(const std::vector<std::
                                 (!layer_managers.value_manager || ref_it->second.value_tensor),
                             "Prefix cache restore: a cached block has no KV for layer ",
                             layer_idx);
+            OPENVINO_ASSERT(ref_it->second.num_tokens == m_block_size,
+                            "Prefix cache restore: a cached block holds ",
+                            ref_it->second.num_tokens,
+                            " tokens for layer ",
+                            layer_idx,
+                            ", expected ",
+                            m_block_size);
         }
     }
 

@@ -170,6 +170,7 @@ uint32_t KVCacheBlockManager::get_block_tokens(uint32_t block_id) const {
 
 std::vector<uint32_t> KVCacheBlockManager::get_allocated_blocks() const {
     std::vector<uint32_t> allocated;
+    allocated.reserve(max_blocks_);
     for (uint32_t i = 0; i < blocks_.size(); ++i) {
         if (blocks_[i].is_allocated) {
             allocated.push_back(i);

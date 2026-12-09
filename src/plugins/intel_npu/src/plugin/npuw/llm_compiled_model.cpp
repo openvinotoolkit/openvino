@@ -873,6 +873,12 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         OPENVINO_ASSERT(m_prefill_chunk_size != 1 || other_dynamic_outputs.empty(),
                         "NPUW_LLM_PREFILL_CHUNK_SIZE=1 is not supported together with non-logits outputs. "
                         "Please use a larger chunk size.");
+        if (m_enable_prefix_caching && !other_dynamic_outputs.empty()) {
+            // A restored prefix is not recomputed, so its rows of these outputs would be stale.
+            LOG_WARN("NPUW_LLM_ENABLE_PREFIX_CACHING is ignored: the model has per-token outputs besides logits, "
+                     "which cannot be restored from the cache.");
+            m_enable_prefix_caching = false;
+        }
     }
 
     LOG_DEBUG("Creating kvcache model as clone of passed one.");
@@ -965,7 +971,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         OPENVINO_THROW_NOT_IMPLEMENTED("QSA models do not support NPUW_LLM_ENABLE_PREFIX_CACHING yet.");
     }
 
-    if (m_enable_prefix_caching) {
+    // Whole prefill never restores a prefix, so only chunked prefill can hit the stale state.
+    if (m_enable_prefix_caching && m_use_chunk_prefill) {
         for (const auto& input : kvcache_model->inputs()) {
             for (const auto& name : input.get_names()) {
                 if (ov::npuw::util::starts_with_past_lincache(name)) {
