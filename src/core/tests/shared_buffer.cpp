@@ -920,68 +920,21 @@ static std::vector<std::shared_ptr<ov::Node>> make_mapped_constants(const std::s
     return ops;
 }
 
-TEST_F(SharedBufferTest, constant_evicts_only_complete_pages_of_nested_mapping) {
-    const auto page = static_cast<size_t>(ov::util::get_system_page_size());
-    const auto mapping = std::make_shared<MockMappedMemory>(4 * page);
-    const auto base = reinterpret_cast<uintptr_t>(mapping->data());
-    const auto aligned_offset = (page - base % page) % page;
-    const auto root = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapping->data(),
-                                                                                            mapping->size(),
-                                                                                            mapping);
-    const auto slice =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(mapping->data() + aligned_offset + 1,
-                                                                               2 * page,
-                                                                               root);
-    ov::op::v0::Constant constant(ov::element::u8, ov::Shape{2 * page}, slice);
-    EXPECT_CALL(*mapping, hint_evict_mock(aligned_offset + page, page)).Times(1);
-    ov::wsh::Extension::hint_evict_full_pages(constant);
-    ::testing::Mock::VerifyAndClearExpectations(mapping.get());
-
-    const auto small_slice =
-        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(mapping->data() + aligned_offset + 1,
-                                                                               page - 1,
-                                                                               root);
-    ov::op::v0::Constant small(ov::element::u8, ov::Shape{page - 1}, small_slice);
-    EXPECT_CALL(*mapping, hint_evict_mock(::testing::_, ::testing::_)).Times(0);
-    ov::wsh::Extension::hint_evict_full_pages(small);
-}
-
-TEST_F(SharedBufferTest, constant_full_page_eviction_requires_descriptor) {
-    const auto page = static_cast<size_t>(ov::util::get_system_page_size());
-    const auto mapping = std::make_shared<MockMappedMemory>(4 * page);
-    const auto root = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapping->data(),
-                                                                                            mapping->size(),
-                                                                                            mapping);
-    const auto slice = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(mapping->data(),
-                                                                                              mapping->size(),
-                                                                                              root,
-                                                                                              nullptr);
-    ov::op::v0::Constant constant(ov::element::u8, ov::Shape{4 * page}, slice);
-    EXPECT_CALL(*mapping, hint_evict_mock(::testing::_, ::testing::_)).Times(0);
-    ov::wsh::Extension::hint_evict_full_pages(constant);
-}
-
-TEST_F(SharedBufferTest, constant_evicts_complete_pages_of_source_range) {
+TEST_F(SharedBufferTest, constant_source_buffer_evicts_range_outside_the_constant) {
     const auto page = static_cast<size_t>(ov::util::get_system_page_size());
     const auto mapping = std::make_shared<MockMappedMemory>(6 * page);
-    const auto base = reinterpret_cast<uintptr_t>(mapping->data());
-    const auto aligned_offset = (page - base % page) % page;
     const auto root = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapping->data(),
                                                                                             mapping->size(),
                                                                                             mapping);
     // The constant is a small view in the last page, the evicted range lies before it.
-    const auto slice = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-        mapping->data() + aligned_offset + 4 * page,
-        16,
-        root);
+    const auto slice =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(mapping->data() + 4 * page, 16, root);
     ov::op::v0::Constant constant(ov::element::u8, ov::Shape{16}, slice);
 
-    EXPECT_CALL(*mapping, hint_evict_mock(aligned_offset + page, 2 * page)).Times(1);
-    ov::wsh::Extension::hint_evict_full_pages(constant, aligned_offset + 1, 3 * page);
-    ::testing::Mock::VerifyAndClearExpectations(mapping.get());
-
-    EXPECT_CALL(*mapping, hint_evict_mock(::testing::_, ::testing::_)).Times(0);
-    ov::wsh::Extension::hint_evict_full_pages(constant, aligned_offset + 1, page);
+    const auto source = ov::wsh::Extension::get_constant_source_buffer(constant);
+    ASSERT_NE(source, nullptr);
+    EXPECT_CALL(*mapping, hint_evict_mock(page, 3 * page)).Times(1);
+    source->hint_evict(page, 3 * page);
 }
 
 TEST_F(SharedBufferTest, prefetch_scheduler_keeps_lookahead_window) {

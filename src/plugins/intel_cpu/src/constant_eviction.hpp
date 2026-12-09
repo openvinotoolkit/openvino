@@ -27,7 +27,7 @@ namespace ov::intel_cpu {
 // Used only by the single execution graph, under its existing graph guard.
 class ConstantEvictionPlan {
     struct Source {
-        std::shared_ptr<ov::op::v0::Constant> view;
+        std::shared_ptr<ov::AlignedBuffer> buffer;
         uintptr_t begin = 0;
         size_t size = 0;
     };
@@ -56,7 +56,7 @@ public:
             if (id != ov::wsh::invalid_source_id && !sources.count(id)) {
                 if (const auto buffer = ov::wsh::Extension::get_constant_source_buffer(*constant)) {
                     const auto offset = static_cast<size_t>(ov::wsh::Extension::get_constant_id(*constant));
-                    sources.emplace(id, Source{constant, begin - offset, buffer->size()});
+                    sources.emplace(id, Source{buffer, begin - offset, buffer->size()});
                 }
             }
             if (body) {
@@ -117,7 +117,7 @@ public:
         if (it != m_pending.end() && it->second.memory.lock() == memory &&
             memory->getData() == it->second.constant->get_data_ptr() &&
             memory->getSize() == it->second.constant->get_byte_size()) {
-            ov::wsh::Extension::hint_evict_full_pages(*it->second.constant);
+            ov::wsh::Extension::hint_evict(*it->second.constant);
             m_pending.erase(it);
         }
     }
@@ -128,7 +128,7 @@ public:
         coalesceSorted(ranges);
     }
 
-    // Evicts, once, the complete pages of every source in the gaps between the ranges the graph still reads.
+    // Evicts, once, every source in the gaps between the ranges the graph still reads; hint_evict skips gaps below a page.
     // `live` must be coalesced.
     void evictUnread(AddressRanges live) {
         const auto liveSize = static_cast<std::ptrdiff_t>(live.size());
@@ -142,7 +142,7 @@ public:
             auto cursor = source.begin;
             const auto evictUpTo = [&](uintptr_t end) {
                 if (end > cursor) {
-                    ov::wsh::Extension::hint_evict_full_pages(*source.view, cursor - source.begin, end - cursor);
+                    source.buffer->hint_evict(cursor - source.begin, end - cursor);
                 }
             };
             const auto first =

@@ -62,7 +62,7 @@ RepackMatMulWeights::RepackedMatMulWeights RepackMatMulWeights::repack(
     // Pass empty privateWeightCache because:
     //  - there might be several FCs in Subgraph. Then each FC should have own private cache
     //  - currently, we repack weights only once on model compilation stage - no need to save them to the private cache
-    const auto& eviction = m_context->getConstantEvictionPlan();
+    const std::shared_ptr<ConstantEvictionPlan>& eviction = m_context->getConstantEvictionPlan();
     bool repacked = false;
     auto repacked_mem = ov::intel_cpu::utils::prepareWeightsMemory(src_mem_desc,
                                                                    dst_mem_desc,

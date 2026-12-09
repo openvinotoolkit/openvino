@@ -57,14 +57,6 @@ public:
     void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override;
     util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override;
 
-    /// \brief Same as hint_evict(), but only for the pages lying completely inside this buffer.
-    void hint_evict_full_pages() noexcept;
-
-    /// \brief Evicts the pages lying completely inside a range of the source buffer this buffer is a view of.
-    /// \param source_offset Offset of the range from the beginning of the source buffer.
-    /// \param size Size of the range in bytes.
-    void hint_evict_full_pages(size_t source_offset, size_t size) noexcept;
-
 protected:
     std::byte* m_aligned_buffer;
     size_t m_byte_size;

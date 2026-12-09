@@ -10,7 +10,6 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/util/memory.hpp"
-#include "openvino/util/mmap_object.hpp"
 
 namespace ov {
 IBufferDescriptor::~IBufferDescriptor() = default;
@@ -57,32 +56,5 @@ void AlignedBuffer::hint_evict(size_t, size_t) noexcept {}
 
 util::PrefetchToken AlignedBuffer::hint_prefetch(size_t, size_t) noexcept {
     return {};
-}
-
-namespace {
-// The offset is relative to the buffer, which forwards it to the memory it is a view of.
-void evict_full_pages(AlignedBuffer& buffer, size_t offset, size_t size) noexcept {
-    const auto page = static_cast<size_t>(util::get_system_page_size());
-    const auto begin = reinterpret_cast<uintptr_t>(buffer.data()) + offset;
-    const auto head = (page - begin % page) % page;
-    if (head < size) {
-        if (const auto length = (size - head) / page * page; length != 0) {
-            buffer.hint_evict(offset + head, length);
-        }
-    }
-}
-}  // namespace
-
-void AlignedBuffer::hint_evict_full_pages() noexcept {
-    if (get_descriptor()) {
-        evict_full_pages(*this, 0, m_byte_size);
-    }
-}
-
-void AlignedBuffer::hint_evict_full_pages(size_t source_offset, size_t size) noexcept {
-    if (const auto descriptor = get_descriptor()) {
-        const auto source = descriptor->get_source_buffer();
-        evict_full_pages(source ? *source : *this, source_offset, size);
-    }
 }
 }  // namespace ov

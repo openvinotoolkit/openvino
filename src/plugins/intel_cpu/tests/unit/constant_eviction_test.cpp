@@ -72,7 +72,10 @@ public:
         return 1;
     }
     void hint_evict(size_t offset, size_t size) noexcept override {
-        evictions.emplace_back(offset, size);
+        // Like the real mappings, ignore ranges smaller than a page.
+        if (size >= page) {
+            evictions.emplace_back(offset, size);
+        }
     }
     ov::util::PrefetchToken hint_prefetch(size_t /*offset*/, size_t /*size*/) noexcept override {
         return {};
@@ -155,7 +158,7 @@ ConstantEvictionPlan::AddressRanges rangesOf(const std::vector<std::shared_ptr<o
     return ranges;
 }
 
-TEST(ConstantEvictionTest, EvictsCompletePagesOutsideTheRangesStillReadOnce) {
+TEST(ConstantEvictionTest, EvictsGapsOutsideTheRangesStillReadOnce) {
     const Weights weights(8 * page);
     const auto first = weights.constant(2 * page, {page + 1});
     const auto second = weights.constant(6 * page - 1, {1});
@@ -165,7 +168,7 @@ TEST(ConstantEvictionTest, EvictsCompletePagesOutsideTheRangesStillReadOnce) {
     plan.evictUnread(rangesOf({first, second}));
     plan.evictUnread({});
 
-    EXPECT_EQ(weights.evictions(), (Evictions{{0, 2 * page}, {4 * page, page}, {6 * page, 2 * page}}));
+    EXPECT_EQ(weights.evictions(), (Evictions{{0, 2 * page}, {3 * page + 1, 3 * page - 2}, {6 * page, 2 * page}}));
 }
 
 TEST(ConstantEvictionTest, KeepsConstantsThatViewTheMappingWithoutADescriptor) {
@@ -416,7 +419,7 @@ TEST(ConstantEvictionTest, GraphEvictsThePageTwoReadConstantsShare) {
 
     createGraph(modelReading({head, tail}, {parameter}, {sum}));
 
-    EXPECT_EQ(weights.evictions(), (Evictions{{page, page}}));
+    EXPECT_EQ(weights.evictions(), (Evictions{{page / 2, 2 * page}}));
 }
 
 TEST(ConstantEvictionTest, GraphKeepsOnlyTheOverlapARuntimeNodeStillReads) {

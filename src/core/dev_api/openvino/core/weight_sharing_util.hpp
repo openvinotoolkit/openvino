@@ -133,24 +133,6 @@ struct OPENVINO_API Extension {
      */
     static void hint_evict(ov::op::v0::Constant& constant) noexcept;
 
-    /** @brief Hint to evict only the pages lying completely inside the constant's buffer.
-     *
-     * @note Unlike hint_evict(), pages shared with neighboring constants stay resident.
-     *
-     * @param constant Constant node to evict buffer for.
-     */
-    static void hint_evict_full_pages(ov::op::v0::Constant& constant) noexcept;
-
-    /** @brief Hint to evict the pages lying completely inside a range of the constant's source buffer.
-     *
-     * @note The range is any part of the buffer the constant is a view of, not only the constant itself.
-     *
-     * @param constant      Constant node which is a view of the source buffer.
-     * @param source_offset Offset of the range from the beginning of the source buffer.
-     * @param size          Size of the range in bytes.
-     */
-    static void hint_evict_full_pages(ov::op::v0::Constant& constant, size_t source_offset, size_t size) noexcept;
-
     /** @brief Hint to start loading the constant's buffer into physical memory in the background.
      *
      * @note Returns immediately, the data is not guaranteed to be resident when the call returns.

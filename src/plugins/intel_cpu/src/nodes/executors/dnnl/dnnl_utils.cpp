@@ -37,7 +37,7 @@ MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
     const auto privateWeightCache = context->getPrivateWeightCache();
     OPENVINO_ASSERT(privateWeightCache, "privateWeightCache is nullptr");
 
-    const auto& eviction = context->getConstantEvictionPlan();
+    const std::shared_ptr<ConstantEvictionPlan>& eviction = context->getConstantEvictionPlan();
     bool repacked = false;
     auto result = prepareWeightsMemory(srcWeightDesc,
                                        dstWeightDesc,
