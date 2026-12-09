@@ -214,28 +214,6 @@ static inline half16 __attribute__((overloadable)) fma(half16 a, half16 b, half1
 #undef OV_NV_H_TERNARY_VEC
 #undef OV_NV_H_TERNARY
 
-// OpenCL select() uses a nonzero condition for scalar arguments; the MSB rule
-// applies only when the arguments are vectors.
-#define OV_NV_H_SELECT(mask_type) \
-static inline half __attribute__((overloadable)) select(half a, half b, mask_type c){return c ? b : a;}
-OV_NV_H_SELECT(char)
-OV_NV_H_SELECT(short)
-OV_NV_H_SELECT(int)
-OV_NV_H_SELECT(long)
-#undef OV_NV_H_SELECT
-
-// For vectors each lane takes b where the MSB of its mask lane is set and a otherwise, with a mask of the operands'
-// element size (shortN or ushortN); the lanes go through the integer select as their bits. detection_output_common.cl
-// selects half4 scores with the short4 that isgreater returns.
-#define OV_NV_H_SELECT_VEC(w, mask_type) \
-static inline half##w __attribute__((overloadable)) select(half##w a, half##w b, mask_type##w c){ \
-    return __builtin_astype(select(__builtin_astype(a, short##w), __builtin_astype(b, short##w), c), half##w);}
-#define OV_NV_H_SELECT_VEC_ALL(w) OV_NV_H_SELECT_VEC(w, short) OV_NV_H_SELECT_VEC(w, ushort)
-OV_NV_H_SELECT_VEC_ALL(2) OV_NV_H_SELECT_VEC_ALL(3) OV_NV_H_SELECT_VEC_ALL(4) OV_NV_H_SELECT_VEC_ALL(8)
-OV_NV_H_SELECT_VEC_ALL(16)
-#undef OV_NV_H_SELECT_VEC_ALL
-#undef OV_NV_H_SELECT_VEC
-
 // --------------------------------------------------------------------------------------------------------------------
 // Integer conversions
 // --------------------------------------------------------------------------------------------------------------------
@@ -393,6 +371,25 @@ OV_NV_H_RELATIONAL(isgreater)
 OV_NV_H_RELATIONAL(islessequal)
 #undef OV_NV_H_RELATIONAL_VEC
 #undef OV_NV_H_RELATIONAL
+
+// select(): a half scalar takes b where its mask is nonzero and a vector lane where the MSB of its mask lane is set,
+// as the OpenCL C specification requires. A vector mask has the operands' element size (shortN or ushortN), so the
+// lanes go through the integer select as their bits. detection_output_common.cl selects half4 scores with the short4
+// that isgreater returns.
+#define OV_NV_H_SELECT(mask_type) \
+static inline half __attribute__((overloadable)) select(half a, half b, mask_type c){return c ? b : a;}
+OV_NV_H_SELECT(char)
+OV_NV_H_SELECT(short)
+OV_NV_H_SELECT(int)
+OV_NV_H_SELECT(long)
+#undef OV_NV_H_SELECT
+#define OV_NV_H_SELECT_VEC(w, mask_type) \
+static inline half##w __attribute__((overloadable)) select(half##w a, half##w b, mask_type##w c){return as_half##w(select(as_short##w(a), as_short##w(b), c));}
+#define OV_NV_H_SELECT_VEC_ALL(w) OV_NV_H_SELECT_VEC(w, short) OV_NV_H_SELECT_VEC(w, ushort)
+OV_NV_H_SELECT_VEC_ALL(2) OV_NV_H_SELECT_VEC_ALL(3) OV_NV_H_SELECT_VEC_ALL(4) OV_NV_H_SELECT_VEC_ALL(8)
+OV_NV_H_SELECT_VEC_ALL(16)
+#undef OV_NV_H_SELECT_VEC_ALL
+#undef OV_NV_H_SELECT_VEC
 
 // Scalar relational built-ins return int, as the OpenCL C specification requires.
 static inline int __attribute__((overloadable)) isinf(half x) {
