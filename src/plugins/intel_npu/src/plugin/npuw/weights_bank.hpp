@@ -79,31 +79,37 @@ private:
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<ov::AnyMap> params;
+        std::optional<int64_t> owner_uid;
         std::optional<int64_t> copy_from_uid;
-        bool write_combined = false;
         bool is_evaluated() const;
     };
-    using BufferOwners = std::unordered_map<const void*, std::vector<int64_t>>;
     // Bank for specified device and their allocated memory
     struct DeviceBank {
         std::unordered_map<int64_t, StoredTensor> storage;
         std::unordered_multimap<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
         std::vector<LazyTensor> duplicates;
-        BufferOwners aliases;
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
 
     using Pending = std::vector<std::pair<int64_t, LazyTensor>>;
     using Views = std::map<int64_t, int64_t>;
 
-    static Views find_earlier_owners(const DeviceBank& device_bank,
-                                     const Pending& candidates,
-                                     const std::string& device);
-    static BufferOwners split_owners_and_views(const DeviceBank& device_bank, const Pending& candidates, Views& views);
+    int64_t register_tensor(DeviceBank& device_bank,
+                            const LazyTensor& tensor,
+                            const std::string& device,
+                            const ov::AnyMap& params);
+    int64_t register_view(DeviceBank& device_bank,
+                          const LazyTensor& tensor,
+                          int64_t owner_uid,
+                          const std::string& device,
+                          const ov::AnyMap& params);
     void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
 
-    void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process);
-    void evaluate_and_allocate_on_device(DeviceBank& device_bank, Pending to_process, const std::string& device);
+    void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process, bool defer_detach);
+    void evaluate_and_allocate_on_device(DeviceBank& device_bank,
+                                         Pending to_process,
+                                         const std::string& device,
+                                         bool defer_detach);
 
     void serialize(ov::npuw::orc::Stream& stream);
     void deserialize(ov::npuw::orc::Stream& stream);

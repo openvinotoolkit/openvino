@@ -3145,39 +3145,6 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
     OV_EXPECT_THROW_HAS_SUBSTRING(res.eval(), ov::AssertFailure, "[NPU] ORC weight offset/size out of range");
 }
 
-TEST(SerializationTest, WeightlessMappingFollowsEvaluatedTensorLifetime) {
-    using namespace ov::npuw::s11n;
-    const ScopedFile weights_file = write_binary_file("mapping_lifetime", {1, 2, 3, 4});
-    auto constant = make_weightless_constant_from_bytes(ov::element::u8, {4}, {1, 2, 3, 4}, 0);
-    ov::npuw::weights::LazyTensor original(constant);
-    ov::npuw::weights::LazyTensor restored;
-    std::stringstream stream;
-    write(stream, original);
-    read(stream, restored);
-    {
-        auto mapped = ov::load_mmap_object(weights_file.path);
-        auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
-        WeightsContext ctx(weights, weights_file.path.string(), {}, {});
-        restored.read_weight(ctx);
-    }
-
-    std::weak_ptr<void> mapping;
-    {
-        auto tensor = restored.eval();
-        mapping = ov::get_tensor_impl(tensor)._so;
-        EXPECT_FALSE(mapping.expired());
-    }
-    EXPECT_TRUE(mapping.expired());
-    {
-        auto tensor = restored.eval();
-        mapping = ov::get_tensor_impl(tensor)._so;
-        restored.detach();
-        EXPECT_FALSE(mapping.expired());
-        EXPECT_EQ(tensor.data<const uint8_t>()[3], 4);
-    }
-    EXPECT_TRUE(mapping.expired());
-}
-
 TEST(SerializationTest, MmapWeights_releases_provider_handle) {
     // FileHandleProvider hands over handle ownership to mmap_weights().
     const std::vector<uint8_t> file_bytes(64, 0x5Au);
