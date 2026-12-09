@@ -1865,6 +1865,9 @@ KERNEL(sdpa_opt)(
             if (sgid == 0 && sglid < TARGET_SEQ_LEN_BLOCK_SIZE) {
                 slm_max_val_prev[sglid] = SOFTMAX_ACCUMULATOR_VAL_MIN;
                 slm_exp_sum_prev[sglid] = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+            #if IS_FLASHATTEN_V2
+                slm_update_factor[sglid] = SOFTMAX_ACCUMULATOR_VAL_ONE;
+            #endif
             }
         #else
             #error sdpa_opt.cl: unsupported TARGET_SEQ_LEN_BLOCK_SIZE
@@ -2926,7 +2929,7 @@ KERNEL(sdpa_opt)(
 #endif
 
                         const SOFTMAX_ACCUMULATOR_TYPE value_val_f = TO_SOFTMAX_ACCUMULATOR_TYPE(value_val);
-                        for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
+                        unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
                             acc_output_res[seq_idx] = mad(sub_group_broadcast(qk_val[seq_idx], seq_len_idx), value_val_f, acc_output_res[seq_idx]);
                         }
 
@@ -2938,10 +2941,10 @@ KERNEL(sdpa_opt)(
             }
 
             // Rescale and merge this partition's local FP32 sum into output_acc once per partition.
-            // On IS_FLASHATTEN_V2, keep the explicit start_partition_idx > 0 guard because slm_update_factor
-            // can be 1 for an all-masked first block. On !IS_FLASHATTEN_V2, scale_prev_lane and scale_cur_lane
-            // are both 1 on the first partition.
-            for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+            // Use compile-time unroll_for over TARGET_SEQ_LEN_BLOCK_SIZE so output_acc, acc_output_res,
+            // and sub_group_broadcast(scale_*_lane, seq_idx) never use dynamic vector/lane indices
+            // (preventing Xe-LP / IGC 24.05 miscompilation and reducing register spills).
+            unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
 #if IS_FLASHATTEN_V2
                 if (start_partition_idx > 0) {
                     output_acc[seq_idx] = output_acc[seq_idx] * slm_update_factor[seq_idx] + acc_output_res[seq_idx];
@@ -2967,7 +2970,7 @@ KERNEL(sdpa_opt)(
         // to every subgroup before they are read below.
         barrier(CLK_LOCAL_MEM_FENCE);
         SOFTMAX_ACCUMULATOR_TYPE sink_val = TO_SOFTMAX_ACCUMULATOR_TYPE(sink_ptr[b1_idx]);
-        for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+        unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
             SOFTMAX_ACCUMULATOR_TYPE max_prev = slm_max_val_prev[seq_idx];
             SOFTMAX_ACCUMULATOR_TYPE max_new = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_prev, sink_val);
             SOFTMAX_ACCUMULATOR_TYPE correction = native_exp(max_prev - max_new);
@@ -3028,21 +3031,25 @@ KERNEL(sdpa_opt)(
         #ifdef V_HEAD_SIZE_LEFTOVER
         if (TARGET_SEQ_LEN_BLOCK_SIZE > seq_idx_end) {
             if (sgid < SUBGROUPS_PER_WG - 1) {
-                for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+                unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
+                    if (seq_idx < seq_idx_end) {
 #if IS_FLASHATTEN_V2
-                    output_acc[seq_idx] /= slm_exp_sum_prev[seq_idx];
+                        output_acc[seq_idx] /= slm_exp_sum_prev[seq_idx];
 #endif
-                    // Use scalar writes since block writes require alignment, but we process leftovers here
-                    output[output_offset + sglid] = TO_OUTPUT_TYPE(output_acc[seq_idx]);
-                    output_offset += output_pitch;
+                        // Use scalar writes since block writes require alignment, but we process leftovers here
+                        output[output_offset + sglid] = TO_OUTPUT_TYPE(output_acc[seq_idx]);
+                        output_offset += output_pitch;
+                    }
                 }
             } else if (head_size_idx < V_HEAD_SIZE) {
-                for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+                unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
+                    if (seq_idx < seq_idx_end) {
 #if IS_FLASHATTEN_V2
-                    output_acc[seq_idx] /= slm_exp_sum_prev[seq_idx];
+                        output_acc[seq_idx] /= slm_exp_sum_prev[seq_idx];
 #endif
-                    output[output_offset + sglid] = TO_OUTPUT_TYPE(output_acc[seq_idx]);
-                    output_offset += output_pitch;
+                        output[output_offset + sglid] = TO_OUTPUT_TYPE(output_acc[seq_idx]);
+                        output_offset += output_pitch;
+                    }
                 }
             }
         } else {
@@ -3067,12 +3074,14 @@ KERNEL(sdpa_opt)(
         }
         #else // !defined(V_HEAD_SIZE_LEFTOVER)
         if (TARGET_SEQ_LEN_BLOCK_SIZE > seq_idx_end) {
-            for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+            unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
+                if (seq_idx < seq_idx_end) {
 #if IS_FLASHATTEN_V2
-                output_acc[seq_idx] /= slm_exp_sum_prev[seq_idx];
+                    output_acc[seq_idx] /= slm_exp_sum_prev[seq_idx];
 #endif
-                OUTPUT_BLOCK_WRITE(output, output_offset, TO_OUTPUT_TYPE(output_acc[seq_idx]));
-                output_offset += output_pitch;
+                    OUTPUT_BLOCK_WRITE(output, output_offset, TO_OUTPUT_TYPE(output_acc[seq_idx]));
+                    output_offset += output_pitch;
+                }
             }
         } else {
                 unroll_for (uint seq_idx = 0; seq_idx < TARGET_SEQ_LEN_BLOCK_SIZE; seq_idx++) {
