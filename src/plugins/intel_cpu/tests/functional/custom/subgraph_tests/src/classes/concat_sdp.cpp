@@ -257,9 +257,13 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
             }
             return tensor;
         };
-        // Alternating query values cancel against the constant control key and expose the fallback logit.
-        inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t i) {
-                           return ov::float16(i % 2 == 0 ? 0.01F : -0.01F);
+        // The first query cancels against the control key; the second separates the FP32 scores
+        // from the values an FP16 fallback can represent.
+        inputs.insert({params[0], fill_fp16(params[0], q_shape, [idx](size_t i) {
+                           if (idx == 0) {
+                               return ov::float16(i % 2 == 0 ? 0.01F : -0.01F);
+                           }
+                           return ov::float16(-1100.0F);
                        })});
         inputs.insert({params[1], fill_fp16(params[1], kv_shape, [idx](size_t i) {
                            if (idx == 0) {
@@ -382,13 +386,10 @@ TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
     };
     expect_finite(actual);
     ASSERT_EQ(actual.size(), 2u);
-    // The alternating query cancels against the constant control key, giving a logit of 0.
-    // For the second key, each adjacent pair contributes query * 32; over 32 pairs and
-    // with attention scale 1/sqrt(64), its scaled logit is about 1.28027.
-    // The fallback score must remain finite and observable instead of overflowing in FP16.
-    const float query_value = static_cast<float>(ov::float16(0.01F));
-    const float second_logit = query_value * 1024.0F / 8.0F;
-    const float second_weight = std::exp(second_logit) / (1.0F + std::exp(second_logit));
+    // The first query cancels against the constant -1 control key, giving a scaled logit of 0.
+    // On the second inference, query=-1100 gives the control key a scaled logit of 8800 and
+    // the second key a scaled logit of 527859200 (head size 64, attention scale 1/8).
+    // FP32 selects the second value row; an FP16 fallback turns both scores into +inf and averages.
     for (size_t iter = 0; iter < actual.size(); ++iter) {
         ASSERT_EQ(actual[iter].size(), 1u);
         const auto& output = actual[iter].front();
@@ -396,7 +397,7 @@ TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
         for (size_t i = 0; i < output.get_size(); ++i) {
             const bool even_feature = i % 64 % 2 == 0;
             const float expected = iter == 0 ? (even_feature ? 0.0F : 1.0F)
-                                             : (even_feature ? 3.0F * second_weight : 1.0F + 4.0F * second_weight);
+                                             : (even_feature ? 3.0F : 5.0F);
             EXPECT_NEAR(static_cast<float>(values[i]), expected, 0.02F)
                 << "iteration " << iter << ", feature " << i;
         }
