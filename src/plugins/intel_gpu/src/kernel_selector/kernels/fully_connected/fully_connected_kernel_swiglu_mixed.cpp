@@ -5,6 +5,7 @@
 #include "fully_connected_kernel_swiglu_mixed.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 
 #include "common_types.h"
@@ -13,6 +14,25 @@
 #include "swiglu/swiglu_kernel_base.h"
 
 namespace kernel_selector {
+
+namespace {
+bool needs_wide_index(const Tensor::TensorBase& tensor, std::initializer_list<Tensor::Dim> dimensions) {
+    const size_t max_index = std::numeric_limits<uint32_t>::max();
+    auto index = tensor.GetFirstElementOffset();
+    if (index > max_index) {
+        return true;
+    }
+    for (const auto& dim : dimensions) {
+        if (dim.v > 0 && dim.pitch > 0) {
+            if (dim.v - 1 > (max_index - index) / dim.pitch) {
+                return true;
+            }
+            index += (dim.v - 1) * dim.pitch;
+        }
+    }
+    return false;
+}
+}  // namespace
 
 ParamsKey FullyConnected_swiglu_mixed::GetSupportedKey() const {
     ParamsKey key;
@@ -78,6 +98,11 @@ JitConstants FullyConnected_swiglu_mixed::GetJitConstants(const fully_connected_
     const auto glu = params.fused_ops[0].GetOpParams<swiglu_fuse_params>();
     jit.AddConstant(MakeJitConstant("SWIGLU_LENGTH", glu->glu_stride));
     jit.AddConstant(MakeJitConstant("SWIGLU_GATE_IDX", glu->gate_idx));
+    // These are the kernel parameters after any weights-layout transformation.
+    jit.AddConstant(MakeJitConstant("SWIGLU_WIDE_INDEX",
+                                    needs_wide_index(params.inputs[0], {params.inputs[0].Y()}) ||
+                                        needs_wide_index(params.outputs[0], {params.outputs[0].Y()}) ||
+                                        needs_wide_index(params.weights, {params.weights.IFM(), params.weights.OFM()})));
     return jit;
 }
 

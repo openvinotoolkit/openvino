@@ -19,6 +19,7 @@
 #include "fully_connected/fully_connected_kernel_swiglu_mixed.h"
 #include "fusion_test_common.hpp"
 #include "intel_gpu/op/fully_connected.hpp"
+#include "kernel_base.h"
 #include "openvino/opsets/opset13.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/core.hpp"
@@ -1820,6 +1821,143 @@ TEST(smoke_fully_connected_mixed_swiglu, selector_respects_graph_shape_boundarie
         params.fused_ops.push_back(op);
         EXPECT_EQ(kernel.Validate(params), expected);
     }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, final_layout_selects_index_width) {
+    if (sizeof(size_t) <= sizeof(uint32_t)) {
+        GTEST_SKIP() << "Synthetic layouts require 64-bit host sizes";
+    }
+    struct TestKernel : kernel_selector::FullyConnected_swiglu_mixed {
+        using FullyConnected_swiglu_mixed::GetJitConstants;
+        using FullyConnected_swiglu_mixed::SetDefault;
+    } kernel;
+    namespace ks = kernel_selector;
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 16;
+    constexpr size_t max_index = std::numeric_limits<uint32_t>::max();
+    ks::fully_connected_params base;
+    base.engineInfo.supportedSimdSizes = {32};
+    base.engineInfo.maxWorkGroupSize = 32;
+    base.inputs[0] = ks::DataTensor(std::vector<size_t>{1, width, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    base.outputs[0] = ks::DataTensor(std::vector<size_t>{1, outputs, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    base.weights = ks::WeightsTensor(std::vector<size_t>{1, 1, width, 2 * outputs}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    ks::fused_operation_desc op{};
+    op.op_params = std::make_shared<ks::swiglu_fuse_params>(2, outputs, 0, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0F, 0.0F);
+    base.fused_ops.push_back(op);
+
+    const auto wide_index = [&](const ks::fully_connected_params& params) {
+        const auto definitions = kernel.GetJitConstants(params, kernel.SetDefault(params)).GetDefinitions();
+        const auto it = std::find_if(definitions.begin(), definitions.end(), [](const auto& entry) {
+            return entry.first == "SWIGLU_WIDE_INDEX";
+        });
+        EXPECT_NE(it, definitions.end());
+        return it != definitions.end() && it->second == "1";
+    };
+
+    EXPECT_FALSE(wide_index(base));
+    for (const bool overflow : {false, true}) {
+        const auto delta = static_cast<size_t>(overflow);
+        auto params = base;
+        params.inputs[0] = ks::DataTensor(base.inputs[0].GetDims(), ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (width - 1) + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "input offset";
+        params = base;
+        params.outputs[0] = ks::DataTensor(base.outputs[0].GetDims(), ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (outputs - 1) + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "output offset";
+        params = base;
+        params.weights =
+            ks::WeightsTensor(base.weights.GetDims(), ks::WeightsType::F16, ks::WeightsLayout::oiyx, max_index - (2 * outputs * width - 1) + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "weight offset";
+    }
+
+    for (const bool overflow : {false, true}) {
+        const auto delta = static_cast<size_t>(overflow);
+        auto params = base;
+        auto input_dims = base.inputs[0].GetDims();
+        input_dims[1].pitch = 17;
+        input_dims[2].pitch = input_dims[3].pitch = width * input_dims[1].pitch;
+        params.inputs[0] = ks::DataTensor(input_dims, ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (width - 1) * input_dims[1].pitch + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "input offset and pitch";
+
+        params = base;
+        auto output_dims = base.outputs[0].GetDims();
+        output_dims[1].pitch = 19;
+        output_dims[2].pitch = output_dims[3].pitch = outputs * output_dims[1].pitch;
+        params.outputs[0] = ks::DataTensor(output_dims, ks::Datatype::F32, ks::DataLayout::bfyx, max_index - (outputs - 1) * output_dims[1].pitch + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "output offset and pitch";
+
+        params = base;
+        auto weight_dims = base.weights.GetDims();
+        weight_dims[2].pitch = 3;
+        weight_dims[3].pitch = width * weight_dims[2].pitch;
+        const auto last_weight = (width - 1) * weight_dims[2].pitch + (2 * outputs - 1) * weight_dims[3].pitch;
+        params.weights = ks::WeightsTensor(weight_dims, ks::WeightsType::F16, ks::WeightsLayout::oiyx, max_index - last_weight + delta);
+        EXPECT_EQ(wide_index(params), overflow) << "weight offset and combined pitches";
+    }
+
+    auto params = base;
+    auto dims = base.weights.GetDims();
+    dims[3].pitch = max_index / (2 * outputs - 1);
+    params.weights = ks::WeightsTensor(dims, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    EXPECT_TRUE(wide_index(params)) << "combined weight pitch terms";
+    params = base;
+    dims = base.inputs[0].GetDims();
+    dims[1].pitch = size_t{1} << 26;
+    dims[1].pad.before = 1;
+    dims[2].pitch = dims[3].pitch = dims[1].pitch * (width + 1);
+    params.inputs[0] = ks::DataTensor(dims, ks::Datatype::F32, ks::DataLayout::bfyx);
+    EXPECT_TRUE(wide_index(params)) << "input padding and pitch";
+
+    params = base;
+    const auto alternate = base.weights.TransformIgnorePadding(ks::WeightsLayout::ioyx, ks::WeightsType::F16);
+    params.weights = ks::WeightsTensor(alternate.GetDims(), ks::WeightsType::F16, ks::WeightsLayout::ioyx, max_index);
+    ASSERT_TRUE(wide_index(params));
+    const auto kernels = kernel.GetKernelsData(params);
+    ASSERT_EQ(kernels.size(), 1);
+    ASSERT_TRUE(kernels[0].weightsReorderParams.is_initialized);
+    const auto& final_params = static_cast<const ks::fully_connected_params&>(*kernels[0].params);
+    EXPECT_EQ(final_params.weights.GetLayout(), ks::WeightsLayout::oiyx);
+    EXPECT_FALSE(wide_index(final_params));
+    ASSERT_EQ(kernels[0].kernels.size(), 1);
+    ASSERT_TRUE(kernels[0].kernels[0].code.kernelString);
+    EXPECT_NE(kernels[0].kernels[0].code.kernelString->jit.find("#define SWIGLU_WIDE_INDEX 0"), std::string::npos);
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, wide_index_kernel_compiles) {
+    auto& engine = get_test_engine();
+    if (sizeof(size_t) <= sizeof(uint32_t) || !ov::intel_gpu::experimental_mixed_swiglu_supported(engine.get_device_info())) {
+        GTEST_SKIP() << "Requires 64-bit host sizes and mixed SwiGLU device features";
+    }
+
+    namespace ks = kernel_selector;
+    constexpr size_t width = 64;
+    constexpr size_t outputs = 16;
+    ks::fully_connected_params params;
+    params.engineInfo.supportedSimdSizes = {32};
+    params.engineInfo.maxWorkGroupSize = 32;
+    const ks::DataTensor input(std::vector<size_t>{1, width, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    params.inputs[0] = ks::DataTensor(input.GetDims(), ks::Datatype::F32, ks::DataLayout::bfyx, std::numeric_limits<uint32_t>::max() - (width - 2));
+    params.outputs[0] = ks::DataTensor(std::vector<size_t>{1, outputs, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+    params.weights = ks::WeightsTensor(std::vector<size_t>{1, 1, width, 2 * outputs}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+    ks::fused_operation_desc op{};
+    op.op_params = std::make_shared<ks::swiglu_fuse_params>(2, outputs, 0, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0F, 0.0F);
+    params.fused_ops.push_back(op);
+
+    ks::FullyConnected_swiglu_mixed kernel;
+    const auto kernels = kernel.GetKernelsData(params);
+    ASSERT_EQ(kernels.size(), 1);
+    ASSERT_EQ(kernels[0].kernels.size(), 1);
+    const auto source = kernels[0].kernels[0].code.kernelString;
+    ASSERT_TRUE(source);
+    ASSERT_NE(source->jit.find("#define SWIGLU_WIDE_INDEX 1"), std::string::npos);
+
+    const auto config = get_test_default_config(engine);
+    auto prog = std::make_shared<program>(engine, config);
+    kernel_impl_params dummy_params;
+    dummy_params.prog = prog.get();
+    kernels_cache cache(engine, config, 0, program::make_task_executor(config), ks::KernelBase::get_db().get_batch_headers());
+    cache.add_kernels_source(dummy_params, {source}, false);
+    ASSERT_NO_THROW(cache.build_all());
+    EXPECT_EQ(cache.get_kernels(dummy_params).size(), 1);
 }
 
 TEST(smoke_fully_connected_mixed_swiglu, registered_pipeline_selection_and_fallbacks) {

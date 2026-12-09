@@ -274,26 +274,39 @@ void prepare_primitive_fusing::fuse_swiglu(program &p) {
             if (output_shape.is_static() && output_shape.size() == 3) {
                 output_shape.push_back(1);
             }
-            if (compatible_forcing && !dep_node.is_output() && dep_node.get_users().size() == 1 && dep_node.get_fused_primitives().empty() &&
-                !fc->bias.is_valid() && !fc->compressed_weights && fc->weights_transposed && fc->input_size == 3 && input_layout.data_type == data_types::f32 &&
-                weight_layout.data_type == data_types::f16 && output_layout.data_type == data_types::f32 && input_layout.format == format::bfyx &&
-                output_layout.format == format::bfyx && input_shape.is_static() && input_shape.size() == 4 && input_shape[0] == 1 && input_shape[1] == 1 &&
-                input_shape[3] == 1 && weight_shape.is_static() && weight_shape.size() == 4 && weight_shape[1] == input_shape[2] && weight_shape[2] == 1 &&
-                weight_shape[3] == 1 && output_shape.is_static() && output_shape.size() == 4 && output_shape[0] == 1 && output_shape[1] == 1 &&
-                output_shape[3] == 1 &&
-                ov::intel_gpu::experimental_mixed_swiglu_shape_supported(static_cast<size_t>(input_shape[2].get_length()),
-                                                                         static_cast<size_t>(output_shape[2].get_length())) &&
-                input_layout.get_linear_size() <= std::numeric_limits<uint32_t>::max() &&
-                weight_layout.get_linear_size() <= std::numeric_limits<uint32_t>::max() &&
-                output_layout.get_linear_size() <= std::numeric_limits<uint32_t>::max() && weight_shape[0].get_length() == 2 * output_shape[2].get_length() &&
-                ov::intel_gpu::experimental_mixed_swiglu_attributes_supported(static_cast<size_t>(output_shape[2].get_length()),
-                                                                              swiglu_prim->glu_stride,
-                                                                              swiglu_prim->gate_idx,
-                                                                              swiglu_prim->swish_beta,
-                                                                              swiglu_prim->up_add_val,
-                                                                              swiglu_prim->scale_factor,
-                                                                              swiglu_prim->clamp_min,
-                                                                              swiglu_prim->clamp_max)) {
+            const auto can_fuse_mixed = [&] {
+                if (!compatible_forcing || dep_node.is_output() || dep_node.get_users().size() != 1 || !dep_node.get_fused_primitives().empty() ||
+                    fc->bias.is_valid() || fc->compressed_weights || !fc->weights_transposed || fc->input_size != 3) {
+                    return false;
+                }
+                if (input_layout.data_type != data_types::f32 || weight_layout.data_type != data_types::f16 || output_layout.data_type != data_types::f32 ||
+                    input_layout.format != format::bfyx || output_layout.format != format::bfyx) {
+                    return false;
+                }
+                if (!input_shape.is_static() || input_shape.size() != 4 || input_shape[0] != 1 || input_shape[1] != 1 || input_shape[3] != 1 ||
+                    !weight_shape.is_static() || weight_shape.size() != 4 || weight_shape[1] != input_shape[2] || weight_shape[2] != 1 ||
+                    weight_shape[3] != 1 || !output_shape.is_static() || output_shape.size() != 4 || output_shape[0] != 1 || output_shape[1] != 1 ||
+                    output_shape[3] != 1) {
+                    return false;
+                }
+                const auto outputs = static_cast<size_t>(output_shape[2].get_length());
+                if (!ov::intel_gpu::experimental_mixed_swiglu_shape_supported(static_cast<size_t>(input_shape[2].get_length()), outputs) ||
+                    input_layout.get_linear_size() > std::numeric_limits<uint32_t>::max() ||
+                    weight_layout.get_linear_size() > std::numeric_limits<uint32_t>::max() ||
+                    output_layout.get_linear_size() > std::numeric_limits<uint32_t>::max() ||
+                    weight_shape[0].get_length() != 2 * output_shape[2].get_length()) {
+                    return false;
+                }
+                return ov::intel_gpu::experimental_mixed_swiglu_attributes_supported(outputs,
+                                                                                     swiglu_prim->glu_stride,
+                                                                                     swiglu_prim->gate_idx,
+                                                                                     swiglu_prim->swish_beta,
+                                                                                     swiglu_prim->up_add_val,
+                                                                                     swiglu_prim->scale_factor,
+                                                                                     swiglu_prim->clamp_min,
+                                                                                     swiglu_prim->clamp_max);
+            };
+            if (can_fuse_mixed()) {
                 p.fuse_nodes(dep_node, *node, &fusing_history);
                 continue;
             }

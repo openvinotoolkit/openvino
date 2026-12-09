@@ -16,7 +16,7 @@ namespace ov::intel_gpu {
 inline constexpr const char* experimental_mixed_swiglu_marker = "experimental_gpu_mixed_swiglu";
 
 inline bool experimental_mixed_swiglu_shape_supported(size_t reduction_width, size_t outputs) {
-    // The kernel uses 32-bit element indices for both halves of the weights.
+    // Keep the logical weight span within 32 bits; padded physical indices may still need a wider type.
     const auto max_index = std::numeric_limits<uint32_t>::max();
     if (reduction_width == 0 || outputs == 0 || outputs > max_index / 2 || reduction_width > max_index / 2 / outputs) {
         return false;
