@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-21-54-06-763-48396556748",
+  "timestamp": "2026-12-09T21:54:06Z",
+  "run_id": "48396556748",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48396556748",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40946",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40946",
+  "author": "ababushk",
+  "category": "Network",
+  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "OpenVINO Python API Tests (3.13)",
+      "conclusion": "failure",
+      "symptom": "Upload Test Results step failed with ECONNREFUSED from the GitHub artifact service after both pytest runs passed (7496 passed, then 7501 passed); runner aks-win-8-cores-16gb-test"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the Python API tests job failed (downstream aggregation, no independent fault)"
+    }
+  ],
+  "key_errors": [
+    "2026-12-09T21:00:55.6064506Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "2026-12-09T20:59:52.9063756Z =============== 7496 passed, 89 skipped, 5 deselected in 36.73s ===============",
+    "2026-12-09T21:00:52.6935866Z ====================== 7501 passed, 89 skipped in 33.85s ======================",
+    "2026-12-09T21:43:27.6763680Z ##[error]Process completed with exit code 1. (ci/gha_overall_status_windows)",
+    "2026-12-09T20:59:19.7157369Z Windows fatal exception: code 0xc0000139"
+  ],
+  "root_cause": "The Upload Test Results step (ababushk/upload-artifact) could not reach the GitHub artifact service. CreateArtifact was refused at the TCP level (ECONNREFUSED) from the aks-win-8-cores-16gb-test runner. Both pytest runs had already finished green, so the test results were sound and only the upload failed. None of the 13 changed files in PR 40946 (all under .github/actions/cache) are on this upload path. The overall-status job failed only because it aggregates this job. The same signature occurred earlier (run 36576906053, 2026-09-29) and earlier the same day (run 48396551002, 2026-12-09, ARM64 runner). Attempt 2 of this run concluded success, which points to a transient runner-to-service connectivity problem rather than a code defect.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change is needed for PR 40946. The failure is transient, and attempt 2 of run 48396556748 concluded success.",
+    "If it recurs on the aks-win-8-cores-16gb-test pool, check runner egress to the GitHub Actions results and artifact endpoints, and check the artifact service status.",
+    "Consider retrying the artifact upload with backoff so a transient ECONNREFUSED does not fail the whole job.",
+    "Separate follow-up, not causal here: the job logs 310 'Windows fatal exception: code 0xc0000139' faulthandler dumps during pytest although pytest reported 0 failures, and a numpy source-build error appeared in the pip output of the numpy>=2.0.0 step, which still concluded success."
+  ],
+  "prevention_strategies": "Keep test pass/fail independent of artifact upload: retry transient artifact-service connection errors, and track ECONNREFUSED on self-hosted Windows runners as an infrastructure signal.",
+  "historical_context": "Pattern b6957c2b9e09de1c now has count 3: run 36576906053 (PR 38466, 2026-09-29), run 48396551002 (PR 40630, 2026-12-09, ARM64 runner) and this run. Related signatures in the same failure class are 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED) and 1808e665f1f70825 (ListArtifacts ECONNREFUSED). The generic text 'Unable to make request' is already in .github/scripts/workflow_rerun/errors_to_look_for.json (ticket 135715), so no new rerun pattern is proposed."
+}
