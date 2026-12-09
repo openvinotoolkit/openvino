@@ -371,6 +371,7 @@ protected:
         const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
         jit.make("RESCALE_DOWN_INPUT_ENABLE", 1);
         jit.make("RESCALE_ROUTING", m_rescale_routing ? 1 : 0);
+        jit.make("RESCALE_SCALE", config.rescale_scale);
         jit.make("INTERMEDIA_SIZE", config.inter_size);
         add_gate_activation_jit(jit, config.activation_type);
         return jit;

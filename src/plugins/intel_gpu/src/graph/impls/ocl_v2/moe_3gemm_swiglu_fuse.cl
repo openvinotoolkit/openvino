@@ -21,7 +21,7 @@ KERNEL(rescale_down_input)(
     }
     gate_max = work_group_reduce_max(gate_max);
     up_max = work_group_reduce_max(up_max);
-    const float factor = clamp((gate_max / 32.0f) * (up_max / 32.0f), 1.0f, 65504.0f);
+    const float factor = clamp(gate_max * up_max * RESCALE_SCALE, 1.0f, 65504.0f);
     for (size_t i = get_local_id(0); i < INTERMEDIA_SIZE; i += get_local_size(0)) {
         output[base + i] = convert_half_rte(MOE_GATE_ACT(gate[base + i]) * (up[base + i] / factor));
     }

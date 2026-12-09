@@ -96,14 +96,16 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
         {unsqueeze_m, up_w_m, topk_indices_m, pattern::any_input(), up_scale_m, up_zp_m});
     auto bgm_up_m = bgm_up_4_m | bgm_up_6_m;
 
-    const auto row_amax = [](const ov::Output<ov::Node>& input) {
+    auto gate_amax_scale_m = pattern::wrap_type<v0::Constant>(pattern::rank_equals(0));
+    auto up_amax_scale_m = pattern::wrap_type<v0::Constant>(pattern::rank_equals(0));
+    const auto row_amax = [](const ov::Output<ov::Node>& input, const std::shared_ptr<ov::Node>& scale) {
         auto abs = pattern::wrap_type<v0::Abs>({input});
         auto axes = pattern::wrap_type<v0::Constant>(pattern::value_matches("-1"));
         auto maximum = pattern::wrap_type<v1::ReduceMax>({abs, axes}, {{"keep_dims", true}});
-        auto scale = pattern::wrap_type<v0::Constant>(pattern::value_matches("0.03125"));
         return pattern::wrap_type<v1::Multiply>({maximum, scale});
     };
-    auto bound_m = pattern::wrap_type<v1::Multiply>({row_amax(bgm_gate_m), row_amax(bgm_up_m)});
+    auto bound_m = pattern::wrap_type<v1::Multiply>(
+        {row_amax(bgm_gate_m, gate_amax_scale_m), row_amax(bgm_up_m, up_amax_scale_m)});
     auto factor_m = pattern::wrap_type_strict_index<v0::Clamp>({bound_m}, {{"min", 1.0}, {"max", 65504.0}});
     auto rescaled_up_m = pattern::optional<v1::Divide>({bgm_up_m, factor_m});
     auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, rescaled_up_m});
@@ -186,6 +188,15 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
         if (rescale_down_input != static_cast<bool>(pm.count(compensated_routing_m)) ||
             (rescale_down_input && !is_compressed))
             return false;
+        float rescale_scale = 0.0f;
+        if (rescale_down_input) {
+            const auto scale = [&](const std::shared_ptr<ov::Node>& node) {
+                return ov::as_type_ptr<v0::Constant>(pm.at(node).get_node_shared_ptr())->cast_vector<float>()[0];
+            };
+            rescale_scale = scale(gate_amax_scale_m) * scale(up_amax_scale_m);
+            if (!(rescale_scale > 0.0f && rescale_scale <= std::numeric_limits<float>::max()))
+                return false;
+        }
 
         if (is_compressed) {
             const auto is_zp_supported = [](const ov::Output<ov::Node>& zp, const ov::Output<ov::Node>& weights) {
@@ -277,6 +288,7 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
                 ov::element::f16,
             };
             compressed_config.rescale_down_input = rescale_down_input;
+            compressed_config.rescale_scale = rescale_down_input ? rescale_scale : compressed_config.rescale_scale;
 
             auto moe_compressed = std::make_shared<MOECompressed>(moe_inputs, compressed_config);
 

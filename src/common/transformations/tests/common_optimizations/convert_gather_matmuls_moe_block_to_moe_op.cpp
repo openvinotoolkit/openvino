@@ -330,7 +330,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     float routing_scale = 1.0f,
     bool rescale_down_input = false,
     bool compensate_routing = true,
-    bool paired_factor = true) {
+    bool paired_factor = true,
+    float amax_scale = 0.03125f) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -395,11 +396,12 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     Output<Node> up_output = bgm_up;
     Output<Node> factor;
     if (rescale_down_input) {
-        const auto amax = [](const Output<Node>& value) {
+        const auto amax = [&](const Output<Node>& value) {
             const auto abs = std::make_shared<op::v0::Abs>(value);
             const auto max =
                 std::make_shared<op::v1::ReduceMax>(abs, op::v0::Constant::create(element::i64, Shape{1}, {-1}), true);
-            return std::make_shared<op::v1::Multiply>(max, op::v0::Constant::create(element::f32, Shape{}, {0.03125f}));
+            return std::make_shared<op::v1::Multiply>(max,
+                                                      op::v0::Constant::create(element::f32, Shape{}, {amax_scale}));
         };
         factor = std::make_shared<op::v0::Clamp>(std::make_shared<op::v1::Multiply>(amax(bgm_gate), amax(bgm_up)),
                                                  1.0,
@@ -450,7 +452,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     const std::optional<MoeCompression>& compression = std::nullopt,
     const std::optional<MoeCompression>& down_compression = std::nullopt,
     float routing_scale = 1.0f,
-    bool rescale_down_input = false) {
+    bool rescale_down_input = false,
+    float rescale_scale = 1.0f / 1024.0f) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -517,6 +520,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
             element::f16,
         };
         config.rescale_down_input = rescale_down_input;
+        config.rescale_scale = rescale_scale;
         auto moe = std::make_shared<MOECompressed>(moe_inputs, config);
         output = std::make_shared<op::v0::Convert>(moe, input->get_element_type());
     } else {
@@ -985,6 +989,32 @@ TEST_F(TransformationTestsF, MoeOpFusion_CompressedExpertsWithDynamicRescale) {
     model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression, 1.0f, true);
     manager.register_pass<ov::pass::MoeOpFusion>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression, compression, 1.0f, true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, MoeOpFusion_CompressedExpertsWithCustomDynamicRescale) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    const MoeCompression compression{ov::element::i8, ov::test::utils::DecompressionType::empty};
+    model = build_3gemm_bgm_model(AT::SWIGLU,
+                                  true,
+                                  false,
+                                  compression,
+                                  compression,
+                                  compression,
+                                  1.0f,
+                                  true,
+                                  true,
+                                  true,
+                                  0.0625f);
+    manager.register_pass<ov::pass::MoeOpFusion>();
+    model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU,
+                                                       true,
+                                                       false,
+                                                       compression,
+                                                       compression,
+                                                       1.0f,
+                                                       true,
+                                                       1.0f / 256.0f);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 

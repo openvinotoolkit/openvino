@@ -31,7 +31,7 @@ public:
     // group_size_alignment: weight scale groups that are not a multiple of it keep GatherMatmul. The default 32 is what
     // the fused GPU MoE kernels need (e.g. not GGUF Q3_K's 16-weight groups).
     // Also preserves the paired per-row up/factor and routing*factor pattern in MOECompressed::rescale_down_input,
-    // where factor = clamp(amax(gate)/32 * amax(up)/32, 1, 65504).
+    // where factor = clamp(amax(gate) * gate_scale * amax(up) * up_scale, 1, 65504) for positive scalar scales.
     explicit Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment = 32);
 };
 
