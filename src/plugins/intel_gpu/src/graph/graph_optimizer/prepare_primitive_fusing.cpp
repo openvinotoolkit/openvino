@@ -46,6 +46,7 @@
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
+#include "select_inst.h"
 #include "shuffle_channels_inst.h"
 #include "softmax_inst.h"
 #include "space_to_batch_inst.h"
@@ -911,6 +912,14 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return false;
         };
 
+        auto select_supports_fusings = [](select_node& node) -> bool {
+            // The fused-op code skips a fused reorder, so an eltwise fused after it would miss its type conversion.
+            const auto& fused_prims = node.get_fused_primitives();
+            return std::none_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& fd) {
+                return fd.is_type<reorder>();
+            });
+        };
+
         auto fuse_activation_f = [&](activation_node& activation_node) {
             GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 0) {
                 GPU_DEBUG_IF(p.get_config().get_disable_post_ops_fusions() != 11)
@@ -1273,7 +1282,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                                       (parents[i].first->is_type<lora>() &&
                                        lora_supports_fusings(parents[i].first->as<lora>())) ||
                                        (parents[i].first->is_type<broadcast>() &&
-                                       broadcast_supports_fusings(parents[i].first->as<broadcast>()));
+                                       broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
+                                      (parents[i].first->is_type<select>() &&
+                                       select_supports_fusings(parents[i].first->as<select>()));
             }
 
             // Disable fusion to a node on constant path when second input is in data flow

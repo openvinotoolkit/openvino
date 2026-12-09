@@ -16,11 +16,13 @@ public:
     KernelsPriority GetKernelsPriority(const Params& params) const override;
     ParamsKey GetSupportedKey() const override;
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
-        return { FusedOpType::REORDER };
+        return { FusedOpType::REORDER,
+                 FusedOpType::ELTWISE };
     }
 
 
 protected:
     bool Validate(const Params& p) const override;
+    JitConstants GetJitConstants(const select_params& params) const override;
 };
 }  // namespace kernel_selector
