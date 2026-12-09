@@ -427,9 +427,9 @@ bool PagedCacheManager::ensure_operator(std::uintptr_t node_key,
 
     if (key_cache_init) {
         if (st.key_cache_layout == KeyCacheLayout::BLOCK_MAJOR) {
-            std::memcpy(st.key_cache.get_ptr(), key_cache_init, key_bytes);
+            std::memcpy(st.key_cache.data(), key_cache_init, key_bytes);
         } else {
-            auto* dst = static_cast<std::uint8_t*>(st.key_cache.get_ptr());
+            auto* dst = st.key_cache.data_as<std::uint8_t>();
             const auto* src = static_cast<const std::uint8_t*>(key_cache_init);
             for (std::size_t b = 0; b < st.num_blocks; ++b) {
                 for (std::size_t h = 0; h < st.num_kv_heads; ++h) {
@@ -446,13 +446,13 @@ bool PagedCacheManager::ensure_operator(std::uintptr_t node_key,
             }
         }
     } else {
-        std::memset(st.key_cache.get_ptr(), 0, key_bytes);
+        std::memset(st.key_cache.data(), 0, key_bytes);
     }
 
     if (value_cache_init) {
-        std::memcpy(st.value_cache.get_ptr(), value_cache_init, value_bytes);
+        std::memcpy(st.value_cache.data(), value_cache_init, value_bytes);
     } else {
-        std::memset(st.value_cache.get_ptr(), 0, value_bytes);
+        std::memset(st.value_cache.data(), 0, value_bytes);
     }
 
     // Initialize free list and per-seq state

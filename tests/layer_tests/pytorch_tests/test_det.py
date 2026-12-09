@@ -79,7 +79,7 @@ class TestDetNonSquareFailsGracefully(PytorchLayerTest):
         # is built, surfaced as a RuntimeError. Assert the op-labeled guard node so an unrelated
         # failure (e.g. a tracing error) cannot green this test.
         with pytest.raises(Exception) as exc_info:
-            ov.convert_model(scripted, example_input=(example,),
+            ov.convert_model(scripted, dynamo=False, example_input=(example,),
                              input=[ov.PartialShape([2, 4, 4])])
         assert "requires_3x3" in str(exc_info.value)
 
@@ -92,7 +92,7 @@ class TestDetNonSquareFailsGracefully(PytorchLayerTest):
             pytest.skip("runtime reshape-guard failure is asserted on CPU")
         example = torch.randn(2, 4, 4, dtype=torch.float32)
         scripted = torch.jit.trace(self._det(), example)
-        ov_model = ov.convert_model(scripted, example_input=(example,),
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(example,),
                                     input=[ov.PartialShape([2, -1, -1])])
         compiled = ov.Core().compile_model(ov_model, "CPU")
         # Runtime failure in the CPU plugin (a RuntimeError, not OpConversionFailure). Assert the
@@ -109,7 +109,7 @@ class TestDetNonSquareFailsGracefully(PytorchLayerTest):
             pytest.skip("runtime reshape-guard failure is asserted on CPU")
         example = torch.randn(3, 3, dtype=torch.float32)
         scripted = torch.jit.trace(self._det(), example)
-        ov_model = ov.convert_model(scripted, example_input=(example,),
+        ov_model = ov.convert_model(scripted, dynamo=False, example_input=(example,),
                                     input=[ov.PartialShape([-1, -1])])
         compiled = ov.Core().compile_model(ov_model, "CPU")
         bad = np.arange(9, dtype=np.float32).reshape(1, 9)
