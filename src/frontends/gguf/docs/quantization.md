@@ -410,6 +410,13 @@ zero points instead of their default u4/u8 or symmetric i8 requantization. It is
 environment later in a notebook does not switch an already initialized process. The option
 does not make every quantized format lossless or guarantee device support for fractional zero points.
 
+Set `OV_GGUF_EMBEDDING_Q8_0_C=1` the same way to give native `token_embd.weight` and
+`output.weight` the channel-wise Q8_0_C form the raw-byte path uses (see
+[supplied-decoder and raw-byte differences](#supplied-decoder-and-raw-byte-differences)), with
+the same exceptions. It is lossy. On an Intel NPU, LFM3-1.7B Q4_0 with a tied Q6_K table
+decodes about 13 times faster with it, since the NPU runs a per-row `i8` table far faster than
+16-weight groups with F32 arithmetic. Native Q4_1/Q4_K tables keep their native form.
+
 llama.cpp's quantized kernels can quantize activations even when OpenVINO's dynamic activation
 quantization is disabled. Report comparisons against quantized CPU arithmetic separately from
 F32 arithmetic on the same represented weights. Improved greedy-token agreement can coexist
