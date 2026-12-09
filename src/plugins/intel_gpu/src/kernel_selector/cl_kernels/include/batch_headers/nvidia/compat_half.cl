@@ -397,4 +397,21 @@ static inline short##w __attribute__((overloadable)) isnan(half##w x){return con
 OV_NV_H_ISNAN(2) OV_NV_H_ISNAN(3) OV_NV_H_ISNAN(4) OV_NV_H_ISNAN(8) OV_NV_H_ISNAN(16)
 #undef OV_NV_H_ISNAN
 
+// group_normalization_ref.cl calls isfinite on INPUT0_TYPE, and the eltwise jit emits isfinite for IsFinite and signbit
+// for IsInf, where a half argument is otherwise ambiguous. Both read the bits, so signbit also reports the sign of -0
+// and of a NaN. The scalar forms return int as the spec requires, the vector forms shortN (-1 where true) as above.
+static inline int __attribute__((overloadable)) isfinite(half x) {
+    ushort h = as_ushort(x);
+    return (h & (ushort)0x7FFF) < (ushort)0x7C00;
+}
+static inline int __attribute__((overloadable)) signbit(half x) {
+    return as_ushort(x) >> 15;
+}
+#define OV_NV_H_ISFINITE_SIGNBIT(w) \
+static inline short##w __attribute__((overloadable)) isfinite(half##w x){return (as_ushort##w(x) & (ushort##w)0x7FFF) < (ushort##w)0x7C00;} \
+static inline short##w __attribute__((overloadable)) signbit(half##w x){return as_short##w(x) >> (short##w)15;}
+OV_NV_H_ISFINITE_SIGNBIT(2) OV_NV_H_ISFINITE_SIGNBIT(3) OV_NV_H_ISFINITE_SIGNBIT(4) OV_NV_H_ISFINITE_SIGNBIT(8)
+OV_NV_H_ISFINITE_SIGNBIT(16)
+#undef OV_NV_H_ISFINITE_SIGNBIT
+
 #endif // __NV_CL_C_VERSION
