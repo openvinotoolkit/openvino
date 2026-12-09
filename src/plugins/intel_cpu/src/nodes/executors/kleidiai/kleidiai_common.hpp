@@ -4,13 +4,18 @@
 //
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -101,6 +106,177 @@ inline size_t getCurrentSmeSvL() noexcept {
 #endif
 }
 
+#if defined(__linux__)
+class SmeSvlWorker {
+public:
+    using Callback = void (*)(void*);
+
+    SmeSvlWorker() : m_thread(&SmeSvlWorker::workerLoop, this) {}
+
+    ~SmeSvlWorker() {
+        requestStop();
+        join();
+    }
+
+    SmeSvlWorker(const SmeSvlWorker&) = delete;
+    SmeSvlWorker& operator=(const SmeSvlWorker&) = delete;
+
+    bool execute(size_t expectedSvl, Callback callback, void* context, std::exception_ptr& exception) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_expectedSvl = expectedSvl;
+            m_callback = callback;
+            m_context = context;
+            m_exception = nullptr;
+            m_taskDone = false;
+            m_hasTask = true;
+        }
+        m_taskCondition.notify_one();
+
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_doneCondition.wait(lock, [&] {
+            return m_taskDone;
+        });
+        exception = m_exception;
+        return m_taskSuccess;
+    }
+
+    void requestStop() {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+        }
+        m_taskCondition.notify_one();
+    }
+
+    void join() {
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+    }
+
+private:
+    bool configure(size_t expectedSvl) {
+        if (m_configuredValid && m_configuredSvl == expectedSvl && getCurrentSmeSvL() == expectedSvl) {
+            return true;
+        }
+
+        m_configuredValid = false;
+        const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        if (currentSvl < 0) {
+            return false;
+        }
+        const auto requestedSvl = static_cast<uint64_t>(expectedSvl) |
+                                  (static_cast<uint64_t>(currentSvl) & ~static_cast<uint64_t>(PR_SME_VL_LEN_MASK));
+        if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0 || getCurrentSmeSvL() != expectedSvl) {
+            return false;
+        }
+        m_configuredSvl = expectedSvl;
+        m_configuredValid = true;
+        return true;
+    }
+
+    void workerLoop() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        while (true) {
+            m_taskCondition.wait(lock, [&] {
+                return m_hasTask || m_stop;
+            });
+            if (m_stop) {
+                return;
+            }
+
+            const auto expectedSvl = m_expectedSvl;
+            const auto callback = m_callback;
+            void* const context = m_context;
+            lock.unlock();
+
+            bool taskSuccess = false;
+            std::exception_ptr exception;
+            try {
+                if (configure(expectedSvl)) {
+                    callback(context);
+                    taskSuccess = true;
+                }
+            } catch (...) {
+                exception = std::current_exception();
+            }
+
+            lock.lock();
+            m_taskSuccess = taskSuccess;
+            m_exception = exception;
+            m_hasTask = false;
+            m_taskDone = true;
+            lock.unlock();
+            m_doneCondition.notify_one();
+            lock.lock();
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_taskCondition;
+    std::condition_variable m_doneCondition;
+    std::thread m_thread;
+    Callback m_callback = nullptr;
+    void* m_context = nullptr;
+    std::exception_ptr m_exception;
+    size_t m_expectedSvl = 0;
+    size_t m_configuredSvl = 0;
+    bool m_configuredValid = false;
+    bool m_hasTask = false;
+    bool m_taskDone = false;
+    bool m_taskSuccess = false;
+    bool m_stop = false;
+};
+
+class SmeSvlWorkerPool {
+public:
+    SmeSvlWorkerPool() : m_maxWorkers(std::max<size_t>(1, std::thread::hardware_concurrency())) {}
+
+    ~SmeSvlWorkerPool() {
+        for (const auto& worker : m_workers) {
+            worker->requestStop();
+        }
+        for (const auto& worker : m_workers) {
+            worker->join();
+        }
+    }
+
+    SmeSvlWorkerPool(const SmeSvlWorkerPool&) = delete;
+    SmeSvlWorkerPool& operator=(const SmeSvlWorkerPool&) = delete;
+
+    SmeSvlWorker* acquire() {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        while (m_idleWorkers.empty() && m_workers.size() >= m_maxWorkers) {
+            m_condition.wait(lock);
+        }
+        if (!m_idleWorkers.empty()) {
+            auto* worker = m_idleWorkers.front();
+            m_idleWorkers.pop_front();
+            return worker;
+        }
+
+        m_workers.push_back(std::make_unique<SmeSvlWorker>());
+        return m_workers.back().get();
+    }
+
+    void release(SmeSvlWorker* worker) {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_idleWorkers.push_back(worker);
+        }
+        m_condition.notify_one();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_condition;
+    std::deque<std::unique_ptr<SmeSvlWorker>> m_workers;
+    std::deque<SmeSvlWorker*> m_idleWorkers;
+    const size_t m_maxWorkers;
+};
+#endif
+
 template <typename Fn>
 bool runWithSmeSvL(size_t expectedSvl, Fn&& fn) {
 #if defined(__linux__)
@@ -112,21 +288,24 @@ bool runWithSmeSvL(size_t expectedSvl, Fn&& fn) {
         return true;
     }
 
-    bool success = false;
-    std::thread worker([&] {
-        const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
-        if (currentSvl < 0) {
-            return;
+    auto* fnPointer = std::addressof(fn);
+    const auto callback = [](void* context) {
+        std::invoke(*static_cast<std::remove_reference_t<Fn>*>(context));
+    };
+    static SmeSvlWorkerPool workerPool;
+    auto* worker = workerPool.acquire();
+    struct WorkerLease {
+        SmeSvlWorkerPool& pool;
+        SmeSvlWorker* worker;
+        ~WorkerLease() {
+            pool.release(worker);
         }
-        const auto requestedSvl = static_cast<uint64_t>(expectedSvl) |
-                                  (static_cast<uint64_t>(currentSvl) & ~static_cast<uint64_t>(PR_SME_VL_LEN_MASK));
-        if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0 || getCurrentSmeSvL() != expectedSvl) {
-            return;
-        }
-        std::invoke(std::forward<Fn>(fn));
-        success = true;
-    });
-    worker.join();
+    } workerLease{workerPool, worker};
+    std::exception_ptr exception;
+    const bool success = worker->execute(expectedSvl, callback, fnPointer, exception);
+    if (exception) {
+        std::rethrow_exception(exception);
+    }
     return success;
 #else
     static_cast<void>(expectedSvl);
