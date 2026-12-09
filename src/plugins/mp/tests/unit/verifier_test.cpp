@@ -8,6 +8,9 @@
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/ops.hpp"
+#include "openvino/op/paged_causal_conv1d.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_selective_ssm.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 
@@ -277,6 +280,466 @@ TEST(TPShardingVerifierTest, RejectsAFusedSplitWithGlobalLengths) {
     OV_EXPECT_THROW(TPShardingVerifier(2).run_on_model(model),
                     ov::Exception,
                     AllOf(HasSubstr("(VariadicSplit)"), HasSubstr("is not its share of the global part")));
+}
+
+
+TEST(TPShardingVerifierTest, ProvesCombinedMoEPartialLinearityChain) {
+    auto x = input();
+    // Routed branch: Partial -> Reshape -> Multiply(Replicated) -> ReduceSum -> Partial
+    auto routed_down = row(column(x), /*role=*/false);
+    routed_down->set_friendly_name("routed_down");
+    auto routed_reshaped =
+        std::make_shared<ov::op::v1::Reshape>(routed_down, shape({1, 1, -1, static_cast<int64_t>(hidden)}), false);
+    auto router_weights = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, 1});
+    auto routed_weighted = std::make_shared<ov::op::v1::Multiply>(routed_reshaped, router_weights);
+    auto reduce_axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    auto routed_sum = std::make_shared<ov::op::v1::ReduceSum>(routed_weighted, reduce_axes, false);
+
+    // Shared branch: Partial -> Unsqueeze -> Squeeze -> Multiply(Replicated, Partial) -> Partial
+    auto shared_down = row(column(x), /*role=*/false);
+    shared_down->set_friendly_name("shared_down");
+    auto unsqueeze_axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(shared_down, unsqueeze_axis);
+    auto squeezed = std::make_shared<ov::op::v0::Squeeze>(unsqueezed, unsqueeze_axis);
+    auto shared_gate = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 1});
+    auto shared_gated = std::make_shared<ov::op::v1::Multiply>(shared_gate, squeezed);
+
+    // Combined MoE Add with single TPAllReduce
+    auto combined = std::make_shared<ov::op::v1::Add>(routed_sum, shared_gated);
+    combined->set_friendly_name("moe_add");
+    set_role(combined, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{combined}, ov::ParameterVector{x, router_weights, shared_gate});
+    std::ostringstream dump;
+    OV_ASSERT_NO_THROW(TPShardingVerifier(2, &dump).run_on_model(model));
+
+    const auto text = dump.str();
+    EXPECT_THAT(text, HasSubstr("Reshape"));
+    EXPECT_THAT(text, HasSubstr("Partial from MatMul \"routed_down\""));
+    EXPECT_THAT(text, HasSubstr("Partial from MatMul \"shared_down\""));
+    EXPECT_THAT(text, HasSubstr("Add \"moe_add\" [1,?,16]: Replicated\n    tp_role: ROW_PARALLEL ALL_REDUCE"));
+    EXPECT_THAT(text, HasSubstr("# Verified\n"));
+}
+
+TEST(TPShardingVerifierTest, ProvesAllReduceDirectlyOnReduceSumAndSqueezeVariants) {
+    auto x = input();
+    auto partial = row(column(x), /*role=*/false);
+    auto axis0 = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(partial, axis0);
+    auto squeezed_v15 = std::make_shared<ov::op::v15::Squeeze>(unsqueezed, axis0);
+    auto unsqueezed2 = std::make_shared<ov::op::v0::Unsqueeze>(squeezed_v15, axis0);
+    // 1-input Squeeze removes all static size-1 axes.
+    auto squeezed_1in = std::make_shared<ov::op::v0::Squeeze>(unsqueezed2);
+    auto reshaped = std::make_shared<ov::op::v1::Reshape>(squeezed_1in, shape({1, -1, static_cast<int64_t>(hidden)}), false);
+    auto sum_axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto reduced = std::make_shared<ov::op::v1::ReduceSum>(reshaped, sum_axes, true);
+    reduced->set_friendly_name("moe_reduce_sum");
+    set_role(reduced, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+    OV_ASSERT_NO_THROW(verify({reduced}, {x}));
+}
+
+TEST(TPShardingVerifierTest, ProvesReplicatedRoleWithNoCollective) {
+    auto x = input();
+    auto mm = std::make_shared<ov::op::v0::MatMul>(x, weight({hidden, hidden}, -1), false, true);
+    mm->set_friendly_name("router");
+    set_role(mm, ProjectionRole(ShardStrategy::REPLICATED, Collective::NONE, 0, "test"));
+    OV_ASSERT_NO_THROW(verify({mm}, {x}));
+}
+
+TEST(TPShardingVerifierTest, RejectsReplicatedRoleOnNonReplicatedOutput) {
+    auto x = input();
+    auto mm = std::make_shared<ov::op::v0::MatMul>(x, weight({features, hidden}, 0), false, true);
+    mm->set_friendly_name("bad_rep");
+    set_role(mm, ProjectionRole(ShardStrategy::REPLICATED, Collective::NONE, 0, "test"));
+    OV_EXPECT_THROW(verify({mm}, {x}),
+                    ov::Exception,
+                    AllOf(HasSubstr("\"bad_rep\" (MatMul)"), HasSubstr("a Replicated role must produce a Replicated output")));
+}
+
+TEST(TPShardingVerifierTest, RejectsAddOfPartialWithReplicatedOrSplit) {
+    {
+        auto x = input();
+        auto add = std::make_shared<ov::op::v1::Add>(row(column(x), /*role=*/false), x);
+        add->set_friendly_name("add_pr");
+        set_role(add, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+        OV_EXPECT_THROW(verify({add}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"add_pr\" (Add)"), HasSubstr("requires both inputs to be Partial")));
+    }
+    {
+        auto x = input();
+        auto add = std::make_shared<ov::op::v1::Add>(x, row(column(x), /*role=*/false));
+        add->set_friendly_name("add_rp");
+        set_role(add, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+        OV_EXPECT_THROW(verify({add}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"add_rp\" (Add)"), HasSubstr("requires both inputs to be Partial")));
+    }
+    {
+        auto x = input();
+        auto split_w = ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, std::vector<float>(hidden * hidden, 0.1f));
+        set_shard(split_w, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, {{hidden, 1}}, "test"));
+        auto split_mm = std::make_shared<ov::op::v0::MatMul>(x, split_w, false, true);
+        auto add = std::make_shared<ov::op::v1::Add>(row(column(x), /*role=*/false), split_mm);
+        add->set_friendly_name("add_ps");
+        OV_EXPECT_THROW(verify({add}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"add_ps\" (Add)"), HasSubstr("requires both inputs to be Partial")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsMultiplyOfPartialWithPartialOrSplit) {
+    {
+        auto x = input();
+        auto mul = std::make_shared<ov::op::v1::Multiply>(row(column(x), /*role=*/false), row(column(x), /*role=*/false));
+        mul->set_friendly_name("mul_pp");
+        set_role(mul, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+        OV_EXPECT_THROW(verify({mul}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"mul_pp\" (Multiply)"), HasSubstr("requires the other input to be Replicated")));
+    }
+    {
+        auto x = input();
+        auto split_w = ov::op::v0::Constant::create(ov::element::f32, {hidden, hidden}, std::vector<float>(hidden * hidden, 0.1f));
+        set_shard(split_w, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, {{hidden, 1}}, "test"));
+        auto split_mm = std::make_shared<ov::op::v0::MatMul>(x, split_w, false, true);
+        auto mul = std::make_shared<ov::op::v1::Multiply>(row(column(x), /*role=*/false), split_mm);
+        mul->set_friendly_name("mul_ps");
+        OV_EXPECT_THROW(verify({mul}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"mul_ps\" (Multiply)"), HasSubstr("requires the other input to be Replicated")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsNonlinearElementwiseOpsOnPartial) {
+    {
+        auto x = input();
+        auto sig = std::make_shared<ov::op::v0::Sigmoid>(row(column(x), /*role=*/false));
+        sig->set_friendly_name("sig");
+        OV_EXPECT_THROW(verify({sig}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"sig\" (Sigmoid)"), HasSubstr("may only enter a TPAllReduce")));
+    }
+    {
+        auto x = input();
+        auto denom = ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0f});
+        auto div = std::make_shared<ov::op::v1::Divide>(row(column(x), /*role=*/false), denom);
+        div->set_friendly_name("div");
+        OV_EXPECT_THROW(verify({div}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"div\" (Divide)"), HasSubstr("may only enter a TPAllReduce")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsNonLinearReductionsAndNonReplicatedReduceSumAxesOnPartial) {
+    {
+        auto x = input();
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto rmax = std::make_shared<ov::op::v1::ReduceMax>(row(column(x), /*role=*/false), axes, true);
+        rmax->set_friendly_name("rmax");
+        OV_EXPECT_THROW(verify({rmax}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"rmax\" (ReduceMax)"), HasSubstr("no sharding rule for reducing Partial")));
+    }
+    {
+        auto x = input();
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto rmean = std::make_shared<ov::op::v1::ReduceMean>(row(column(x), /*role=*/false), axes, true);
+        rmean->set_friendly_name("rmean");
+        OV_EXPECT_THROW(verify({rmean}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"rmean\" (ReduceMean)"), HasSubstr("no sharding rule for reducing Partial")));
+    }
+    {
+        auto x = input();
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        ShardAnnotation ann(ShardStrategy::COLUMN_PARALLEL, -1, {{heads, 1}}, "test");
+        ann.elements = {0};
+        set_shard(axes, ann);
+        auto rsum = std::make_shared<ov::op::v1::ReduceSum>(row(column(x), /*role=*/false), axes, true);
+        rsum->set_friendly_name("rsum_bad_axes");
+        OV_EXPECT_THROW(verify({rsum}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"rsum_bad_axes\" (ReduceSum)"), HasSubstr("the reduction axes are not Replicated")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsReshapeOrUnsqueezeOfPartialWithNonReplicatedShapeOrAxes) {
+    {
+        auto x = input();
+        auto target_shape = shape({1, -1, static_cast<int64_t>(hidden)}, {2});
+        auto reshaped = std::make_shared<ov::op::v1::Reshape>(row(column(x), /*role=*/false), target_shape, false);
+        reshaped->set_friendly_name("bad_partial_reshape");
+        OV_EXPECT_THROW(verify({reshaped}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"bad_partial_reshape\" (Reshape)"),
+                              HasSubstr("the target shape for a Partial sum must be Replicated")));
+    }
+    {
+        auto x = input();
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        ShardAnnotation ann(ShardStrategy::COLUMN_PARALLEL, -1, {{heads, 1}}, "test");
+        ann.elements = {0};
+        set_shard(axes, ann);
+        auto unsqueezed = std::make_shared<ov::op::v0::Unsqueeze>(row(column(x), /*role=*/false), axes);
+        unsqueezed->set_friendly_name("bad_partial_unsqueeze");
+        OV_EXPECT_THROW(verify({unsqueezed}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"bad_partial_unsqueeze\" (Unsqueeze)"),
+                              HasSubstr("the axes input for a Partial sum must be Replicated")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsAllReduceRoleOnReplicatedAddOrReduceSum) {
+    {
+        auto x = input();
+        auto y = input();
+        auto add = std::make_shared<ov::op::v1::Add>(x, y);
+        add->set_friendly_name("rep_add");
+        set_role(add, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+        OV_EXPECT_THROW(verify({add}, {x, y}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"rep_add\" (Add)"), HasSubstr("must produce a Partial sum")));
+    }
+    {
+        auto x = input();
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+        auto rsum = std::make_shared<ov::op::v1::ReduceSum>(x, axes, true);
+        rsum->set_friendly_name("rep_rsum");
+        set_role(rsum, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+        OV_EXPECT_THROW(verify({rsum}, {x}),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"rep_rsum\" (ReduceSum)"), HasSubstr("must produce a Partial sum")));
+    }
+}
+
+namespace {
+
+struct LinearAttentionInputs {
+    ov::ParameterVector params;
+    ov::OutputVector meta;  // subsequence_begins, block_indices, block_indices_begins, processed_tokens, cache_interval
+};
+
+LinearAttentionInputs make_la_meta() {
+    auto subseq = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{3});
+    auto block_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{5});
+    auto block_begins = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{3});
+    auto processed = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{2});
+    auto interval = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{2});
+    return {{subseq, block_idx, block_begins, processed, interval}, {subseq, block_idx, block_begins, processed, interval}};
+}
+
+std::shared_ptr<ov::Node> make_sizes_i32_vec3(const ov::Output<ov::Node>& split_3d) {
+    auto shape_of = std::make_shared<ov::op::v3::ShapeOf>(split_3d);
+    return std::make_shared<ov::op::v0::Convert>(shape_of, ov::element::i32);
+}
+
+}  // namespace
+
+TEST(TPShardingVerifierTest, ProvesReplicatedLinearAttentionOps) {
+    {
+        auto la = make_la_meta();
+        auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 8});
+        auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 8});
+        auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 16});
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{5, 4, 16, 8});
+        auto gate = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4});
+        auto beta = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4});
+        auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(
+            ov::OutputVector{q, k, v, state, gate, beta, la.meta[0], la.meta[1], la.meta[2], la.meta[3], la.meta[4]});
+        ov::ParameterVector params{q, k, v, state, gate, beta};
+        params.insert(params.end(), la.params.begin(), la.params.end());
+        OV_ASSERT_NO_THROW(verify({op}, params));
+    }
+    {
+        auto la = make_la_meta();
+        auto embeds = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, hidden});
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{5, hidden, 4});
+        auto w = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden, 1, 4});
+        auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+        auto op = std::make_shared<ov::op::internal::PagedCausalConv1D>(
+            ov::OutputVector{embeds, state, w, b, la.meta[0], la.meta[1], la.meta[2], la.meta[3], la.meta[4]});
+        ov::ParameterVector params{embeds, state, w, b};
+        params.insert(params.end(), la.params.begin(), la.params.end());
+        OV_ASSERT_NO_THROW(verify({op}, params));
+    }
+    {
+        auto la = make_la_meta();
+        auto A = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4});
+        auto dt = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4});
+        auto B = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 2, 8});
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 8});
+        auto C = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 2, 8});
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{5, 4, 8, 8});
+        auto op = std::make_shared<ov::op::internal::PagedSelectiveSSM>(
+            ov::OutputVector{A, dt, B, x, C, state, la.meta[0], la.meta[1], la.meta[2], la.meta[3], la.meta[4]});
+        ov::ParameterVector params{A, dt, B, x, C, state};
+        params.insert(params.end(), la.params.begin(), la.params.end());
+        OV_ASSERT_NO_THROW(verify({op}, params));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsNonReplicatedInputsToPagedGatedDeltaNet) {
+    auto build = [](const ov::Output<ov::Node>& q_in,
+                    const ov::Output<ov::Node>& subseq_override,
+                    const ov::ParameterVector& extra_params) {
+        auto la = make_la_meta();
+        auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 8});
+        auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 16});
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{5, 4, 16, 8});
+        auto gate = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4});
+        auto beta = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4});
+        auto subseq = subseq_override.get_node() ? subseq_override : la.meta[0];
+        auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(
+            ov::OutputVector{q_in, k, v, state, gate, beta, subseq, la.meta[1], la.meta[2], la.meta[3], la.meta[4]});
+        op->set_friendly_name("gdn");
+        ov::ParameterVector params = extra_params;
+        params.insert(params.end(), {k, v, state, gate, beta});
+        if (!subseq_override.get_node())
+            params.push_back(la.params[0]);
+        params.insert(params.end(), la.params.begin() + 1, la.params.end());
+        return std::make_pair(op, params);
+    };
+
+    // Split query
+    {
+        auto split_q = ov::op::v0::Constant::create(ov::element::f32, {10, 4, 8}, std::vector<float>(10 * 4 * 8, 0.1f));
+        set_shard(split_q, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, {{4, 1}}, "test"));
+        auto [op, params] = build(split_q, {}, {});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"gdn\" (PagedGatedDeltaNet)"),
+                              HasSubstr("PagedGatedDeltaNet requires all inputs to be Replicated")));
+    }
+    // Partial query
+    {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 20, hidden});
+        auto partial = row(column(x), /*role=*/false);
+        auto partial_q = std::make_shared<ov::op::v1::Reshape>(partial, shape({10, 4, 8}), false);
+        auto [op, params] = build(partial_q, {}, {x});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"gdn\" (PagedGatedDeltaNet)"),
+                              HasSubstr("PagedGatedDeltaNet requires all inputs to be Replicated")));
+    }
+    // SIZES metadata input
+    {
+        auto x = input();
+        auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 8});
+        auto [op, params] = build(q, make_sizes_i32_vec3(column(x)), {x, q});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"gdn\" (PagedGatedDeltaNet)"),
+                              HasSubstr("PagedGatedDeltaNet requires all inputs to be Replicated")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsNonReplicatedInputsToPagedCausalConv1D) {
+    auto build = [](const ov::Output<ov::Node>& embeds_in,
+                    const ov::Output<ov::Node>& subseq_override,
+                    const ov::ParameterVector& extra_params) {
+        auto la = make_la_meta();
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{5, hidden, 4});
+        auto w = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden, 1, 4});
+        auto b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+        auto subseq = subseq_override.get_node() ? subseq_override : la.meta[0];
+        auto op = std::make_shared<ov::op::internal::PagedCausalConv1D>(
+            ov::OutputVector{embeds_in, state, w, b, subseq, la.meta[1], la.meta[2], la.meta[3], la.meta[4]});
+        op->set_friendly_name("conv1d");
+        ov::ParameterVector params = extra_params;
+        params.insert(params.end(), {state, w, b});
+        if (!subseq_override.get_node())
+            params.push_back(la.params[0]);
+        params.insert(params.end(), la.params.begin() + 1, la.params.end());
+        return std::make_pair(op, params);
+    };
+
+    // Split embeds
+    {
+        auto split_e = ov::op::v0::Constant::create(ov::element::f32, {10, hidden}, std::vector<float>(10 * hidden, 0.1f));
+        set_shard(split_e, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, {{hidden, 1}}, "test"));
+        auto [op, params] = build(split_e, {}, {});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"conv1d\" (PagedCausalConv1D)"),
+                              HasSubstr("PagedCausalConv1D requires all inputs to be Replicated")));
+    }
+    // Partial embeds
+    {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 10, hidden});
+        auto partial = row(column(x), /*role=*/false);
+        auto partial_e = std::make_shared<ov::op::v1::Reshape>(partial, shape({10, static_cast<int64_t>(hidden)}), false);
+        auto [op, params] = build(partial_e, {}, {x});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"conv1d\" (PagedCausalConv1D)"),
+                              HasSubstr("PagedCausalConv1D requires all inputs to be Replicated")));
+    }
+    // SIZES metadata input
+    {
+        auto x = input();
+        auto embeds = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, hidden});
+        auto [op, params] = build(embeds, make_sizes_i32_vec3(column(x)), {x, embeds});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"conv1d\" (PagedCausalConv1D)"),
+                              HasSubstr("PagedCausalConv1D requires all inputs to be Replicated")));
+    }
+}
+
+TEST(TPShardingVerifierTest, RejectsNonReplicatedInputsToPagedSelectiveSSM) {
+    auto build = [](const ov::Output<ov::Node>& x_in,
+                    const ov::Output<ov::Node>& subseq_override,
+                    const ov::ParameterVector& extra_params) {
+        auto la = make_la_meta();
+        auto A = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4});
+        auto dt = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4});
+        auto B = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 2, 8});
+        auto C = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 2, 8});
+        auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{5, 4, 8, 8});
+        auto subseq = subseq_override.get_node() ? subseq_override : la.meta[0];
+        auto op = std::make_shared<ov::op::internal::PagedSelectiveSSM>(
+            ov::OutputVector{A, dt, B, x_in, C, state, subseq, la.meta[1], la.meta[2], la.meta[3], la.meta[4]});
+        op->set_friendly_name("ssm");
+        ov::ParameterVector params = extra_params;
+        params.insert(params.end(), {A, dt, B, C, state});
+        if (!subseq_override.get_node())
+            params.push_back(la.params[0]);
+        params.insert(params.end(), la.params.begin() + 1, la.params.end());
+        return std::make_pair(op, params);
+    };
+
+    // Split x
+    {
+        auto split_x = ov::op::v0::Constant::create(ov::element::f32, {10, 4, 8}, std::vector<float>(10 * 4 * 8, 0.1f));
+        set_shard(split_x, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 1, {{4, 1}}, "test"));
+        auto [op, params] = build(split_x, {}, {});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"ssm\" (PagedSelectiveSSM)"),
+                              HasSubstr("PagedSelectiveSSM requires all inputs to be Replicated")));
+    }
+    // Partial x
+    {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 20, hidden});
+        auto partial = row(column(x), /*role=*/false);
+        auto partial_x = std::make_shared<ov::op::v1::Reshape>(partial, shape({10, 4, 8}), false);
+        auto [op, params] = build(partial_x, {}, {x});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"ssm\" (PagedSelectiveSSM)"),
+                              HasSubstr("PagedSelectiveSSM requires all inputs to be Replicated")));
+    }
+    // SIZES metadata input
+    {
+        auto x = input();
+        auto ssm_x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{10, 4, 8});
+        auto [op, params] = build(ssm_x, make_sizes_i32_vec3(column(x)), {x, ssm_x});
+        OV_EXPECT_THROW(verify({op}, params),
+                        ov::Exception,
+                        AllOf(HasSubstr("\"ssm\" (PagedSelectiveSSM)"),
+                              HasSubstr("PagedSelectiveSSM requires all inputs to be Replicated")));
+    }
 }
 
 }  // namespace ov::mp::tp::tests

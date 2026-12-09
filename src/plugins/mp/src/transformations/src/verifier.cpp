@@ -19,6 +19,9 @@
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_causal_conv1d.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_selective_ssm.hpp"
 #include "openvino/op/util/arithmetic_reductions_keep_dims.hpp"
 #include "openvino/op/util/binary_elementwise_arithmetic.hpp"
 #include "openvino/op/util/binary_elementwise_bitwise.hpp"
@@ -461,7 +464,7 @@ private:
         if (const auto* role = get_role(node)) {
             if (role->collective == Collective::ALL_REDUCE) {
                 if (result.at(0).kind != State::PARTIAL)
-                    fail(node, "a row-parallel projection must produce a Partial sum for its TPAllReduce, it produces " +
+                    fail(node, "a node with TPAllReduce must produce a Partial sum, it produces " +
                                    describe(result.at(0)));
                 result[0] = State{};
             } else if (role->collective == Collective::GATHER) {
@@ -471,6 +474,10 @@ private:
                     fail(node, "a gathered projection must produce a Split of its last axis, it produces " +
                                    describe(result.at(0)));
                 result[0] = State{};
+            } else if (role->strategy == ShardStrategy::REPLICATED) {
+                if (result.at(0).kind != State::REPLICATED)
+                    fail(node, "a Replicated role must produce a Replicated output, it produces " +
+                                   describe(result.at(0)));
             }
         }
         return result;
@@ -505,6 +512,10 @@ private:
             return {sdpa(node, in)};
         if (ov::is_type<ov::op::PagedAttentionExtension>(&node))
             return paged_attention(node, in);
+        if (ov::is_type_any_of<ov::op::internal::PagedGatedDeltaNet,
+                               ov::op::internal::PagedCausalConv1D,
+                               ov::op::internal::PagedSelectiveSSM>(&node))
+            fail(node, std::string(node.get_type_name()) + " requires all inputs to be Replicated");
         fail(node, "no sharding rule for this op type with a non-Replicated input");
     }
 
@@ -538,6 +549,23 @@ private:
     State elementwise(const ov::Node& node, const std::vector<State>& in) {
         if (ov::is_type<ov::op::v0::Convert>(&node) && in[0].kind == State::SIZES)
             return in[0];
+        const bool has_partial = std::any_of(in.begin(), in.end(), [](const State& s) {
+            return s.kind == State::PARTIAL;
+        });
+        if (has_partial) {
+            if (ov::is_type<ov::op::v1::Add>(&node)) {
+                if (in[0].kind == State::PARTIAL && in[1].kind == State::PARTIAL)
+                    return in[0];
+                fail(node, "Add with a Partial sum requires both inputs to be Partial");
+            }
+            if (ov::is_type<ov::op::v1::Multiply>(&node)) {
+                if (in[0].kind == State::PARTIAL && in[1].kind == State::REPLICATED)
+                    return in[0];
+                if (in[0].kind == State::REPLICATED && in[1].kind == State::PARTIAL)
+                    return in[1];
+                fail(node, "Multiply with a Partial sum requires the other input to be Replicated");
+            }
+        }
         const int64_t m = rank_of(node.get_output_partial_shape(0));
         if (m < 0)
             fail(node, "the output rank is dynamic");
@@ -621,8 +649,15 @@ private:
             return reshape_sizes(node, data);
         if (data.kind == State::REPLICATED)
             fail(node, "Replicated data reshaped with a rank-dependent target shape");
-        if (data.kind == State::PARTIAL)
-            fail(node, "input 0 is a Partial sum, which may only enter a TPAllReduce");
+        if (data.kind == State::PARTIAL) {
+            for (size_t i = 1; i < in.size(); ++i) {
+                if (in[i].kind != State::REPLICATED)
+                    fail(node,
+                         is_reshape ? "the target shape for a Partial sum must be Replicated"
+                                    : "the axes input for a Partial sum must be Replicated");
+            }
+            return data;
+        }
         for (size_t i = 1; i < in.size(); ++i) {
             if (!is_reshape && in[i].kind != State::REPLICATED)
                 fail(node, "the axes input is not Replicated");
@@ -992,6 +1027,13 @@ private:
     }
 
     State reduction(const ov::Node& node, const std::vector<State>& in) {
+        if (in[0].kind == State::PARTIAL) {
+            if (!ov::is_type<ov::op::v1::ReduceSum>(&node))
+                fail(node, "no sharding rule for reducing " + describe(in[0]));
+            if (in[1].kind != State::REPLICATED)
+                fail(node, "the reduction axes are not Replicated");
+            return in[0];
+        }
         if (in[0].kind != State::SPLIT || in[1].kind != State::REPLICATED)
             fail(node, "no sharding rule for reducing " + describe(in[0]));
         const auto rank = rank_of(node.get_input_partial_shape(0));
