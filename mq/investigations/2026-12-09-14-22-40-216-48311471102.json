@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-14-22-40-216-48311471102",
+  "timestamp": "2026-12-09T14:22:40Z",
+  "run_id": "48311471102",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48311471102",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Debug)",
+  "pr_number": "40805",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40805",
+  "author": "praasz",
+  "category": "Code Issue",
+  "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "MSVC C3481 'OV_CAPTURE_CPY_AND_THIS: lambda capture variable not found' in fuse_moe_shared_expert.cpp; cascading C3493/C2326 errors; ninja build stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_debug",
+      "conclusion": "failure",
+      "symptom": "Overall status gate fails because the Build job failed (exit code 1)"
+    }
+  ],
+  "key_errors": [
+    "~~~text\nsrc/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp(181): error C3481: 'OV_CAPTURE_CPY_AND_THIS': lambda capture variable not found\nsrc/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp(184): error C3493: 'moe_m' cannot be implicitly captured because no default capture mode has been specified\nsrc/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp(186): error C3493: 'this' cannot be implicitly captured because no default capture mode has been specified\n~~~",
+    "~~~text\nsrc/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp(222): error C2737: 'shared_weights': const object must be initialized\nsrc/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp(260): error C2326: 'bool ov::intel_gpu::FuseMOECompressedSharedExpert::{ctor}::<lambda_2>::operator ()(ov::pass::pattern::Matcher &) const': function cannot access 'gate_gate_wei_m'\n~~~",
+    "~~~text\nFAILED: src/plugins/intel_gpu/CMakeFiles/openvino_intel_gpu_plugin.dir/src/plugin/transformations/fuse_moe_shared_expert.cpp.obj\nninja: build stopped: subcommand failed.\n~~~"
+  ],
+  "root_cause": "PR #40805 (title: 'Remove OV_CAPTURE_CPY_AND_THIS workaround macro') removes the macro from src/common/util/include/openvino/util/pp.hpp. In the merge-group build the macro is undefined, but src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp still uses it as a lambda capture at line 181 (MSVC C3481), which cascades into C3493/C2326/C2737 errors and stops the build. The base checkout (master 21c22105, where the macro is still defined) also uses it at lines 92 and 181. The Windows log reports no error at line 92, so the merge-group copy of that file may differ from base. The PR changed-file list in pr-info.json is truncated (100 of 212 files), so it was not checked for this file.",
+  "reproduction_steps": "N/A (MSVC build in CI). Locally: in a tree where pp.hpp no longer defines OV_CAPTURE_CPY_AND_THIS, run `git grep -n OV_CAPTURE_CPY_AND_THIS -- src/plugins/intel_gpu` and confirm a hit in fuse_moe_shared_expert.cpp reproduces the compile error.",
+  "recommended_actions": [
+    "Check the merge-group version of fuse_moe_shared_expert.cpp for remaining OV_CAPTURE_CPY_AND_THIS captures (at least line 181) and replace them with the capture form PR #40805 adopts (for example [=, this], or [=] where this is unused).",
+    "Before merging, run `git grep -n OV_CAPTURE_CPY_AND_THIS` on the PR head to confirm no hits remain, and re-run the Windows and Linux builds.",
+    "Consider rebasing PR #40805 onto current master if the file changed after the PR branched."
+  ],
+  "prevention_strategies": "When removing a widely used macro, grep the full tree at the merge-group base (not only the PR diff) and rebase close to merge time. Add a CI guard or a pre-merge grep for removed macro names.",
+  "historical_context": "The same signature (dd17ac9a421ab56a) was recorded on PR #40805 (run 48274955918, Linux Ubuntu 24.04 Python 3.12), PR #40590 (run 48275987419, Clang-tidy static analysis), PR #40680 (run 48276129416, Windows Release), and PR #40805 again (run 48311470471, Manylinux 2_28). Linux (GCC) reports \"'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope\"; MSVC reports C3481. Both mean the macro is undefined in the build tree. No prior resolution is recorded in the repo-memory."
+}
