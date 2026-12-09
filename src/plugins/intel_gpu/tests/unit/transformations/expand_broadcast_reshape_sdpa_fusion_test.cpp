@@ -650,7 +650,10 @@ class ExpandBroadReshapeSDPAFusionFlatKV : public TransformationTestsF,
                                            public WithParamInterface<std::tuple<bool, bool, bool>> {};
 
 TEST_P(ExpandBroadReshapeSDPAFusionFlatKV, KeepsUnflatteningReshape) {
-    const auto [shared_5d_reshape, special_zero, copy_batch] = GetParam();
+    const auto& params = GetParam();
+    const bool shared_5d_reshape = std::get<0>(params);
+    const bool special_zero = std::get<1>(params);
+    const bool copy_batch = std::get<2>(params);
     std::vector<int64_t> order = {0, 2, 1, 3};
     std::vector<int64_t> out_order = {0, 1, 2, 3};
     auto q_shape = copy_batch ? ov::PartialShape{-1, 1, 16, 256} : ov::PartialShape{1, -1, 16, 256};
