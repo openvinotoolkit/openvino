@@ -9,6 +9,7 @@
 #include <cmath>
 #include <functional>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "openvino/openvino.hpp"
@@ -19,19 +20,38 @@ namespace CPUTestUtils {
 // model with its own constants, initialized with the original fixture values. Recompiling the
 // tested model is not enough: Constant clones share their buffer, which the CPU plugin can use
 // directly, so an in-place write in the reused request could also corrupt the reference.
+// The reused request binds the caller's tensors. Each fresh request gets its own copy of A or B,
+// taken before the first inference, so a reused request that changes an input in place on
+// call 1 is still compared on call 3 against the original A.
 inline void check_reused_request(ov::Core& core,
                                  const std::function<std::shared_ptr<ov::Model>()>& make_reference_model,
                                  const ov::AnyMap& config,
                                  ov::CompiledModel& compiled,
                                  const std::vector<ov::Tensor>& inputs_a,
                                  const std::vector<ov::Tensor>& inputs_b) {
+    const auto copy_inputs = [](const std::vector<ov::Tensor>& inputs) {
+        std::vector<ov::Tensor> copies;
+        for (const auto& input : inputs) {
+            copies.emplace_back(input.get_element_type(), input.get_shape());
+            input.copy_to(copies.back());
+        }
+        return copies;
+    };
+    const auto original_a = copy_inputs(inputs_a);
+    const auto original_b = copy_inputs(inputs_b);
+
     auto reused = compiled.create_infer_request();
+    const std::vector<std::pair<const std::vector<ov::Tensor>*, const std::vector<ov::Tensor>*>> calls{
+        {&inputs_a, &original_a},
+        {&inputs_b, &original_b},
+        {&inputs_a, &original_a}};
     size_t call = 0;
-    for (const auto* inputs : {&inputs_a, &inputs_b, &inputs_a}) {
+    for (const auto& [inputs, originals] : calls) {
         SCOPED_TRACE(::testing::Message() << "Inference call " << ++call);
         auto fresh = core.compile_model(make_reference_model(), "CPU", config).create_infer_request();
+        const auto fresh_inputs = copy_inputs(*originals);
         for (size_t i = 0; i < inputs->size(); ++i) {
-            fresh.set_input_tensor(i, inputs->at(i));
+            fresh.set_input_tensor(i, fresh_inputs[i]);
             reused.set_input_tensor(i, inputs->at(i));
         }
         fresh.infer();
