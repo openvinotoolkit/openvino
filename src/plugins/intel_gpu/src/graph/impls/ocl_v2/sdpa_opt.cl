@@ -2550,6 +2550,31 @@ KERNEL(sdpa_opt)(
             // Partition-local FP32 accumulator: avoids losing small partition contributions to ULP rounding
             // when adding directly into a large running output_acc before later cancellation.
             MAKE_VECTOR_TYPE(SOFTMAX_ACCUMULATOR_TYPE, TARGET_SEQ_LEN_BLOCK_SIZE) acc_output_res = SOFTMAX_ACCUMULATOR_VAL_ZERO;
+#if !IS_FLASHATTEN_V2
+            SOFTMAX_ACCUMULATOR_TYPE scale_prev_lane = SOFTMAX_ACCUMULATOR_VAL_ONE;
+            SOFTMAX_ACCUMULATOR_TYPE scale_cur_lane = SOFTMAX_ACCUMULATOR_VAL_ONE;
+            {
+                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_prev = slm_exp_sum_prev[sglid];
+                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_cur = slm_exp_sum_cur[sglid];
+                const SOFTMAX_ACCUMULATOR_TYPE max_val_prev = slm_max_val_prev[sglid];
+                const SOFTMAX_ACCUMULATOR_TYPE max_val_cur = slm_max_val_cur[sglid];
+
+                const SOFTMAX_ACCUMULATOR_TYPE total_max = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_val_prev, max_val_cur);
+                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_prev = exp_sum_prev * native_exp(max_val_prev - total_max);
+                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_cur = exp_sum_cur * native_exp(max_val_cur - total_max);
+                const SOFTMAX_ACCUMULATOR_TYPE updated_total_exp_sum = updated_exp_sum_prev + updated_exp_sum_cur;
+
+                const bool rescale = (start_partition_idx > 0) && (updated_total_exp_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO);
+                scale_prev_lane = rescale ? (updated_exp_sum_prev / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
+                scale_cur_lane = rescale ? (updated_exp_sum_cur / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
+
+                barrier(CLK_LOCAL_MEM_FENCE);
+                if (sgid == 0 && sglid < seq_idx_end) {
+                    slm_exp_sum_prev[sglid] = updated_total_exp_sum;
+                    slm_max_val_prev[sglid] = total_max;
+                }
+            }
+#endif
 #if IS_PAGED_ATTENTION
             const uint value_pitch = (V_HEAD_SIZE * NUM_KV_HEADS + INPUT2_PAD_BEFORE_FEATURE_NUM + INPUT2_PAD_AFTER_FEATURE_NUM);
 #else
@@ -2913,48 +2938,24 @@ KERNEL(sdpa_opt)(
             }
 
             // Rescale and merge this partition's local FP32 sum into output_acc once per partition.
-#if IS_FLASHATTEN_V2
-            // protect slm_qk_vals as it is read in w*v stage and written in next round q*k stage (or final SG reduction).
-            barrier(CLK_LOCAL_MEM_FENCE);
-
-            // Keep the explicit start_partition_idx > 0 guard: slm_update_factor can be 1 for an all-masked first block.
+            // On IS_FLASHATTEN_V2, keep the explicit start_partition_idx > 0 guard because slm_update_factor
+            // can be 1 for an all-masked first block. On !IS_FLASHATTEN_V2, scale_prev_lane and scale_cur_lane
+            // are both 1 on the first partition.
             for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
+#if IS_FLASHATTEN_V2
                 if (start_partition_idx > 0) {
                     output_acc[seq_idx] = output_acc[seq_idx] * slm_update_factor[seq_idx] + acc_output_res[seq_idx];
                 } else {
                     output_acc[seq_idx] = acc_output_res[seq_idx];
                 }
+#else
+                output_acc[seq_idx] = output_acc[seq_idx] * sub_group_broadcast(scale_prev_lane, seq_idx) +
+                                      acc_output_res[seq_idx] * sub_group_broadcast(scale_cur_lane, seq_idx);
+#endif
             }
-#else /*!IS_FLASHATTEN_V2*/
-            {
-                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_prev = slm_exp_sum_prev[sglid];
-                const SOFTMAX_ACCUMULATOR_TYPE exp_sum_cur = slm_exp_sum_cur[sglid];
-                const SOFTMAX_ACCUMULATOR_TYPE max_val_prev = slm_max_val_prev[sglid];
-                const SOFTMAX_ACCUMULATOR_TYPE max_val_cur = slm_max_val_cur[sglid];
 
-                // protect slm_qk_vals and slm_{exp_sum,max_val}_prev before updating them or starting the next Q*K round.
-                barrier(CLK_LOCAL_MEM_FENCE);
-
-                const SOFTMAX_ACCUMULATOR_TYPE total_max = SOFTMAX_ACCUMULATOR_MAX_FUNC(max_val_prev, max_val_cur);
-                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_prev = exp_sum_prev * native_exp(max_val_prev - total_max);
-                const SOFTMAX_ACCUMULATOR_TYPE updated_exp_sum_cur = exp_sum_cur * native_exp(max_val_cur - total_max);
-                const SOFTMAX_ACCUMULATOR_TYPE updated_total_exp_sum = updated_exp_sum_prev + updated_exp_sum_cur;
-
-                const bool rescale = (start_partition_idx > 0) && (updated_total_exp_sum > SOFTMAX_ACCUMULATOR_VAL_ZERO);
-                const SOFTMAX_ACCUMULATOR_TYPE scale_prev_lane = rescale ? (updated_exp_sum_prev / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
-                const SOFTMAX_ACCUMULATOR_TYPE scale_cur_lane = rescale ? (updated_exp_sum_cur / updated_total_exp_sum) : SOFTMAX_ACCUMULATOR_VAL_ONE;
-
-                for (uint seq_idx = 0; seq_idx < seq_idx_end; seq_idx++) {
-                    output_acc[seq_idx] = output_acc[seq_idx] * sub_group_broadcast(scale_prev_lane, seq_idx) +
-                                          acc_output_res[seq_idx] * sub_group_broadcast(scale_cur_lane, seq_idx);
-                }
-
-                if (sgid == 0 && sglid < seq_idx_end) {
-                    slm_exp_sum_prev[sglid] = updated_total_exp_sum;
-                    slm_max_val_prev[sglid] = total_max;
-                }
-            }
-#endif /*!IS_FLASHATTEN_V2*/
+            // protect slm_qk_vals as it is read in w*v stage and written in next round q*k stage (or final SG reduction).
+            barrier(CLK_LOCAL_MEM_FENCE);
         } /* end of QK*V calculation */
     } /* end of iter over source sequence length */
 
