@@ -196,12 +196,11 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
     cl_context ocl_context = nullptr;
     cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(ocl_context), &ocl_context, nullptr);
     expect_success(error, ocl_context, "[GPU] Failed to get OCL context from image");
-    const auto get_alloc_properties = get_ze_api_instance().zeImageGetAllocPropertiesExt;
     const auto ze_context = ze_ocl_interop::get_ze_context(ocl_context);
     for (const auto image : images) {
         image_owner_properties owner{};
         ze_image_allocation_ext_properties_t properties{ZE_STRUCTURE_TYPE_IMAGE_ALLOCATION_EXT_PROPERTIES, &owner};
-        const auto result = get_alloc_properties(ze_context, image, &properties);
+        const auto result = zeImageGetAllocPropertiesExt(ze_context, image, &properties);
         OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && owner.hDevice != nullptr,
                         "[GPU] Failed to query Level Zero image owner device (Error: 0x", std::hex, static_cast<uint32_t>(result), ")");
         if (owner.hDevice == device) {
