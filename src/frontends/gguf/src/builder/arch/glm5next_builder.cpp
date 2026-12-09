@@ -6,7 +6,9 @@
 //   per layer:  hc_pre -> RMSNorm -> KDA (linear) or nope MLA with k-pool DSA selection -> hc_post
 //               hc_pre -> RMSNorm -> dense SwiGLU (lead layers) or sigmoid MoE + shared expert -> hc_post
 //   head:       mean over streams -> RMSNorm -> lm_head
-// The NextN (MTP) block is not built. Weight matmuls, norms, the short convs, the delta-rule scan and the FFN
+// With LoadOptions::include_mtp_draft (BuildContext::component "mtp") the target also outputs its post-norm hidden
+// state as last_hidden_state, and the NextN block becomes an MTP draft (GgufGraph::mtp_draft) that shares the
+// target's weight leaves; see build_draft(). Weight matmuls, norms, the short convs, the delta-rule scan and the FFN
 // blocks go through the shared GGML-op translators; the stream mixing, the KDA gate algebra, MLA attention and
 // the DSA selection mask are emitted as OpenVINO ops directly.
 
@@ -94,12 +96,37 @@ Out to_f32(const Out& x) {
 
 class Glm5NextBuilder : public ModelBuilder {
 public:
-    Glm5NextBuilder(const BuildContext& context, const DecoderParameters& parameters)
-        : m_meta(context.metadata),
+    // `target` is null for the main model; the MTP draft passes the target's emitter to reuse its weight leaves.
+    Glm5NextBuilder(const BuildContext& context, const DecoderParameters& parameters, const GraphEmitter* target = nullptr)
+        : m_context(context),
+          m_parameters(parameters),
+          m_meta(context.metadata),
           m_arch(context.arch),
           m_cfg(parameters, context.weights->weights),
-          m_emit(context.weights->weights, context.arch, context.weights->translators) {
+          m_emit(context.weights->weights, context.arch, context.weights->translators),
+          m_draft(target != nullptr),
+          m_export_hidden(!context.component.empty()) {
+        OPENVINO_ASSERT(context.component.empty() || context.component == "mtp",
+                        "[GGUF] glm5next: unknown decoder component: ",
+                        context.component);
+        if (m_export_hidden) {
+            // The draft would need the target's Hadamard metadata split by weight, as DecoderBuilder does.
+            OPENVINO_ASSERT(!m_meta.get_int("prism.hadamard.version"),
+                            "[GGUF] glm5next: MTP with Hadamard-rotated weights is not supported");
+        }
+        if (m_draft) {
+            OPENVINO_ASSERT(parameters.hybrid.nextn_layers == 1,
+                            "[GGUF] glm5next: MTP requires exactly one NextN block, got ",
+                            parameters.hybrid.nextn_layers);
+            m_emit.share_weights_from(*target);
+        }
         m_cfg.configure_graph(m_emit, context.metadata);
+        auto& graph = *m_emit.graph();
+        graph.component = context.component;
+        if (m_export_hidden)
+            graph.model_contract.sequence_outputs.push_back("last_hidden_state");
+        if (m_draft)
+            graph.model_contract.sequence_inputs = {"hidden_states"};
         read_hparams();
         // every SwiGLU (routed, shared, dense lead) is clamped; llama.cpp reads one limit per layer
         auto exp = m_meta.get_float_array(m_arch + ".swiglu_clamp_exp");
@@ -118,6 +145,8 @@ public:
     }
 
     std::shared_ptr<GgufGraph> build() override {
+        if (m_draft)
+            return build_draft();
         build_inputs();
         m_emit.add_weight("token_embd.weight");
         auto embd = m_emit.add_op("GGML_OP_GET_ROWS", "embd", {"token_embd.weight", "inp_tokens"});
@@ -142,11 +171,49 @@ public:
 
         auto mean = std::make_shared<ov::op::v1::ReduceMean>(h, ci64({2}), false);  // [1, T, E]
         auto cur = reg("hc_head", reshape(mean, {1, 1, -1, m_cfg.n_embd}));
-        cur = m_emit.add_op("GGML_OP_GET_ROWS", "hc_head_rows", {cur, "inp_out_ids"});
-        cur = blocks::rms_norm(m_emit, cur, "output_norm.weight", "result_norm", m_cfg.rms_eps);
-        m_emit.add_weight("output.weight");
-        const auto logits = m_emit.add_op("GGML_OP_MUL_MAT", "result_output", {"output.weight", cur});
+        const auto logits = build_head(cur, "output_norm.weight", "output.weight");
 
+        auto graph = m_emit.graph();
+        graph->model_output_names.insert(graph->model_output_names.begin(), logits);
+        if (m_export_hidden && m_parameters.hybrid.nextn_layers > 0)
+            graph->mtp_draft = Glm5NextBuilder(m_context, m_parameters, &m_emit).build();
+        return graph;
+    }
+
+    // NextN (MTP) draft, as llama.cpp's GLM MTP graph: each token's embedding paired with the target's post-norm
+    // hidden state for that row (input "hidden_states", from the target's last_hidden_state);
+    // eh_proj on [enorm(emb), hnorm(h)], then one MLA + DSA layer with its own caches and the MoE + shared expert, no
+    // mHC; then shared_head_norm and the head. Outputs logits and its own post-norm hidden state.
+    std::shared_ptr<GgufGraph> build_draft() {
+        build_inputs();
+        const int il = m_cfg.n_layer;  // the NextN block follows the trunk
+        const std::string p = "blk." + std::to_string(il) + ".";
+        auto hidden = m_emit.add_input("hidden_states", f32, ps({D, D, m_cfg.n_embd}));
+        reg("mtp_hidden", std::make_shared<ov::op::v0::Unsqueeze>(hidden, ci64({1})));  // [B, 1, T, E]
+        m_emit.add_weight("token_embd.weight");
+        auto embd = m_emit.add_op("GGML_OP_GET_ROWS", "embd", {"token_embd.weight", "inp_tokens"});
+        m_emit.value(embd).get_node_shared_ptr()->get_rt_info()["gguf.token_embedding"] = true;
+        auto e = blocks::rms_norm(m_emit, embd, p + "nextn.enorm.weight", p + "mtp_enorm", m_cfg.rms_eps);
+        auto hn = blocks::rms_norm(m_emit, "mtp_hidden", p + "nextn.hnorm.weight", p + "mtp_hnorm", m_cfg.rms_eps);
+        auto cat = reg(p + "mtp_cat", std::make_shared<ov::op::v0::Concat>(ov::OutputVector{val(e), val(hn)}, -1));
+        const auto cur0 = mm(p + "nextn.eh_proj.weight", cat, p + "mtp_eh_proj");
+        auto x = blocks::rms_norm(m_emit, cur0, p + "attn_norm.weight", p + "attn_norm", m_cfg.rms_eps);
+        // After SDPAToPagedAttention the draft's residual stream is token-major ([T, 1, 1, E]) while mla() returns
+        // [1, 1, T, E]: give the attention output the residual's shape, or the Add broadcasts to [T, 1, T, E].
+        const auto sub = reg(
+            p + "mtp_attn_out",
+            std::make_shared<ov::op::v1::Reshape>(val(mla(il, x)),
+                                                  std::make_shared<ov::op::v3::ShapeOf>(val(cur0), ov::element::i64),
+                                                  false));
+        auto ffn_inp = m_emit.add_op("GGML_OP_ADD", p + "mtp_ffn_inp", {sub, cur0});
+        x = blocks::rms_norm(m_emit, ffn_inp, p + "ffn_norm.weight", p + "ffn_norm", m_cfg.rms_eps);
+        const auto ffn = blocks::moe_ffn(m_emit, m_cfg, p, x);
+        auto out = m_emit.add_op("GGML_OP_ADD", p + "mtp_post_ffn", {ffn, ffn_inp});
+        const auto norm = m_emit.has_weight(p + "nextn.shared_head_norm.weight") ? p + "nextn.shared_head_norm.weight"
+                                                                                 : std::string("output_norm.weight");
+        const auto head = m_emit.has_weight(p + "nextn.shared_head_head.weight") ? p + "nextn.shared_head_head.weight"
+                                                                                 : std::string("output.weight");
+        const auto logits = build_head(out, norm, head);
         auto graph = m_emit.graph();
         graph->model_output_names.insert(graph->model_output_names.begin(), logits);
         return graph;
@@ -213,6 +280,23 @@ private:
     std::string mm(const std::string& w, const std::string& x, const std::string& name) {
         m_emit.add_weight(w);
         return m_emit.add_op("GGML_OP_MUL_MAT", name, {w, x});
+    }
+
+    // Final norm and LM head on the rows in inp_out_ids. With the MTP component the norm runs on every row first and
+    // is exported as last_hidden_state (the draft's hidden_states input); RMSNorm is per row, so the selected rows
+    // are unchanged.
+    std::string build_head(std::string cur, const std::string& norm_weight, const std::string& head_weight) {
+        if (m_export_hidden) {
+            cur = blocks::rms_norm(m_emit, cur, norm_weight, "result_norm", m_cfg.rms_eps);
+            (*m_emit.graph()->values)["last_hidden_state"] = m_emit.value(cur);
+            m_emit.graph()->model_output_names.push_back("last_hidden_state");
+            cur = m_emit.add_op("GGML_OP_GET_ROWS", "result_norm_selected", {cur, "inp_out_ids"});
+        } else {
+            cur = m_emit.add_op("GGML_OP_GET_ROWS", "hc_head_rows", {cur, "inp_out_ids"});
+            cur = blocks::rms_norm(m_emit, cur, norm_weight, "result_norm", m_cfg.rms_eps);
+        }
+        m_emit.add_weight(head_weight);
+        return m_emit.add_op("GGML_OP_MUL_MAT", "result_output", {head_weight, cur});
     }
 
     void build_inputs() {
@@ -497,10 +581,14 @@ private:
         return mla_public_dsa(il, x, qr, q_abs, C);
     }
 
+    BuildContext m_context;
+    DecoderParameters m_parameters;
     GgufMetadata m_meta;
     std::string m_arch;
     DecoderConfig m_cfg;
     GraphEmitter m_emit;
+    bool m_draft = false;
+    bool m_export_hidden = false;
 
     int64_t m_hc = 4, m_sk_iters = 20, m_n_head = 0, m_kda_hd = 0, m_d_conv = 4;
     int64_t m_q_lora = 0, m_kv_lora = 0, m_hd_mla = 0, m_hd_v_mla = 0;
