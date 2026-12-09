@@ -271,7 +271,13 @@ if(ENABLE_ONEDNN_FOR_GPU)
             INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<BUILD_INTERFACE:${LIB_INCLUDE_DIRS}>"
             INTERFACE_COMPILE_DEFINITIONS "${LIB_DEFINITIONS}"
         )
-        add_dependencies(onednn_gpu_tgt${SUFFIX} onednn_gpu_build${SUFFIX})
+        if(OV_TIDY_STAGED_ONEDNN_HEADERS)
+            if(NOT GPU_RUNTIME STREQUAL "SYCL" OR NOT EXISTS "${ONEDNN_INSTALL_DIR}/include/oneapi/dnnl/dnnl_config.h")
+                message(FATAL_ERROR "Staged oneDNN headers are required for the SYCL clang-tidy object build")
+            endif()
+        else()
+            add_dependencies(onednn_gpu_tgt${SUFFIX} onednn_gpu_build${SUFFIX})
+        endif()
 
         if(NOT BUILD_SHARED_LIBS)
             ov_install_static_lib(onednn_gpu_tgt${SUFFIX} ${OV_CPACK_COMP_CORE})

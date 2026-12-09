@@ -75,12 +75,36 @@ if [[ "$(uname -m)" == aarch64 ]]; then
     firebuild_options+=(-o 'processes.dont_intercept+="scons"')
 fi
 
+# Read the runner process's cgroup before and after each Firebuild pass.
+read_cpu_counters() {
+    awk '$1 == "usage_usec" { usage = $2 }
+         $1 == "throttled_usec" { throttled = $2 }
+         END { if (usage != "") print usage, throttled + 0 }' "$1"
+}
+
+cpu_group=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
+cpu_dir="/sys/fs/cgroup${cpu_group}"
 firebuild -z
+cpu_before=
+if [[ -n "$cpu_group" && -r "$cpu_dir/cpu.stat" ]]; then
+    read -r cpu_before throttled_before < <(read_cpu_counters "$cpu_dir/cpu.stat") || true
+fi
+
 start=$(date +%s%3N)
 status=0
 "${analysis_env[@]}" firebuild "${firebuild_options[@]}" -- "$@" || status=$?
 elapsed=$(( $(date +%s%3N) - start ))
 printf 'Firebuild %s pass took %s ms\n' "$pass_name" "$elapsed"
+if [[ -n "$cpu_before" && "$elapsed" -gt 0 ]] &&
+        read -r cpu_after throttled_after < <(read_cpu_counters "$cpu_dir/cpu.stat"); then
+    used=$((cpu_after - cpu_before))
+    throttled=$((throttled_after - throttled_before))
+    awk -v used="$used" -v elapsed="$elapsed" -v throttled="$throttled" \
+        'BEGIN { printf "Build cgroup averaged %.2f CPUs, throttled %.3f s\n", used / (1000 * elapsed), throttled / 1000000 }'
+    if [[ -r "$cpu_dir/cpu.max" ]]; then
+        printf 'Build cgroup CPU quota and period: %s\n' "$(<"$cpu_dir/cpu.max")"
+    fi
+fi
 printf '\n### Firebuild %s pass\n\n%s ms\n\n```text\n' "$pass_name" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
 firebuild -s | tee -a "$GITHUB_STEP_SUMMARY"
 printf '```\n' >> "$GITHUB_STEP_SUMMARY"
