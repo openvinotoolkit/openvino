@@ -172,6 +172,8 @@ KERNEL (permute_f_y_axes)(
 #if HAS_FUSED_OPS
     // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs vector alignment. Output rows
     // have F elements, so use it only when F keeps every vector aligned; otherwise apply the fused ops per element.
+    // The fused inputs are static along the vector axis (checked when the kernel is selected), so none of them
+    // broadcasts along it at run time.
     const bool vector_store = INPUT0_FEATURE_NUM % VEC_SIZE == 0;
 #else
     const bool vector_store = true;
@@ -197,7 +199,7 @@ KERNEL (permute_f_y_axes)(
 #if HAS_FUSED_OPS
                     ACCUMULATOR_TYPE res = transpose_buf[bf_local][j_vec + k];
                     FUSED_OPS;
-                    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = TO_OUTPUT_TYPE(FUSED_OPS_RESULT);
+                    output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
 #else
                     output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] =
                         TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(transpose_buf[bf_local][j_vec + k]));

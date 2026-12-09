@@ -23,7 +23,10 @@
 #include "permute_inst.h"
 
 #include <cmath>
+#include <cstring>
+#include <functional>
 #include <limits>
+#include <optional>
 #include <type_traits>
 
 using namespace cldnn;
@@ -2940,13 +2943,35 @@ TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
 }
 
 namespace {
+// Optional parts of test_permute_f_y_axes_dynamic.
+struct FYAxesDynamicExtra {
+    // Compile-time shape of the fused multiply operand; the output shape of the permute when not set.
+    std::optional<ov::PartialShape> scale_dyn_shape;
+    // Run-time shape of the operand for an output shape (it broadcasts along dims of size 1); the output shape when not set.
+    std::function<ov::Shape(const ov::Shape&)> scale_shape;
+    // Gives the output of the permute one element of upper X padding.
+    bool pad_output_x = false;
+};
+
+// True if the bf16 value is the product rounded either way: at an exact tie the kernel can round the other way than
+// ov::bfloat16 (to even), so both neighbors of the product are accepted.
+bool is_bf16_product(ov::bfloat16 actual, float product) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &product, sizeof(bits));
+    const auto lower = static_cast<uint16_t>(bits >> 16);
+    const auto upper = static_cast<uint16_t>((bits & 0xFFFFu) != 0 ? lower + 1 : lower);
+    const float value = static_cast<float>(actual);
+    return value == static_cast<float>(ov::bfloat16::from_bits(lower)) ||
+           value == static_cast<float>(ov::bfloat16::from_bits(upper));
+}
+
 // Runs a planar F-Y swap on one dynamic network over several shapes, optionally with a fused multiply, and checks that
 // the shape-agnostic permute_f_y_axes kernel serves all of them, including F and Y that are not multiples of its tile.
 // With expect_f_y_axes == false it checks that another kernel serves them.
 template <typename T>
 void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov::PartialShape& dyn_shape,
                                    const std::vector<ov::Shape>& shapes, bool fuse_multiply,
-                                   bool expect_f_y_axes = true) {
+                                   bool expect_f_y_axes = true, const FYAxesDynamicExtra& extra = {}) {
     auto& engine = get_test_engine();
     tests::random_generator rg(GET_SUITE_NAME);
     const auto dt = ov::element::from<T>();
@@ -2956,9 +2981,13 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
         out_dyn_shape.push_back(dyn_shape[o]);
     }
 
-    topology topology(input_layout("input", layout{dyn_shape, dt, fmt}), permute("permute", input_info("input"), order));
+    auto permute_prim = permute("permute", input_info("input"), order);
+    if (extra.pad_output_x) {
+        permute_prim.output_paddings = {padding({0, 0, 0, 0}, {0, 0, 0, 1})};
+    }
+    topology topology(input_layout("input", layout{dyn_shape, dt, fmt}), permute_prim);
     if (fuse_multiply) {
-        topology.add(input_layout("scale", layout{out_dyn_shape, dt, fmt}),
+        topology.add(input_layout("scale", layout{extra.scale_dyn_shape.value_or(out_dyn_shape), dt, fmt}),
                      eltwise("mul", input_info("permute"), input_info("scale"), eltwise_mode::prod),
                      reorder("out", input_info("mul"), fmt, dt));
     } else {
@@ -2981,9 +3010,10 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
                                                      : rg.generate_random_1d<T>(input->count(), -8, 8);
         set_values(input, input_data);
         network.set_input_data("input", input);
+        const ov::Shape scale_shape = extra.scale_shape ? extra.scale_shape(out_shape) : out_shape;
         std::vector<T> scale_data;
         if (fuse_multiply) {
-            auto scale = engine.allocate_memory(layout{ov::PartialShape(out_shape), dt, fmt});
+            auto scale = engine.allocate_memory(layout{ov::PartialShape(scale_shape), dt, fmt});
             scale_data = rg.generate_random_1d<T>(scale->count(), -2, 2);
             set_values(scale, scale_data);
             network.set_input_data("scale", scale);
@@ -2995,24 +3025,36 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
         ASSERT_NE(impl, nullptr);
         ASSERT_TRUE(impl->is_dynamic()) << "shape " << shape;
         if (expect_f_y_axes) {
-            ASSERT_EQ(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
+            EXPECT_EQ(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
         } else {
-            ASSERT_NE(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
+            EXPECT_NE(impl->get_kernel_name(), "permute_f_y_axes") << "shape " << shape;
         }
         ASSERT_EQ(permute_inst->get_node().has_fused_primitives(), fuse_multiply);
         ASSERT_EQ(outputs.at("out").get_layout().get_partial_shape(), ov::PartialShape(out_shape));
 
         const auto in_strides = ov::row_major_strides(shape);
         const auto out_strides = ov::row_major_strides(out_shape);
+        const auto scale_strides = ov::row_major_strides(scale_shape);
         cldnn::mem_lock<T, mem_lock_type::read> output_ptr(outputs.at("out").get_memory(), get_test_stream());
         for (size_t out_idx = 0; out_idx < ov::shape_size(out_shape); ++out_idx) {
             size_t in_idx = 0;
+            size_t scale_idx = 0;
             for (size_t d = 0; d < out_shape.size(); ++d) {
-                in_idx += (out_idx / out_strides[d] % out_shape[d]) * in_strides[order[d]];
+                const size_t idx = out_idx / out_strides[d] % out_shape[d];
+                in_idx += idx * in_strides[order[d]];
+                scale_idx += (scale_shape[d] == 1 ? 0 : idx) * scale_strides[d];
             }
             T expected = input_data[in_idx];
             if (fuse_multiply) {
-                expected = static_cast<T>(static_cast<float>(expected) * static_cast<float>(scale_data[out_idx]));
+                const float product = static_cast<float>(expected) * static_cast<float>(scale_data[scale_idx]);
+                if constexpr (std::is_same<T, ov::bfloat16>::value) {
+                    ASSERT_TRUE(is_bf16_product(output_ptr[out_idx], product))
+                        << "shape " << shape << ", out_idx " << out_idx << ": "
+                        << static_cast<float>(output_ptr[out_idx]) << " vs " << product;
+                    continue;
+                } else {
+                    expected = static_cast<T>(product);
+                }
             }
             ASSERT_EQ(output_ptr[out_idx], expected) << "shape " << shape << ", out_idx " << out_idx;
         }
@@ -3021,14 +3063,19 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
 
 template <typename T>
 void test_permute_f_y_axes_dynamic_all(bool fuse_multiply) {
-    // F dynamic, Y a multiple of the tile (LFM3-VL conv block, first Transpose).
-    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, -1, 48}, {{1, 37, 48}, {2, 16, 48}, {1, 5, 48}}, fuse_multiply);
-    // Y dynamic (LFM3-VL conv block, second Transpose).
+    // Y dynamic, F a multiple of the tile (LFM3-VL conv block, second Transpose).
     test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {1, 48, -1}, {{1, 48, 37}, {1, 48, 3}, {1, 48, 64}}, fuse_multiply);
-    // Everything dynamic, F and Y not multiples of the tile, single rows and columns.
-    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, -1, -1}, {{2, 19, 23}, {1, 1, 17}, {3, 33, 1}}, fuse_multiply);
+    // Y dynamic, F static but not a multiple of the vector size: fused ops run per element.
+    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, 37, -1}, {{2, 37, 19}, {1, 37, 1}, {3, 37, 33}}, fuse_multiply);
+    test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, 3, -1}, {{2, 3, 19}, {1, 3, 17}, {3, 3, 1}}, fuse_multiply);
     // x > 1: the copy along X (LFM3-VL attention Transposes).
     test_permute_f_y_axes_dynamic<T>({0, 2, 1, 3}, {-1, -1, 4, 8}, {{1, 13, 4, 8}, {2, 3, 4, 8}}, fuse_multiply);
+    if (!fuse_multiply) {
+        // F dynamic (LFM3-VL conv block, first Transpose).
+        test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, -1, 48}, {{1, 37, 48}, {2, 16, 48}, {1, 5, 48}}, false);
+        // Everything dynamic, F and Y not multiples of the tile, single rows and columns.
+        test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, -1, -1}, {{2, 19, 23}, {1, 1, 17}, {3, 33, 1}}, false);
+    }
 }
 }  // namespace
 
@@ -3052,6 +3099,10 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_bf16) {
     test_permute_f_y_axes_dynamic_all<ov::bfloat16>(false);
 }
 
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_multiply_bf16) {
+    test_permute_f_y_axes_dynamic_all<ov::bfloat16>(true);
+}
+
 TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_i8) {
     test_permute_f_y_axes_dynamic_all<int8_t>(false);
 }
@@ -3069,4 +3120,29 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_i32) {
 TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_dynamic_or_odd_x) {
     test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, -1}, {{1, 13, 4, 8}, {2, 3, 5, 1}}, false, false);
     test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, 4, 5}, {{1, 13, 4, 5}, {2, 3, 4, 5}}, false, false);
+}
+
+// The fused vector load reads VEC_SIZE elements of an operand along the vector axis. An operand that is dynamic along
+// that axis may have extent 1 at run time (broadcast), which the load would not handle, so another kernel must serve it.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_dynamic_vector_axis_keeps_other_kernel) {
+    // x == 1: the vector axis is the output Y. The first shape broadcasts the operand along it.
+    FYAxesDynamicExtra along_y;
+    along_y.scale_shape = [](const ov::Shape& out) {
+        return out[0] == 1 ? ov::Shape{out[0], out[1], 1, out[3]} : out;
+    };
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 4, 3, 1}, {2, 5, 7, 1}}, true, false, along_y);
+    // x > 1: the vector axis is X. The first shape broadcasts the operand along it.
+    FYAxesDynamicExtra along_x;
+    along_x.scale_dyn_shape = ov::PartialShape{-1, -1, -1, -1};
+    along_x.scale_shape = [](const ov::Shape& out) {
+        return out[0] == 1 ? ov::Shape{out[0], out[1], out[2], 1} : out;
+    };
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, 4, 8}, {{1, 13, 4, 8}, {2, 3, 4, 8}}, true, false, along_x);
+}
+
+// With x == 1 the tile reads and writes VEC_SIZE contiguous Y elements, which X padding would break.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_padded_x) {
+    FYAxesDynamicExtra padded;
+    padded.pad_output_x = true;
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 13, 32, 1}, {2, 3, 5, 1}}, false, false, padded);
 }

@@ -250,6 +250,24 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         if (!is_swapping_f_with_y(params.order)) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
+        // With x == 1 the tile reads and writes VEC_SIZE contiguous Y elements, which X padding would break.
+        const auto has_x_padding = [](const DataTensor& t) {
+            return t.X().pad.is_dynamic || t.X().pad.Total() != 0;
+        };
+        if (in.X().v == 1 && (has_x_padding(in) || has_x_padding(out))) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
+        // otherwise). An input that is dynamic along it can have extent 1 at run time and has to broadcast, so
+        // another kernel must serve it.
+        const bool vec_axis_is_y = in.X().v == 1;
+        for (const auto& fused_op : params.fused_ops) {
+            for (const auto& tensor : fused_op.tensors) {
+                if ((vec_axis_is_y ? tensor.Y() : tensor.X()).is_dynamic) {
+                    DO_NOT_USE_THIS_KERNEL(p.layerID);
+                }
+            }
+        }
         return true;
     }
 
