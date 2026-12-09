@@ -16,6 +16,7 @@
 #include <limits>
 
 #include "fully_connected_inst.h"
+#include "fully_connected/fully_connected_kernel_swiglu_mixed.h"
 #include "fusion_test_common.hpp"
 #include "intel_gpu/op/fully_connected.hpp"
 #include "openvino/opsets/opset13.hpp"
@@ -25,6 +26,7 @@
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/experimental_mixed_swiglu.hpp"
 #include "primitive_inst.h"
+#include "swiglu/swiglu_kernel_base.h"
 #include "test_utils.h"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -1640,6 +1642,28 @@ TEST(smoke_fully_connected_mixed_swiglu, padded_weights_and_output) {
                 }
             }
         }
+    }
+}
+
+TEST(smoke_fully_connected_mixed_swiglu, selector_respects_graph_shape_boundaries) {
+    struct TestKernel : kernel_selector::FullyConnected_swiglu_mixed {
+        using FullyConnected_swiglu_mixed::Validate;
+    } kernel;
+    namespace ks = kernel_selector;
+    for (const auto& test :
+         std::vector<std::tuple<size_t, size_t, bool>>{{512, 127, true}, {544, 127, false}, {544, 128, true}, {65536, 32767, true}, {65536, 32768, false}}) {
+        const auto [width, outputs, expected] = test;
+        SCOPED_TRACE(::testing::Message() << "width=" << width << " outputs=" << outputs);
+        ks::fully_connected_params params;
+        params.inputs[0] = ks::DataTensor(std::vector<size_t>{1, width, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+        params.outputs[0] = ks::DataTensor(std::vector<size_t>{1, outputs, 1, 1}, ks::Datatype::F32, ks::DataLayout::bfyx);
+        params.weights = ks::WeightsTensor(std::vector<size_t>{1, 1, width, 2 * outputs}, ks::WeightsType::F16, ks::WeightsLayout::oiyx);
+        params.engineInfo.supportedSimdSizes = {32};
+        ks::fused_operation_desc op{};
+        op.op_params =
+            std::make_shared<ks::swiglu_fuse_params>(2, outputs, 0, std::numeric_limits<float>::lowest(), std::numeric_limits<float>::max(), 1.0F, 0.0F);
+        params.fused_ops.push_back(op);
+        EXPECT_EQ(kernel.Validate(params), expected);
     }
 }
 

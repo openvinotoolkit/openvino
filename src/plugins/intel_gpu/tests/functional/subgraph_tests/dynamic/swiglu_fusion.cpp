@@ -124,7 +124,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_SwiGLUFusion_basic,
                                             ::testing::ValuesIn(input_precisions)),
                          SwiGLUFusion::getTestCaseName);
 
-TEST(MixedSwiGLUFusion, per_model_option_preserves_results) {
+TEST(MixedSwiGLUFusion, smoke_per_model_option_preserves_results) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 64});
     auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 64}, {0.01F});
     auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
@@ -181,7 +181,7 @@ TEST(MixedSwiGLUFusion, per_model_option_preserves_results) {
     }
 }
 
-TEST(MixedSwiGLUFusion, import_uses_blob_option_instead_of_gpu_wide_default) {
+TEST(MixedSwiGLUFusion, smoke_import_uses_blob_option_instead_of_gpu_wide_default) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
     auto relu = std::make_shared<ov::op::v0::Relu>(input);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{input});
@@ -221,7 +221,7 @@ TEST(MixedSwiGLUFusion, import_uses_blob_option_instead_of_gpu_wide_default) {
     }
 }
 
-TEST(MixedSwiGLUFusion, ordinary_fc_does_not_report_weights_precision) {
+TEST(MixedSwiGLUFusion, smoke_ordinary_fc_does_not_report_weights_precision) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 64});
     auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{128, 64}, {0.01F});
     auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, false, true);

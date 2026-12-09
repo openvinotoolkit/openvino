@@ -25,6 +25,18 @@ inline bool experimental_mixed_swiglu_shape_supported(size_t reduction_width, si
     return reduction_width % 32 == 0 && (reduction_width <= 512 || outputs >= 128);
 }
 
+inline bool experimental_mixed_swiglu_attributes_supported(size_t outputs,
+                                                           size_t stride,
+                                                           size_t gate_index,
+                                                           float beta,
+                                                           float up_add,
+                                                           float scale,
+                                                           float clamp_min,
+                                                           float clamp_max) {
+    return stride == outputs && gate_index <= 1 && beta == 1.0F && up_add == 0.0F && scale == -1.0F && clamp_min == std::numeric_limits<float>::lowest() &&
+           clamp_max == std::numeric_limits<float>::max();
+}
+
 inline bool experimental_mixed_swiglu_supported(const cldnn::device_info& info) {
     return info.max_work_group_size >= 32 && info.supports_fp16 && info.supports_fp16_denorms && info.supports_khr_subgroups && info.supports_intel_subgroups &&
            info.supports_intel_required_subgroup_size &&

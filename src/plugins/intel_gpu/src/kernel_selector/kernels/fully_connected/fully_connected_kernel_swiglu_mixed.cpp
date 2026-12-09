@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "common_types.h"
+#include "intel_gpu/runtime/experimental_mixed_swiglu.hpp"
 #include "kernel_selector_utils.h"
 #include "swiglu/swiglu_kernel_base.h"
 
@@ -44,7 +45,8 @@ bool FullyConnected_swiglu_mixed::Validate(const Params& params) const {
     const auto& output = fc.outputs[0];
     if (fc.is_shape_agnostic || input.is_dynamic() || output.is_dynamic() || fc.compressed || !fc.bias.empty() || fc.fused_ops.size() != 1 ||
         fc.fused_ops[0].GetType() != KernelType::SWIGLU || input.Batch().v != 1 || input.Feature().v != 1 || input.X().v != 1 || output.Batch().v != 1 ||
-        output.Feature().v != 1 || output.X().v != 1 || input.Y().v != fc.weights.IFM().v || input.Y().v % 32 != 0 || fc.weights.OFM().v != output.Y().v * 2) {
+        output.Feature().v != 1 || output.X().v != 1 || input.Y().v != fc.weights.IFM().v ||
+        !ov::intel_gpu::experimental_mixed_swiglu_shape_supported(input.Y().v, output.Y().v) || fc.weights.OFM().v != output.Y().v * 2) {
         return false;
     }
     const auto& supported = fc.engineInfo.supportedSimdSizes;
@@ -52,8 +54,14 @@ bool FullyConnected_swiglu_mixed::Validate(const Params& params) const {
         return false;
     }
     const auto glu = fc.fused_ops[0].GetOpParams<swiglu_fuse_params>();
-    return glu && glu->glu_stride == output.Y().v && glu->gate_idx <= 1 && glu->swish_beta == 1.0F && glu->up_add_val == 0.0F && glu->scale_factor == -1.0F &&
-           glu->clamp_min == std::numeric_limits<float>::lowest() && glu->clamp_max == std::numeric_limits<float>::max();
+    return glu && ov::intel_gpu::experimental_mixed_swiglu_attributes_supported(output.Y().v,
+                                                                                glu->glu_stride,
+                                                                                glu->gate_idx,
+                                                                                glu->swish_beta,
+                                                                                glu->up_add_val,
+                                                                                glu->scale_factor,
+                                                                                glu->clamp_min,
+                                                                                glu->clamp_max);
 }
 
 FullyConnected_swiglu_mixed::DispatchData FullyConnected_swiglu_mixed::SetDefault(const fully_connected_params& params,
