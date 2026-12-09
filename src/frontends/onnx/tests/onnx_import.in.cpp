@@ -46,6 +46,7 @@
 #include "openvino/op/softmax.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/util/file_util.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -6286,30 +6287,44 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_opset22) {
     test_case.run();
 }
 
+// Mirrors ov::test::TestCase: TEMPLATE is not registered in ov::Core by default.
+static ov::Core create_core_with_template_plugin() {
+    ov::Core core;
+    try {
+        core.register_plugin(
+            ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                               std::string("openvino_template_plugin") + OV_BUILD_POSTFIX),
+            "TEMPLATE");
+    } catch (...) {
+    }
+    return core;
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_precision) {
     constexpr size_t half = 20000;
     std::vector<ov::bfloat16> probabilities(half, ov::bfloat16(1.0f / 256.0f));
     probabilities.resize(2 * half, ov::bfloat16(1.0f));
 
-    ov::Core core;
-    const auto infer = [&](const Model::Ptr& model) {
+    auto core = create_core_with_template_plugin();
+    const auto infer = [&](const std::shared_ptr<Model>& model) {
         auto request = core.compile_model(model, s_device).create_infer_request();
         request.set_input_tensor(Tensor(element::bf16, Shape{probabilities.size()}, probabilities.data()));
         request.infer();
         const auto& output = request.get_output_tensor();
-        return std::vector<ov::bfloat16>(output.data<ov::bfloat16>(),
-                                         output.data<ov::bfloat16>() + output.get_size());
+        return std::vector<ov::bfloat16>(output.data<ov::bfloat16>(), output.data<ov::bfloat16>() + output.get_size());
     };
     const auto check_result = [&](const std::vector<ov::bfloat16>& result) {
         ASSERT_EQ(result.size(), probabilities.size());
         EXPECT_TRUE(std::all_of(result.begin() + half, result.end(), [](ov::bfloat16 value) {
             return value == ov::bfloat16(1.0f);
         }));
-        const auto low_probability_mean =
-            std::accumulate(result.begin(), result.begin() + half, 0.0f, [](float sum, ov::bfloat16 value) {
-                return sum + static_cast<float>(value);
-            }) /
-            half;
+        const auto low_probability_mean = std::accumulate(result.begin(),
+                                                          result.begin() + half,
+                                                          0.0f,
+                                                          [](float sum, ov::bfloat16 value) {
+                                                              return sum + static_cast<float>(value);
+                                                          }) /
+                                          half;
         EXPECT_NEAR(low_probability_mean, 1.0f / 256.0f, 0.001f);
     };
 
@@ -6367,7 +6382,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_seed_dynamic_shape) {
     std::vector<float> probabilities(half, 0.25f);
     probabilities.resize(2 * half, 0.75f);
 
-    ov::Core core;
+    auto core = create_core_with_template_plugin();
     const auto infer = [&]() {
         auto request = core.compile_model(model, s_device).create_infer_request();
         request.set_input_tensor(ov::Tensor(element::f32, Shape{probabilities.size()}, probabilities.data()));
@@ -6392,7 +6407,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_seed_dynamic_shape) {
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_explicit_zero_seed) {
     const std::vector<float> probabilities(1000, 0.5f);
-    ov::Core core;
+    auto core = create_core_with_template_plugin();
     const auto convert_and_infer = [&]() {
         const auto model = convert_model("bernoulli_seed_zero.onnx");
         EXPECT_EQ(count_ops_of_type<op::v8::RandomUniform>(model), 1);
