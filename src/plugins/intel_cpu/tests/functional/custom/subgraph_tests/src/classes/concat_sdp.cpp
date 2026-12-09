@@ -257,14 +257,14 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
             }
             return tensor;
         };
-        // A small query keeps the control logit at zero and makes the fallback logit observable.
-        inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t) {
-                           return ov::float16(2e-6F);
+        // Alternating query values cancel against the constant control key and expose the fallback logit.
+        inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t i) {
+                           return ov::float16(i % 2 == 0 ? 0.01F : -0.01F);
                        })});
         inputs.insert({params[1], fill_fp16(params[1], kv_shape, [idx](size_t i) {
                            if (idx == 0) {
-                               // Symmetric endpoints give a representable zero point and zero key sum.
-                               return ov::float16(i % 2 == 0 ? -1.0F : 1.0F);
+                               // The constant control key gives a representable zero point.
+                               return ov::float16(-1.0F);
                            }
                            // The second key retains its large positive zero point, triggering the FP32 fallback.
                            return ov::float16(i % 2 == 0 ? -59968.0F : -60000.0F);
@@ -382,11 +382,12 @@ TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
     };
     expect_finite(actual);
     ASSERT_EQ(actual.size(), 2u);
-    // The control key has zero sum, so its score is 0. The second key sums to -3838976;
-    // with query FP16(2e-6) and attention scale 1/sqrt(64), its scaled score is about -0.9725.
-    // This keeps both values observable and makes an FP16 overflow in the fallback path fail.
-    const float query_value = static_cast<float>(ov::float16(2e-6F));
-    const float second_logit = query_value * -3838976.0F / 8.0F;
+    // The alternating query cancels against the constant control key, giving a logit of 0.
+    // For the second key, each adjacent pair contributes query * 32; over 32 pairs and
+    // with attention scale 1/sqrt(64), its scaled logit is about 1.28027.
+    // The fallback score must remain finite and observable instead of overflowing in FP16.
+    const float query_value = static_cast<float>(ov::float16(0.01F));
+    const float second_logit = query_value * 1024.0F / 8.0F;
     const float second_weight = std::exp(second_logit) / (1.0F + std::exp(second_logit));
     for (size_t iter = 0; iter < actual.size(); ++iter) {
         ASSERT_EQ(actual[iter].size(), 1u);
