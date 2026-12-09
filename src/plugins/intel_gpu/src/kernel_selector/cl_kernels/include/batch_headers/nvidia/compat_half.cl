@@ -5,8 +5,16 @@
 //
 // half support for the native NVIDIA OpenCL compiler, which accepts half once the cl_khr_fp16 pragma enables it but
 // leaves most of the half built-ins out: the HALF_* limits, math overloads, convert_* families, as_* reinterprets,
-// vloadN / vstoreN, prefetch and the relational built-ins. It also defines the cl_khr_fp16 macro (see below). The
-// half atomics of cl_ext_float_atomics are not provided, as no kernel uses them: a kernel that does fails to compile.
+// vloadN / vstoreN, prefetch and the relational built-ins. It also defines the cl_khr_fp16 macro (see below).
+//
+// Only the forms the kernels are known to call are provided. Among those left out:
+// - vloadN from __private memory, and vstoreN to __local or __private memory
+// - select() on a half scalar with an unsigned mask (uchar, ushort, uint, ulong)
+// - the scalar isgreater and islessequal, and the relational built-ins other than isgreater, islessequal, isinf,
+//   isnan, isfinite, signbit and select
+// - the half atomics of cl_ext_float_atomics
+// A kernel that calls one fails to compile, as an ambiguous call or one with no matching function, rather than running
+// another overload.
 //
 // Depends on:
 //     nvidia/compat_common.cl   the cl_khr_fp16 pragma

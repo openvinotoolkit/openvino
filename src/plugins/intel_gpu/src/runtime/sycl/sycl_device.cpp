@@ -310,7 +310,7 @@ memory_capabilities init_memory_caps(const ::sycl::device& device, const device_
 #ifdef OV_GPU_VENDOR_NVIDIA
 // Shared memory the NVIDIA OpenCL kernels use beyond their own __local arrays, kept out of max_local_mem_size so
 // that kernels sizing __local arrays from it stay within CUDA's 48 KB static shared memory limit:
-// - ov_nv_wg_collective_smem in nvidia/compat_wg.cl: 128 bytes (one float per warp of a 1024-wide work-group)
+// - ov_nv_wg_collective_smem in nvidia/compat_wg.cl: 128 bytes (one 32-bit word per warp of a 1024-wide work-group)
 // - wg_local_store, which the OpenCL runtime's work-group collectives use: 8 bytes
 // - ptxas adds as many bytes as the largest alignment of the kernel's shared variables (32 for a float8 array):
 //   up to 128 (double16, long16), but 64 at most in the current kernels (int16)
