@@ -146,23 +146,20 @@ jobs:
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy
-      build-target: cmake_object_order_depends_target_openvino_intel_cpu_plugin_RELEASE
+      build-target: openvino_intel_cpu_plugin
       compile-commands-artifact: compile_commands_clang_tidy_x86_64_prepare
       build-extra-args: '--quiet -k 0'
       prepare-only: true
+      prepare-input-profile: cpu
       prepared-build-artifact: clang_tidy_cpu_x86_64_prepared
+      prepared-inputs-only: true
       firebuild-experiment: true
 
-  Build-x86_64-prepared:
-    name: Build-x86_64-${{ matrix.profile }}
-    needs: [Docker, Prepare-x86_64]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {profile: compile, shard: 0}
-          - {profile: tidy-0, shard: 0}
-          - {profile: tidy-1, shard: 1}
+  Build-x86_64-compile:
+    needs: [Docker, Smart_CI]
+    if: >-
+      ${{ github.event_name == 'pull_request' && github.event.number == 40087 &&
+        fromJSON(needs.smart_ci.outputs.affected_components).CPU && !needs.smart_ci.outputs.skip_workflow }}
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
       runner: aks-linux-8-cores-16gb
@@ -171,13 +168,33 @@ jobs:
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy
       build-target: openvino_intel_cpu_plugin
-      compile-commands-artifact: compile_commands_clang_tidy_x86_64_${{ matrix.profile }}
+      compile-commands-artifact: compile_commands_clang_tidy_x86_64_compile
+      build-extra-args: '--quiet -k 0'
+      prepare-only: true
+      firebuild-experiment: true
+
+  Build-x86_64-prepared:
+    name: Build-x86_64-tidy-${{ matrix.shard }}
+    needs: [Docker, Prepare-x86_64]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    uses: ./.github/workflows/job_clang_tidy.yml
+    with:
+      runner: aks-linux-8-cores-16gb
+      cmake-build-parallel-level: '8'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
+      cmake-generator: 'Ninja Multi-Config'
+      sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy
+      build-target: openvino_intel_cpu_plugin
+      compile-commands-artifact: compile_commands_clang_tidy_x86_64_tidy-${{ matrix.shard }}
       build-extra-args: '--quiet -k 0'
       prepared-build-artifact: clang_tidy_cpu_x86_64_prepared
-      prepared-inputs-only: ${{ matrix.profile != 'compile' }}
-      finish-prepared-build: ${{ matrix.profile == 'compile' }}
-      analysis-shard-count: ${{ matrix.profile != 'compile' && 2 || 1 }}
+      prepared-inputs-only: true
+      analysis-shard-count: 2
       analysis-shard-index: ${{ matrix.shard }}
+      analysis-largest-source-first: true
       firebuild-experiment: true
 
   Build-aarch64:
@@ -229,7 +246,7 @@ jobs:
       build-target: openvino_intel_gpu_plugin_ocl openvino_intel_gpu_plugin
       compile-commands-artifact: compile_commands_clang_tidy_gpu_x86_64_COMBINED_prepare
       prepare-only: true
-      gpu-input-profile: ${{ github.event_name == 'pull_request' && github.event.number == 40087 && 'combined' || '' }}
+      prepare-input-profile: ${{ github.event_name == 'pull_request' && github.event.number == 40087 && 'combined' || '' }}
       prepared-build-artifact: clang_tidy_gpu_COMBINED_prepared
       prepared-inputs-only: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
       initial-cmake-extra-args: -DGPU_RT_TYPE=ZE -DENABLE_ONEDNN_FOR_GPU=OFF
@@ -311,7 +328,7 @@ jobs:
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_gpu_SYCL
       build-target: openvino_intel_gpu_plugin
-      gpu-input-profile: ${{ github.event_name == 'pull_request' && github.event.number == 40087 && 'sycl' || '' }}
+      prepare-input-profile: ${{ github.event_name == 'pull_request' && github.event.number == 40087 && 'sycl' || '' }}
       compile-commands-artifact: compile_commands_clang_tidy_gpu_x86_64_SYCL_prepare
       prepare-only: true
       prepared-build-artifact: clang_tidy_gpu_SYCL_prepared
@@ -365,7 +382,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [onednn, objects]
+        part: [onednn-and-objects, objects]
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
       runner: aks-linux-8-cores-16gb
@@ -378,7 +395,7 @@ jobs:
       build-extra-args: '--quiet -k 0'
       firebuild-experiment: true
       firebuild-sycl-compile: true
-      build-target: ${{ matrix.part == 'onednn' && 'onednn_gpu_build' || 'openvino_intel_gpu_plugin' }}
+      build-target: openvino_intel_gpu_plugin
       compile-commands-artifact: compile_commands_clang_tidy_gpu_x86_64_SYCL_${{ matrix.part }}
       sycl-compile-part: ${{ matrix.part }}
       cmake-extra-args: >-
@@ -387,7 +404,7 @@ jobs:
         -DCMAKE_COMPILE_WARNING_AS_ERROR=ON -DENABLE_STRICT_DEPENDENCIES=OFF
         -DENABLE_SYSTEM_OPENCL=ON -DENABLE_SYSTEM_FLATBUFFERS=OFF
         -DENABLE_INTEL_CPU=OFF -DENABLE_INTEL_NPU=OFF
-        -DOV_TIDY_STAGED_ONEDNN_HEADERS=${{ matrix.part == 'objects' && 'ON' || 'OFF' }}
+        -DOV_TIDY_STAGED_ONEDNN_HEADERS=ON
 
   Link-gpu-SYCL:
     needs: [Docker, Prepare-gpu-SYCL, Compile-gpu-SYCL]
@@ -413,7 +430,7 @@ jobs:
         -DCMAKE_COMPILE_WARNING_AS_ERROR=ON -DENABLE_STRICT_DEPENDENCIES=OFF
         -DENABLE_SYSTEM_OPENCL=ON -DENABLE_SYSTEM_FLATBUFFERS=OFF
         -DENABLE_INTEL_CPU=OFF -DENABLE_INTEL_NPU=OFF
-        -DOV_TIDY_STAGED_ONEDNN_HEADERS=OFF -DONEDNN_GPU_BUILD_ALWAYS=OFF
+        -DOV_TIDY_STAGED_ONEDNN_HEADERS=ON -DOV_TIDY_STAGED_ONEDNN_LIBRARY=ON
 
   Overall_Status:
     name: ci/gha_overall_status_clang_tidy
@@ -421,6 +438,7 @@ jobs:
       - Smart_CI
       - Build-x86_64
       - Prepare-x86_64
+      - Build-x86_64-compile
       - Build-x86_64-prepared
       - Build-aarch64
       - Build-riscv64

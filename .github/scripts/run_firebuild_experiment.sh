@@ -16,8 +16,9 @@ install_firebuild() {
         https://api.github.com/repos/firebuild/firebuild/tarball/v0.8.6.2 -o "$source_archive"
     printf '%s  %s\n' 482b20da36a2bfe8839957c938062f10e266d9108d202a864c3ec4914104a8b4 "$source_archive" \
         | sha256sum --check
-    apt-get update
-    apt-get install -y --no-install-recommends \
+    # The build dependencies only need package indexes. Skip AppStream metadata.
+    apt-get -o Acquire::Retries=3 -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false update
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         bats bc clang docbook-xml docbook-xsl fakeroot libconfig++-dev libelf-dev \
         libjemalloc-dev libtsl-hopscotch-map-dev libxxhash-dev libzstd-dev \
         moreutils node-d3 python3-jinja2 xsltproc

@@ -74,6 +74,11 @@ def select_shard(commands, index, count):
     return selected
 
 
+def source_size(build_dir, command):
+    compiler = command[command.index("--") + 1 :]
+    return (build_dir / compiler[compiler.index("-c") + 1]).stat().st_size
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
@@ -83,6 +88,7 @@ def main():
     parser.add_argument("--jobs", type=int, required=True)
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--shard-count", type=int, default=1)
+    parser.add_argument("--largest-source-first", action="store_true")
     parser.add_argument("targets", nargs="+")
     args = parser.parse_args()
     if not 0 <= args.shard_index < args.shard_count:
@@ -97,6 +103,8 @@ def main():
         sys.exit(str(error))
 
     commands = select_shard(commands, args.shard_index, args.shard_count)
+    if args.largest_source_first:
+        commands.sort(key=lambda command: source_size(args.build_dir, command), reverse=True)
     print(f"Running {len(commands)} clang-tidy recipes from the prepared build", flush=True)
 
     def run(command):
