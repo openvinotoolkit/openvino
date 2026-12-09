@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 542,
+  "total": 543,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5863,6 +5863,17 @@
       "category": "Flaky Test",
       "signature_hash": "a284d27dfee44614",
       "pr_number": "40400"
+    },
+    {
+      "investigation_id": "2026-12-09-09-33-51-112-48257958550",
+      "run_id": "48257958550",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48257958550",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-09T09:33:51Z",
+      "title": "HF proxy 429 rate limit fails PyTorch PagedAttention llava-next model-hub tests",
+      "category": "External Service",
+      "signature_hash": "5e7a2444064aaf30",
+      "pr_number": "40863"
     }
   ]
 }

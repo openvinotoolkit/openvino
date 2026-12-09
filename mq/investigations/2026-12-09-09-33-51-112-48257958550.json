@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-09-33-51-112-48257958550",
+  "timestamp": "2026-12-09T09:33:51Z",
+  "run_id": "48257958550",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48257958550",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40863",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40863",
+  "author": "mryzhov",
+  "category": "External Service",
+  "title": "HF proxy 429 rate limit fails PyTorch PagedAttention llava-next model-hub tests",
+  "signature": "429 Client Error Too Many Requests for url|External Service",
+  "signature_hash": "5e7a2444064aaf30",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PagedAttention Test step: 2 of 106 test_pa_precommit cases (llava-next, llava-next-mistral) fail while downloading models from the Hugging Face proxy with HTTP 429"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status gate exits 1 because the PyTorch Models job failed (downstream consequence, not a separate fault)"
+    }
+  ],
+  "key_errors": [
+    "E   requests.exceptions.HTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/optimum-intel-internal-testing/tiny-random-llava-next/revision/main",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "FAILED install/tests/model_hub_tests/transformation_tests/test_pa_transformation.py::test_pa_precommit[CPU-no_opt-vlm-optimum-intel-internal-testing/tiny-random-llava-next] - huggingface_hub.errors.LocalEntryNotFoundError",
+    "=========== 2 failed, 104 passed, 709 warnings in 261.20s (0:04:21) ============"
+  ],
+  "root_cause": "The Hugging Face proxy (hf-proxy) rate-limited the model revision lookup with HTTP 429 Too Many Requests for optimum-intel-internal-testing/tiny-random-llava-next and tiny-random-llava-next-mistral, used by test_pa_precommit[CPU-no_opt-vlm-...]. huggingface_hub then looked for a local snapshot, found none, and raised LocalEntryNotFoundError, which pytest reports as the failure. The 429 appears 4 times in the log, 2 per failing test. The failure happens during model download, before any PagedAttention transformation runs. The other 104 PagedAttention tests passed, so the PR's change under src/common/transformations is not implicated by these traces.",
+  "reproduction_steps": "Not reproducible outside CI without Hugging Face Hub rate limiting. To exercise the code path: empty HF_HUB_CACHE, then run pytest on install/tests/model_hub_tests/transformation_tests/test_pa_transformation.py with -k 'test_pa_precommit and vlm and llava-next' while the Hub is returning 429.",
+  "recommended_actions": [
+    "Re-run the failed jobs. This is a transient External Service failure; remediation is requested via remediate_transient_failure.",
+    "Pre-download optimum-intel-internal-testing/tiny-random-llava-next and tiny-random-llava-next-mistral into the runner HF cache (/mount/caches/huggingface) in a setup step, so the test does not hit the proxy during the run.",
+    "Add retry with exponential backoff on HTTP 429 to the model download path used by the model-hub PagedAttention tests.",
+    "Check that the HF token from HF_TOKEN_PATH_LIN is in effect for proxy requests in the Setup Hugging Face proxy step."
+  ],
+  "prevention_strategies": "Warm the HF cache for every model-hub test model in a retried setup step, and limit parallel pytest workers (gw0 and gw1) that hit the Hub at the same time. Track 429 signatures across runs to decide whether a shared cache fix is needed.",
+  "historical_context": "Related pattern 391fe92c2ec33482 (Hugging Face Hub 429 rate limit fails PyTorch model-hub tests; count 6; last seen 2026-12-02) is the same job family with different wording. Pattern 77096fab85d0c146 (httpx 429 on huggingface.co api models tree; LLM accuracy GPU tests; count 2) is also related. This run uses a new signature because the normalized error text differs. The rerun candidate '429 Client Error: Too Many Requests for url' is not covered by errors_to_look_for.json: the existing '429 Too Many Requests' entry does not match this line because 'Client Error' sits between the words."
+}
