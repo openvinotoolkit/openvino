@@ -347,6 +347,39 @@ TEST(TransformationTests, ConvertGroupedMatMulToMatMul_2Dx3D_SplitWeightsShareOr
     }
 }
 
+TEST(TransformationTests, ConvertGroupedMatMulToMatMul_2Dx3D_SharedDecompressionClonedOnce) {
+    // Kept shallow: cloning once per path would make 2^depth copies per expert, which the counts below catch quickly.
+    constexpr size_t groups = 2, width = 8, channels = 256, depth = 4;
+    const std::vector<int32_t> ends{3, 8};
+    auto packed = v0::Constant::create(ov::element::u4, ov::Shape{groups, width, channels}, {1});
+    ov::Output<ov::Node> decompressed = std::make_shared<v0::Convert>(packed, ov::element::f16);
+    // Each Multiply reads the previous node twice, so cloning per path would double the nodes at every level.
+    for (size_t i = 0; i < depth; ++i) {
+        decompressed = std::make_shared<v1::Multiply>(decompressed, decompressed);
+    }
+    auto scales = v0::Constant::create(ov::element::f16, ov::Shape{groups, width, 1}, {0.125f});
+    auto weights = std::make_shared<v0::Convert>(std::make_shared<v1::Multiply>(decompressed, scales), f32);
+    auto activations = std::make_shared<v0::Parameter>(f32, ov::Shape{static_cast<size_t>(ends.back()), channels});
+    auto offsets = v0::Constant::create(i32, ov::Shape{groups}, ends);
+    auto grouped = std::make_shared<v17::GroupedMatMul>(activations, weights, offsets);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{grouped}, ov::ParameterVector{activations});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::ConvertGroupedMatMulToMatMul>();
+    manager.run_passes(model);
+
+    size_t multiplies = 0, splits = 0, packed_constants = 0;
+    for (const auto& op : model->get_ops()) {
+        multiplies += ov::is_type<v1::Multiply>(op);
+        splits += ov::is_type<v1::Split>(op);
+        auto constant = ov::as_type_ptr<v0::Constant>(op);
+        packed_constants += constant && constant->get_element_type() == ov::element::u4;
+    }
+    EXPECT_EQ(splits, 0);
+    EXPECT_EQ(packed_constants, groups) << "each expert must have one weight view";
+    EXPECT_EQ(multiplies, groups * (depth + 1)) << "shared decompression nodes must be cloned once per expert";
+}
+
 INSTANTIATE_TEST_SUITE_P(
     QuantizedExperts,
     ConvertGroupedMatMulToMatMulCompressed,

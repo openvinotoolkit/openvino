@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
+#include <utility>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
@@ -58,7 +60,9 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
 
     const auto group_count = static_cast<size_t>(num_groups);
     std::function<bool(const ov::Output<ov::Node>&, size_t)> can_split;
-    can_split = [&](const ov::Output<ov::Node>& value, size_t rank) {
+    std::map<std::pair<const ov::Node*, size_t>, bool> can_split_cache;
+    std::function<bool(const ov::Output<ov::Node>&, size_t)> check_split = [&](const ov::Output<ov::Node>& value,
+                                                                               size_t rank) {
         if (!value.get_partial_shape().is_static()) {
             return false;
         }
@@ -97,6 +101,16 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
         }
         return false;
     };
+    // A shared node is checked once, not once per path that reaches it.
+    can_split = [&](const ov::Output<ov::Node>& value, size_t rank) {
+        const auto key = std::make_pair(value.get_node(), rank);
+        if (const auto it = can_split_cache.find(key); it != can_split_cache.end()) {
+            return it->second;
+        }
+        const bool result = check_split(value, rank);
+        can_split_cache.emplace(key, result);
+        return result;
+    };
     if (!weights.get_partial_shape().is_static() || !can_split(weights, weights.get_shape().size())) {
         return {};
     }
@@ -104,11 +118,16 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
     ov::OutputVector experts;
     for (int64_t expert_index = 0; expert_index < num_groups; ++expert_index) {
         std::function<std::shared_ptr<ov::Node>(const ov::Output<ov::Node>&, size_t)> clone;
+        std::map<std::pair<const ov::Node*, size_t>, std::shared_ptr<ov::Node>> clone_cache;
         clone = [&](const ov::Output<ov::Node>& value, size_t rank) -> std::shared_ptr<ov::Node> {
             const auto node = value.get_node_shared_ptr();
             const auto shape = value.get_shape();
             if (shape.size() < rank) {
                 return node;
+            }
+            const auto key = std::make_pair(node.get(), rank);
+            if (const auto it = clone_cache.find(key); it != clone_cache.end()) {
+                return it->second;
             }
             std::shared_ptr<ov::Node> result;
             if (const auto constant = ov::as_type_ptr<v0::Constant>(node)) {
@@ -134,6 +153,7 @@ ov::OutputVector split_compressed_weights(const ov::Output<ov::Node>& weights, i
             }
             result->set_friendly_name(node->get_friendly_name() + "/expert_" + std::to_string(expert_index));
             ov::copy_runtime_info(node, result);
+            clone_cache.emplace(key, result);
             return result;
         };
         experts.push_back(clone(weights, weights.get_shape().size()));
