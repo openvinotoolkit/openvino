@@ -1368,7 +1368,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_les_p4_proxy,
             for (size_t variant = 0; variant < 4; ++variant) {
                 Moe3GemmTestParams parameter{1, true, 128, 128, 16, 8, 128};
                 parameter.enable_les = true;
-                parameter.lru_expert_num = 8;
+                parameter.lru_expert_num = parameter.top_k + 1;
                 parameter.proxy_router = true;
                 parameter.proxy_fc_bias = variant == 1;
                 parameter.proxy_perfect_recall = variant >= 2;
@@ -1402,7 +1402,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_les_p4_compressed_proxy,
                 for (bool perfect : {false, true}) {
                     Moe3GemmTestParams parameter{1, u4, 128, 128, 16, 8, 128};
                     parameter.enable_les = true;
-                    parameter.lru_expert_num = 8;
+                    parameter.lru_expert_num = parameter.top_k + 1;
                     parameter.proxy_router = true;
                     parameter.proxy_compressed = true;
                     parameter.proxy_runtime_kernels = true;
@@ -1422,7 +1422,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_les_p4_runtime_proxy,
             for (bool bias : {false, true}) {
                 Moe3GemmTestParams parameter{1, true, 128, 128, 16, 8, 128};
                 parameter.enable_les = true;
-                parameter.lru_expert_num = 8;
+                parameter.lru_expert_num = parameter.top_k + 1;
                 parameter.proxy_router = true;
                 parameter.proxy_fc_bias = bias;
                 parameter.proxy_runtime_kernels = true;
@@ -1431,7 +1431,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_les_p4_runtime_proxy,
             Moe3GemmTestParams small_case{1, true, 128, 128, 4, 2, 128};
             small_case.enable_les = true;
             small_case.profiling = true;
-            small_case.lru_expert_num = 2;
+            small_case.lru_expert_num = small_case.top_k + 1;
             small_case.proxy_router = true;
             small_case.proxy_runtime_kernels = true;
             parameters.push_back(small_case);
