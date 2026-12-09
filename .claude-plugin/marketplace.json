@@ -1,0 +1,24 @@
+{
+  "name": "openvino",
+  "description": "OpenVINO agent skills for toolkit development",
+  "owner": {
+    "name": "openvinotoolkit"
+  },
+  "plugins": [
+    {
+      "name": "openvino",
+      "displayName": "OpenVINO",
+      "source": "./.claude",
+      "description": "Skills for OpenVINO toolkit development: code review, transformations, GGUF, CI, debugging, and related contributor workflows.",
+      "category": "development",
+      "keywords": [
+        "openvino",
+        "inference",
+        "agent-skills",
+        "code-review",
+        "gguf",
+        "ci"
+      ]
+    }
+  ]
+}

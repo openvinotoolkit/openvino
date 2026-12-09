@@ -120,6 +120,10 @@ Learn how to run LLMs and GenAI with [Samples](https://github.com/openvinotoolki
 
 [Developer documentation](./docs/dev/index.md) focuses on the OpenVINO architecture and describes [building](./docs/dev/build.md)  and [contributing](./CONTRIBUTING.md) processes.
 
+## Agent skills
+
+Coding-agent skills live under [`.claude/skills`](.claude/skills) (also linked as [`.agents/skills`](.agents/skills)). Thin marketplace manifests expose that tree to Claude Code and Codex without duplicating it: [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) and [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). See [`.github/copilot-instructions.md`](.github/copilot-instructions.md) for how agents should load them.
+
 ## OpenVINO Ecosystem
 
 ### OpenVINO Tools

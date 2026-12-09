@@ -1,0 +1,29 @@
+{
+  "name": "openvino",
+  "version": "0.1.0",
+  "description": "Skills for OpenVINO toolkit development: code review, transformations, GGUF, CI, debugging, and related contributor workflows.",
+  "author": {
+    "name": "openvinotoolkit",
+    "url": "https://github.com/openvinotoolkit"
+  },
+  "homepage": "https://docs.openvino.ai/",
+  "repository": "https://github.com/openvinotoolkit/openvino",
+  "license": "Apache-2.0",
+  "keywords": [
+    "openvino",
+    "inference",
+    "agent-skills",
+    "code-review",
+    "gguf",
+    "ci"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "OpenVINO",
+    "shortDescription": "OpenVINO toolkit development skills",
+    "longDescription": "Agent skills grounded in this repository for code review, transformations, GGUF, CI, debugging, and related OpenVINO contributor workflows.",
+    "category": "Coding",
+    "developerName": "openvinotoolkit",
+    "websiteURL": "https://docs.openvino.ai/"
+  }
+}
