@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "node_context.hpp"
@@ -104,6 +105,42 @@ OutputVector translate_pad(const NodeContext& context) {
                                                ov::op::v0::Constant::create(ov::element::i64, {begin.size()}, begin),
                                                ov::op::v0::Constant::create(ov::element::i64, {end.size()}, end),
                                                ov::op::PadMode::CONSTANT);
+        return rename_outputs_with_suffix({std::move(res)}, context.get_name());
+    }
+    // "pad_end_to" names a reference tensor and "pad_end_to_axes" = {reference axis, padded axis}: the end of the
+    // padded axis grows to the reference extent at run time, e.g. no-cache attention K/V padded to the KQ-mask
+    // width, which changes with the token count. Checked first because dynamic shapes compare equal.
+    const auto pad_end_to = context.get_attribute<std::string>("pad_end_to", "");
+    if (!pad_end_to.empty()) {
+        const auto pad_params = context.get_attribute<std::vector<int32_t>>("pad_params");
+        FRONT_END_CHECK_IMPLEMENTED(pad_params.size() >= 8, "PAD requires 8 pad extents");
+        const auto axes = context.get_attribute<std::vector<int64_t>>("pad_end_to_axes");
+        FRONT_END_OP_CONVERSION_CHECK(
+            axes.size() == 2 && axes[1] >= 0 && axes[1] < 4 && input.get_partial_shape().rank() == 4,
+            "PAD \"pad_end_to_axes\" requires a reference axis and a rank-4 input axis");
+        const auto reference = context.get_input(pad_end_to);
+        const int64_t reference_axis = axes[0];
+        const int64_t axis = axes[1];
+        auto dim = [](const ov::Output<ov::Node>& tensor, int64_t index) {
+            return std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(tensor),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {index}),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+        };
+        const std::vector<int64_t> pads_begin = {pad_params[6], pad_params[4], pad_params[2], pad_params[0]};
+        std::vector<int64_t> pads_end = {pad_params[7], pad_params[5], pad_params[3], pad_params[1]};
+        ov::OutputVector end_parts;
+        for (int64_t i = 0; i < 4; ++i) {
+            end_parts.push_back(
+                i == axis ? ov::Output<ov::Node>(std::make_shared<ov::op::v1::Subtract>(dim(reference, reference_axis),
+                                                                                        dim(input, axis)))
+                          : ov::op::v0::Constant::create(ov::element::i64, {1}, {pads_end[i]}));
+        }
+        auto res =
+            std::make_shared<ov::op::v1::Pad>(input,
+                                              ov::op::v0::Constant::create(ov::element::i64, {4}, pads_begin),
+                                              std::make_shared<ov::op::v0::Concat>(end_parts, 0),
+                                              ov::op::v0::Constant::create(input.get_element_type(), ov::Shape{}, {0}),
+                                              ov::op::PadMode::CONSTANT);
         return rename_outputs_with_suffix({std::move(res)}, context.get_name());
     }
     if (context.get_input_shape(0) == context.get_output_shape()) {

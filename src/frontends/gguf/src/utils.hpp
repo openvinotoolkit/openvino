@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "node_context.hpp"
 #include "openvino/core/node.hpp"
@@ -94,13 +96,38 @@ ov::Output<ov::Node> make_topk_indices(const ov::Output<ov::Node>& input,
                                        ov::op::v11::TopK::Mode mode,
                                        bool stable = false);
 
+// How multi-axis RoPE assigns position axes to rotary pairs: interleaved (qwen3-vl) or contiguous
+// sections (qwen2-vl).
+enum class RopeSections { none, interleaved, contiguous };
+
+// Tensor-map key prefix ("/cos", "/sin") of the shared RoPE table for this configuration. A ROPE op reuses the
+// shared table only when it was built from inp_pos with the same configuration and frequency factors.
+std::string shared_rope_table_name(const RopeConfig& rope_config, RopeSections sections, bool has_freq_factors);
+
+// sin/cos of the rotary angles for positions already selected per rotary pair ([..., n_pairs], f32),
+// with ggml rope_yarn semantics: frequency factors, freq_scale, YaRN ramp and attn_factor. With
+// mscale_out the magnitude scale is returned instead of applied.
+std::pair<ov::Output<Node>, ov::Output<Node>> rope_yarn_sin_cos(const RopeConfig& rope_config,
+                                                                const ov::Output<Node>& positions,
+                                                                const std::vector<float>& factors,
+                                                                std::shared_ptr<ov::Node> rope_freqs_weight,
+                                                                float* mscale_out = nullptr);
+
 std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rope_config,
                                                            std::shared_ptr<ov::Node> inp_pos,
                                                            std::shared_ptr<ov::Node> rope_freqs_weight = nullptr,
-                                                           bool imrope = false,
+                                                           RopeSections sections = RopeSections::none,
                                                            bool stateful = false);
 
 ov::Output<ov::Node> process_view_input(const NodeContext& context, int input_index, int slice_len = 0);
+
+// An in-place SCALE or FILL of the slot block [cache_rs_reset_idx, +cache_rs_reset_len) on axis 2 of a
+// recurrent-state cache (op_case 1). The decoder supplies the block bounds as graph inputs.
+bool is_recurrent_cache_reset(const NodeContext& context);
+ov::Output<ov::Node> update_recurrent_cache_slots(
+    const NodeContext& context,
+    const ov::Output<ov::Node>& cache,
+    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
 
 namespace op {
 template <typename T>

@@ -1,7 +1,7 @@
 {
   "models": {
     "native": {
-      "graph_sha256": "4d9a59c95fe3a66471b2eb61c83d38eb60d6742f443c5c7c6887f1b61ef5dc88",
+      "graph_sha256": "629f9eb530d84863f62ff081b91684fb65ff0f29d3a658d17ab47d087487a9ab",
       "ops": [
         ["Add","opset1",97],
         ["Broadcast","opset3",96],
@@ -9,7 +9,8 @@
         ["Constant","opset1",749],
         ["Convert","opset1",18],
         ["Cos","opset1",1],
-        ["GGUFPlannedWeight","gguf",146],
+        ["Divide","opset1",1],
+        ["GGUFPlannedWeight","gguf",147],
         ["Gather","opset8",17],
         ["MatMul","opset1",112],
         ["Multiply","opset1",182],
@@ -34,12 +35,12 @@
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",16]
       ],
       "totals": {
-        "edges": 2389,
+        "edges": 2391,
         "inputs": 4,
-        "nodes": 2104,
+        "nodes": 2106,
         "outputs": 1,
         "states": 0,
-        "top_level_nodes": 2104
+        "top_level_nodes": 2106
       }
     }
   },

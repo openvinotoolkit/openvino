@@ -1,7 +1,7 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "9fab60659a30b0c05300598abe64191ae25accf4bcc7a9b47b5f5a1d8d52b16e",
+      "graph_sha256": "8abaa197d13aba33ec1ff4b08996b1ce891ef868cddc43da2a758ca4713cfe81",
       "ops": [
         ["Add","opset1",302],
         ["Assign","opset6",60],
@@ -11,7 +11,8 @@
         ["Convert","opset1",126],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
-        ["GGUFPlannedWeight","gguf",332],
+        ["Divide","opset1",1],
+        ["GGUFPlannedWeight","gguf",333],
         ["Gather","opset8",94],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
@@ -34,7 +35,7 @@
         ["Subtract","opset1",2],
         ["Swish","opset4",30],
         ["Transpose","opset1",361],
-        ["Unsqueeze","opset1",123],
+        ["Unsqueeze","opset1",124],
         ["VariadicSplit","opset1",60]
       ],
       "projections": [
@@ -44,12 +45,12 @@
         ["MatMul","4","f32","ggml:3/group:32/weight:u32",3]
       ],
       "totals": {
-        "edges": 6588,
+        "edges": 6592,
         "inputs": 4,
-        "nodes": 5371,
+        "nodes": 5374,
         "outputs": 1,
         "states": 60,
-        "top_level_nodes": 5371
+        "top_level_nodes": 5374
       }
     }
   },

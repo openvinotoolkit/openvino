@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -561,19 +562,92 @@ void gguf_rope_yarn_corr_dims(int n_dims,
                               float freq_base,
                               float beta_fast,
                               float beta_slow,
+                              bool truncate,
                               float dims[2]) {
-    float start = floorf(gguf_rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, freq_base));
-    float end = ceilf(gguf_rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_slow, freq_base));
+    float start = gguf_rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_fast, freq_base);
+    float end = gguf_rope_yarn_corr_dim(n_dims, n_ctx_orig, beta_slow, freq_base);
+    if (truncate) {
+        start = floorf(start);
+        end = ceilf(end);
+    }
     dims[0] = std::max(0.0f, start);
     dims[1] = std::min(static_cast<float>(n_dims - 1), end);
 }
 }  // namespace
 
+std::pair<ov::Output<Node>, ov::Output<Node>> rope_yarn_sin_cos(const RopeConfig& rope_config,
+                                                                const ov::Output<Node>& positions,
+                                                                const std::vector<float>& factors,
+                                                                std::shared_ptr<ov::Node> rope_freqs_weight,
+                                                                float* mscale_out) {
+    const auto n_pairs = static_cast<int64_t>(factors.size());
+    Output<Node> factor = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{factors.size()}, factors);
+    if (rope_freqs_weight) {
+        Output<Node> freqs = rope_freqs_weight;
+        const auto& freqs_shape = freqs.get_partial_shape();
+        FRONT_END_GENERAL_CHECK(freqs_shape.rank().is_static() && freqs_shape.size() >= 1,
+                                "RoPE frequency factors must be ranked");
+        if (freqs_shape[freqs_shape.size() - 1].is_dynamic() ||
+            freqs_shape[freqs_shape.size() - 1].get_length() != n_pairs) {
+            freqs = std::make_shared<ov::op::v8::Slice>(freqs,
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {0}),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {n_pairs}),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {1}),
+                                                        ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}));
+        }
+        freqs = std::make_shared<ov::op::v1::Reshape>(freqs,
+                                                      ov::op::v0::Constant::create(ov::element::i64, {1}, {n_pairs}),
+                                                      false);
+        if (freqs.get_element_type() != ov::element::f32) {
+            freqs = std::make_shared<ov::op::v0::Convert>(freqs, ov::element::f32);
+        }
+        factor = std::make_shared<ov::op::v1::Divide>(factor, freqs);
+    }
+    Output<Node> theta_extrap = std::make_shared<ov::op::v1::Multiply>(positions, factor);
+    Output<Node> theta = theta_extrap;
+    if (rope_config.freq_scale != 1.0f) {
+        theta = std::make_shared<ov::op::v1::Multiply>(
+            theta_extrap,
+            ov::op::v0::Constant::create(ov::element::f32, {1}, {rope_config.freq_scale}));
+    }
+    float mscale = rope_config.attn_factor;
+    if (rope_config.ext_factor != 0.0f) {
+        float corr_dims[2];
+        gguf_rope_yarn_corr_dims(rope_config.n_dims,
+                                 rope_config.n_ctx_orig,
+                                 rope_config.freq_base,
+                                 rope_config.beta_fast,
+                                 rope_config.beta_slow,
+                                 rope_config.truncate,
+                                 corr_dims);
+        auto ramp_mix = std::make_shared<ov::op::v1::Reshape>(
+            rope_yarn_ramp_mix(static_cast<int>(2 * n_pairs), corr_dims, rope_config.ext_factor),
+            ov::op::v0::Constant::create(ov::element::i64, {1}, {n_pairs}),
+            false);
+        auto one = ov::op::v0::Constant::create(ov::element::f32, {1}, {1.0f});
+        theta = std::make_shared<ov::op::v1::Add>(
+            std::make_shared<ov::op::v1::Multiply>(theta, std::make_shared<ov::op::v1::Subtract>(one, ramp_mix)),
+            std::make_shared<ov::op::v1::Multiply>(theta_extrap, ramp_mix));
+        mscale *= 1.0f + 0.1f * std::log(1.0f / rope_config.freq_scale);
+    }
+    Output<Node> cos_theta = std::make_shared<ov::op::v0::Cos>(theta);
+    Output<Node> sin_theta = std::make_shared<ov::op::v0::Sin>(theta);
+    if (mscale_out) {
+        *mscale_out = mscale;
+    } else if (mscale != 1.0f) {
+        auto mscale_node = ov::op::v0::Constant::create(ov::element::f32, Shape{}, {mscale});
+        cos_theta = std::make_shared<ov::op::v1::Multiply>(cos_theta, mscale_node);
+        sin_theta = std::make_shared<ov::op::v1::Multiply>(sin_theta, mscale_node);
+    }
+    return {sin_theta, cos_theta};
+}
+
 std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rope_config,
                                                            std::shared_ptr<ov::Node> inp_pos,
                                                            std::shared_ptr<ov::Node> rope_freqs_weight,
-                                                           bool imrope,
+                                                           RopeSections sections_mode,
                                                            bool stateful) {
+    const bool multi_axis = sections_mode != RopeSections::none;
     if (stateful) {
         inp_pos =
             std::make_shared<ov::op::v0::Squeeze>(inp_pos, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
@@ -581,7 +655,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
         auto pos_perm =
             std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{2, 1, 0});
         inp_pos = std::make_shared<ov::op::v1::Transpose>(inp_pos, pos_perm);
-    } else if (imrope) {
+    } else if (multi_axis) {
         inp_pos = std::make_shared<ov::op::v0::Convert>(inp_pos, ov::element::f32);
         auto pos_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, {0, 0, 0, 4, -1});
         inp_pos = std::make_shared<ov::op::v1::Reshape>(inp_pos, pos_shape, true);
@@ -613,7 +687,8 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
 
     Output<Node> theta;
     float mscale = attn_factor;
-    if (imrope) {
+    if (multi_axis) {
+        FRONT_END_GENERAL_CHECK(!stateful, "Multi-axis RoPE does not support the stateful position layout");
         std::vector<int64_t> gather_indices(n_dims_half);
         const auto& sections = rope_config.sections;
         FRONT_END_GENERAL_CHECK(std::all_of(sections.begin(),
@@ -624,24 +699,30 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
                                 "M-RoPE sections must be nonnegative");
         // Four int32 counts always fit in 64 bits.
         const int64_t total = std::accumulate(sections.begin(), sections.end(), int64_t{0});
+        const int64_t s01 = int64_t{sections[0]} + sections[1];
+        const int64_t s012 = s01 + sections[2];
         for (size_t j = 0; j < n_dims_half; j++) {
-            const size_t sector = total ? j % static_cast<size_t>(total) : j;
-            gather_indices[j] = !total                                                             ? j % 3
-                                : sector % 3 == 1 && sector < 3 * static_cast<size_t>(sections[1]) ? 1
-                                : sector % 3 == 2 && sector < 3 * static_cast<size_t>(sections[2]) ? 2
-                                : sector % 3 == 0 && sector < 3 * static_cast<size_t>(sections[0]) ? 0
-                                                                                                   : 3;
+            if (sections_mode == RopeSections::contiguous) {
+                const int64_t sector = static_cast<int64_t>(j) % (total > 0 ? total : int64_t(n_dims_half));
+                gather_indices[j] = sector < sections[0] ? 0 : sector < s01 ? 1 : sector < s012 ? 2 : 3;
+            } else {
+                const size_t sector = total ? j % static_cast<size_t>(total) : j;
+                gather_indices[j] = !total                                                             ? j % 3
+                                    : sector % 3 == 1 && sector < 3 * static_cast<size_t>(sections[1]) ? 1
+                                    : sector % 3 == 2 && sector < 3 * static_cast<size_t>(sections[2]) ? 2
+                                    : sector % 3 == 0 && sector < 3 * static_cast<size_t>(sections[0]) ? 0
+                                                                                                       : 3;
+            }
             factor[j] = static_cast<float>(std::pow(theta_scale, j));
         }
         auto gather_indices_const =
             std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{n_dims_half}, gather_indices);
         auto gather_axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {4});
         inp_pos = std::make_shared<ov::op::v8::Gather>(inp_pos, gather_indices_const, gather_axis);
-        auto factor_const = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{n_dims_half}, factor);
-        theta = std::make_shared<ov::op::v1::Multiply>(inp_pos, factor_const);
+        return rope_yarn_sin_cos(rope_config, inp_pos, factor, rope_freqs_weight);
     } else {
         float corr_dims[2];
-        gguf_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+        gguf_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, rope_config.truncate, corr_dims);
         factor[0] = 1.0f;
         for (size_t i = 1; i < factor.size(); i++) {
             factor[i] = theta_scale * factor[i - 1];
@@ -697,12 +778,9 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
     Output<Node> cos_theta = std::make_shared<ov::op::v0::Cos>(theta);
     Output<Node> sin_theta = std::make_shared<ov::op::v0::Sin>(theta);
 
-    if (!imrope) {
-        auto mscale_node = ov::op::v0::Constant::create(ov::element::f32, Shape{}, {mscale});
-
-        cos_theta = std::make_shared<ov::op::v1::Multiply>(cos_theta, mscale_node);
-        sin_theta = std::make_shared<ov::op::v1::Multiply>(sin_theta, mscale_node);
-    }
+    auto mscale_node = ov::op::v0::Constant::create(ov::element::f32, Shape{}, {mscale});
+    cos_theta = std::make_shared<ov::op::v1::Multiply>(cos_theta, mscale_node);
+    sin_theta = std::make_shared<ov::op::v1::Multiply>(sin_theta, mscale_node);
 
     return std::make_pair(sin_theta, cos_theta);
 }
@@ -763,6 +841,41 @@ ov::Output<ov::Node> process_view_input(const NodeContext& context, int input_in
 
     auto sliced = std::make_shared<ov::op::v8::Slice>(input, begin, end, stride, axes);
     return sliced;
+}
+
+std::string shared_rope_table_name(const RopeConfig& rope_config, RopeSections sections, bool has_freq_factors) {
+    std::ostringstream key;
+    key << std::hexfloat << "rope_table/" << rope_config.n_dims << ',' << rope_config.n_ctx_orig << ','
+        << rope_config.freq_base << ',' << rope_config.freq_scale << ',' << rope_config.ext_factor << ','
+        << rope_config.attn_factor << ',' << rope_config.beta_fast << ',' << rope_config.beta_slow << ','
+        << rope_config.truncate << ',' << static_cast<int>(sections) << ',' << has_freq_factors;
+    if (sections != RopeSections::none) {
+        for (const auto section : rope_config.sections) {
+            key << ',' << section;
+        }
+    }
+    return key.str();
+}
+
+bool is_recurrent_cache_reset(const NodeContext& context) {
+    return context.get_op_case() == 1 && context.has_input("cache_rs_reset_idx") &&
+           context.has_input("cache_rs_reset_len");
+}
+
+ov::Output<ov::Node> update_recurrent_cache_slots(
+    const NodeContext& context,
+    const ov::Output<ov::Node>& cache,
+    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update) {
+    auto begin = context.get_input("cache_rs_reset_idx");
+    auto end = std::make_shared<ov::op::v1::Add>(begin, context.get_input("cache_rs_reset_len"));
+    auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+    auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    auto int_max = ov::op::v0::Constant::create(ov::element::i64, {1}, {std::numeric_limits<int32_t>::max()});
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+    auto head = std::make_shared<ov::op::v8::Slice>(cache, zero, begin, one, axis);
+    auto middle = std::make_shared<ov::op::v8::Slice>(cache, begin, end, one, axis);
+    auto tail = std::make_shared<ov::op::v8::Slice>(cache, end, int_max, one, axis);
+    return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head, update(middle), tail}, 2);
 }
 
 }  // namespace ov::frontend::gguf
