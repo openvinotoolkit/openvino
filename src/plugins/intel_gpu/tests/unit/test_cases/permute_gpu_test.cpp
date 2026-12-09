@@ -2951,6 +2951,8 @@ struct FYAxesDynamicExtra {
     std::function<ov::Shape(const ov::Shape&)> scale_shape;
     // Gives the output of the permute one element of upper X padding.
     bool pad_output_x = false;
+    // Gives the fused multiply operand one element of upper X padding (it is copied into a padded buffer first).
+    bool pad_scale_x = false;
 };
 
 // True if the bf16 value is the product rounded either way: at an exact tie the kernel can round the other way than
@@ -2987,8 +2989,15 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
     }
     topology topology(input_layout("input", layout{dyn_shape, dt, fmt}), permute_prim);
     if (fuse_multiply) {
-        topology.add(input_layout("scale", layout{extra.scale_dyn_shape.value_or(out_dyn_shape), dt, fmt}),
-                     eltwise("mul", input_info("permute"), input_info("scale"), eltwise_mode::prod),
+        topology.add(input_layout("scale", layout{extra.scale_dyn_shape.value_or(out_dyn_shape), dt, fmt}));
+        std::string scale_operand = "scale";
+        if (extra.pad_scale_x) {
+            auto padded_scale = reorder("scale_padded", input_info("scale"), fmt, dt);
+            padded_scale.output_paddings = {padding({0, 0, 0, 0}, {0, 0, 0, 1})};
+            topology.add(padded_scale);
+            scale_operand = "scale_padded";
+        }
+        topology.add(eltwise("mul", input_info("permute"), input_info(scale_operand), eltwise_mode::prod),
                      reorder("out", input_info("mul"), fmt, dt));
     } else {
         topology.add(reorder("out", input_info("permute"), fmt, dt));
@@ -3145,4 +3154,27 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_padded_x) {
     FYAxesDynamicExtra padded;
     padded.pad_output_x = true;
     test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, -1, -1, 1}, {{1, 13, 32, 1}, {2, 3, 5, 1}}, false, false, padded);
+}
+
+// The same holds for a fused operand: with x == 1 it is loaded as VEC_SIZE contiguous Y elements, which X padding of the
+// operand would break. An operand with Y == 1 is read as a scalar, so its padding does not matter.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_padded_x_operand_keeps_other_kernel) {
+    // F = 4 is static, so the output Y (and the operand Y) is 4: the operand varies along Y and broadcasts along F.
+    FYAxesDynamicExtra varies_along_y;
+    varies_along_y.pad_scale_x = true;
+    varies_along_y.scale_dyn_shape = ov::PartialShape{-1, 1, 4, 1};
+    varies_along_y.scale_shape = [](const ov::Shape& out) {
+        return ov::Shape{out[0], 1, out[2], out[3]};
+    };
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, 4, -1, 1}, {{1, 4, 3, 1}, {2, 4, 9, 1}}, true, false,
+                                         varies_along_y);
+    // The operand broadcasts along Y: the padded operand is read as a scalar and the kernel still serves it.
+    FYAxesDynamicExtra broadcast_y;
+    broadcast_y.pad_scale_x = true;
+    broadcast_y.scale_dyn_shape = ov::PartialShape{-1, -1, 1, 1};
+    broadcast_y.scale_shape = [](const ov::Shape& out) {
+        return ov::Shape{out[0], out[1], 1, out[3]};
+    };
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, 4, -1, 1}, {{1, 4, 3, 1}, {2, 4, 9, 1}}, true, true,
+                                         broadcast_y);
 }

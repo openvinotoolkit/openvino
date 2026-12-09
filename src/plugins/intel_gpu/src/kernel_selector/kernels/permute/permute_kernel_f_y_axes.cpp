@@ -259,11 +259,15 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         }
         // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
         // otherwise). An input that is dynamic along it can have extent 1 at run time and has to broadcast, so
-        // another kernel must serve it.
+        // another kernel must serve it. With x == 1 the Y pitch of an input is its padded X extent, so X padding
+        // makes those elements non-contiguous; an input with Y == 1 is read as a scalar and may be padded.
         const bool vec_axis_is_y = in.X().v == 1;
         for (const auto& fused_op : params.fused_ops) {
             for (const auto& tensor : fused_op.tensors) {
                 if ((vec_axis_is_y ? tensor.Y() : tensor.X()).is_dynamic) {
+                    DO_NOT_USE_THIS_KERNEL(p.layerID);
+                }
+                if (vec_axis_is_y && tensor.Y().v != 1 && has_x_padding(tensor)) {
                     DO_NOT_USE_THIS_KERNEL(p.layerID);
                 }
             }
