@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "executor.hpp"
 #include "llm_block_kvcache_strategy.hpp"
 #include "llm_compiled_model.hpp"
@@ -74,6 +75,10 @@ struct LLMVariantSwitchTestAccess {
 
     static void validate_imported_sequence_extents(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled) {
         compiled->validate_imported_sequence_extents();
+    }
+
+    static void validate_imported_required_ports(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled) {
+        compiled->validate_imported_required_ports();
     }
 
     static void set_prefill_chunk_size(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled, uint64_t size) {
@@ -399,6 +404,25 @@ void fill_tensor_pattern(const ov::SoPtr<ov::ITensor>& tensor, uint8_t seed) {
         data[i] = static_cast<uint8_t>(seed + (i % 251));
     }
     ov::get_tensor_impl(dense)->copy_to(tensor._ptr);
+}
+
+// Rebuilds a stage with every input of `source` except the one named `missing`.
+std::shared_ptr<FakeSubCompiledModel> make_stage_without_input(
+    const std::shared_ptr<ov::npuw::ICompiledModel_v0>& source,
+    const std::shared_ptr<const ov::IPlugin>& plugin,
+    const std::string& missing) {
+    ov::ParameterVector params;
+    ov::ResultVector results;
+    for (const auto& port : source->inputs()) {
+        if (port.get_names().count(missing) != 0) {
+            continue;
+        }
+        auto param = std::make_shared<ov::op::v0::Parameter>(port.get_element_type(), port.get_partial_shape());
+        param->output(0).set_names(port.get_names());
+        params.push_back(param);
+        results.push_back(std::make_shared<ov::op::v0::Result>(param));
+    }
+    return std::make_shared<FakeSubCompiledModel>(std::make_shared<ov::Model>(results, params), plugin, ov::AnyMap{});
 }
 
 class LLMInferRequestVariantSwitchTest : public ::testing::Test {
@@ -941,7 +965,9 @@ TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedPositionIdsRankDisagreei
     auto compiled = create_compiled_model({{"NPUW_LLM_PREFILL_HINT", "STATIC"}}, factory);
     ASSERT_NE(compiled, nullptr);
 
-    auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{2048});
+    // Rank 3 is a valid position_ids rank on its own (VLM), so the fixed-rank contract passes and
+    // only the comparison with the rank-2 top-level port can reject it.
+    auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{3, 1, 2048});
     position_ids->output(0).set_names({"position_ids"});
     auto result = std::make_shared<ov::op::v0::Result>(position_ids);
     auto tiny_prefill_model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{position_ids});
@@ -949,7 +975,9 @@ TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedPositionIdsRankDisagreei
         compiled,
         std::make_shared<FakeSubCompiledModel>(tiny_prefill_model, m_plugin, ov::AnyMap{}));
 
-    EXPECT_THROW(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled), ov::Exception);
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled),
+                                  ov::Exception,
+                                  "input 'position_ids' rank (3) disagrees with the top-level model's");
 }
 
 // Same trust boundary as the rank/embedding-width checks above, but for element type: a child
@@ -1164,33 +1192,117 @@ TEST_F(LLMInferRequestVariantSwitchTest, AcceptsImportedWholePrefillAttentionMas
     EXPECT_NO_THROW(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled));
 }
 
-// infer_generate() also computes kv_attn_mask->get_size() - kvcache_desc.max_generation_token_len
-// (llm_infer_request.cpp). Both scalars are independently deserialized, so a blob can declare a
-// KV window (m_kvcache_sizes[i]) smaller than the generation limit while still providing a mask
-// sized to just that (smaller) window - that alone must still be rejected. Compiling with the
-// generation limit already set keeps every OTHER (untouched) variant's ports correctly sized, so
-// only mutating m_kvcache_sizes[0] (not max_generation_token_len globally) isolates the gap.
-TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedGenerateAttentionMaskSizedToKvSizeSmallerThanGenerationLen) {
+// get_current_variant_capacity() computes m_kvcache_sizes[i] - max_generation_token_len and
+// rejects a negative result at decode time. The ports are left exactly as compiled (so their
+// extents satisfy any floor derived from the generation limit): only the table entry is invalid,
+// and import must reject it directly rather than let decode fail later.
+TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedKvCacheSizeSmallerThanMaxGenerationTokenLen) {
     VariantSwitchFactory factory;
     auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "16"}}, factory);
     ASSERT_NE(compiled, nullptr);
     ASSERT_GE(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 1u);
+    EXPECT_NO_THROW(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled));
 
     auto sizes = LLMVariantSwitchTestAccess::kvcache_sizes(compiled);
     ASSERT_GT(sizes.at(0), 8u);
     sizes.at(0) = 8u;
     LLMVariantSwitchTestAccess::set_kvcache_sizes(compiled, sizes);
 
-    auto attn_mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 8});
-    attn_mask->output(0).set_names({"attention_mask"});
-    auto result = std::make_shared<ov::op::v0::Result>(attn_mask);
-    auto tiny_generate_model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{attn_mask});
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled),
+                                  ov::Exception,
+                                  "KV cache size of generate variant 0 (8) is smaller than the declared max "
+                                  "generation token length (16)");
+}
+
+// The request classes index these ports with .at(), so a stage restored without one would import
+// fine and then fail on the first inference.
+TEST_F(LLMInferRequestVariantSwitchTest, AcceptsCompiledModelWithAllRequiredPorts) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+
+    EXPECT_NO_THROW(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled));
+}
+
+TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedPrefillWithoutAttentionMask) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+
+    LLMVariantSwitchTestAccess::set_prefill_compiled(
+        compiled,
+        make_stage_without_input(LLMVariantSwitchTestAccess::prefill_compiled(compiled), m_plugin, "attention_mask"));
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled),
+                                  ov::Exception,
+                                  "prefill model is missing required input 'attention_mask'");
+}
+
+TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedPrefillWithoutTokenInput) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+
+    LLMVariantSwitchTestAccess::set_prefill_compiled(
+        compiled,
+        make_stage_without_input(LLMVariantSwitchTestAccess::prefill_compiled(compiled), m_plugin, "input_ids"));
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled),
+                                  ov::Exception,
+                                  "prefill model has neither 'input_ids' nor 'inputs_embeds' input");
+}
+
+TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedGenerateVariantWithoutAttentionMask) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({}, factory);
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_GE(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 1u);
+
     LLMVariantSwitchTestAccess::set_generate_variant(
         compiled,
         0u,
-        std::make_shared<FakeSubCompiledModel>(tiny_generate_model, m_plugin, ov::AnyMap{}));
+        make_stage_without_input(LLMVariantSwitchTestAccess::generate_variant(compiled, 0u),
+                                 m_plugin,
+                                 "attention_mask"));
 
-    EXPECT_THROW(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled), ov::Exception);
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled),
+                                  ov::Exception,
+                                  "generate variant 0 model is missing required input 'attention_mask'");
+}
+
+TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedWhisperStagesWithoutEncoderHiddenStatesOrCachePosition) {
+    VariantSwitchFactory factory;
+    const ov::AnyMap props{{"NPUW_LLM", "YES"},
+                           {"NPUW_WHISPER", "YES"},
+                           {"NPUW_WHISPER_EOS_TOKEN", "42"},
+                           {"NPUW_DEVICES", "CPU"}};
+    auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(ov::test::npuw::build_whisper_decoder_test_model(),
+                                                                 m_plugin,
+                                                                 props,
+                                                                 factory.make_factory());
+    ASSERT_NE(compiled, nullptr);
+    const auto variant_count = LLMVariantSwitchTestAccess::generate_variant_count(compiled);
+    ASSERT_GE(variant_count, 1u);
+    ASSERT_NO_THROW(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled));
+
+    const auto original_prefill = LLMVariantSwitchTestAccess::prefill_compiled(compiled);
+    LLMVariantSwitchTestAccess::set_prefill_compiled(
+        compiled,
+        make_stage_without_input(original_prefill, m_plugin, "encoder_hidden_states"));
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled),
+                                  ov::Exception,
+                                  "prefill model is missing required input 'encoder_hidden_states'");
+    LLMVariantSwitchTestAccess::set_prefill_compiled(compiled, original_prefill);
+
+    LLMVariantSwitchTestAccess::set_generate_variant(
+        compiled,
+        variant_count - 1,
+        make_stage_without_input(LLMVariantSwitchTestAccess::generate_variant(compiled, variant_count - 1),
+                                 m_plugin,
+                                 "cache_position"));
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_required_ports(compiled),
+                                  ov::Exception,
+                                  "last generate variant model is missing required input 'cache_position'");
 }
 
 // PrefixCachingHelper::find_cached_blocks() computes max_prompt_size - m_prefill_chunk_size
@@ -1208,9 +1320,9 @@ TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedPrefillChunkSizeLargerTh
     const uint32_t oversized_chunk = max_prompt_size + 1u;
     LLMVariantSwitchTestAccess::set_prefill_chunk_size(compiled, oversized_chunk);
 
-    // Sized to satisfy the attention_mask extent check (required == oversized_chunk here) on its
-    // own, so only the direct chunk-size-vs-max-prompt-size scalar check can still catch this.
-    auto attn_mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, oversized_chunk});
+    // The prefill attention_mask must match max_prompt_size exactly (chunked or not), so this
+    // satisfies that check and only the chunk-size-vs-max-prompt-size scalar check can fire.
+    auto attn_mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, max_prompt_size});
     attn_mask->output(0).set_names({"attention_mask"});
     auto result = std::make_shared<ov::op::v0::Result>(attn_mask);
     auto tiny_prefill_model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{attn_mask});
@@ -1218,7 +1330,9 @@ TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedPrefillChunkSizeLargerTh
         compiled,
         std::make_shared<FakeSubCompiledModel>(tiny_prefill_model, m_plugin, ov::AnyMap{}));
 
-    EXPECT_THROW(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled), ov::Exception);
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled),
+                                  ov::Exception,
+                                  "chunked prefill is enabled with an invalid prefill chunk size");
 }
 
 // infer_chunked_prefill()/infer_whole_prefill() multiply or size their copy byte counts off
@@ -1245,7 +1359,9 @@ TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedTopLevelInputsEmbedsWith
         compiled,
         std::make_shared<FakeSubCompiledModel>(tiny_prefill_model, m_plugin, ov::AnyMap{}));
 
-    EXPECT_THROW(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled), ov::Exception);
+    OV_EXPECT_THROW_HAS_SUBSTRING(LLMVariantSwitchTestAccess::validate_imported_sequence_extents(compiled),
+                                  ov::Exception,
+                                  "embedding-width dimension is dynamic in the top-level model");
 }
 
 // Negative control for the above: a dynamic top-level BATCH dimension must still be tolerated

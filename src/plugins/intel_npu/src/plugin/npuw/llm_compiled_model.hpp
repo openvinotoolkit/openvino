@@ -127,12 +127,25 @@ protected:
     // generate models.
     void validate_imported_kvcache_dim() const;
 
-    // Trust-boundary check for imported blobs: m_prefill_chunk_size and
+    // Trust-boundary check for imported blobs: the request classes look up the token input
+    // (input_ids or inputs_embeds) and attention_mask of every stage, plus Whisper's
+    // encoder_hidden_states (prefill) and cache_position (last generate variant), by name. Reject
+    // the blob unless the restored stages carry them, so import can't succeed and then fail on
+    // the first inference.
+    void validate_imported_required_ports() const;
+
+    // Trust-boundary check for imported blobs: m_prefill_chunk_size, max_prompt_size and
     // m_kvcache_desc.max_generation_token_len are read from the stream and used by the runtime
     // staging copies to compute a right-aligned destination offset into the (independently
-    // deserialized) prefill/generate port tensors. Reject the blob unless every such port is at
-    // least as large as the scalar limit that will be subtracted from it, so that offset can
-    // never underflow.
+    // deserialized) prefill/generate port tensors. Reject the blob unless the scalars and ports
+    // agree, so that offset can never underflow:
+    //  - prefill sequence ports must match exactly: the chunk size (chunked) or max_prompt_size
+    //    (whole), with attention_mask always matching max_prompt_size;
+    //  - generate sequence ports are only bounded below by max_generation_token_len, and each
+    //    variant's attention_mask by its KV window (Whisper's last variant by total_size + 1),
+    //    which must itself be at least max_generation_token_len;
+    //  - chunk size, max_prompt_size and total_size must be mutually consistent.
+    // Ports absent from a stage are skipped here; validate_imported_required_ports() covers them.
     void validate_imported_sequence_extents() const;
 
     std::string m_name;

@@ -2080,6 +2080,8 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::deserial
 
         // Reject blobs whose KVCacheDesc::dim is not a valid axis for the restored KV tensors.
         compiled->validate_imported_kvcache_dim();
+        // Reject blobs whose restored stages lack inputs the request classes always look up.
+        compiled->validate_imported_required_ports();
         // Reject blobs whose chunk/generation-length scalars disagree with the restored port shapes.
         compiled->validate_imported_sequence_extents();
 
@@ -2466,15 +2468,24 @@ void ov::npuw::LLMCompiledModel::validate_imported_sequence_extents() const {
         for (const char* name : {layer_names::input_ids, layer_names::inputs_embeds, layer_names::position_ids}) {
             validate_extent(gen_inputs, name, m_kvcache_desc.max_generation_token_len, require_exact_extent);
         }
+        // get_current_variant_capacity() (llm_infer_request.cpp) computes
+        // m_kvcache_sizes[i] - max_generation_token_len and rejects a negative result. Both are
+        // independently deserialized, and port extents can't expose the relation: a mask sized to
+        // the generation limit satisfies a floor on it even when the declared window is smaller.
+        // Check the table entry directly so decode can't fail after a successful import.
+        OPENVINO_ASSERT(m_kvcache_sizes.at(i) >= m_kvcache_desc.max_generation_token_len,
+                        "NPUW blob: KV cache size of generate variant ",
+                        i,
+                        " (",
+                        m_kvcache_sizes.at(i),
+                        ") is smaller than the declared max generation token length (",
+                        m_kvcache_desc.max_generation_token_len,
+                        ").");
         // ReshapeToStatic sizes each generate variant's attention_mask to that variant's own
         // KV window (m_kvcache_sizes[i]), not to max_generation_token_len - infer_generate()
         // copies the full stored-token history into it starting at offset 0, so the window
-        // size is what has to hold. It also computes
-        // kv_attn_mask->get_size() - kvcache_desc.max_generation_token_len (llm_infer_request.cpp),
-        // so the mask must be at least as large as the generation limit too - both scalars are
-        // independently deserialized and nothing else relates them.
-        uint64_t attention_mask_required =
-            std::max<uint64_t>(m_kvcache_sizes.at(i), m_kvcache_desc.max_generation_token_len);
+        // size is what has to hold.
+        uint64_t attention_mask_required = m_kvcache_sizes.at(i);
         // Whisper is a special case on two counts: ReshapeToStatic gives its generate
         // attention_mask one extra slot (kvcache_size + 1, see reshape_to_static.cpp's
         // whisper-only branch), and WhisperInferRequest never switches generate variants - the
@@ -2508,6 +2519,46 @@ void ov::npuw::LLMCompiledModel::validate_imported_sequence_extents() const {
                         attention_mask_required,
                         require_exact_extent,
                         m_kvcache_desc.max_generation_token_len);
+    }
+}
+
+void ov::npuw::LLMCompiledModel::validate_imported_required_ports() const {
+    using layer_names = ov::npuw::LLMInferBaseRequest::layer_names;
+
+    // The request classes look these ports up with .at()/.value(), so a restored stage that lacks
+    // one imports fine and only fails once inference starts.
+    auto require_port =
+        [](const std::vector<ov::Output<const ov::Node>>& ports, const char* name, const std::string& stage) {
+            OPENVINO_ASSERT(ov::npuw::util::find_port_by_name(ports, name).has_value(),
+                            "NPUW blob: ",
+                            stage,
+                            " model is missing required input '",
+                            name,
+                            "'.");
+        };
+    auto require_stage_ports = [&](const std::vector<ov::Output<const ov::Node>>& ports, const std::string& stage) {
+        OPENVINO_ASSERT(ov::npuw::util::find_port_by_name(ports, layer_names::input_ids).has_value() ||
+                            ov::npuw::util::find_port_by_name(ports, layer_names::inputs_embeds).has_value(),
+                        "NPUW blob: ",
+                        stage,
+                        " model has neither 'input_ids' nor 'inputs_embeds' input.");
+        require_port(ports, layer_names::attention_mask, stage);
+    };
+
+    if (m_prefill_compiled) {
+        const auto& prefill_inputs = m_prefill_compiled->inputs();
+        require_stage_ports(prefill_inputs, "prefill");
+        if (m_is_whisper) {
+            require_port(prefill_inputs, "encoder_hidden_states", "prefill");
+        }
+    }
+
+    for (size_t i = 0; i < m_generate_compiled_variants.size(); ++i) {
+        require_stage_ports(m_generate_compiled_variants[i]->inputs(), "generate variant " + std::to_string(i));
+    }
+    // WhisperInferRequest never switches variants, so only the last one is ever run.
+    if (m_is_whisper && !m_generate_compiled_variants.empty()) {
+        require_port(m_generate_compiled_variants.back()->inputs(), "cache_position", "last generate variant");
     }
 }
 
