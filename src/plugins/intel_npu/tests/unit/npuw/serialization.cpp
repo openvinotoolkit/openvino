@@ -343,7 +343,7 @@ std::string make_weightless_blob_with_closure_classification(const std::vector<s
                                                              bool initialize_non_cpu = true) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ExportWeightsContext ctx{true, {}};
 
     std::stringstream serialized(std::ios::in | std::ios::out | std::ios::binary);
     auto writer = Stream::writer(serialized);
@@ -1715,11 +1715,7 @@ TEST(SerializationTest, OVTypes_Tensor_weightless_bf16_to_f16) {
         ASSERT_NE(mapped, nullptr);
         auto weights = std::make_shared<Weights>(reinterpret_cast<char*>(mapped->data()), mapped->size(), mapped);
 
-        ImportWeightsContext import_ctx{true,
-                        weights,
-                        file_path.string(),
-                        {},
-                        {{0, var.get_byte_size()}}};
+        ImportWeightsContext import_ctx{true, weights, file_path.string(), {}, {{0, var.get_byte_size()}}};
         read_weightless(ss, res, import_ctx);
     }  // mapped + weights released here, file handle closed on Windows
 
@@ -2790,7 +2786,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_is_remote_size_mismatch_weight
 TEST(SerializationTest, CompiledModelDesc_rejects_scales_size_mismatch_weightful) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(false, {});
+    ImportWeightsContext ctx{false};
     const auto malformed_blob = make_blob_with_metadata_size(false,
                                                              /*closure_size=*/2u,
                                                              /*is_remote_size=*/2u,
@@ -2808,7 +2804,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_scales_size_mismatch_weightful
 TEST(SerializationTest, CompiledModelDesc_rejects_scales_size_mismatch_weightless) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_blob_with_metadata_size(true,
                                                              /*closure_size=*/2u,
                                                              /*is_remote_size=*/2u,
@@ -2826,7 +2822,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_scales_size_mismatch_weightles
 TEST(SerializationTest, CompiledModelDesc_rejects_missing_zerops_for_scaled_closure_weightful) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(false, {});
+    ImportWeightsContext ctx{false};
     const auto malformed_blob = make_blob_with_metadata_size(false,
                                                              /*closure_size=*/2u,
                                                              /*is_remote_size=*/2u,
@@ -2844,7 +2840,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_missing_zerops_for_scaled_clos
 TEST(SerializationTest, CompiledModelDesc_rejects_missing_zerops_for_scaled_closure_weightless) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_blob_with_metadata_size(true,
                                                              /*closure_size=*/2u,
                                                              /*is_remote_size=*/2u,
@@ -2862,7 +2858,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_missing_zerops_for_scaled_clos
 TEST(SerializationTest, CompiledModelDesc_rejects_missing_scales_for_zeropped_closure_weightful) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(false, {});
+    ImportWeightsContext ctx{false};
     const auto malformed_blob = make_blob_with_metadata_size(false,
                                                              /*closure_size=*/2u,
                                                              /*is_remote_size=*/2u,
@@ -2936,7 +2932,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_weightless_non_cpu_closure_ind
 TEST(SerializationTest, CompiledModelDesc_rejects_swapped_weightless_closure_classification) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_weightless_blob_with_closure_classification({1u}, {0u});
 
     std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -2949,7 +2945,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_swapped_weightless_closure_cla
 TEST(SerializationTest, CompiledModelDesc_rejects_non_cpu_closure_with_cpu_uid) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_weightless_blob_with_closure_classification({}, {0u});
 
     std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -2962,7 +2958,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_non_cpu_closure_with_cpu_uid) 
 TEST(SerializationTest, CompiledModelDesc_rejects_duplicate_weightless_closure_id) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_weightless_blob_with_closure_classification({0u, 0u}, {1u});
 
     std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -2975,7 +2971,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_duplicate_weightless_closure_i
 TEST(SerializationTest, CompiledModelDesc_rejects_incomplete_weightless_closure_partition) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto malformed_blob = make_weightless_blob_with_closure_classification({0u}, {});
 
     std::stringstream input(malformed_blob, std::ios::in | std::ios::out | std::ios::binary);
@@ -2988,7 +2984,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_incomplete_weightless_closure_
 TEST(SerializationTest, CompiledModelDesc_rejects_uninitialized_weightless_closure_payloads) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto uninitialized_cpu_blob = make_weightless_blob_with_closure_classification({0u}, {1u}, false);
     std::stringstream cpu_input(uninitialized_cpu_blob, std::ios::in | std::ios::out | std::ios::binary);
     OV_EXPECT_THROW_HAS_SUBSTRING(
@@ -3007,7 +3003,7 @@ TEST(SerializationTest, CompiledModelDesc_rejects_uninitialized_weightless_closu
 TEST(SerializationTest, CompiledModelDesc_accepts_weightless_closure_classification) {
     using namespace ov::npuw::s11n;
 
-    WeightsContext ctx(true, {});
+    ImportWeightsContext ctx{true};
     const auto valid_blob = make_weightless_blob_with_closure_classification({0u}, {1u});
 
     std::stringstream input(valid_blob, std::ios::in | std::ios::out | std::ios::binary);
