@@ -24,8 +24,8 @@ class TRANSFORMATIONS_API ConvertGroupedMatMulToGroupedMatMulCompressed : public
 public:
     OPENVINO_MATCHER_PASS_RTTI("ConvertGroupedMatMulToGroupedMatMulCompressed");
 
-    // Called with the freshly built GroupedMatMulCompressed and its IC (K), OC (N) and the number of
-    // quantization groups along IC. Returning false leaves the original op untouched.
+    // Called with the freshly built GroupedMatMulCompressed and its IC (K), OC (N) and the group size
+    // along IC. Returning false leaves the original op untouched.
     using SupportsPredicate =
         std::function<bool(const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>&, size_t, size_t, size_t)>;
 

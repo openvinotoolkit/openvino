@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -21,6 +20,7 @@
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/manager.hpp"
@@ -114,7 +114,11 @@ protected:
         }
         // else: model_ref stays a copy of model, the pass must leave the GroupedMatMul untouched
 
-        const size_t expected_group_size = p.group_size == -1 ? p.K : static_cast<size_t>(p.group_size);
+        // Decompression group size along IC as defined by get_ic_group_size: IC for per-channel and for a scalar
+        // (per-tensor) scale, even if the weights constant itself is split into sub-groups
+        const bool scalar_scale = p.multiply_type == DecompressionType::scalar;
+        const size_t expected_group_size =
+            (p.group_size == -1 || scalar_scale) ? p.K : static_cast<size_t>(p.group_size);
         const bool expect_match = p.expect_match;
         manager.register_pass<ConvertGroupedMatMulToGroupedMatMulCompressed>(
             std::vector<ov::element::Type>{p.weights_type},
@@ -151,106 +155,74 @@ private:
         return std::make_shared<ov::Model>(ov::OutputVector{gmm}, params);
     }
 
-    // Folded shape of the branch (the decompression constants may have size-1 dims)
-    static ov::Shape folded_shape(const ov::Output<ov::Node>& value) {
-        auto folded = ov::util::get_constant_from_source(value);
-        OPENVINO_ASSERT(folded, "decompression branch is expected to be constant");
-        return folded->get_shape();
-    }
-
-    // Mirrors how the pass merges the group dimensions of a decompression constant
-    static std::shared_ptr<ov::op::v0::Constant> combine_groups(const std::shared_ptr<ov::op::v0::Constant>& c,
-                                                                bool planar_layout) {
-        const auto& shape = c->get_shape();
-        if (shape.size() <= 3) {
-            return c;
+    // The constant behind a decompression branch. Convert nodes are skipped to keep the stored element type,
+    // the values are taken from the input model as it is generated randomly by the builder.
+    static std::shared_ptr<ov::op::v0::Constant> source_constant(ov::Output<ov::Node> value) {
+        while (ov::is_type<ov::op::v0::Convert>(value.get_node())) {
+            value = value.get_node()->input_value(0);
         }
-        OPENVINO_ASSERT(shape.size() == 4);
-        ov::Shape new_shape(shape.begin(), shape.begin() + 3);
-        if (planar_layout) {
-            // [G, n_groups, group_size, N] -> [G, IC, N]
-            new_shape[1] = shape[1] * shape[2];
-            new_shape[2] = shape[3];
-        } else {
-            // [G, N, n_groups, group_size] -> [G, N, IC]
-            new_shape[1] = shape[1];
-            new_shape[2] = shape[2] * shape[3];
-        }
-        return std::make_shared<ov::op::v0::Constant>(*c, new_shape);
+        auto c = ov::util::get_constant_from_source(value);
+        OPENVINO_ASSERT(c, "decompression branch is expected to be constant");
+        return c;
     }
 
     std::shared_ptr<ov::Model> build_model_ref(const std::shared_ptr<ov::Model>& src_model) const {
         const auto& p = GetParam();
 
-        std::shared_ptr<ov::op::v0::Constant> src_wei, src_zp, src_scale, perm_const;
-        std::shared_ptr<ov::op::v1::Multiply> mul;
-        std::shared_ptr<ov::op::v1::Subtract> sub;
-        for (const auto& op : src_model->get_ops()) {
-            if (auto m = ov::as_type_ptr<ov::op::v1::Multiply>(op)) {
-                mul = m;
-            } else if (auto s = ov::as_type_ptr<ov::op::v1::Subtract>(op)) {
-                sub = s;
-            } else if (auto t = ov::as_type_ptr<ov::op::v1::Transpose>(op)) {
+        // Walk the original decompression subgraph: [Transpose] <- Multiply(scale) <- [Subtract(zp)] <-
+        // Convert(weights)
+        auto gmm_src = src_model->get_results()[0]->input_value(0).get_node_shared_ptr();
+        auto root = gmm_src->input_value(1);
+        std::shared_ptr<ov::op::v0::Constant> perm_const;
+        // Reshape (merging the group dimensions) and Transpose may follow the Multiply in any order
+        while (!ov::is_type<ov::op::v1::Multiply>(root.get_node())) {
+            if (auto t = ov::as_type_ptr<ov::op::v1::Transpose>(root.get_node_shared_ptr())) {
                 perm_const = ov::as_type_ptr<ov::op::v0::Constant>(t->input_value(1).get_node_shared_ptr());
-            }
-            auto c = ov::as_type_ptr<ov::op::v0::Constant>(op);
-            if (!c) {
-                continue;
-            }
-            if (c->get_element_type() == p.weights_type) {
-                if (!src_wei || ov::shape_size(c->get_shape()) > ov::shape_size(src_wei->get_shape())) {
-                    src_zp = src_wei;
-                    src_wei = c;
-                } else {
-                    src_zp = c;
-                }
-            } else if (c->get_element_type() == ov::element::f32) {
-                src_scale = c;
-            }
-        }
-        OPENVINO_ASSERT(src_wei && mul && src_scale);
-        const bool with_zp = sub != nullptr;
-        OPENVINO_ASSERT(!with_zp || src_zp);
-
-        const bool grouped = p.group_size != -1;
-        const bool planar_layout = p.has_transpose || !grouped;
-
-        // Constants as they are seen by the pass: weights as is, scale / zero point with restored shape
-        auto prepare = [&](const std::shared_ptr<ov::op::v0::Constant>& c, const ov::Shape& restored_shape) {
-            return combine_groups(std::make_shared<ov::op::v0::Constant>(*c, restored_shape), planar_layout);
-        };
-        auto align_and_transpose = [&](const std::shared_ptr<ov::op::v0::Constant>& c) -> std::shared_ptr<ov::Node> {
-            if (!p.has_transpose) {
-                return c;
-            }
-            const auto& shape = c->get_shape();
-            const size_t rank = shape.size();
-            if (rank == 0 || ov::shape_size(shape) == 1) {
-                return c;
-            }
-            if (rank == 1) {
-                return std::make_shared<ov::op::v0::Constant>(*c, ov::Shape{shape[0], 1});
-            }
-            std::shared_ptr<ov::Node> perm;
-            if (ov::shape_size(perm_const->get_shape()) != rank) {
-                std::vector<int32_t> order(rank);
-                std::iota(order.begin(), order.end(), 0);
-                std::swap(order[rank - 1], order[rank - 2]);
-                perm = std::make_shared<ov::op::v0::Constant>(ov::element::i32, ov::Shape{rank}, order);
             } else {
-                perm = std::make_shared<ov::op::v0::Constant>(*perm_const);
+                OPENVINO_ASSERT(ov::is_type<ov::op::v1::Reshape>(root.get_node()) ||
+                                    ov::is_type<ov::op::v0::Convert>(root.get_node()),
+                                "unexpected node on the weights branch: ",
+                                root.get_node()->get_type_name());
             }
-            auto transposed = std::make_shared<ov::op::v1::Transpose>(c, perm);
+            root = root.get_node()->input_value(0);
+        }
+        auto mul = ov::as_type_ptr<ov::op::v1::Multiply>(root.get_node_shared_ptr());
+        OPENVINO_ASSERT(mul);
+        auto sub = ov::as_type_ptr<ov::op::v1::Subtract>(mul->input_value(0).get_node_shared_ptr());
+
+        auto src_wei = source_constant(sub ? sub->input_value(0) : mul->input_value(0));
+        auto src_scale = source_constant(mul->input_value(1));
+        auto src_zp = sub ? source_constant(sub->input_value(1)) : nullptr;
+        OPENVINO_ASSERT(!p.has_transpose || perm_const);
+
+        // Expected layout is derived from the test parameters, not from the pass logic:
+        //   weights:             [G, N, K]
+        //   scale / zero point:  [G, N, n_groups] (n_groups = 1 for per-channel), or kept as is if single-element
+        // With the Transpose kept in the original graph the constants are stored as [G, K, N] / [G, n_groups, N]
+        // and the pass must bake a Transpose over them.
+        const size_t n_groups = p.group_size == -1 ? 1 : p.K / static_cast<size_t>(p.group_size);
+        auto make_operand = [&](const std::shared_ptr<ov::op::v0::Constant>& c,
+                                const ov::Shape& final_shape) -> std::shared_ptr<ov::Node> {
+            if (!p.has_transpose) {
+                return std::make_shared<ov::op::v0::Constant>(*c, final_shape);
+            }
+            const ov::Shape planar_shape{final_shape[0], final_shape[2], final_shape[1]};
+            auto planar = std::make_shared<ov::op::v0::Constant>(*c, planar_shape);
+            auto transposed =
+                std::make_shared<ov::op::v1::Transpose>(planar, std::make_shared<ov::op::v0::Constant>(*perm_const));
             ov::disable_constant_folding(transposed);
             return transposed;
         };
+        auto make_decompression = [&](const std::shared_ptr<ov::op::v0::Constant>& c) -> std::shared_ptr<ov::Node> {
+            if (ov::shape_size(c->get_shape()) == 1) {
+                return c;  // scalar constants are passed through untouched
+            }
+            return make_operand(c, ov::Shape{G_EXPERTS, p.N, n_groups});
+        };
 
-        auto wei = align_and_transpose(prepare(src_wei, src_wei->get_shape()));
-        auto scale = align_and_transpose(prepare(src_scale, folded_shape(mul->input_value(1))));
-        std::shared_ptr<ov::Node> zp;
-        if (with_zp) {
-            zp = align_and_transpose(prepare(src_zp, folded_shape(sub->input_value(1))));
-        }
+        auto wei = make_operand(src_wei, ov::Shape{G_EXPERTS, p.N, p.K});
+        auto scale = make_decompression(src_scale);
+        std::shared_ptr<ov::Node> zp = src_zp ? make_decompression(src_zp) : nullptr;
 
         ov::ParameterVector params;
         std::shared_ptr<ov::Node> new_gmm;

@@ -76,11 +76,11 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
                           [&config](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>& grouped_matmul,
                                     size_t IC,
                                     size_t OC,
-                                    size_t G) {
+                                    size_t group_size) {
                               return ov::intel_cpu::node::GroupedMatMul::isSupportedCompressedOperation(grouped_matmul,
                                                                                                         IC,
                                                                                                         OC,
-                                                                                                        G,
+                                                                                                        group_size,
                                                                                                         config);
                           });
 
