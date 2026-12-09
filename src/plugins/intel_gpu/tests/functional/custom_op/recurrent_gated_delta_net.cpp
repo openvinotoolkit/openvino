@@ -254,8 +254,9 @@ TEST(RecurrentGatedDeltaNetGPU, QueriesSupportedLoopWithoutFlags) {
     ov::Core core;
     const auto supported = core.query_model(model, "GPU");
     for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<ov::opset13::Loop>(node))
+        if (ov::is_type<ov::opset13::Loop>(node)) {
             EXPECT_EQ(supported.count(node->get_friendly_name()), 1);
+        }
     }
 }
 
