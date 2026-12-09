@@ -119,7 +119,13 @@ ExecutionConfig base_cfg(engine& eng, const ov::intel_gpu::ImplForcingMap& force
 // restrictions + the flags that decide pool admission, per node. This part exists in the base as well (the cross-binary dump compares it).
 std::string dump_common(const program& prog) {
     std::ostringstream os;
-    os << prog.get_memory_dependencies_string();
+    for (auto* n : prog.get_processing_order()) {
+        os << n->id() << "(uid " << n->get_unique_id() << ") restricted:";
+        for (const auto uid : n->get_memory_dependencies()) {
+            os << " " << uid;
+        }
+        os << "\n";
+    }
     for (auto* n : prog.get_processing_order()) {
         os << n->id() << " share=" << n->can_share_buffer() << " cbo=" << n->can_be_optimized() << " rs=" << n->is_runtime_skippable()
            << " out=" << n->is_output() << " dyn=" << n->is_dynamic() << "\n";
