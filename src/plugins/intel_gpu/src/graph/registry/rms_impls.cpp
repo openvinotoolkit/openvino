@@ -27,11 +27,15 @@ struct RMSImplementationManager : public ImplementationManagerLegacy<rms> {
         }
 
         const auto& fused_primitives = node.get_fused_primitives();
-        const bool has_fused_dq = std::any_of(fused_primitives.begin(), fused_primitives.end(), [](const fused_primitive_desc& f_desc) {
-            return f_desc.is_type<dynamic_quantize>();
+        const bool has_fused_i8_dq = std::any_of(fused_primitives.begin(), fused_primitives.end(), [](const fused_primitive_desc& f_desc) {
+            if (!f_desc.is_type<dynamic_quantize>()) {
+                return false;
+            }
+            const auto& dq_attrs = f_desc.typed_desc<dynamic_quantize>()->attrs;
+            return dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric && dq_attrs.quantization_dt == ov::element::i8;
         });
-        if (has_fused_dq) {
-            // Only RMSKernelBfyxOpt implements fused DynamicQuantize, and only in planar bfyx.
+        if (has_fused_i8_dq) {
+            // Only RMSKernelBfyxOpt implements fused symmetric int8 DynamicQuantize, and only in planar bfyx.
             const auto& in_layout = node.get_input_layout(0);
             const bool out_ok = !node.is_valid_output_layout(0) || node.get_output_layout(0).format == format::bfyx;
             return in_layout.format == format::bfyx && out_ok;

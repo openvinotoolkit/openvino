@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <numeric>
@@ -142,6 +143,93 @@ private:
 
 TEST_P(RMSDynamicQuantizeFusion, Inference) {
     run();
+}
+
+// Regression: rank-5 RMS -> MXFP8 DynamicQuantize uses bfzyx and must remain fusible
+// (the bfyx-only restriction in RMSImplementationManager applies only to int8 DQ fusion).
+TEST(smoke_RMSDynamicQuantizeFusion, Rank5Mxfp8BfzyxFuses) {
+    const std::string device = ov::test::utils::DEVICE_GPU;
+    ov::Core core;
+
+    const ov::Shape in_shape{1, 2, 3, 4, 128};
+    const auto row = in_shape.back();
+    const size_t total_rows = ov::shape_size(in_shape) / row;
+    const ov::Shape ref_shape{1, total_rows, row};
+
+    auto build_model = [&](const ov::Shape& shape, bool use_reduce_mean) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape(shape));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        auto squared = std::make_shared<ov::op::v1::Power>(input, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0F}));
+        ov::Output<ov::Node> mean;
+        if (use_reduce_mean) {
+            mean = std::make_shared<ov::op::v1::ReduceMean>(squared, axes, true);
+        } else {
+            auto sum = std::make_shared<ov::op::v1::ReduceSum>(squared, axes, true);
+            mean = std::make_shared<ov::op::v1::Multiply>(sum, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1.0F / static_cast<float>(row)}));
+        }
+        auto mean_with_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1e-6F}));
+        auto inv_rms = std::make_shared<ov::op::v1::Divide>(ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {1.0F}),
+                                                            std::make_shared<ov::op::v0::Sqrt>(mean_with_eps));
+        auto normalized = std::make_shared<ov::op::v1::Multiply>(input, inv_rms);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{row}, std::vector<float>(row, 1.0F));
+        auto rms = std::make_shared<ov::op::v1::Multiply>(normalized, gamma);
+
+        ov::op::internal::DynamicQuantize::Attributes attrs;
+        attrs.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
+        attrs.quantization_dt = ov::element::f8e4m3;
+        attrs.scale_dt = ov::element::f8e8m0;
+        attrs.group_sizes = std::vector<uint64_t>(shape.size(), 1);
+        attrs.group_sizes.back() = 32;
+        attrs.scales_zp_output_order.resize(shape.size());
+        std::iota(attrs.scales_zp_output_order.begin(), attrs.scales_zp_output_order.end(), 0);
+        attrs.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+
+        auto dq = std::make_shared<ov::op::internal::DynamicQuantize>(rms, attrs);
+        return std::make_shared<ov::Model>(ov::OutputVector{dq->output(0), dq->output(1)}, ov::ParameterVector{input});
+    };
+
+    auto fused_compiled = core.compile_model(build_model(in_shape, true), device);
+    // Standalone DynamicQuantize only supports <= 4D bfyx; flatten leading dims for the unfused reference.
+    auto unfused_compiled = core.compile_model(build_model(ref_shape, false), device);
+
+    auto count_dq = [](const ov::CompiledModel& cm) {
+        size_t count = 0;
+        for (const auto& node : cm.get_runtime_model()->get_ordered_ops()) {
+            const auto& rt_info = node->get_rt_info();
+            const auto it = rt_info.find("layerType");
+            if (it != rt_info.end() && it->second.as<std::string>() == "DynamicQuantize") {
+                count++;
+            }
+        }
+        return count;
+    };
+    EXPECT_EQ(count_dq(fused_compiled), 0U);
+    EXPECT_EQ(count_dq(unfused_compiled), 1U);
+
+    ov::Tensor input_tensor(ov::element::f16, in_shape);
+    auto* input_data = input_tensor.data<ov::float16>();
+    for (size_t i = 0; i < input_tensor.get_size(); ++i) {
+        input_data[i] = ov::float16(static_cast<float>(static_cast<int>(i % 7) - 3) * 0.5F);
+    }
+    ov::Tensor ref_input_tensor(ov::element::f16, ref_shape, input_data);
+
+    auto fused_req = fused_compiled.create_infer_request();
+    fused_req.set_input_tensor(input_tensor);
+    fused_req.infer();
+
+    auto unfused_req = unfused_compiled.create_infer_request();
+    unfused_req.set_input_tensor(ref_input_tensor);
+    unfused_req.infer();
+
+    const ov::Shape expected_scale_shape{1, 2, 3, 4, 4};
+    EXPECT_EQ(fused_req.get_output_tensor(0).get_shape(), in_shape);
+    EXPECT_EQ(fused_req.get_output_tensor(1).get_shape(), expected_scale_shape);
+    const std::array<ov::Shape, 2> expected_shapes{in_shape, expected_scale_shape};
+    for (size_t i = 0; i < 2; ++i) {
+        const auto unfused_out = unfused_req.get_output_tensor(i);
+        ov::Tensor unfused_view(unfused_out.get_element_type(), expected_shapes[i], unfused_out.data());
+        ov::test::utils::compare(unfused_view, fused_req.get_output_tensor(i));
+    }
 }
 
 // Fused RMS kernel emits payload, scales (amax/127, |v| floor 0.003) and i32 block sums.
