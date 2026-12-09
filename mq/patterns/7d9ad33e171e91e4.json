@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "Failed to GetSignedArtifactURL: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "7d9ad33e171e91e4",
+  "title": "PyTorch Layer Tests fail downloading OpenVINO wheels artifact with GetSignedArtifactURL ECONNRESET",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-09T19:26:35Z",
+  "last_seen": "2026-12-09T19:26:35Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48367761911"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40882"
+  ],
+  "recent_timestamps": [
+    "2026-12-09T19:26:35Z"
+  ],
+  "rerun_search_string": "Failed to GetSignedArtifactURL: Unable to make request"
+}

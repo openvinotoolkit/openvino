@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-19-26-35-841-48367761911",
+  "timestamp": "2026-12-09T19:26:35Z",
+  "run_id": "48367761911",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48367761911",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40882",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40882",
+  "author": "sungeunk",
+  "category": "Network",
+  "title": "PyTorch Layer Tests fail downloading OpenVINO wheels artifact with GetSignedArtifactURL ECONNRESET",
+  "signature": "Failed to GetSignedArtifactURL: Unable to make request: ECONNRESET|Network",
+  "signature_hash": "7d9ad33e171e91e4",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Pytorch Layer Tests / PyTorch Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Step Download OpenVINO artifacts (wheels) failed with GetSignedArtifactURL ECONNRESET about 1 s after the request, before any test ran."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs (exit 1) propagated the failed PyTorch Layer Tests job; no independent failure."
+    }
+  ],
+  "key_errors": [
+    "2026-12-09T18:49:05.2085927Z [VERBOSE] Failed download: 'openvino_wheels' - Error: Failed to GetSignedArtifactURL: Unable to make request: ECONNRESET",
+    "2026-12-09T18:49:05.2121288Z ##[error]Download failed for artifact 'openvino_wheels': Failed to GetSignedArtifactURL: Unable to make request: ECONNRESET",
+    "2026-12-09T18:49:05.2138895Z ##[error]Action failed with error: Failed to GetSignedArtifactURL: Unable to make request: ECONNRESET"
+  ],
+  "root_cause": "The artifact download step (akashchi/download-artifact, step 'Download OpenVINO artifacts (wheels)', job 148568573725, log lines 207-275) could not obtain a signed URL from the GitHub Actions artifact service. GetSignedArtifactURL failed with ECONNRESET ('Unable to make request') at 18:49:05Z, so no wheels were fetched and the PyTorch layer tests never ran. The overall status job failed only because it aggregates this job. The only changed file in PR #40882 is src/plugins/intel_gpu/src/plugin/plugin.cpp, which is not involved in artifact transport, so the cause is a runner-to-GitHub connection reset and is transient.",
+  "reproduction_steps": "N/A - runner-to-GitHub artifact service connection reset, not reproducible outside CI.",
+  "recommended_actions": [
+    "Remediation requested via remediate_transient_failure for run 48367761911 (head 1c5107f1832539c51db58233bbeb1aff5074341b). The job re-runs the failed jobs if the PR is still queued, or re-adds it if it was dropped.",
+    "If GetSignedArtifactURL ECONNRESET recurs on the aks-linux-4-cores-16gb pool, check runner egress to GitHub artifact endpoints.",
+    "Consider connection-level retries around the download-artifact step in the PyTorch layer test job."
+  ],
+  "prevention_strategies": "Treat GetSignedArtifactURL, ListArtifacts and FinalizeArtifact ECONNRESET/ECONNREFUSED errors as transient network failures rather than code failures, and retry artifact download at the connection level.",
+  "historical_context": "No earlier record carries this exact GetSignedArtifactURL ECONNRESET signature. Same failure class as pattern 1808e665f1f70825 (ListArtifacts ECONNREFUSED) and 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED). The 'Unable to make request' entry in errors_to_look_for.json (ticket 135715) already matches this log line, so no new rerun proposal is needed."
+}

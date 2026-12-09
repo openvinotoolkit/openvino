@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 552,
+  "total": 553,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5972,6 +5972,17 @@
       "title": "test_complex_inv (TestComplexInv FP16 on CPU) fails with framework accuracy mismatch",
       "category": "Flaky Test",
       "signature_hash": "eb870183266cd648",
+      "pr_number": "40882"
+    },
+    {
+      "investigation_id": "2026-12-09-19-26-35-841-48367761911",
+      "run_id": "48367761911",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48367761911",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-09T19:26:35Z",
+      "title": "PyTorch Layer Tests fail downloading OpenVINO wheels artifact with GetSignedArtifactURL ECONNRESET",
+      "category": "Network",
+      "signature_hash": "7d9ad33e171e91e4",
       "pr_number": "40882"
     }
   ]
