@@ -185,6 +185,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/topk.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/topk_boolean_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/unique.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/variadic_split.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/include/conv_with_zero_point_fuse.hpp
