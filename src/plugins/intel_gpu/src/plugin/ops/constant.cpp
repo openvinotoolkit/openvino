@@ -334,27 +334,23 @@ static void CreateConstantOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0
         } else if (ov::is_type<ov::op::v0::PRelu>(outOp) && node.get_index() == 1) {
             // PReLU slope tensor reshape policy
             //
-            // 1. 1-dim slope matching the channel dimension (or when the channel dimension is dynamic)
-            //    is aligned to the channel axis (axis 1), matching ov::pass::ReshapePRelu.
+            // 1. 1-dim slope is handled by 'getConstTensor' (if slope dimension is equal to the feature dimension of input).
+            //    With the new shape inference and for ranks above 4, ops/unary.cpp aligns it for each PRelu instead.
             //   ex) [1] --> [1, 1, 1, 1]
-            //       [C] --> [1, C, 1, 1]
+            //       [N] --> [1, N, 1, 1]
             //
-            // 2. Any other slope tensor with rank < input rank follows the numpy broadcasting rule:
+            // 2. Multi-dims slope tensor is handled by the numpy broadcasting rule that is defined at
             //    'https://docs.openvino.ai/2023.0/openvino_docs_ops_broadcast_rules.html'.
-            //   ex) [M] --> [1, 1, 1, M]
-            //       [N, 1, 1] --> [1, N, 1, 1]
+            //   ex) [N, 1, 1] --> [1, N, 1, 1]
             //       [N, M, 1] --> [1, N, M, 1]
             auto input_shape = outOp->get_input_partial_shape(0);
-            if (input_shape.rank().is_static() && constDims.size() < input_shape.size()) {
+            if ((constDims.size() != 1 && constDims.size() < input_shape.size()) ||
+                (constDims.size() == 1 && input_shape.is_static() && input_shape.size() > 1 &&
+                 static_cast<int64_t>(constDims[0]) != input_shape[1].get_length())) {
+                // Reshape 'constDims' according to the numpy broadcasting rule.
                 ov::Shape slope_shape(input_shape.size(), 1);
-                const bool is_per_channel = constDims.size() == 1 && input_shape.size() > 1 &&
-                                            (input_shape[1].is_dynamic() || static_cast<int64_t>(constDims[0]) == input_shape[1].get_length());
-                if (is_per_channel) {
-                    slope_shape[1] = constDims[0];
-                } else {
-                    for (size_t j = 1; j <= constDims.size(); j++) {
-                        slope_shape[slope_shape.size() - j] = constDims[constDims.size() - j];
-                    }
+                for (size_t j = 1; j <= constDims.size(); j++) {
+                    slope_shape[slope_shape.size() - j] = constDims[constDims.size() - j];
                 }
                 constDims = slope_shape;
             }
