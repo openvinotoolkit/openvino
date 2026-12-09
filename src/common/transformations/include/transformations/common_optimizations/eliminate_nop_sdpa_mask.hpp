@@ -52,10 +52,10 @@ class TRANSFORMATIONS_API EliminateNopSDPAMask;
  * The mask is simplified only when removing or collapsing it to a scalar cannot change SDPA shape
  * inference, output element type, or hide a runtime broadcast mismatch:
  *  - mask rank is 0 (scalar), or mask rank is in [2, max(rank(Q), rank(K), rank(V))];
- *  - mask[-2] is 1 or provably equal to Q[-2] (static value or shape symbol);
- *  - mask[-1] is 1 or provably equal to K[-2] or V[-2];
- *  - every leading mask batch dimension is 1 or provably equal to the corresponding right-aligned
- *    batch dimension of at least one of Q, K, or V;
+ *  - mask[-2], mask[-1], and every leading right-aligned mask batch dimension is 1, or preserves
+ *    the pre-mask Q/K/V dimension interval and is proven equal to Q[-2], K[-2]/V[-2], or the
+ *    corresponding Q/K/V batch dimension independently of SDPA's own broadcast validation (by
+ *    static value, shape symbol when at least one side contains 1, or direct ShapeOf provenance);
  *  - if a BroadcastBase is present, its source-to-target compatibility (including constant
  *    axes_mapping for explicit NONE mode) is statically proven;
  *  - for 4-input SDPA, removing the mask preserves SDPA's output element type (e.g. skipped when
