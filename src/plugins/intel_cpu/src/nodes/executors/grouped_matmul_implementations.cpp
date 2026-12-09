@@ -10,6 +10,7 @@
 #include "utils/arch_macros.h"
 
 #if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
+#    include <cstdint>
 #    include <optional>
 
 #    include "cpu/x64/cpu_isa_traits.hpp"
@@ -17,6 +18,7 @@
 #    include "implementation_utils.hpp"
 #    include "memory_desc/cpu_memory_desc.h"
 #    include "nodes/executors/dnnl/dnnl_grouped_matmul_executor.hpp"
+#    include "nodes/executors/dnnl/dnnl_inner_product_gemm.hpp"
 #    include "nodes/executors/executor.hpp"
 #    include "nodes/executors/executor_config.hpp"
 #    include "nodes/executors/memory_arguments.hpp"

@@ -56,7 +56,7 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
         const bool has_transpose = weights_block->get_anchor("transpose", pattern_map).has_value();
 
         // Which arm of the Or matched — 2D x 3D (with offsets) or 3D x 3D (no offsets).
-        const bool with_offsets = pattern_map.count(data_2d_m) > 0;
+        const bool with_offsets = pattern_map.contains(data_2d_m);
         const auto& data_value = with_offsets ? pattern_map.at(data_2d_m) : pattern_map.at(data_3d_m);
 
         const auto& weights_shape = gmm->get_input_shape(1);

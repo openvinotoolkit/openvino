@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
-#include <tuple>
 #include <utility>
 #include <vector>
 

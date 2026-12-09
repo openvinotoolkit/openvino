@@ -62,6 +62,7 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
     gemv.key.weights_md = m_gemvImpl->get_weights_md();
     m_gemmKey = std::make_shared<const InnerProductKey>(std::move(gemv.key));
 
+    // NOLINTNEXTLINE(cppcoreguidelines-prefer-member-initializer): depends on the GEMV primitive created above
     m_implType = m_gemvImpl->get_impl_type();
 }
 
