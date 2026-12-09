@@ -192,8 +192,6 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
     cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(ocl_context), &ocl_context, nullptr);
     expect_success(error, ocl_context, "[GPU] Failed to get OCL context from image");
     const auto get_alloc_properties = get_ze_api_instance().zeImageGetAllocPropertiesExt;
-    OPENVINO_ASSERT(get_alloc_properties != nullptr,
-                    "[GPU] zeImageGetAllocPropertiesExt is not available in the Level Zero loader");
     const auto ze_context = ze_ocl_interop::get_ze_context(ocl_context);
     for (const auto image : images) {
         struct image_owner_properties {
