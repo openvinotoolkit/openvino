@@ -133,7 +133,7 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
 
-            if (!is_cm && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+            if (!is_cm && !_targets_nvidia && options.find("-cl-uniform-work-group-size") == std::string::npos) {
                 options += " -cl-uniform-work-group-size";
             }
 
