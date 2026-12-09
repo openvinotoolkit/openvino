@@ -3,7 +3,7 @@
 //
 
 #include "ze_ocl_interop.hpp"
-#include "compute_runtime/ze_intel_gpu.h"
+#include "level_zero/ze_intel_gpu.h"
 
 #include <algorithm>
 #include <vector>
