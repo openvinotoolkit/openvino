@@ -81,14 +81,16 @@ event::ptr input_layout_inst::set_data(memory::ptr mem, bool need_to_check_memor
     // placeholder. Refresh it after set_data binds the actual input allocation.
     if (!get_node().is_dynamic() && !_outputs.empty() && _outputs[0]) {
         for (const auto* user : get_node().get_users()) {
-            if (user->is_dynamic())
+            if (user->is_dynamic()) {
                 continue;
+            }
             auto reused_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*user);
-            if (reused_idx < 0 || &user->get_dependency(reused_idx) != &get_node())
+            if (reused_idx < 0 || &user->get_dependency(reused_idx) != &get_node()) {
                 continue;
+            }
             auto instance = get_network().get_primitive(user->id());
             auto alias = engine.reinterpret_buffer(*_outputs[0], user->get_output_layout());
-            instance->set_output_memory(alias, /*check*/false);
+            instance->set_output_memory(alias, /*check*/ false);
         }
     }
     _has_valid_input = true;
