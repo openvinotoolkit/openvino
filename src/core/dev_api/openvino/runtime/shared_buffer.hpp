@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <optional>
+#include <span>
 #include <type_traits>
+#include <utility>
 
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/util/math_util.hpp"
@@ -39,12 +43,23 @@ public:
         m_byte_size = 0;
     }
 
-    virtual void hint_evict() noexcept override {
-        hint_evict(m_properties.offset, m_byte_size);
+    void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (m_shared_object) {
+                const auto& [region_offset, region_size] = source_region(offset, size);
+                m_shared_object->hint_evict(region_offset, region_size);
+            }
+        }
     }
 
-    util::PrefetchToken hint_prefetch() noexcept override {
-        return hint_prefetch_async(m_properties.offset, m_byte_size);
+    util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (m_shared_object) {
+                const auto& [region_offset, region_size] = source_region(offset, size);
+                return m_shared_object->hint_prefetch(region_offset, region_size);
+            }
+        }
+        return {};
     }
 
 protected:
@@ -56,7 +71,7 @@ protected:
     template <typename U>
     static constexpr bool is_buffer_ptr_v = is_buffer_ptr<U>::value;
 
-    // Source ID and root-relative offset of [data, data + size) when not given by a descriptor.
+    // Source ID when not given by a descriptor.
     static std::optional<uint64_t> source_id(const T& object) noexcept {
         if constexpr (is_buffer_ptr_v<T>) {
             if (object) {
@@ -66,45 +81,30 @@ protected:
         return std::nullopt;
     }
 
+    // Region of this buffer clamped to its bounds, as {offset, size} in the shared object.
+    std::pair<size_t, size_t> source_region(size_t offset, size_t size) const noexcept {
+        const auto first = std::min(offset, m_byte_size);
+        return {source_offset(m_shared_object, m_aligned_buffer) + first, std::min(size, m_byte_size - first)};
+    }
+
+    // Offset of data in the shared object.
     static size_t source_offset(const T& object, const std::byte* data) noexcept {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (object && data >= object->data()) {
+                return static_cast<size_t>(data - object->data());
+            }
+        }
+        return 0;
+    }
+
+    // Offset of data in the allocation identified by the ID of the shared object.
+    static size_t allocation_offset(const T& object, const std::byte* data) noexcept {
         if constexpr (is_buffer_ptr_v<T>) {
             if (object && data >= object->data() && data <= object->data() + object->size()) {
                 return object->get_properties().offset + static_cast<size_t>(data - object->data());
             }
         }
         return 0;
-    }
-
-    // The offset is relative to the root source buffer, so it is forwarded to the parents unchanged.
-    virtual void hint_evict(size_t offset, size_t size) noexcept override {
-        if constexpr (is_buffer_ptr_v<T>) {
-            if (m_shared_object) {
-                auto* object = m_shared_object.get();
-                if (auto* mapped = dynamic_cast<ov::MappedMemory*>(object)) {
-                    mapped->hint_evict(offset, size);
-                } else if (auto* aligned = dynamic_cast<ov::AlignedBuffer*>(object)) {
-                    invoke_evict(*aligned, offset, size);
-                } else if (offset == object->get_properties().offset && size == object->size()) {
-                    object->hint_evict();  // only whole-buffer hints are available
-                }
-            }
-        }
-    }
-
-    util::PrefetchToken hint_prefetch_async(size_t offset, size_t size) const noexcept override {
-        if constexpr (is_buffer_ptr_v<T>) {
-            if (m_shared_object) {
-                auto* object = m_shared_object.get();
-                if (auto* mapped = dynamic_cast<ov::MappedMemory*>(object)) {
-                    return mapped->hint_prefetch_async(offset, size);
-                } else if (auto* aligned = dynamic_cast<ov::AlignedBuffer*>(object)) {
-                    return invoke_hint_prefetch_async(*aligned, offset, size);
-                } else if (offset == object->get_properties().offset && size == object->size()) {
-                    return object->hint_prefetch();  // only whole-buffer hints are available
-                }
-            }
-        }
-        return {};
     }
 
     // protected to not create SharedBufferBase directly
@@ -118,7 +118,7 @@ protected:
               if (descriptor) {
                   uintptr_t offset{};
                   if (m_source_buffer) {
-                      const auto src_start = reinterpret_cast<uintptr_t>(m_source_buffer->get_ptr());
+                      const auto src_start = reinterpret_cast<uintptr_t>(m_source_buffer->data());
                       const auto src_end = src_start + static_cast<uintptr_t>(m_source_buffer->size());
                       const auto current = reinterpret_cast<uintptr_t>(data);
                       const auto data_in_src_range = (current >= src_start) &&
@@ -132,7 +132,7 @@ protected:
                   return std::shared_ptr<IBufferDescriptor>{};
               }
           }()},
-          m_properties{m_descriptor ? m_descriptor->get_offset() : source_offset(shared_object, data)},
+          m_properties{m_descriptor ? m_descriptor->get_offset() : allocation_offset(shared_object, data)},
           m_id{descriptor ? std::optional<uint64_t>{descriptor->get_id()} : std::nullopt} {
         m_aligned_buffer = data;
         m_byte_size = size;
@@ -142,7 +142,7 @@ protected:
         : m_shared_object{shared_object},
           m_source_buffer{},
           m_descriptor{},
-          m_properties{source_offset(shared_object, data)},
+          m_properties{allocation_offset(shared_object, data)},
           m_id{source_id(shared_object)} {
         m_aligned_buffer = data;
         m_byte_size = size;
