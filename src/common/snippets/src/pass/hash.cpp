@@ -202,7 +202,7 @@ public:
                 m_hash = hash_combine(m_hash, AttrType::constant);
                 const int64_t size = a->get()->size();
                 m_hash = hash_combine(hash_combine(m_hash, AttrType::size), size);
-                const auto* data = static_cast<const char*>(a->get()->get_ptr());
+                const auto* data = a->get()->data_as<char>();
                 for (int64_t i = 0; i < size; i++) {
                     m_hash = hash_combine(m_hash, data[i]);
                 }
