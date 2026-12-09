@@ -249,8 +249,9 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
             }
             return tensor;
         };
+        // Keep the control key's unscaled query-key score within the FP16 range.
         inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t) {
-                           return ov::float16(0.05F);
+                           return ov::float16(0.01F);
                        })});
         inputs.insert({params[1], fill_fp16(params[1], kv_shape, [idx](size_t i) {
                            if (idx == 0) {
