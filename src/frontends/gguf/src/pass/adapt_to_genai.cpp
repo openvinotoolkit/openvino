@@ -48,6 +48,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/sparse_attention.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
@@ -157,7 +158,7 @@ public:
 
 // SDPAToPagedAttention redeclares embedding inputs as [tokens, ?] and unsqueezes them to
 // [tokens, 1, ?]. Copying the leading dims and pinning the static trailing ones keeps the token
-// axis statically 1 through the layer reshapes, so paged fusions see static head widths.
+// axis statically 1 through the layer reshapes, so paged sparse attention sees static head widths.
 void pin_trailing_dims(const std::shared_ptr<ov::op::v0::Parameter>& parameter) {
     using namespace ov::op;
     const auto& shape = parameter->get_partial_shape();
@@ -1263,9 +1264,14 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     activation_shapes_manager.register_pass<SimplifyActivationShapes>();
     activation_shapes_manager.run_passes(model);
     // After SimplifyActivationShapes, which drops shape-preserving rank-3 reshapes.
-    for (const auto& p : {inputs_embeds, per_layer_inputs, ngram_embeddings, hidden_states})
-        if (p)
-            pin_trailing_dims(p);
+    const auto& ops = model->get_ops();
+    if (std::any_of(ops.begin(), ops.end(), [](const auto& node) {
+            return ov::is_type<ov::op::v17::SparseAttention>(node);
+        })) {
+        for (const auto& p : {inputs_embeds, per_layer_inputs, ngram_embeddings, hidden_states})
+            if (p)
+                pin_trailing_dims(p);
+    }
     return true;
 }
 

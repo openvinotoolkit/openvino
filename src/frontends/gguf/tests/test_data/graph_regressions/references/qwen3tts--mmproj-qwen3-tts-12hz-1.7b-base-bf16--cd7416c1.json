@@ -1,16 +1,16 @@
 {
   "models": {
     "audio_embeddings": {
-      "graph_sha256": "dcf722fe1e0bd3d8a6c0ecc9e21a40aa15cf682576d3708263e2ee1a6f957d36",
+      "graph_sha256": "0b793b8853e5c146674f13c14aba3271858abdc1c09bb3b4510944eaef773970",
       "ops": [
         ["Add","opset1",61],
         ["Broadcast","opset3",5],
         ["Concat","opset1",26],
-        ["Constant","opset1",187],
+        ["Constant","opset1",188],
         ["Convolution","opset1",38],
         ["Divide","opset1",7],
         ["GGUFPlannedWeight","gguf",76],
-        ["Multiply","opset1",9],
+        ["Multiply","opset1",10],
         ["Pad","opset1",22],
         ["Parameter","opset1",1],
         ["ReduceSum","opset1",12],
@@ -29,12 +29,12 @@
       ],
       "projections": [],
       "totals": {
-        "edges": 703,
+        "edges": 705,
         "inputs": 1,
-        "nodes": 617,
+        "nodes": 619,
         "outputs": 1,
         "states": 0,
-        "top_level_nodes": 617
+        "top_level_nodes": 619
       }
     },
     "audio_generation_codec": {
@@ -86,12 +86,12 @@
       }
     },
     "audio_generation_predictor": {
-      "graph_sha256": "bde3eb9839c8db3e4a6de483cf6d96c549d8997ea1b8ad991632c05d4081f5e0",
+      "graph_sha256": "97e9392d55c6321f3e48fe0f3a790d2a7170b9df17958c2cf91da896d00f8ce3",
       "ops": [
         ["Add","opset1",855],
         ["Broadcast","opset3",158],
         ["Concat","opset1",354],
-        ["Constant","opset1",4873],
+        ["Constant","opset1",4888],
         ["Convert","opset1",205],
         ["Cos","opset1",159],
         ["CumSum","opset3",15],
@@ -100,7 +100,7 @@
         ["Gather","opset8",60],
         ["Greater","opset1",15],
         ["MatMul","opset1",586],
-        ["Multiply","opset1",2270],
+        ["Multiply","opset1",2285],
         ["Parameter","opset1",17],
         ["Power","opset1",666],
         ["ReduceMean","opset1",333],
@@ -125,12 +125,12 @@
         ["MatMul","4","f32","ggml:30/group:1/weight:bf16",586]
       ],
       "totals": {
-        "edges": 17341,
+        "edges": 17371,
         "inputs": 17,
-        "nodes": 13882,
+        "nodes": 13912,
         "outputs": 17,
         "states": 0,
-        "top_level_nodes": 13882
+        "top_level_nodes": 13912
       }
     }
   },

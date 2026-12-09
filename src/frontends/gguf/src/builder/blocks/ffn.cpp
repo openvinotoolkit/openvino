@@ -259,7 +259,11 @@ std::string moe_ffn(GraphEmitter& e,
     if (cfg.moe_sigmoid_gating) {
         probs = e.add_op("GGML_UNARY_OP_SIGMOID", p + "moe_probs", {logits});
     } else if (!cfg.moe_softmax_weight) {
-        probs = e.add_op("GGML_OP_SOFT_MAX", p + "moe_probs", {logits}, 0, {{"softmax_axis", int64_t(-1)}});
+        probs = e.add_op("GGML_OP_SOFT_MAX",
+                         p + "moe_probs",
+                         {logits},
+                         0,
+                         {{"softmax_axis", int64_t(-1)}, {"omit_unit_scale", topk_weights}});
     }
 
     // top-k expert selection -> indices [1,1,T,K] (i32).

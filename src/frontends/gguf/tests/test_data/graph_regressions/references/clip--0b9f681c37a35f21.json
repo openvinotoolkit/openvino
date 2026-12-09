@@ -1,12 +1,12 @@
 {
   "models": {
     "audio_embeddings": {
-      "graph_sha256": "c40af8209b981b240192eb1f3239e939b68fdd02f0c597a8899f6e98821b6f54",
+      "graph_sha256": "b13b1a9d3d697185312dc56dcfc62aae02b6dbbdad86846638c990f69c2bb154",
       "ops": [
         ["Add","opset1",434],
         ["Broadcast","opset3",17],
         ["Concat","opset1",17],
-        ["Constant","opset1",721],
+        ["Constant","opset1",738],
         ["Convolution","opset1",3],
         ["GGUFPlannedWeight","gguf",647],
         ["Gather","opset8",51],
@@ -15,7 +15,7 @@
         ["GroupConvolution","opset1",19],
         ["MVN","opset6",86],
         ["MatMul","opset1",241],
-        ["Multiply","opset1",171],
+        ["Multiply","opset1",188],
         ["Pad","opset1",17],
         ["Parameter","opset1",2],
         ["Range","opset4",17],
@@ -37,12 +37,12 @@
         ["MatMul","4","f32","ggml:2/group:32/weight:i4",190]
       ],
       "totals": {
-        "edges": 3251,
+        "edges": 3285,
         "inputs": 2,
-        "nodes": 3015,
+        "nodes": 3049,
         "outputs": 1,
         "states": 0,
-        "top_level_nodes": 3015
+        "top_level_nodes": 3049
       }
     }
   },
