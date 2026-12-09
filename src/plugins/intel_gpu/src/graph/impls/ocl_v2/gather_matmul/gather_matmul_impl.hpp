@@ -4,7 +4,6 @@
 
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
-#include "../utils/kernel_generator.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 
@@ -18,10 +17,10 @@ struct GatherMatmulImpl : public ImplementationManager {
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        if (!supports_sub_groups(node)) {
+        const auto& device_info = node.get_program().get_engine().get_device_info();
+        if (!device_info.supports_sub_groups()) {
             return false;
         }
-        const auto& device_info = node.get_program().get_engine().get_device_info();
         // Micro-kernel requires systolic (IMMAD) support
         if (!device_info.supports_immad) {
             return false;
