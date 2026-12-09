@@ -1604,42 +1604,85 @@ TEST_F(TransformationTestsF, EliminateSliceBeforeGatherElements) {
     }
 }
 
-TEST(nop_elimination, slice_before_gather_elements_with_negative_indices) {
-    for (const auto stop : {3, 5}) {
-        for (const auto index : {-1, 1}) {
-            SCOPED_TRACE(::testing::Message() << "stop=" << stop << ", index=" << index);
-            const auto data = std::make_shared<v0::Parameter>(element::f32, Shape{5});
-            const auto constant = [](int64_t value) {
-                return v0::Constant::create(element::i64, Shape{1}, {value});
-            };
-            const auto slice = std::make_shared<op::v8::Slice>(data, constant(0), constant(stop), constant(1));
-            const auto gather = std::make_shared<op::v6::GatherElements>(slice, constant(index), -1);
-            const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{data});
-
-            pass::Manager manager;
-            manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
-            manager.run_passes(model);
-
-            EXPECT_EQ(count_ops_of_type<op::v8::Slice>(model), stop == 3 && index < 0 ? 1 : 0);
-        }
+namespace {
+class SliceBeforeGatherElementsTest : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
     }
+
+    void build_model(const PartialShape& shape,
+                     int64_t stop,
+                     bool explicit_axis,
+                     const Output<Node>& indices,
+                     ParameterVector params) {
+        const auto constant = [](int64_t value) {
+            return v0::Constant::create(element::i64, Shape{1}, {value});
+        };
+        const auto data = std::make_shared<v0::Parameter>(element::f32, shape);
+        params.insert(params.begin(), data);
+        const auto start = constant(0);
+        const auto end = constant(stop);
+        const auto step = constant(1);
+        const auto slice = explicit_axis ? std::make_shared<op::v8::Slice>(data, start, end, step, constant(-1))
+                                         : std::make_shared<op::v8::Slice>(data, start, end, step);
+        const auto gather = std::make_shared<op::v6::GatherElements>(slice, indices, -1);
+        model = std::make_shared<Model>(OutputVector{gather}, params);
+    }
+
+    void build_expected_without_slice() {
+        model_ref = model->clone();
+        const auto gather = model_ref->get_results().front()->input_value(0).get_node_shared_ptr();
+        gather->input(0).replace_source_output(model_ref->get_parameters().front());
+    }
+
+    void build_with_runtime_indices(const PartialShape& shape, int64_t stop, bool explicit_axis = true) {
+        const auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{1});
+        build_model(shape, stop, explicit_axis, indices, {indices});
+    }
+
+    void build_with_constant_index(int64_t stop, int64_t index) {
+        const auto indices = v0::Constant::create(element::i64, Shape{1}, {index});
+        build_model(Shape{5}, stop, false, indices, {});
+    }
+};
+}  // namespace
+
+TEST_F(SliceBeforeGatherElementsTest, ShortSliceWithNegativeIndexIsKept) {
+    build_with_constant_index(3, -1);
 }
 
-TEST(nop_elimination, slice_before_gather_elements_with_runtime_indices) {
-    const auto data = std::make_shared<v0::Parameter>(element::f32, PartialShape{-1});
-    const auto indices = std::make_shared<v0::Parameter>(element::i64, Shape{1});
-    const auto constant = [](int64_t value) {
-        return v0::Constant::create(element::i64, Shape{1}, {value});
-    };
-    const auto slice = std::make_shared<op::v8::Slice>(data, constant(0), constant(3), constant(1), constant(-1));
-    const auto gather = std::make_shared<op::v6::GatherElements>(slice, indices, 0);
-    const auto model = std::make_shared<Model>(OutputVector{gather}, ParameterVector{data, indices});
+TEST_F(SliceBeforeGatherElementsTest, ShortSliceWithNonnegativeIndexIsRemoved) {
+    build_with_constant_index(3, 1);
+    build_expected_without_slice();
+}
 
-    pass::Manager manager;
-    manager.register_pass<pass::EliminateSliceBeforeGatherElements>();
-    manager.run_passes(model);
+TEST_F(SliceBeforeGatherElementsTest, FullStaticSliceWithNegativeIndexIsRemoved) {
+    build_with_constant_index(5, -1);
+    build_expected_without_slice();
+}
 
-    EXPECT_EQ(count_ops_of_type<op::v8::Slice>(model), 1);
+TEST_F(SliceBeforeGatherElementsTest, UnboundedSliceWithRuntimeIndicesIsKept) {
+    build_with_runtime_indices(PartialShape{-1}, 3);
+}
+
+TEST_F(SliceBeforeGatherElementsTest, BoundedSliceCoveringRuntimeExtentIsRemoved) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, 5);
+    build_expected_without_slice();
+}
+
+TEST_F(SliceBeforeGatherElementsTest, ImplicitAxisSliceCoveringRuntimeExtentIsRemoved) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, 6, false);
+    build_expected_without_slice();
+}
+
+TEST_F(SliceBeforeGatherElementsTest, BoundedSliceThatMayShrinkIsKept) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, 4);
+}
+
+TEST_F(SliceBeforeGatherElementsTest, BoundedSliceWithNegativeStopIsKept) {
+    build_with_runtime_indices(PartialShape{Dimension(2, 5)}, -1);
 }
 
 TEST_F(TransformationTestsF, EliminateConcatStridedSlice) {

@@ -1171,13 +1171,26 @@ EliminateSliceBeforeGatherElements::EliminateSliceBeforeGatherElements() {
             const auto& before = source_shape[axis];
             const auto& after = sliced_shape[axis];
             gather_extent_unchanged = before.is_static() && after.is_static() && before == after;
-            if (!gather_extent_unchanged && slice_node->get_input_size() == 5) {
-                const auto axes = ov::as_type_ptr<v0::Constant>(slice_node->get_input_node_shared_ptr(4));
-                if (axes) {
+            if (!gather_extent_unchanged) {
+                const auto stop = ov::as_type_ptr<v0::Constant>(slice_node->get_input_node_shared_ptr(2));
+                const auto stops = stop ? stop->cast_vector<int64_t>() : std::vector<int64_t>{};
+                // With start zero and step one, a stop covering the finite
+                // upper bound keeps every possible extent on this axis.
+                const auto covers_extent = [&](size_t offset) {
+                    return offset < stops.size() && before.get_interval().has_upper_bound() &&
+                           stops[offset] >= before.get_max_length();
+                };
+
+                if (slice_node->get_input_size() == 4) {
+                    gather_extent_unchanged = stop && (static_cast<size_t>(axis) >= stops.size() ||
+                                                       covers_extent(static_cast<size_t>(axis)));
+                } else if (const auto axes = ov::as_type_ptr<v0::Constant>(slice_node->get_input_node_shared_ptr(4))) {
                     const auto values = axes->cast_vector<int64_t>();
-                    gather_extent_unchanged = std::none_of(values.begin(), values.end(), [&](int64_t slice_axis) {
+                    const auto it = std::find_if(values.begin(), values.end(), [&](int64_t slice_axis) {
                         return normalize(slice_axis) == axis;
                     });
+                    gather_extent_unchanged =
+                        it == values.end() || covers_extent(static_cast<size_t>(it - values.begin()));
                 }
             }
         }
