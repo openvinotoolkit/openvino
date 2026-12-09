@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-22-17-05-673-48396607562",
+  "timestamp": "2026-12-09T22:17:05Z",
+  "run_id": "48396607562",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48396607562",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40947",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40947",
+  "author": "ababushk",
+  "category": "Flaky Test",
+  "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+  "signature": "test keras lstm flags numerical mismatch with dropout float32|Flaky Test",
+  "signature_hash": "a284d27dfee44614",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed: TestKerasLSTM::test_keras_lstm_flags_float32 (dropouts 0.1/0.3, relu, use_bias False, flags True) fails with Comparing with Framework failed at FP32 tolerance 1e-4"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 90%] FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - params:{'input_shapes': [[4, 8, 3]], 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ]",
+    "E AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[ 0.0000000e+00, -2.1081901e+00, -0.0000000e+00], [-1.5737423e-01, 1.2071989e+00, 1.4066203e+00], [ 0.0000000e+00, 1.8131706e+00, -2.0017914e+01], [-2.3691483e+00, -0.0000000e+00, 1.7480133e-02]], dtype=float32)}; framework_res output_0 array([[ 0.0000000e+00, -2.0931065e+00, -0.0000000e+00], [-1.5455948e-01, 1.2049578e+00, 1.4054443e+00], [ 0.0000000e+00, 2.0942447e+00, -2.0004744e+01], [-2.3675668e+00, -0.0000000e+00, 1.7244721e-02]], dtype=float32)",
+    "layer_tests/common/layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 246 warnings in 646.82s (0:10:46) =",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Numerical mismatch in one parameterization of the Keras LSTM layer test (input [4, 8, 3], dropouts (0.1, 0.3), relu, use_bias False, go_backwards True, units 3). The OpenVINO output differs from the TensorFlow reference by up to about 0.28 in one element (1.8132 vs 2.0942), far above the FP32 absolute tolerance of 1e-4. The harness seeds only its input RNG (np.random.default_rng(43) in layer_test_class.py); Keras LSTM weights appear to be unseeded, so each run exercises different weights. The failing run also sets compress_to_fp16 True in mo_params, which may add FP16 weight rounding against a 1e-4 FP32 tolerance. This is a hypothesis and was not reproduced. The failure has recurred across more than 10 unrelated PRs under pattern a284d27dfee44614. The PR (40947) changes only .github/actions/cache and .github/actions/wait-for-check-completion JavaScript files, which are not on the TensorFlow layer-test path, so the PR is not causal.",
+  "reproduction_steps": "Install OpenVINO with the TensorFlow frontend and run: python -m pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 on CPU, repeating several times; the failure is intermittent because the Keras weights are unseeded.",
+  "recommended_actions": [
+    "Rerun the failed TensorFlow Layer Tests job via remediate_transient_failure; a plain rerun is expected to pass.",
+    "Keep pattern a284d27dfee44614 as the single tracking record; do not publish a rerun search string for it because the matching assertion text is generic.",
+    "Seed the Keras and TensorFlow weight initialization in TestKerasLSTM, then rerun with compress_to_fp16 disabled to separate FP16 weight rounding from a real CPU LSTM accuracy error on the go_backwards path.",
+    "Loosen the FP32 tolerance only if the error is shown to be rounding-only; otherwise fix the plugin or frontend."
+  ],
+  "prevention_strategies": "Seed TensorFlow and Keras weight initialization in layer tests, and do not compare stochastic-init LSTM outputs at 1e-4 without a fixed seed.",
+  "historical_context": "Pattern a284d27dfee44614 (test keras lstm flags numerical mismatch with dropout float32 Flaky Test) now has 16 occurrences since 2026-08-27, including this run and run 48246736639 earlier today (PR 40400). Older sibling pattern 134f01149f41adcc tracks the same test under a job-specific signature (3 occurrences, 2026-06-26 to 2026-07-01); it is left unchanged."
+}

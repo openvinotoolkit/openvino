@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 556,
+  "total": 557,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6017,6 +6017,17 @@
       "category": "Network",
       "signature_hash": "b6957c2b9e09de1c",
       "pr_number": "40946"
+    },
+    {
+      "investigation_id": "2026-12-09-22-17-05-673-48396607562",
+      "run_id": "48396607562",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48396607562",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-09T22:17:05Z",
+      "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+      "category": "Flaky Test",
+      "signature_hash": "a284d27dfee44614",
+      "pr_number": "40947"
     }
   ]
 }
