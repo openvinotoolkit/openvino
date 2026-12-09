@@ -14,6 +14,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "test_utils.h"
 
 namespace {
@@ -104,8 +105,10 @@ class gqa_stateful_beam_test : public ::testing::TestWithParam<gqa_beam_params> 
 TEST_P(gqa_stateful_beam_test, matches_plain_cache) {
     const auto p = GetParam();
     ov::Core core;
-    auto beam_request = core.compile_model(make_stateful_gqa(p.scale, p.local_window_size, true), "GPU").create_infer_request();
-    auto plain_request = core.compile_model(make_stateful_gqa(p.scale, p.local_window_size, false), "GPU").create_infer_request();
+    // An f16 cache on every GPU: those without XMX default to an i8 cache, and this model does not compile with one yet.
+    const auto f16_cache = ov::hint::kv_cache_precision(ov::element::f16);
+    auto beam_request = core.compile_model(make_stateful_gqa(p.scale, p.local_window_size, true), "GPU", f16_cache).create_infer_request();
+    auto plain_request = core.compile_model(make_stateful_gqa(p.scale, p.local_window_size, false), "GPU", f16_cache).create_infer_request();
     for (const auto& [past, cur] : std::vector<std::pair<int, int>>{{0, 4}, {4, 2}, {6, 1}}) {
         const auto beam_out = run_step(beam_request, past, cur);
         const auto plain_out = run_step(plain_request, past, cur);
