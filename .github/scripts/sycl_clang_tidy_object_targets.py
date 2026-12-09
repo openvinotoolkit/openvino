@@ -31,11 +31,11 @@ def compiler_recipes(ninja, build_dir, targets):
 
 
 def includes_object(part, output):
-    # oneDNN took about a third of the object build's cold runtime. Its runner
-    # starts with oneDNN and has capacity for about a third of the object work.
+    # Give the oneDNN runner a smaller object shard to balance cold compilation.
     digest = hashlib.sha256(output.encode()).digest()
-    onednn_share = int.from_bytes(digest, "big") % 3 == 0
-    return onednn_share == (part == "onednn-and-objects")
+    bucket = int.from_bytes(digest, "big") % 16
+    owner = "onednn-and-objects" if bucket < 2 else f"objects-{1 + bucket % 2}"
+    return owner == part
 
 
 def package(build_dir, recipes, archive, jobs):
@@ -77,7 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--config", required=True)
-    parser.add_argument("--part", choices=("objects", "onednn-and-objects"), required=True)
+    parser.add_argument("--part", choices=("onednn-and-objects", "objects-1", "objects-2"), required=True)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("targets", nargs="+")

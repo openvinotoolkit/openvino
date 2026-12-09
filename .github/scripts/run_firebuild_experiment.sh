@@ -69,7 +69,14 @@ firebuild_options=(-o 'env_vars.pass_through+=".*"'
     -o 'processes.shortcut_allow_list+="clang-tidy-18"'
     -o 'processes.shortcut_allow_list+="firebuild_link.sh"')
 if [[ "${FIREBUILD_SYCL_COMPILE:-false}" == true ]]; then
-    firebuild_options+=(-o 'processes.shortcut_allow_list+="icx"'
+    # IntelLLVM accesses randomly named directories under TMPDIR. They contain
+    # compiler intermediates and must not invalidate a cache hit on replay.
+    sycl_tmpdir="$RUNNER_TEMP/firebuild-sycl-tmp"
+    mkdir -m 700 -- "$sycl_tmpdir"
+    trap 'rm -rf -- "$sycl_tmpdir"' EXIT
+    export TMPDIR="$sycl_tmpdir"
+    firebuild_options+=(-o "ignore_locations+=\"${TMPDIR}\""
+        -o 'processes.shortcut_allow_list+="icx"'
         -o 'processes.shortcut_allow_list+="icpx"')
 fi
 if [[ "$(uname -m)" == aarch64 ]]; then

@@ -266,12 +266,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {profile: COMBINED, runtime: COMBINED, onednn: 'ON', targets: openvino_intel_gpu_plugin_ocl openvino_intel_gpu_plugin}
+          - {profile: COMBINED-ZE, runtime: COMBINED, onednn: 'ON', targets: openvino_intel_gpu_plugin}
+          - {profile: COMBINED-OCL, runtime: COMBINED, onednn: 'ON', targets: openvino_intel_gpu_plugin_ocl}
           - {profile: ZE-no-oneDNN, runtime: ZE, onednn: 'OFF', targets: openvino_intel_gpu_plugin}
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
       runner: aks-linux-8-cores-16gb
-      cmake-build-parallel-level: '7'
+      cmake-build-parallel-level: '8'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       cmake-generator: 'Ninja Multi-Config'
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_gpu_COMBINED
@@ -382,7 +383,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [onednn-and-objects, objects]
+        part: [onednn-and-objects, objects-1, objects-2]
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
       runner: aks-linux-8-cores-16gb

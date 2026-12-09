@@ -140,6 +140,16 @@ jobs:
       CMAKE_BUILD_PARALLEL_LEVEL: ${{ inputs.cmake-build-parallel-level }}
 
     steps:
+      - name: Start worker CPU measurement
+        if: inputs.firebuild-experiment
+        run: |
+          group=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
+          counters="/sys/fs/cgroup${group%/}/cpu.stat"
+          if [[ -n "$group" && -r "$counters" ]]; then
+            cat "$counters" > "$RUNNER_TEMP/clang-tidy-worker-cpu.stat"
+            date +%s%3N > "$RUNNER_TEMP/clang-tidy-worker-start-ms"
+          fi
+
       - name: Append the environment variable - load SCCACHE_AZURE_CONNECTION_STRING from file
         run: |
           SCCACHE_AZURE_CONNECTION_STRING="$(cat /secrets/sccache/connection-string)"
@@ -170,32 +180,26 @@ jobs:
         if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
         run: tar -xpf "${RUNNER_TEMP}/prepared-build.tar.gz" -C "${GITHUB_WORKSPACE}"
 
-      - name: Download compiled SYCL objects
+      - name: Download compiled SYCL inputs
         if: inputs.sycl-compile-part == 'link'
         uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
         with:
-          name: clang_tidy_SYCL_objects
-          path: ${{ runner.temp }}/sycl-objects
-
-      - name: Download compiled SYCL oneDNN and objects
-        if: inputs.sycl-compile-part == 'link'
-        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
-        with:
-          name: clang_tidy_SYCL_onednn-and-objects
-          path: ${{ runner.temp }}/sycl-onednn-and-objects
+          pattern: clang_tidy_SYCL_*
+          merge-multiple: false
+          path: ${{ runner.temp }}/sycl-parts
 
       - name: Restore compiled SYCL inputs
         if: inputs.sycl-compile-part == 'link'
         run: |
           staged_objects="$RUNNER_TEMP/sycl-staged-objects"
           mkdir -p "$staged_objects"
-          for part in objects onednn-and-objects; do
-            tar --keep-old-files -xpf "$RUNNER_TEMP/sycl-$part/objects.tar.gz" -C "$staged_objects"
+          for part in onednn-and-objects objects-1 objects-2; do
+            tar --keep-old-files -xpf "$RUNNER_TEMP/sycl-parts/clang_tidy_SYCL_$part/objects.tar.gz" -C "$staged_objects"
           done
           printf 'OV_SYCL_STAGED_OBJECTS_DIR=%s\n' "$staged_objects" >> "$GITHUB_ENV"
           onednn="$BUILD_DIR/src/plugins/intel_gpu/thirdparty"
-          archive="$RUNNER_TEMP/sycl-onednn-and-objects/onednn.tar.gz"
-          cd "$onednn"
+          archive="$RUNNER_TEMP/sycl-parts/clang_tidy_SYCL_onednn-and-objects/onednn.tar.gz"
+          cd "$onednn" || exit
           tar -xOf "$archive" onednn-headers.sha256 | sha256sum --check
           tar -xpf "$archive" onednn_gpu_install/lib
           tar -xOf "$archive" onednn-library.sha256 | sha256sum --check
@@ -356,7 +360,7 @@ jobs:
               cmake --build "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" \
               --target onednn_gpu_build -- "${build_flags[@]}"
           fi
-          if [[ "$SYCL_COMPILE_PART" == objects || "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
+          if [[ "$SYCL_COMPILE_PART" == objects-* || "$SYCL_COMPILE_PART" == onednn-and-objects ]]; then
             python3 "$OPENVINO_REPO/.github/scripts/sycl_clang_tidy_object_targets.py" \
               --build-dir "$BUILD_DIR" --config "$CMAKE_BUILD_TYPE" --part "$SYCL_COMPILE_PART" \
               "${build_targets[@]}" > "$RUNNER_TEMP/sycl-objects.txt"
@@ -444,7 +448,7 @@ jobs:
           path: ${{ runner.temp }}/firebuild-clang-tidy
 
       - name: Package compiled SYCL part
-        if: inputs.sycl-compile-part == 'onednn-and-objects' || inputs.sycl-compile-part == 'objects'
+        if: inputs.sycl-compile-part == 'onednn-and-objects' || startsWith(inputs.sycl-compile-part, 'objects-')
         env:
           SYCL_COMPILE_PART: ${{ inputs.sycl-compile-part }}
           BUILD_TARGET: ${{ inputs.build-target }}
@@ -464,7 +468,7 @@ jobs:
           fi
 
       - name: Upload compiled SYCL part
-        if: inputs.sycl-compile-part == 'onednn-and-objects' || inputs.sycl-compile-part == 'objects'
+        if: inputs.sycl-compile-part == 'onednn-and-objects' || startsWith(inputs.sycl-compile-part, 'objects-')
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
           name: clang_tidy_SYCL_${{ inputs.sycl-compile-part }}
@@ -500,3 +504,25 @@ jobs:
       - name: Show sccache stats
         if: inputs.show-sccache-stats && !inputs.firebuild-sycl-compile
         run: ${SCCACHE_PATH} --show-stats
+
+      - name: Report worker CPU measurement
+        if: ${{ always() && inputs.firebuild-experiment }}
+        run: |
+          previous="$RUNNER_TEMP/clang-tidy-worker-cpu.stat"
+          started="$RUNNER_TEMP/clang-tidy-worker-start-ms"
+          group=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup)
+          counters="/sys/fs/cgroup${group%/}/cpu.stat"
+          if [[ -n "$group" && -r "$previous" && -r "$started" && -r "$counters" ]]; then
+            elapsed=$(( $(date +%s%3N) - $(< "$started") ))
+            awk -v elapsed="$elapsed" '
+              NR == FNR { before[$1] = $2; next }
+              $1 == "usage_usec" { used = $2 - before[$1] }
+              $1 == "throttled_usec" { throttled = $2 - before[$1] }
+              END {
+                if (elapsed > 0 && used >= 0 && throttled >= 0) {
+                  printf "clang-tidy worker CPU: %d ms elapsed, %.3f CPU seconds, %.3f throttled seconds\n", \
+                      elapsed, used / 1000000, throttled / 1000000
+                }
+              }
+            ' "$previous" "$counters"
+          fi
