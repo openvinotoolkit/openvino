@@ -175,6 +175,7 @@ TEST(smoke_MatMul_CPU, ConstantInputsTransposeB) {
         request.infer();
 
         const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), ov::Shape({2, 4}));
         const std::vector<int32_t> expected = {1, 2, 3, 6, 4, 5, 6, 15};
         ASSERT_EQ(std::vector<int32_t>(output.data<const int32_t>(), output.data<const int32_t>() + 8), expected);
     }

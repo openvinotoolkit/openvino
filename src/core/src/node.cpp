@@ -728,8 +728,12 @@ bool ov::Node::constant_fold(OutputVector& output_values, const OutputVector& in
     for (const auto& input : input_values) {
         nodes.push_back(input.get_node_shared_ptr());
         if (input.get_element_type().is_dynamic()) {
-            // Only an empty Constant can have a dynamic type (e.g. a placeholder for an absent optional input),
-            // and a tensor cannot be created with a dynamic type, so pass an empty tensor as for such outputs.
+            // An empty Constant of dynamic type is a placeholder for an absent optional input. A tensor cannot be
+            // created with a dynamic type, so pass an empty tensor as for such outputs. A nonempty one has data
+            // that an empty tensor cannot carry, so it is not folded.
+            if (ov::shape_size(input.get_shape()) != 0) {
+                return false;
+            }
             input_tensors.emplace_back();
             continue;
         }

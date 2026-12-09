@@ -4222,8 +4222,8 @@ private:
     bool m_can_evaluate = false;
 };
 
-std::shared_ptr<op::v0::Constant> make_dynamic_type_constant() {
-    return std::make_shared<op::v0::Constant>(element::dynamic, Shape{0});
+std::shared_ptr<op::v0::Constant> make_dynamic_type_constant(const Shape& shape = Shape{0}) {
+    return std::make_shared<op::v0::Constant>(element::dynamic, shape);
 }
 }  // namespace
 
@@ -4251,5 +4251,16 @@ TEST_F(TransformationTestsF, ConstantFoldingNodeWithDynamicTypeConstantInputEval
         model_ref = std::make_shared<Model>(folded->outputs(), ParameterVector{});
     }
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, ConstantFoldingNodeWithNonEmptyDynamicTypeConstantInput) {
+    // A nonempty Constant of dynamic type is not an absent input, and an empty tensor cannot carry its data,
+    // so the node is not folded even though its evaluate could handle an empty input.
+    {
+        auto data = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        auto node = std::make_shared<OpWithDynamicTypeInput>(data, make_dynamic_type_constant(Shape{2}), true);
+        model = std::make_shared<Model>(node->outputs(), ParameterVector{});
+        manager.register_pass<pass::ConstantFolding>();
+    }
 }
 }  // namespace ov::test
