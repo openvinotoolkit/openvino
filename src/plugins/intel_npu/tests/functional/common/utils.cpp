@@ -7,6 +7,9 @@
 #include <string>
 
 #include "common_test_utils/data_utils.hpp"
+#include "hsm_format/batch_size_section.hpp"
+#include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/read_write.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/op/constant.hpp"
@@ -76,11 +79,7 @@ std::shared_ptr<ov::Model> createModelWithStates(ov::element::Type type, const o
     auto function = std::make_shared<ov::Model>(ov::OutputVector{sigm}, ov::ParameterVector{input}, "add_output");
     return function;
 }
-namespace ov {
-
-namespace test {
-
-namespace utils {
+namespace ov::test::utils {
 
 std::tuple<ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor> allocate_tensors(
     const std::shared_ptr<ov::Model>& model,
@@ -112,8 +111,50 @@ std::tuple<ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor, ov::Tensor, ov::Tenso
             unalignedTensor_2};
 };
 
-}  // namespace utils
+::intel_npu::HSMSectionsRegistry parseMainScheduleSections(std::istream& hsmContainer) {
+    using namespace ::intel_npu;
 
-}  // namespace test
+    const auto position_before_read = hsmContainer.tellg();
+    auto reader = ov::runtime::hsm::Reader::open(hsmContainer);
+    OPENVINO_ASSERT(reader.has_value());
 
-}  // namespace ov
+    std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>> sectionReaders{
+        {SectionTypeCode::RUNTIME_REQUIREMENTS, RuntimeRequirementsSection::decode},
+        {SectionTypeCode::BATCH_SIZE, BatchSizeSection::decode},
+        {SectionTypeCode::ELF_MAIN_SCHEDULE, ELFMainScheduleSection::decode},
+        {SectionTypeCode::DYNAMIC_SCHEDULE, DynamicScheduleSection::decode}};
+    const auto [registry, runtimeRequirements] = hsm::read_from(reader.value(), sectionReaders, {}, {});
+    OPENVINO_ASSERT(registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) ||
+                    registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+
+    hsmContainer.clear();
+    hsmContainer.seekg(position_before_read);
+
+    return registry;
+}
+
+std::optional<ov::Tensor> extractELFMainSchedule(std::istream& hsmContainer) {
+    auto registry = parseMainScheduleSections(hsmContainer);
+    if (registry.has_section_of_type(::intel_npu::SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+        auto section = registry.retrieve_unique_section_of_type(::intel_npu::SectionTypeCode::ELF_MAIN_SCHEDULE);
+        auto castedSection = std::dynamic_pointer_cast<::intel_npu::ELFMainScheduleSection>(section);
+        OPENVINO_ASSERT(castedSection != nullptr);
+        return castedSection->get_schedule();
+    }
+
+    return std::nullopt;
+}
+
+std::optional<ov::Tensor> extractDynamicSchedule(std::istream& hsmContainer) {
+    auto registry = parseMainScheduleSections(hsmContainer);
+    if (registry.has_section_of_type(::intel_npu::SectionTypeCode::DYNAMIC_SCHEDULE)) {
+        auto section = registry.retrieve_unique_section_of_type(::intel_npu::SectionTypeCode::DYNAMIC_SCHEDULE);
+        auto castedSection = std::dynamic_pointer_cast<::intel_npu::DynamicScheduleSection>(section);
+        OPENVINO_ASSERT(castedSection != nullptr);
+        return castedSection->get_schedule();
+    }
+
+    return std::nullopt;
+}
+
+}  // namespace ov::test::utils

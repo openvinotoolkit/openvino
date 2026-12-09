@@ -313,8 +313,11 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnCompiledModelIsRegu
 
     ASSERT_NE(rawBlob.size(), 0u) << "Size of the raw blob should be different from 0";
     ASSERT_GT(fullBlob.size(), rawBlob.size()) << "The regular export should also contain metadata";
-    // TODO
-    ASSERT_EQ(rawBlob, fullBlob.substr(0, rawBlob.size()));
+
+    const std::optional<ov::Tensor> extractedElfMainSchedule = ov::test::utils::extractELFMainSchedule(fullBlobStream);
+    ASSERT_TRUE(extractedElfMainSchedule.has_value());
+    ASSERT_EQ(rawBlob,
+              std::string_view(extractedElfMainSchedule->data<char>(), extractedElfMainSchedule->get_byte_size()));
 }
 
 // A weightless graph needs metadata (e.g. the init blob sizes) to be imported, which a raw blob does not contain

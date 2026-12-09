@@ -33,9 +33,8 @@ using namespace intel_npu;
 
 constexpr std::string_view BLOB_COMPATIBILITY_SKIPPED_MESSAGE = "Blob compatibility check skipped.";
 constexpr std::string_view EMPTY_BLOB_MESSAGE = "The blob provided for import is empty";
-constexpr std::string_view MISSING_METADATA_MESSAGE = "The blob is missing the NPU metadata!";
-constexpr std::string_view BLOB_SIZE_SMALLER_THAN_MAGIC =
-    "Received a blob for import that is not a raw one and its size is smaller than the size of the magic bytes";
+constexpr std::string_view UNRECOGNIZED_BLOB_FORMAT_MESSATE =
+    "The blob provided for import doesn't follow any format known to the current NPU plugin version";
 constexpr std::string_view EMPTY_COMPILER_PAYLOAD_MESSAGE =
     "The blob provided for import doesn't have any compiler payload";
 constexpr std::string_view DECRYPTING_PAYLOAD_MESSAGE = "Decrypting the compiler payload";
@@ -862,16 +861,22 @@ std::unique_ptr<IBlobFormatImporter> create(BlobSource& blob_source,
     }
 
     // The V1 format is identified by some magic bytes at the end of the input
-    OPENVINO_ASSERT(input_size >= MAGIC_BYTES.size(), BLOB_SIZE_SMALLER_THAN_MAGIC);
+    if (input_size < MAGIC_BYTES.size()) {
+        logger.debug("Expected a metadata format blob, but its size is smaller than the size of the magic bytes");
+        OPENVINO_THROW(UNRECOGNIZED_BLOB_FORMAT_MESSATE);
+    }
 
     const size_t compiler_payload_beginning = blob_source.tellg();
     blob_source.seekg(-static_cast<int>(MAGIC_BYTES.size()), std::ios::end);
 
     std::string blob_magic_bytes(MAGIC_BYTES.size(), 0);
     blob_source.read_into_buffer(blob_magic_bytes.data(), MAGIC_BYTES.size());
-
-    OPENVINO_ASSERT(MAGIC_BYTES == blob_magic_bytes, MISSING_METADATA_MESSAGE);
     blob_source.seekg(compiler_payload_beginning, std::ios::beg);
+
+    if (MAGIC_BYTES != blob_magic_bytes) {
+        logger.debug("The magic bytes found at the end of the stream are not matching the metadata format magic");
+        OPENVINO_THROW(UNRECOGNIZED_BLOB_FORMAT_MESSATE);
+    }
 
     logger.debug("Creating a metadata-based format import handler using the factory");
     return std::make_unique<MetadataFormatImporter>(blob_source, original_model, backend, config);

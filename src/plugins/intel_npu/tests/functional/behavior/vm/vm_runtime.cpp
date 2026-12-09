@@ -18,9 +18,7 @@
 #include <tuple>
 
 #include "common/npu_test_env_cfg.hpp"
-#include "hsm_format/batch_size_section.hpp"
-#include "hsm_format/compiler_schedules_sections.hpp"
-#include "hsm_format/read_write.hpp"
+#include "common/utils.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_mem.hpp"
 #include "intel_npu/utils/zero/zero_result.hpp"
@@ -284,37 +282,24 @@ protected:
             const auto ext = std::filesystem::path(modelPath).extension().string();
             if (ext == ".xml") {
                 compileBlobFromOvIR(core, modelPath, targetDevice, configuration);
-                extractScheduleFromHSMContainer();
+
+                const std::optional<ov::Tensor> scheduleOptional = ov::test::utils::extractDynamicSchedule(stream);
+                ASSERT_TRUE(scheduleOptional.has_value());
+                schedule = scheduleOptional.value();
             } else if (ext == ".blob") {
                 loadBlobFromFile(modelPath);
             } else {
                 compileBlobFromCustomModel(core, modelPath, targetDevice, configuration);
-                extractScheduleFromHSMContainer();
+
+                const std::optional<ov::Tensor> scheduleOptional = ov::test::utils::extractDynamicSchedule(stream);
+                ASSERT_TRUE(scheduleOptional.has_value());
+                schedule = scheduleOptional.value();
             }
 
         } catch (const std::runtime_error& error) {
             std::cerr << "[SetUp] std::runtime_error: " << error.what() << std::endl;
             GTEST_FAIL() << error.what();
         }
-    }
-
-    void extractScheduleFromHSMContainer() {
-        using namespace ::intel_npu;
-
-        streamString = stream.str();
-        auto reader = ov::runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(streamString.data()),
-                                                     streamString.size());
-        OPENVINO_ASSERT(reader.has_value(), "[SetUp] Cannot export blob");
-
-        std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>> sectionReaders{
-            {SectionTypeCode::RUNTIME_REQUIREMENTS, RuntimeRequirementsSection::decode},
-            {SectionTypeCode::BATCH_SIZE, BatchSizeSection::decode},
-            {SectionTypeCode::DYNAMIC_SCHEDULE, DynamicScheduleSection::decode}};
-        const auto [registry, runtimeRequirements] = hsm::read_from(reader.value(), sectionReaders, {}, {});
-        OPENVINO_ASSERT(registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
-        schedule = std::dynamic_pointer_cast<DynamicScheduleSection>(
-                       registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE))
-                       ->get_schedule();
     }
 
     void compileBlobFromOvIR(ov::Core& core,
