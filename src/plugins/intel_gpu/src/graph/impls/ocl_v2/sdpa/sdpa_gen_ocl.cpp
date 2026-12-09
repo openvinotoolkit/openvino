@@ -1851,7 +1851,9 @@ void add_mask_jit(JitConstants& jit, const jit_inputs& in) {
         jit.make("WITH_ATTN_MASK", 0);
     } else if (config.has_const_attn_mask_val) {
         jit.make("WITH_ATTN_MASK", 0);
-        jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
+        if (config.attn_mask_val != 0.0f) {
+            jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
+        }
     } else if (has_scalar_runtime_attn_mask_input(in.params)) {
         jit.make("WITH_ATTN_MASK", 0);
         jit.make("HAS_SCALAR_ATTN_MASK", 1);

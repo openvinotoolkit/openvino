@@ -19,6 +19,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "transformations/common_optimizations/dimension_tracking.hpp"
+#include "transformations/common_optimizations/eliminate_nop_sdpa_mask.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
 #include "transformations/common_optimizations/simplify_shape_of_sub_graph.hpp"
@@ -200,6 +201,7 @@ SymbolicOptimizations::SymbolicOptimizations(bool full_run, std::shared_ptr<Pass
         REGISTER_SYMBOLIC(DeReshapeMatMul)
         REGISTER_SYMBOLIC(DeReshapeFullyConnected)
         REGISTER_SYMBOLIC(ReshapeOptimizations)
+        REGISTER_SYMBOLIC(EliminateNopSDPAMask)
         REGISTER_SYMBOLIC(SimplifyShapeOfSubGraph)
     }
 }
