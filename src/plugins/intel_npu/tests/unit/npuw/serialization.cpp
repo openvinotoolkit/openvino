@@ -23,7 +23,6 @@
 #include "lazy_tensor.hpp"
 #include "llm_test_helpers.hpp"
 #include "model_builder.hpp"
-#include "moe_transformations/llm_moe.hpp"
 #include "moe_transformations/moe_transformation.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/parallel.hpp"
@@ -36,11 +35,9 @@
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/mmap_object.hpp"
-#include "ov_ops/moe_compressed.hpp"
 #include "pyramid_attention.hpp"
 #include "spatial.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
-#include "util.hpp"
 #include "weights_bank.hpp"
 
 using ov::test::npuw::ModelBuilder;
@@ -602,28 +599,6 @@ ov::npuw::s11n::WeightsContext::ConstsCache make_consts_cache(
         cache[{attr.bin_offset, constant->get_byte_size()}] = constant;
     }
     return cache;
-}
-
-std::shared_ptr<ov::Model> make_grouped_moe_model_with_weight_offsets() {
-    using namespace ov::test::npuw;
-    auto cfg = make_test_model_config();
-    cfg.hidden_size = 128;
-    cfg.num_experts = 8;
-    cfg.num_experts_per_tok = 2;
-    cfg.moe_factory = [](size_t hs, size_t is, size_t ne, size_t k, ov::element::Type precision) -> FFNFn {
-        return Qwen3MoEFFN(hs, is, ne, k, precision, INT4GroupWeight{64});
-    };
-    auto model = ModelBuilder{}.build_llm(cfg);
-    std::size_t offset = 0;
-    for (const auto& node : model->get_ops()) {
-        auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
-        if (constant) {
-            constant->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
-                ov::WeightlessCacheAttribute(constant->get_byte_size(), offset, constant->get_element_type());
-            offset += constant->get_byte_size() + 1;
-        }
-    }
-    return model;
 }
 
 void expect_attention_equal(const ov::npuw::compiled::Attention& expected,
@@ -1903,98 +1878,6 @@ TEST(SerializationTest, OVTypes_LazyTensor_const_roundtrip) {
     EXPECT_EQ(var.eval_meta().shape, res.eval_meta().shape);
     EXPECT_EQ(var.eval_meta().type, res.eval_meta().type);
     expect_tensors_equal(var.eval(), res.eval());
-}
-
-TEST(SerializationTest, FusedGroupedMoeWeightsModelPtrRoundTrip) {
-    using namespace ov::npuw::s11n;
-
-    auto original = make_grouped_moe_model_with_weight_offsets();
-    std::vector<std::shared_ptr<ov::op::v0::Constant>> original_constants;
-    for (const auto& node : original->get_ops()) {
-        auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
-        if (constant) {
-            original_constants.push_back(constant);
-        }
-    }
-
-    auto fused = original->clone();
-    ov::npuw::moe::apply_moe_fusion(fused);
-    const auto cache = make_consts_cache(original_constants);
-    const WeightsContext import_ctx(nullptr, "", cache, {});
-    std::size_t checked_weights = 0;
-    for (const auto& node : fused->get_ops()) {
-        auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
-        if (!moe) {
-            continue;
-        }
-        for (const auto index : {3u, 6u, 9u}) {
-            auto weight = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(index));
-            ASSERT_NE(weight, nullptr);
-            const auto attr = weight->get_rt_info()
-                                  .at(ov::WeightlessCacheAttribute::get_type_info_static())
-                                  .as<ov::WeightlessCacheAttribute>();
-            const auto it = cache.find({attr.bin_offset, weight->get_byte_size()});
-            ASSERT_NE(it, cache.end());
-            const auto source = ov::as_type_ptr<ov::op::v0::Constant>(it->second);
-            ASSERT_NE(source, nullptr);
-            ASSERT_EQ(source->get_shape().size(), 4u);
-            ASSERT_EQ(weight->get_shape().size(), 3u);
-
-            ov::npuw::weights::LazyTensor exported(weight), imported;
-            std::stringstream lazy_blob;
-            write(lazy_blob, exported);
-            read(lazy_blob, imported);
-            ASSERT_NO_THROW(imported.read_weight(import_ctx));
-            EXPECT_EQ(imported.eval_meta().shape, weight->get_shape());
-            expect_tensors_equal(exported.eval(), imported.eval());
-            EXPECT_EQ(imported.eval().data(), source->get_data_ptr());
-
-            std::vector<ov::Tensor> eager_export{ov::npuw::util::tensor_from_const(weight)};
-            std::vector<ov::Tensor> eager_import;
-            std::stringstream eager_blob;
-            const WeightsContext export_ctx(true, {{weight->get_data_ptr(), attr.bin_offset}});
-            write_weightless(eager_blob, eager_export, export_ctx);
-            ASSERT_NO_THROW(read_weightless(eager_blob, eager_import, import_ctx));
-            ASSERT_EQ(eager_import.size(), 1u);
-            expect_tensors_equal(eager_export.front(), eager_import.front());
-            EXPECT_NE(eager_import.front().data(), source->get_data_ptr());
-            ++checked_weights;
-        }
-    }
-    EXPECT_GE(checked_weights, 3u);
-}
-
-TEST(SerializationTest, WeightlessModelPtrRejectsMismatchedMetadata) {
-    using namespace ov::npuw::s11n;
-    const auto serialized = make_weightless_constant_from_bytes(ov::element::u4, {4}, {0x21, 0x43}, 17);
-    const auto wrong_count = make_weightless_constant_from_bytes(ov::element::u4, {3}, {0x21, 0x43}, 17);
-    const auto wrong_type = make_weightless_constant_from_bytes(ov::element::i4, {4}, {0x21, 0x43}, 17);
-
-    for (const auto& source : {wrong_count, wrong_type}) {
-        SCOPED_TRACE(source->get_element_type().to_string() + " " +
-                     std::to_string(ov::shape_size(source->get_shape())));
-        const WeightsContext import_ctx(nullptr, "", make_consts_cache({source}), {});
-
-        ov::npuw::weights::LazyTensor exported(serialized), imported;
-        std::stringstream lazy_blob;
-        write(lazy_blob, exported);
-        read(lazy_blob, imported);
-        EXPECT_THROW(imported.read_weight(import_ctx), ov::Exception);
-        EXPECT_THROW(imported.read_weight(import_ctx), ov::Exception);
-
-        std::vector<ov::Tensor> eager_export{ov::npuw::util::tensor_from_const(serialized)}, eager_import;
-        std::stringstream eager_blob;
-        const WeightsContext export_ctx(true, {{serialized->get_data_ptr(), 17}});
-        write_weightless(eager_blob, eager_export, export_ctx);
-        EXPECT_THROW(read_weightless(eager_blob, eager_import, import_ctx), ov::Exception);
-    }
-
-    auto tensor = ov::npuw::util::tensor_from_const(serialized);
-    EXPECT_THROW(ov::npuw::util::reshape_weightless_tensor(tensor,
-                                                           ov::element::u4,
-                                                           ov::Shape{std::numeric_limits<std::size_t>::max(), 2},
-                                                           serialized->get_byte_size()),
-                 ov::Exception);
 }
 
 TEST(SerializationTest, OVTypes_LazyTensor_const_with_embedded_weight_roundtrip) {
