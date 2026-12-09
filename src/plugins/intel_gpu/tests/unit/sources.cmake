@@ -58,6 +58,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/allocation_order_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/canonicalize_fused_shapes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/convert_and_copy_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/debug_buffer_inspect_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/dispatch_data_func_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/dispatch_probe_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/execution_config_test.cpp
@@ -77,6 +78,8 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/primitive_comparison_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/command_list_and_recorder_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/remote_tensor_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/sdpa_ocl_tiling_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/sdpa_ocl_predicates_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/shape_predictor_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_test_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/test_uqr_distribution.cpp
@@ -557,6 +560,7 @@ list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_TRANSFORMATIONS_SRCS})
 # oneDNN-specific tests - only compiled when oneDNN is enabled for the GPU plugin.
 set(GPU_UNIT_TESTS_ONEDNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/conv_dynamic_batch_per_node_byxf_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/static_impls_ahead_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/profiling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/utils_test.cpp
 )
