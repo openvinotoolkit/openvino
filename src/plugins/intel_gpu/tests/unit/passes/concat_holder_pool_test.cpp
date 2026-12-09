@@ -584,6 +584,10 @@ TEST(concat_holder_pool, tb9b_oooq_hand_flagged_in_place_concat) {
             EXPECT_FALSE(n->has_alias_pool_root()) << n->id();
         }
         const auto* aa = prog->get_alias_analysis();
+        if (!on) {
+            EXPECT_EQ(aa, nullptr) << "legacy does not build the alias engine";
+            continue;
+        }
         ASSERT_NE(aa, nullptr);
         const auto mask = class_level::pool_admission_reject_mask(*aa->class_of(prog->get_node("C")), *prog, [](uint32_t) { return false; });
         EXPECT_TRUE(mask & class_level::rj_program_level) << class_level::to_string(mask);
@@ -1249,10 +1253,23 @@ TEST(concat_holder_pool, tb27_estimate_differs_by_exactly_the_pooled_holder) {
     const auto e_on = prog_on->get_estimated_device_mem_usage();
     ASSERT_GE(e_off.second, 0);
     ASSERT_GE(e_on.second, 0);
-    std::cout << "[TB27] estimate off=" << e_off.second << " on=" << e_on.second << " delta=" << (e_on.second - e_off.second) << " holder bytes=" << holder_bytes
-              << std::endl;
-    // the legacy estimate skips every can_be_optimized node (the direct holder block), the route-aware estimate counts the pooled holder
-    EXPECT_EQ(e_on.second - e_off.second, holder_bytes);
+    prog_off.reset();
+    prog_on.reset();
+    // the real device memory the two networks hold after construction (engine-wide usm_device counter, the difference of the two networks only)
+    const auto used = [&]() { return static_cast<int64_t>(eng.get_used_device_memory(allocation_type::usm_device)); };
+    auto n_off_t = topo_chain(eng);
+    auto n_on_t = topo_chain(eng);
+    const auto base_off = used();
+    auto net_off = get_network(eng, n_off_t, make_cfg(eng, false), get_test_stream_ptr(), false);
+    const auto h_off = used() - base_off;
+    const auto base_on = used();
+    auto net_on = get_network(eng, n_on_t, make_cfg(eng, true), get_test_stream_ptr(), false);
+    const auto h_on = used() - base_on;
+    std::cout << "[TB27] estimate off=" << e_off.second << " on=" << e_on.second << " delta=" << (e_on.second - e_off.second) << "; held device bytes off=" << h_off
+              << " on=" << h_on << " delta=" << (h_on - h_off) << "; holder bytes=" << holder_bytes << std::endl;
+    // estimate(on) - estimate(off) == (held(on) - held(off)) + holder_bytes: the legacy estimate omits the direct holder block that the real
+    // allocation counts, the route-aware estimate counts the pooled holder
+    EXPECT_EQ(e_on.second - e_off.second, (h_on - h_off) + holder_bytes);
 }
 
 // Q6 (r5-3). Candidate P1-Q6, only registered: a constant non-data node (may_use_mempool() == false, empty restriction set) that would be

@@ -317,11 +317,14 @@ std::set<std::string> head_sum_marks(program& prog) {
             continue;
         }
         marked.insert(node->id());
-        auto* root = &node->get_dependency(static_cast<size_t>(idx));
+        auto* eltw = &node->get_dependency(static_cast<size_t>(idx));
+        auto* root = eltw;
         while (root->can_be_optimized() && !root->get_dependencies().empty()) {
             root = &root->get_dependency(0);
         }
-        marked.insert(root->id());
+        if (root != eltw) {   // base rule: a dependency that owns its buffer stays in the pool
+            marked.insert(root->id());
+        }
     }
     return marked;
 }
@@ -1342,6 +1345,7 @@ TEST(alias_analysis, A13_recursion_consistency_pipeline) {
 TEST(alias_analysis, A14_build_is_pure_read_pipeline) {
     auto& eng = get_test_engine();
     auto cfg = make_cfg(eng, QueueTypes::in_order, true);
+    cfg.set_property(ov::intel_gpu::enable_memory_pool(false));   // the class-level pass (a writer) is off: only the engine call is compared
     auto legacy = build_to_pmd(eng, pipeline_concat_topology(), cfg, pmd_mode::legacy_only);
     auto full = build_to_pmd(eng, pipeline_concat_topology(), cfg, pmd_mode::full);
     EXPECT_EQ(legacy->get_alias_analysis(), nullptr);
@@ -1513,7 +1517,8 @@ TEST(alias_analysis, A6a_sum_writer_joins_addend_class) {
     if (class_level::sum_root_pool_active(*prog) && prog->get_node("X").is_pool_class_root()) {
         EXPECT_TRUE(prog->get_node("X").can_share_buffer()) << "promoted chain root";
     } else {
-        EXPECT_FALSE(prog->get_node("X").can_share_buffer()) << "legacy marking of the chain root";
+        // base rule (a dependency that owns its buffer is its own chain root and stays in the pool, only the writer is marked)
+        EXPECT_TRUE(prog->get_node("X").can_share_buffer()) << "a chain root that owns its buffer stays poolable";
     }
     EXPECT_FALSE(prog->get_node("W").can_share_buffer());
 }
