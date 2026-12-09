@@ -1125,25 +1125,37 @@ static void attn_reduce(T* dst, float* temp, size_t M, size_t S, size_t temp_str
     }
 #elif defined(OPENVINO_ARCH_ARM64)
 #    if defined(HAVE_SVE)
-    auto _dst = reinterpret_cast<float32_t*>(dst);
-    size_t inc = vec_len_f32_sve();
-    svbool_t pg = svptrue_b32();
-
-    while (i < S) {
-        if (S - i < vec_len_f32_sve()) {
-            inc = S - i;
-            pg = svwhilelt_b32(0, static_cast<int>(inc));
+    if constexpr (std::is_same_v<T, ov::float16>) {
+        for (; i < S; i++) {
+            auto* src = temp + i;
+            float sum = 0.0F;
+            for (size_t m = 0; m < M; m++) {
+                sum += src[0];
+                src += temp_stride;
+            }
+            dst[i] = sum;
         }
-        auto* src = temp + i;
-        auto result_vec_fp32 = svdup_n_f32(0.0f);
+    } else {
+        auto _dst = reinterpret_cast<float32_t*>(dst);
+        size_t inc = vec_len_f32_sve();
+        svbool_t pg = svptrue_b32();
 
-        for (size_t m = 0; m < M; m++) {
-            auto o_vec_fp32 = svld1_f32(pg, src);
-            result_vec_fp32 = svadd_f32_m(pg, result_vec_fp32, o_vec_fp32);
-            src += temp_stride;
+        while (i < S) {
+            if (S - i < vec_len_f32_sve()) {
+                inc = S - i;
+                pg = svwhilelt_b32(0, static_cast<int>(inc));
+            }
+            auto* src = temp + i;
+            auto result_vec_fp32 = svdup_n_f32(0.0f);
+
+            for (size_t m = 0; m < M; m++) {
+                auto o_vec_fp32 = svld1_f32(pg, src);
+                result_vec_fp32 = svadd_f32_m(pg, result_vec_fp32, o_vec_fp32);
+                src += temp_stride;
+            }
+            svst1_f32(pg, _dst + i, result_vec_fp32);
+            i += inc;
         }
-        svst1_f32(pg, _dst + i, result_vec_fp32);
-        i += inc;
     }
 #    else
     for (; i + vec_len_f32_neon <= S; i += vec_len_f32_neon) {
