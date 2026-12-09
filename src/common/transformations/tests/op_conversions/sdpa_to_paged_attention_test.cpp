@@ -7652,11 +7652,7 @@ TEST(SDPAToPA_ActivationFakeQuantizeOnKV_PerChannel, NotTolerated) {
     OV_EXPECT_THROW(manager.run_passes(model), ov::Exception, ::testing::HasSubstr("undeclared parameters"));
 }
 
-// SDPAToPagedAttention must not silently leave stateful SSM nodes in the graph. SelectiveSSMFusion fuses
-// the loop-based SSM into a SelectiveSSM, but its plain-Parameter recurrent state (no Gather(ReadValue))
-// prevents PagedSelectiveSSMFusion from converting it, so the two fused counts diverge and the
-// transformation throws.
-TEST(SDPAToPA_SelectiveSSM_Unconvertible, StatefulSSMLeftInGraphThrows) {
+TEST(SDPAToPA_SelectiveSSM_Unconvertible, DoesNotPreventAttentionConversion) {
     auto model = make_single_layer_sdpa_model(/*fq_on_k=*/false, /*fq_on_v=*/false, /*gqa=*/false);
 
     // plain_parameter_state=true keeps the fused SelectiveSSM unconvertible by PagedSelectiveSSMFusion.
@@ -7672,13 +7668,13 @@ TEST(SDPAToPA_SelectiveSSM_Unconvertible, StatefulSSMLeftInGraphThrows) {
 
     ov::pass::Manager manager;
     manager.register_pass<ov::pass::SDPAToPagedAttention>();
-    OV_EXPECT_THROW(manager.run_passes(model),
-                    ov::Exception,
-                    ::testing::HasSubstr("Stateful SSM nodes cannot be left in the graph"));
+    OV_ASSERT_NO_THROW(manager.run_passes(model));
+    EXPECT_EQ(count_ops_of_type<ov::op::PagedAttentionExtension>(model), 1u);
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::SelectiveSSM>(model), 1u);
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::PagedSelectiveSSM>(model), 0u);
 }
 
-// Frontends such as GGUF emit SelectiveSSM directly, so SelectiveSSMFusion fuses nothing; the existing node must
-// still count as convertible.
+// Frontends such as GGUF emit SelectiveSSM directly.
 TEST(SDPAToPA_SelectiveSSM_Existing, ConvertsWithoutFusion) {
     auto model = make_single_layer_sdpa_model(/*fq_on_k=*/false, /*fq_on_v=*/false, /*gqa=*/false);
     auto ssm_model = ov::test::ssm::build_looped_ssm(/*num_heads=*/4,
