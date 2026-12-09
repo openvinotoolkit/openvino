@@ -287,38 +287,17 @@ static inline short  __attribute__((overloadable)) as_short (half   x){return __
 OV_NV_ASHALF(2) OV_NV_ASHALF(3) OV_NV_ASHALF(4) OV_NV_ASHALF(8) OV_NV_ASHALF(16)
 #undef OV_NV_ASHALF
 
-// Provide overloads to reinterpret two packed half values as one 32-bit scalar.
-static inline float __attribute__((overloadable)) as_float(half2 x) {
-    return __builtin_astype(x, float);
-}
-static inline uint __attribute__((overloadable)) as_uint(half2 x) {
-    return __builtin_astype(x, uint);
-}
-static inline int __attribute__((overloadable)) as_int(half2 x) {
-    return __builtin_astype(x, int);
-}
-// Provide overloads to reinterpret a packed 32-bit value as two 16-bit halves
-static inline half2 __attribute__((overloadable)) as_half2(uint x){
-    ushort2 u = (ushort2)((ushort)(x & 0xffffu),(ushort)((x >> 16) & 0xffffu));
-    return as_half2(u);
-}
-static inline half2 __attribute__((overloadable)) as_half2(int x){ return as_half2((uint)x); }
-
-// Provide overload to reinterpret 8x uint32 read (uint8) as 16x half (half16).
-// Each uint32 contains two 16-bit half bitpatterns: low 16 bits then high 16 bits.
-static inline half16 __attribute__((overloadable)) as_half16(uint8 x) {
-    ushort16 u = (ushort16)(
-        (ushort)(x.s0 & 0xffffu), (ushort)((x.s0 >> 16) & 0xffffu),
-        (ushort)(x.s1 & 0xffffu), (ushort)((x.s1 >> 16) & 0xffffu),
-        (ushort)(x.s2 & 0xffffu), (ushort)((x.s2 >> 16) & 0xffffu),
-        (ushort)(x.s3 & 0xffffu), (ushort)((x.s3 >> 16) & 0xffffu),
-        (ushort)(x.s4 & 0xffffu), (ushort)((x.s4 >> 16) & 0xffffu),
-        (ushort)(x.s5 & 0xffffu), (ushort)((x.s5 >> 16) & 0xffffu),
-        (ushort)(x.s6 & 0xffffu), (ushort)((x.s6 >> 16) & 0xffffu),
-        (ushort)(x.s7 & 0xffffu), (ushort)((x.s7 >> 16) & 0xffffu)
-    );
-    return as_half16(u);
-}
+// Packed reinterprets between half vectors and 32-bit words: as_float / as_uint / as_int of a half2, as_half2 of a uint
+// or int and as_half16 of a uint8. The device is little-endian, so the halves of each word are its low 16 bits first.
+// depth_to_space_block2_opt.cl calls as_float(half2). Only sub-group kernels call as_half2(uint) and as_half16(uint8)
+// (sub_group.cl, gen9_common_conv_fwd_data_f16.cl and others), and NVIDIA does not select them while sycl_device.cpp
+// reports no sub-group support.
+static inline float  __attribute__((overloadable)) as_float (half2 x){return __builtin_astype(x, float );}
+static inline uint   __attribute__((overloadable)) as_uint  (half2 x){return __builtin_astype(x, uint  );}
+static inline int    __attribute__((overloadable)) as_int   (half2 x){return __builtin_astype(x, int   );}
+static inline half2  __attribute__((overloadable)) as_half2 (uint  x){return __builtin_astype(x, half2 );}
+static inline half2  __attribute__((overloadable)) as_half2 (int   x){return __builtin_astype(x, half2 );}
+static inline half16 __attribute__((overloadable)) as_half16(uint8 x){return __builtin_astype(x, half16);}
 
 // --------------------------------------------------------------------------------------------------------------------
 // vloadN / vstoreN
