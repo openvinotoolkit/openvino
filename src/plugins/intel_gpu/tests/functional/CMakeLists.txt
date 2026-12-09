@@ -15,7 +15,12 @@ list(APPEND DEFINES TEST_CUSTOM_OP_CONFIG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/cust
 
 include(${CMAKE_CURRENT_LIST_DIR}/sources.cmake)
 
-set(GPU_FUNC_TEST_SOURCES ${GPU_FUNCTIONAL_TEST_SOURCES} ${TEST_COMMON_SOURCE_FILES})
+set(GPU_FUNC_TEST_SOURCES
+    ${GPU_FUNCTIONAL_TEST_SOURCES}
+    ${TEST_COMMON_SOURCE_FILES}
+    # Matcher tests cannot link the plugin's hidden symbols.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/plugin/transformations/fuse_recurrent_gated_delta_net.cpp
+)
 
 ov_add_test_target(
         NAME
@@ -25,6 +30,7 @@ ov_add_test_target(
         INCLUDES
             ${CMAKE_CURRENT_SOURCE_DIR}
             $<TARGET_PROPERTY:openvino_intel_gpu_plugin,SOURCE_DIR>/include/
+            $<TARGET_PROPERTY:openvino_intel_gpu_plugin,SOURCE_DIR>/src/plugin/
             ${TEST_COMMON_INCLUDE_DIR}
         DEFINES
             ${DEFINES}
@@ -32,6 +38,8 @@ ov_add_test_target(
             openvino_intel_gpu_plugin
         LINK_LIBRARIES
             funcSharedTests
+            openvino_transformations
+            openvino::runtime::dev
             openvino::reference
             OpenCL::NewHeaders # should come before OpenCL::OpenCL
             OpenCL::OpenCL

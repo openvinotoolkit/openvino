@@ -15,6 +15,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/concurrency/gpu_concurrency_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/concurrency/gpu_reservation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_op/custom_op.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom_op/recurrent_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_op/custom_op_dynamic.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_batch_shape_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_huge_input_range.cpp

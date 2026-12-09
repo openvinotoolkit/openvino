@@ -5,9 +5,11 @@
 #include "openvino/op/paged_gated_delta_net.hpp"
 
 #include <intel_gpu/primitives/paged_gated_delta_net.hpp>
+#include <intel_gpu/primitives/mutable_data.hpp>
 
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
+#include "plugin/transformations/fuse_recurrent_gated_delta_net.hpp"
 
 namespace ov {
 namespace op {
@@ -24,6 +26,21 @@ static void CreatePagedGatedDeltaNetOp(ProgramBuilder& p, const std::shared_ptr<
 
     auto inputs = p.GetInputInfo(op);
     const std::string layer_name = layer_type_name_ID(op);
+    if (op->get_rt_info().count(chunked_gdn_stateless)) {
+        OPENVINO_ASSERT(p.use_new_shape_infer(), "Stateless chunked GDN requires new shape inference");
+        const auto state_shape = op->get_input_shape(3);
+        OPENVINO_ASSERT(state_shape.size() == 4 && state_shape[0] == 2,
+                        "Stateless chunked GDN requires separate initial and final state slots");
+        const cldnn::layout state_layout(op->get_input_partial_shape(3),
+                                        cldnn::element_type_to_data_type(op->get_input_element_type(3)),
+                                        cldnn::format::bfyx);
+        auto memory = p.get_engine().allocate_memory(state_layout);
+        memory->fill(p.get_engine().get_service_stream());
+        const auto state_id = layer_name + "_stateless_table";
+        // Slot 0 remains zero; the kernel only writes the unused final snapshot in slot 1.
+        p.add_primitive(*op, cldnn::mutable_data(state_id, memory));
+        inputs[3] = cldnn::input_info(state_id);
+    }
     cldnn::paged_gated_delta_net prim(layer_name, inputs, op->get_use_qk_l2norm(), op->get_q_l2_norm_eps(), op->get_k_l2_norm_eps());
 
     const auto query_ps = op->get_input_partial_shape(0);
