@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <span>
 #include <thread>
 
 #include "openvino/util/memory.hpp"
@@ -88,7 +89,7 @@ inline AlignedRegion clamp_align_region(const void* data, size_t mapping_size, s
         return {};
     }
     const auto available = mapping_size - offset;
-    const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+    const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
     auto region = align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
     region.m_length = align_size_up(region.m_length, page_size);
     return region;
