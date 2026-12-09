@@ -20,9 +20,14 @@ constexpr cl_uint CL_L0_DEVICE_HANDLE = 0x42B4;
 constexpr cl_uint CL_L0_PLATFORM_DRIVER_HANDLE = 0x42B5;
 constexpr cl_uint CL_L0_IMAGE_HANDLE = 0x42B6;
 
+constexpr cl_mem_properties CL_L0_IMAGE_LIST_END_HANDLE = 0;
 constexpr ze_structure_type_ext_t ZE_IMAGE_ALLOC_PROPS_HANDLE = 0x00030047; // experimental ZE_INTEL_STRUCTURE_TYPE_IMAGE_ALLOCATION_DEVICE_EXP_PROPERTIES
 
-constexpr cl_mem_properties CL_L0_IMAGE_LIST_END_HANDLE = 0;
+struct image_owner_properties {
+    ze_structure_type_ext_t stype = ZE_IMAGE_ALLOC_PROPS_HANDLE;
+    void* pNext = nullptr;
+    ze_device_handle_t hDevice = nullptr;
+};
 
 inline void expect_success(cl_int error, void *handle, const std::string& message) {
     if (error != CL_SUCCESS || handle == nullptr) {
@@ -194,11 +199,7 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
     const auto get_alloc_properties = get_ze_api_instance().zeImageGetAllocPropertiesExt;
     const auto ze_context = ze_ocl_interop::get_ze_context(ocl_context);
     for (const auto image : images) {
-        struct image_owner_properties {
-            ze_structure_type_ext_t stype = ZE_IMAGE_ALLOC_PROPS_HANDLE;
-            void* pNext = nullptr;
-            ze_device_handle_t hDevice = nullptr;
-        } owner{};
+        image_owner_properties owner{};
         ze_image_allocation_ext_properties_t properties{ZE_STRUCTURE_TYPE_IMAGE_ALLOCATION_EXT_PROPERTIES, &owner};
         const auto result = get_alloc_properties(ze_context, image, &properties);
         OPENVINO_ASSERT(result == ZE_RESULT_SUCCESS && owner.hDevice != nullptr,
