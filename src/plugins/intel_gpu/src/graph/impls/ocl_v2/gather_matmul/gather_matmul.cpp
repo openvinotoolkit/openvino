@@ -351,7 +351,7 @@ private:
                 // per-expert(0) × per-K-group(1) × per-N-channel(2)
                 attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {weight_group_size, 1}, dnnl::memory::data_type::f16);
                 if (desc->has_zp && scalar_zp) {
-                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {1}, zp_dt);
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {}, zp_dt);
                 } else if (desc->has_zp) {
                     attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {weight_group_size, 1}, zp_dt);
                 }
@@ -359,7 +359,7 @@ private:
                 // per-expert(0) × per-N-channel(2), no K-grouping
                 attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, dnnl::memory::data_type::f16);
                 if (desc->has_zp && scalar_zp) {
-                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {1}, zp_dt);
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {}, zp_dt);
                 } else if (desc->has_zp) {
                     attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, zp_dt);
                 }
