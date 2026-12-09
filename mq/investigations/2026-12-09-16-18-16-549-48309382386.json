@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-16-18-16-549-48309382386",
+  "timestamp": "2026-12-09T16:18:16Z",
+  "run_id": "48309382386",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48309382386",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40868",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40868",
+  "author": "minpeter",
+  "category": "Infrastructure",
+  "title": "CPU functional tests fail with Not enough CPU resources on tensor-parallel MatMul tests",
+  "signature": "not enough cpu resources|Infrastructure",
+  "signature_hash": "c0a049cd23cea298",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "8 smoke_Model_Distribution_MatMul_BothTranspose TENSOR_PARALLEL cases failed with \"Not enough CPU resources!\" from istreams_executor.cpp:189 on aks-win-8-cores-16gb-test"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because CPU functional tests failed (downstream consequence, not a root cause)"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\tests\\functional\\base_func_tests\\src\\base\\ov_subgraph.cpp(97): error: Exception from openvino\\openvino\\src\\inference\\src\\cpp\\core.cpp:120:\nException from openvino\\openvino\\src\\inference\\src\\dev\\plugin.cpp:54:\nException from openvino\\openvino\\src\\inference\\src\\dev\\threading\\istreams_executor.cpp:189:\nNot enough CPU resources!",
+    "[  FAILED  ] smoke_Model_Distribution_MatMul_BothTranspose/MatMulLayerTest.Inference/IS=([]_[])_TS={(5)_(5)}_transpose_a=1_transpose_b=1_secondary_input_type=PARAMETER_modelType=f32_trgDev=CPUconfig=(ENABLE_TENSOR_PARALLEL, true;INFERENCE_NUM_THREADS, 1;MODEL_DISTRIBUTION_POLICY, TENSOR_PARALLEL;NUM_STREAMS, 1;)",
+    "ERROR:test_parallel_runner:Printing [8/8] failed tests\nERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "All 8 failed tests are MatMulLayerTest cases configured with MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL, ENABLE_TENSOR_PARALLEL=true, INFERENCE_NUM_THREADS=1 and NUM_STREAMS=1. Each throws \"Not enough CPU resources!\" from IStreamsExecutor::Config::update_executor_config (src/inference/src/dev/threading/istreams_executor.cpp:189). The check fires when the thread count the stream table requests for a processor type exceeds proc_type_table[0][i] reported by the host. The job ran on aks-win-8-cores-16gb-test, an 8-core runner whose topology cannot satisfy this stream layout. The same signature has recurred on three earlier merge-queue runs (PRs 37073, 38080, 40680). PR 40868 only changes src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.cpp (GPU runtime), so it does not touch the CPU streams executor. The runner's processor topology is not in the logs, so the root cause is inferred rather than confirmed. At analysis time attempt 2 was already in progress (triggering actor github-actions[bot]); which is the likely reason for the automatic rerun.",
+  "reproduction_steps": "Not verified locally. Requires an 8-core Windows host matching aks-win-8-cores-16gb-test: build the CPU functional tests and run ov_cpu_func_tests with --gtest_filter=smoke_Model_Distribution_MatMul_BothTranspose/* and the config ENABLE_TENSOR_PARALLEL=true, INFERENCE_NUM_THREADS=1, MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL, NUM_STREAMS=1.",
+  "recommended_actions": [
+    "Confirm the processor topology (proc_type_table) of the aks-win-8-cores-16gb-test runner and compare it with the stream layout that TENSOR_PARALLEL requests in these MatMul tests.",
+    "If the topology cannot satisfy the layout, move the smoke_Model_Distribution_MatMul_BothTranspose TENSOR_PARALLEL cases to a runner with more cores, or gate them in the test code on available processor types. Do not change the production check in istreams_executor.cpp to make the tests pass.",
+    "Keep \"Not enough CPU resources\" in errors_to_look_for.json only while the root cause is open; revisit it once the runner or test configuration is fixed."
+  ],
+  "prevention_strategies": "Track this as a known runner-topology issue. Any change that adds TENSOR_PARALLEL test cases should be checked against the 8-core Windows runner label before merge.",
+  "historical_context": "Same signature (c0a049cd23cea298) seen on run 30544415611 (PR 37073, 2026-07-30), run 41982665173 (PR 38080, 2026-11-05) and run 48283516846 (PR 40680, 2026-12-09 13:21 UTC). No fix recorded. This run is occurrence 4."
+}
