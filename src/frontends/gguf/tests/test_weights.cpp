@@ -459,6 +459,25 @@ TEST_F(GGUFMaterializeWeights, ExpertRowSlicesKeepCompressedWeights) {
     }
 }
 
+TEST_F(GGUFMaterializeWeights, EmptyExpertWeightsKeepRowSlice) {
+    using namespace ov::frontend::gguf;
+    const auto slice_rows = [](const std::shared_ptr<ov::Node>& weight) {
+        const auto i64 = [](int64_t value) {
+            return ov::op::v0::Constant::create(ov::element::i64, {1}, {value});
+        };
+        return std::make_shared<ov::op::v8::Slice>(weight, i64(0), i64(2), i64(1), i64(1));
+    };
+    ov::OutputVector slices, expected;
+    for (const auto& shape : {ov::Shape{3, 4, 0}, ov::Shape{0, 4, 64}}) {
+        const ov::Tensor data(ov::element::f32, shape);
+        slices.push_back(slice_rows(std::make_shared<GGUFConstant>(GgufWeight(data))));
+        expected.push_back(slice_rows(std::make_shared<ov::op::v0::Constant>(data)));
+    }
+    model = std::make_shared<ov::Model>(slices, ov::ParameterVector{});
+    model_ref = std::make_shared<ov::Model>(expected, ov::ParameterVector{});
+    disable_rt_info_check();
+}
+
 TEST(GGUFWeight, GatherPreservesOtherWeightFormats) {
     for (const auto& format : std::vector<std::pair<const char*, const char*>>{{"q1_0", "Q1_0"},
                                                                                {"q2_k", "Q2_K"},

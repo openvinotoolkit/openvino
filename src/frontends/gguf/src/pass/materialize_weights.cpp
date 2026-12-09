@@ -79,7 +79,7 @@ std::optional<WeightPlan> expert_rows_plan(const std::shared_ptr<ov::Node>& node
     if (!leaf)
         return std::nullopt;
     const auto& shape = leaf->source().shape;
-    if (!leaf->source().native || shape.size() != 3)
+    if (!leaf->source().native || shape.size() != 3 || ov::shape_size(shape) == 0)
         return std::nullopt;
     return WeightPlan{shape, {{leaf, 0, shape[0] * shape[1]}}, {}};
 }
