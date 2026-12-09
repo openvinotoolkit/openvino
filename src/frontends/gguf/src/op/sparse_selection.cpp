@@ -38,37 +38,15 @@ namespace ov::frontend::gguf::op {
 
 using namespace ov::op;
 
-namespace {
-
-std::shared_ptr<v0::Constant> i64s(const std::vector<int64_t>& values) {
-    return v0::Constant::create(ov::element::i64, {values.size()}, values);
-}
-
-int64_t static_dim(const ov::Output<ov::Node>& value, int64_t axis, const char* what) {
-    const auto& shape = value.get_partial_shape();
-    FRONT_END_OP_CONVERSION_CHECK(shape.rank().is_static(), what, " requires a static rank");
-    const auto rank = shape.rank().get_length();
-    const auto dim = shape[axis < 0 ? rank + axis : axis];
-    FRONT_END_OP_CONVERSION_CHECK(dim.is_static(), what, " requires a static dimension ", axis);
-    return dim.get_length();
-}
-
-ov::Output<ov::Node> f32(const ov::Output<ov::Node>& value) {
-    return value.get_element_type() == ov::element::f32
-               ? value
-               : std::make_shared<v0::Convert>(value, ov::element::f32)->output(0);
-}
-
-}  // namespace
-
 // ggml_lightning_indexer: res[s, 0, t, c] = sum_h relu(q[s, t, h] . k[s, c]) * w[s, 0, t, h] + mask[s', 0, t, c]
 // q [S, T, H, E], k [S, KV, 1, E], weights [S, 1, T, H], mask [S', 1, T, KV].
 OutputVector translate_lightning_indexer(const NodeContext& context) {
     num_inputs_check(context, 4, 4);
-    auto q = f32(context.get_input(0));
+    auto q = to_type(context.get_input(0), ov::element::f32);
     const int64_t width = static_dim(q, -1, "LIGHTNING_INDEXER query");
     const int64_t heads = static_dim(q, -2, "LIGHTNING_INDEXER query");
-    auto keys = std::make_shared<v1::Reshape>(f32(context.get_input(1)), i64s({0, -1, width}), true);
+    auto keys =
+        std::make_shared<v1::Reshape>(to_type(context.get_input(1), ov::element::f32), i64s({0, -1, width}), true);
     auto queries = std::make_shared<v1::Reshape>(q, i64s({0, -1, width}), true);
     auto scores = std::make_shared<v0::MatMul>(queries, keys, false, true);  // [S, T*H, KV]
     auto zero = v0::Constant::create(ov::element::i64, {}, {0});
@@ -81,11 +59,12 @@ OutputVector translate_lightning_indexer(const NodeContext& context) {
             std::make_shared<v8::Gather>(std::make_shared<v3::ShapeOf>(scores, ov::element::i64), i64s({2}), zero)},
         0);
     auto per_head = std::make_shared<v1::Reshape>(scores, head_shape, false);  // [S, T, H, KV]
-    auto weights = std::make_shared<v1::Reshape>(f32(context.get_input(2)), i64s({0, -1, heads, 1}), true);
+    auto weights =
+        std::make_shared<v1::Reshape>(to_type(context.get_input(2), ov::element::f32), i64s({0, -1, heads, 1}), true);
     auto weighted = std::make_shared<v1::Multiply>(std::make_shared<v0::Relu>(per_head), weights);
     auto summed = std::make_shared<v1::ReduceSum>(weighted, i64s({2}), false);  // [S, T, KV]
-    auto result =
-        std::make_shared<v1::Add>(std::make_shared<v0::Unsqueeze>(summed, i64s({1})), f32(context.get_input(3)));
+    auto result = std::make_shared<v1::Add>(std::make_shared<v0::Unsqueeze>(summed, i64s({1})),
+                                            to_type(context.get_input(3), ov::element::f32));
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
@@ -115,7 +94,7 @@ OutputVector translate_top_k_mask(const NodeContext& context) {
 
     ov::Output<ov::Node> live;
     if (has_score) {
-        auto score = f32(context.get_input(index++));
+        auto score = to_type(context.get_input(index++), ov::element::f32);
         const int64_t n_pick = static_dim(score, -1, "TOP_K_MASK score");
         auto scores = std::make_shared<v1::Reshape>(score, i64s({-1, n_pick}), false);
         auto in_range = std::make_shared<v1::LogicalAnd>(

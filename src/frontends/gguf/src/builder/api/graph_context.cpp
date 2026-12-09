@@ -163,15 +163,7 @@ GgufValue GgufGraphContext::node(const std::string& op_type,
                                  const std::vector<GgufValue>& inputs,
                                  int op_case,
                                  const std::map<std::string, ov::Any>& attrs) {
-    m_impl->check_open();
-    std::vector<std::string> names;
-    names.reserve(inputs.size());
-    for (const auto& input : inputs) {
-        names.push_back(m_impl->value_name(input));
-    }
-    const auto name = m_impl->fresh(op_type);
-    m_impl->emitter.add_op(op_type, name, names, op_case, attrs);
-    return GgufValue(name, m_impl->emitter.value(name));
+    return node_outputs(op_type, inputs, 1, op_case, attrs).front();
 }
 
 std::vector<GgufValue> GgufGraphContext::node_outputs(const std::string& op_type,

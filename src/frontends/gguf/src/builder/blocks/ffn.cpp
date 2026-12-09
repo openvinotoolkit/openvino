@@ -226,12 +226,15 @@ std::string moe_ffn(GraphEmitter& e,
                     const std::string& input,
                     const std::string& router_input) {
     // Routing uses one flat token axis for both SDPA and PA layouts.
-    const auto flatten = [&](const std::string& name, const std::string& x) {
+    const auto reshape_to = [&](const std::string& name, const std::string& x, std::vector<int64_t> target) {
         return e.add_op("GGML_OP_RESHAPE",
                         name,
                         {x},
                         6,
-                        {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_embd}}, {"special_zero", false}});
+                        {{"reshape_target", std::move(target)}, {"special_zero", false}});
+    };
+    const auto flatten = [&](const std::string& name, const std::string& x) {
+        return reshape_to(name, x, {1, 1, -1, cfg.n_embd});
     };
     const auto ffn_norm = flatten(p + "moe_input", input);
     // Softmax routing renormalized over the selected experts takes the weights straight from top-k,
@@ -242,13 +245,8 @@ std::string moe_ffn(GraphEmitter& e,
     // --- router: logits [1,1,T,E] (or [T,E]) = gate_inp · x ---
     e.add_weight(p + "ffn_gate_inp.weight");
     auto router = router_input.empty() ? ffn_norm : flatten(p + "moe_router_input", router_input);
-    if (topk_weights) {
-        router = e.add_op("GGML_OP_RESHAPE",
-                          p + "moe_router_rows",
-                          {router},
-                          6,
-                          {{"reshape_target", std::vector<int64_t>{-1, cfg.n_embd}}, {"special_zero", false}});
-    }
+    if (topk_weights)
+        router = reshape_to(p + "moe_router_rows", router, {-1, cfg.n_embd});
     auto logits = e.add_op("GGML_OP_MUL_MAT", p + "moe_logits", {p + "ffn_gate_inp.weight", router});
     if (cfg.has_moe_gate_bias) {
         logits = add_bias(e, logits, p + "ffn_gate_inp.bias", p + "moe_logits_b");
@@ -273,50 +271,38 @@ std::string moe_ffn(GraphEmitter& e,
     std::map<std::string, ov::Any> topk_attrs{{"k", int64_t{cfg.n_expert_used}},
                                               {"expert_groups", cfg.expert_groups},
                                               {"expert_groups_used", cfg.expert_groups_used}};
-    std::vector<std::string> topk_outputs;
+    std::string selected, weights;
     if (topk_weights) {
         topk_attrs["normalized_weights"] = true;
-        topk_outputs.push_back(p + "moe_topk_w");
-    }
-    auto selected = e.add_op("GGML_OP_TOP_K", p + "moe_topk", {selection_probs}, 0, topk_attrs, topk_outputs);
-    if (topk_weights) {
-        selected =
-            e.add_op("GGML_OP_RESHAPE",
-                     p + "moe_selected",
-                     {selected},
-                     6,
-                     {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_expert_used}}, {"special_zero", false}});
-    }
-
-    // weights = gather probs by selected; op_case 10 returns a per-expert column
-    // [1,T,K,1] (robust to dynamic T). gpt-oss softmaxes over the K (expert) axis.
-    auto weights =
-        topk_weights
-            ? e.add_op("GGML_OP_RESHAPE",
-                       p + "moe_w",
-                       {p + "moe_topk_w"},
-                       6,
-                       {{"reshape_target", std::vector<int64_t>{1, -1, cfg.n_expert_used, 1}}, {"special_zero", false}})
-            : e.add_op("GGML_OP_GET_ROWS", p + "moe_w", {probs, selected}, 10);
-    if (cfg.moe_softmax_weight) {
-        weights = e.add_op("GGML_OP_SOFT_MAX", p + "moe_w_sm", {weights}, 0, {{"softmax_axis", int64_t(2)}});
-    }
-    // Renormalize the selected top-K gating weights to sum to 1 (llama.cpp build_moe_ffn's
-    // norm_w path, e.g. qwen3moe/glm4moe/bailingmoe2). On the softmax-before-topk path the
-    // weights above are a slice of a softmax over all E experts, so the K<E kept values no
-    // longer sum to 1 without this; the softmax-after-topk (gpt-oss) path already sums to 1
-    // and needs no correction. weights is [1,T,K,1]; transpose K to the last axis, SUM_ROWS,
-    // clamp away from 0 (matches llama.cpp's 6.1e-5 floor), then DIV back (broadcasts the
-    // [1,T,1,1] sum over K via repeat_input_to_match).
-    if (cfg.expert_weights_norm && !cfg.moe_softmax_weight && !topk_weights) {
-        auto w_tr = e.add_op("GGML_OP_TRANSPOSE", p + "moe_w_tr", {weights});
-        auto w_sum = e.add_op("GGML_OP_SUM_ROWS", p + "moe_w_sum", {w_tr});
-        w_sum = e.add_op("GGML_OP_CLAMP",
-                         p + "moe_w_sum_clamped",
-                         {w_sum},
-                         0,
-                         {{"clamp_min", 6.1e-5f}, {"clamp_max", std::numeric_limits<float>::max()}});
-        weights = e.add_op("GGML_OP_DIV", p + "moe_w_norm", {weights, w_sum});
+        const auto indices =
+            e.add_op("GGML_OP_TOP_K", p + "moe_topk", {selection_probs}, 0, topk_attrs, {p + "moe_topk_w"});
+        selected = reshape_to(p + "moe_selected", indices, {1, 1, -1, cfg.n_expert_used});
+        weights = reshape_to(p + "moe_w", p + "moe_topk_w", {1, -1, cfg.n_expert_used, 1});
+    } else {
+        selected = e.add_op("GGML_OP_TOP_K", p + "moe_topk", {selection_probs}, 0, topk_attrs);
+        // weights = gather probs by selected; op_case 10 returns a per-expert column
+        // [1,T,K,1] (robust to dynamic T). gpt-oss softmaxes over the K (expert) axis.
+        weights = e.add_op("GGML_OP_GET_ROWS", p + "moe_w", {probs, selected}, 10);
+        if (cfg.moe_softmax_weight) {
+            weights = e.add_op("GGML_OP_SOFT_MAX", p + "moe_w_sm", {weights}, 0, {{"softmax_axis", int64_t(2)}});
+        }
+        // Renormalize the selected top-K gating weights to sum to 1 (llama.cpp build_moe_ffn's
+        // norm_w path, e.g. qwen3moe/glm4moe/bailingmoe2). On the softmax-before-topk path the
+        // weights above are a slice of a softmax over all E experts, so the K<E kept values no
+        // longer sum to 1 without this; the softmax-after-topk (gpt-oss) path already sums to 1
+        // and needs no correction. weights is [1,T,K,1]; transpose K to the last axis, SUM_ROWS,
+        // clamp away from 0 (matches llama.cpp's 6.1e-5 floor), then DIV back (broadcasts the
+        // [1,T,1,1] sum over K via repeat_input_to_match).
+        if (cfg.expert_weights_norm && !cfg.moe_softmax_weight) {
+            auto w_tr = e.add_op("GGML_OP_TRANSPOSE", p + "moe_w_tr", {weights});
+            auto w_sum = e.add_op("GGML_OP_SUM_ROWS", p + "moe_w_sum", {w_tr});
+            w_sum = e.add_op("GGML_OP_CLAMP",
+                             p + "moe_w_sum_clamped",
+                             {w_sum},
+                             0,
+                             {{"clamp_min", 6.1e-5f}, {"clamp_max", std::numeric_limits<float>::max()}});
+            weights = e.add_op("GGML_OP_DIV", p + "moe_w_norm", {weights, w_sum});
+        }
     }
 
     // gpt-oss expert_weights_scale: optional constant multiplier applied after softmax

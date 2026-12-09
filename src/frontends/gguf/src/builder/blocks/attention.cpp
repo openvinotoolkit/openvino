@@ -38,8 +38,7 @@ std::string sparse_attention(GraphEmitter& e,
     const auto& sparse = cfg.sparse;
     const int64_t block = sparse.key_block_size;
     const int64_t index_dim = sparse.index_head_size;
-    auto rope = cfg.layer_rope_config(il);
-    rope.is_imrope = rope.is_imrope || (cfg.rope_op_case >> 16) == 2;
+    const auto& rope = cfg.layer_rope_config(il);
     const int64_t rotary = rope.n_dims;
     OPENVINO_ASSERT(rotary > 0 && rotary % 2 == 0 && rotary <= index_dim,
                     "[GGUF] sparse attention index heads must contain the rotary dimensions");

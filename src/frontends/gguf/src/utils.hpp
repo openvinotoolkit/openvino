@@ -21,6 +21,7 @@ class Model;
 
 namespace ov::op {
 namespace v0 {
+class Constant;
 class Parameter;
 }  // namespace v0
 namespace v3 {
@@ -71,6 +72,13 @@ std::shared_ptr<ov::Node> get_dimensions(const std::shared_ptr<ov::op::v3::Shape
                                          const std::vector<int>& dims) = delete;
 // Takes the Output rather than the node so a producer with several outputs keeps the right port.
 std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, const std::vector<int>& dims);
+
+std::shared_ptr<ov::op::v0::Constant> i64s(const std::vector<int64_t>& values);
+
+// The static length of `axis` (negative counts from the end); fails conversion naming `what` otherwise.
+int64_t static_dim(const ov::Output<ov::Node>& value, int64_t axis, const char* what);
+
+ov::Output<ov::Node> to_type(const ov::Output<ov::Node>& value, const ov::element::Type& type);
 
 // x / max(sqrt(sum(x^2, -1)), eps), matching ggml's l2_norm.
 ov::Output<ov::Node> make_l2_norm(const ov::Output<ov::Node>& x, float eps);

@@ -44,16 +44,8 @@ using namespace ov::op;
 
 namespace {
 
-std::shared_ptr<v0::Constant> i64s(const std::vector<int64_t>& values) {
-    return v0::Constant::create(ov::element::i64, {values.size()}, values);
-}
-
-ov::Output<ov::Node> as_type(const ov::Output<ov::Node>& value, const ov::element::Type& type) {
-    return value.get_element_type() == type ? value : std::make_shared<v0::Convert>(value, type)->output(0);
-}
-
 ov::Output<ov::Node> flat_vector(const ov::Output<ov::Node>& value, const ov::element::Type& type) {
-    return as_type(std::make_shared<v1::Reshape>(value, i64s({-1}), false), type);
+    return to_type(std::make_shared<v1::Reshape>(value, i64s({-1}), false), type);
 }
 
 int64_t static_last_dim(const NodeContext& context, size_t input, const char* what) {
@@ -127,7 +119,7 @@ OutputVector translate_qsa_indexer(const NodeContext& context) {
     auto raw_keys = std::make_shared<v1::Reshape>(context.get_input(2), i64s({0, -1, 1, head_dim}), true);
     const auto type = raw_keys->get_output_element_type(0);
     auto query =
-        std::make_shared<v1::Reshape>(as_type(context.get_input(0), type), i64s({0, -1, heads, head_dim}), true);
+        std::make_shared<v1::Reshape>(to_type(context.get_input(0), type), i64s({0, -1, heads, head_dim}), true);
     // The operation takes cos / sin per row; the shared tables may have a single row.
     auto rows_shape = std::make_shared<v0::Concat>(
         ov::OutputVector{std::make_shared<v8::Slice>(std::make_shared<v3::ShapeOf>(raw_keys, ov::element::i64),
@@ -137,10 +129,10 @@ OutputVector translate_qsa_indexer(const NodeContext& context) {
                          i64s({rotary})},
         0);
     const auto per_row = [&](const ov::Output<ov::Node>& rows) -> ov::Output<ov::Node> {
-        return std::make_shared<v3::Broadcast>(as_type(rows, type), rows_shape);
+        return std::make_shared<v3::Broadcast>(to_type(rows, type), rows_shape);
     };
     const auto with_head = [&](const ov::Output<ov::Node>& state) -> ov::Output<ov::Node> {
-        return std::make_shared<v0::Unsqueeze>(as_type(state, type), i64s({1}));
+        return std::make_shared<v0::Unsqueeze>(to_type(state, type), i64s({1}));
     };
 
     Indexer::Config config;
@@ -158,12 +150,12 @@ OutputVector translate_qsa_indexer(const NodeContext& context) {
     inputs[Indexer::InputIdx::RAW_INDEX_KEYS] = raw_keys;
     inputs[Indexer::InputIdx::ROPE_COS] = per_row(context.get_input(4));
     inputs[Indexer::InputIdx::ROPE_SIN] = per_row(context.get_input(5));
-    inputs[Indexer::InputIdx::KEY_LENGTH] = as_type(context.get_input(6), ov::element::i32);
+    inputs[Indexer::InputIdx::KEY_LENGTH] = to_type(context.get_input(6), ov::element::i32);
     inputs[Indexer::InputIdx::Q_NORM_WEIGHT] = flat_vector(context.get_input(1), type);
     inputs[Indexer::InputIdx::K_NORM_WEIGHT] = flat_vector(context.get_input(3), type);
     inputs[Indexer::InputIdx::BLOCK_INDEX_KEYS_CACHE] = with_head(context.get_input(7));
     inputs[Indexer::InputIdx::PAST_INCOMPLETE_RAW_K] = with_head(context.get_input(8));
-    inputs[Indexer::InputIdx::PAST_INCOMPLETE_ROPE] = as_type(context.get_input(9), type);
+    inputs[Indexer::InputIdx::PAST_INCOMPLETE_ROPE] = to_type(context.get_input(9), type);
     auto indexer = std::make_shared<Indexer>(inputs, config);
 
     const auto without_head = [&](size_t output) -> ov::Output<ov::Node> {
@@ -186,8 +178,8 @@ OutputVector translate_sparse_attention(const NodeContext& context) {
     auto query = std::make_shared<v1::Transpose>(context.get_input(0), i64s({0, 2, 1, 3}));
     const auto type = query->get_output_element_type(0);
     ov::OutputVector inputs{query,
-                            as_type(context.get_input(1), type),
-                            as_type(context.get_input(2), type),
+                            to_type(context.get_input(1), type),
+                            to_type(context.get_input(2), type),
                             context.get_input(3),
                             context.get_input(4),
                             context.get_input(5)};
@@ -245,7 +237,7 @@ OutputVector translate_ngram_hash(const NodeContext& context) {
         return v0::Constant::create(ov::element::i32, {}, {value});
     };
 
-    auto tokens_in = as_type(context.get_input(0), ov::element::i32);
+    auto tokens_in = to_type(context.get_input(0), ov::element::i32);
     auto shape = std::make_shared<v3::ShapeOf>(tokens_in, ov::element::i64);
     auto length = std::make_shared<v8::Gather>(shape, i64s({-1}), v0::Constant::create(ov::element::i64, {}, {0}));
     auto tokens = std::make_shared<v1::Reshape>(tokens_in,
@@ -253,7 +245,7 @@ OutputVector translate_ngram_hash(const NodeContext& context) {
                                                 false);
     // Padded positions must read as EOS so they do not enter the n-gram of the first real token.
     tokens->get_rt_info()["gguf.padding_token_id"] = eos;
-    ov::Output<ov::Node> history = as_type(context.get_input(1), ov::element::i32);
+    ov::Output<ov::Node> history = to_type(context.get_input(1), ov::element::i32);
     history = std::make_shared<v1::Add>(history, i32(history_offset));
     // The absolute history; GenAI adaptation turns it into an explicit input of a lookup model.
     history.get_node_shared_ptr()->get_rt_info()["gguf.token_history_offset"] = history_offset;
@@ -296,7 +288,7 @@ OutputVector translate_ngram_hash(const NodeContext& context) {
                                                                    i64s({1}));
     if (history_offset != 0)
         new_history = std::make_shared<v1::Subtract>(new_history, i32(history_offset));
-    new_history = as_type(new_history, context.get_input(1).get_element_type());
+    new_history = to_type(new_history, context.get_input(1).get_element_type());
     return rename_outputs_with_suffix({flat_rows, new_history}, context.get_name());
 }
 

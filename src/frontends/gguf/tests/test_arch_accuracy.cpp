@@ -1812,11 +1812,8 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSupportsLeftPaddingAndBeamReorder
     auto model = frontend.convert(frontend.load(temporary.path));
     EXPECT_EQ(model->input("input_ids").get_partial_shape(), (ov::PartialShape{-1, -1}));
     EXPECT_EQ(model->input("beam_idx").get_partial_shape(), (ov::PartialShape{-1}));
-    const auto supported = ov::Core().query_model(model, "CPU");
-    for (const auto& node : model->get_ops()) {
-        if (ov::is_type<ov::op::v17::SparseAttention>(node) && !supported.count(node->get_friendly_name()))
-            GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
-    }
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
     // Pad id 0 differs from the n-gram EOS (31), so the padded row must not hash the padding.
     check_batched_decode(model);
 
@@ -1866,6 +1863,68 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpEmbedsModelConvertsToPagedAttenti
     EXPECT_NO_THROW(core.compile_model(model, "CPU"));
 }
 
+namespace {
+
+ov::Tensor i64_tensor(const ov::Shape& shape, const std::vector<int64_t>& values) {
+    ov::Tensor tensor(ov::element::i64, shape);
+    std::copy(values.begin(), values.end(), tensor.data<int64_t>());
+    return tensor;
+}
+
+struct NgramStep {
+    std::vector<int64_t> positions;
+    ov::Tensor ids, mask, beam, ngram_embeddings;
+};
+
+// Runs prefill and two decode steps through `reference` (token inputs) and, via `feed`, the request
+// under test, which takes the n-gram rows from `ngram_lookup`. Returns the final n-gram history.
+ov::Tensor expect_ngram_steps_match(ov::InferRequest& reference,
+                                    ov::InferRequest& ngram_lookup,
+                                    ov::InferRequest& tested,
+                                    const std::function<void(const NgramStep&)>& feed) {
+    // EOS starts the history of a new sequence.
+    ov::Tensor history = i64_tensor({1, 2}, {31, 31});
+    size_t past = 0;
+    for (const std::vector<int64_t>& tokens : {std::vector<int64_t>{1, 2, 3}, {4}, {5, 6}}) {
+        const auto count = tokens.size();
+        NgramStep step;
+        step.positions.resize(count);
+        std::iota(step.positions.begin(), step.positions.end(), static_cast<int64_t>(past));
+        step.ids = i64_tensor({1, count}, tokens);
+        step.mask = i64_tensor({1, past + count}, std::vector<int64_t>(past + count, 1));
+        step.beam = ov::Tensor(ov::element::i32, {1});
+        step.beam.data<int32_t>()[0] = 0;
+        reference.set_tensor("input_ids", step.ids);
+        reference.set_tensor("attention_mask", step.mask);
+        reference.set_tensor("position_ids", i64_tensor({1, count}, step.positions));
+        reference.set_tensor("beam_idx", step.beam);
+        reference.infer();
+
+        ngram_lookup.set_tensor("input_ids", step.ids);
+        ngram_lookup.set_tensor("ngram_history", history);
+        ngram_lookup.infer();
+        const auto next_history = ngram_lookup.get_tensor("new_ngram_history");
+        history = ov::Tensor(next_history.get_element_type(), next_history.get_shape());
+        next_history.copy_to(history);
+        step.ngram_embeddings = ngram_lookup.get_tensor("ngram_embeddings");
+        feed(step);
+        tested.infer();
+
+        const auto expected = reference.get_tensor("logits"), actual = tested.get_tensor("logits");
+        EXPECT_EQ(actual.get_shape(), expected.get_shape());
+        if (actual.get_shape() != expected.get_shape())
+            break;
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(actual.data<const float>(), expected.data<const float>(), actual.get_size()),
+            1e-6,
+            "past=" + std::to_string(past));
+        past += count;
+    }
+    return history;
+}
+
+}  // namespace
+
 TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpNgramLookupModelMatchesTokenInputs) {
     auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
     const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
@@ -1887,64 +1946,26 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpNgramLookupModelMatchesTokenInput
     for (const auto& variable : embeds_model->get_variables())
         EXPECT_NE(variable->get_info().variable_id, "ngram_history");
     ov::Core core;
-    const auto supported = core.query_model(ids_model, "CPU");
-    for (const auto& node : ids_model->get_ops()) {
-        if (ov::is_type<ov::op::v17::SparseAttention>(node) && !supported.count(node->get_friendly_name()))
-            GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
-    }
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(ids_model); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
     const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
         return core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
     };
     auto ids_request = compile(ids_model), embeds_request = compile(embeds_model);
     auto lookup = compile(extension->get_embedding_model()), ngram_lookup = compile(ngram);
-    const auto i64_tensor = [](const ov::Shape& shape, const std::vector<int64_t>& values) {
-        ov::Tensor tensor(ov::element::i64, shape);
-        std::copy(values.begin(), values.end(), tensor.data<int64_t>());
-        return tensor;
-    };
-    // EOS starts the history of a new sequence.
-    ov::Tensor history = i64_tensor({1, 2}, {31, 31});
-    size_t past = 0;
-    for (const std::vector<int64_t>& tokens : {std::vector<int64_t>{1, 2, 3}, {4}, {5, 6}}) {
-        const auto count = tokens.size();
-        std::vector<int64_t> positions(count);
-        std::iota(positions.begin(), positions.end(), static_cast<int64_t>(past));
-        const auto ids = i64_tensor({1, count}, tokens);
-        const auto mask = i64_tensor({1, past + count}, std::vector<int64_t>(past + count, 1));
-        ov::Tensor beam(ov::element::i32, {1});
-        beam.data<int32_t>()[0] = 0;
-        ids_request.set_tensor("input_ids", ids);
-        ids_request.set_tensor("attention_mask", mask);
-        ids_request.set_tensor("position_ids", i64_tensor({1, count}, positions));
-        ids_request.set_tensor("beam_idx", beam);
-        ids_request.infer();
-
-        lookup.set_tensor("input_ids", ids);
-        lookup.infer();
-        ngram_lookup.set_tensor("input_ids", ids);
-        ngram_lookup.set_tensor("ngram_history", history);
-        ngram_lookup.infer();
-        const auto next_history = ngram_lookup.get_tensor("new_ngram_history");
-        history = ov::Tensor(next_history.get_element_type(), next_history.get_shape());
-        next_history.copy_to(history);
-        std::vector<int64_t> sections;
-        for (size_t s = 0; s < 4; ++s)
-            sections.insert(sections.end(), positions.begin(), positions.end());
-        embeds_request.set_tensor("inputs_embeds", lookup.get_tensor("inputs_embeds"));
-        embeds_request.set_tensor("ngram_embeddings", ngram_lookup.get_tensor("ngram_embeddings"));
-        embeds_request.set_tensor("attention_mask", mask);
-        embeds_request.set_tensor("position_ids", i64_tensor({4, 1, count}, sections));
-        embeds_request.set_tensor("beam_idx", beam);
-        embeds_request.infer();
-
-        const auto expected = ids_request.get_tensor("logits"), actual = embeds_request.get_tensor("logits");
-        ASSERT_EQ(actual.get_shape(), expected.get_shape());
-        ov_gguf_test::expect_nmse_below(
-            ov_gguf_test::nmse(actual.data<const float>(), expected.data<const float>(), actual.get_size()),
-            1e-6,
-            "past=" + std::to_string(past));
-        past += count;
-    }
+    const auto history =
+        expect_ngram_steps_match(ids_request, ngram_lookup, embeds_request, [&](const NgramStep& step) {
+            lookup.set_tensor("input_ids", step.ids);
+            lookup.infer();
+            std::vector<int64_t> sections;
+            for (size_t s = 0; s < 4; ++s)
+                sections.insert(sections.end(), step.positions.begin(), step.positions.end());
+            embeds_request.set_tensor("inputs_embeds", lookup.get_tensor("inputs_embeds"));
+            embeds_request.set_tensor("ngram_embeddings", step.ngram_embeddings);
+            embeds_request.set_tensor("attention_mask", step.mask);
+            embeds_request.set_tensor("position_ids", i64_tensor({4, 1, step.positions.size()}, sections));
+            embeds_request.set_tensor("beam_idx", step.beam);
+        });
     EXPECT_EQ(history.data<int64_t>()[0], 5);
     EXPECT_EQ(history.data<int64_t>()[1], 6);
 }
@@ -1972,55 +1993,20 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSplitNgramLookupMatchesTokenInput
         EXPECT_NE(variable->get_info().variable_id, "ngram_history");
 
     ov::Core core;
-    const auto supported = core.query_model(whole.at("language"), "CPU");
-    for (const auto& node : whole.at("language")->get_ops()) {
-        if (ov::is_type<ov::op::v17::SparseAttention>(node) && !supported.count(node->get_friendly_name()))
-            GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
-    }
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(whole.at("language")); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
     const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
         return core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
     };
     auto whole_request = compile(whole.at("language")), split_request = compile(language);
     auto ngram_lookup = compile(split.at("text_embeddings_ngram"));
-    const auto i64_tensor = [](const ov::Shape& shape, const std::vector<int64_t>& values) {
-        ov::Tensor tensor(ov::element::i64, shape);
-        std::copy(values.begin(), values.end(), tensor.data<int64_t>());
-        return tensor;
-    };
-    ov::Tensor history = i64_tensor({1, 2}, {31, 31});
-    size_t past = 0;
-    for (const std::vector<int64_t>& tokens : {std::vector<int64_t>{1, 2, 3}, {4}, {5, 6}}) {
-        const auto count = tokens.size();
-        std::vector<int64_t> positions(count);
-        std::iota(positions.begin(), positions.end(), static_cast<int64_t>(past));
-        const auto ids = i64_tensor({1, count}, tokens);
-        const auto mask = i64_tensor({1, past + count}, std::vector<int64_t>(past + count, 1));
-        ov::Tensor beam(ov::element::i32, {1});
-        beam.data<int32_t>()[0] = 0;
-        ngram_lookup.set_tensor("input_ids", ids);
-        ngram_lookup.set_tensor("ngram_history", history);
-        ngram_lookup.infer();
-        const auto next_history = ngram_lookup.get_tensor("new_ngram_history");
-        history = ov::Tensor(next_history.get_element_type(), next_history.get_shape());
-        next_history.copy_to(history);
-        for (auto* request : {&whole_request, &split_request}) {
-            request->set_tensor("input_ids", ids);
-            request->set_tensor("attention_mask", mask);
-            request->set_tensor("position_ids", i64_tensor({1, count}, positions));
-            request->set_tensor("beam_idx", beam);
-        }
-        split_request.set_tensor("ngram_embeddings", ngram_lookup.get_tensor("ngram_embeddings"));
-        whole_request.infer();
-        split_request.infer();
-
-        const auto expected = whole_request.get_tensor("logits"), actual = split_request.get_tensor("logits");
-        ASSERT_EQ(actual.get_shape(), expected.get_shape());
-        ov_gguf_test::expect_nmse_below(
-            ov_gguf_test::nmse(actual.data<const float>(), expected.data<const float>(), actual.get_size()),
-            1e-6,
-            "past=" + std::to_string(past));
-        past += count;
-    }
+    expect_ngram_steps_match(whole_request, ngram_lookup, split_request, [&](const NgramStep& step) {
+        split_request.set_tensor("input_ids", step.ids);
+        split_request.set_tensor("attention_mask", step.mask);
+        split_request.set_tensor("position_ids", i64_tensor({1, step.positions.size()}, step.positions));
+        split_request.set_tensor("beam_idx", step.beam);
+        split_request.set_tensor("ngram_embeddings", step.ngram_embeddings);
+    });
 }
 
 static size_t count_rank3_gates(const std::shared_ptr<ov::Model>& model, const std::string& prefix) {

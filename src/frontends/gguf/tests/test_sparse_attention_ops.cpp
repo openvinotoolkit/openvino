@@ -33,20 +33,6 @@ std::shared_ptr<T> find_op(const std::shared_ptr<ov::Model>& model) {
     return nullptr;
 }
 
-std::vector<ov::Tensor> run_all(const std::shared_ptr<ov::Model>& model,
-                                const std::map<std::string, ov::Tensor>& inputs) {
-    ov::Core core;
-    auto request =
-        core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
-    for (const auto& [name, tensor] : inputs)
-        request.set_tensor(name, tensor);
-    request.infer();
-    std::vector<ov::Tensor> outputs;
-    for (const auto& output : model->outputs())
-        outputs.push_back(request.get_tensor(output));
-    return outputs;
-}
-
 }  // namespace
 
 // llama.cpp qwen4exp: the token and its predecessors (EOS before the start and across an EOS)
@@ -84,7 +70,7 @@ TEST(GGUFSparseAttentionOps, NgramHashMatchesUint64Reference) {
     std::copy(ids.begin(), ids.end(), ids_tensor.data<int32_t>());
     ov::Tensor history_tensor(ov::element::i32, {batch, context});
     std::copy(history.begin(), history.end(), history_tensor.data<int32_t>());
-    const auto outputs = run_all(model, {{"tokens", ids_tensor}, {"history", history_tensor}});
+    const auto outputs = ov_gguf_test::run_all_on_cpu(model, {{"tokens", ids_tensor}, {"history", history_tensor}});
     ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, 1, batch, tokens * heads}));
     ASSERT_EQ(outputs[1].get_shape(), (ov::Shape{batch, context}));
 
@@ -153,7 +139,7 @@ TEST(GGUFSparseAttentionOps, KeyLengthCountsKeysVisibleToTheLastQuery) {
     const float x = -std::numeric_limits<float>::infinity();
     // Two queries over five keys; the second sequence has two padding keys on the left.
     ov::Tensor mask = make_f32_tensor({2, 1, 2, 5}, {0, 0, 0, 0, x, 0, 0, 0, 0, 0, x, x, 0, 0, x, x, x, 0, 0, 0});
-    const auto outputs = run_all(model, {{"mask", mask}});
+    const auto outputs = ov_gguf_test::run_all_on_cpu(model, {{"mask", mask}});
     ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{2}));
     EXPECT_EQ(outputs[0].data<int32_t>()[0], 5);
     EXPECT_EQ(outputs[0].data<int32_t>()[1], 3);
@@ -181,7 +167,7 @@ TEST(GGUFSparseAttentionOps, RopeCacheProducesRotateHalfImropeTables) {
     const std::vector<int32_t> positions{0, 1, 2, 5, 6, 7, 9, 10, 11, 0, 0, 0};
     ov::Tensor pos(ov::element::i32, {1, 1, 1, 4 * tokens});
     std::copy(positions.begin(), positions.end(), pos.data<int32_t>());
-    const auto outputs = run_all(model, {{"pos", pos}});
+    const auto outputs = ov_gguf_test::run_all_on_cpu(model, {{"pos", pos}});
     ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, tokens, 12}));
     for (size_t t = 0; t < tokens; ++t) {
         for (size_t j = 0; j < 6; ++j) {
@@ -269,7 +255,7 @@ TEST(GGUFSparseAttentionOps, QsaIndexerAppliesQueryNormAndRopeAndGrowsTheBlockCa
         inputs["cos"] = filled({1, tokens, 8}, 0.2f + total);
         inputs["sin"] = filled({1, tokens, 8}, 0.4f + total);
         inputs["length"] = length(total);
-        const auto outputs = run_all(model, inputs);
+        const auto outputs = ov_gguf_test::run_all_on_cpu(model, inputs);
         ASSERT_EQ(outputs[0].get_shape(), (ov::Shape{1, 1, tokens, 2}));
         ASSERT_EQ(outputs[1].get_shape(), (ov::Shape{1, 1, tokens}));
         EXPECT_EQ(outputs[2].get_shape(), (ov::Shape{1, static_cast<size_t>(total / block), 12}));

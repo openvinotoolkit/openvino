@@ -477,21 +477,17 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     if (m_mode == InputMode::EMBEDS_TO_LOGITS || m_split_ngram_embeddings) {
         for (const auto& node : model->get_ops()) {
             const auto gather = token_embedding_lookup(node);
-            if (!gather)
-                continue;
-            auto indices = gather->input_value(1).get_node_shared_ptr();
-            if (const auto squeeze = ov::as_type_ptr<v0::Squeeze>(indices))
-                indices = squeeze->input_value(0).get_node_shared_ptr();
-            const auto heads_it = indices->get_rt_info().find("gguf.token_indices");
-            if (heads_it == indices->get_rt_info().end())
+            const auto indices = gather ? token_derived_indices(gather) : nullptr;
+            if (!indices)
                 continue;
             OPENVINO_ASSERT(!m_ngram_embedding_model, "[GGUF] more than one hashed n-gram embedding lookup");
-            const auto heads = heads_it->second.as<int64_t>();
+            const auto heads = indices->get_rt_info().at("gguf.token_indices").as<int64_t>();
             const auto row_width = node->get_output_partial_shape(0)[3];
             OPENVINO_ASSERT(row_width.is_static(), "[GGUF] n-gram embedding rows require a static width");
             const int64_t width = heads * row_width.get_length();
             // The absolute history and the state that feeds it.
             std::shared_ptr<ov::Node> history;
+            int64_t offset = 0;
             std::optional<int64_t> padding_token;
             std::vector<std::shared_ptr<ov::Node>> pending{indices};
             std::unordered_set<ov::Node*> visited;
@@ -501,8 +497,10 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
                 if (!visited.insert(current.get()).second)
                     continue;
                 const auto& info = current->get_rt_info();
-                if (!history && info.count("gguf.token_history_offset"))
+                if (const auto it = info.find("gguf.token_history_offset"); !history && it != info.end()) {
                     history = current;
+                    offset = it->second.as<int64_t>();
+                }
                 if (const auto padding = info.find("gguf.padding_token_id"); !padding_token && padding != info.end())
                     padding_token = padding->second.as<int64_t>();
                 for (const auto& input : current->input_values())
@@ -510,7 +508,6 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             }
             OPENVINO_ASSERT(history, "[GGUF] n-gram embedding lookup without a token history");
             OPENVINO_ASSERT(padding_token, "[GGUF] n-gram embedding lookup without a padding token");
-            const auto offset = history->get_rt_info().at("gguf.token_history_offset").as<int64_t>();
             std::shared_ptr<v6::ReadValue> read;
             for (auto source = history->input_value(0).get_node_shared_ptr(); source && !read;) {
                 read = ov::as_type_ptr<v6::ReadValue>(source);

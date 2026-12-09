@@ -174,7 +174,7 @@ private:
     std::shared_ptr<GgufGraph> build_mtp(int layer, const GgufValue& embeddings, const GgufValue& out_ids) {
         const auto prefix = "blk." + std::to_string(layer) + ".";
         const auto hidden = g.add_input("hidden_states", f32, ov::PartialShape({-1, -1, hc * n_embd}));
-        const auto h = grouped_norm(reshape(hidden, {0, -1, hc, n_embd}), prefix + "nextn.hnorm.weight");
+        const auto h = grouped_norm(split_streams(hidden), prefix + "nextn.hnorm.weight");
         const auto e =
             g.build_norm(reshape(embeddings, {0, -1, 1, n_embd}), weights->require(prefix + "nextn.enorm.weight"), eps);
         auto e_streams = e;
@@ -196,7 +196,7 @@ private:
         const auto all = flat(streams);
         if (!name.empty())
             g.set_output(all, name);
-        return reshape(g.node("GGML_OP_GET_ROWS", {all, out_ids}), {0, -1, hc * n_embd});
+        return join_streams(g.node("GGML_OP_GET_ROWS", {all, out_ids}));
     }
 
     void build_logits(const GgufValue& streams, const std::string& mixer) {
@@ -393,7 +393,7 @@ private:
         g.add_recurrent_state(state, slice(window, 3, -history, history));
         const auto conv =
             g.node("GGML_OP_SSM_CONV", {window, dense_kernel}, 0, {{"batch_major", true}, {"fuse_silu", true}});
-        const auto added = g.node("GGML_OP_ADD", {gated, reshape(conv, {0, -1, hc, n_embd})});
+        const auto added = g.node("GGML_OP_ADD", {gated, split_streams(conv)});
         return g.node("GGML_OP_ADD", {streams, join_streams(added)});
     }
 

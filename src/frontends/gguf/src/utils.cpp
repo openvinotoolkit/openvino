@@ -512,6 +512,23 @@ std::shared_ptr<ov::Node> get_dimensions(const ov::Output<ov::Node>& output, con
     return gather_dims(std::make_shared<ov::op::v3::ShapeOf>(output), dims);
 }
 
+std::shared_ptr<ov::op::v0::Constant> i64s(const std::vector<int64_t>& values) {
+    return ov::op::v0::Constant::create(ov::element::i64, {values.size()}, values);
+}
+
+int64_t static_dim(const ov::Output<ov::Node>& value, int64_t axis, const char* what) {
+    const auto& shape = value.get_partial_shape();
+    FRONT_END_OP_CONVERSION_CHECK(shape.rank().is_static(), what, " requires a static rank");
+    const auto rank = shape.rank().get_length();
+    const auto dim = shape[axis < 0 ? rank + axis : axis];
+    FRONT_END_OP_CONVERSION_CHECK(dim.is_static(), what, " requires a static dimension ", axis);
+    return dim.get_length();
+}
+
+ov::Output<ov::Node> to_type(const ov::Output<ov::Node>& value, const ov::element::Type& type) {
+    return value.get_element_type() == type ? value : std::make_shared<ov::op::v0::Convert>(value, type)->output(0);
+}
+
 OutputVector rename_outputs_with_suffix(OutputVector outputs, const std::string& suffix) {
     for (const auto& output : outputs) {
         auto node = output.get_node_shared_ptr();

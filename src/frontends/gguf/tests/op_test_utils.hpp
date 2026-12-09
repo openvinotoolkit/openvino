@@ -278,12 +278,13 @@ inline ov::Tensor make_i64_tensor(const ov::Shape& shape, const std::vector<int6
     return tensor;
 }
 
-// Compile on CPU and run one inference with the given named inputs; return the single output.
+// Compile on CPU and run one inference with the given named inputs; return every output.
 //
 // Inference precision is requested as f32: these tests validate the converted graph against an fp32
 // reference, so request fp32 regardless of the plugin's performance-mode default
 // (e.g. bf16 on avx512_core_bf16 hosts or fp16 on ARM).
-inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std::map<std::string, ov::Tensor>& inputs) {
+inline std::vector<ov::Tensor> run_all_on_cpu(const std::shared_ptr<ov::Model>& model,
+                                              const std::map<std::string, ov::Tensor>& inputs) {
     ov::Core core;
     auto compiled = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32));
     auto req = compiled.create_infer_request();
@@ -291,7 +292,15 @@ inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std:
         req.set_tensor(kv.first, kv.second);
     }
     req.infer();
-    return req.get_output_tensor(0);
+    std::vector<ov::Tensor> outputs;
+    for (const auto& output : compiled.outputs())
+        outputs.push_back(req.get_tensor(output));
+    return outputs;
+}
+
+// As run_all_on_cpu, returning the single output.
+inline ov::Tensor run_on_cpu(const std::shared_ptr<ov::Model>& model, const std::map<std::string, ov::Tensor>& inputs) {
+    return run_all_on_cpu(model, inputs).front();
 }
 
 // Default relative tolerance accounts for differences in platform-specific FP32 math kernels.
