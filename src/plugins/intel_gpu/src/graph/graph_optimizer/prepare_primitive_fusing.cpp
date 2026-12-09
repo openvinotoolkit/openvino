@@ -1278,6 +1278,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                         can_fuse_parents[1] = false;
                     }
                 }
+                if (p.is_new_shape_infer()) {
+                    const auto& out_pshape = node.get_output_pshape(0);
+                    can_fuse_parents[0] = can_fuse_parents[0] && parent1.first->get_output_pshape(0) == out_pshape;
+                    can_fuse_parents[1] = can_fuse_parents[1] && parent2.first->get_output_pshape(0) == out_pshape;
+                }
             } else {
                 // In case of dynamic shapes we check that parent & peer shapes are compatible to allow merge
                 // This is required to avoid an issue when shape is partially defined and incorrectly propagated to further nodes

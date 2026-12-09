@@ -44,32 +44,43 @@ bool is_valid_last_axis_denom(const ov::PartialShape& x_shape,
     }
 
     const auto rank = static_cast<size_t>(x_shape.rank().get_length());
-    if (denom_shape.rank().is_dynamic()) {
+    if (rank == 0 || denom_shape.rank().is_dynamic()) {
         return false;
     }
 
-    if (rank == 1) {
-        return denom_shape.size() == 0 || (denom_shape.size() == 1 && denom_shape[0] == 1);
-    }
-
-    if (denom_shape.size() != rank || denom_shape[rank - 1] != 1) {
+    // Right-align the denominator against x (NumPy broadcast rules) and require the trailing
+    // (normalized) dimension to be 1 so row-wise normalization is preserved.
+    if (denom_shape.size() > rank) {
         return false;
     }
 
-    if (!reshape_node) {
-        return keep_dims;
+    const size_t align = rank - denom_shape.size();
+    auto aligned_denom_dim = [&](size_t idx) -> ov::Dimension {
+        return idx < align ? ov::Dimension(1) : denom_shape[idx - align];
+    };
+
+    const auto trailing_dim = aligned_denom_dim(rank - 1);
+    if (!trailing_dim.is_static() || trailing_dim.get_length() != 1) {
+        return false;
     }
 
-    // With Reshape present, verify leading dimensions [0 .. rank - 2] match x_shape[0 .. rank - 2]
-    // so Reshape only restores (or preserves) the reduced trailing singleton dimension without
-    // reordering, splitting, or merging outer axes.
+    if (!reshape_node && keep_dims && align == 0) {
+        return true;
+    }
+
+    // Verify right-aligned leading dimensions [0 .. rank - 2] match x_shape[0 .. rank - 2]
+    // so lower-rank denominators or Reshape only preserve/restore the reduced trailing
+    // singleton dimension without broadcasting, reordering, splitting, or merging outer axes.
     const auto reshape = ov::as_type_ptr<v1::Reshape>(reshape_node);
-    const auto& reshape_in_shape = reshape->get_input_partial_shape(0);
-    const auto reshape_pattern = ov::as_type_ptr<v0::Constant>(reshape->get_input_node_shared_ptr(1));
+    const auto reshape_in_shape = reshape ? reshape->get_input_partial_shape(0) : ov::PartialShape{};
+    const auto reshape_out_shape = reshape ? reshape->get_output_partial_shape(0) : ov::PartialShape{};
+    const auto reshape_pattern =
+        reshape ? ov::as_type_ptr<v0::Constant>(reshape->get_input_node_shared_ptr(1)) : nullptr;
     std::vector<int64_t> pattern_vals;
-    const bool has_special_zero_pattern = reshape->get_special_zero() && reshape_pattern != nullptr &&
-                                          reshape_in_shape.rank().is_static() &&
+    const bool has_special_zero_pattern = align == 0 && reshape && reshape->get_special_zero() &&
+                                          reshape_pattern != nullptr && reshape_in_shape.rank().is_static() &&
                                           reshape_in_shape.size() == (keep_dims ? rank : rank - 1) &&
+                                          reshape_out_shape.rank().is_static() && reshape_out_shape.size() == rank &&
                                           ov::shape_size(reshape_pattern->get_shape()) == rank;
     if (has_special_zero_pattern) {
         pattern_vals = reshape_pattern->cast_vector<int64_t>();
@@ -79,7 +90,7 @@ bool is_valid_last_axis_denom(const ov::PartialShape& x_shape,
     bool all_other_leading_dims_positive = true;
     for (size_t i = 0; i + 1 < rank; ++i) {
         const auto& x_dim = x_shape[i];
-        const auto& denom_dim = denom_shape[i];
+        const auto denom_dim = aligned_denom_dim(i);
 
         if (x_dim.is_static() && denom_dim.is_static()) {
             if (x_dim != denom_dim) {
@@ -296,21 +307,23 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
             }
         }
 
-        auto output_type = elementwise_affine ? m.get_match_root()->get_output_element_type(0)
-                                              : mul_or_div_node->get_output_element_type(0);
+        // ov::op::internal::RMS preserves the shape of its data input x. Reject fusion when the
+        // replaced output expands x's shape (e.g., gamma broadcasts the normalized axis or raises
+        // rank) so BackwardGraphRewrite can still fuse the inner gamma-less RMS while leaving the
+        // broadcasting Multiply outside.
+        const auto& replaced_node = elementwise_affine ? m.get_match_root() : mul_or_div_node;
+        if (replaced_node->get_output_partial_shape(0) != x_shape) {
+            return false;
+        }
+
+        auto output_type = replaced_node->get_output_element_type(0);
         std::shared_ptr<ov::op::internal::RMS> rms =
             elementwise_affine
                 ? std::make_shared<ov::op::internal::RMS>(x_output, gamma_node, eps_value, output_type, rms_axis)
                 : std::make_shared<ov::op::internal::RMS>(x_output, eps_value, output_type, rms_axis);
-        if (elementwise_affine) {
-            rms->set_friendly_name(m.get_match_root()->get_friendly_name());
-            ov::copy_runtime_info(m.get_matched_nodes(), rms);
-            ov::replace_node(m.get_match_root(), rms);
-        } else {
-            rms->set_friendly_name(mul_or_div_node->get_friendly_name());
-            ov::copy_runtime_info(m.get_matched_nodes(), rms);
-            ov::replace_node(mul_or_div_node, rms);
-        }
+        rms->set_friendly_name(replaced_node->get_friendly_name());
+        ov::copy_runtime_info(m.get_matched_nodes(), rms);
+        ov::replace_node(replaced_node, rms);
 
         return true;
     };

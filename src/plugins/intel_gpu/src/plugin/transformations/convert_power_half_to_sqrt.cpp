@@ -21,6 +21,7 @@
 #include "openvino/op/sqrt.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/pp.hpp"
 #include "transformations/utils/utils.hpp"
@@ -29,15 +30,10 @@ namespace ov::intel_gpu {
 
 namespace {
 
-bool is_standard_float(const ov::element::Type& et) {
-    return et.is_real() && !et.is_quantized();
-}
-
 template <typename ValuePred>
-bool is_single_standard_float_const(const ov::Output<ov::Node>& output, ValuePred&& pred) {
+bool is_single_float_const(const ov::Output<ov::Node>& output, ValuePred&& pred) {
     const auto const_node = ov::as_type_ptr<ov::op::v0::Constant>(output.get_node_shared_ptr());
-    if (!const_node || !is_standard_float(const_node->get_element_type()) ||
-        !ov::op::util::is_scalar_or_single_elem_constant(const_node)) {
+    if (!const_node || !ov::op::util::is_scalar_or_single_elem_constant(const_node)) {
         return false;
     }
     return pred(const_node->cast_vector<double>()[0]);
@@ -49,16 +45,15 @@ ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
     using namespace ov::pass::pattern;
     using ov::pass::operator|;
 
-    const auto standard_float_pred = [](const ov::Output<ov::Node>& output) {
-        return is_standard_float(output.get_element_type());
-    };
+    const auto standard_float_pred =
+        type_matches_any({ov::element::f16, ov::element::bf16, ov::element::f32, ov::element::f64});
 
     // Match only non-negative normalization variance inputs (ReduceMean/ReduceSum of squared values with optional
     // non-negative Add/Maximum eps and optional Reshape) so Power(-0.0, 0.5) == +0.0 and Power(-inf, 0.5) == +inf
     // are never altered on arbitrary tensors.
     auto base = any_input(standard_float_pred);
-    auto const_two = wrap_type<ov::op::v0::Constant>([](const ov::Output<ov::Node>& output) {
-        return is_single_standard_float_const(output, [](double val) {
+    auto const_two = wrap_type<ov::op::v0::Constant>(standard_float_pred && [](const ov::Output<ov::Node>& output) {
+        return is_single_float_const(output, [](double val) {
             return val == 2.0;
         });
     });
@@ -69,8 +64,8 @@ ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
 
     auto reduced = wrap_type<ov::op::v1::ReduceMean, ov::op::v1::ReduceSum>({sq, any_input()}, standard_float_pred);
 
-    auto const_eps = wrap_type<ov::op::v0::Constant>([](const ov::Output<ov::Node>& output) {
-        return is_single_standard_float_const(output, [](double val) {
+    auto const_eps = wrap_type<ov::op::v0::Constant>(standard_float_pred && [](const ov::Output<ov::Node>& output) {
+        return is_single_float_const(output, [](double val) {
             return std::isfinite(val) && val >= 0.0 && !std::signbit(val);
         });
     });
@@ -78,17 +73,14 @@ ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
     auto add_or_max_eps = optional<ov::op::v1::Add, ov::op::v1::Maximum>({reduced, opt_convert_eps}, standard_float_pred);
     auto variance = optional<ov::op::v1::Reshape>({add_or_max_eps, any_input()}, standard_float_pred);
 
-    auto const_half = wrap_type<ov::op::v0::Constant>([](const ov::Output<ov::Node>& output) {
-        return is_single_standard_float_const(output, [](double val) {
+    auto const_half = wrap_type<ov::op::v0::Constant>(standard_float_pred && [](const ov::Output<ov::Node>& output) {
+        return is_single_float_const(output, [](double val) {
             return val == 0.5;
         });
     });
     auto opt_convert_half = optional<ov::op::v0::Convert>({const_half}, standard_float_pred);
     auto power = wrap_type<ov::op::v1::Power>({variance, opt_convert_half}, [](const ov::Output<ov::Node>& output) {
         const auto* node = output.get_node();
-        if (output.get_element_type() != node->get_input_element_type(0)) {
-            return false;
-        }
         const auto& in0_shape = node->get_input_partial_shape(0);
         const auto& in1_shape = node->get_input_partial_shape(1);
         const auto& out_shape = output.get_partial_shape();
