@@ -17,7 +17,6 @@
 #include <typeinfo>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 
 #include "infer_request_utils.hpp"
 #include "intel_npu/config/npuw.hpp"
@@ -1040,10 +1039,7 @@ void ov::npuw::GQAInferRequest::trace_attention_mask_stats_locked() const {
         return;
     }
     const auto& outer_inputs = m_compiled_model->inputs();
-    for (const auto& kv : m_compiled_model->m_dynamic_kv_cache_axes) {
-        // Pre-C++20: structured bindings can't be captured by lambdas, so use named locals.
-        const auto& name = kv.first;
-        [[maybe_unused]] const auto axis = kv.second;  // only referenced by GQA_TRACE below
+    for ([[maybe_unused]] const auto& [name, axis] : m_compiled_model->m_dynamic_kv_cache_axes) {
         if (ov::npuw::util::contains_ignore_case(name, "past_key") ||
             ov::npuw::util::contains_ignore_case(name, "past_value")) {
             continue;  // KV-cache tensor, not the mask/bias -- already traced/handled elsewhere
@@ -1131,13 +1127,36 @@ void ov::npuw::GQAInferRequest::copy_kv_cache_prefix(const ov::SoPtr<ov::ITensor
 
 namespace {
 
-// For std::visit: every alternative must have its own handler, or it does not compile.
-template <class... Ts>
-struct overloaded : Ts... {
-    using Ts::operator()...;
-};
-template <class... Ts>
-overloaded(Ts...) -> overloaded<Ts...>;
+bool fits_static_port(const ov::ITensor& tensor,
+                      const std::string& name,
+                      const ov::Output<const ov::Node>& inner_port,
+                      const ov::Shape& static_shape,
+                      size_t axis,
+                      const char* kind) {
+    const auto& shape = tensor.get_shape();
+    OPENVINO_ASSERT(shape.size() == static_shape.size(), "GQA ", kind, " '", name, "' has the wrong rank");
+    const auto length = shape[axis];
+    auto expected_shape = static_shape;
+    expected_shape[axis] = length;
+    OPENVINO_ASSERT(tensor.get_element_type() == inner_port.get_element_type() && shape == expected_shape,
+                    "GQA ",
+                    kind,
+                    " '",
+                    name,
+                    "' must match the compiled element type and non-capacity dimensions");
+    const auto capacity = static_shape[axis];
+    OPENVINO_ASSERT(length <= capacity,
+                    "GQA ",
+                    kind,
+                    " '",
+                    name,
+                    "' length ",
+                    length,
+                    " exceeds the static capacity (",
+                    capacity,
+                    ") it was compiled with");
+    return length == capacity;
+}
 
 // Copies the first `length` positions along `axis` of the static `inner_tensor` into
 // `dst`, which already has that length.
@@ -1159,320 +1178,66 @@ void copy_valid_kv_cache_prefix(const ov::SoPtr<ov::ITensor>& inner_tensor,
 
 }  // namespace
 
-ov::npuw::gqa::InputTensor ov::npuw::gqa::InputTensor::from_caller(TensorPtr tensor) {
-    InputTensor input;
-    input.m_state = FromCaller{std::move(tensor)};
-    return input;
-}
-
-ov::npuw::gqa::TensorPtr ov::npuw::gqa::InputTensor::visible() const {
-    return std::visit(overloaded{[](const Unset&) {
-                                     return TensorPtr{};
-                                 },
-                                 [](const FromCaller& from_caller) {
-                                     return from_caller.tensor;
-                                 },
-                                 [](const Placeholder& placeholder) {
-                                     return placeholder.tensor;
-                                 }},
-                      m_state);
-}
-
-ov::npuw::gqa::TensorPtr ov::npuw::gqa::InputTensor::visible_or_placeholder(const ov::element::Type& type,
-                                                                            const ov::PartialShape& shape) {
-    if (auto tensor = visible()) {
-        return tensor;
-    }
-    // get_tensor() before set_tensor() (IO-binding pattern). Dynamic dims are zeroed
-    // (static dims keep real extent), matching intel_cpu's convention for a never-set
-    // dynamic tensor -- a full-capacity shape would wrongly look "already populated".
-    // Caller must set_shape() before writing. A plain CPU allocation, for the reason
-    // given in PresentTensor::keep_private_copy().
-    ov::Shape placeholder_shape;
-    placeholder_shape.reserve(shape.size());
-    for (const auto& dim : shape) {
-        placeholder_shape.push_back(dim.is_static() ? dim.get_length() : 0u);
-    }
-    auto tensor = TensorPtr(ov::make_tensor(type, placeholder_shape));
-    m_state = Placeholder{tensor};
-    return tensor;
-}
-
-ov::npuw::gqa::InputSyncPlan ov::npuw::gqa::InputTensor::sync_plan(const std::string& name,
-                                                                   const ov::element::Type& static_type,
-                                                                   const ov::Shape& static_shape,
-                                                                   size_t axis) const {
-    const auto tensor = visible();
-    if (!tensor) {
-        return CopyIntoPadding{};
-    }
-    const auto length = tensor->get_shape().at(axis);
-    const auto capacity = static_shape.at(axis);
-    auto expected_shape = static_shape;
-    expected_shape.at(axis) = length;
-    OPENVINO_ASSERT(tensor->get_element_type() == static_type && tensor->get_shape() == expected_shape,
-                    "GQA input '",
-                    name,
-                    "' must match the compiled element type and non-capacity dimensions");
-    // copy_by_planes() (axis 2) sizes each plane from the source, so an over-capacity
-    // tensor would be written past the end of the static buffer.
-    OPENVINO_ASSERT(length <= capacity,
-                    "GQA KV-cache '",
-                    name,
-                    "' length ",
-                    length,
-                    " exceeds the static capacity (",
-                    capacity,
-                    ") it was compiled with");
-    if (length == capacity) {
-        return BindDirectly{tensor};
-    }
-    return CopyIntoPadding{tensor};
-}
-
-size_t ov::npuw::gqa::valid_present_length(size_t capacity, const KnownLengths& known) {
-    if (!known.past && !known.total) {
-        return capacity;
-    }
-    // Not just the past length, which misses the rows just appended.
-    return std::min<size_t>(capacity, std::max<size_t>(known.past.value_or(0u), known.total.value_or(0u)));
-}
-
-ov::npuw::gqa::TensorPtr ov::npuw::gqa::PresentTensor::visible() const {
-    return std::visit(overloaded{[](const Unpublished&) {
-                                     return TensorPtr{};
-                                 },
-                                 [](const InnerBuffer& present) {
-                                     return present.tensor;
-                                 },
-                                 [](const PrivateCopy& present) {
-                                     return present.tensor;
-                                 },
-                                 [](const CallerFull& present) {
-                                     return present.tensor;
-                                 },
-                                 [](const CallerSized& present) {
-                                     return present.tensor;
-                                 }},
-                      m_state);
-}
-
-bool ov::npuw::gqa::PresentTensor::is_caller_bound() const {
-    return std::visit(overloaded{[](const Unpublished&) {
-                                     return false;
-                                 },
-                                 [](const InnerBuffer&) {
-                                     return false;
-                                 },
-                                 [](const PrivateCopy&) {
-                                     return false;
-                                 },
-                                 [](const CallerFull&) {
-                                     return true;
-                                 },
-                                 [](const CallerSized&) {
-                                     return true;
-                                 }},
-                      m_state);
-}
-
-ov::npuw::gqa::PresentBindPlan ov::npuw::gqa::PresentTensor::bind_caller_tensor(TensorPtr tensor,
-                                                                                const std::string& name,
-                                                                                const ov::element::Type& static_type,
-                                                                                const ov::Shape& static_shape,
-                                                                                size_t axis) {
-    const auto capacity = static_shape.at(axis);
-    OPENVINO_ASSERT(tensor->get_shape().size() == static_shape.size(),
-                    "GQA present output '",
-                    name,
-                    "' shape ",
-                    tensor->get_shape(),
-                    " does not match the rank of the compiled static shape ",
-                    static_shape);
-    const auto length = tensor->get_shape().at(axis);
-    auto expected_shape = static_shape;
-    expected_shape.at(axis) = length;
-    OPENVINO_ASSERT(tensor->get_element_type() == static_type && tensor->get_shape() == expected_shape,
-                    "GQA present output '",
-                    name,
-                    "' shape ",
-                    tensor->get_shape(),
-                    " must match the compiled element type and non-capacity dimensions of ",
-                    static_shape);
-    OPENVINO_ASSERT(length <= capacity,
-                    "GQA present output '",
-                    name,
-                    "' length ",
-                    length,
-                    " exceeds the static capacity (",
-                    capacity,
-                    ") it was compiled with");
-    if (length == capacity) {
-        m_state = CallerFull{tensor};
-        return InnerTakesCallerTensor{std::move(tensor)};
-    }
-    // A shorter tensor cannot be handed to the inner request: it is bound to a STATIC
-    // compiled model whose set_tensor() stores whatever it's given with zero shape
-    // validation, yet it can only ever produce its one compiled shape. The tensor is
-    // filled after every infer() instead.
-    const auto plan = std::visit(overloaded{[](const Unpublished&) -> PresentBindPlan {
-                                                return InnerKeepsOwnBuffer{};
-                                            },
-                                            [](const InnerBuffer&) -> PresentBindPlan {
-                                                return InnerKeepsOwnBuffer{};
-                                            },
-                                            [](const PrivateCopy&) -> PresentBindPlan {
-                                                return InnerKeepsOwnBuffer{};
-                                            },
-                                            [](const CallerFull&) -> PresentBindPlan {
-                                                return InnerNeedsOwnBuffer{};
-                                            },
-                                            [](const CallerSized&) -> PresentBindPlan {
-                                                return InnerKeepsOwnBuffer{};
-                                            }},
-                                 m_state);
-    m_state = CallerSized{std::move(tensor)};
-    return plan;
-}
-
-ov::npuw::gqa::PresentRefreshPlan ov::npuw::gqa::PresentTensor::refresh_plan(
-    size_t capacity,
-    size_t axis,
-    const std::function<KnownLengths()>& lengths) const {
-    const auto publish = [&]() -> PresentRefreshPlan {
-        const auto valid_length = valid_present_length(capacity, lengths());
-        if (valid_length == capacity) {
-            return ExposeInnerBuffer{};
-        }
-        return CopyToPrivate{valid_length};
-    };
-    return std::visit(overloaded{[&](const Unpublished&) {
-                                     return publish();
-                                 },
-                                 [&](const InnerBuffer&) {
-                                     return publish();
-                                 },
-                                 [&](const PrivateCopy&) {
-                                     return publish();
-                                 },
-                                 [](const CallerFull&) -> PresentRefreshPlan {
-                                     return LeaveAsIs{};
-                                 },
-                                 [&](const CallerSized& sized) -> PresentRefreshPlan {
-                                     const auto known = lengths();
-                                     const auto bound_length = sized.tensor->get_shape().at(axis);
-                                     return CopyToCaller{sized.tensor,
-                                                         known.past ? valid_present_length(capacity, known)
-                                                                    : std::min<size_t>(capacity, bound_length)};
-                                 }},
-                      m_state);
-}
-
-void ov::npuw::gqa::PresentTensor::expose_inner_buffer(TensorPtr inner_tensor) {
-    OPENVINO_ASSERT(!is_caller_bound(), "A caller-bound GQA present output can't be replaced by the inner buffer");
-    m_state = InnerBuffer{std::move(inner_tensor)};
-}
-
-ov::npuw::gqa::TensorPtr ov::npuw::gqa::PresentTensor::keep_private_copy(const ov::element::Type& type,
-                                                                         const ov::Shape& shape) {
-    OPENVINO_ASSERT(!is_caller_bound(), "A caller-bound GQA present output can't be replaced by a private copy");
-    auto dense = std::visit(overloaded{[&](const PrivateCopy& present) {
-                                           // Resize in place to keep this tensor's identity stable across
-                                           // calls (cached IO-binding callers may hold onto the returned
-                                           // object/data pointer).
-                                           if (present.tensor->get_shape() != shape) {
-                                               present.tensor->set_shape(shape);
-                                           }
-                                           return present.tensor;
-                                       },
-                                       [](const Unpublished&) {
-                                           return TensorPtr{};
-                                       },
-                                       [](const InnerBuffer&) {
-                                           return TensorPtr{};
-                                       },
-                                       [](const CallerFull&) {
-                                           return TensorPtr{};
-                                       },
-                                       [](const CallerSized&) {
-                                           return TensorPtr{};
-                                       }},
-                            m_state);
-    if (!dense) {
-        // Investigated using the inner model's own device context here (the same
-        // remote/host-tensor mechanism as the weights bank, via ov::npuw::util::allocMem())
-        // instead of a plain host allocation. Measured as a ~2x decode-throughput
-        // regression end-to-end: unlike weights (written once, read many times), this
-        // buffer is rewritten on every refresh, and repeated host-side writes into
-        // NPU-host-accessible memory were far slower than into plain process memory.
-        // Kept as a plain CPU allocation.
-        dense = TensorPtr(ov::make_tensor(type, shape));
-    }
-    m_state = PrivateCopy{dense};
-    return dense;
-}
-
-// Brings the outer present_key/present_value tensors in line with the inner static
-// buffers after infer(), as PresentTensor::refresh_plan() says.
 void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
-    for (auto& kv : m_present_outputs) {
-        // Pre-C++20: structured bindings can't be captured by lambdas, so use named locals.
-        const auto& name = kv.first;
-        auto& output = kv.second;
+    for (auto& [name, output] : m_present_outputs) {
+        if (std::holds_alternative<PresentOutput::BoundDirectly>(output.storage)) {
+            continue;
+        }
         const auto axis = output.axis;
+        const auto capacity = output.static_shape[axis];
+        std::optional<size_t> past_length;
+        if (output.past && output.past->tensor) {
+            past_length = output.past->tensor->get_shape().at(axis);
+        }
+        const auto total_length = read_total_sequence_length_locked();
+        auto* caller = std::get_if<PresentOutput::CopyToCaller>(&output.storage);
+        auto length = capacity;
+        if (caller && !past_length) {
+            // The total alone may belong to a different (sliding or full) layer group.
+            length = std::min(capacity, caller->tensor->get_shape().at(axis));
+        } else if (past_length || total_length) {
+            length = std::min(capacity, std::max(past_length.value_or(0), total_length.value_or(0)));
+        }
 
-        const auto lengths = [&]() {
-            gqa::KnownLengths known;
-            // total_sequence_length is read independently of the past length -- the
-            // caller may legitimately never have touched the past_key/value input at all
-            // (e.g. it queries every output tensor up front, before any set_tensor()).
-            if (output.past != nullptr) {
-                if (const auto past_tensor = output.past->tensor.visible()) {
-                    known.past = past_tensor->get_shape().at(axis);
+        if (!caller && length == capacity) {
+            // Expose the full inner tensor directly instead of keeping a dense copy.
+            output.storage = std::monostate{};
+            continue;
+        }
+
+        const auto inner = m_inner_request->get_tensor(output.inner_port);
+        auto shape = inner->get_shape();
+        shape.at(axis) = length;
+        if (caller) {
+            // Copy the valid prefix into the caller's tensor, resizing it if needed.
+            const auto bound_shape = caller->tensor->get_shape();
+            if (bound_shape != shape) {
+                try {
+                    caller->tensor->set_shape(shape);
+                } catch (const std::exception& ex) {
+                    OPENVINO_THROW("GQA present output '",
+                                   name,
+                                   "' was bound with shape ",
+                                   bound_shape,
+                                   " and can't take the result shape ",
+                                   shape,
+                                   ": ",
+                                   ex.what());
                 }
             }
-            known.total = read_total_sequence_length_locked();
-            return known;
-        };
-        const auto inner_tensor_of_length = [&](size_t length) {
-            auto inner_tensor = m_inner_request->get_tensor(output.inner_port);
-            auto shape = inner_tensor->get_shape();
-            shape.at(axis) = length;
-            return std::make_pair(std::move(inner_tensor), std::move(shape));
-        };
-
-        const auto plan = output.tensor.refresh_plan(output.static_shape.at(axis), axis, lengths);
-        std::visit(overloaded{[](const gqa::LeaveAsIs&) {},
-                              [&](const gqa::ExposeInnerBuffer&) {
-                                  output.tensor.expose_inner_buffer(m_inner_request->get_tensor(output.inner_port));
-                              },
-                              [&](const gqa::CopyToPrivate& copy) {
-                                  const auto inner = inner_tensor_of_length(copy.length);
-                                  const auto dense =
-                                      output.tensor.keep_private_copy(inner.first->get_element_type(), inner.second);
-                                  copy_valid_kv_cache_prefix(inner.first, dense, axis, copy.length);
-                              },
-                              [&](const gqa::CopyToCaller& copy) {
-                                  const auto inner = inner_tensor_of_length(copy.length);
-                                  const auto bound_shape = copy.tensor->get_shape();
-                                  if (bound_shape != inner.second) {
-                                      // A tensor over the caller's own memory can shrink but not grow.
-                                      try {
-                                          copy.tensor->set_shape(inner.second);
-                                      } catch (const std::exception& ex) {
-                                          OPENVINO_THROW("GQA present output '",
-                                                         name,
-                                                         "' was bound with shape ",
-                                                         bound_shape,
-                                                         " and can't take the result shape ",
-                                                         inner.second,
-                                                         ": ",
-                                                         ex.what());
-                                      }
-                                  }
-                                  copy_valid_kv_cache_prefix(inner.first, copy.tensor, axis, copy.length);
-                              }},
-                   plan);
+            copy_valid_kv_cache_prefix(inner, caller->tensor, axis, length);
+        } else if (auto* dense = std::get_if<PresentOutput::DenseResult>(&output.storage)) {
+            // Reuse the tensor already exposed to the caller.
+            if (dense->tensor->get_shape() != shape) {
+                dense->tensor->set_shape(shape);
+            }
+            copy_valid_kv_cache_prefix(inner, dense->tensor, axis, length);
+        } else {
+            // Allocate a dense host tensor for the prefix; avoid device-accessible writes.
+            auto result = ov::SoPtr<ov::ITensor>(ov::make_tensor(inner->get_element_type(), shape));
+            copy_valid_kv_cache_prefix(inner, result, axis, length);
+            output.storage = PresentOutput::DenseResult{std::move(result)};
+        }
     }
 }
 
@@ -1485,23 +1250,27 @@ ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_tensor(const ov::Output<co
     if (const auto input_it = m_dynamic_inputs.find(name); input_it != m_dynamic_inputs.end()) {
         // The inner tensor is the static-capacity buffer, not what the caller set; hand
         // back the caller-facing tensor instead.
-        const auto tensor =
-            input_it->second.tensor.visible_or_placeholder(port.get_element_type(), port.get_partial_shape());
+        auto& tensor = input_it->second.tensor;
+        if (!tensor) {
+            ov::Shape shape;
+            for (const auto& dim : port.get_partial_shape()) {
+                shape.push_back(dim.is_static() ? dim.get_length() : 0u);
+            }
+            tensor = ov::SoPtr<ov::ITensor>(ov::make_tensor(port.get_element_type(), shape));
+        }
         GQA_TRACE("    -> returning the caller-facing input tensor, shape=" << tensor->get_shape());
         return tensor;
     }
 
     if (const auto output_it = m_present_outputs.find(name); output_it != m_present_outputs.end()) {
-        auto& output = output_it->second;
-        auto tensor = output.tensor.visible();
-        if (!tensor) {
-            // infer() hasn't run yet; ORT/OVEP may query output tensors before the first
-            // infer(). The caller gets the inner request's own tensor.
-            tensor = m_inner_request->get_tensor(output.inner_port);
-            output.tensor.expose_inner_buffer(tensor);
+        const auto& output = output_it->second;
+        if (const auto* caller = std::get_if<PresentOutput::CopyToCaller>(&output.storage)) {
+            return caller->tensor;
         }
-        GQA_TRACE("    -> returning present output tensor, shape=" << tensor->get_shape());
-        return tensor;
+        if (const auto* dense = std::get_if<PresentOutput::DenseResult>(&output.storage)) {
+            return dense->tensor;
+        }
+        return m_inner_request->get_tensor(output.inner_port);
     }
 
     auto tensor = m_inner_request->get_tensor(map_port_locked(port));
@@ -1520,25 +1289,20 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     if (const auto output_it = m_present_outputs.find(name); output_it != m_present_outputs.end()) {
         // The caller binds its own present buffer.
         auto& output = output_it->second;
-        const auto static_type = output.inner_port.get_element_type();
-        const auto plan = output.tensor.bind_caller_tensor(tensor, name, static_type, output.static_shape, output.axis);
-        std::visit(
-            overloaded{[&](const gqa::InnerTakesCallerTensor& take) {
-                           GQA_TRACE("    -> full-capacity present output, bound to the inner request directly");
-                           m_inner_request->set_tensor(output.inner_port, take.tensor);
-                       },
-                       [](const gqa::InnerKeepsOwnBuffer&) {
-                           GQA_TRACE("    -> present output shorter than capacity, will be filled after infer()");
-                       },
-                       [&](const gqa::InnerNeedsOwnBuffer&) {
-                           GQA_TRACE("    -> present output shorter than capacity, will be filled after infer()");
-                           // The inner request has no way to go back to a buffer of
-                           // its own: give it one.
-                           m_inner_request->set_tensor(
-                               output.inner_port,
-                               gqa::TensorPtr(ov::make_tensor(static_type, output.static_shape)));
-                       }},
-            plan);
+        if (fits_static_port(*tensor, name, output.inner_port, output.static_shape, output.axis, "present output")) {
+            m_inner_request->set_tensor(output.inner_port, tensor);
+            output.storage = PresentOutput::BoundDirectly{};
+            GQA_TRACE("    -> full-capacity present output, bound to the inner request directly");
+        } else {
+            if (std::holds_alternative<PresentOutput::BoundDirectly>(output.storage)) {
+                // Stop writing to the previously bound caller tensor.
+                m_inner_request->set_tensor(
+                    output.inner_port,
+                    ov::SoPtr<ov::ITensor>(ov::make_tensor(output.inner_port.get_element_type(), output.static_shape)));
+            }
+            output.storage = PresentOutput::CopyToCaller{tensor};
+            GQA_TRACE("    -> present output shorter than capacity, will be filled after infer()");
+        }
         return;
     }
 
@@ -1550,57 +1314,34 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     }
 
     auto& input = input_it->second;
-    auto from_caller = gqa::InputTensor::from_caller(tensor);
-    // Throws, and leaves the input as it was, if the tensor does not fit.
-    const auto plan = from_caller.sync_plan(name, input.inner_port.get_element_type(), input.static_shape, input.axis);
-    input.tensor = std::move(from_caller);
-    // A tensor of exactly the static shape is bound right away. A shorter one is only
-    // remembered: the caller may keep writing into it until infer(), so its content is
-    // taken by sync_dynamic_kv_cache_tensors_locked() and not here.
-    std::visit(
-        overloaded{[&](const gqa::BindDirectly& bind) {
-                       m_inner_request->set_tensor(input.inner_port, bind.tensor);
-                       input.padding = {};
-                       GQA_TRACE("    -> exactly the static shape, bound to the inner request directly (no copy)");
-                   },
-                   [](const gqa::CopyIntoPadding&) {
-                       GQA_TRACE("    -> shorter than the static capacity, will be padded and copied at infer() "
-                                 "time");
-                   }},
-        plan);
+    if (fits_static_port(*tensor, name, input.inner_port, input.static_shape, input.axis, "input")) {
+        m_inner_request->set_tensor(input.inner_port, tensor);
+        input.padded_tensor = {};
+        GQA_TRACE("    -> exactly the static shape, bound to the inner request directly (no copy)");
+    }
+    input.tensor = tensor;
 }
 
-// Gives every dynamic-axis input its static backing on the inner request right before
-// infer(), as InputTensor::sync_plan() says. The plan is made again here because the
-// tensor can change after set_tensor(): a placeholder from get_tensor() is resized by the
-// caller, and a caller's own tensor may be reshaped too.
+// Read the live shape and data: the caller may resize or write the tensor after binding.
 void ov::npuw::GQAInferRequest::sync_dynamic_kv_cache_tensors_locked() const {
-    for (auto& kv : m_dynamic_inputs) {
-        // Pre-C++20: structured bindings can't be captured by lambdas, so use named locals.
-        const auto& name = kv.first;
-        auto& input = kv.second;
-        const auto static_type = input.inner_port.get_element_type();
-        const auto plan = input.tensor.sync_plan(name, static_type, input.static_shape, input.axis);
-        std::visit(
-            overloaded{[&](const gqa::BindDirectly& bind) {
-                           m_inner_request->set_tensor(input.inner_port, bind.tensor);
-                           input.padding = {};
-                       },
-                       [&](const gqa::CopyIntoPadding& copy) {
-                           if (!input.padding) {
-                               // Zeroed once, so an unwritten tail can't leak garbage
-                               // through masked attention. A plain CPU allocation.
-                               input.padding = gqa::TensorPtr(ov::make_tensor(static_type, input.static_shape));
-                               if (input.padding->get_byte_size() != 0) {
-                                   std::memset(input.padding->data(), 0, input.padding->get_byte_size());
-                               }
-                           }
-                           m_inner_request->set_tensor(input.inner_port, input.padding);
-                           if (copy.source) {
-                               ov::npuw::GQAInferRequest::copy_kv_cache_prefix(copy.source, input.padding, input.axis);
-                           }
-                       }},
-            plan);
+    for (auto& [name, input] : m_dynamic_inputs) {
+        if (input.tensor &&
+            fits_static_port(*input.tensor, name, input.inner_port, input.static_shape, input.axis, "input")) {
+            m_inner_request->set_tensor(input.inner_port, input.tensor);
+            input.padded_tensor = {};
+            continue;
+        }
+        if (!input.padded_tensor) {
+            input.padded_tensor =
+                ov::SoPtr<ov::ITensor>(ov::make_tensor(input.inner_port.get_element_type(), input.static_shape));
+            if (input.padded_tensor->get_byte_size() != 0) {
+                std::memset(input.padded_tensor->data(), 0, input.padded_tensor->get_byte_size());
+            }
+        }
+        m_inner_request->set_tensor(input.inner_port, input.padded_tensor);
+        if (input.tensor && input.tensor->get_size() != 0) {
+            copy_kv_cache_prefix(input.tensor, input.padded_tensor, input.axis);
+        }
     }
 }
 
