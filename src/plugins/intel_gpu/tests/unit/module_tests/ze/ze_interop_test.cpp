@@ -16,19 +16,6 @@
 using namespace cldnn;
 using namespace ze_tests;
 
-namespace {
-
-struct cl_event_guard {
-    cl_event event = nullptr;
-    ~cl_event_guard() {
-        if (event != nullptr) {
-            clReleaseEvent(event);
-        }
-    }
-};
-
-}  // namespace
-
 class ze_ocl_interop_tests : public testing::Test {
 protected:
     void SetUp() override {
