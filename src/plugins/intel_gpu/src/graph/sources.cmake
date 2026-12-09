@@ -14,6 +14,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/broadcast.cpp
     ${CMAKE_CURRENT_LIST_DIR}/bucketize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_utils/device_queries.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_utils/device_queries.hpp
     ${CMAKE_CURRENT_LIST_DIR}/common_utils/dispatch_utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_utils/dispatch_utils.hpp
     ${CMAKE_CURRENT_LIST_DIR}/common_utils/jit_term.hpp
@@ -36,6 +38,10 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/cum_sum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_gpu_primitive.cpp
     ${CMAKE_CURRENT_LIST_DIR}/data.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_gpu.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/debug_buffer_inspect_gpu.hpp
     ${CMAKE_CURRENT_LIST_DIR}/debug_helper.cpp
     ${CMAKE_CURRENT_LIST_DIR}/debug_helper.hpp
     ${CMAKE_CURRENT_LIST_DIR}/deconvolution.cpp
@@ -56,6 +62,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/fake_convert.cpp
     ${CMAKE_CURRENT_LIST_DIR}/fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_elements.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul.cpp
@@ -136,6 +143,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/fake_convert_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/fully_connected_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gated_delta_net_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/gated_residual_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_elements_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gather_matmul_inst.h
@@ -308,6 +316,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/fake_convert_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/fully_connected_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gated_delta_net_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/gated_residual_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_matmul_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/gather_nd_impls.cpp
@@ -347,6 +356,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/registry/registry.hpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/reorder_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/reshape_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/resample_impls.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/registry/rms_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/rope_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/scatter_elements_update_impls.cpp
     ${CMAKE_CURRENT_LIST_DIR}/registry/scatter_nd_update_impls.cpp

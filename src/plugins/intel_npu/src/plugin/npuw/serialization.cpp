@@ -16,6 +16,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/reference/convert.hpp"
+#include "openvino/runtime/remote_tensor.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/file_util.hpp"
 #include "openvino/util/mmap_object.hpp"
@@ -72,6 +73,36 @@ ov::npuw::s11n::BF16Cache ov::npuw::s11n::get_bf16_consts(const std::shared_ptr<
         }
     }
     return bf16_cache;
+}
+
+std::unordered_map<const void*, std::size_t> ov::npuw::s11n::collect_const_offsets(
+    const std::shared_ptr<ov::Model>& model) {
+    std::unordered_map<const void*, std::size_t> const_to_offset;
+    std::unordered_set<const void*> ambiguous_ptrs;
+    for (auto&& node_ptr : model->get_ordered_ops()) {
+        if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(node_ptr)) {
+            const auto& rt_info = c->get_rt_info();
+            const auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
+            if (weightless_cache_attr == rt_info.end()) {
+                continue;
+            }
+            const std::size_t offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
+            const auto data_ptr = c->get_data_ptr();
+            const auto inserted = const_to_offset.try_emplace(data_ptr, offset);
+            if (!inserted.second && inserted.first->second != offset) {
+                ambiguous_ptrs.insert(data_ptr);
+            }
+        }
+    }
+    // A data pointer that maps to several offsets (e.g. per-node offsets assigned by a frontend) cannot be
+    // exported weightless; serialize_weightless writes such a tensor in full.
+    for (const auto* data_ptr : ambiguous_ptrs) {
+        const_to_offset.erase(data_ptr);
+    }
+    if (!ambiguous_ptrs.empty()) {
+        LOG_WARN(ambiguous_ptrs.size() << " constants have ambiguous weightless offsets and are exported in full.");
+    }
+    return const_to_offset;
 }
 
 void ov::npuw::orc::serialize(Stream& stream, std::streampos& var) {
@@ -155,7 +186,11 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::compiled::HostFlashAtten
         info._tile_input_indices.k & info._tile_input_indices.v & info._tile_input_indices.mask &
         info._tile_input_indices.acc & info._tile_input_indices.max & info._tile_input_indices.d &
         info._tile_output_indices.acc & info._tile_output_indices.max & info._tile_output_indices.d &
-        var._past_tile_size & var._final_tile_size & var._can_use_tensor_view;
+        var._past_tile_size & var._final_tile_size & var._can_use_tensor_view &
+        info._sdpa_indices.past_key_scale_blocks & info._sdpa_indices.past_key_zp_blocks &
+        info._sdpa_indices.past_value_scale_blocks & info._sdpa_indices.past_value_zp_blocks &
+        info._tile_input_indices.k_scale & info._tile_input_indices.k_zp & info._tile_input_indices.v_scale &
+        info._tile_input_indices.v_zp;
     if (stream.input()) {
         // Port indices are model-specific but must fit in a sane range; SIZE_MAX indicates a corrupted blob.
         constexpr std::size_t kMaxPortIndex = static_cast<std::size_t>(std::numeric_limits<uint16_t>::max());
@@ -165,6 +200,15 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::compiled::HostFlashAtten
                 info._tile_input_indices.acc <= kMaxPortIndex && info._tile_input_indices.max <= kMaxPortIndex &&
                 info._tile_input_indices.d <= kMaxPortIndex,
             "HFA tile input index out of range in deserialized blob");
+        // The dequantization inputs are absent (kNoInput) unless the KV cache is int8-compressed.
+        constexpr auto kNoInput = ov::npuw::compiled::HostFlashAttentionInfo::kNoInput;
+        for (const auto idx : {info._tile_input_indices.k_scale,
+                               info._tile_input_indices.k_zp,
+                               info._tile_input_indices.v_scale,
+                               info._tile_input_indices.v_zp}) {
+            OPENVINO_ASSERT(idx == kNoInput || idx <= kMaxPortIndex,
+                            "HFA dequantization input index out of range in deserialized blob");
+        }
         OPENVINO_ASSERT(info._tile_output_indices.acc <= kMaxPortIndex &&
                             info._tile_output_indices.max <= kMaxPortIndex &&
                             info._tile_output_indices.d <= kMaxPortIndex,
@@ -408,7 +452,7 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
                     // Read original bf16 weight
                     auto bf16_tensor = ov::Tensor(ov::element::bf16, shape);
                     NPUW_ASSERT(bf16_tensor.get_byte_size() == byte_size);
-                    std::memcpy(bf16_tensor.data(), ctx.weights->get_ptr(offset), byte_size);
+                    std::memcpy(bf16_tensor.data(), ctx.weights->data() + offset, byte_size);
 
                     NPUW_ASSERT(bf16_tensor.get_size() == t.get_size());
 
@@ -418,7 +462,7 @@ void ov::npuw::orc::serialize_weightless(Stream& stream,
                     auto dst_data = t.data<dst_type>();
                     ov::reference::convert_from_bf16_to_f16_with_clamp(src_data, dst_data, t.get_size());
                 } else {
-                    std::memcpy(t.data(), ctx.weights->get_ptr(offset), byte_size);
+                    std::memcpy(t.data(), ctx.weights->data() + offset, byte_size);
                 }
             } else {
                 auto it = ctx.consts_cache.find({offset, byte_size});
