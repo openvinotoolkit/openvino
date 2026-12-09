@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 554,
+  "total": 555,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5995,6 +5995,17 @@
       "category": "Network",
       "signature_hash": "3e1b5f493929bf46",
       "pr_number": "40882"
+    },
+    {
+      "investigation_id": "2026-12-09-21-08-49-633-48396551002",
+      "run_id": "48396551002",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48396551002",
+      "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+      "timestamp": "2026-12-09T21:08:49Z",
+      "title": "CPU functional tests artifact upload fails with ECONNREFUSED on self-hosted ARM64 runner",
+      "category": "Network",
+      "signature_hash": "b6957c2b9e09de1c",
+      "pr_number": "40630"
     }
   ]
 }

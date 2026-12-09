@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-21-08-49-633-48396551002",
+  "timestamp": "2026-12-09T21:08:49Z",
+  "run_id": "48396551002",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48396551002",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "40630",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40630",
+  "author": "akashchi",
+  "category": "Network",
+  "title": "CPU functional tests artifact upload fails with ECONNREFUSED on self-hosted ARM64 runner",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Upload Test Results step failed with Failed to CreateArtifact ECONNREFUSED after the parallel test run reported success (60712 passed)"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the CPU functional tests job failed (downstream aggregation, no independent fault)"
+    }
+  ],
+  "key_errors": [
+    "2026-12-09T21:00:54.0362371Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints",
+    "2026-12-09T21:00:53.7058730Z INFO:test_parallel_runner:Run is successful",
+    "2026-12-09T21:00:53.6653860Z INFO:test_parallel_runner:passed test counter is: 60712",
+    "2026-12-09T21:01:18.3886514Z ##[error]Process completed with exit code 1. (ci/gha_overall_status job)"
+  ],
+  "root_cause": "The OpenVINO CPU functional test run on the self-hosted aks-linux-16-cores-arm runner completed successfully (test_parallel_runner reported Run is successful with 60712 passed, 12061 skipped, 16 disabled). The job then failed in the Upload Test Results step (ababushk/upload-artifact), which calls the GitHub artifact service (CreateArtifact). That request was refused at the TCP level (ECONNREFUSED) from the runner, which points to a transient runner-to-GitHub connectivity or artifact-service availability problem rather than a code or test defect. The same run's second attempt on the same head SHA (b4cabb7) concluded success, which confirms the failure is transient. The ERROR:conformance_utilities 'does not contain applicable directories to pattern: bin' line is a benign warning from the conformance helper and is not causal. The overall-status job failed only because it aggregates the failed upload step.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change required: the test run passed and attempt 2 of run 48396551002 concluded success.",
+    "If this recurs, check GitHub Actions artifact service status and network egress from the aks-linux-16-cores-arm runner pool to the Actions results endpoints.",
+    "Consider a retry around the Upload Test Results artifact step, since ECONNREFUSED is a transient connection error, so a service blip does not fail the whole job."
+  ],
+  "prevention_strategies": "Keep test pass/fail independent of artifact upload: retry transient artifact-service connection errors and track ECONNREFUSED on self-hosted ARM64 runners as an infrastructure signal.",
+  "historical_context": "Pattern b6957c2b9e09de1c had one earlier occurrence (run 36576906053, PR 38466, 2026-09-29) with the same signature. Related signatures in the same failure class are 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED, count 3) and 1808e665f1f70825 (ListArtifacts ECONNREFUSED, count 7). The generic text Unable to make request is already in .github/scripts/workflow_rerun/errors_to_look_for.json (ticket 135715), so no new rerun pattern is proposed."
+}
