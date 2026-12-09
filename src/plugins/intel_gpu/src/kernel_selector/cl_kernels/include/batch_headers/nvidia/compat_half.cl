@@ -220,6 +220,10 @@ static inline half16 __attribute__((overloadable)) fma(half16 a, half16 b, half1
 // Integer conversions
 // --------------------------------------------------------------------------------------------------------------------
 
+// Scalar half to integer conversions go through float. The _sat forms serve the jitters' TO_<name>_TYPE_SAT, which
+// covers char to long (no ulong); reorder_data.cl applies it to its CALC_TYPE, half for an f16 input, when it converts
+// to an integer type without truncation. They return what the runtime's float conversions return, as an f32 input
+// gets: with driver 590.48.01 that includes LONG_MIN rather than 0 from convert_long_sat of a NaN.
 static inline char   __attribute__((overloadable)) convert_char    (half x){return (char  )(float)(x);}
 static inline uchar  __attribute__((overloadable)) convert_uchar   (half x){return (uchar )(float)(x);}
 static inline short  __attribute__((overloadable)) convert_short   (half x){return (short )(float)(x);}
@@ -232,6 +236,9 @@ static inline char   __attribute__((overloadable)) convert_char_sat  (half x){re
 static inline uchar  __attribute__((overloadable)) convert_uchar_sat (half x){return convert_uchar_sat ((float)x);}
 static inline short  __attribute__((overloadable)) convert_short_sat (half x){return convert_short_sat ((float)x);}
 static inline ushort __attribute__((overloadable)) convert_ushort_sat(half x){return convert_ushort_sat((float)x);}
+static inline int    __attribute__((overloadable)) convert_int_sat   (half x){return convert_int_sat   ((float)x);}
+static inline uint   __attribute__((overloadable)) convert_uint_sat  (half x){return convert_uint_sat  ((float)x);}
+static inline long   __attribute__((overloadable)) convert_long_sat  (half x){return convert_long_sat  ((float)x);}
 
 // Half vectors reach the integer types through float, widened by convert_float<w> (see the half <-> float section).
 #define OV_NV_CONV_INT_VEC(fn, type, w) \
