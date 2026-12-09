@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <future>
 #include <memory>
 #include <stdexcept>
@@ -105,22 +106,33 @@ TEST_P(CPUStreamsExecutorErrorTest, IndependentCallersRecoverAfterErrors) {
     std::atomic<int> reported{0};
     std::atomic<int> recovered{0};
     std::vector<std::thread> callers;
+    std::vector<std::exception_ptr> unexpected_errors(3);
     {
         ScopedThreadJoiner join_callers(callers);
         for (int index = 0; index < 3; ++index) {
-            callers.emplace_back([&] {
+            callers.emplace_back([&, index] {
                 try {
+                    try {
+                        executor->execute([&] {
+                            ++failed;
+                            throw std::runtime_error("caller error");
+                        });
+                    } catch (const std::runtime_error&) {
+                        ++reported;
+                    }
                     executor->execute([&] {
-                        ++failed;
-                        throw std::runtime_error("caller error");
+                        ++recovered;
                     });
-                } catch (const std::runtime_error&) {
-                    ++reported;
+                } catch (...) {
+                    unexpected_errors[index] = std::current_exception();
                 }
-                executor->execute([&] {
-                    ++recovered;
-                });
             });
+        }
+    }
+    for (size_t index = 0; index < unexpected_errors.size(); ++index) {
+        if (unexpected_errors[index]) {
+            EXPECT_NO_THROW(std::rethrow_exception(unexpected_errors[index]))
+                << "Unexpected exception in caller " << index;
         }
     }
     EXPECT_EQ(failed.load(), 3);
