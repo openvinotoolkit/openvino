@@ -32,8 +32,7 @@ namespace intel_npu {
 ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
                        const ov::element::Type element_type,
                        const ov::Shape& shape,
-                       const bool is_input,
-                       const bool allocate_memory)
+                       const bool is_input)
     : _init_structs(init_structs),
       _logger("ZeroTensor", Logger::global().level()),
       _element_type{element_type},
@@ -44,21 +43,18 @@ ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_struct
     OPENVINO_ASSERT(_element_type.is_static());
     const auto byte_size = ov::util::get_memory_size_safe(element_type, shape);
     OPENVINO_ASSERT(byte_size, "Cannot allocate memory for type: ", element_type, " and shape: ", shape);
-    _logger.debug("ZeroTensor allocate - shape=%s bytes=%zu is_input=%d allocate_memory=%d",
+    _logger.debug("ZeroTensor allocate - shape=%s bytes=%zu is_input=%d",
                   shape.to_string().c_str(),
                   byte_size.value(),
-                  is_input,
-                  allocate_memory);
+                  is_input);
 
     _bytes_capacity = get_byte_size();
 
-    if (allocate_memory) {
-        _mem_ref = zero_mem::allocate_memory(_init_structs, byte_size.value(), utils::STANDARD_PAGE_SIZE, _is_input);
-        auto data = _mem_ref->data();
-        OPENVINO_ASSERT(byte_size.value() == 0 || data != nullptr, "Failed to allocate zero memory");
-        _ptr = data;
-        _can_be_reused = true;
-    }
+    _mem_ref = zero_mem::allocate_memory(_init_structs, byte_size.value(), utils::STANDARD_PAGE_SIZE, _is_input);
+    auto data = _mem_ref->data();
+    OPENVINO_ASSERT(byte_size.value() == 0 || data != nullptr, "Failed to allocate zero memory");
+    _ptr = data;
+    _can_be_reused = true;
 }
 
 ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,
