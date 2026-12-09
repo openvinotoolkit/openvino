@@ -174,11 +174,12 @@ TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensorScalar) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
     auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, Shape{}, true);
+    auto data = zero_tensor->data();
     auto strides = zero_tensor->get_strides();
 
     ov::Tensor view_tensor;
 
-    view_tensor = ov::Tensor(element_type, ov::Shape{}, zero_tensor->data(), strides);
+    view_tensor = ov::Tensor(element_type, ov::Shape{}, data, strides);
     EXPECT_EQ(view_tensor.is_continuous(), true);
 }
 
@@ -627,8 +628,7 @@ TEST_P(ZeroTensorTestsCheckDataType, IsContinuousDoesNotCrashForDenseTensors) {
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
     for (const auto& shape : {Shape{2, 16}, Shape{1, 2, 2, 2}, Shape{3, 5}}) {
-        auto host_tensor =
-            std::make_shared<::intel_npu::ZeroHostTensor>(zero_context, init_struct, element_type, shape);
+        auto host_tensor = std::make_shared<::intel_npu::ZeroHostTensor>(zero_context, init_struct, element_type, shape);
         EXPECT_TRUE(host_tensor->is_continuous()) << shape;
 
         auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, true);
