@@ -610,6 +610,7 @@ TEST_P(ZeroTensorTestsCheckDataType, WrapNonContiguousUserTensorPreservesByteStr
                                                       init_struct,
                                                       element_type,
                                                       Shape{2 * rows, row_elements});
+
     const Shape shape{rows, row_elements};
     const Strides strides{padded_row_bytes, inner_stride};
     auto strided_tensor = make_tensor(element_type, shape, host_tensor->data(), strides);

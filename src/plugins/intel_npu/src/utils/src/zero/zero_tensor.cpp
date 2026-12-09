@@ -85,7 +85,8 @@ std::shared_ptr<ZeroTensor> ZeroTensor::create_lazy(const std::shared_ptr<ZeroIn
                                                     const ov::element::Type element_type,
                                                     const ov::Shape& shape,
                                                     const bool is_input) {
-    return std::shared_ptr<ZeroTensor>(new ZeroTensor(init_structs, element_type, shape, is_input, LazyAllocationTag{}));
+    return std::shared_ptr<ZeroTensor>(
+        new ZeroTensor(init_structs, element_type, shape, is_input, LazyAllocationTag{}));
 }
 
 ZeroTensor::ZeroTensor(const std::shared_ptr<ZeroInitStructsHolder>& init_structs,

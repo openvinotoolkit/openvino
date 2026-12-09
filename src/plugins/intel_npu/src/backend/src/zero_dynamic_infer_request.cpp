@@ -193,8 +193,7 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
     // declared at the (possibly huge) compiler max shape purely to satisfy VM shape-prediction/execution
     // correctness, but prepare_outputs() always resizes it to the real predicted shape (via set_shape()) before the
     // buffer is ever read or written, so allocating the max shape up front would be wasted (and can OOM).
-    const bool deferAllocation =
-        !isInput && userTensor == nullptr && !descriptor.relatedDescriptorIndex.has_value();
+    const bool deferAllocation = !isInput && userTensor == nullptr && !descriptor.relatedDescriptorIndex.has_value();
 
     auto tensor = deferAllocation
                       ? ZeroTensor::create_lazy(_initStructs, descriptor.precision, allocatedTensorShape, isInput)
