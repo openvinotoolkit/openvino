@@ -14,18 +14,16 @@ if importlib.util.find_spec('absl') is not None:
 
     log.root.removeHandler(absl.logging._absl_handler)
 
-handler_num = 0
-
 
 class LvlFormatter(log.Formatter):
     format_dict = {
-        log.DEBUG: "[ %(asctime)s ] [ %(levelname)s ] [ %(module)s:%(lineno)d ]  %(msg)s",
-        log.INFO: "[ %(levelname)s ]  %(msg)s",
-        log.WARNING: "[ WARNING ]  %(msg)s",
-        log.ERROR: "[ %(levelname)s ]  %(msg)s",
-        log.CRITICAL: "[ %(levelname)s ]  %(msg)s",
-        'framework_error': "[ FRAMEWORK ERROR ]  %(msg)s",
-        'analysis_info': "[ ANALYSIS INFO ]  %(msg)s"
+        log.DEBUG: "[ %(asctime)s ] [ %(levelname)s ] [ %(module)s:%(lineno)d ]  %(message)s",
+        log.INFO: "[ %(levelname)s ]  %(message)s",
+        log.WARNING: "[ WARNING ]  %(message)s",
+        log.ERROR: "[ %(levelname)s ]  %(message)s",
+        log.CRITICAL: "[ %(levelname)s ]  %(message)s",
+        'framework_error': "[ FRAMEWORK ERROR ]  %(message)s",
+        'analysis_info': "[ ANALYSIS INFO ]  %(message)s"
     }
 
     def __init__(self, lvl, fmt=None):
@@ -36,7 +34,7 @@ class LvlFormatter(log.Formatter):
         if self.lvl == 'DEBUG':
             self._style._fmt = self.format_dict[log.DEBUG]
         else:
-            self._style._fmt = self.format_dict[record.levelno]
+            self._style._fmt = self.format_dict.get(record.levelno, self.format_dict[log.INFO])
         if 'is_warning' in record.__dict__.keys():
             self._style._fmt = self.format_dict[log.WARNING]
         if 'framework_error' in record.__dict__.keys():
@@ -66,7 +64,6 @@ def init_logger(lvl: str, verbose: bool, python_api_used: bool):
     if verbose and python_api_used:
         # We need to not override logger in case of verbose=True to allow user set a log level
         return
-    global handler_num
     log_exp = os.environ.get('MO_LOG_PATTERN')
     if not verbose:
         lvl = 'ERROR'
@@ -76,9 +73,8 @@ def init_logger(lvl: str, verbose: bool, python_api_used: bool):
     logger = log.getLogger()
     logger.setLevel(lvl)
     logger.addFilter(TagFilter(regex=log_exp))
-    if handler_num == 0 and len(logger.handlers) == 0:
+    if not logger.handlers:
         logger.addHandler(handler)
-        handler_num += 1
 
 
 def get_logger_state():
