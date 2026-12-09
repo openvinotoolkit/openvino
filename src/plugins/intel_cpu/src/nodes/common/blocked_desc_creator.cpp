@@ -16,7 +16,6 @@
 #include "memory_desc/cpu_memory_desc.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "utils/general_utils.h"
 
 namespace ov::intel_cpu {
 namespace {
@@ -51,11 +50,6 @@ public:
 
             moveElementBack(order, channelsPos);
             moveElementBack(blkDims, channelsPos);
-
-            // u1 jit kernels pack each pixel into whole bytes
-            if (precision == ov::element::u1 && blkDims.back() != Shape::UNDEFINED_DIM) {
-                blkDims.back() = rnd_up(blkDims.back(), 8UL);
-            }
         }
 
         return {precision, srcShape, blkDims, order};

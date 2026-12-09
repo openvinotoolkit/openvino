@@ -168,7 +168,13 @@ size_t CpuBlockedMemoryDesc::getCurrentMemSizeImp() const {
         }
     }
 
-    const auto byte_size = ov::util::get_memory_size_safe(getPrecision(), e_size);
+    const auto prc = getPrecision();
+
+    if (prc == ov::element::u1) {
+        return e_size;
+    }
+
+    const auto byte_size = ov::util::get_memory_size_safe(prc, e_size);
     OPENVINO_ASSERT(byte_size.has_value(),
                     "CpuBlockedMemoryDesc::getCurrentMemSizeImp overflow while converting elements to byte size");
     OPENVINO_ASSERT(*byte_size <= static_cast<size_t>(std::numeric_limits<ptrdiff_t>::max()),
@@ -302,15 +308,8 @@ MemoryDescPtr CpuBlockedMemoryDesc::cloneWithNewDimsImp(const VectorDims& dims) 
 
     VectorDims newBlockedDims(order.size());
 
-    const auto rank = dims.size();
-    for (size_t i = 0; i < rank; ++i) {
-        const auto idx = order[i];
-        // an unblocked dim padded at creation (whole-byte u1 channels) keeps its padding while it is unchanged
-        const bool keepPadding = dims[idx] == shape.getDims()[idx] && blockedDims[i] != Shape::UNDEFINED_DIM &&
-                                 std::none_of(order.begin() + rank, order.end(), [idx](size_t o) {
-                                     return o == idx;
-                                 });
-        newBlockedDims[i] = keepPadding ? blockedDims[i] : dims[idx];
+    for (size_t i = 0; i < dims.size(); ++i) {
+        newBlockedDims[i] = dims[order[i]];
     }
 
     for (size_t i = dims.size(); i < order.size(); ++i) {

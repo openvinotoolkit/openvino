@@ -17,6 +17,8 @@
 #include "cpu_memory.h"
 #include "cpu_tensor.h"
 #include "openvino/runtime/itensor.hpp"
+#include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "common_test_utils/test_assertions.hpp"
 
 using namespace ov::intel_cpu;
@@ -154,4 +156,15 @@ TEST_F(CPUTensorExtTest, canSyncMemoryAndTensor) {
         ASSERT_EQ(memptr->getDescPtr()->getShape().toPartialShape().to_shape(), t->get_shape());
         ASSERT_EQ(byteStrides(memptr->getDescWithType<BlockedMemoryDesc>()->getStrides(), t->get_element_type()), t->get_strides());
     }
+}
+
+TEST_F(CPUTensorExtTest, u1CopyToHostTensorCopiesPackedBytes) {
+    std::shared_ptr<ov::ITensor> src = std::make_shared<ov::intel_cpu::Tensor>(create_memory(ov::element::u1, {2, 8}));
+    std::fill_n(static_cast<uint8_t*>(src->data()), 2, uint8_t{0xA5});
+
+    ov::Tensor dst(ov::element::u1, ov::Shape{2, 8});
+    ASSERT_EQ(src->get_byte_size(), dst.get_byte_size());
+    OV_ASSERT_NO_THROW(src->copy_to(ov::get_tensor_impl(dst)._ptr));
+    EXPECT_EQ(static_cast<const uint8_t*>(dst.data())[0], 0xA5);
+    EXPECT_EQ(static_cast<const uint8_t*>(dst.data())[1], 0xA5);
 }

@@ -1856,14 +1856,6 @@ void FakeQuantize::executeBinarization(const std::unique_ptr<jit_uni_quantize_ke
     }
     s_str[1] = tmp;
 
-    auto dstMemDesc = dstMemory->getDescWithType<BlockedMemoryDesc>();
-    std::vector<size_t> d_str = dstMemDesc->getStrides();
-    tmp = d_str[d_str.size() - 1];
-    for (int i = d_str.size() - 1; i > 1; i--) {
-        d_str[i] = d_str[i - 1];
-    }
-    d_str[1] = tmp;
-
     const int N = src_dims[0];
     const int C = src_dims[1];
     const int H = src_dims[2];
@@ -1879,7 +1871,7 @@ void FakeQuantize::executeBinarization(const std::unique_ptr<jit_uni_quantize_ke
         auto arg = jit_quantize_call_args();
 
         arg.from = &src[(n * s_str[0] + h * s_str[2] + w * s_str[3]) * sizeof(float)];
-        arg.to = &dst[(n * d_str[0] + h * d_str[2] + w * d_str[3]) / nbits];
+        arg.to = &dst[(n * s_str[0] + h * s_str[2] + w * s_str[3]) / nbits];
         arg.thresholds = &thresholds[0];
         arg.output_mask = &output_mask[0];
         arg.work_amount = static_cast<size_t>(C);

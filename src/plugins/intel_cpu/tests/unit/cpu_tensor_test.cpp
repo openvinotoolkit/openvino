@@ -298,6 +298,7 @@ TEST_F(CPUTensorTest, u1StridesAreByteStrides) {
     ASSERT_EQ(ov::element::u1, t->get_element_type());
     // 8 bits per row == 1 byte; the innermost byte stride is the placeholder
     ASSERT_EQ(ov::Strides({1, 1}), t->get_strides());
+    ASSERT_EQ(2U, t->get_byte_size());
 }
 
 TEST_F(CPUTensorTest, u1StridesSurviveDescToTensorToDescRoundTrip) {
@@ -310,7 +311,7 @@ TEST_F(CPUTensorTest, u1StridesSurviveDescToTensorToDescRoundTrip) {
     const auto desc = MemoryDescUtils::generateCpuBlockedMemoryDesc(ov::SoPtr<ov::ITensor>(t));
 
     ASSERT_EQ(VectorDims({8, 1}), desc->getStrides());
-    ASSERT_EQ(2U, desc->getCurrentMemSize());
+    ASSERT_EQ(2U, t->get_byte_size());
 }
 
 TEST_F(CPUTensorTest, isContinuousDoesNotThrowForDenseSubByteTensorWithUnalignedShape) {

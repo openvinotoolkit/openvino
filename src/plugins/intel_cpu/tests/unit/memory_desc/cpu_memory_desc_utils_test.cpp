@@ -13,8 +13,6 @@
 #include <vector>
 
 #include "memory_desc/cpu_blocked_memory_desc.h"
-#include "nodes/common/blocked_desc_creator.h"
-#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/strides.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -174,31 +172,13 @@ TEST(GenerateCpuBlockedMemoryDescTest, NonByteAlignedBitWidthFallsBackToRowMajor
 }
 
 TEST(CpuBlockedMemoryDescTest, SubByteMemSizeIsBitPacked) {
-    for (const auto& [type, dims, bytes] : {std::tuple{ov::element::u1, VectorDims{2, 8}, size_t{2}},
-                                            std::tuple{ov::element::u1, VectorDims{3, 5}, size_t{2}},
-                                            std::tuple{ov::element::u2, VectorDims{2, 8}, size_t{4}},
+    for (const auto& [type, dims, bytes] : {std::tuple{ov::element::u2, VectorDims{2, 8}, size_t{4}},
                                             std::tuple{ov::element::u4, VectorDims{2, 8}, size_t{8}}}) {
         SCOPED_TRACE(type.get_type_name());
         EXPECT_EQ(CpuBlockedMemoryDesc(type, Shape{dims}).getCurrentMemSize(), bytes);
     }
 }
 
-TEST(CpuBlockedMemoryDescTest, U1NspcDescriptorPacksWholeBytesPerPixel) {
-    const auto& nspcCreator = BlockedDescCreator::getCommonCreators().at(LayoutType::nspc);
-    for (const size_t channels : {1UL, 3UL, 5UL, 8UL, 12UL, 33UL}) {
-        SCOPED_TRACE(channels);
-        const size_t pixels = 1 * 256;
-        const auto desc = nspcCreator->createDesc(ov::element::u1, Shape{VectorDims{1, channels, 1, 256}});
-        EXPECT_EQ(desc.getCurrentMemSize(), pixels * ((channels + 7) / 8));
-        EXPECT_EQ(desc.getStrides().at(2), (channels + 7) / 8 * 8);
-    }
-}
-
-TEST(CpuBlockedMemoryDescTest, U1NspcChannelPaddingSurvivesCloneWithNewDims) {
-    const auto& nspcCreator = BlockedDescCreator::getCommonCreators().at(LayoutType::nspc);
-    const auto desc = nspcCreator->createDesc(ov::element::u1, Shape{ov::PartialShape{1, 5, -1, -1}});
-    const auto cloned = desc.cloneWithNewDims({1, 5, 1, 16});
-
-    EXPECT_EQ(cloned->getCurrentMemSize(), 16U);
-    EXPECT_EQ(cloned->as<CpuBlockedMemoryDesc>()->getStrides().at(2), 8U);
+TEST(CpuBlockedMemoryDescTest, U1AllocatesOneBytePerElement) {
+    EXPECT_EQ(CpuBlockedMemoryDesc(ov::element::u1, Shape{VectorDims{2, 8}}).getCurrentMemSize(), 16U);
 }

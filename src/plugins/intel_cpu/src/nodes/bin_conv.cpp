@@ -368,8 +368,6 @@ private:
 
         int repeats = isa == x64::sse41 && oc_step > (oc_blk / 2) ? 2 : 1;
         int nbits = 8;
-        // bytes of input channels in the last (partial) ic block, 4 when the block is full
-        const int tail_bytes = div_up(static_cast<int>(jcp_.ic) - (static_cast<int>(jcp_.nb_ic) - 1) * ic_blk, nbits);
 
         for (int ki = 0; ki < kw; ki++) {
             int jj_start = nstl::max(0, static_cast<int>(div_up(pad_l - ki * dilate_w, stride_w)));
@@ -380,8 +378,6 @@ private:
             int _end = (!jcp_.exclude_pad) ? ur_w : jj_end;
 
             for (int ifm2 = 0; ifm2 < ic_blocks; ifm2++) {
-                // a full dword load would read past the end of the packed input for the last pixel
-                const int load_bytes = last_icb && ifm2 == (ic_blocks - 1) ? tail_bytes : 4;
                 for (int jj = _start; jj < _end; jj++) {
                     int inp_off = ((ki * dilate_w + jj * stride_w - pad_l) * div_up(jcp_.ic, nbits) +
                                    ifm2 * div_up(ic_blk, nbits)) *
@@ -389,13 +385,6 @@ private:
 
                     if (h_padded || jj < jj_start || jj >= jj_end) {
                         uni_vmovups(vmm_src, ptr[reg_table + 8 * vlen]);
-                    } else if (load_bytes < 4) {
-                        auto xmm_src = Xbyak::Xmm(vmm_src.getIdx());
-                        uni_vpxor(xmm_src, xmm_src, xmm_src);
-                        for (int b = 0; b < load_bytes; b++) {
-                            uni_vpinsrb(xmm_src, xmm_src, ptr[aux1_reg_input + inp_off + b], b);
-                        }
-                        uni_vpbroadcastd(vmm_src, xmm_src);
                     } else {
                         uni_vpbroadcastd(vmm_src, ptr[aux1_reg_input + inp_off]);
                     }

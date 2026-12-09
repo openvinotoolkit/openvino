@@ -79,6 +79,10 @@ size_t Tensor::get_size() const {
 }
 
 size_t Tensor::get_byte_size() const {
+    // u1 memory is bit-packed, but the descriptor allocates one byte per element for the u1 kernels
+    if (m_element_type == ov::element::u1) {
+        return ov::util::get_memory_size(m_element_type, get_size());
+    }
     const auto& desc = m_memptr->getDesc();
     return desc.getCurrentMemSize();
 }
