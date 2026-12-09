@@ -4,12 +4,13 @@
 
 #include "openvino/op/ngram_hash_function.hpp"
 
-#include <algorithm>
 #include <limits>
 
+#include "compare.hpp"
 #include "itt.hpp"
 #include "ngram_hash_function_shape_inference.hpp"
 #include "openvino/core/validation_util.hpp"
+#include "openvino/util/math_util.hpp"
 
 namespace ov {
 namespace op {
@@ -38,17 +39,17 @@ bool NGramHashFunction::visit_attributes(ov::AttributeVisitor& visitor) {
 }
 
 size_t NGramHashFunction::get_num_heads() const {
-    size_t heads = 0;
-    constexpr auto max_heads =
-        std::min<uint64_t>(std::numeric_limits<int64_t>::max(), std::numeric_limits<size_t>::max());
+    int64_t heads = 0;
     for (const auto h : m_heads_per_order) {
         NODE_VALIDATION_CHECK(this, h >= 0, "heads_per_order values must be non-negative. Got: ", h);
+        int64_t next_heads = 0;
         NODE_VALIDATION_CHECK(this,
-                              static_cast<uint64_t>(h) <= max_heads - heads,
-                              "sum(heads_per_order) must fit int64 and size_t.");
-        heads += static_cast<size_t>(h);
+                              !ov::util::add_overflow(heads, h, next_heads) &&
+                                  ov::cmp::le(next_heads, std::numeric_limits<size_t>::max()),
+                              "sum(heads_per_order) exceeds the supported limit.");
+        heads = next_heads;
     }
-    return heads;
+    return static_cast<size_t>(heads);
 }
 
 void NGramHashFunction::validate_and_infer_types() {
