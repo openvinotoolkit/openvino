@@ -46,7 +46,7 @@ T floor_mod(const T x, const T y) {
     if (r == 0) {
         return static_cast<T>(std::copysign(decltype(r){0}, d));
     }
-    return static_cast<T>(((r < 0) != (d < 0)) ? r + d : r);
+    return static_cast<T>(std::signbit(r) != std::signbit(d) ? r + d : r);
 }
 }  // namespace func
 
