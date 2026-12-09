@@ -885,7 +885,8 @@ layout from_weights_tensor(const kernel_selector::weights_tensor& l) {
 
 kernel_selector::base_activation_params get_kernel_selector_activation_params(activation_func activation, const activation_additional_params& params) {
     // pow() is expensive in OpenCL even for a constant exponent, while x * x gives the same result for exponent 2
-    // (e.g. the Snake activation of vocoders, sin(a * x)^2)
+    // (e.g. the Snake activation of vocoders, sin(a * x)^2). Only for callers that give the activation macro a plain value;
+    // convert_fused_ops_to_legacy_activations() does not.
     if (activation == activation_func::pow && params.a == 2.0F) {
         return {kernel_selector::activation_function::SQUARE, params.a, params.b};
     }
@@ -1071,7 +1072,10 @@ void convert_fused_ops_to_legacy_activations(const kernel_impl_params& param_inf
     auto func = op_desc->activation_function;
     auto params = op_desc->additional_params;
 
-    activations.push_back(get_kernel_selector_activation_params(func, params));
+    // Not get_kernel_selector_activation_params(): the old kernels call ACTIVATION(expression, ...) with expressions like
+    // `acc + bias` or `my_chunk[output_idx++]`, but SQUARE is `(input*input)`, without parentheses around input, so it would
+    // give the wrong value for the first and read the second twice. pow keeps its own function here.
+    activations.push_back({get_kernel_selector_activation_param(func), params.a, params.b});
 }
 
 bool use_legacy_fused_ops(const kernel_impl_params& param_info) {

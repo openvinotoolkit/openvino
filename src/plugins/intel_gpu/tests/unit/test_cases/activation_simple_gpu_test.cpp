@@ -13,11 +13,13 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/select.hpp>
+#include <intel_gpu/primitives/softmax.hpp>
 #include <limits>
 
 #include "activation_inst.h"
 #include "graph/impls/ocl/primitive_base.hpp"
 #include "impls/ocl/kernel_selector_helper.h"
+#include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/op/swoosh.hpp"
 #include "kernel_selector/kernels/activation/activation_kernel_base.h"
 #include "openvino/core/model.hpp"
@@ -33,6 +35,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "random_generator.hpp"
+#include "softmax_inst.h"
 #include "test_utils.h"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
@@ -3224,3 +3227,141 @@ TEST_P(activation_snake_power_gpu_test, exponent_behind_convert_is_fused) {
 INSTANTIATE_TEST_SUITE_P(smoke, activation_snake_power_gpu_test, ::testing::Values(false, true), [](const ::testing::TestParamInfo<bool>& info) {
     return info.param ? "dynamic" : "static";
 });
+
+namespace {
+
+// The softmax node of a program, searched by type: its id changes when the reorder behind it is removed.
+const program_node* find_softmax_node(program& prog) {
+    for (const auto* node : prog.get_processing_order()) {
+        if (node->is_type<softmax>()) {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+// A single activation fused into a softmax (or convolution, eltwise, ...) is a legacy fused activation. The old kernels call
+// ACTIVATION(expression, params) with expressions such as `acc + bias` or `my_chunk[output_idx++]`, while SQUARE is
+// `(input*input)` without parentheses around input: the first gives the wrong value, the second is read twice. So pow with
+// exponent 2 must stay pow in the legacy conversion.
+TEST(activation_gpu, legacy_fused_pow_with_exponent_two_stays_pow) {
+    auto& engine = get_test_engine();
+    const layout in_layout{ov::PartialShape{2, 37, 1, 1}, data_types::f32, format::bfyx};
+    topology topology(input_layout("input", in_layout),
+                      softmax("softmax", input_info("input"), 1),
+                      activation("pow", input_info("softmax"), activation_func::pow, {2.0f, 0.0f}),
+                      reorder("output", input_info("pow"), format::bfyx, data_types::f32));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    auto prog = program::build_program(engine, topology, config);
+
+    const auto* softmax_node = find_softmax_node(*prog);
+    ASSERT_NE(softmax_node, nullptr);
+    ASSERT_EQ(softmax_node->get_fused_primitives().size(), 1u) << "the activation is expected to be fused into the softmax";
+    const auto impl_params = softmax_node->get_kernel_impl_params();
+    ASSERT_TRUE(use_legacy_fused_ops(*impl_params));
+
+    std::vector<kernel_selector::base_activation_params> activations;
+    convert_fused_ops_to_legacy_activations(*impl_params, activations);
+    ASSERT_EQ(activations.size(), 1u);
+    EXPECT_EQ(activations[0].function, kernel_selector::activation_function::POW);
+    EXPECT_EQ(activations[0].m, 2.0f);
+}
+
+struct activation_legacy_pow_params {
+    data_types type;
+    bool is_dynamic;
+    int64_t batch;
+    int64_t features;
+};
+
+class activation_legacy_fused_pow_gpu_test : public ::testing::TestWithParam<activation_legacy_pow_params> {};
+
+// softmax followed by a Power with exponent 2 runs as one softmax kernel with the legacy fused activation. With SQUARE the
+// data set tail of softmax_gpu_bf (read through `my_chunk[output_idx++]`) gave NaN for these shapes.
+TEST_P(activation_legacy_fused_pow_gpu_test, softmax_then_square_matches_reference) {
+    const auto param = GetParam();
+    auto& engine = get_test_engine();
+    const size_t batch = static_cast<size_t>(param.batch);
+    const size_t features = static_cast<size_t>(param.features);
+
+    std::vector<float> values(batch * features);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = 3.0f * std::sin(0.37f * static_cast<float>(i));
+    }
+    const layout in_layout{ov::PartialShape{param.batch, param.features, 1, 1}, param.type, format::bfyx};
+    auto input = engine.allocate_memory(in_layout);
+    if (param.type == data_types::f16) {
+        const std::vector<ov::float16> half(values.begin(), values.end());
+        set_values(input, half);
+        for (size_t i = 0; i < values.size(); ++i) {
+            values[i] = static_cast<float>(half[i]);  // the reference starts from the f16 inputs
+        }
+    } else {
+        set_values(input, values);
+    }
+
+    const layout topology_layout = param.is_dynamic ? layout{ov::PartialShape::dynamic(4), param.type, format::bfyx} : in_layout;
+    topology topology(input_layout("input", topology_layout),
+                      softmax("softmax", input_info("input"), 1),
+                      activation("pow", input_info("softmax"), activation_func::pow, {2.0f, 0.0f}),
+                      reorder("output", input_info("pow"), format::bfyx, data_types::f32));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    if (param.is_dynamic) {
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    }
+    network network(engine, topology, config);
+
+    const auto* softmax_node = find_softmax_node(*network.get_program());
+    ASSERT_NE(softmax_node, nullptr);
+    ASSERT_EQ(softmax_node->get_fused_primitives().size(), 1u) << "the activation is expected to be fused into the softmax";
+
+    network.set_input_data("input", input);
+    auto output = network.execute().at("output").get_memory();
+    mem_lock<float, mem_lock_type::read> ptr(output, get_test_stream());
+    ASSERT_EQ(ptr.size(), values.size());
+
+    const double relative_tolerance = param.type == data_types::f16 ? 3e-2 : 1e-4;
+    for (size_t b = 0; b < batch; ++b) {
+        const float* row = &values[b * features];
+        double max_value = row[0];
+        for (size_t f = 1; f < features; ++f) {
+            max_value = std::max(max_value, static_cast<double>(row[f]));
+        }
+        double sum = 0.0;
+        for (size_t f = 0; f < features; ++f) {
+            sum += std::exp(row[f] - max_value);
+        }
+        std::vector<double> expected(features);
+        double largest = 0.0;
+        for (size_t f = 0; f < features; ++f) {
+            const double probability = std::exp(row[f] - max_value) / sum;
+            expected[f] = probability * probability;
+            largest = std::max(largest, expected[f]);
+        }
+        // relative to the largest value of the row: the tail of a long row is tiny
+        for (size_t f = 0; f < features; ++f) {
+            const float actual = ptr[b * features + f];
+            ASSERT_FALSE(std::isnan(actual)) << "b = " << b << ", f = " << f;
+            EXPECT_NEAR(actual, expected[f], relative_tolerance * largest + 1e-7) << "b = " << b << ", f = " << f;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         activation_legacy_fused_pow_gpu_test,
+                         ::testing::Values(activation_legacy_pow_params{data_types::f32, false, 1, 7},
+                                           activation_legacy_pow_params{data_types::f32, false, 2, 37},
+                                           activation_legacy_pow_params{data_types::f32, false, 3, 100},
+                                           activation_legacy_pow_params{data_types::f32, false, 2, 1000},
+                                           activation_legacy_pow_params{data_types::f16, false, 1, 33},
+                                           activation_legacy_pow_params{data_types::f16, false, 4, 129},
+                                           activation_legacy_pow_params{data_types::f16, true, 2, 37},
+                                           activation_legacy_pow_params{data_types::f16, true, 3, 100}),
+                         [](const ::testing::TestParamInfo<activation_legacy_pow_params>& info) {
+                             return std::string(info.param.type == data_types::f16 ? "f16" : "f32") + (info.param.is_dynamic ? "_dynamic" : "_static") + "_b" +
+                                    std::to_string(info.param.batch) + "_n" + std::to_string(info.param.features);
+                         });
