@@ -148,7 +148,7 @@ Real implementations to read before adapting your code:
 - `src/frontends/pytorch/src/op/layer_norm.cpp` — shared helpers (`normalize_axis`, `make_optional_bias`)
 - `src/frontends/pytorch/src/op/linear.cpp` — attribute translation, bias handling
 
-After creating the file, declare the translator in `src/frontends/pytorch/src/op/op.hpp`.
+After creating the file, declare the translator with `OP_CONVERTER(translate_<op>);` in `src/frontends/pytorch/src/op_table.cpp`.
 
 ### 5b. 1:1 mapping (no custom translator needed)
 

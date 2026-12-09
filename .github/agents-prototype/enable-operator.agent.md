@@ -54,8 +54,8 @@ When calling sub-agents, use paths relative to ``:
 
 Pass this instruction explicitly when invoking each sub-agent:
 
-> "Before writing or modifying any code, read `.github/copilot-instructions.md` and apply its
-> conventions (naming, namespacing, clang-format, clang-tidy, test patterns, CMakeLists rules).
+> "Before writing or modifying any code, read `.github/copilot-instructions.md` and
+> `docs/dev/coding_style.md` and apply their conventions.
 > Code that does not conform will be rejected in code review."
 
 This reduces review cycle time by catching style, naming, and structure violations before CI runs.

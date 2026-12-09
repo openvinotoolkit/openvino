@@ -132,8 +132,7 @@ Location: `src/common/transformations/tests/<domain>/`
 Required test file: `test_<pass_name>.cpp`
 
 Read the closest existing transformation test as your template. Good references:
-- `src/common/transformations/tests/common_optimizations/fuse_u4_weights_zero_point.cpp`
-- `src/common/transformations/tests/common_optimizations/matmul_multiply_fusion_tests.cpp`
+- `src/common/transformations/tests/common_optimizations/matmul_multiply_fusion.cpp`
 
 Each test file must include at minimum:
 - **One positive test** (`TransformationTestsF`) that verifies the pattern fires and produces the expected replacement graph.
@@ -225,6 +224,5 @@ The patch is available in `agent-results/transformation/` for collection by the 
 
 - Transformation API docs: https://docs.openvino.ai/2025/documentation/openvino-extensibility/transformation-api.html
 - Existing fusion examples:
-  - `src/common/transformations/src/transformations/common_optimizations/fuse_u4_weights_zero_point.cpp`
   - `src/common/transformations/src/transformations/common_optimizations/matmul_multiply_fusion.cpp`
-- Test utilities: `src/common/transformations/tests/utils/compare_graphs.hpp`
+- Test utilities: `src/tests/test_utils/common_test_utils/include/common_test_utils/graph_comparator.hpp`
