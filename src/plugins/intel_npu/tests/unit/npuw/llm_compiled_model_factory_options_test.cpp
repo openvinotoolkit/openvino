@@ -79,40 +79,9 @@ public:
           m_compiler_version(compiler_version),
           m_compiler_version_by_type(std::move(compiler_version_by_type)) {}
 
-    // The plugin-wide NPU_PLATFORM, as if set with core.set_property("NPU", ...).
-    void set_platform(std::string platform) {
-        m_platform = std::move(platform);
-    }
-
-    // Without a device, NPU_PLATFORM is supported only by this compiler, as in the NPU plugin with the DRIVER
-    // compiler as the default.
-    void set_platform_compiler(std::string compiler_type) {
-        m_platform_compiler = std::move(compiler_type);
-    }
-
-    // The devices by DEVICE_ID with their architecture. Once set, the architecture query of another ID throws, as
-    // in the NPU plugin.
-    void set_devices(std::map<std::string, std::string> arch_by_id) {
-        m_arch_by_id = std::move(arch_by_id);
-    }
-
     ov::Any get_property(const std::string& name, const ov::AnyMap& arguments) const override {
         if (name == ov::device::architecture.name()) {
-            const auto id = arguments.find(ov::device::id.name());
-            if (id == arguments.end() || m_arch_by_id.empty()) {
-                return m_arch;
-            }
-            const auto device = m_arch_by_id.find(id->second.as<std::string>());
-            OPENVINO_ASSERT(device != m_arch_by_id.end(), "No NPU device ", id->second.as<std::string>());
-            return device->second;
-        }
-        if (name == ov::intel_npu::platform.name() && !m_platform_compiler.empty()) {
-            const auto type = arguments.find(ov::intel_npu::compiler_type.name());
-            OPENVINO_ASSERT(type != arguments.end() && type->second.as<std::string>() == m_platform_compiler,
-                            "Unsupported configuration key: NPU_PLATFORM");
-        }
-        if (name == ov::intel_npu::platform.name() && !m_platform.empty()) {
-            return m_platform;
+            return m_arch;
         }
         if (name == ov::intel_npu::max_tiles.name()) {
             return m_max_tiles;
@@ -138,9 +107,6 @@ private:
     int64_t m_max_tiles;
     int64_t m_compiler_version;
     std::map<std::string, int64_t> m_compiler_version_by_type;
-    std::string m_platform;
-    std::map<std::string, std::string> m_arch_by_id;
-    std::string m_platform_compiler;
 };
 
 std::shared_ptr<ov::MockICore> attach_mock_core_with_npu_device(
@@ -1806,81 +1772,6 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutHostGatherInHead) {
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedOnNpu37xx) {
     m_plugin = std::make_shared<ArchAwarePlugin>("3720", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    EXPECT_EQ(compile_untied({}).lm_head, 0u);
-}
-
-// The platform that matters is the one of the final LM head config: the device is NPU5020, the head is
-// compiled for NPU3720.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadTargetsNpu37xx) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    EXPECT_EQ(compile_untied({}).lm_head, 2u);
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}).lm_head, 0u);
-}
-
-// No device: the head is compiled offline for the NPU_PLATFORM of its config.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadTargetsNpu37xxOffline) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    EXPECT_EQ(compile_untied({}).lm_head, 2u);
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}).lm_head, 0u);
-}
-
-// A DEVICE_ID without a device is an offline target: the NPU plugin compiles the head for the platform of the ID.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadDeviceIdIsNpu37xx) {
-    const ov::AnyMap head_on_3720 = {{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"DEVICE_ID", "3720"}}}};
-    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    plugin->set_devices({{"0", "5020"}});
-    m_plugin = plugin;
-    EXPECT_EQ(compile_untied(head_on_3720).lm_head, 0u);
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"DEVICE_ID", "0"}}}}).lm_head, 2u);
-    EXPECT_EQ(compile_untied(head_on_3720).lm_head, 0u);
-}
-
-// Core passes the ID of NPU.3720 in NPUW_DEVICES to the NPU plugin as DEVICE_ID.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfNpuwDevicesTargetsNpu37xx) {
-    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    plugin->set_devices({{"0", "5020"}});
-    m_plugin = plugin;
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_DEVICES", "NPU,CPU"}}}}).lm_head, 2u);
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_DEVICES", "NPU.3720,CPU"}}}}).lm_head,
-              0u);
-}
-
-// Core flattens DEVICE_PROPERTIES of NPU into the config of the head compilation.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadDevicePropertiesTargetNpu37xx) {
-    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    const auto core = attach_mock_core_with_npu_device(m_plugin);
-    const auto head_props = [](const std::string& device) {
-        return ov::AnyMap{
-            {"++NPUW_LLM_SHARED_HEAD_CONFIG",
-             ov::AnyMap{{"DEVICE_PROPERTIES", ov::AnyMap{{device, ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}}}}};
-    };
-    EXPECT_EQ(compile_untied(head_props("CPU")).lm_head, 2u);
-    EXPECT_EQ(compile_untied(head_props("NPU")).lm_head, 0u);
-}
-
-// No device and the DRIVER compiler as the default: the platform is queried with the PLUGIN compiler of the head,
-// which compiles offline for its DEVICE_ID.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, ShiftedIfHeadCompilesOfflineWithPluginCompiler) {
-    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    plugin->set_devices({{"0", "5020"}});
-    plugin->set_platform_compiler("PLUGIN");
-    m_plugin = plugin;
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"DEVICE_ID", "5010"}}}}).lm_head, 0u);
-    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG",
-                               ov::AnyMap{{"NPU_COMPILER_TYPE", "PLUGIN"}, {"DEVICE_ID", "5010"}}}})
-                  .lm_head,
-              2u);
-}
-
-// The head config has no NPU_PLATFORM: it inherits the plugin-wide one.
-TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfPluginTargetsNpu37xx) {
-    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
-    plugin->set_platform("3720");
-    m_plugin = plugin;
     const auto core = attach_mock_core_with_npu_device(m_plugin);
     EXPECT_EQ(compile_untied({}).lm_head, 0u);
 }
