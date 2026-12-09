@@ -3,8 +3,9 @@
 //
 // Copyright (C) 2026 FUJITSU LIMITED
 //
-// Work-group collectives for the native NVIDIA OpenCL compiler: work_group_reduce_add / max / min for float, and half
-// overloads of the six collectives the kernels call. The other collectives are the runtime's.
+// Work-group collectives for the native NVIDIA OpenCL compiler: work_group_reduce_add / max / min for float,
+// work_group_reduce_max / min for int and uint, and half overloads of the six collectives the kernels call. The other
+// collectives are the runtime's.
 //
 // The device reports no work-group collectives (CL_DEVICE_WORK_GROUP_COLLECTIVE_FUNCTIONS_SUPPORT is CL_FALSE and
 // __opencl_c_work_group_collective_functions is absent), but under -cl-std=CL2.0, which OpenVINO passes, the compiler
@@ -13,15 +14,15 @@
 // reduce_add, scan_inclusive_add, scan_exclusive_add, scan_inclusive_max / min and broadcast return correct results
 // for float, int and uint, so the kernels use them as they are; its reduce_max / min do not (see below).
 //
-// Every batch carries this file, but ptxas allocates the 128 bytes of shared memory below (one float per warp of a
-// 1024-wide work-group) only to the kernels that reach a collective defined here.
+// Every batch carries this file, but ptxas allocates the 128 bytes of shared memory below (one 32-bit word per warp of
+// a 1024-wide work-group) only to the kernels that reach a collective defined here.
 //
-// The runtime declares the float collectives itself, without static, so the float definitions here are plain inline:
-// static inline would clash with those declarations, and that non-inline declaration makes the inline definition an
-// external one, so the kernels always run these. The half overloads have no runtime declaration, so they are static
-// inline: a plain inline definition alone emits no function, which fails to link wherever a call is not inlined
-// (as with -cl-opt-disable). As OpenCL requires, every work-item of the work-group has to call a collective; each
-// call ends with a barrier, so consecutive calls can reuse the shared buffer.
+// The runtime declares the float, int and uint collectives itself, without static, so the definitions of those types
+// here are plain inline: static inline would clash with those declarations, and that non-inline declaration makes the
+// inline definition an external one, so the kernels always run these. The half overloads have no runtime declaration,
+// so they are static inline: a plain inline definition alone emits no function, which fails to link wherever a call
+// is not inlined (as with -cl-opt-disable). As OpenCL requires, every work-item of the work-group has to call a
+// collective; each call ends with a barrier, so consecutive calls can reuse the shared buffer.
 //
 // Depends on:
 //     nvidia/compat_common.cl   cl_khr_fp16 (the half overloads)
@@ -59,8 +60,10 @@ static inline uint ov_nv_wg_smem_base(void){
     return r;
 }
 
-// work_group_reduce_add / max / min (float): a butterfly in each warp, then one over the per-warp results in
-// ov_nv_wg_collective_smem. A lane folds in its partner only when the partner exists, so short warps stay correct.
+// work_group_reduce_add / max / min (float) and work_group_reduce_max / min (int, uint): a butterfly in each warp,
+// then one over the per-warp results in ov_nv_wg_collective_smem. A lane folds in its partner only when the partner
+// exists, so short warps stay correct. The values move between lanes and through shared memory as 32-bit words, so one
+// macro serves the three types.
 //
 // The runtime's reduce_max / min are wrong in two ways on both devices above:
 // - reduce_max (float) seeds its result with FLT_MIN (0x00800000, the smallest positive normal float), so it returns
@@ -68,56 +71,60 @@ static inline uint ov_nv_wg_smem_base(void){
 //   exp(), so a row of large negative logits comes out as NaN.
 // - The in-warp step shuffles with the full mask 0xffffffff even in a partial last warp and folds in the value the
 //   absent lanes yield (0), so when the work-group size is not a multiple of 32, reduce_min (float, int, uint) of
-//   all-positive inputs and reduce_max (int) of all-negative inputs return 0.
-// reduce_add is defined here although the runtime's is correct: the runtime adds the per-warp sums into
+//   all-positive inputs and reduce_max (int) of all-negative inputs return 0. pa_tt_bounds calls the int ones.
+// The float reduce_add is defined here although the runtime's is correct: the runtime adds the per-warp sums into
 // wg_local_store with atom.shared.add.f32, so the order of the float additions, and with it the low bits of the
-// result, depends on the order the warps arrive in; the version here adds them in a fixed order.
-// The int / uint reduce_max / min stay the runtime's: pa_tt_bounds calls the int ones only with its fixed work-group
-// of 256, a multiple of 32, where they are correct. A kernel that calls them with other sizes needs overrides here.
+// result, depends on the order the warps arrive in; the version here adds them in a fixed order. The int / uint
+// reduce_add stay the runtime's: they are correct, and integer addition does not depend on the order.
 // Reproduce with work_group_reduce_max over all-negative floats (returns 1.17549e-38) and work_group_reduce_min over
-// all-positive floats with 33 work-items (returns 0); remove the max / min overrides once the built-ins return the
-// true extremum on the supported drivers. No public NVIDIA bug report was found.
-#define OV_NV_WG_REDUCE_F(name, combine)                                                                              \
-inline float __attribute__((overloadable)) name(float x){                                                             \
+// all-positive ints with 33 work-items (returns 0); remove the max / min overrides once the built-ins return the true
+// extremum on the supported drivers. No public NVIDIA bug report was found.
+#define OV_NV_WG_REDUCE(T, name, combine)                                                                             \
+inline T __attribute__((overloadable)) name(T x){                                                                     \
     const uint total = ov_nv_get_total_threads();                                                                     \
     const uint wid = ov_nv_get_linear_tid() >> 5u;                                                                    \
     const uint laneid = ov_nv_laneid();                                                                               \
     uint wn = total - wid * 32u;                                                                                      \
     if (wn > 32u) wn = 32u;                                                                                           \
     const uint mask = (wn >= 32u) ? 0xffffffffu : ((1u << wn) - 1u);                                                  \
-    float v = x;                                                                                                      \
+    T v = x;                                                                                                          \
     for (uint off = 16u; off > 0u; off >>= 1u) {                                                                      \
         uint t;                                                                                                       \
         __asm__ volatile("shfl.sync.bfly.b32 %0,%1,%2,31,%3;" : "=r"(t) : "r"(as_uint(v)), "r"(off), "r"(mask));      \
-        if ((laneid ^ off) < wn) v = combine(v, as_float(t));                                                         \
+        if ((laneid ^ off) < wn) v = combine(v, as_##T(t));                                                           \
     }                                                                                                                 \
     const uint smem = ov_nv_wg_smem_base();                                                                           \
-    if (laneid == 0u) { __asm__ volatile("st.shared.f32 [%0],%1;" :: "r"(smem + wid * 4u), "f"(v)); }                 \
+    if (laneid == 0u) { __asm__ volatile("st.shared.b32 [%0],%1;" :: "r"(smem + wid * 4u), "r"(as_uint(v))); }        \
     __asm__ volatile("bar.sync 0;");                                                                                  \
     if (wid == 0u) {                                                                                                  \
         const uint nw = (total + 31u) >> 5u;                                                                          \
         const uint mask0 = (total >= 32u) ? 0xffffffffu : ((1u << total) - 1u);                                       \
-        float w = 0.0f;                                                                                               \
-        if (laneid < nw) { __asm__ volatile("ld.shared.f32 %0,[%1];" : "=f"(w) : "r"(smem + laneid * 4u)); }          \
+        uint u = 0u;                                                                                                  \
+        if (laneid < nw) { __asm__ volatile("ld.shared.b32 %0,[%1];" : "=r"(u) : "r"(smem + laneid * 4u)); }          \
+        T w = as_##T(u);                                                                                              \
         for (uint off = 16u; off > 0u; off >>= 1u) {                                                                  \
             uint t;                                                                                                   \
             __asm__ volatile("shfl.sync.bfly.b32 %0,%1,%2,31,%3;" : "=r"(t) : "r"(as_uint(w)), "r"(off), "r"(mask0)); \
-            if ((laneid ^ off) < nw) w = combine(w, as_float(t));                                                     \
+            if ((laneid ^ off) < nw) w = combine(w, as_##T(t));                                                       \
         }                                                                                                             \
-        if (laneid == 0u) { __asm__ volatile("st.shared.f32 [%0],%1;" :: "r"(smem), "f"(w)); }                        \
+        if (laneid == 0u) { __asm__ volatile("st.shared.b32 [%0],%1;" :: "r"(smem), "r"(as_uint(w))); }               \
     }                                                                                                                 \
     __asm__ volatile("bar.sync 0;");                                                                                  \
-    float r;                                                                                                          \
-    __asm__ volatile("ld.shared.f32 %0,[%1];" : "=f"(r) : "r"(smem));                                                 \
+    uint r;                                                                                                           \
+    __asm__ volatile("ld.shared.b32 %0,[%1];" : "=r"(r) : "r"(smem));                                                 \
     __asm__ volatile("bar.sync 0;");                                                                                  \
-    return r;                                                                                                         \
+    return as_##T(r);                                                                                                 \
 }
 #define OV_NV_WG_ADD(a, b) ((a) + (b))
-OV_NV_WG_REDUCE_F(work_group_reduce_add, OV_NV_WG_ADD)
-OV_NV_WG_REDUCE_F(work_group_reduce_max, fmax)
-OV_NV_WG_REDUCE_F(work_group_reduce_min, fmin)
+OV_NV_WG_REDUCE(float, work_group_reduce_add, OV_NV_WG_ADD)
+OV_NV_WG_REDUCE(float, work_group_reduce_max, fmax)
+OV_NV_WG_REDUCE(float, work_group_reduce_min, fmin)
+OV_NV_WG_REDUCE(int, work_group_reduce_max, max)
+OV_NV_WG_REDUCE(int, work_group_reduce_min, min)
+OV_NV_WG_REDUCE(uint, work_group_reduce_max, max)
+OV_NV_WG_REDUCE(uint, work_group_reduce_min, min)
 #undef OV_NV_WG_ADD
-#undef OV_NV_WG_REDUCE_F
+#undef OV_NV_WG_REDUCE
 
 // The runtime declares the collectives for int, uint, long, ulong, float and double but not half, so a half argument
 // is ambiguous between float and double; these exact overloads resolve that and compute in float. reduce_add / max /
