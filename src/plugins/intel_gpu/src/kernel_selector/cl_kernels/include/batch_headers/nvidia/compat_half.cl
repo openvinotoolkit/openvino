@@ -51,11 +51,15 @@
 // --------------------------------------------------------------------------------------------------------------------
 // half <-> float conversions
 // --------------------------------------------------------------------------------------------------------------------
-// The NVIDIA compiler (A100, driver 590.48.01) miscompiles a half8 -> float8 __builtin_convertvector whose operand
-// comes straight from a vector load, leaving lanes 0-5 unconverted. convert_float8 therefore widens lane by lane, and
-// the helpers below widen half vectors through convert_float<w>; the other widths convert correctly on the builtin.
-// No public NVIDIA bug report was found; reproduce with vload8 of half data followed by __builtin_convertvector(v, float8), and
-// remove the workaround once a driver converts all eight lanes.
+// The NVIDIA compiler (A100 / sm_80 with driver 590.48.01, B300 / sm_103 with driver 595.91.07) miscompiles a
+// half8 -> float8 __builtin_convertvector whose operand is a <8 x half> vector load (a half8 pointer dereference, or
+// a ushort8 load through as_half8; vload8 below reads scalars and is not affected): the PTX loads lanes 0-5 with
+// ld.v4.b16 / ld.v2.b16 straight into f32 registers without cvt.f32.f16, so they hold the raw half bits. This is the
+// v8f16 EXTLOAD bug fixed in upstream LLVM NVPTX by https://github.com/llvm/llvm-project/pull/72672 (LLVM 18); no
+// NVIDIA report found. convert_float8 therefore widens lane by lane (one ld.v4.b32 and eight cvt.f32.f16, no slower
+// than the builtin), and the helpers below widen half vectors through convert_float<w>; the other widths convert
+// correctly on the builtin. Remove the workaround once __builtin_convertvector(*(__global const half8*)p, float8)
+// converts all eight lanes.
 
 #undef convert_float
 #define convert_float(x)   ((float)(x))

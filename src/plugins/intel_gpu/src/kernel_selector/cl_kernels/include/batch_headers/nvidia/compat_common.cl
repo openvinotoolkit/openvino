@@ -18,8 +18,8 @@
 // sycl_device_detector.cpp does not list devices that cannot run it: update both together.
 //
 // Driver workarounds: the half8 -> float8 conversion (compat_half.cl) and work_group_reduce_max / min (compat_wg.cl)
-// work around behaviour seen on A100 (sm_80) with driver 590.48.01. No public NVIDIA bug report was found for them;
-// each comment states how to reproduce it and when the workaround can go.
+// work around behaviour seen on A100 (sm_80) with driver 590.48.01 and on B300 (sm_103) with driver 595.91.07. No
+// public NVIDIA bug report was found for them; each comment states how to reproduce it and when the workaround can go.
 
 #ifdef __NV_CL_C_VERSION
 
