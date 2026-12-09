@@ -49,33 +49,40 @@ TEST_P(ConstantResultInPlaceTest, PreserveConstantResultAcrossInferences) {
         bias2[i] = 0.02f * std::sin(index);
     }
 
-    const auto axes = ov::opset13::Constant::create(ov::element::i32, ov::Shape{1}, {-1});
-    const auto norm = [&](const ov::Output<ov::Node>& value,
-                          const std::vector<float>& scale,
-                          const std::vector<float>& bias) {
-        const auto mvn = std::make_shared<ov::opset13::MVN>(value, axes, true, 1e-5, ov::op::MVNEpsMode::INSIDE_SQRT);
-        const auto multiply = std::make_shared<ov::opset13::Multiply>(
-            mvn,
-            ov::opset13::Constant::create(ov::element::f32, affine_shape, scale));
-        return std::make_shared<ov::opset13::Add>(multiply,
-                                                  ov::opset13::Constant::create(ov::element::f32, affine_shape, bias));
-    };
+    // Each call creates new constants with their own buffers, so a reference model cannot share
+    // a buffer that the tested model might overwrite.
+    const auto make_model = [&]() {
+        const auto axes = ov::opset13::Constant::create(ov::element::i32, ov::Shape{1}, {-1});
+        const auto norm = [&](const ov::Output<ov::Node>& value,
+                              const std::vector<float>& scale,
+                              const std::vector<float>& bias) {
+            const auto mvn =
+                std::make_shared<ov::opset13::MVN>(value, axes, true, 1e-5, ov::op::MVNEpsMode::INSIDE_SQRT);
+            const auto multiply = std::make_shared<ov::opset13::Multiply>(
+                mvn,
+                ov::opset13::Constant::create(ov::element::f32, affine_shape, scale));
+            return std::make_shared<ov::opset13::Add>(
+                multiply,
+                ov::opset13::Constant::create(ov::element::f32, affine_shape, bias));
+        };
 
-    const auto parameter = std::make_shared<ov::opset13::Parameter>(ov::element::f32, shape);
-    // A computed constant has one non-constant consumer, which must not overwrite its cached buffer.
-    ov::ParameterVector parameters{parameter};
-    ov::Output<ov::Node> branch_input;
-    if (constant_branch) {
-        branch_input = ov::opset13::Constant::create(ov::element::f32, shape, constant_values);
-    } else {
-        const auto branch_parameter = std::make_shared<ov::opset13::Parameter>(ov::element::f32, shape);
-        parameters.push_back(branch_parameter);
-        branch_input = branch_parameter;
-    }
-    const auto residual = norm(branch_input, scale1, bias1);
-    const auto sum = std::make_shared<ov::opset13::Add>(residual, parameter);
-    const auto output = norm(sum, scale2, bias2);
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{output}, parameters, "ConstantResultInPlace");
+        const auto parameter = std::make_shared<ov::opset13::Parameter>(ov::element::f32, shape);
+        // A computed constant has one non-constant consumer, which must not overwrite its cached buffer.
+        ov::ParameterVector parameters{parameter};
+        ov::Output<ov::Node> branch_input;
+        if (constant_branch) {
+            branch_input = ov::opset13::Constant::create(ov::element::f32, shape, constant_values);
+        } else {
+            const auto branch_parameter = std::make_shared<ov::opset13::Parameter>(ov::element::f32, shape);
+            parameters.push_back(branch_parameter);
+            branch_input = branch_parameter;
+        }
+        const auto residual = norm(branch_input, scale1, bias1);
+        const auto sum = std::make_shared<ov::opset13::Add>(residual, parameter);
+        const auto output = norm(sum, scale2, bias2);
+        return std::make_shared<ov::Model>(ov::OutputVector{output}, parameters, "ConstantResultInPlace");
+    };
+    const auto model = make_model();
 
     const ov::AnyMap config{
         {ov::inference_num_threads.name(), 1},
@@ -95,7 +102,7 @@ TEST_P(ConstantResultInPlaceTest, PreserveConstantResultAcrossInferences) {
         return inputs;
     };
     ASSERT_NO_FATAL_FAILURE(
-        CPUTestUtils::check_reused_request(core, model, config, compiled, make_inputs(1.f), make_inputs(1.25f)));
+        CPUTestUtils::check_reused_request(core, make_model, config, compiled, make_inputs(1.f), make_inputs(1.25f)));
 
     std::vector<float> baseline;
     for (size_t call = 0; call < 10; ++call) {
@@ -124,7 +131,7 @@ TEST_P(ConstantResultInPlaceTest, PreserveConstantResultAcrossInferences) {
     }
     // Different inputs must also match a fresh compilation with the same configuration.
     for (size_t call = 0; call < 3; ++call) {
-        auto fresh = core.compile_model(model, "CPU", config);
+        auto fresh = core.compile_model(make_model(), "CPU", config);
         const auto infer = [&](ov::CompiledModel& compiled_model) {
             auto request = compiled_model.create_infer_request();
             auto input = ov::Tensor(ov::element::f32, shape);

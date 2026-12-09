@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -14,10 +15,12 @@
 
 namespace CPUTestUtils {
 
-// Check deterministic, stateless graphs with f32 outputs. Compile the reference independently
-// so an in-place write in the reused request cannot also corrupt the reference.
+// Check deterministic, stateless graphs with f32 outputs. make_reference_model must build a new
+// model with its own constants, initialized with the original fixture values. Recompiling the
+// tested model is not enough: Constant clones share their buffer, which the CPU plugin can use
+// directly, so an in-place write in the reused request could also corrupt the reference.
 inline void check_reused_request(ov::Core& core,
-                                 const std::shared_ptr<ov::Model>& model,
+                                 const std::function<std::shared_ptr<ov::Model>()>& make_reference_model,
                                  const ov::AnyMap& config,
                                  ov::CompiledModel& compiled,
                                  const std::vector<ov::Tensor>& inputs_a,
@@ -26,14 +29,14 @@ inline void check_reused_request(ov::Core& core,
     size_t call = 0;
     for (const auto* inputs : {&inputs_a, &inputs_b, &inputs_a}) {
         SCOPED_TRACE(::testing::Message() << "Inference call " << ++call);
-        auto fresh = core.compile_model(model, "CPU", config).create_infer_request();
+        auto fresh = core.compile_model(make_reference_model(), "CPU", config).create_infer_request();
         for (size_t i = 0; i < inputs->size(); ++i) {
             fresh.set_input_tensor(i, inputs->at(i));
             reused.set_input_tensor(i, inputs->at(i));
         }
         fresh.infer();
         reused.infer();
-        for (size_t i = 0; i < model->outputs().size(); ++i) {
+        for (size_t i = 0; i < compiled.outputs().size(); ++i) {
             SCOPED_TRACE(::testing::Message() << "Output " << i);
             const auto expected = fresh.get_output_tensor(i);
             const auto actual = reused.get_output_tensor(i);

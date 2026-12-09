@@ -50,6 +50,15 @@ public:
             configuration.insert({ov::hint::inference_precision(ov::element::f32)});
         }
 
+        if (inType == ElementType::f16) {
+            rel_threshold = 1e-2f;
+        }
+
+        function = build_model();
+    }
+
+    // Each call creates new constants with their own buffers.
+    static std::shared_ptr<ov::Model> build_model() {
         const ov::Shape inputShape = {1, 3, 3, 11};
         ov::ParameterVector inputParams{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputShape)};
 
@@ -77,12 +86,8 @@ public:
                                                                                    ov::op::PadType::EXPLICIT);
         conv->set_friendly_name("CONV");
 
-        if (inType == ElementType::f16) {
-            rel_threshold = 1e-2f;
-        }
-
         ov::ResultVector results{std::make_shared<ov::op::v0::Result>(conv)};
-        function = std::make_shared<ov::Model>(results, inputParams, "ConcatConstantInPlace");
+        return std::make_shared<ov::Model>(results, inputParams, "ConcatConstantInPlace");
     }
 };
 
@@ -105,7 +110,7 @@ TEST_P(ConcatConstantInPlaceTest, ReuseRequestWithAlternatingInputs) {
         a.data<float>()[i] = static_cast<float>(i);
         b.data<float>()[i] = -static_cast<float>(i);
     }
-    CPUTestUtils::check_reused_request(*core, function, configuration, compiled, {a}, {b});
+    CPUTestUtils::check_reused_request(*core, build_model, configuration, compiled, {a}, {b});
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConcatConstantInPlaceTest_CPU,
