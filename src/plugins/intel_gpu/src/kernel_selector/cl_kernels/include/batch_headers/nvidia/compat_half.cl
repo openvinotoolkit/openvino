@@ -157,7 +157,7 @@ OV_NV_H_BINARY(fmax)      OV_NV_H_BINARY(fmin)     OV_NV_H_BINARY(fmod)
 OV_NV_H_BINARY(hypot)     OV_NV_H_BINARY(max)      OV_NV_H_BINARY(min)
 OV_NV_H_BINARY(maxmag)    OV_NV_H_BINARY(minmag)
 OV_NV_H_BINARY(pow)       OV_NV_H_BINARY(powr)     OV_NV_H_BINARY(remainder)
-OV_NV_H_BINARY(step)      OV_NV_H_BINARY(native_divide)
+OV_NV_H_BINARY(step)      OV_NV_H_BINARY(native_divide) OV_NV_H_BINARY(native_powr)
 OV_NV_H_TERNARY(mad)
 OV_NV_H_TERNARY(clamp)
 OV_NV_H_TERNARY(mix)
@@ -199,9 +199,6 @@ OV_NV_H_SELECT(short)
 OV_NV_H_SELECT(int)
 OV_NV_H_SELECT(long)
 #undef OV_NV_H_SELECT
-
-#undef native_powr
-#define native_powr(x, y) native_exp2((y) * native_log2(fabs(x)))
 
 // --------------------------------------------------------------------------------------------------------------------
 // Integer conversions
