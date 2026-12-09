@@ -76,7 +76,7 @@ void expect_weight_sources_equal(const ov::weight_sharing::WeightSourceRegistry&
             continue;
         }
         ASSERT_EQ(expected_weights->size(), actual_weights->size());
-        EXPECT_EQ(std::memcmp(expected_weights->get_ptr(), actual_weights->get_ptr(), expected_weights->size()), 0);
+        EXPECT_EQ(std::memcmp(expected_weights->data(), actual_weights->data(), expected_weights->size()), 0);
     }
 }
 

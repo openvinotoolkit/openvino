@@ -7,6 +7,7 @@
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_common.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/util/common_util.hpp"
@@ -15,6 +16,21 @@
 namespace ov::test {
 using op::v0::Parameter, op::v0::Result, op::v0::Relu;
 using testing::UnorderedElementsAre;
+
+namespace {
+std::shared_ptr<ov::Model> make_model_with_specific_output_names() {
+    auto input = std::make_shared<Parameter>(element::f32, Shape{1, 3, 10, 10});
+    input->set_friendly_name("input");
+    input->output(0).set_names({"input"});
+    auto relu = std::make_shared<Relu>(input);
+    relu->set_friendly_name("relu");
+    relu->output(0).set_names({"relu"});
+    auto result = std::make_shared<Result>(relu);
+    result->set_friendly_name("output");
+    result->output(0).set_names({"output", "identity,output"});
+    return std::make_shared<ov::Model>(ResultVector{result}, ParameterVector{input}, "Specific output names");
+}
+}  // namespace
 
 class TensorNameSerializationTest : public ov::test::TestsCommon {
 protected:
@@ -62,23 +78,11 @@ TEST_F(TensorNameSerializationTest, SerializeFunctionWithTensorNames) {
 }
 
 TEST_F(TensorNameSerializationTest, model_with_specific_output_names) {
-    const auto make_test_model = [] {
-        auto input = std::make_shared<Parameter>(element::f32, Shape{1, 3, 10, 10});
-        input->set_friendly_name("input");
-        input->output(0).set_names({"input"});
-        auto relu = std::make_shared<Relu>(input);
-        relu->set_friendly_name("relu");
-        relu->output(0).set_names({"relu"});
-        auto result = std::make_shared<Result>(relu);
-        result->set_friendly_name("output");
-        result->output(0).set_names({"output", "identity,output"});
-        return std::make_shared<ov::Model>(ResultVector{result}, ParameterVector{input}, "Specific output names");
-    };
     const auto model_comparator = FunctionsComparator::with_default()
                                       .enable(FunctionsComparator::ATTRIBUTES)
                                       .enable(FunctionsComparator::CONST_VALUES);
 
-    const auto ref_model = make_test_model();
+    const auto ref_model = make_model_with_specific_output_names();
     ov::pass::Serialize(m_out_xml_path, m_out_bin_path).run_on_model(ref_model);
     const auto read_model = ov::test::readModel(m_out_xml_path, m_out_bin_path);
 
@@ -92,6 +96,18 @@ TEST_F(TensorNameSerializationTest, model_with_specific_output_names) {
 
     const auto res = model_comparator.compare(read_model, ref_model);
     EXPECT_TRUE(res.valid) << res.message;
+}
+
+TEST_F(TensorNameSerializationTest, save_model_keeps_result_and_producer_names) {
+    const auto ref_model = make_model_with_specific_output_names();
+
+    ov::save_model(ref_model, m_out_xml_path, false);
+    const auto saved_model = ov::test::readModel(m_out_xml_path, m_out_bin_path);
+
+    EXPECT_THAT(saved_model->output(0).get_names(), UnorderedElementsAre("output", "identity,output"));
+    EXPECT_THAT(saved_model->get_results()[0]->input_value(0).get_names(),
+                UnorderedElementsAre("output", "identity,output", "relu"));
+    EXPECT_THAT(ref_model->output(0).get_names(), UnorderedElementsAre("output", "identity,output"));
 }
 
 TEST_F(TensorNameSerializationTest, tensor_names_with_commas_at_various_positions) {
