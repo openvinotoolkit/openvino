@@ -102,8 +102,9 @@ SKILL.md lists all step files with their purpose and execution order.
 - Reports only to OV Orchestrator - does not call other agents.
 - Must provide Performance Comparison Report (Ref vs Opt) when successful.
 - GPU runners may not be available - report as `skipped` if no GPU hardware.
-- Run `plan-op-implementation` (Step 0) before writing any code, and `collect-gpu-hardware-spec` (Step 1) before writing kernel code: the kernel design depends on both.
-- Run Step 5 (`gpu-kernel-optimize`) on every successful implementation; it produces the Performance Comparison Report required above.
+- **CRITICAL:** Always run `plan-op-implementation` (Step 0) before writing any code.
+- **CRITICAL:** Always run `collect-gpu-hardware-spec` (Step 1) before writing any kernel code.
+- **CRITICAL:** Step 5 (`gpu-kernel-optimize`) is **mandatory** — never skip it.
 - Filenames use `snake_case`, class names use `CamelCase`.
 - New ops use the `ocl_v2` co-located structure (`.cl` files alongside `.cpp` graph impl files).
 

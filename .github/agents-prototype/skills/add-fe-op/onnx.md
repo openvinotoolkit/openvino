@@ -168,7 +168,7 @@ auto complex_mark = std::make_shared<ComplexTypeMark>(input, input_et);
 
 For ops that require post-translation graph rewrites (e.g., resolving Mark operations or merging multi-op patterns):
 
-1. Create a `MatcherPass` in `src/frontends/common_translators/`.
+1. Create a `MatcherPass` in `src/frontends/onnx/frontend/src/transforms/` (or `src/frontends/common_translators/` for shared transforms).
 2. Register in `FrontEnd::normalize()` in `frontend.cpp`.
 
 ### 5h. Update `CMakeLists.txt`

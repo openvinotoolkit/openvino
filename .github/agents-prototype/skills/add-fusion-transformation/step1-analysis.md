@@ -117,7 +117,7 @@ Constant constraints:
 - bias: MUST be Constant
 
 Template reference:
-src/common/transformations/src/transformations/common_optimizations/matmul_multiply_fusion.cpp
+src/common/transformations/src/transformations/common_optimizations/fuse_u4_weights_zero_point.cpp
 
 Registration target:
 src/common/transformations/src/transformations/common_optimizations/common_optimizations.cpp
