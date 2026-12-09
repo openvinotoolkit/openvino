@@ -1934,7 +1934,7 @@ public:
                 rt_params->use_gqa_kernel = can_use_gqa_kernel(params, PagedAttentionStage::GENERATE, rt_params->max_context_len);
             }
         } else if (rt_params->stage == PagedAttentionStage::MIXED && !rt_params->use_sdpa_ocl) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             const bool sdpa_ocl_mixed = sdpa_ocl_staged(PagedAttentionStage::MIXED);
 #else
             const bool sdpa_ocl_mixed = false;
