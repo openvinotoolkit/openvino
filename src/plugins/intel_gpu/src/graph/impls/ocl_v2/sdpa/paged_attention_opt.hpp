@@ -90,10 +90,6 @@ struct PagedAttentionOpt : public ImplementationManager {
             return false;
         }
 
-        if (!one_of(q_layout.data_type, supported_q_types) || !one_of(out_layout.data_type, supported_q_types)) {
-            return false;
-        }
-
         // A 4-bit K cache is BY_CHANNEL only: the token-major page has no 4-bit BY_TOKEN K kind (paged_attention.hpp; the
         // execution config rejects it for PA models too). Refused here, not in the generators: an exception there is
         // swallowed by add_stage and leaves a stage without a kernel.
@@ -107,7 +103,7 @@ struct PagedAttentionOpt : public ImplementationManager {
             return false;
         }
 
-        return true;
+        return one_of(q_layout.data_type, supported_q_types) && one_of(out_layout.data_type, supported_q_types);
     }
 };
 
