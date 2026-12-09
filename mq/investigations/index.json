@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 546,
+  "total": 547,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5906,6 +5906,17 @@
       "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
       "category": "Code Issue",
       "signature_hash": "dd17ac9a421ab56a",
+      "pr_number": "40680"
+    },
+    {
+      "investigation_id": "2026-12-09-13-21-04-000-48283516846",
+      "run_id": "48283516846",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48283516846",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-09T13:21:04Z",
+      "title": "CPU functional tests fail with Not enough CPU resources on tensor-parallel MatMul tests",
+      "category": "Infrastructure",
+      "signature_hash": "c0a049cd23cea298",
       "pr_number": "40680"
     }
   ]

@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-13-21-04-000-48283516846",
+  "timestamp": "2026-12-09T13:21:04Z",
+  "run_id": "48283516846",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48283516846",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40680",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40680",
+  "author": "almilosz",
+  "category": "Infrastructure",
+  "title": "CPU functional tests fail with Not enough CPU resources on tensor-parallel MatMul tests",
+  "signature": "not enough cpu resources|Infrastructure",
+  "signature_hash": "c0a049cd23cea298",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "8 tests failed, all smoke_Model_Distribution_MatMul_BothTranspose TENSOR_PARALLEL cases throwing \"Not enough CPU resources!\" from istreams_executor.cpp:189"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status gate exits 1 because CPU functional tests failed (downstream consequence, not a root cause)"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\tests\\functional\\base_func_tests\\src\\base\\ov_subgraph.cpp(97): error: Exception from openvino\\openvino\\src\\inference\\src\\cpp\\core.cpp:120:\nException from openvino\\openvino\\src\\inference\\src\\dev\\plugin.cpp:54:\nException from openvino\\openvino\\src\\inference\\src\\dev\\threading\\istreams_executor.cpp:189:\nNot enough CPU resources!",
+    "[  FAILED  ] smoke_Model_Distribution_MatMul_BothTranspose/MatMulLayerTest.Inference/IS=([]_[])_TS={(5)_(5)}_transpose_a=1_transpose_b=1_secondary_input_type=PARAMETER_modelType=f32_trgDev=CPUconfig=(ENABLE_TENSOR_PARALLEL, true;INFERENCE_NUM_THREADS, 1;MODEL_DISTRIBUTION_POLICY, TENSOR_PARALLEL;NUM_STREAMS, 1;)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "All 8 failed tests are MatMulLayerTest cases configured with MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL, ENABLE_TENSOR_PARALLEL=true, INFERENCE_NUM_THREADS=1 and NUM_STREAMS=1. Each throws \"Not enough CPU resources!\" from IStreamsExecutor::Config::update_executor_config (src/inference/src/dev/threading/istreams_executor.cpp:189). That check fires when the thread count requested for a processor type exceeds the host's reported proc_type_table value. The job ran on aks-win-8-cores-16gb-test, an 8-core runner whose topology cannot satisfy the tensor-parallel stream layout. The same signature was recorded on a Windows run (PR 37073) and an 8-core Linux run (PR 38080). PR 40680 only changes .claude/skills/code-review/references/bindings.md (docs), so it does not touch the CPU plugin. The runner's processor topology is not in the logs, so the root cause is inferred rather than confirmed.",
+  "reproduction_steps": "Not verified locally. Expected to reproduce on a host with fewer cores than the TENSOR_PARALLEL configuration requires: run install/tests/ov_cpu_func_tests with --gtest_filter=smoke_Model_Distribution_MatMul_BothTranspose/* on an 8-core Windows VM.",
+  "recommended_actions": [
+    "Re-run the failed jobs (remediation requested via remediate_transient_failure). A run on a different runner may clear the failure.",
+    "If it recurs on aks-win-8-cores-16gb-test, compare the runner's reported processor topology with the core count required by the MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL test configs.",
+    "Ask the owners of the MODEL_DISTRIBUTION_POLICY MatMul tests to confirm the minimum core count, then skip those cases on smaller runners or pin them to larger ones.",
+    "The signature is already on the approved rerun list (errors_to_look_for.json, entry 'Not enough CPU resources'), so no new rerun-pattern proposal is needed."
+  ],
+  "prevention_strategies": "Skip MODEL_DISTRIBUTION_POLICY=TENSOR_PARALLEL cases with a clear message when the host has too few cores, instead of letting istreams_executor throw. Alternatively, run these cases only on runners with a known topology.",
+  "historical_context": "Same signature (c0a049cd23cea298), now seen 3 times: 2026-07-30 Windows run 30544415611 (PR 37073), 2026-11-05 Linux 8-core run 41982665173 (PR 38080), and this run 48283516846 (PR 40680). All three are the same test family and error, and all were unrelated to the PR under test."
+}
