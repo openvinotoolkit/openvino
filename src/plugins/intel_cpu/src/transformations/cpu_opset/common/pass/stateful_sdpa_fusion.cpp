@@ -173,14 +173,26 @@ StatefulSDPAFusion::StatefulSDPAFusion() {
     auto present_k = concat_k | mq_reshape_k;
     auto present_v = concat_v | mq_reshape_v;
 
+    // The node this fusion builds reads its key and value cache at the query's precision, so an integer one would be
+    // reinterpreted rather than converted. Such an SDPA is not matched: it gets its key and value converted on the way
+    // in.
+    auto float_kv = ov::pass::pattern::op::Predicate(
+        [](const ov::Output<ov::Node>& output) {
+            const auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(output.get_node_shared_ptr());
+            return sdpa && !ov::op::util::sdpa_has_integer_kv(*sdpa);
+        },
+        "sdpa_float_kv");
+
     // canonical q/k/v shape definition: [B,H,...L,S]
-    auto sdp0 = wrap_type<ov::op::v13::ScaledDotProductAttention>({cur_q, present_k, present_v});
-    auto sdp1 = wrap_type<ov::op::v13::ScaledDotProductAttention>({cur_q, present_k, present_v, any_input()});
+    auto sdp0 = wrap_type<ov::op::v13::ScaledDotProductAttention>({cur_q, present_k, present_v}, float_kv);
+    auto sdp1 = wrap_type<ov::op::v13::ScaledDotProductAttention>({cur_q, present_k, present_v, any_input()}, float_kv);
     auto sdp2 =
-        wrap_type<ov::op::v13::ScaledDotProductAttention>({cur_q, present_k, present_v, any_input(), any_input()});
+        wrap_type<ov::op::v13::ScaledDotProductAttention>({cur_q, present_k, present_v, any_input(), any_input()},
+                                                          float_kv);
     // gpt-oss
     auto sdp3 = wrap_type<ov::op::v13::ScaledDotProductAttention>(
-        {cur_q, present_k, present_v, any_input(), any_input(), atten_sink});
+        {cur_q, present_k, present_v, any_input(), any_input(), atten_sink},
+        float_kv);
 
     // non-canonical q/k/v shape definitions, for example: [L, B, H, S]/[B, L, H, S]
     auto order_k = wrap_type<ov::op::v0::Constant>();
@@ -190,28 +202,24 @@ StatefulSDPAFusion::StatefulSDPAFusion() {
     auto transpose_k = wrap_type<ov::op::v1::Transpose>({present_k, order_k});
     auto transpose_v = wrap_type<ov::op::v1::Transpose>({present_v, order_v});
 
-    auto sdp_trans0 = wrap_type<ov::op::v13::ScaledDotProductAttention>({transpose_q, transpose_k, transpose_v});
+    auto sdp_trans0 =
+        wrap_type<ov::op::v13::ScaledDotProductAttention>({transpose_q, transpose_k, transpose_v}, float_kv);
     auto sdp_trans1 =
-        wrap_type<ov::op::v13::ScaledDotProductAttention>({transpose_q, transpose_k, transpose_v, any_input()});
+        wrap_type<ov::op::v13::ScaledDotProductAttention>({transpose_q, transpose_k, transpose_v, any_input()},
+                                                          float_kv);
     auto sdp_trans2 = wrap_type<ov::op::v13::ScaledDotProductAttention>(
-        {transpose_q, transpose_k, transpose_v, any_input(), any_input()});
+        {transpose_q, transpose_k, transpose_v, any_input(), any_input()},
+        float_kv);
     // gpt-oss
     auto sdp_trans3 = wrap_type<ov::op::v13::ScaledDotProductAttention>(
-        {transpose_q, transpose_k, transpose_v, any_input(), any_input(), atten_sink});
+        {transpose_q, transpose_k, transpose_v, any_input(), any_input(), atten_sink},
+        float_kv);
 
     auto sdp = sdp0 | sdp1 | sdp2 | sdp3 | sdp_trans0 | sdp_trans1 | sdp_trans2 | sdp_trans3;
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
-
-        // The node this fusion builds reads its key and value cache at the query's precision, so
-        // an integer one would be reinterpreted rather than converted. Decline: the unfused SDPA
-        // gets its key and value converted on the way in.
-        const auto sdpa_root = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(root);
-        if (sdpa_root && ov::op::util::sdpa_has_integer_kv(*sdpa_root)) {
-            return false;
-        }
 
         // Check concat axes equality first
         const auto concat_k_node = ov::as_type_ptr<ov::op::v0::Concat>(pattern_map.at(concat_k).get_node_shared_ptr());

@@ -73,11 +73,15 @@ std::shared_ptr<ov::Node> ov::pass::ScaledDotProductAttentionDecomposition::deco
     auto key = node->input_value(1);
     auto value = node->input_value(2);
     // An integer key or value is converted to the query's type, as the op specification defines.
-    // ConvertLike keeps following the query when its type is only refined after this pass.
-    if (ov::op::util::is_sdpa_integer_kv_type(key.get_element_type())) {
+    // ConvertLike keeps following the query when its type is only refined after this pass. A dynamic
+    // key or value type may itself be refined to an integer one later, so it is converted too.
+    const auto converted_like_query = [](const element::Type& type) {
+        return type.is_dynamic() || ov::op::util::is_sdpa_integer_kv_type(type);
+    };
+    if (converted_like_query(key.get_element_type())) {
         key = register_new_node<v1::ConvertLike>(key, query);
     }
-    if (ov::op::util::is_sdpa_integer_kv_type(value.get_element_type())) {
+    if (converted_like_query(value.get_element_type())) {
         value = register_new_node<v1::ConvertLike>(value, query);
     }
     auto q_shape = register_new_node<v3::ShapeOf>(query, element::i32);

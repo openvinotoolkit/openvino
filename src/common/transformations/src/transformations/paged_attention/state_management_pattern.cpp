@@ -9,6 +9,7 @@
 
 #include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/bitwise_and.hpp"
@@ -665,7 +666,9 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
         // SDPA converts an integer key or value to the query's type; PagedAttentionExtension expects both in it.
         for (const auto& [input_idx, kv_to_pa] : {std::pair{size_t{1}, &k_to_pa}, std::pair{size_t{2}, &v_to_pa}}) {
             if (ov::op::util::is_sdpa_integer_kv_type(sdpa_node->get_input_element_type(input_idx))) {
-                *kv_to_pa = std::make_shared<v1::ConvertLike>(*kv_to_pa, q_to_pa);
+                const auto convert = std::make_shared<v1::ConvertLike>(*kv_to_pa, q_to_pa);
+                ov::copy_runtime_info(sdpa_node->shared_from_this(), convert);
+                *kv_to_pa = convert;
             }
         }
 
