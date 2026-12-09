@@ -605,11 +605,11 @@ TEST_P(ZeroTensorTestsCheckDataType, WrapNonContiguousUserTensorPreservesByteStr
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
     // Backing memory holds 'rows' padded rows, i.e. twice the dense size.
-    auto host_tensor = std::make_shared<::intel_npu::ZeroHostTensor>(zero_context,
-                                                                     init_struct,
-                                                                     element_type,
-                                                                     Shape{2 * rows, row_elements});
-
+    auto host_tensor =
+        std::make_shared<::intel_npu::ZeroHostTensor>(zero_context,
+                                                      init_struct,
+                                                      element_type,
+                                                      Shape{2 * rows, row_elements});
     const Shape shape{rows, row_elements};
     const Strides strides{padded_row_bytes, inner_stride};
     auto strided_tensor = make_tensor(element_type, shape, host_tensor->data(), strides);
@@ -635,7 +635,6 @@ TEST_P(ZeroTensorTestsCheckDataType, IsContinuousDoesNotCrashForDenseTensors) {
         EXPECT_TRUE(zero_tensor->is_continuous()) << shape;
     }
 }
-
 
 }  // namespace behavior
 }  // namespace test
