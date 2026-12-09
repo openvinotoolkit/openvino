@@ -385,8 +385,8 @@ public:
         return true;
     }
 
-    [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
-        auto args = PrimitiveImplOCL::get_arguments(instance);
+    void fill_arguments(const primitive_inst& instance, cldnn::kernel_arguments_data& args) const override {
+        PrimitiveImplOCL::fill_arguments(instance, args);
         // Before the first complete block, an in-place cache is the empty output of a skipped kv_cache, which has no buffer.
         // No block is read or written then, but every kernel argument must be bound.
         auto& cache = args.inputs[QSAIn::BLOCK_INDEX_KEYS_CACHE];
@@ -395,6 +395,11 @@ public:
                             "[GPU][OCL] qsa_indexer: the block cache has no buffer");
             cache = args.intermediates[QSAIndexerInternalBufIdx::INDEXER_Q];
         }
+    }
+
+    [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
+        cldnn::kernel_arguments_data args;
+        fill_arguments(instance, args);
         return args;
     }
 

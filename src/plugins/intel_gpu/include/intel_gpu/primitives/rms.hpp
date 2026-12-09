@@ -48,12 +48,18 @@ struct rms : public primitive_base<rms> {
     bool elementwise_affine;
     /// @brief Logical input axis normalized by RMS
     int64_t axis = -1;
+    /// @brief True when a preceding residual Eltwise(sum) second operand is fused as an extra input
+    bool has_residual_input = false;
+    /// @brief True when the fused residual sum (input + residual) is also emitted as the last output port
+    bool emit_residual_sum = false;
 
     size_t hash() const override {
         size_t seed = primitive::hash();
         seed = hash_combine(seed, epsilon);
         seed = hash_combine(seed, elementwise_affine);
         seed = hash_combine(seed, axis);
+        seed = hash_combine(seed, has_residual_input);
+        seed = hash_combine(seed, emit_residual_sum);
         return seed;
     }
 
@@ -66,7 +72,9 @@ struct rms : public primitive_base<rms> {
 
         return epsilon == rhs_casted.epsilon &&
                elementwise_affine == rhs_casted.elementwise_affine &&
-               axis == rhs_casted.axis;
+               axis == rhs_casted.axis &&
+               has_residual_input == rhs_casted.has_residual_input &&
+               emit_residual_sum == rhs_casted.emit_residual_sum;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -74,6 +82,8 @@ struct rms : public primitive_base<rms> {
         ob << epsilon;
         ob << elementwise_affine;
         ob << axis;
+        ob << has_residual_input;
+        ob << emit_residual_sum;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -81,6 +91,8 @@ struct rms : public primitive_base<rms> {
         ib >> epsilon;
         ib >> elementwise_affine;
         ib >> axis;
+        ib >> has_residual_input;
+        ib >> emit_residual_sum;
     }
 };
 }  // namespace cldnn

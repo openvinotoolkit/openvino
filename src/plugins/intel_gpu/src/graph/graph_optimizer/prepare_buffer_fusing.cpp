@@ -27,6 +27,8 @@
 #include "border_inst.h"
 #include "lora_inst.h"
 #include "mvn_inst.h"
+#include "rms_inst.h"
+#include "dynamic_quantize_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "qsa_indexer_inst.h"
 #include "sparse_pa_inst.h"
@@ -37,6 +39,7 @@
 #include "program_helpers.h"
 
 #include <algorithm>
+#include <functional>
 #include <utility>
 #include <list>
 #include <vector>
@@ -537,8 +540,9 @@ static void propagate_padding_to_opt_out_users(program_node& node, cldnn::paddin
 }
 
 bool crop_in_place_optimization::match(crop_node& node) {
-    auto pred_param = node.get_dependency(0).get_kernel_impl_params();
-    auto pred_layout = pred_param->get_output_layout();
+    const auto [pred_ptr, pred_port] = node.get_dependency_with_port(0);
+    auto pred_param = pred_ptr->get_kernel_impl_params();
+    auto pred_layout = pred_param->get_output_layout(static_cast<size_t>(pred_port));
     return (match(node, *node.get_kernel_impl_params(), pred_layout));
 }
 
@@ -568,30 +572,73 @@ bool crop_in_place_optimization::match(const program_node& node,
         return false;
     }
 
+    const auto& crop_node = node.as<crop>();
     const auto& crop_layout = crop_params.get_output_layout();
+    auto rejects_padded_crop_input = [&](const program_node* u,
+                                         const ov::PartialShape& u_in_pshape,
+                                         bool allow_static_outer_onednn) -> bool {
+        // oneDNN doesn't support padded inputs (except static outer-axis padding propagated via Reshape)
+        if (u->get_preferred_impl_type() == impl_types::onednn && !allow_static_outer_onednn) {
+            return true;
+        }
+        // do not optimize when next node is concatenation which is not output
+        if (u->is_type<concatenation>() && !u->is_output()) {
+            return true;
+        }
+        if (u->is_type<loop>() || u->is_type<condition>() || u->is_type<non_max_suppression>()) {
+            return true;
+        }
+        // Read_value and assign don't handle data paddings internally, thus disable
+        // crop optimization for now
+        if (u->is_type<read_value>() || u->is_type<assign>()) {
+            return true;
+        }
+        // If the input tensor of convolution includes dynamic padding, there is an issue
+        // where the total size of tensor is not properly calculated and becomes 0
+        // It causes issue for internal buffer allocation during runtime
+        // TODO: Need to allow optimization for gemm user
+        if (dyn_aware && (u->is_type<convolution>() || requires_contiguous_input(*u))) {
+            return true;
+        }
+        if (u->is_type<lstm_seq>() || u->is_type<lstm_cell>() || u->is_type<lora>()) {
+            return true;
+        }
+        // The QSA kernels address their activations as dense arrays.
+        if (u->is_type<qsa_indexer>() || u->is_type<paged_qsa_indexer>() || u->is_type<sparse_pa>() || u->is_type<sparse_sdpa>()) {
+            return true;
+        }
+        // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
+        // sub-view from in-place crop would be read incorrectly.
+        if (u->is_type<mvn>()) {
+            const auto& mvn_prim = u->as<mvn>().get_primitive();
+            if (mvn_prim->requires_alignment(u_in_pshape)) {
+                return true;
+            }
+        }
+        // Fused MVN/RMS + DynamicQuantize (and residual-fused RMS) kernels require contiguous unpadded inputs.
+        if ((u->is_type<mvn>() || u->is_type<rms>()) &&
+            std::any_of(u->get_fused_primitives().begin(), u->get_fused_primitives().end(), [](const fused_primitive_desc& f) {
+                return f.is_type<dynamic_quantize>();
+            })) {
+            return true;
+        }
+        if (u->is_type<rms>() &&
+            (u->as<rms>().get_primitive()->has_residual_input || u->as<rms>().get_primitive()->emit_residual_sum)) {
+            return true;
+        }
+        return false;
+    };
+
     for (const auto* user : node.get_users()) {
         // If the user node's output shape is already static, the padding
         // w/ dyn pad mask will not be propagated properly at runtime
         if (dyn_aware && !user->get_output_pshape().is_dynamic()) {
             return false;
         }
-        // do not optimize when next node is concatenation which is not output
-        if (user->is_type<concatenation>() && !user->is_output()) {
+        if (user->is_type<experimental_detectron_roi_feature_extractor>() && user->get_dependency_index(node) == 0) {
             return false;
         }
-        if (user->is_type<loop>() || user->is_type<condition>() || user->is_type<non_max_suppression>()) {
-            return false;
-        }
-        // Read_value and assign don't handle data paddings internally, thus disable
-        // crop optimization for now
-        if (user->is_type<read_value>() || user->is_type<assign>()) {
-            return false;
-        }
-        // If the input tensor of convolution includes dynamic padding, there is an issue
-        // where the total size of tensor is not properly calculated and becomes 0
-        // It causes issue for internal buffer allocation during runtime
-        // TODO: Need to allow optimization for gemm user
-        if (dyn_aware && (user->is_type<convolution>() || user->is_type<gemm>())) {
+        if (rejects_padded_crop_input(user, crop_layout.get_partial_shape(), false)) {
             return false;
         }
         if (user->is_type<reshape>()) {
@@ -603,25 +650,37 @@ bool crop_in_place_optimization::match(const program_node& node,
             if (can_reshape_be_optimized(reshape_node) && (!dyn_aware || !reshape_node.is_runtime_propagatable_padding())) {
                 return false;
             }
-        }
-        if (user->is_type<experimental_detectron_roi_feature_extractor>() && user->get_dependency_index(node) == 0) {
-            return false;
-        }
-        if (user->is_type<lstm_seq>() || user->is_type<lstm_cell>()) {
-            return false;
-        }
-        if (user->is_type<lora>()) {
-            return false;
-        }
-        // The QSA kernels address their activations as dense arrays.
-        if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
-            return false;
-        }
-        // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
-        // sub-view from in-place crop would be read incorrectly.
-        if (user->is_type<mvn>()) {
-            const auto& mvn_prim = user->as<mvn>().get_primitive();
-            if (mvn_prim->requires_alignment(crop_layout.get_partial_shape())) {
+            const bool allow_static_outer_onednn =
+                !dyn_aware && crop_node.get_primitive()->axis == 0 &&
+                crop_layout.format.dims_order()[0] == 0 && !format::is_multi_blocked(crop_layout.format);
+            std::function<bool(const cldnn::reshape_node&, size_t)> reshape_feeds_rejected_user =
+                [&](const cldnn::reshape_node& r_node, size_t depth) -> bool {
+                    if (depth > 4) {
+                        return false;
+                    }
+                    const auto& r_out_ps = r_node.get_output_pshape();
+                    for (const auto* ru : r_node.get_users()) {
+                        if (dyn_aware && !ru->is_dynamic() && !ru->is_type<shape_of>()) {
+                            return true;
+                        }
+                        if (dyn_aware && ru->is_type<mvn>()) {
+                            return true;
+                        }
+                        if (rejects_padded_crop_input(ru, r_out_ps, allow_static_outer_onednn)) {
+                            return true;
+                        }
+                        if (ru->is_type<reshape>()) {
+                            const auto& next_r = ru->as<reshape>();
+                            if ((can_reshape_be_optimized(next_r) || next_r.can_be_optimized()) &&
+                                reshape_feeds_rejected_user(next_r, depth + 1)) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                };
+            if ((can_reshape_be_optimized(reshape_node) || reshape_node.can_be_optimized()) &&
+                reshape_feeds_rejected_user(reshape_node, 0)) {
                 return false;
             }
         }
@@ -635,7 +694,6 @@ bool crop_in_place_optimization::match(const program_node& node,
     // Dynamic VariadicSplit sub-views feeding another crop can form chained
     // padded views that are unsafe for the current in-place optimization.
     // VariadicSplit shape inference also requires constant axis and split lengths.
-    const auto& crop_node = node.as<crop>();
     const bool has_crop_user =
         std::any_of(node.get_users().begin(), node.get_users().end(), [](const program_node* user) {
             return user->is_type<crop>();
@@ -1106,8 +1164,9 @@ void prepare_buffer_fusing::run(program& p) {
         }
 
         program_helpers::do_for_types<crop>(*node, [](crop_node& node) {
-            auto pred_param = node.get_dependency(0).get_kernel_impl_params();
-            auto pred_layout = pred_param->get_output_layout();
+            const auto [pred_ptr, pred_port] = node.get_dependency_with_port(0);
+            auto pred_param = pred_ptr->get_kernel_impl_params();
+            auto pred_layout = pred_param->get_output_layout(static_cast<size_t>(pred_port));
             if (!crop_in_place_optimization::match(node, *node.get_kernel_impl_params(), pred_layout)) {
                 return;
             }

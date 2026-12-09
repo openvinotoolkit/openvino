@@ -21,9 +21,6 @@ If not than required reorder is added to the network.
 Add a reorder in between node and usr with reorder_layout as layout
 */
 program_node& post_input_reorder::add_reorder(program& p, program_node* node, program_node* usr, const layout& reorder_layout) {
-    auto new_reorder = std::make_shared<reorder>(node->id() + "_reorder_" + usr->id(), node->id(), reorder_layout);
-    auto& new_reorder_node = p.get_or_create(new_reorder);
-
     // ToDo: add a method to program class which adds an intermediate node given a node and its user
     auto it = std::find_if(usr->get_dependencies().begin(), usr->get_dependencies().end(), [&](const std::pair<program_node*, int32_t>& dep) {
         return node == dep.first;
@@ -35,6 +32,10 @@ program_node& post_input_reorder::add_reorder(program& p, program_node* node, pr
     if (idx < 0 || (size_t)idx >= usr->get_dependencies().size()) {
         throw std::runtime_error("Internal Error: container index out of range exception.");
     }
+    auto new_reorder = std::make_shared<reorder>(node->id() + "_reorder_" + usr->id() + "_p" + std::to_string(idx),
+                                                 input_info(node->id(), it->second),
+                                                 reorder_layout);
+    auto& new_reorder_node = p.get_or_create(new_reorder);
     p.add_intermediate(new_reorder_node, *usr, idx);
     return new_reorder_node;
 }
@@ -53,8 +54,8 @@ void post_input_reorder::run(program& p) {
             const auto& fc_params = *static_cast<kernel_selector::fully_connected_params*>(fc_impl->_kernel_data.params.get());
 
             auto layout_format = from_data_layout(fc_params.inputs[0].GetLayout());
-            const auto& input = node->get_dependencies()[0].first;
-            auto input_layout = input->get_output_layout();
+            const auto [input, input_port] = node->get_dependency_with_port(0);
+            auto input_layout = input->get_output_layout(true, static_cast<size_t>(input_port));
 
             if (input_layout.format != layout_format) {
                 auto previous_layout = node->get_output_layout();

@@ -482,9 +482,22 @@ std::string EltwiseKernelBase::GetVload8InputIndex(const eltwise_params& /*param
     return "global_id";
 }
 
+std::string EltwiseKernelBase::GetVloadDecls(const eltwise_params& params) const {
+    std::string vload_decls;
+    for (size_t i = 0; i < params.inputs.size(); i++) {
+        vload_decls += "\\\n\tconst " + toCLType(params.inputs[i].GetDType()) + "8 in" + toCodeString(i);
+        if (params.inputs[i].PhysicalSize() == 1) {  // Scalar case
+            vload_decls += " = (" + toCLType(params.inputs[i].GetDType()) + "8)(input" + toCodeString(i) + "[0]";
+        } else {  // Buffer case
+            vload_decls += " = vload8(" + GetVload8InputIndex(params, i) + ", input" + toCodeString(i);
+        }
+        vload_decls += ");";
+    }
+    return vload_decls;
+}
+
 JitConstants EltwiseKernelBase::MakeLoadJitConstants(const eltwise_params& params, bool useVload8) const {
     JitConstants jit = {};
-    std::string vload_decls;
 
     for (size_t op_num = 0; op_num < params.operations.size(); op_num++) {
         const std::string op_num_str = toCodeString(op_num);
@@ -530,16 +543,7 @@ JitConstants EltwiseKernelBase::MakeLoadJitConstants(const eltwise_params& param
     }
 
     if (useVload8) {
-        for (size_t i = 0; i < params.inputs.size(); i++) {
-            vload_decls += "\\\n\tconst " + toCLType(params.inputs[i].GetDType()) + "8 in" + toCodeString(i);
-            if (params.inputs[i].PhysicalSize() == 1) {  // Scalar case
-                vload_decls += " = (" + toCLType(params.inputs[i].GetDType()) + "8)(input" + toCodeString(i) + "[0]";
-            } else {  // Buffer case
-                vload_decls += " = vload8(" + GetVload8InputIndex(params, i) + ", input" + toCodeString(i);
-            }
-            vload_decls += ");";
-        }
-        jit.AddConstant(MakeJitConstant("VLOAD_DECLS", vload_decls));
+        jit.AddConstant(MakeJitConstant("VLOAD_DECLS", GetVloadDecls(params)));
     }
     return jit;
 }

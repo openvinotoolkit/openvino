@@ -15,6 +15,7 @@
 #include "concatenation_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
+#include "crop_inst.h"
 #include "eltwise_inst.h"
 #include "fully_connected_inst.h"
 #include "intel_gpu/graph/program.hpp"
@@ -385,11 +386,16 @@ public:
             }
         }
 
-        if ((!dep->can_be_optimized() || !dep->is_runtime_skippable()) &&
-            ((node->can_be_optimized() && !node->is_runtime_skippable()) || !dep->can_be_optimized())) {
+        const bool dep_contig_crop = dep->is_type<crop>() && dep->as<crop>().can_runtime_contiguous_subbuffer();
+        const bool node_contig_crop = node->is_type<crop>() && node->as<crop>().can_runtime_contiguous_subbuffer();
+        const bool dep_runtime_alias = dep->is_runtime_skippable() || dep_contig_crop;
+        const bool node_runtime_alias = node->is_runtime_skippable() || node_contig_crop;
+
+        if ((!dep->can_be_optimized() || !dep->is_runtime_skippable()) && !dep_contig_crop &&
+            ((node->can_be_optimized() && !node_runtime_alias) || (!dep->can_be_optimized() && !dep_contig_crop))) {
             node->add_memory_dependency(*dep);
         } else {
-            if (node->is_runtime_skippable() || dep->is_runtime_skippable() || dep->can_be_optimized()) {
+            if (node_runtime_alias || dep_runtime_alias || dep->can_be_optimized()) {
                 node->add_memory_dependency(*dep);
             }
 

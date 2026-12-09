@@ -33,6 +33,25 @@ JitConstants RMSKernelBase::GetJitConstants(const rms_params& params, RMSKernelB
     const auto normalization_axis = GetNormalizationAxis(params);
     jit.AddConstant(MakeJitConstant("EPSILON", params.epsilon));
     jit.AddConstant(MakeJitConstant("ELEMENTWISE_AFFINE", params.elementwise_affine));
+    jit.AddConstant(MakeJitConstant("HAS_RESIDUAL_INPUT", params.has_residual_input ? 1 : 0));
+    jit.AddConstant(MakeJitConstant("EMIT_RESIDUAL_SUM", params.emit_residual_sum ? 1 : 0));
+    if (params.has_residual_input) {
+        const size_t res_idx = params.elementwise_affine ? 2 : 1;
+        const std::string res_prefix = "INPUT" + std::to_string(res_idx);
+        const size_t res_channels = res_idx < params.inputs.size()
+                                        ? DataTensor::ChannelsCount(params.inputs[res_idx].GetLayout())
+                                        : size_t{4};
+        const std::string res_get_idx = (res_channels == 5)
+                                            ? (res_prefix + "_GET_INDEX((b), (f), (z), (y), (x))")
+                                            : (res_prefix + "_GET_INDEX((b), (f), (y), (x))");
+        jit.AddConstants({
+            MakeJitConstant("RESIDUAL_BATCH_NUM", res_prefix + "_BATCH_NUM"),
+            MakeJitConstant("RESIDUAL_FEATURE_NUM", res_prefix + "_FEATURE_NUM"),
+            MakeJitConstant("RESIDUAL_SIZE_Z", res_prefix + "_SIZE_Z"),
+            MakeJitConstant("RESIDUAL_SIZE_Y", res_prefix + "_SIZE_Y"),
+            MakeJitConstant("RESIDUAL_GET_INDEX(b, f, z, y, x)", res_get_idx),
+        });
+    }
     jit.AddConstant(MakeJitConstant("INPUT_RANK", params.ov_input_rank));
     jit.AddConstants({
         MakeJitConstant("NORMALIZE_BATCH", normalization_axis == Tensor::DataChannelName::BATCH),
@@ -126,10 +145,14 @@ KernelsData RMSKernelBase::GetCommonKernelsData(const Params& params) const {
     GetUpdateDispatchDataFunc(kd);
 
     auto& kernel = kd.kernels[0];
-    auto inputs_count = orgParams.elementwise_affine ? 2 : 1;
-    const bool has_dynamic_quantize = std::any_of(orgParams.fused_ops.begin(), orgParams.fused_ops.end(), [](const fused_operation_desc& fused_op) {
+    auto inputs_count = (orgParams.elementwise_affine ? 2 : 1) + (orgParams.has_residual_input ? 1 : 0);
+    const auto dq_it = std::find_if(orgParams.fused_ops.begin(), orgParams.fused_ops.end(), [](const fused_operation_desc& fused_op) {
         return fused_op.GetType() == KernelType::DYNAMIC_QUANTIZE;
     });
+    const bool has_dynamic_quantize = dq_it != orgParams.fused_ops.end();
+    const size_t dq_outputs_count = has_dynamic_quantize ? dq_it->output_tensors.size() : 1;
+    const int outputs_count = static_cast<int>(std::max(orgParams.outputs.size(),
+                                                        dq_outputs_count + (orgParams.emit_residual_sum ? 1 : 0)));
     FillCLKernelData(kernel,
                      dispatchData,
                      params.engineInfo,
@@ -141,7 +164,7 @@ KernelsData RMSKernelBase::GetCommonKernelsData(const Params& params) const {
                      false,
                      inputs_count,
                      GetFusedPrimitiveInputsCount(params),
-                     has_dynamic_quantize ? 2 : 1,
+                     outputs_count,
                      orgParams.is_shape_agnostic);
 
     return {kd};

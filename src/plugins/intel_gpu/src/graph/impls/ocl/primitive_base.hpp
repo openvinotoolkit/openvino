@@ -26,12 +26,46 @@
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 
-#include <vector>
+#include <array>
+#include <cstdint>
 #include <list>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace cldnn {
+struct crop;
+struct dynamic_quantize;
+struct mvn;
+struct reduce;
+struct reshape;
+struct rms;
+struct select;
+struct softmax;
+struct swiglu;
+struct tile;
+
 namespace ocl {
+
+template <typename PType>
+inline constexpr bool uses_base_ocl_arguments_v =
+    std::is_same_v<PType, rms> ||
+    std::is_same_v<PType, swiglu> ||
+    std::is_same_v<PType, permute> ||
+    std::is_same_v<PType, softmax> ||
+    std::is_same_v<PType, mvn> ||
+    std::is_same_v<PType, reduce> ||
+    std::is_same_v<PType, dynamic_quantize> ||
+    std::is_same_v<PType, concatenation> ||
+    std::is_same_v<PType, crop> ||
+    std::is_same_v<PType, broadcast> ||
+    std::is_same_v<PType, strided_slice> ||
+    std::is_same_v<PType, reshape> ||
+    std::is_same_v<PType, tile> ||
+    std::is_same_v<PType, select> ||
+    std::is_same_v<PType, scatter_update> ||
+    std::is_same_v<PType, scatter_elements_update> ||
+    std::is_same_v<PType, scatter_nd_update>;
 
 inline void validate_f4e2m1_packed_output(const layout& output_layout, const char* primitive_name) {
     if (output_layout.data_type != ov::element::f4e2m1 || output_layout.is_dynamic()) {
@@ -54,6 +88,38 @@ struct typed_primitive_impl_ocl : public typed_primitive_impl<PType> {
     std::vector<kernel::ptr> _kernels;
 
     mutable KernelDumpInfo kernel_dump_info;
+    mutable kernel_arguments_data _args_scratch;
+
+    static constexpr size_t kOclDispatchCacheCapacity = 8;
+    struct PerKernelSnap {
+        work_group_sizes workGroups;
+        arguments_desc arguments;
+        scalars_desc scalars;
+        local_memory_args_desc local_memory_args;
+        bool skip_execution = false;
+    };
+    struct OclDispatchCacheEntry {
+        std::vector<layout> input_layouts;
+        std::vector<layout> output_layouts;
+        std::vector<tensor> input_offsets;
+        bool indexed_inputs = false;
+        std::vector<PerKernelSnap> kernels_snap;
+        std::vector<kernel_selector::InternalBuffer> internal_buffers;
+        kernel_selector::Datatype internal_buffer_dt = kernel_selector::Datatype::UNSUPPORTED;
+        bool needs_sub_kernels_sync = true;
+        std::vector<int32_t> shape_info_words;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    std::array<OclDispatchCacheEntry, kOclDispatchCacheCapacity> _dispatch_lru{};
+    uint64_t _dispatch_lru_clock = 0;
+
+    void clear_dispatch_lru() {
+        for (auto& entry : _dispatch_lru) {
+            entry = OclDispatchCacheEntry{};
+        }
+        _dispatch_lru_clock = 0;
+    }
 
     typed_primitive_impl_ocl() : _kernel_data({}), _kernels({}) {}
 
@@ -91,6 +157,7 @@ struct typed_primitive_impl_ocl : public typed_primitive_impl<PType> {
 
     void load(BinaryInputBuffer& ib) override {
         primitive_impl::load(ib);
+        clear_dispatch_lru();
         ib >> make_data(&_kernel_data.internalBufferDataType, sizeof(kernel_selector::Datatype));
         ib >> _kernel_data.internalBuffers;
         ib >> _kernel_data.kernels;
@@ -116,32 +183,160 @@ struct typed_primitive_impl_ocl : public typed_primitive_impl<PType> {
     }
 
     void update(primitive_inst& inst, const kernel_impl_params& impl_params) override {
+        if (impl_params.memory_deps.empty() && !inst.has_non_constant_weights_flag()) {
+            const bool use_dyn_deps = inst.can_use_dynamic_dep_layouts(impl_params.input_layouts);
+            for (size_t s = 0; s < kOclDispatchCacheCapacity; ++s) {
+                auto& entry = _dispatch_lru[s];
+                if (!entry.valid || entry.indexed_inputs != use_dyn_deps ||
+                    entry.kernels_snap.size() != _kernel_data.kernels.size()) {
+                    continue;
+                }
+                const bool inputs_match =
+                    use_dyn_deps ? fast_indexed_layouts_equal(entry.input_layouts, impl_params.input_layouts, inst.get_dynamic_dep_indices())
+                                 : fast_layouts_equal(entry.input_layouts, impl_params.input_layouts);
+                if (!inputs_match ||
+                    !fast_layouts_equal(entry.output_layouts, impl_params.output_layouts) ||
+                    entry.input_offsets != impl_params.input_offsets) {
+                    continue;
+                }
+
+                entry.lru_tick = ++_dispatch_lru_clock;
+                if (!entry.internal_buffers.empty() || !_kernel_data.internalBuffers.empty()) {
+                    _kernel_data.internalBuffers = entry.internal_buffers;
+                }
+                _kernel_data.internalBufferDataType = entry.internal_buffer_dt;
+                _kernel_data.needs_sub_kernels_sync = entry.needs_sub_kernels_sync;
+                for (size_t k = 0; k < _kernel_data.kernels.size(); ++k) {
+                    auto& kd = _kernel_data.kernels[k];
+                    const auto& snap = entry.kernels_snap[k];
+                    kd.params.workGroups = snap.workGroups;
+                    if (kd.params.arguments != snap.arguments) {
+                        kd.params.arguments = snap.arguments;
+                    }
+                    if (!snap.scalars.empty() || !kd.params.scalars.empty()) {
+                        kd.params.scalars = snap.scalars;
+                    }
+                    if (!snap.local_memory_args.empty() || !kd.params.local_memory_args.empty()) {
+                        kd.params.local_memory_args = snap.local_memory_args;
+                    }
+                    kd.skip_execution = snap.skip_execution;
+                }
+                inst.apply_cached_shape_info(entry.shape_info_words);
+                return;
+            }
+
+            auto new_impl_params = this->canonicalize_shapes(impl_params);
+            update_dispatch_data(new_impl_params);
+            inst.update_shape_info_tensor(new_impl_params);
+
+            size_t target_slot = 0;
+            uint64_t min_tick = UINT64_MAX;
+            for (size_t s = 0; s < kOclDispatchCacheCapacity; ++s) {
+                if (!_dispatch_lru[s].valid) {
+                    target_slot = s;
+                    break;
+                }
+                if (_dispatch_lru[s].lru_tick < min_tick) {
+                    min_tick = _dispatch_lru[s].lru_tick;
+                    target_slot = s;
+                }
+            }
+
+            auto& entry = _dispatch_lru[target_slot];
+            entry.valid = true;
+            entry.indexed_inputs = use_dyn_deps;
+            if (use_dyn_deps) {
+                const auto& dyn_indices = inst.get_dynamic_dep_indices();
+                entry.input_layouts.resize(dyn_indices.size());
+                for (size_t k = 0; k < dyn_indices.size(); ++k) {
+                    entry.input_layouts[k] = impl_params.input_layouts[dyn_indices[k]];
+                }
+            } else {
+                entry.input_layouts = impl_params.input_layouts;
+            }
+            entry.output_layouts = impl_params.output_layouts;
+            entry.input_offsets = impl_params.input_offsets;
+            entry.internal_buffers = _kernel_data.internalBuffers;
+            entry.internal_buffer_dt = _kernel_data.internalBufferDataType;
+            entry.needs_sub_kernels_sync = _kernel_data.needs_sub_kernels_sync;
+            entry.kernels_snap.resize(_kernel_data.kernels.size());
+            for (size_t k = 0; k < _kernel_data.kernels.size(); ++k) {
+                const auto& kd = _kernel_data.kernels[k];
+                entry.kernels_snap[k] = PerKernelSnap{kd.params.workGroups,
+                                                      kd.params.arguments,
+                                                      kd.params.scalars,
+                                                      kd.params.local_memory_args,
+                                                      kd.skip_execution};
+            }
+            entry.shape_info_words = inst.last_written_shape_info();
+            entry.lru_tick = ++_dispatch_lru_clock;
+            return;
+        }
+
         auto new_impl_params = this->canonicalize_shapes(impl_params);
         update_dispatch_data(new_impl_params);
         inst.update_shape_info_tensor(new_impl_params);
     }
 
 protected:
-    virtual kernel_arguments_data get_arguments(const typed_primitive_inst<PType>& instance) const {
-        kernel_arguments_data args;
+    static void reset_arguments_data(kernel_arguments_data& args) {
+        args.inputs.clear();
+        args.intermediates.clear();
+        args.outputs.clear();
+        args.fused_op_inputs.clear();
+        args.weights.reset();
+        args.recurrent.reset();
+        args.hidden.reset();
+        args.cell.reset();
+        args.bias.reset();
+        args.weights_zero_points.reset();
+        args.activations_zero_points.reset();
+        args.compensation.reset();
+        args.lookup_table.reset();
+        args.scale_table.reset();
+        args.slope.reset();
+        args.shape_info.reset();
+        args.scalars = nullptr;
+        args.local_memory_args = nullptr;
+    }
 
-        for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
+    void fill_base_arguments(const typed_primitive_inst<PType>& instance, kernel_arguments_data& args) const {
+        reset_arguments_data(args);
+
+        const size_t n_in = instance.inputs_memory_count();
+        args.inputs.reserve(n_in);
+        for (size_t i = 0; i < n_in; i++) {
             args.inputs.push_back(instance.input_memory_ptr(i));
         }
 
         if (instance.has_fused_primitives()) {
-            size_t count = instance.get_fused_mem_count();
+            const size_t count = instance.get_fused_mem_count();
+            args.fused_op_inputs.reserve(count);
             for (size_t i = 0; i < count; i++) {
                 args.fused_op_inputs.push_back(instance.fused_memory(i));
             }
         }
 
-        for (size_t i = 0; i < instance.outputs_memory_count(); i++) {
+        const size_t n_out = instance.outputs_memory_count();
+        args.outputs.reserve(n_out);
+        for (size_t i = 0; i < n_out; i++) {
             args.outputs.push_back(instance.output_memory_ptr(i));
         }
 
         args.shape_info = instance.shape_info_memory_ptr();
+    }
 
+    virtual bool fill_arguments_inplace(const typed_primitive_inst<PType>& instance, kernel_arguments_data& args) const {
+        if constexpr (uses_base_ocl_arguments_v<PType>) {
+            fill_base_arguments(instance, args);
+            return true;
+        }
+        return false;
+    }
+
+    virtual kernel_arguments_data get_arguments(const typed_primitive_inst<PType>& instance) const {
+        kernel_arguments_data args;
+        fill_base_arguments(instance, args);
         return args;
     }
 
@@ -214,20 +409,31 @@ protected:
                                                                         "[GPU] Likely some issue with empty tensor handling happened");
 
         stream& stream = instance.get_network().get_stream();
+        bool args_prepared = false;
+        kernel_arguments_data fallback_args;
+        kernel_arguments_data* active_args = nullptr;
+
         for (size_t kd_idx = 0; kd_idx < _kernel_data.kernels.size(); ++kd_idx) {
             if (_kernel_data.kernels[kd_idx].skip_execution) {
                 continue;
             }
 
-            auto args = get_arguments(instance);
-            args.scalars = &_kernel_data.kernels[kd_idx].params.scalars;
-            args.local_memory_args = &_kernel_data.kernels[kd_idx].params.local_memory_args;
-
-            for (const auto& m : instance.get_intermediates_memories()) {
-                args.intermediates.push_back(m);
+            if (!args_prepared) {
+                if (fill_arguments_inplace(instance, _args_scratch)) {
+                    active_args = &_args_scratch;
+                } else {
+                    fallback_args = get_arguments(instance);
+                    active_args = &fallback_args;
+                }
+                const auto& intermediates = instance.get_intermediates_memories();
+                active_args->intermediates.insert(active_args->intermediates.end(), intermediates.begin(), intermediates.end());
+                args_prepared = true;
             }
 
-            stream.set_arguments(*_kernels[kd_idx], _kernel_data.kernels[kd_idx].params, args);
+            active_args->scalars = &_kernel_data.kernels[kd_idx].params.scalars;
+            active_args->local_memory_args = &_kernel_data.kernels[kd_idx].params.local_memory_args;
+
+            stream.set_arguments(*_kernels[kd_idx], _kernel_data.kernels[kd_idx].params, *active_args);
         }
     }
 
@@ -254,6 +460,7 @@ protected:
         if (instance.can_be_optimized()) {
             return stream.aggregate_events(events, events.size() > 1, instance.is_output());
         }
+        static const kernel_arguments_data empty_args{};
         std::vector<event::ptr> tmp_events(events);
         std::vector<event::ptr> all_events;
         OPENVINO_ASSERT(_kernels.size() == _kernel_data.kernels.size(), "[GPU] Mismatch between compiled kernels count and expected kernels data\n",
@@ -268,13 +475,6 @@ protected:
             bool needs_completion_event = instance.needs_completion_event();
 
             auto& params = _kernel_data.kernels[kd_idx].params;
-            auto args = get_arguments(instance);
-            args.scalars = &params.scalars;
-
-            for (const auto& m : instance.get_intermediates_memories()) {
-                args.intermediates.push_back(m);
-            }
-
             const auto& gws = params.workGroups.global;
             const auto& lws = params.workGroups.local;
 
@@ -282,7 +482,7 @@ protected:
                                    << "lws=[" << lws[0] << ", " << lws[1] << ", " << lws[2] << "]"
                                    << (needs_completion_event ? " has_completion_event=true" : "") << std::endl;
 
-            auto ev = stream.enqueue_kernel(*_kernels[kd_idx], params, args, tmp_events, needs_completion_event);
+            auto ev = stream.enqueue_kernel(*_kernels[kd_idx], params, empty_args, tmp_events, needs_completion_event);
             if (_kernel_data.needs_sub_kernels_sync) {
                 tmp_events = {ev};
             }

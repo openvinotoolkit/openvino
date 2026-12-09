@@ -76,6 +76,39 @@ static size_t get_match_vector_size(const dynamic_quantize_params& params) {
     return 1;
 }
 
+static size_t get_large_gs_block_num(size_t total_block_num, size_t blocks_per_group) {
+    if (blocks_per_group > 1) {
+        return (total_block_num > 32) ? 32 : total_block_num;
+    }
+    if (total_block_num <= 16) {
+        return total_block_num;
+    }
+    if (total_block_num % 16 == 0) {
+        return 16;
+    }
+    if (total_block_num % 8 == 0) {
+        return 8;
+    }
+    return 4;
+}
+
+static bool has_inner_padding_or_unaligned_offset(const DataTensor& tensor, DataLayout layout) {
+    if (tensor.GetFirstElementOffset() != 0 || tensor.GetViewOffset() != 0) {
+        return true;
+    }
+    if (layout == DataLayout::bf) {
+        const auto& f = tensor.Feature();
+        return f.pad.is_dynamic || f.pad.before != 0 || f.pad.after != 0;
+    }
+    if (layout == DataLayout::bfyx) {
+        const auto& x = tensor.X();
+        const auto& y = tensor.Y();
+        return x.pad.is_dynamic || x.pad.before != 0 || x.pad.after != 0 ||
+               y.pad.is_dynamic || y.pad.before != 0 || y.pad.after != 0;
+    }
+    return true;
+}
+
 ParamsKey DynamicQuantizeKernelOpt::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
@@ -122,11 +155,54 @@ JitConstants DynamicQuantizeKernelOpt::GetJitConstants(const dynamic_quantize_pa
     jit.AddConstant(MakeJitConstant("IS_MXFP", params.outputs[1].GetDType() == Datatype::F8E8M0 ? 1 : 0));
     jit.Merge(GetTensorFriendlyWorkGroupsJit(params.outputs[0]));
     jit.AddConstant(MakeJitConstant("TOTAL_BLOCK_NUM", total_block_num));
-    size_t block_num = (total_block_num > 32) ? 32 : total_block_num;
+    const size_t blocks_per_group =
+        (mode == DynQuanMode::LARGE_GS) ? (params.group_sizes.back() / (simd * vec_size)) : 1;
+    size_t block_num = (mode == DynQuanMode::LARGE_GS)
+                           ? get_large_gs_block_num(total_block_num, blocks_per_group)
+                           : ((total_block_num > 16) ? 16 : total_block_num);
     jit.AddConstant(MakeJitConstant("BLOCK_NUM", block_num));
 
+    const bool is_f8_f4 = cldnn::one_of(params.outputs[0].GetDType(),
+                                        {Datatype::F4E2M1, Datatype::F8E4M3, Datatype::F8E5M2, Datatype::F8E8M0});
+    const bool is_in_16bit = cldnn::one_of(params.inputs[0].GetDType(), {Datatype::F16, Datatype::BF16});
+    const bool is_out_8bit_int = cldnn::one_of(params.outputs[0].GetDType(), {Datatype::INT8, Datatype::UINT8});
+    const bool valid_x_stride = (mode == DynQuanMode::PER_TOKEN) ||
+                                (params.outputs[0].GetLayout() == DataLayout::bf) ||
+                                (!params.inputs[0].X().is_dynamic && params.inputs[0].X().v <= 1 &&
+                                 !params.outputs[0].X().is_dynamic && params.outputs[0].X().v <= 1);
+    const bool can_use_sg_block_io = !is_f8_f4 &&
+                                     is_in_16bit &&
+                                     is_out_8bit_int &&
+                                     (vec_size == 2 || vec_size == 4 || vec_size == 8) &&
+                                     params.inputs[0].SimpleLayout() &&
+                                     params.outputs[0].SimpleLayout() &&
+                                     !has_inner_padding_or_unaligned_offset(params.inputs[0], params.inputs[0].GetLayout()) &&
+                                     !has_inner_padding_or_unaligned_offset(params.outputs[0], params.outputs[0].GetLayout()) &&
+                                     valid_x_stride &&
+                                     ((total_block_num * simd * vec_size) % 16 == 0);
+    jit.AddConstant(MakeJitConstant("CAN_USE_SG_BLOCK_IO", can_use_sg_block_io ? 1 : 0));
+
+    auto has_no_padding_or_offset = [](const DataTensor& tensor) {
+        if (!tensor.SimpleLayout() || tensor.GetFirstElementOffset() != 0 || tensor.GetViewOffset() != 0) {
+            return false;
+        }
+        for (const auto& dim : tensor.GetDims()) {
+            if (dim.pad.is_dynamic || dim.pad.before != 0 || dim.pad.after != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool can_use_flat_offset = can_use_sg_block_io &&
+                                     (params.outputs.size() >= 2) &&
+                                     (bf_size.second == total_block_num * simd * vec_size) &&
+                                     (mode != DynQuanMode::LARGE_GS || (blocks_per_group > 0 && (total_block_num % blocks_per_group) == 0)) &&
+                                     has_no_padding_or_offset(params.inputs[0]) &&
+                                     std::all_of(params.outputs.begin(), params.outputs.end(), has_no_padding_or_offset);
+    jit.AddConstant(MakeJitConstant("CAN_USE_FLAT_OFFSET", can_use_flat_offset ? 1 : 0));
+
     if (mode == DynQuanMode::PER_TOKEN)  {
-        size_t aligned_block_num = (total_block_num > 32) ? Align(total_block_num, 32) : total_block_num;
+        size_t aligned_block_num = (total_block_num > 16) ? Align(total_block_num, 16) : total_block_num;
         jit.AddConstant(MakeJitConstant("ALIGNED_BLOCK_NUM", aligned_block_num));
     }
 
@@ -145,11 +221,13 @@ CommonDispatchData DynamicQuantizeKernelOpt::SetDefault(const dynamic_quantize_p
         auto vec_size = get_match_vector_size(params);
         auto bf_size = get_input_bf_size(params);
         const size_t total_block_num = bf_size.second / (simd * vec_size);
+        const size_t blocks_per_group = params.group_sizes.back() / (simd * vec_size);
         size_t batch = bf_size.first;
-        size_t block_num = (total_block_num > 32) ? 32 : total_block_num;
-        // Pad up to a multiple of block_num so GWS stays divisible by LWS; the kernel
-        // ignores out-of-range work-items via its is_valid_block check.
-        size_t dispatch_block_num = Align(total_block_num, block_num);
+        size_t block_num = get_large_gs_block_num(total_block_num, blocks_per_group);
+        // When blocks_per_group == 1, each subgroup quantizes a full group without SLM
+        // synchronization, so one WG of block_num subgroups loops across all groups of a row.
+        // For blocks_per_group > 1, pad up to a multiple of block_num so GWS stays divisible by LWS.
+        size_t dispatch_block_num = (blocks_per_group == 1) ? block_num : Align(total_block_num, block_num);
 
         dispatchData.gws = {simd, dispatch_block_num, batch};
         dispatchData.lws = {simd, block_num, 1};
@@ -158,7 +236,7 @@ CommonDispatchData DynamicQuantizeKernelOpt::SetDefault(const dynamic_quantize_p
         auto bf_size = get_input_bf_size(params);
         size_t total_block_num = bf_size.second / (simd * vec_size);
         size_t batch = bf_size.first;
-        size_t block_num = (total_block_num > 32) ? 32 : total_block_num;
+        size_t block_num = (total_block_num > 16) ? 16 : total_block_num;
 
         dispatchData.gws = {simd, block_num, batch};
         dispatchData.lws = {simd, block_num, 1};

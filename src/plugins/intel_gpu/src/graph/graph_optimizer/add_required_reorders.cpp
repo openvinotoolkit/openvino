@@ -24,11 +24,12 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
     bool has_paddings = false;
     bool use_onednn = false;
     for (size_t idx = 0; idx < node.get_dependencies().size(); idx++) {
-        const auto& input = node.get_dependency(idx);
+        const auto [input_ptr, port] = node.get_dependency_with_port(idx);
+        auto& input = *input_ptr;
         if (!input.is_in_data_flow() || input.is_constant()) {
             continue;
         }
-        if (input.get_output_layout().data_padding) {
+        if (input.get_output_layout(false, static_cast<size_t>(port)).data_padding) {
             has_paddings = true;
             break;
         }
@@ -86,7 +87,9 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
                     } else {
-                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id(), input.id(), layout_wo_padding);
+                        auto new_reorder = std::make_shared<reorder>(input.id() + "_padding_reorder_" + node.id() + "_p" + std::to_string(idx),
+                                                                     input_info(input.id(), port),
+                                                                     layout_wo_padding);
                         auto& new_reorder_node = p.get_or_create(new_reorder);
                         p.add_intermediate(new_reorder_node, node, idx);
                         new_reorder_node.recalc_output_layouts(false);
@@ -167,14 +170,6 @@ If not than required reorder is added to the network.
 Add a reorder in between node and usr
 */
 void add_required_reorders::add_reorder(program& p, program_node* node, program_node* usr, bool keep_original_dt) {
-    layout reorder_layout = node->get_output_layout();
-    reorder_layout.format = usr->get_output_layout().format;
-    reorder_layout.data_type = usr->get_output_layout().data_type;
-
-    if (keep_original_dt) {
-        reorder_layout.data_type = node->get_output_layout().data_type;
-    }
-
     // dep index in reorder id distinguishes multi-port edges; otherwise add_intermediate fails on the second pass.
     auto it = std::find_if(usr->get_dependencies().begin(), usr->get_dependencies().end(), [&](const std::pair<program_node*, int32_t>& dep) {
         return node == dep.first;
@@ -186,8 +181,19 @@ void add_required_reorders::add_reorder(program& p, program_node* node, program_
     if (idx < 0 || (size_t)idx >= usr->get_dependencies().size()) {
         throw std::runtime_error("Internal Error: container index out of range exception.");
     }
+    const auto dep_port = it->second;
 
-    auto new_reorder = std::make_shared<reorder>(node->id() + "_reorder_" + usr->id() + "_p" + std::to_string(idx), node->id(), reorder_layout);
+    layout reorder_layout = node->get_output_layout(true, static_cast<size_t>(dep_port));
+    reorder_layout.format = usr->get_output_layout().format;
+    reorder_layout.data_type = usr->get_output_layout().data_type;
+
+    if (keep_original_dt) {
+        reorder_layout.data_type = node->get_output_layout(true, static_cast<size_t>(dep_port)).data_type;
+    }
+
+    auto new_reorder = std::make_shared<reorder>(node->id() + "_reorder_" + usr->id() + "_p" + std::to_string(idx),
+                                                 input_info(node->id(), dep_port),
+                                                 reorder_layout);
     auto& new_reorder_node = p.get_or_create(new_reorder);
     new_reorder_node.set_output_layout(reorder_layout, false);
 
@@ -261,19 +267,23 @@ void add_required_reorders::run(program& p) {
         if (usr->is_type<eltwise>()) {
             for (size_t i = 0; i < usr->get_dependencies().size(); i++) {
                 auto& eltwise_node = usr->as<eltwise>();
-                auto& dep = usr->get_dependency(i);
+                auto [dep_ptr, dep_port] = usr->get_dependency_with_port(i);
+                auto& dep = *dep_ptr;
                 if (!dep.is_in_data_flow() || dep.is_constant()) {
                     continue;
                 }
-                auto dep_layout = dep.get_output_layout();
+                auto dep_layout = dep.get_output_layout(true, static_cast<size_t>(dep_port));
                 auto out_layout = usr->get_output_layout();
                 bool required_reorder = (format::dimension(out_layout.format) != format::dimension(dep_layout.format)) ||
                                         (usr->is_in_shape_of_subgraph() && (out_layout.data_type != dep_layout.data_type));
                 required_reorder &= !eltwise_node.need_align_for_numpy_broadcast(dep_layout);
                 if (required_reorder) {
-                    auto new_reorder = std::make_shared<reorder>(dep.id() + "_reorder_" + usr->id(), dep.id(), out_layout.format, out_layout.data_type);
+                    auto new_reorder = std::make_shared<reorder>(dep.id() + "_reorder_" + usr->id() + "_p" + std::to_string(i),
+                                                                 input_info(dep.id(), dep_port),
+                                                                 out_layout.format,
+                                                                 out_layout.data_type);
                     auto& new_reorder_node = p.get_or_create(new_reorder);
-                    p.add_intermediate(new_reorder_node, *usr, dep);
+                    p.add_intermediate(new_reorder_node, *usr, i);
                     new_reorder_node.recalc_output_layouts(false);
                 }
             }
@@ -354,13 +364,14 @@ void add_required_reorders::run(program& p) {
         layout original_layout = usr->get_output_layout();
 
         for (const auto& node : usr->get_dependencies()) {
+            const auto dep_fmt = node.first->get_output_layout(true, static_cast<size_t>(node.second)).format;
             if (!node.first->is_in_data_flow() && !weights_data) {
-                if (cldnn::format::dimension(original_layout.format) == cldnn::format::dimension(node.first->get_output_layout().format)) {
+                if (cldnn::format::dimension(original_layout.format) == cldnn::format::dimension(dep_fmt)) {
                     /*
                         ToDo: Here we should handle also the situation where primitive usr has data inputs in different
                        formats
                     */
-                    layout current_layout(original_layout.get_partial_shape(), original_layout.data_type, node.first->get_output_layout().format);
+                    layout current_layout(original_layout.get_partial_shape(), original_layout.data_type, dep_fmt);
                     usr->set_output_layout(current_layout, false);
                     if (usr->type()->has_impl_for(*usr)) {
                         correct_layout_selected = true;
@@ -374,10 +385,11 @@ void add_required_reorders::run(program& p) {
             std::vector<cldnn::format> preferred_layout_formats;
             size_t max_in_dims = std::max(cldnn::format::dimension(original_layout.format), static_cast<size_t>(4));
             for (const auto& node : usr->get_dependencies()) {
-                if (format::is_weights_format(node.first->get_output_layout().format)) {
+                const auto dep_fmt = node.first->get_output_layout(true, static_cast<size_t>(node.second)).format;
+                if (format::is_weights_format(dep_fmt)) {
                     continue;
                 }
-                max_in_dims = std::max(cldnn::format::dimension(node.first->get_output_layout().format), max_in_dims);
+                max_in_dims = std::max(cldnn::format::dimension(dep_fmt), max_in_dims);
             }
             // This list of preferred layouts has been selected arbitrarily due to developers' experience
             preferred_layout_formats = {cldnn::format::get_default_format(max_in_dims)};

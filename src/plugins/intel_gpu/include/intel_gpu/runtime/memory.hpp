@@ -133,7 +133,7 @@ struct memory {
     }
 #endif
 
-    std::shared_ptr<MemoryTracker> get_mem_tracker() const { return m_mem_tracker; }
+    const std::shared_ptr<MemoryTracker>& get_mem_tracker() const { return m_mem_tracker; }
     bool from_memory_pool = false;
 
 protected:

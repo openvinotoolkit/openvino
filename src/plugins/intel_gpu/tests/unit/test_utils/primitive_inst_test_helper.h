@@ -37,5 +37,23 @@ public:
     static memory::ptr get_cached_weights(const std::shared_ptr<primitive_inst>& inst, const layout& weights_layout) {
         return inst->_reordered_weights_cache.get(weights_layout);
     }
+    static bool is_value_purely_from_shapes(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_value_purely_from_shapes;
+    }
+    static bool can_cache_output_layouts(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_can_cache_output_layouts;
+    }
+    static bool can_memoize_shape_subgraph(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_can_memoize_shape_subgraph;
+    }
+    static size_t num_output_layout_shape_roots(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_num_output_layout_shape_roots;
+    }
+    static uint64_t get_shape_memo_hit_count(const primitive_inst& inst) {
+        return inst._shape_memo_hit_count;
+    }
+    static uint64_t get_shape_memo_hit_count(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_shape_memo_hit_count;
+    }
 };
 }  // namespace cldnn

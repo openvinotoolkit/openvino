@@ -27,6 +27,17 @@ ParamsKey RMSKernelRef::GetSupportedKey() const {
     return k;
 }
 
+bool RMSKernelRef::Validate(const Params& p) const {
+    if (!Parent::Validate(p)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+    const auto& params = static_cast<const rms_params&>(p);
+    if (params.has_residual_input || params.emit_residual_sum) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+    return true;
+}
+
 JitConstants RMSKernelRef::GetJitConstants(const rms_params& params, DispatchData dispatchData) const {
     auto jit = Parent::GetJitConstants(params, dispatchData);
 

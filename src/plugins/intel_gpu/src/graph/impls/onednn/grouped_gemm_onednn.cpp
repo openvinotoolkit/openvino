@@ -42,6 +42,7 @@ protected:
 
     std::unordered_map<int, dnnl::memory> get_arguments(grouped_matmul_inst& instance) const override {
         std::unordered_map<int, dnnl::memory> args;
+        const uint32_t net_id = instance.get_network().get_id();
 
         auto& input = instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::INPUT);
         auto& weights = instance.input_memory(grouped_matmul::GroupedMatmulInputIdx::WEIGHT);
@@ -49,7 +50,7 @@ protected:
         auto& output = instance.output_memory(0);
 
         args.insert({DNNL_ARG_SRC, input.get_onednn_grouped_memory(_pd.src_desc(0), offsets)});
-        args.insert({DNNL_ARG_WEIGHTS, weights.get_onednn_memory(_pd.weights_desc(0), 0)});
+        args.insert({DNNL_ARG_WEIGHTS, get_cached_onednn_memory(net_id, DNNL_ARG_WEIGHTS, weights, _pd.weights_desc(0), 0)});
         args.insert({DNNL_ARG_DST, output.get_onednn_grouped_memory(_pd.dst_desc(0), offsets)});
 
         const auto& prim = instance.get_impl_params()->typed_desc<grouped_matmul>();
@@ -85,7 +86,8 @@ protected:
                 OPENVINO_THROW("[GPU] grouped_matmul scale must be rank 2 or 3, got ", scale_shape.size());
             }
             dnnl::memory::desc scale_md(scale_dims, convert_data_type(scale_mem->get_layout().data_type), scale_fmt);
-            args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scale_mem->get_onednn_memory(scale_md, 0)});
+            constexpr int scale_arg_key = DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS;
+            args.insert({scale_arg_key, get_cached_onednn_memory(net_id, scale_arg_key, *scale_mem, scale_md, 0)});
 
             if (prim->decompression_zero_point.is_valid()) {
                 auto zp_mem = instance.dep_memory_ptr(idx++);
@@ -97,7 +99,8 @@ protected:
                                 "[GPU] OneDNN requires that grouped_matmul zero-point shape ", zp_shape,
                                 " must match scale shape ", scale_shape);
                 dnnl::memory::desc zp_md(scale_dims, zp_dt, scale_fmt);
-                args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp_mem->get_onednn_memory(zp_md, 0)});
+                constexpr int zp_arg_key = DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS;
+                args.insert({zp_arg_key, get_cached_onednn_memory(net_id, zp_arg_key, *zp_mem, zp_md, 0)});
             }
         }
 

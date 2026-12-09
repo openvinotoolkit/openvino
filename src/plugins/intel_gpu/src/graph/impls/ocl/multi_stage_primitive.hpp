@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <list>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -27,6 +30,8 @@
 #include "registry/implementation_map.hpp"
 
 namespace cldnn {
+struct gemm;
+
 namespace ocl {
 
 /*
@@ -37,6 +42,39 @@ struct multi_stage_primitive : public typed_primitive_impl<PType> {
     std::vector<kernel_selector::kernel_data> _kernels_data;
     std::vector<kernel::ptr> _kernels;
     mutable KernelDumpInfo kernel_dump_info;
+
+    static constexpr size_t kMultiStageDispatchCacheCapacity = 8;
+    struct PerKernelSnap {
+        work_group_sizes workGroups;
+        arguments_desc arguments;
+        scalars_desc scalars;
+        local_memory_args_desc local_memory_args;
+        bool skip_execution = false;
+    };
+    struct PerStageSnap {
+        std::vector<PerKernelSnap> kernels_snap;
+        std::vector<kernel_selector::InternalBuffer> internal_buffers;
+        kernel_selector::Datatype internal_buffer_dt = kernel_selector::Datatype::UNSUPPORTED;
+        bool needs_sub_kernels_sync = true;
+    };
+    struct MultiStageDispatchCacheEntry {
+        std::vector<layout> input_layouts;
+        std::vector<layout> output_layouts;
+        bool indexed_inputs = false;
+        std::vector<PerStageSnap> stages_snap;
+        std::vector<int32_t> shape_info_words;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    std::array<MultiStageDispatchCacheEntry, kMultiStageDispatchCacheCapacity> _dispatch_lru{};
+    uint64_t _dispatch_lru_clock = 0;
+
+    void clear_dispatch_lru() {
+        for (auto& entry : _dispatch_lru) {
+            entry = MultiStageDispatchCacheEntry{};
+        }
+        _dispatch_lru_clock = 0;
+    }
 
     multi_stage_primitive() : _kernels_data({}), _kernels({}) {}
 
@@ -77,6 +115,7 @@ struct multi_stage_primitive : public typed_primitive_impl<PType> {
 
     void load(BinaryInputBuffer& ib) override {
         primitive_impl::load(ib);
+        clear_dispatch_lru();
         size_t kernels_size;
         ib >> kernels_size;
         _kernels_data.resize(kernels_size);
@@ -91,6 +130,114 @@ struct multi_stage_primitive : public typed_primitive_impl<PType> {
     }
 
     void update(primitive_inst& inst, const kernel_impl_params& impl_params) override {
+        if constexpr (std::is_same_v<PType, gemm>) {
+            if (impl_params.memory_deps.empty() && !inst.has_non_constant_weights_flag()) {
+                const bool use_dyn_deps = inst.can_use_dynamic_dep_layouts(impl_params.input_layouts);
+                for (size_t s = 0; s < kMultiStageDispatchCacheCapacity; ++s) {
+                    auto& entry = _dispatch_lru[s];
+                    if (!entry.valid || entry.indexed_inputs != use_dyn_deps ||
+                        entry.stages_snap.size() != _kernels_data.size()) {
+                        continue;
+                    }
+                    const bool inputs_match =
+                        use_dyn_deps ? fast_indexed_layouts_equal(entry.input_layouts, impl_params.input_layouts, inst.get_dynamic_dep_indices())
+                                     : fast_layouts_equal(entry.input_layouts, impl_params.input_layouts);
+                    if (!inputs_match || !fast_layouts_equal(entry.output_layouts, impl_params.output_layouts)) {
+                        continue;
+                    }
+                    bool kernel_counts_match = true;
+                    for (size_t st = 0; st < _kernels_data.size(); ++st) {
+                        if (entry.stages_snap[st].kernels_snap.size() != _kernels_data[st].kernels.size()) {
+                            kernel_counts_match = false;
+                            break;
+                        }
+                    }
+                    if (!kernel_counts_match) {
+                        continue;
+                    }
+
+                    entry.lru_tick = ++_dispatch_lru_clock;
+                    for (size_t st = 0; st < _kernels_data.size(); ++st) {
+                        auto& kd_stage = _kernels_data[st];
+                        const auto& st_snap = entry.stages_snap[st];
+                        if (!st_snap.internal_buffers.empty() || !kd_stage.internalBuffers.empty()) {
+                            kd_stage.internalBuffers = st_snap.internal_buffers;
+                        }
+                        kd_stage.internalBufferDataType = st_snap.internal_buffer_dt;
+                        kd_stage.needs_sub_kernels_sync = st_snap.needs_sub_kernels_sync;
+                        for (size_t k = 0; k < kd_stage.kernels.size(); ++k) {
+                            auto& kd = kd_stage.kernels[k];
+                            const auto& ksnap = st_snap.kernels_snap[k];
+                            kd.params.workGroups = ksnap.workGroups;
+                            if (kd.params.arguments != ksnap.arguments) {
+                                kd.params.arguments = ksnap.arguments;
+                            }
+                            if (!ksnap.scalars.empty() || !kd.params.scalars.empty()) {
+                                kd.params.scalars = ksnap.scalars;
+                            }
+                            if (!ksnap.local_memory_args.empty() || !kd.params.local_memory_args.empty()) {
+                                kd.params.local_memory_args = ksnap.local_memory_args;
+                            }
+                            kd.skip_execution = ksnap.skip_execution;
+                        }
+                    }
+                    inst.apply_cached_shape_info(entry.shape_info_words);
+                    return;
+                }
+
+                auto new_impl_params = this->canonicalize_shapes(impl_params);
+                update_dispatch_data(new_impl_params);
+                inst.update_shape_info_tensor(new_impl_params);
+
+                size_t target_slot = 0;
+                uint64_t min_tick = UINT64_MAX;
+                for (size_t s = 0; s < kMultiStageDispatchCacheCapacity; ++s) {
+                    if (!_dispatch_lru[s].valid) {
+                        target_slot = s;
+                        break;
+                    }
+                    if (_dispatch_lru[s].lru_tick < min_tick) {
+                        min_tick = _dispatch_lru[s].lru_tick;
+                        target_slot = s;
+                    }
+                }
+
+                auto& entry = _dispatch_lru[target_slot];
+                entry.valid = true;
+                entry.indexed_inputs = use_dyn_deps;
+                if (use_dyn_deps) {
+                    const auto& dyn_indices = inst.get_dynamic_dep_indices();
+                    entry.input_layouts.resize(dyn_indices.size());
+                    for (size_t k = 0; k < dyn_indices.size(); ++k) {
+                        entry.input_layouts[k] = impl_params.input_layouts[dyn_indices[k]];
+                    }
+                } else {
+                    entry.input_layouts = impl_params.input_layouts;
+                }
+                entry.output_layouts = impl_params.output_layouts;
+                entry.stages_snap.resize(_kernels_data.size());
+                for (size_t st = 0; st < _kernels_data.size(); ++st) {
+                    const auto& kd_stage = _kernels_data[st];
+                    auto& st_snap = entry.stages_snap[st];
+                    st_snap.internal_buffers = kd_stage.internalBuffers;
+                    st_snap.internal_buffer_dt = kd_stage.internalBufferDataType;
+                    st_snap.needs_sub_kernels_sync = kd_stage.needs_sub_kernels_sync;
+                    st_snap.kernels_snap.resize(kd_stage.kernels.size());
+                    for (size_t k = 0; k < kd_stage.kernels.size(); ++k) {
+                        const auto& kd = kd_stage.kernels[k];
+                        st_snap.kernels_snap[k] = PerKernelSnap{kd.params.workGroups,
+                                                                kd.params.arguments,
+                                                                kd.params.scalars,
+                                                                kd.params.local_memory_args,
+                                                                kd.skip_execution};
+                    }
+                }
+                entry.shape_info_words = inst.last_written_shape_info();
+                entry.lru_tick = ++_dispatch_lru_clock;
+                return;
+            }
+        }
+
         auto new_impl_params = this->canonicalize_shapes(impl_params);
         update_dispatch_data(new_impl_params);
         inst.update_shape_info_tensor(new_impl_params);

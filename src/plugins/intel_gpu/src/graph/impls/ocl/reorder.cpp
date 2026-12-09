@@ -35,11 +35,11 @@ struct reorder_impl : typed_primitive_impl_ocl<reorder> {
     }
 
 protected:
-    kernel_arguments_data get_arguments(const reorder_inst& instance) const override {
-        kernel_arguments_data args = parent::get_arguments(instance);
+    bool fill_arguments_inplace(const reorder_inst& instance, kernel_arguments_data& args) const override {
+        parent::fill_base_arguments(instance, args);
         if (instance.has_node() && instance.has_mean()) {
             auto* input = &instance.input_memory();
-            auto input_layout = input->get_layout();
+            const auto& input_layout = input->get_layout();
 
             if (input_layout.format == cldnn::format::nv12) {
                 args.bias = instance.mean_nv12_memory();
@@ -47,6 +47,12 @@ protected:
                 args.bias = instance.mean_memory();
             }
         }
+        return true;
+    }
+
+    kernel_arguments_data get_arguments(const reorder_inst& instance) const override {
+        kernel_arguments_data args;
+        fill_arguments_inplace(instance, args);
         return args;
     }
 

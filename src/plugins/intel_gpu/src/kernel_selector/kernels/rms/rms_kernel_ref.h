@@ -26,6 +26,7 @@ protected:
             FusedOpType::REORDER
         };
     }
+    bool Validate(const Params& p) const override;
     JitConstants GetJitConstants(const rms_params& params, DispatchData dispatchData) const override;
 };
 }  // namespace kernel_selector

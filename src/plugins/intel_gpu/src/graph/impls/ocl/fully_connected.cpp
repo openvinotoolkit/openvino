@@ -57,23 +57,42 @@ struct fully_connected_impl : typed_primitive_impl_ocl<fully_connected> {
     }
 
 protected:
-    kernel_arguments_data get_arguments(const typed_primitive_inst<fully_connected>& instance) const override {
-        kernel_arguments_data args = parent::get_arguments(instance);
+    bool fill_arguments_inplace(const typed_primitive_inst<fully_connected>& instance, kernel_arguments_data& args) const override {
+        parent::reset_arguments_data(args);
         const auto& desc = instance.get_typed_desc<fully_connected>();
 
-        args.weights = instance.weights_memory();
-        args.bias = instance.bias_term() ? instance.bias_memory() : nullptr;
-
-        args.inputs = {instance.input_memory_ptr(0)};
+        args.inputs.push_back(instance.input_memory_ptr(0));
         size_t in_id = instance.bias_term() ? 3 : 2;
         if (desc->decompression_scale.is_valid()) {
             args.inputs.push_back(instance.dep_memory_ptr(in_id++));
         }
-
         if (desc->decompression_zero_point.is_valid()) {
             args.inputs.push_back(instance.dep_memory_ptr(in_id));
         }
 
+        if (instance.has_fused_primitives()) {
+            const size_t count = instance.get_fused_mem_count();
+            args.fused_op_inputs.reserve(count);
+            for (size_t i = 0; i < count; i++) {
+                args.fused_op_inputs.push_back(instance.fused_memory(i));
+            }
+        }
+
+        const size_t n_out = instance.outputs_memory_count();
+        args.outputs.reserve(n_out);
+        for (size_t i = 0; i < n_out; i++) {
+            args.outputs.push_back(instance.output_memory_ptr(i));
+        }
+
+        args.shape_info = instance.shape_info_memory_ptr();
+        args.weights = instance.weights_memory();
+        args.bias = instance.bias_term() ? instance.bias_memory() : nullptr;
+        return true;
+    }
+
+    kernel_arguments_data get_arguments(const typed_primitive_inst<fully_connected>& instance) const override {
+        kernel_arguments_data args;
+        fill_arguments_inplace(instance, args);
         return args;
     }
 

@@ -8,6 +8,7 @@
 
 #include "activation_inst.h"
 #include "condition_inst.h"
+#include "crop_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "loop_inst.h"
@@ -783,6 +784,9 @@ void program_node::save(cldnn::BinaryOutputBuffer& ob) const {
     ob << data_flow;
     ob << in_shape_of_subgraph;
     ob << runtime_skippable;
+    if (is_type<crop>()) {
+        ob << as<crop>().can_runtime_contiguous_subbuffer();
+    }
 
     ob << output;
     ob << user_mark;
@@ -983,6 +987,11 @@ void program_node::load(cldnn::BinaryInputBuffer& ib) {
     ib >> data_flow;
     ib >> in_shape_of_subgraph;
     ib >> runtime_skippable;
+    if (is_type<crop>()) {
+        bool can_contig_subbuf = false;
+        ib >> can_contig_subbuf;
+        as<crop>().set_runtime_contiguous_subbuffer(can_contig_subbuf);
+    }
 
     ib >> output;
     ib >> user_mark;
@@ -1519,13 +1528,15 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 dnnl::memory::desc desc;
                 float alpha, beta;
 
-                cldnn::program_node& cur_node = get_dependency(cur_post_ops[cur_post_op_idx].mem_dep);
+                auto [cur_node_ptr, cur_port] = get_dependency_with_port(cur_post_ops[cur_post_op_idx].mem_dep);
+                cldnn::program_node& cur_node = *cur_node_ptr;
 
                 p_ops.get_params_binary(cur_post_op_idx, alg, desc);
                 p_ops.get_params_eltwise(prev_post_op_idx, alg, alpha, beta);
 
                 // Eltwise operations can use runtime non-constant data buffers, so check that memory buffers consist of constant data only
                 auto bin_ops_can_be_optimized =
+                    cur_port == 0 && cur_node.get_outputs_count() == 1 &&
                     cur_node.is_type<data>() && cur_node.is_constant() && cur_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
                 auto bin_add_and_eltw = alpha == 1.0F && type_is_binary_add(cur_type) && bin_ops_can_be_optimized;
@@ -1540,7 +1551,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
 
                     // Update all binary coefficients
                     if (!get_program().is_loaded_from_cache()) {
-                        size_t cur_bin_mem_size = cur_node.get_output_layout().count();
+                        size_t cur_bin_mem_size = cur_node.get_output_layout(false, static_cast<size_t>(cur_port)).count();
                         update_buf_inplace(cur_bin_mem_ptr, cur_bin_mem_size, [&](float* buf, size_t n) {
                             if (bin_add_and_eltw) {
                                 for (size_t data_idx = 0; data_idx < n; data_idx++) {
@@ -1564,13 +1575,15 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 dnnl::memory::desc desc;
                 float alpha, beta;
 
-                cldnn::program_node& prev_node = get_dependency(cur_post_ops[prev_post_op_idx].mem_dep);
+                auto [prev_node_ptr, prev_port] = get_dependency_with_port(cur_post_ops[prev_post_op_idx].mem_dep);
+                cldnn::program_node& prev_node = *prev_node_ptr;
 
                 p_ops.get_params_eltwise(cur_post_op_idx, alg, alpha, beta);
                 p_ops.get_params_binary(prev_post_op_idx, alg, desc);
 
                 // Eltwise operations can use runtime non-constant data buffers, so check that memory buffers consist of constant data only
                 auto bin_ops_can_be_optimized =
+                    prev_port == 0 && prev_node.get_outputs_count() == 1 &&
                     prev_node.is_type<data>() && prev_node.is_constant() && prev_node.get_users().size() == 1 && desc.get_data_type() == dnnl_f32;
 
                 auto eltw_and_bin_add = alpha == 1.0F && type_is_binary_add(prev_type) && bin_ops_can_be_optimized;
@@ -1585,7 +1598,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
 
                     // Update all binary coefficients
                     if (!get_program().is_loaded_from_cache()) {
-                        size_t prev_bin_mem_size = prev_node.get_output_layout().count();
+                        size_t prev_bin_mem_size = prev_node.get_output_layout(false, static_cast<size_t>(prev_port)).count();
                         update_buf_inplace(prev_bin_mem_ptr, prev_bin_mem_size, [&](float* buf, size_t n) {
                             if (eltw_and_bin_add) {
                                 for (size_t data_idx = 0; data_idx < n; data_idx++) {
@@ -1608,12 +1621,14 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
                 dnnl::algorithm alg;
                 float alpha, beta;
 
-                cldnn::program_node& prev_node = get_dependency(cur_post_ops[prev_post_op_idx].mem_dep);
+                auto [prev_node_ptr, prev_port] = get_dependency_with_port(cur_post_ops[prev_post_op_idx].mem_dep);
+                cldnn::program_node& prev_node = *prev_node_ptr;
 
                 p_ops.get_params_eltwise(cur_post_op_idx, alg, alpha, beta);
 
                 // Eltwise can be inserted into the output_scale if cur_beta is equal to 0.f
-                if (beta == 0.F && prev_node.get_output_layout().data_type == data_types::f32) {
+                if (beta == 0.F && prev_port == 0 && prev_node.get_outputs_count() == 1 && prev_node.is_type<data>() &&
+                    prev_node.get_output_layout(false, static_cast<size_t>(prev_port)).data_type == data_types::f32) {
                     memory::ptr prev_scale_mem_ptr = prev_node.as<data>().get_attached_memory_ptr();
                     if (prev_scale_mem_ptr == nullptr) {
                         throw std::runtime_error("OneDNN post-ops optimization error: nonexistent "
@@ -1622,7 +1637,7 @@ dnnl::post_ops program_node::try_optimize_post_ops(std::vector<fused_primitive_d
 
                     // Update all scale coefficients
                     if (!get_program().is_loaded_from_cache()) {
-                        size_t prev_scale_mem_size = prev_node.get_output_layout().count();
+                        size_t prev_scale_mem_size = prev_node.get_output_layout(false, static_cast<size_t>(prev_port)).count();
                         update_buf_inplace(prev_scale_mem_ptr, prev_scale_mem_size, [&](float* buf, size_t n) {
                             for (size_t data_idx = 0; data_idx < n; data_idx++) {
                                 buf[data_idx] *= alpha;
@@ -1686,7 +1701,7 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
         if (impl_params != nullptr) {
             return impl_params->get_input_layout(idx);
         }
-        return get_dependency(idx).get_output_layout();
+        return this->get_input_layout(idx);
     };
 
     const auto& get_output_layout = [&]() -> cldnn::layout {

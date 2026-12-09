@@ -25,7 +25,7 @@ void handle_reshape::run(program& p) {
         auto* node = (*node_itr++);
         program_helpers::do_for_types<reshape>(*node, [&p](reshape_node& node) {
             auto& input_node = node.input();
-            auto input_lay = input_node.get_output_layout();
+            auto input_lay = node.get_input_layout(0);
             auto output_lay = node.get_output_layout();
 
             if (!node.is_in_place() ||
@@ -210,7 +210,7 @@ void handle_reshape::run(program& p) {
                 }
             }
 
-            auto input_layout = input_node.get_output_layout();
+            auto input_layout = input_node.get_output_layout(true, static_cast<size_t>(input_port));
             auto reshape_layout = node->get_output_layout();
             auto expected_reshape_format = format::get_default_format(reshape_layout.get_rank());
             auto expected_reshape_layout = layout({reshape_layout.get_partial_shape(), reshape_layout.data_type, expected_reshape_format});

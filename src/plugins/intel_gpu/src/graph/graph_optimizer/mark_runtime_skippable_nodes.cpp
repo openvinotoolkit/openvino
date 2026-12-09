@@ -3,23 +3,34 @@
 //
 
 #include <algorithm>
+#include <unordered_set>
 
+#include "assign_inst.h"
 #include "broadcast_inst.h"
+#include "condition_inst.h"
+#include "crop_inst.h"
+#include "data_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "gather_inst.h"
 #include "gemm_inst.h"
+#include "input_layout_inst.h"
 #include "kv_cache_inst.h"
+#include "loop_inst.h"
 #include "lora_inst.h"
+#include "mutable_data_inst.h"
 #include "non_max_suppression_inst.h"
 #include "non_zero_inst.h"
 #include "pass_manager.h"
 #include "permute_inst.h"
 #include "program_helpers.h"
+#include "read_value_inst.h"
 #include "resample_inst.h"
+#include "reshape_inst.h"
 #include "scatter_elements_update_inst.h"
 #include "scatter_nd_update_inst.h"
 #include "scatter_update_inst.h"
 #include "shape_of_inst.h"
+#include "stateless_kv_inst.h"
 #include "strided_slice_inst.h"
 #include "unique_inst.hpp"
 
@@ -310,5 +321,161 @@ void mark_runtime_skippable_nodes::run(program& p) {
                 GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
             }
         });
+    }
+
+    // Mark eligible unoptimized dynamic Split/VariadicSplit crops for runtime zero-copy contiguous USM subbuffer
+    // bypass (e.g. Decode T == 1 where all outer dims before crop_axis have extent 1). Run after the loop above so
+    // all upstream/downstream is_runtime_skippable() flags are already finalized.
+    GPU_DEBUG_IF(p.get_config().get_disable_runtime_buffer_fusing()) {
+        return;
+    }
+    if (!p.is_body_program() && p.get_engine().supports_allocation(allocation_type::usm_device) &&
+        p.get_engine().use_unified_shared_memory()) {
+        for (auto* node_ptr : p.get_processing_order()) {
+            if (!node_ptr->is_type<crop>()) {
+                continue;
+            }
+            auto& node = node_ptr->as<crop>();
+            if (!node.is_dynamic() || node.can_be_optimized() || node.is_runtime_skippable() || node.is_output() ||
+                node.is_input() || node.is_constant() || node.is_in_shape_of_subgraph() ||
+                node.get_primitive()->is_shape_of_subgraph_root || node.has_fused_primitives() ||
+                node.get_dependencies().empty() || node.get_users().empty()) {
+                continue;
+            }
+
+            const auto prim = node.get_primitive();
+            if (prim->op_mode != crop_ngraph_op_mode::split && prim->op_mode != crop_ngraph_op_mode::variadic_split) {
+                continue;
+            }
+            if (prim->axis < 0 || (node.get_dependencies().size() > 1 && !node.get_dependency(1).is_constant())) {
+                continue;
+            }
+            if (prim->op_mode == crop_ngraph_op_mode::variadic_split &&
+                (node.get_dependencies().size() <= 2 || !node.get_dependency(2).is_constant())) {
+                continue;
+            }
+
+            const layout in_lay = node.get_input_layout(0);
+            const layout out_lay = node.get_output_layout(false, 0);
+            if (in_lay.format != format::bfyx || out_lay.format != format::bfyx ||
+                in_lay.data_type != out_lay.data_type ||
+                !cldnn::one_of(in_lay.data_type,
+                               {data_types::f16, data_types::bf16, data_types::f32, data_types::i8, data_types::u8, data_types::i32}) ||
+                in_lay.data_padding || in_lay.data_padding.is_dynamic() ||
+                out_lay.data_padding || out_lay.data_padding.is_dynamic()) {
+                continue;
+            }
+
+            const auto& in_ps = in_lay.get_partial_shape();
+            const auto& out_ps = out_lay.get_partial_shape();
+            if (!in_ps.rank().is_static() || !out_ps.rank().is_static() ||
+                in_ps.size() != out_ps.size() || in_ps.size() < 2 || in_ps.size() > 4) {
+                continue;
+            }
+            const int64_t rank = static_cast<int64_t>(in_ps.size());
+            if (prim->axis >= rank) {
+                continue;
+            }
+
+            bool outer_can_be_unit = true;
+            for (int64_t d = 0; d < prim->axis; ++d) {
+                if (in_ps[d].is_static() && in_ps[d].get_length() != 1) {
+                    outer_can_be_unit = false;
+                    break;
+                }
+            }
+            if (!outer_can_be_unit || !out_ps[prim->axis].is_static() || out_ps[prim->axis].get_length() <= 0) {
+                continue;
+            }
+
+            size_t slice_elems = static_cast<size_t>(out_ps[prim->axis].get_length());
+            bool inner_static_match = true;
+            for (int64_t d = prim->axis + 1; d < rank; ++d) {
+                if (!in_ps[d].is_static() || !out_ps[d].is_static() ||
+                    in_ps[d].get_length() != out_ps[d].get_length() || out_ps[d].get_length() <= 0) {
+                    inner_static_match = false;
+                    break;
+                }
+                slice_elems *= static_cast<size_t>(out_ps[d].get_length());
+            }
+            if (!inner_static_match) {
+                continue;
+            }
+
+            const size_t slice_bytes = slice_elems * data_type_traits::size_of(out_lay.data_type);
+            if (slice_bytes == 0 || (slice_bytes % 16) != 0) {
+                continue;
+            }
+
+            const program_node* root_dep = &node.get_dependency(0);
+            bool valid_reshape_chain = true;
+            while (root_dep->is_type<reshape>() && root_dep->can_be_optimized() &&
+                   !root_dep->is_output() && root_dep->get_dependencies().size() >= 1) {
+                const auto& rl = root_dep->get_input_layout(0);
+                if (rl.format != format::bfyx || rl.data_type != in_lay.data_type ||
+                    rl.data_padding || rl.data_padding.is_dynamic()) {
+                    valid_reshape_chain = false;
+                    break;
+                }
+                root_dep = &root_dep->get_dependency(0);
+            }
+            if (!valid_reshape_chain) {
+                continue;
+            }
+
+            if (root_dep->is_input() || root_dep->is_output() || root_dep->is_constant() || root_dep->is_in_shape_of_subgraph() ||
+                root_dep->can_be_optimized() || root_dep->is_runtime_skippable() ||
+                root_dep->is_type<input_layout>() || root_dep->is_type<data>() || root_dep->is_type<mutable_data>() ||
+                root_dep->is_type<read_value>() || root_dep->is_type<assign>() || root_dep->is_type<kv_cache>() ||
+                root_dep->is_type<stateless_kv>() || root_dep->is_type<loop>() || root_dep->is_type<condition>() ||
+                (root_dep->is_type<concatenation>() && (root_dep->can_be_optimized() || root_dep->is_runtime_skippable())) ||
+                root_dep->is_type<crop>()) {
+                continue;
+            }
+
+            std::unordered_set<const program_node*> visited_users;
+            std::function<bool(const program_node&)> check_consumers = [&](const program_node& cur) -> bool {
+                if (cur.get_users().empty()) {
+                    return false;
+                }
+                for (const auto* u : cur.get_users()) {
+                    if (u->is_output() || u->is_in_shape_of_subgraph() || u->is_shape_infer_dep() ||
+                        u->get_primitive()->is_shape_of_subgraph_root ||
+                        u->get_preferred_impl_type() == impl_types::cpu ||
+                        u->is_type<kv_cache>() || u->is_type<stateless_kv>() || u->is_type<assign>() ||
+                        u->is_type<read_value>() || u->is_type<mutable_data>() || u->is_type<loop>() ||
+                        u->is_type<condition>() || u->is_type<lora>() || u->is_type<crop>() ||
+                        u->is_type<scatter_update>() || u->is_type<scatter_nd_update>() ||
+                        u->is_type<scatter_elements_update>() ||
+                        (u->is_type<concatenation>() && (u->can_be_optimized() || u->is_runtime_skippable()))) {
+                        return false;
+                    }
+                    if (!u->is_dynamic() && u->get_preferred_impl_type() == impl_types::onednn) {
+                        const auto reused_idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*u);
+                        if (reused_idx >= 0 && static_cast<size_t>(reused_idx) < u->get_dependencies().size() &&
+                            &u->get_dependency(static_cast<size_t>(reused_idx)) == &cur) {
+                            return false;
+                        }
+                    }
+                    const bool is_identity_reorder =
+                        u->is_type<reorder>() && !u->get_dependencies().empty() && u->is_valid_output_layout(0) &&
+                        u->get_input_layout(0).data_type == u->get_output_layout(0).data_type &&
+                        u->get_input_layout(0).format == u->get_output_layout(0).format;
+                    if (u->can_be_optimized() || u->is_runtime_skippable() || is_identity_reorder) {
+                        if (visited_users.insert(u).second && !check_consumers(*u)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+            if (!check_consumers(node)) {
+                continue;
+            }
+
+            node.set_runtime_contiguous_subbuffer(true);
+            GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id()
+                                   << " can_runtime_contiguous_subbuffer" << std::endl;
+        }
     }
 }

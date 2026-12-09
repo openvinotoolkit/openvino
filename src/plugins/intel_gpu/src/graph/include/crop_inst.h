@@ -6,8 +6,9 @@
 #include "intel_gpu/primitives/crop.hpp"
 #include "primitive_inst.h"
 
-#include <string>
+#include <array>
 #include <memory>
+#include <string>
 
 namespace cldnn {
 
@@ -15,6 +16,7 @@ template <>
 struct typed_program_node<crop> : public typed_program_node_base<crop> {
 private:
     using parent = typed_program_node_base<crop>;
+    bool _can_runtime_contiguous_subbuffer = false;
 
 public:
     using parent::parent;
@@ -23,6 +25,13 @@ public:
         support_padding_all(true);
     }
     program_node& input() const { return get_dependency(0); }
+
+    bool can_runtime_contiguous_subbuffer() const {
+        return _can_runtime_contiguous_subbuffer;
+    }
+    void set_runtime_contiguous_subbuffer(bool val) {
+        _can_runtime_contiguous_subbuffer = val;
+    }
 
     std::vector<size_t> get_shape_infer_dependencies() const override {
         std::vector<size_t> vec;
@@ -56,7 +65,30 @@ public:
     typed_primitive_inst(network& network, crop_node const& node);
     void update_output_memory() override;
 
+    bool is_contiguous_subbuffer_active() const {
+        return _is_contiguous_subbuffer_active;
+    }
+    void bind_contiguous_subbuffer(const memory::ptr& in_mem,
+                                   const layout& out_lay,
+                                   size_t byte_offset,
+                                   bool prev_execution_skipped);
+    void deactivate_contiguous_subbuffer();
+
 private:
+    static constexpr size_t kContiguousSubbufferCacheCapacity = 4;
+    struct ContiguousSubbufferSlot {
+        std::weak_ptr<MemoryTracker> tracker;
+        const void* parent_ptr = nullptr;
+        size_t byte_offset = 0;
+        layout out_layout;
+        memory::ptr sub_mem = nullptr;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+    };
+    std::array<ContiguousSubbufferSlot, kContiguousSubbufferCacheCapacity> _contiguous_subbuffer_lru{};
+    uint64_t _contiguous_subbuffer_lru_clock = 0;
+    bool _is_contiguous_subbuffer_active = false;
+
     void on_execute() override;
 };
 

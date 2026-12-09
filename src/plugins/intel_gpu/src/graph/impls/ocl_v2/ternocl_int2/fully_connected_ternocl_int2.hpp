@@ -175,9 +175,14 @@ struct TernoclInt2FCImplementationManager : public ImplementationManager {
         if (!postop) {
             TERNOCL_REJECT("fused chain has no folded epilogue");
         }
-        if (ternocl_postop_reads_other(*postop) &&
-            (other_dep >= fc_node.get_dependencies().size() || fc_node.get_dependency(other_dep).get_output_layout(false).data_type != data_types::f16)) {
-            TERNOCL_REJECT("eltwise operand is not f16");
+        if (ternocl_postop_reads_other(*postop)) {
+            if (other_dep >= fc_node.get_dependencies().size()) {
+                TERNOCL_REJECT("eltwise operand is missing");
+            }
+            const auto [other_ptr, other_port] = fc_node.get_dependency_with_port(other_dep);
+            if (other_ptr->get_output_layout(false, static_cast<size_t>(other_port)).data_type != data_types::f16) {
+                TERNOCL_REJECT("eltwise operand is not f16");
+            }
         }
 
         // Weight layouts are canonicalized to 4D, so [N, K] arrives as [N, K, 1, 1].

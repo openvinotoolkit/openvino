@@ -17,13 +17,16 @@ public:
     ParamsKey GetSupportedKey() const override;
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
         return {
-            FusedOpType::ACTIVATION
+            FusedOpType::ACTIVATION,
+            FusedOpType::ELTWISE,
         };
     }
 
 protected:
     bool Validate(const Params& p) const override;
+    DispatchData SetDefault(const eltwise_params& params) const override;
     JitConstants GetJitConstants(const eltwise_params& params) const override;
+    std::string GetVloadDecls(const eltwise_params& params) const override;
     std::string GetVload8InputIndex(const eltwise_params& params, size_t input_idx) const override;
 };
 }  // namespace kernel_selector

@@ -247,12 +247,12 @@ protected:
 
     std::unordered_map<int, dnnl::memory> get_arguments(scaled_dot_product_attention_inst& instance) const override {
         std::unordered_map<int, dnnl::memory> args;
+        const uint32_t net_id = instance.get_network().get_id();
 
         auto bind_input = [&](int dnnl_arg, size_t input_idx) {
             const auto md = _pd.query_md(dnnl::query::exec_arg_md, dnnl_arg);
-            const auto offset = onednn::get_offset(instance.get_input_layout(input_idx),
-                                                   _pd.query_md(dnnl::query::exec_arg_md, dnnl_arg));
-            args[dnnl_arg] = instance.input_memory(input_idx).get_onednn_memory(md, offset);
+            const auto offset = onednn::get_offset(instance.get_input_layout(input_idx), md);
+            args[dnnl_arg] = get_cached_onednn_memory(net_id, dnnl_arg, instance.input_memory(input_idx), md, offset);
         };
 
         bind_input(DNNL_ARG_QUERIES, ScaledDotProductAttentionInputIdx::QUERY);
@@ -266,20 +266,23 @@ protected:
         if (_use_host_scale) {
             args[DNNL_ARG_SCALE] = dnnl::memory(_scale_md, _scale_value);
         } else {
-            args[DNNL_ARG_SCALE] = instance.input_memory(ScaledDotProductAttentionInputIdx::SCALE).get_onednn_memory(_scale_md, 0);
+            args[DNNL_ARG_SCALE] = get_cached_onednn_memory(net_id,
+                                                            DNNL_ARG_SCALE,
+                                                            instance.input_memory(ScaledDotProductAttentionInputIdx::SCALE),
+                                                            _scale_md,
+                                                            0);
         }
 
         const auto dst_md = _pd.query_md(dnnl::query::exec_arg_md, DNNL_ARG_DST);
-        const auto output_offset = onednn::get_offset(instance.get_output_layout(),
-                                                      _pd.query_md(dnnl::query::exec_arg_md, DNNL_ARG_DST));
-        args[DNNL_ARG_DST] = instance.output_memory().get_onednn_memory(dst_md, output_offset);
+        const auto output_offset = onednn::get_offset(instance.get_output_layout(), dst_md);
+        args[DNNL_ARG_DST] = get_cached_onednn_memory(net_id, DNNL_ARG_DST, instance.output_memory(), dst_md, output_offset);
 
         if (_scratchpad_md.get_size() != 0) {
             const auto& intermediates = instance.get_intermediates_memories();
             OPENVINO_ASSERT(!intermediates.empty(),
                             "[GPU] oneDNN SDPA primitive ", instance.id(), " requires scratchpad of size ",
                             _scratchpad_md.get_size(), " bytes, but intermediates memory is missing");
-            args[DNNL_ARG_SCRATCHPAD] = intermediates[0]->get_onednn_memory(_scratchpad_md, 0);
+            args[DNNL_ARG_SCRATCHPAD] = get_cached_onednn_memory(net_id, DNNL_ARG_SCRATCHPAD, *intermediates[0], _scratchpad_md, 0);
         }
 
         return args;

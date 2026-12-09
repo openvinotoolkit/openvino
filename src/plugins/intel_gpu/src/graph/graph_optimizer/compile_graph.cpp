@@ -21,7 +21,11 @@ void compile_graph::run(program& p) {
     for (const auto& node : p.get_processing_order()) {
         node->set_unique_id();
         if (!node->is_type<data>()) {
-            node->get_output_layout();
+            if (node->get_outputs_count() > 1) {
+                node->get_output_layouts();
+            } else {
+                node->get_output_layout();
+            }
         }
     }
 

@@ -27,15 +27,14 @@ protected:
 
     std::unordered_map<int, dnnl::memory> get_arguments(gemm_inst& instance) const override {
         std::unordered_map<int, dnnl::memory> args = parent::get_arguments(instance);
-        auto& engine = instance.get_network().get_engine();
-        auto dnnl_engine = engine.get_onednn_engine();
+        const uint32_t net_id = instance.get_network().get_id();
 
         {
             dnnl::memory input1_mem;
             auto& weights = instance.input_memory(1);
             auto offset = onednn::get_offset(instance.get_input_layout(1), _pd.dnnl::primitive_desc_base::weights_desc(0));
             if (instance.get_input_layout(1).count() != 0) {
-                input1_mem = weights.get_onednn_memory(_pd.weights_desc(0), offset);
+                input1_mem = get_cached_onednn_memory(net_id, DNNL_ARG_WEIGHTS, weights, _pd.weights_desc(0), offset);
             }
             args.insert({DNNL_ARG_WEIGHTS, input1_mem});
         }
@@ -43,7 +42,7 @@ protected:
         if (instance.inputs_memory_count() == 3) {
             auto& weights = instance.input_memory(2);
             auto offset = onednn::get_offset(instance.get_input_layout(2), _pd.dnnl::primitive_desc_base::weights_desc(1));
-            args.insert({DNNL_ARG_BIAS, weights.get_onednn_memory(_pd.weights_desc(1), offset)});
+            args.insert({DNNL_ARG_BIAS, get_cached_onednn_memory(net_id, DNNL_ARG_BIAS, weights, _pd.weights_desc(1), offset)});
         }
 
         return args;
@@ -54,13 +53,12 @@ protected:
             return;
         }
 
-        if (instance.get_input_layout(0).count() == 0 ||
-            instance.get_input_layout(1).count() == 0) {
+        if (fast_static_count(instance.get_input_layout(0)) == 0 ||
+            fast_static_count(instance.get_input_layout(1)) == 0) {
             return;
         }
 
-        uint32_t net_id = instance.get_network().get_id();
-        _args[net_id] = get_arguments(instance);
+        parent::set_arguments_impl(instance);
     }
 
     static dnnl::memory::format_tag transpose_format(dnnl::memory::format_tag fmt) {

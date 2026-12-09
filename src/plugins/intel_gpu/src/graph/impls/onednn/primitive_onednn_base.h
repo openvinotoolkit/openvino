@@ -18,9 +18,14 @@
 
 #include "impls/ocl/kernel_selector_helper.h"
 
-#include <vector>
-#include <utility>
+#include <array>
+#include <cstdint>
+#include <memory>
 #include <mutex>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <oneapi/dnnl/dnnl.hpp>
 
@@ -29,6 +34,113 @@ namespace onednn {
 
 static std::mutex cacheAccessMutex;
 
+static constexpr size_t kOnednnMemCacheSlots = 8;
+static constexpr size_t kOnednnArgsSetCacheSlots = 8;
+
+template <typename T, typename = void>
+struct has_weights_memory : std::false_type {};
+
+template <typename T>
+struct has_weights_memory<T, std::void_t<decltype(std::declval<const T&>().weights_memory())>> : std::true_type {};
+
+struct OnednnMemCacheEntry {
+    std::weak_ptr<MemoryTracker> tracker;
+    const void* buffer_ptr = nullptr;
+    int64_t offset = 0;
+    dnnl::memory::desc desc;
+    dnnl::memory dnnl_mem;
+    uint64_t tick = 0;
+    bool valid = false;
+};
+
+struct OnednnMemCacheSlotGroup {
+    std::array<OnednnMemCacheEntry, kOnednnMemCacheSlots> entries{};
+    uint64_t clock = 0;
+};
+
+struct OnednnMemCache {
+    std::unordered_map<uint64_t, OnednnMemCacheSlotGroup> groups;
+
+    OnednnMemCache() = default;
+    OnednnMemCache(const OnednnMemCache&) noexcept {}
+    OnednnMemCache& operator=(const OnednnMemCache&) noexcept {
+        groups.clear();
+        return *this;
+    }
+    OnednnMemCache(OnednnMemCache&&) noexcept = default;
+    OnednnMemCache& operator=(OnednnMemCache&&) noexcept = default;
+};
+
+struct OnednnTrackedBuf {
+    std::weak_ptr<MemoryTracker> tracker;
+    const void* buffer_ptr = nullptr;
+    bool is_empty_mem = false;
+};
+
+struct OnednnArgsSetSlot {
+    std::vector<layout> dyn_in_layouts;
+    std::vector<layout> dyn_mem_layouts;
+    std::vector<layout> out_layouts;
+    bool indexed_inputs = false;
+    std::vector<OnednnTrackedBuf> bufs;
+    std::unordered_map<int, dnnl::memory> args;
+    uint64_t tick = 0;
+    bool valid = false;
+};
+
+struct OnednnArgsSetNetGroup {
+    std::array<OnednnArgsSetSlot, kOnednnArgsSetCacheSlots> slots{};
+    const std::unordered_map<int, dnnl::memory>* active_args = nullptr;
+    uint64_t clock = 0;
+};
+
+struct OnednnArgsSetCache {
+    uint32_t fast_net_id = 0;
+    bool fast_net_valid = false;
+    OnednnArgsSetNetGroup fast_group{};
+    std::unordered_map<uint32_t, std::unique_ptr<OnednnArgsSetNetGroup>> overflow_groups;
+
+    OnednnArgsSetCache() = default;
+    OnednnArgsSetCache(const OnednnArgsSetCache&) noexcept {}
+    OnednnArgsSetCache& operator=(const OnednnArgsSetCache&) noexcept {
+        clear();
+        return *this;
+    }
+    OnednnArgsSetCache(OnednnArgsSetCache&&) noexcept = default;
+    OnednnArgsSetCache& operator=(OnednnArgsSetCache&&) noexcept = default;
+
+    void clear() {
+        fast_net_id = 0;
+        fast_net_valid = false;
+        fast_group = OnednnArgsSetNetGroup{};
+        overflow_groups.clear();
+    }
+
+    OnednnArgsSetNetGroup& group_for(uint32_t net_id) {
+        if (!fast_net_valid) {
+            fast_net_id = net_id;
+            fast_net_valid = true;
+            return fast_group;
+        }
+        if (fast_net_id == net_id) {
+            return fast_group;
+        }
+        auto& ptr = overflow_groups[net_id];
+        if (!ptr) {
+            ptr = std::make_unique<OnednnArgsSetNetGroup>();
+        }
+        return *ptr;
+    }
+
+    const std::unordered_map<int, dnnl::memory>* get_active(uint32_t net_id) const {
+        if (fast_net_valid && fast_net_id == net_id) {
+            return fast_group.active_args;
+        }
+        auto it = overflow_groups.find(net_id);
+        return it != overflow_groups.end() ? it->second->active_args : nullptr;
+    }
+};
+
 template <class PType, class PrimDescType = dnnl::primitive_desc, class PrimType = dnnl::primitive>
 struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
     const engine* _engine;
@@ -36,6 +148,8 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
     PrimDescType _pd;
     PrimType _prim;
     std::unordered_map<uint32_t, std::unordered_map<int, dnnl::memory>> _args;
+    mutable OnednnMemCache _onednn_mem_cache;
+    mutable OnednnArgsSetCache _onednn_args_set_cache;
     dnnl::memory::desc _scratchpad_md;
     bool _enable_profiling = false;
 
@@ -203,6 +317,7 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
 
     void load(BinaryInputBuffer& ib) override {
         primitive_impl::load(ib);
+        _onednn_args_set_cache.clear();
 #ifdef ONEDNN_PRIMITIVE_SERIALIZATION
         bool has_attrs;
         ib >> has_attrs;
@@ -415,9 +530,54 @@ protected:
         return false;
     }
 
+    dnnl::memory get_cached_onednn_memory(uint32_t net_id,
+                                          int arg_key,
+                                          const memory& mem,
+                                          const dnnl::memory::desc& desc,
+                                          int64_t offset = 0) const {
+        auto tracker = mem.get_mem_tracker();
+        const void* buf_ptr = mem.buffer_ptr();
+        if (!memory_capabilities::is_usm_type(mem.get_allocation_type()) || tracker == nullptr || buf_ptr == nullptr) {
+            return mem.get_onednn_memory(desc, offset);
+        }
+
+        const uint64_t group_key = (static_cast<uint64_t>(net_id) << 32) | static_cast<uint32_t>(arg_key);
+        auto& group = _onednn_mem_cache.groups[group_key];
+        for (auto& entry : group.entries) {
+            if (entry.valid && entry.buffer_ptr == buf_ptr && entry.offset == offset &&
+                !entry.tracker.expired() && entry.tracker.lock() == tracker && entry.desc == desc) {
+                entry.tick = ++group.clock;
+                return entry.dnnl_mem;
+            }
+        }
+
+        dnnl::memory dnnl_mem = mem.get_onednn_memory(desc, offset);
+        size_t target_idx = 0;
+        uint64_t min_tick = UINT64_MAX;
+        for (size_t i = 0; i < kOnednnMemCacheSlots; ++i) {
+            if (!group.entries[i].valid || group.entries[i].tracker.expired()) {
+                target_idx = i;
+                break;
+            }
+            if (group.entries[i].tick < min_tick) {
+                min_tick = group.entries[i].tick;
+                target_idx = i;
+            }
+        }
+
+        auto& slot = group.entries[target_idx];
+        slot.tracker = std::move(tracker);
+        slot.buffer_ptr = buf_ptr;
+        slot.offset = offset;
+        slot.desc = desc;
+        slot.dnnl_mem = dnnl_mem;
+        slot.tick = ++group.clock;
+        slot.valid = true;
+        return dnnl_mem;
+    }
+
     void configure_post_ops_arguments(typed_primitive_inst<PType>& instance, std::unordered_map<int, dnnl::memory>& args) const {
-        auto& engine = instance.get_network().get_engine();
-        auto dnnl_engine = engine.get_onednn_engine();
+        const uint32_t net_id = instance.get_network().get_id();
 
         // Get current post-ops info
         dnnl::post_ops post_ops = _attrs->get_post_ops();
@@ -454,16 +614,17 @@ protected:
                     dnnl::algorithm alg;
                     dnnl::memory::desc desc;
                     post_ops.get_params_binary(static_cast<int>(onednn_post_op_idx), alg, desc);
-                    args.insert({DNNL_ARG_ATTR_MULTIPLE_POST_OP(static_cast<int>(onednn_post_op_idx)) | DNNL_ARG_SRC_1,
-                                 binary_op_mem->get_onednn_memory(desc)});
+                    const int arg_key = DNNL_ARG_ATTR_MULTIPLE_POST_OP(static_cast<int>(onednn_post_op_idx)) | DNNL_ARG_SRC_1;
+                    args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, *binary_op_mem, desc)});
                     break;
                 }
 
                 case onednn_post_op_type::binary_relu:
                 {
                     auto binary_op_mem = instance.fused_memory(memory_offset);
-                    args.insert({DNNL_ARG_ATTR_MULTIPLE_POST_OP(static_cast<int>(onednn_post_op_idx)) | DNNL_ARG_WEIGHTS,
-                                 binary_op_mem->get_onednn_memory(_pd.dnnl::primitive_desc_base::weights_desc(0))});
+                    const int arg_key = DNNL_ARG_ATTR_MULTIPLE_POST_OP(static_cast<int>(onednn_post_op_idx)) | DNNL_ARG_WEIGHTS;
+                    args.insert({arg_key,
+                                 get_cached_onednn_memory(net_id, arg_key, *binary_op_mem, _pd.dnnl::primitive_desc_base::weights_desc(0))});
                     break;
                 }
 
@@ -492,23 +653,24 @@ protected:
 
     virtual std::unordered_map<int, dnnl::memory> get_arguments(typed_primitive_inst<PType>& instance) const {
         std::unordered_map<int, dnnl::memory> args;
-        auto& engine = instance.get_network().get_engine();
-        auto dnnl_engine = engine.get_onednn_engine();
+        const uint32_t net_id = instance.get_network().get_id();
 
         {
             dnnl::memory input_mem;
             auto& input = instance.input_memory(0);
-            auto offset = onednn::get_offset(instance.get_input_layout(0), _pd.dnnl::primitive_desc_base::src_desc(0));
+            const auto src_md = _pd.dnnl::primitive_desc_base::src_desc(0);
+            auto offset = onednn::get_offset(instance.get_input_layout(0), src_md);
             if (instance.get_input_layout(0).count() != 0) {
-                input_mem = input.get_onednn_memory(_pd.dnnl::primitive_desc_base::src_desc(0), offset);
+                input_mem = get_cached_onednn_memory(net_id, DNNL_ARG_SRC, input, src_md, offset);
             }
             args.insert({DNNL_ARG_SRC, input_mem});
         }
 
         {
             auto& output = instance.output_memory();
-            auto offset = onednn::get_offset(instance.get_output_layout(), _pd.dnnl::primitive_desc_base::dst_desc(0));
-            args.insert({DNNL_ARG_DST, output.get_onednn_memory(_pd.dnnl::primitive_desc_base::dst_desc(0), offset)});
+            const auto dst_md = _pd.dnnl::primitive_desc_base::dst_desc(0);
+            auto offset = onednn::get_offset(instance.get_output_layout(), dst_md);
+            args.insert({DNNL_ARG_DST, get_cached_onednn_memory(net_id, DNNL_ARG_DST, output, dst_md, offset)});
         }
 
         if (_scratchpad_md.get_size() != 0) {
@@ -518,7 +680,7 @@ protected:
                             "[GPU] oneDNN primitive ", instance.id(), " requires scratchpad of size ",
                             _scratchpad_md.get_size(), " bytes, but intermediates memory is missing");
             auto scratchpad = intermediates[0];
-            args.insert({DNNL_ARG_SCRATCHPAD, scratchpad->get_onednn_memory(_scratchpad_md, 0)});
+            args.insert({DNNL_ARG_SCRATCHPAD, get_cached_onednn_memory(net_id, DNNL_ARG_SCRATCHPAD, *scratchpad, _scratchpad_md, 0)});
         }
 
         configure_post_ops_arguments(instance, args);
@@ -528,8 +690,7 @@ protected:
 
     virtual std::unordered_map<int, dnnl::memory> get_arguments(typed_primitive_inst<PType>& instance, kernel_arguments_data& mem_args) const {
         std::unordered_map<int, dnnl::memory> args;
-        auto& engine = instance.get_network().get_engine();
-        auto dnnl_engine = engine.get_onednn_engine();
+        const uint32_t net_id = instance.get_network().get_id();
 
         OPENVINO_ASSERT(mem_args.inputs.size() == 1);
         OPENVINO_ASSERT(mem_args.outputs.size() == 1);
@@ -539,15 +700,17 @@ protected:
         {
             auto input = mem_args.inputs[0];
             layout l = input->get_layout();
-            auto offset = onednn::get_offset(std::move(l), _pd.dnnl::primitive_desc_base::src_desc(0));
-            args.insert({DNNL_ARG_SRC, input->get_onednn_memory(_pd.dnnl::primitive_desc_base::src_desc(0), offset)});
+            const auto src_md = _pd.dnnl::primitive_desc_base::src_desc(0);
+            auto offset = onednn::get_offset(std::move(l), src_md);
+            args.insert({DNNL_ARG_SRC, get_cached_onednn_memory(net_id, DNNL_ARG_SRC, *input, src_md, offset)});
         }
 
         {
             auto output = mem_args.outputs[0];
             layout l = output->get_layout();
-            auto offset = onednn::get_offset(std::move(l), _pd.dnnl::primitive_desc_base::dst_desc(0));
-            args.insert({DNNL_ARG_DST, output->get_onednn_memory(_pd.dnnl::primitive_desc_base::dst_desc(0), offset)});
+            const auto dst_md = _pd.dnnl::primitive_desc_base::dst_desc(0);
+            auto offset = onednn::get_offset(std::move(l), dst_md);
+            args.insert({DNNL_ARG_DST, get_cached_onednn_memory(net_id, DNNL_ARG_DST, *output, dst_md, offset)});
         }
 
         return args;
@@ -559,8 +722,187 @@ protected:
         if (instance.can_be_optimized()) {
             return;
         }
-        uint32_t net_id = instance.get_network().get_id();
-        _args[net_id] = get_arguments(instance);
+        const uint32_t net_id = instance.get_network().get_id();
+        auto& group = _onednn_args_set_cache.group_for(net_id);
+        const auto& params = *instance.get_impl_params();
+
+        if (!params.memory_deps.empty()) {
+            _args[net_id] = get_arguments(instance);
+            group.active_args = &_args[net_id];
+            return;
+        }
+
+        const size_t n_deps = instance.dependencies().size();
+        const size_t n_outs = instance.outputs_memory_count();
+        const auto& intermediates = instance.get_intermediates_memories();
+        const size_t n_inter = intermediates.size();
+
+        memory::ptr extra_weights_mem = nullptr;
+        bool has_extra_weights_mem = false;
+        if constexpr (has_weights_memory<typed_primitive_inst<PType>>::value) {
+            if (instance.is_dynamic() && params.weights_layout.has_value()) {
+                extra_weights_mem = instance.weights_memory();
+                has_extra_weights_mem = true;
+            }
+        }
+
+        auto is_cacheable_mem = [](const memory::ptr& m) -> bool {
+            if (!m) {
+                return false;
+            }
+            if (m->size() == 0 && m->buffer_ptr() == nullptr) {
+                return true;
+            }
+            return memory_capabilities::is_usm_type(m->get_allocation_type()) &&
+                   m->get_mem_tracker() != nullptr &&
+                   m->buffer_ptr() != nullptr;
+        };
+
+        bool all_cacheable = true;
+        for (size_t i = 0; i < n_deps && all_cacheable; ++i) {
+            all_cacheable = is_cacheable_mem(instance.dep_memory_ptr(i));
+        }
+        if (has_extra_weights_mem && all_cacheable) {
+            all_cacheable = is_cacheable_mem(extra_weights_mem);
+        }
+        for (size_t i = 0; i < n_outs && all_cacheable; ++i) {
+            all_cacheable = is_cacheable_mem(instance.output_memory_ptr(i));
+        }
+        for (size_t i = 0; i < n_inter && all_cacheable; ++i) {
+            all_cacheable = is_cacheable_mem(intermediates[i]);
+        }
+
+        if (!all_cacheable) {
+            _args[net_id] = get_arguments(instance);
+            group.active_args = &_args[net_id];
+            return;
+        }
+
+        const bool use_dyn_deps = instance.can_use_dynamic_dep_layouts(params.input_layouts);
+        const auto& dyn_indices = instance.get_dynamic_dep_indices();
+        const size_t n_dyn = use_dyn_deps ? dyn_indices.size() : n_deps;
+        const size_t total_bufs = n_deps + (has_extra_weights_mem ? 1 : 0) + n_outs + n_inter;
+
+        auto match_tracked_buf = [](const OnednnTrackedBuf& b, const memory::ptr& m) -> bool {
+            if (b.is_empty_mem) {
+                return m->size() == 0 && m->buffer_ptr() == nullptr;
+            }
+            const auto& trk = m->get_mem_tracker();
+            return b.buffer_ptr == m->buffer_ptr() && !b.tracker.expired() && b.tracker.lock() == trk;
+        };
+
+        for (size_t s = 0; s < kOnednnArgsSetCacheSlots; ++s) {
+            auto& slot = group.slots[s];
+            if (!slot.valid || slot.indexed_inputs != use_dyn_deps ||
+                slot.bufs.size() != total_bufs || slot.dyn_mem_layouts.size() != n_dyn) {
+                continue;
+            }
+            if (!fast_layouts_equal(slot.out_layouts, params.output_layouts)) {
+                continue;
+            }
+            const bool in_layouts_match =
+                use_dyn_deps ? fast_indexed_layouts_equal(slot.dyn_in_layouts, params.input_layouts, dyn_indices)
+                             : fast_layouts_equal(slot.dyn_in_layouts, params.input_layouts);
+            if (!in_layouts_match) {
+                continue;
+            }
+
+            bool dyn_mem_match = true;
+            for (size_t k = 0; k < n_dyn; ++k) {
+                const size_t dep_i = use_dyn_deps ? dyn_indices[k] : k;
+                if (!fast_layout_equal(slot.dyn_mem_layouts[k], instance.dep_memory_ptr(dep_i)->get_layout())) {
+                    dyn_mem_match = false;
+                    break;
+                }
+            }
+            if (!dyn_mem_match) {
+                continue;
+            }
+
+            size_t cursor = 0;
+            bool bufs_match = true;
+            for (size_t i = 0; i < n_deps && bufs_match; ++i, ++cursor) {
+                bufs_match = match_tracked_buf(slot.bufs[cursor], instance.dep_memory_ptr(i));
+            }
+            if (has_extra_weights_mem && bufs_match) {
+                bufs_match = match_tracked_buf(slot.bufs[cursor++], extra_weights_mem);
+            }
+            for (size_t i = 0; i < n_outs && bufs_match; ++i, ++cursor) {
+                bufs_match = match_tracked_buf(slot.bufs[cursor], instance.output_memory_ptr(i));
+            }
+            for (size_t i = 0; i < n_inter && bufs_match; ++i, ++cursor) {
+                bufs_match = match_tracked_buf(slot.bufs[cursor], intermediates[i]);
+            }
+            if (!bufs_match) {
+                continue;
+            }
+
+            slot.tick = ++group.clock;
+            group.active_args = &slot.args;
+            return;
+        }
+
+        auto computed_args = get_arguments(instance);
+
+        size_t target_idx = 0;
+        uint64_t min_tick = UINT64_MAX;
+        for (size_t s = 0; s < kOnednnArgsSetCacheSlots; ++s) {
+            if (!group.slots[s].valid) {
+                target_idx = s;
+                break;
+            }
+            if (group.slots[s].tick < min_tick) {
+                min_tick = group.slots[s].tick;
+                target_idx = s;
+            }
+        }
+
+        auto record_buf = [](OnednnTrackedBuf& dst, const memory::ptr& m) {
+            if (m->size() == 0 && m->buffer_ptr() == nullptr) {
+                dst.tracker.reset();
+                dst.buffer_ptr = nullptr;
+                dst.is_empty_mem = true;
+            } else {
+                dst.tracker = m->get_mem_tracker();
+                dst.buffer_ptr = m->buffer_ptr();
+                dst.is_empty_mem = false;
+            }
+        };
+
+        auto& slot = group.slots[target_idx];
+        slot.valid = true;
+        slot.indexed_inputs = use_dyn_deps;
+        if (use_dyn_deps) {
+            slot.dyn_in_layouts.resize(n_dyn);
+            for (size_t k = 0; k < n_dyn; ++k) {
+                slot.dyn_in_layouts[k] = params.input_layouts[dyn_indices[k]];
+            }
+        } else {
+            slot.dyn_in_layouts = params.input_layouts;
+        }
+        slot.dyn_mem_layouts.resize(n_dyn);
+        for (size_t k = 0; k < n_dyn; ++k) {
+            const size_t dep_i = use_dyn_deps ? dyn_indices[k] : k;
+            slot.dyn_mem_layouts[k] = instance.dep_memory_ptr(dep_i)->get_layout();
+        }
+        slot.out_layouts = params.output_layouts;
+        slot.bufs.resize(total_bufs);
+        size_t cursor = 0;
+        for (size_t i = 0; i < n_deps; ++i, ++cursor) {
+            record_buf(slot.bufs[cursor], instance.dep_memory_ptr(i));
+        }
+        if (has_extra_weights_mem) {
+            record_buf(slot.bufs[cursor++], extra_weights_mem);
+        }
+        for (size_t i = 0; i < n_outs; ++i, ++cursor) {
+            record_buf(slot.bufs[cursor], instance.output_memory_ptr(i));
+        }
+        for (size_t i = 0; i < n_inter; ++i, ++cursor) {
+            record_buf(slot.bufs[cursor], intermediates[i]);
+        }
+        slot.args = std::move(computed_args);
+        slot.tick = ++group.clock;
+        group.active_args = &slot.args;
     }
 
     void set_arguments_impl(typed_primitive_inst<PType>& instance, kernel_arguments_data& args) override {
@@ -568,7 +910,9 @@ protected:
             return;
         }
 
-        _args[instance.get_network().get_id()] = get_arguments(instance, args);
+        const uint32_t net_id = instance.get_network().get_id();
+        _args[net_id] = get_arguments(instance, args);
+        _onednn_args_set_cache.group_for(net_id).active_args = &_args[net_id];
     }
 
     event::ptr execute_impl(const std::vector<event::ptr>& /* events */,
@@ -596,7 +940,9 @@ protected:
                 // To be removed once MFDNN-15356 is resolved
                 std::lock_guard<std::mutex> lock(execute_mutex);
 #endif
-                _prim.execute(stream.get_onednn_stream(), _args[net_id]);
+                const auto* active_args = _onednn_args_set_cache.get_active(net_id);
+                const auto& exec_args = active_args != nullptr ? *active_args : _args[net_id];
+                _prim.execute(stream.get_onednn_stream(), exec_args);
             } catch (dnnl::error& err) {
                 OPENVINO_THROW("[", instance.id(), "] ", err.what());
             }

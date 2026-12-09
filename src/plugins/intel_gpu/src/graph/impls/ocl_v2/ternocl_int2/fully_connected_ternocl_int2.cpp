@@ -637,7 +637,8 @@ public:
         return ev;
     }
 
-    [[nodiscard]] kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
+    void fill_arguments(const primitive_inst& instance, kernel_arguments_data& args) const override {
+        reset_arguments_data(args);
         const auto& fc = static_cast<const fully_connected_inst&>(instance);
         const auto& params = *instance.get_impl_params();
         const auto ep = epilogue(params);
@@ -645,17 +646,22 @@ public:
         // Dependencies are input, weights, [bias], scale, [zero point].
         const size_t scale_dep = params.typed_desc<fully_connected>()->bias.is_valid() ? 3 : 2;
 
-        kernel_arguments_data args;
         // Unused Other / Bias / signs slots are never read, but need a valid buffer.
-        args.inputs = {in,
-                       fc.weights_memory(),
-                       instance.dep_memory_ptr(scale_dep),
-                       ternocl_postop_reads_other(ep.postop) ? instance.dep_memory_ptr(ep.other_dep) : in,
-                       ep.postop == TernoclPostop::bias ? fc.bias_memory() : in,
-                       _had_signs ? _had_signs : in};
-        args.outputs = {instance.output_memory_ptr(0)};
+        args.inputs.reserve(6);
+        args.inputs.push_back(in);
+        args.inputs.push_back(fc.weights_memory());
+        args.inputs.push_back(instance.dep_memory_ptr(scale_dep));
+        args.inputs.push_back(ternocl_postop_reads_other(ep.postop) ? instance.dep_memory_ptr(ep.other_dep) : in);
+        args.inputs.push_back(ep.postop == TernoclPostop::bias ? fc.bias_memory() : in);
+        args.inputs.push_back(_had_signs ? _had_signs : in);
+        args.outputs.push_back(instance.output_memory_ptr(0));
         const auto& scratch = instance.get_intermediates_memories();
-        args.intermediates = {scratch.begin(), scratch.end()};
+        args.intermediates.assign(scratch.begin(), scratch.end());
+    }
+
+    [[nodiscard]] kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
+        kernel_arguments_data args;
+        fill_arguments(instance, args);
         return args;
     }
 

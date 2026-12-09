@@ -26,18 +26,22 @@ protected:
 
     std::unordered_map<int, dnnl::memory> get_arguments(concatenation_inst& instance) const override {
         std::unordered_map<int, dnnl::memory> args;
+        const uint32_t net_id = instance.get_network().get_id();
 
         int input_idx = DNNL_ARG_MULTIPLE_SRC;
         for (size_t i = 0; i < instance.inputs_memory_count(); i++) {
             auto& input = instance.input_memory(i);
-            auto offset = onednn::get_offset(instance.get_input_layout(i), _pd.dnnl::primitive_desc_base::src_desc(static_cast<int>(i)));
-            args.insert({input_idx++, input.get_onednn_memory(_pd.dnnl::primitive_desc_base::src_desc(static_cast<int>(i)), offset)});
+            const auto src_md = _pd.dnnl::primitive_desc_base::src_desc(static_cast<int>(i));
+            auto offset = onednn::get_offset(instance.get_input_layout(i), src_md);
+            const int arg_key = input_idx++;
+            args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, input, src_md, offset)});
         }
 
         {
             auto& output = instance.output_memory();
-            auto offset = onednn::get_offset(instance.get_output_layout(), _pd.dnnl::primitive_desc_base::dst_desc(0));
-            args.insert({DNNL_ARG_DST, output.get_onednn_memory(_pd.dnnl::primitive_desc_base::dst_desc(0), offset)});
+            const auto dst_md = _pd.dnnl::primitive_desc_base::dst_desc(0);
+            auto offset = onednn::get_offset(instance.get_output_layout(), dst_md);
+            args.insert({DNNL_ARG_DST, get_cached_onednn_memory(net_id, DNNL_ARG_DST, output, dst_md, offset)});
         }
 
         // When scratchpad is available, it is used;
@@ -45,7 +49,7 @@ protected:
         if (_scratchpad_md.get_size() != 0) {
             // onednn primitive can have only 1 scratchpad memory.
             auto scratchpad = instance.get_intermediates_memories()[0];
-            args.insert({DNNL_ARG_SCRATCHPAD, scratchpad->get_onednn_memory(_scratchpad_md, 0)});
+            args.insert({DNNL_ARG_SCRATCHPAD, get_cached_onednn_memory(net_id, DNNL_ARG_SCRATCHPAD, *scratchpad, _scratchpad_md, 0)});
         }
 
         configure_post_ops_arguments(instance, args);

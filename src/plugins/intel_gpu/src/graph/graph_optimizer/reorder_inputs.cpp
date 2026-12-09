@@ -319,7 +319,8 @@ reorder_cnt count_reorders_in_dir(const std::map<program_node*, format::type>& f
                                   *successor,
                                   first_fmt, second_fmt))) {
             cnt += 1;
-            auto l = travel_direction_wrapper<dir>::first(node, get_node(next))->get_output_layout();
+            auto port_idx = successor->get_dependency_output_port(*predecessor);
+            auto l = predecessor->get_output_layout(false, port_idx);
             if (l.is_static()) {
                 size += l.count();
             }
@@ -457,7 +458,8 @@ bool is_weights_dependency(program_node* predecessor, program_node* successor) {
 bool need_align_shape_for_numpy_broadcast(program_node* predecessor, program_node* successor, format output_format) {
     if (successor->is_type<eltwise>()) {
         auto& elt_suc = successor->as<eltwise>();
-        if (elt_suc.need_align_for_numpy_broadcast(predecessor->get_output_layout())) {
+        auto port_idx = successor->get_dependency_output_port(*predecessor);
+        if (elt_suc.need_align_for_numpy_broadcast(predecessor->get_output_layout(false, port_idx))) {
             GPU_DEBUG_TRACE_DETAIL << " Skip add reorder in reorder_in_dir for numpy broadcast " << successor->id()
                                     << output_format.to_string() << std::endl;
             return true;
@@ -748,8 +750,9 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
                 [&](const program_node& p_node, const fused_primitive_desc& desc) {
                     auto fusing_type = onednn_eltwise_fusing_helpers::get_add_fusing_type(p_node, desc);
                     if (fusing_type == add_fusing_type::binary_per_tensor && desc.has_outer_dep()) {
-                        auto& dep_node = p_node.get_dependency(desc.outer_dep_start_idx);
-                        auto d_layout = dep_node.get_output_layout();
+                        auto [dep_ptr, dep_port] = p_node.get_dependency_with_port(desc.outer_dep_start_idx);
+                        auto& dep_node = *dep_ptr;
+                        auto d_layout = dep_node.get_output_layout(true, static_cast<size_t>(dep_port));
                         auto d_format = d_layout.format;
                         auto expected_format = format::any;
 
@@ -770,11 +773,12 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
                         if (expected_format != format::any && d_layout.format != expected_format) {
                             auto new_layout = d_layout;
                             new_layout.format = expected_format;
-                            auto new_input = rf.get_reorder(dep_node.id(), d_layout, new_layout);
+                            auto new_input = rf.get_reorder(dep_node.id(), dep_port, d_layout, new_layout);
                             if (new_input.first) {
                                 p.add_intermediate(new_input.first, conv_node, desc.outer_dep_start_idx, !new_input.second);
                             }
-                            conv_node.get_dependency(desc.outer_dep_start_idx).set_output_layout(new_layout, false);
+                            auto [updated_dep, updated_port] = conv_node.get_dependency_with_port(desc.outer_dep_start_idx);
+                            updated_dep->set_output_layout(new_layout, false, static_cast<size_t>(updated_port));
                         }
                     }
                 });
@@ -783,13 +787,14 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
 
     const auto reorder_input_fully_connected = [&p, &rf](typed_program_node<fully_connected>& fc_node) {
         auto& weights = fc_node.weights();
-        auto& input = fc_node.input();
-        auto input_layout = input.get_output_layout();
+        auto dep0 = fc_node.get_dependency_with_port(0);
+        auto& input = *dep0.first;
+        auto input_layout = input.get_output_layout(true, static_cast<size_t>(dep0.second));
         // Change input data type of fully-connected node from i32 to f32
         if (input_layout.data_type == data_types::i32) {
             auto new_layout = input_layout;
             new_layout.data_type = data_types::f32;
-            auto new_input = rf.get_reorder(input.id(), input_layout, new_layout);
+            auto new_input = rf.get_reorder(input.id(), dep0.second, input_layout, new_layout);
             if (new_input.first) {
                p.add_intermediate(new_input.first, fc_node, 0, !new_input.second);
                fc_node.recalc_output_layouts();
@@ -812,7 +817,7 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
         // Change input data type of pooling node from i32 to f32
         auto dep = pooling_node.get_dependency_with_port(0);
         const auto& input = dep.first;
-        auto input_layout = input->get_output_layout();
+        auto input_layout = input->get_output_layout(true, static_cast<size_t>(dep.second));
         if (pooling_node.get_primitive()->mode == pooling_mode::max && input_layout.data_type == data_types::i32) {
             auto new_layout = input_layout;
             new_layout.data_type = data_types::f32;
@@ -866,7 +871,7 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
     const auto reorder_input_reduce = [&p, &rf](typed_program_node<reduce>& reduce_node) {
         auto dep = reduce_node.get_dependency_with_port(0);
         const auto& input = dep.first;
-        auto input_layout = input->get_output_layout();
+        auto input_layout = input->get_output_layout(true, static_cast<size_t>(dep.second));
 
         if (input_layout.is_dynamic()) {
             return;
@@ -926,7 +931,7 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
         for (size_t idx = 0; idx < 2; idx++) {
             auto dep = gemm_node.get_dependency_with_port(idx);
             const auto& input = dep.first;
-            auto input_layout = input->get_output_layout();
+            auto input_layout = input->get_output_layout(true, static_cast<size_t>(dep.second));
 
             if (input_layout.is_dynamic()) {
                 continue;
@@ -988,14 +993,15 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
                     activation_desc->additional_params_input.is_valid()) {
                     const auto expected_dt = data_types::f32;
                     const auto dep_idx = fused_desc.outer_dep_start_idx;
-                    const auto orig_layout = node->get_dependency(dep_idx).get_output_layout();
+                    const auto [dep_ptr, dep_port] = node->get_dependency_with_port(dep_idx);
+                    const auto orig_layout = dep_ptr->get_output_layout(true, static_cast<size_t>(dep_port));
                     if (orig_layout.data_type == expected_dt) {
                         continue;
                     }
 
                     auto new_layout = orig_layout;
                     new_layout.data_type = expected_dt;
-                    auto new_input = rf.get_reorder(node->get_dependency(dep_idx).id(), orig_layout, new_layout);
+                    auto new_input = rf.get_reorder(dep_ptr->id(), dep_port, orig_layout, new_layout);
                     if (new_input.first) {
                         p.add_intermediate(new_input.first, *node, dep_idx, !new_input.second);
                     }
@@ -1016,10 +1022,11 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
             for (const auto& fused_prim : node->get_fused_primitives()) {
                 if (fused_prim.is_type<eltwise>() &&
                     one_of(fused_prim.typed_desc<eltwise>()->mode, {eltwise_mode::sum, eltwise_mode::sub, eltwise_mode::prod})) {
-                    auto& data = node->get_dependency(fused_prim.outer_dep_start_idx);
+                    auto [data_ptr, data_port] = node->get_dependency_with_port(fused_prim.outer_dep_start_idx);
+                    auto& data = *data_ptr;
 
                     auto gemm_layout = node->get_output_layout();
-                    auto data_layout = data.get_output_layout();
+                    auto data_layout = data.get_output_layout(true, static_cast<size_t>(data_port));
 
                     if (gemm_layout.is_dynamic() || data_layout.is_dynamic()) {
                         continue;
@@ -1039,7 +1046,7 @@ void reorder_inputs::run(program& p, reorder_factory& rf) {
 
                     static size_t idx = 0;
                     const auto prim_id = "broadcast:" + data.id() + "_broadcasted" + std::to_string(idx++);
-                    auto broadcast_prim = std::make_shared<cldnn::broadcast>(prim_id, cldnn::input_info(data.id()), gemm_layout.get_shape(),
+                    auto broadcast_prim = std::make_shared<cldnn::broadcast>(prim_id, cldnn::input_info(data.id(), data_port), gemm_layout.get_shape(),
                                                                             ov::AxisSet{}, ov::op::BroadcastType::NUMPY);
 
                     auto& broadcast_node = p.get_or_create(broadcast_prim);

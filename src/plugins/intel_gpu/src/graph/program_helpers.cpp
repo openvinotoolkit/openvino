@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "crop_inst.h"
 #include "data_inst.h"
 #include "fully_connected_inst.h"
 #include "gemm_inst.h"
@@ -162,12 +163,16 @@ static bool is_direct_ancestor(const program_node& child, const program_node& ta
 // input_layout::set_data replaces its buffer without rebinding static users (while dynamic
 // in-place binding would overwrite caller or state memory). Include is_type<reshape>() alongside
 // can_be_optimized() so calls before handle_reshape or prepare_buffer_fusing still walk reshapes.
+// Also disallow in-place writes into a runtime contiguous-subbuffer crop (which aliases a slice
+// inside its producer's USM buffer at T == 1).
 static bool dep_is_network_input_or_state(const program_node& dep_node) {
     const program_node* owner = &dep_node;
-    while ((owner->can_be_optimized() || owner->is_type<reshape>()) && !owner->is_type<read_value>() && !owner->get_dependencies().empty()) {
+    while ((owner->can_be_optimized() || owner->is_runtime_skippable() || owner->is_type<reshape>()) &&
+           !owner->is_type<read_value>() && !owner->get_dependencies().empty()) {
         owner = &owner->get_dependency(0);
     }
-    return owner->is_type<input_layout>() || owner->is_type<read_value>();
+    return owner->is_type<input_layout>() || owner->is_type<read_value>() ||
+           (owner->is_type<crop>() && owner->as<crop>().can_runtime_contiguous_subbuffer());
 }
 
 // oneDNN runs fully_connected and gemm as a matmul, which turns a sum post-op into GEMM beta = 1 and
@@ -197,9 +202,10 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
                     desc.deps.size(),
                     " on node ",
                     p_node.id());
-    auto& dep_node = p_node.get_dependency(desc.outer_dep_start_idx);
+    const auto [dep_ptr, dep_port] = p_node.get_dependency_with_port(desc.outer_dep_start_idx);
+    auto& dep_node = *dep_ptr;
     auto p_layout = p_node.get_output_layout();
-    auto d_layout = dep_node.get_output_layout();
+    auto d_layout = dep_node.get_output_layout(true, static_cast<size_t>(dep_port));
 
     if (p_node.is_dynamic() || dep_node.is_dynamic()) {
         return add_fusing_type::not_supported;
@@ -219,7 +225,8 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
     };
 
     if (is_full_tensor(p_layout) && is_full_tensor(d_layout)) {
-        if (data_type_traits::size_of(p_layout.data_type) == data_type_traits::size_of(d_layout.data_type) && p_layout.format == d_layout.format &&
+        if (dep_port == 0 && dep_node.get_outputs_count() == 1 &&
+            data_type_traits::size_of(p_layout.data_type) == data_type_traits::size_of(d_layout.data_type) && p_layout.format == d_layout.format &&
             p_layout.get_tensor() == d_layout.get_tensor() && p_layout.data_padding == d_layout.data_padding &&
             (dep_node.get_users().size() == 1 || is_direct_ancestor(p_node, dep_node)) && !dep_node.is_constant() && !p_node.is_type<pooling>() &&
             !p_node.is_output() && !p_node_consumes_dep_node() && !dep_is_network_input_or_state(dep_node) && !is_f32_matmul_destination(p_node, p_layout)) {
@@ -242,7 +249,11 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
 
-    auto& dep_node = p_node.get_dependency(desc.outer_dep_start_idx);
+    const auto [dep_ptr, dep_port] = p_node.get_dependency_with_port(desc.outer_dep_start_idx);
+    if (dep_port != 0 || dep_ptr->get_outputs_count() != 1) {
+        return false;
+    }
+    auto& dep_node = *dep_ptr;
     auto p_layout = p_node.get_output_layout();
     auto d_layout = dep_node.get_output_layout();
 

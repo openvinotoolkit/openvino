@@ -11,6 +11,8 @@
 #include <intel_gpu/primitives/gather.hpp>
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/dynamic_quantize.hpp>
+#include <intel_gpu/primitives/rms.hpp>
+#include <intel_gpu/primitives/rope.hpp>
 
 namespace cldnn {
 // For gtest NE compare, class defines only `==` operator. Required when building using C++20
@@ -149,4 +151,42 @@ TEST(primitive_comparison, reorder_weights) {
 
     ASSERT_EQ(reorder_weights_prim, reorder_weights_eq_prim);
     ASSERT_NE(reorder_weights_prim, reorder_weights_diff_prim);
+}
+
+TEST(primitive_comparison, rms_residual_fields) {
+    auto rms_base = rms("rms", input_info("in"), input_info("gamma"), 1e-6f);
+    auto rms_eq = rms("rms_eq", input_info("in_eq"), input_info("gamma_eq"), 1e-6f);
+
+    auto rms_res = rms_base;
+    rms_res.input.push_back(input_info("res"));
+    rms_res.has_residual_input = true;
+
+    auto rms_res_sum = rms_res;
+    rms_res_sum.emit_residual_sum = true;
+    rms_res_sum.num_outputs = 2;
+    rms_res_sum.output_paddings.resize(2);
+    rms_res_sum.output_data_types.resize(2);
+
+    ASSERT_EQ(rms_base, rms_eq);
+    ASSERT_EQ(rms_base.hash(), rms_eq.hash());
+    ASSERT_NE(rms_base, rms_res);
+    ASSERT_NE(rms_base.hash(), rms_res.hash());
+    ASSERT_NE(rms_res, rms_res_sum);
+    ASSERT_NE(rms_res.hash(), rms_res_sum.hash());
+}
+
+TEST(primitive_comparison, rope_rms_has_gamma) {
+    ov::op::internal::RoPE::Config cfg;
+    cfg.head_cnt = 8;
+    cfg.head_size = 256;
+    cfg.rotary_ndims = 64;
+
+    auto rope_with_gamma = rope("rope", {input_info("x"), input_info("cos"), input_info("sin"), input_info("g")}, cfg, 0, true, 1e-6f, true);
+    auto rope_with_gamma_eq = rope("rope2", {input_info("x2"), input_info("c2"), input_info("s2"), input_info("g2")}, cfg, 0, true, 1e-6f, true);
+    auto rope_no_gamma = rope("rope_ng", {input_info("x"), input_info("cos"), input_info("sin")}, cfg, 0, true, 1e-6f, false);
+
+    ASSERT_EQ(rope_with_gamma, rope_with_gamma_eq);
+    ASSERT_EQ(rope_with_gamma.hash(), rope_with_gamma_eq.hash());
+    ASSERT_NE(rope_with_gamma, rope_no_gamma);
+    ASSERT_NE(rope_with_gamma.hash(), rope_no_gamma.hash());
 }

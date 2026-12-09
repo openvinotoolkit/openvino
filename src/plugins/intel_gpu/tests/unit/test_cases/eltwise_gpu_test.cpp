@@ -3,6 +3,8 @@
 //
 
 #include <cstring>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/gather.hpp>
@@ -5137,6 +5139,536 @@ TEST(eltwise_gpu, vload8_rejects_spatial_broadcast) {
 TEST(eltwise_gpu, vload8_rejects_blocked_feature_broadcast) {
     skip_if_no_fp16();
     test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(2, 1, 16, 3), false, false, false, format::b_fs_yx_fsv16);
+}
+
+TEST(eltwise_gpu, vload8_dynamic_broadcast_and_cache_f16) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto make_cfg = [&engine](bool force_ref = false) {
+        ExecutionConfig cfg = get_test_default_config(engine);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        if (force_ref) {
+            cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+                {"eltwise", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+            }));
+        }
+        return cfg;
+    };
+
+    // 1. Dynamic [?, 1024, 2432] + [?, 1, 2432] broadcast (with model caching)
+    {
+        const layout dyn_in0{ov::PartialShape{-1, 1024, 2432}, data_types::f16, format::bfyx};
+        const layout dyn_in1{ov::PartialShape{-1, 1, 2432}, data_types::f16, format::bfyx};
+        topology topo(input_layout("input0", dyn_in0),
+                      input_layout("input1", dyn_in1),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::sum));
+
+        network ref_net(engine, topo, make_cfg(true));
+        auto opt_net = get_network(engine, topo, make_cfg(false), get_test_stream_ptr(), true);
+
+        const auto* opt_impl = opt_net->get_primitive("eltwise")->get_impl();
+        ASSERT_NE(opt_impl, nullptr);
+        ASSERT_TRUE(opt_impl->is_dynamic());
+        ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_simple_vload8");
+
+        for (int64_t b : {1, 2}) {
+            const layout mem_l0{ov::PartialShape{b, 1024, 2432}, data_types::f16, format::bfyx};
+            const layout mem_l1{ov::PartialShape{b, 1, 2432}, data_types::f16, format::bfyx};
+            auto mem0 = engine.allocate_memory(mem_l0);
+            auto mem1 = engine.allocate_memory(mem_l1);
+            set_values(mem0, rg.generate_random_1d<ov::float16>(mem_l0.get_linear_size(), -4, 4, 4));
+            set_values(mem1, rg.generate_random_1d<ov::float16>(mem_l1.get_linear_size(), -4, 4, 4));
+
+            ref_net.set_input_data("input0", mem0);
+            ref_net.set_input_data("input1", mem1);
+            auto ref_out = ref_net.execute().at("eltwise").get_memory();
+
+            opt_net->set_input_data("input0", mem0);
+            opt_net->set_input_data("input1", mem1);
+            auto opt_out = opt_net->execute().at("eltwise").get_memory();
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+            ASSERT_EQ(opt_out->get_layout().count(), ref_out->get_layout().count());
+            ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_out->get_layout().bytes_count()), 0) << "b=" << b;
+        }
+    }
+
+    // 2. Dynamic [-1, -1, 2432] + [-1, -1, 2432] exercising both equal-shape fast path and runtime broadcast,
+    //    plus inner c_axis broadcast [-1, 16, 2432] + [-1, 16, 1]
+    {
+        const layout dyn_in{ov::PartialShape{-1, -1, 2432}, data_types::f16, format::bfyx};
+        topology topo(input_layout("input0", dyn_in),
+                      input_layout("input1", dyn_in),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::prod));
+
+        network ref_net(engine, topo, make_cfg(true));
+        network opt_net(engine, topo, make_cfg(false));
+        const auto* opt_impl = opt_net.get_primitive("eltwise")->get_impl();
+        ASSERT_NE(opt_impl, nullptr);
+        ASSERT_TRUE(opt_impl->is_dynamic());
+        ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_simple_vload8");
+
+        const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> runtime_shapes = {
+            {{2, 16, 2432}, {2, 16, 2432}},
+            {{2, 16, 2432}, {2, 1, 2432}},
+            {{2, 16, 2432}, {1, 16, 2432}},
+        };
+        for (const auto& [s0, s1] : runtime_shapes) {
+            const layout l0{s0, data_types::f16, format::bfyx};
+            const layout l1{s1, data_types::f16, format::bfyx};
+            auto mem0 = engine.allocate_memory(l0);
+            auto mem1 = engine.allocate_memory(l1);
+            set_values(mem0, rg.generate_random_1d<ov::float16>(l0.get_linear_size(), -4, 4, 4));
+            set_values(mem1, rg.generate_random_1d<ov::float16>(l1.get_linear_size(), -4, 4, 4));
+
+            ref_net.set_input_data("input0", mem0);
+            ref_net.set_input_data("input1", mem1);
+            auto ref_out = ref_net.execute().at("eltwise").get_memory();
+
+            opt_net.set_input_data("input0", mem0);
+            opt_net.set_input_data("input1", mem1);
+            auto opt_out = opt_net.execute().at("eltwise").get_memory();
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+            ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_out->get_layout().bytes_count()), 0);
+        }
+
+        const layout dyn_c_in0{ov::PartialShape{-1, 16, 2432}, data_types::f16, format::bfyx};
+        const layout dyn_c_in1{ov::PartialShape{-1, 16, 1}, data_types::f16, format::bfyx};
+        topology c_topo(input_layout("input0", dyn_c_in0),
+                        input_layout("input1", dyn_c_in1),
+                        eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::sum));
+        network c_ref_net(engine, c_topo, make_cfg(true));
+        network c_opt_net(engine, c_topo, make_cfg(false));
+        ASSERT_EQ(c_opt_net.get_primitive("eltwise")->get_impl()->get_kernel_name(), "eltwise_simple_vload8");
+
+        auto mem0 = engine.allocate_memory(layout{ov::PartialShape{2, 16, 2432}, data_types::f16, format::bfyx});
+        auto mem1 = engine.allocate_memory(layout{ov::PartialShape{2, 16, 1}, data_types::f16, format::bfyx});
+        set_values(mem0, rg.generate_random_1d<ov::float16>(mem0->get_layout().get_linear_size(), -4, 4, 4));
+        set_values(mem1, rg.generate_random_1d<ov::float16>(mem1->get_layout().get_linear_size(), -4, 4, 4));
+        c_ref_net.set_input_data("input0", mem0);
+        c_ref_net.set_input_data("input1", mem1);
+        c_opt_net.set_input_data("input0", mem0);
+        c_opt_net.set_input_data("input1", mem1);
+        auto c_ref_out = c_ref_net.execute().at("eltwise").get_memory();
+        auto c_opt_out = c_opt_net.execute().at("eltwise").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> c_ref_ptr(c_ref_out, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> c_opt_ptr(c_opt_out, get_test_stream());
+        ASSERT_EQ(std::memcmp(c_opt_ptr.data(), c_ref_ptr.data(), c_opt_out->get_layout().bytes_count()), 0);
+    }
+}
+
+TEST(eltwise_gpu, vload8_dynamic_2d_scalar_and_dyn_pad_f16) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto scalar_mem = engine.allocate_memory(layout{ov::PartialShape{1, 1}, data_types::f16, format::bfyx});
+    set_values(scalar_mem, {ov::float16(1.0f)});
+
+    for (bool use_dyn_feature_pad : {false, true}) {
+        layout dyn_in{ov::PartialShape{-1, 2432}, data_types::f16, format::bfyx};
+        if (use_dyn_feature_pad) {
+            dyn_in.data_padding._dynamic_dims_mask[1] = 1;
+        }
+
+        auto make_topo = [&]() {
+            return topology(input_layout("input0", dyn_in),
+                            data("scalar", scalar_mem),
+                            eltwise("eltwise", {input_info("input0"), input_info("scalar")}, eltwise_mode::sum));
+        };
+
+        ExecutionConfig ref_cfg = get_test_default_config(engine);
+        ref_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"eltwise", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, make_topo(), ref_cfg);
+
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network opt_net(engine, make_topo(), opt_cfg);
+
+        const auto* opt_impl = opt_net.get_primitive("eltwise")->get_impl();
+        ASSERT_NE(opt_impl, nullptr);
+        ASSERT_TRUE(opt_impl->is_dynamic());
+        ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_simple_vload8") << "use_dyn_feature_pad=" << use_dyn_feature_pad;
+
+        for (int64_t b : {1, 2}) {
+            layout mem_l{ov::PartialShape{b, 2432}, data_types::f16, format::bfyx};
+            if (use_dyn_feature_pad) {
+                mem_l.data_padding._lower_size[1] = 32;
+                mem_l.data_padding._upper_size[1] = 16;
+            }
+            auto mem0 = engine.allocate_memory(mem_l);
+            set_values(mem0, rg.generate_random_1d<ov::float16>(mem_l.get_linear_size(), -4, 4, 4));
+
+            ref_net.set_input_data("input0", mem0);
+            auto ref_out = ref_net.execute().at("eltwise").get_memory();
+
+            opt_net.set_input_data("input0", mem0);
+            auto opt_out = opt_net.execute().at("eltwise").get_memory();
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+            ASSERT_EQ(opt_out->get_layout().count(), ref_out->get_layout().count());
+            ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_out->get_layout().bytes_count()), 0)
+                << "use_dyn_feature_pad=" << use_dyn_feature_pad << " b=" << b;
+        }
+    }
+}
+
+TEST(eltwise_gpu, vload8_dynamic_crop_to_eltwise_f16) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto splits_mem = engine.allocate_memory({{6}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {1});
+    set_values<int64_t>(splits_mem, {2432, 2432, 2432, 2432, 2432, 2432});
+
+    auto scalar_mem = engine.allocate_memory(layout{ov::PartialShape{1, 1}, data_types::f16, format::bfyx});
+    set_values(scalar_mem, {ov::float16(1.0f)});
+
+    const layout dyn_in{ov::PartialShape{-1, 14592}, data_types::f16, format::bfyx};
+    auto make_topo = [&]() {
+        return topology(input_layout("input", dyn_in),
+                        data("axis", axis_mem),
+                        data("splits", splits_mem),
+                        data("one", scalar_mem),
+                        crop("crop0",
+                             {input_info("input"), input_info("axis"), input_info("splits")},
+                             tensor(1),
+                             tensor(0),
+                             crop_ngraph_op_mode::variadic_split,
+                             0,
+                             1),
+                        crop("crop3",
+                             {input_info("input"), input_info("axis"), input_info("splits")},
+                             tensor(1),
+                             tensor(0),
+                             crop_ngraph_op_mode::variadic_split,
+                             3,
+                             1),
+                        eltwise("add_one", {input_info("crop3"), input_info("one")}, eltwise_mode::sum),
+                        eltwise("combine", {input_info("crop0"), input_info("add_one")}, eltwise_mode::sum));
+    };
+
+    ExecutionConfig ref_cfg = get_test_default_config(engine);
+    ref_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    ref_cfg.set_property(ov::intel_gpu::optimize_data(false));
+    ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"crop0", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        {"crop3", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        {"add_one", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        {"combine", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, make_topo(), ref_cfg);
+
+    for (bool opt_data : {true, false}) {
+        ExecutionConfig opt_cfg = get_test_default_config(engine);
+        opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        opt_cfg.set_property(ov::intel_gpu::optimize_data(opt_data));
+        auto opt_topo = make_topo();
+        auto opt_net = get_network(engine, opt_topo, opt_cfg, get_test_stream_ptr(), true);
+
+        if (opt_data) {
+            for (const auto& id : {"crop0", "crop3"}) {
+                ASSERT_TRUE(opt_net->get_primitive(id)->can_be_optimized()) << "opt_data=" << opt_data << " id=" << id;
+            }
+            for (const auto& id : {"add_one", "combine"}) {
+                const auto prim = opt_net->get_primitive(id);
+                ASSERT_FALSE(prim->can_be_optimized()) << "opt_data=" << opt_data << " id=" << id;
+                const auto* impl = prim->get_impl();
+                ASSERT_NE(impl, nullptr) << "opt_data=" << opt_data << " id=" << id;
+                ASSERT_TRUE(impl->is_dynamic()) << "opt_data=" << opt_data << " id=" << id;
+                ASSERT_EQ(impl->get_kernel_name(), "eltwise_simple_vload8") << "opt_data=" << opt_data << " id=" << id;
+            }
+        } else {
+            for (const auto& id : {"crop0", "crop3", "add_one", "combine"}) {
+                const auto prim = opt_net->get_primitive(id);
+                ASSERT_FALSE(prim->can_be_optimized()) << "opt_data=" << opt_data << " id=" << id;
+                const auto* impl = prim->get_impl();
+                ASSERT_NE(impl, nullptr) << "opt_data=" << opt_data << " id=" << id;
+                ASSERT_TRUE(impl->is_dynamic()) << "opt_data=" << opt_data << " id=" << id;
+                ASSERT_EQ(impl->get_kernel_name(), "eltwise_simple_vload8") << "opt_data=" << opt_data << " id=" << id;
+            }
+        }
+
+        for (int64_t b : {1, 2}) {
+            const layout mem_l{ov::PartialShape{b, 14592}, data_types::f16, format::bfyx};
+            auto mem_in = engine.allocate_memory(mem_l);
+            set_values(mem_in, rg.generate_random_1d<ov::float16>(mem_l.get_linear_size(), -4, 4, 4));
+
+            ref_net.set_input_data("input", mem_in);
+            auto ref_out = ref_net.execute().at("combine").get_memory();
+
+            opt_net->set_input_data("input", mem_in);
+            auto opt_out = opt_net->execute().at("combine").get_memory();
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+            ASSERT_EQ(opt_out->get_layout().count(), static_cast<size_t>(b * 2432));
+            ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_out->get_layout().bytes_count()), 0)
+                << "opt_data=" << opt_data << " b=" << b;
+        }
+    }
+}
+
+TEST(eltwise_gpu, vload8_dynamic_fallbacks) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    // Unaligned inner static dim (2430 % 8 != 0) must fall back to generic_eltwise_ref
+    {
+        const layout dyn_in{ov::PartialShape{-1, 1024, 2430}, data_types::f16, format::bfyx};
+        topology topo(input_layout("input0", dyn_in),
+                      input_layout("input1", dyn_in),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::sum));
+        network net(engine, topo, cfg);
+        ASSERT_EQ(net.get_primitive("eltwise")->get_impl()->get_kernel_name(), "generic_eltwise_ref");
+    }
+
+    // Dynamic innermost dim [-1, 1024, -1] must fall back to generic_eltwise_ref
+    {
+        const layout dyn_in{ov::PartialShape{-1, 1024, -1}, data_types::f16, format::bfyx};
+        topology topo(input_layout("input0", dyn_in),
+                      input_layout("input1", dyn_in),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::sum));
+        network net(engine, topo, cfg);
+        ASSERT_EQ(net.get_primitive("eltwise")->get_impl()->get_kernel_name(), "generic_eltwise_ref");
+    }
+}
+
+TEST(eltwise_gpu, vload8_dynamic_fused_eltwise_outer_dep_f16) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const layout dyn_in{ov::PartialShape{-1, 1, 2048}, data_types::f16, format::bfyx};
+    auto make_topo = [&]() {
+        return topology(input_layout("a", dyn_in),
+                        input_layout("b", dyn_in),
+                        input_layout("c", dyn_in),
+                        eltwise("add1", {input_info("a"), input_info("b")}, eltwise_mode::sum),
+                        eltwise("add2", {input_info("add1"), input_info("c")}, eltwise_mode::sum),
+                        reorder("out", input_info("add2"), format::bfyx, data_types::f32));
+    };
+
+    ExecutionConfig ref_cfg = get_test_default_config(engine);
+    ref_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    ref_cfg.set_property(ov::intel_gpu::optimize_data(false));
+    ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"add1", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        {"add2", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, make_topo(), ref_cfg);
+
+    ExecutionConfig opt_cfg = get_test_default_config(engine);
+    opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+    auto opt_topo = make_topo();
+    auto opt_net = get_network(engine, opt_topo, opt_cfg, get_test_stream_ptr(), true);
+
+    const auto add1_prim = opt_net->get_primitive("add1");
+    ASSERT_NE(add1_prim, nullptr);
+    ASSERT_TRUE(add1_prim->get_node().has_fused_primitives());
+    ASSERT_NE(add1_prim->get_impl(), nullptr);
+    ASSERT_TRUE(add1_prim->get_impl()->is_dynamic());
+    ASSERT_EQ(add1_prim->get_impl()->get_kernel_name(), "eltwise_simple_vload8");
+
+    const std::vector<ov::PartialShape> c_shapes = {{4, 1, 2048}, {1, 1, 2048}};
+    for (const auto& c_shape : c_shapes) {
+        const layout ab_l{ov::PartialShape{4, 1, 2048}, data_types::f16, format::bfyx};
+        const layout c_l{c_shape, data_types::f16, format::bfyx};
+        auto mem_a = engine.allocate_memory(ab_l);
+        auto mem_b = engine.allocate_memory(ab_l);
+        auto mem_c = engine.allocate_memory(c_l);
+        set_values(mem_a, rg.generate_random_1d<ov::float16>(ab_l.get_linear_size(), -4, 4, 4));
+        set_values(mem_b, rg.generate_random_1d<ov::float16>(ab_l.get_linear_size(), -4, 4, 4));
+        set_values(mem_c, rg.generate_random_1d<ov::float16>(c_l.get_linear_size(), -4, 4, 4));
+
+        ref_net.set_input_data("a", mem_a);
+        ref_net.set_input_data("b", mem_b);
+        ref_net.set_input_data("c", mem_c);
+        auto ref_out = ref_net.execute().at("out").get_memory();
+
+        opt_net->set_input_data("a", mem_a);
+        opt_net->set_input_data("b", mem_b);
+        opt_net->set_input_data("c", mem_c);
+        auto opt_out = opt_net->execute().at("out").get_memory();
+
+        cldnn::mem_lock<float, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+        ASSERT_EQ(opt_out->get_layout().count(), ref_out->get_layout().count());
+        ASSERT_EQ(ref_ptr.size(), opt_ptr.size());
+        for (size_t i = 0; i < ref_ptr.size(); ++i) {
+            ASSERT_EQ(opt_ptr[i], ref_ptr[i]) << "c_shape=" << c_shape << " i=" << i;
+        }
+    }
+}
+
+TEST(eltwise_gpu, vload8_dynamic_chained_variadic_split_crop_f16) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto axis2_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto splits_qkv_mem = engine.allocate_memory({{3}, data_types::i64, format::bfyx});
+    auto axis3_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto splits_qg_mem = engine.allocate_memory({{2}, data_types::i64, format::bfyx});
+    auto scale_mem = engine.allocate_memory(layout{ov::PartialShape{1, 1, 1, 256}, data_types::f16, format::bfyx});
+
+    set_values<int64_t>(axis2_mem, {2});
+    set_values<int64_t>(splits_qkv_mem, {8192, 1024, 1024});
+    set_values<int64_t>(axis3_mem, {3});
+    set_values<int64_t>(splits_qg_mem, {256, 256});
+    set_values(scale_mem, rg.generate_random_1d<ov::float16>(256, 0.5f, 1.5f, 16));
+
+    const layout dyn_qkv{ov::PartialShape{-1, 1, 10240}, data_types::f16, format::bfyx};
+    auto make_topo = [&]() {
+        return topology(input_layout("qkv", dyn_qkv),
+                        data("axis2", axis2_mem),
+                        data("splits_qkv", splits_qkv_mem),
+                        data("axis3", axis3_mem),
+                        data("splits_qg", splits_qg_mem),
+                        data("scale", scale_mem),
+                        crop("sp_qkv_0",
+                             {input_info("qkv"), input_info("axis2"), input_info("splits_qkv")},
+                             tensor(1),
+                             tensor(0),
+                             crop_ngraph_op_mode::variadic_split,
+                             0,
+                             2),
+                        reshape("q_rsh",
+                                input_info("sp_qkv_0"),
+                                false,
+                                {-1, 1, 16, 512},
+                                ov::PartialShape{-1, 1, 16, 512}),
+                        crop("sp_qg_0",
+                             {input_info("q_rsh"), input_info("axis3"), input_info("splits_qg")},
+                             tensor(1),
+                             tensor(0),
+                             crop_ngraph_op_mode::variadic_split,
+                             0,
+                             3),
+                        crop("sp_qg_1",
+                             {input_info("q_rsh"), input_info("axis3"), input_info("splits_qg")},
+                             tensor(1),
+                             tensor(0),
+                             crop_ngraph_op_mode::variadic_split,
+                             1,
+                             3),
+                        activation("gate_sig", input_info("sp_qg_1"), activation_func::logistic),
+                        eltwise("q_scaled", {input_info("sp_qg_0"), input_info("scale")}, eltwise_mode::prod),
+                        eltwise("out_sum", {input_info("q_scaled"), input_info("gate_sig")}, eltwise_mode::sum));
+    };
+
+    ExecutionConfig ref_cfg = get_test_default_config(engine);
+    ref_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    ref_cfg.set_property(ov::intel_gpu::optimize_data(false));
+    ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"sp_qkv_0", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        {"sp_qg_0", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+        {"sp_qg_1", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, make_topo(), ref_cfg);
+
+    ExecutionConfig opt_cfg = get_test_default_config(engine);
+    opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    opt_cfg.set_property(ov::intel_gpu::optimize_data(true));
+    auto opt_topo = make_topo();
+    auto opt_net = get_network(engine, opt_topo, opt_cfg, get_test_stream_ptr(), true);
+
+    const auto sp_qg_0_prim = opt_net->get_primitive("sp_qg_0");
+    ASSERT_NE(sp_qg_0_prim, nullptr);
+    ASSERT_NE(sp_qg_0_prim->get_impl(), nullptr);
+    ASSERT_EQ(sp_qg_0_prim->get_impl()->get_kernel_name(), "eltwise_simple_vload8");
+
+    for (int64_t b : {1, 4}) {
+        const layout mem_l{ov::PartialShape{b, 1, 10240}, data_types::f16, format::bfyx};
+        auto mem_in = engine.allocate_memory(mem_l);
+        set_values(mem_in, rg.generate_random_1d<ov::float16>(mem_l.get_linear_size(), -4, 4, 4));
+
+        ref_net.set_input_data("qkv", mem_in);
+        auto ref_out = ref_net.execute().at("out_sum").get_memory();
+
+        opt_net->set_input_data("qkv", mem_in);
+        auto opt_out = opt_net->execute().at("out_sum").get_memory();
+
+        // At runtime sp_qkv_0 is optimized in-place so q_rsh is padded, forcing sp_qg_0 to execute its vload8 fallback!
+        ASSERT_FALSE(sp_qg_0_prim->can_be_optimized());
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+        ASSERT_EQ(opt_out->get_layout().count(), static_cast<size_t>(b * 16 * 256));
+        ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_out->get_layout().bytes_count()), 0) << "b=" << b;
+    }
+}
+
+TEST(eltwise_gpu, vload8_dynamic_vec_axis_input_bit_exact) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const layout dyn_in0{ov::PartialShape{-1, 1, -1}, data_types::f16, format::bfyx};
+    const layout dyn_in1{ov::PartialShape{-1, 1, 256}, data_types::f16, format::bfyx};
+    topology topo(input_layout("in0", dyn_in0),
+                  input_layout("in1", dyn_in1),
+                  eltwise("mul", {input_info("in0"), input_info("in1")}, eltwise_mode::prod));
+
+    ExecutionConfig ref_cfg = get_test_default_config(engine);
+    ref_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    ref_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"mul", {format::bfyx, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, topo, ref_cfg);
+
+    ExecutionConfig opt_cfg = get_test_default_config(engine);
+    opt_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto opt_net = get_network(engine, topo, opt_cfg, get_test_stream_ptr(), true);
+
+    const auto mul_prim = opt_net->get_primitive("mul");
+    ASSERT_NE(mul_prim, nullptr);
+    ASSERT_NE(mul_prim->get_impl(), nullptr);
+    ASSERT_EQ(mul_prim->get_impl()->get_kernel_name(), "eltwise_simple_vload8");
+
+    const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> shapes = {
+        {{4, 1, 256}, {4, 1, 256}},
+        {{1, 1, 256}, {1, 1, 256}},
+        {{3, 1, 1}, {3, 1, 256}},
+        {{1, 1, 256}, {3, 1, 256}},
+    };
+
+    for (const auto& [s0, s1] : shapes) {
+        const layout l0{s0, data_types::f16, format::bfyx};
+        const layout l1{s1, data_types::f16, format::bfyx};
+        auto m0 = engine.allocate_memory(l0);
+        auto m1 = engine.allocate_memory(l1);
+        set_values(m0, rg.generate_random_1d<ov::float16>(l0.get_linear_size(), -4, 4, 4));
+        set_values(m1, rg.generate_random_1d<ov::float16>(l1.get_linear_size(), -4, 4, 4));
+
+        ref_net.set_input_data("in0", m0);
+        ref_net.set_input_data("in1", m1);
+        auto ref_out = ref_net.execute().at("mul").get_memory();
+
+        opt_net->set_input_data("in0", m0);
+        opt_net->set_input_data("in1", m1);
+        auto opt_out = opt_net->execute().at("mul").get_memory();
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+        ASSERT_EQ(opt_out->get_layout().count(), ref_out->get_layout().count());
+        ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_out->get_layout().bytes_count()), 0);
+    }
 }
 
 namespace {

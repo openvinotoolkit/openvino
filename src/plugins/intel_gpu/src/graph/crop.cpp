@@ -185,6 +185,7 @@ std::string crop_inst::to_string(crop_node const& node) {
     crop_info.add("axis", desc->axis);
     crop_info.add("num_splits", desc->num_splits);
     crop_info.add("output_idx", desc->output_idx);
+    crop_info.add("can_runtime_contiguous_subbuffer", node.can_runtime_contiguous_subbuffer());
 
     node_info->add("crop info", crop_info);
     node_info->dump(primitive_description);
@@ -264,8 +265,125 @@ void crop_inst::on_execute() {
     update_output_memory();
 }
 
+void crop_inst::bind_contiguous_subbuffer(const memory::ptr& in_mem,
+                                          const layout& out_lay,
+                                          size_t byte_offset,
+                                          bool prev_execution_skipped) {
+    if (_mem_allocated) {
+        release_and_clear_output_memory();
+    }
+
+    auto& engine = _network.get_engine();
+    const auto& cur_tracker = in_mem->get_mem_tracker();
+    const void* cur_parent_ptr = in_mem->buffer_ptr();
+
+    memory::ptr sub_mem = nullptr;
+    for (size_t s = 0; s < kContiguousSubbufferCacheCapacity; ++s) {
+        auto& slot = _contiguous_subbuffer_lru[s];
+        if (!slot.valid || slot.sub_mem == nullptr || slot.byte_offset != byte_offset ||
+            slot.parent_ptr != cur_parent_ptr || slot.tracker.expired() ||
+            slot.tracker.lock() != cur_tracker || slot.out_layout != out_lay) {
+            continue;
+        }
+        slot.lru_tick = ++_contiguous_subbuffer_lru_clock;
+        sub_mem = slot.sub_mem;
+        break;
+    }
+
+    if (!sub_mem) {
+        sub_mem = engine.create_subbuffer(*in_mem, out_lay, byte_offset);
+        size_t target_slot = 0;
+        uint64_t min_tick = UINT64_MAX;
+        for (size_t s = 0; s < kContiguousSubbufferCacheCapacity; ++s) {
+            if (!_contiguous_subbuffer_lru[s].valid) {
+                target_slot = s;
+                break;
+            }
+            if (_contiguous_subbuffer_lru[s].lru_tick < min_tick) {
+                min_tick = _contiguous_subbuffer_lru[s].lru_tick;
+                target_slot = s;
+            }
+        }
+        auto& dst = _contiguous_subbuffer_lru[target_slot];
+        dst.valid = true;
+        dst.tracker = cur_tracker;
+        dst.parent_ptr = cur_parent_ptr;
+        dst.byte_offset = byte_offset;
+        dst.out_layout = out_lay;
+        dst.sub_mem = sub_mem;
+        dst.lru_tick = ++_contiguous_subbuffer_lru_clock;
+    }
+
+    if (_outputs[0].get() != sub_mem.get()) {
+        auto clear_stale_opt_users = [&](auto& self, primitive_inst* cur_inst) -> void {
+            for (auto* user_inst : cur_inst->get_user_insts()) {
+                if (!user_inst->can_be_optimized()) {
+                    continue;
+                }
+                if (auto u_mem = user_inst->output_memory_ptr(0)) {
+                    if (!engine.is_the_same_buffer(*u_mem, *sub_mem)) {
+                        user_inst->clear_output_memory();
+                    }
+                }
+                self(self, user_inst);
+            }
+        };
+        clear_stale_opt_users(clear_stale_opt_users, this);
+
+        _outputs[0] = std::move(sub_mem);
+        set_flag(ExecutionFlags::MEMORY_CHANGED);
+        if (auto recorder = _network.get_stream().get_recorder()) {
+            recorder->stop_recording();
+        }
+    }
+
+    _max_output_layout_count[0] = out_lay.get_linear_size();
+    _mem_allocated = false;
+    _is_contiguous_subbuffer_active = true;
+    if (!prev_execution_skipped || !can_be_optimized()) {
+        set_flag(ExecutionFlags::SHAPE_CHANGED);
+    }
+    set_can_be_optimized(true);
+}
+
+void crop_inst::deactivate_contiguous_subbuffer() {
+    if (!_is_contiguous_subbuffer_active) {
+        return;
+    }
+
+    if (_outputs[0]) {
+        auto& engine = _network.get_engine();
+        const auto old_tracker = _outputs[0]->get_mem_tracker();
+        const auto old_mem = _outputs[0];
+        auto clear_aliased_opt_users = [&](auto& self, primitive_inst* cur_inst) -> void {
+            for (auto* user_inst : cur_inst->get_user_insts()) {
+                if (!user_inst->can_be_optimized()) {
+                    continue;
+                }
+                if (auto u_mem = user_inst->output_memory_ptr(0)) {
+                    if ((old_tracker && u_mem->get_mem_tracker() == old_tracker) ||
+                        engine.is_the_same_buffer(*u_mem, *old_mem)) {
+                        user_inst->clear_output_memory();
+                    }
+                }
+                self(self, user_inst);
+            }
+        };
+        clear_aliased_opt_users(clear_aliased_opt_users, this);
+    }
+
+    release_and_clear_output_memory();
+    _is_contiguous_subbuffer_active = false;
+    set_can_be_optimized(false);
+    set_flag(ExecutionFlags::SHAPE_CHANGED);
+    set_flag(ExecutionFlags::MEMORY_CHANGED);
+    if (auto recorder = _network.get_stream().get_recorder()) {
+        recorder->stop_recording();
+    }
+}
+
 void crop_inst::update_output_memory() {
-    if (!can_be_optimized()) {
+    if (!can_be_optimized() || _is_contiguous_subbuffer_active) {
         return;
     }
 

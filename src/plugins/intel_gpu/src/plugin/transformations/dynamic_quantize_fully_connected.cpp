@@ -7,8 +7,13 @@
 #include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "intel_gpu/op/placeholder.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
+#include "ov_ops/rms.hpp"
 
 #include "openvino/core/rt_info.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/utils/utils.hpp"
@@ -56,38 +61,115 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         const bool has_wzp = m_fc->get_input_size() > 4;
         auto optional_w_zp = has_wzp ? m_fc->get_input_node_shared_ptr(4) : make_placeholder();
         ov::op::internal::DynamicQuantize::Attributes config;
-        const bool has_static_wzp = m_fc->get_input_size() > 4 && optional_w_zp->get_output_partial_shape(0).rank().is_static();
         const bool is_wei_i8_u8 = cldnn::one_of(m_fc->get_input_element_type(1), {ov::element::i8, ov::element::u8});
         const bool is_wei_sub_byte = m_fc->get_input_element_type(1).bitwidth() < 8;
 
-        if (DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8_u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
-            adj_group_size = 128;
+        auto resolve_gs_and_precomp = [&](const std::shared_ptr<op::FullyConnectedCompressed>& fc_node,
+                                          size_t fc_innermost_size,
+                                          bool fc_is_wei_i8_u8,
+                                          bool fc_is_wei_sub_byte,
+                                          bool log_adjustments) -> std::pair<uint64_t, bool> {
+            uint64_t resolved_gs = group_size;
+            bool resolved_precomp = false;
+            if (DynamicQuantizeFullyConnected::ShouldUseGs128(fc_is_wei_i8_u8,
+                                                              use_gs128_for_int8_per_token,
+                                                              resolved_gs,
+                                                              use_gs128_for_linear_attention)) {
+                resolved_gs = 128;
+            }
+
+            const bool fc_has_static_wzp = fc_node->get_input_size() > 4 &&
+                                           fc_node->get_input_partial_shape(4).is_static() &&
+                                           fc_node->get_input_partial_shape(3).is_static();
+            if (precomputed_reduction && !fc_is_wei_sub_byte && resolved_gs != UINT64_MAX && resolved_gs > 0 && fc_has_static_wzp) {
+                auto weight_zp_shape = fc_node->get_input_partial_shape(4);
+                auto weight_scale_shape = fc_node->get_input_partial_shape(3);
+                const bool is_zp_scalar = ov::shape_size(fc_node->get_input_shape(4)) == 1;
+                const size_t zp_k_axis = weight_zp_shape.size() - (fc_node->get_transpose_b_zp() ? 1 : 2);
+                const size_t scale_k_axis = weight_scale_shape.size() - (fc_node->get_transpose_b_scale() ? 1 : 2);
+                const size_t zp_group_count = is_zp_scalar ? 1 : weight_zp_shape[zp_k_axis].get_length();
+                const size_t scale_group_count = weight_scale_shape[scale_k_axis].get_length();
+                const size_t wei_zp_group_size = zp_group_count == 0 ? 0 : fc_innermost_size / zp_group_count;
+                const size_t wei_scale_group_size = scale_group_count == 0 ? 0 : fc_innermost_size / scale_group_count;
+                const size_t required_group_size = std::min(wei_zp_group_size, wei_scale_group_size);
+                if (resolved_gs > required_group_size) {
+                    if (log_adjustments) {
+                        GPU_DEBUG_TAGGED(LOG, "dynquan") << fc_node->get_friendly_name() << " adjusting group_size " << resolved_gs
+                                                         << " to wei_zp_group_size " << wei_zp_group_size
+                                                         << " and wei_scale_group_size " << wei_scale_group_size << std::endl;
+                    }
+                    resolved_gs = required_group_size;
+                }
+                const bool is_per_token = resolved_gs == fc_innermost_size;
+                if (resolved_gs > 0 && required_group_size % resolved_gs == 0 && !is_per_token) {
+                    resolved_precomp = true;
+                } else if (log_adjustments) {
+                    GPU_DEBUG_TAGGED(LOG, "dynquan") << fc_node->get_friendly_name() << " precomputed_reduction is turned off: group_size "
+                                                     << resolved_gs << " is not aligned with required_group_size " << required_group_size << std::endl;
+                }
+            }
+            return {resolved_gs, resolved_precomp};
+        };
+
+        auto [resolved_gs, resolved_precomp] = resolve_gs_and_precomp(m_fc, innermost_size, is_wei_i8_u8, is_wei_sub_byte, true);
+        adj_group_size = resolved_gs;
+        if (resolved_precomp) {
+            config.precomputed_reduction_dt = element::i32; // it supports i32 only now
+            config.precomputed_reduction = true;
         }
 
-        // Add precomputed_reduction connection, if possible
-        if (precomputed_reduction && !is_wei_sub_byte && adj_group_size != UINT64_MAX && adj_group_size > 0 && has_static_wzp) {
-            auto weight_zp_shape = m_fc->get_input_partial_shape(4);
-            auto weight_scale_shape = m_fc->get_input_partial_shape(3);
-            const bool is_zp_scalar = has_static_wzp && ov::shape_size(m_fc->get_input_shape(4)) == 1;
-            const size_t zp_k_axis = weight_zp_shape.size() - (m_fc->get_transpose_b_zp() ? 1 : 2);
-            const size_t scale_k_axis = weight_scale_shape.size() - (m_fc->get_transpose_b_scale() ? 1 : 2);
-            const size_t zp_group_count = is_zp_scalar ? 1 : weight_zp_shape[zp_k_axis].get_length();
-            const size_t scale_group_count = weight_scale_shape[scale_k_axis].get_length();
-            const size_t wei_zp_group_size = zp_group_count == 0 ? 0 : innermost_size / zp_group_count;
-            const size_t wei_scale_group_size = scale_group_count == 0 ? 0 : innermost_size / scale_group_count;
-            const size_t required_group_size = std::min(wei_zp_group_size, wei_scale_group_size);
-            if (adj_group_size > required_group_size) {
-                GPU_DEBUG_TAGGED(LOG, "dynquan") << m_fc->get_friendly_name() << " adjusting group_size " << adj_group_size << " to wei_zp_group_size "
-                                                 << wei_zp_group_size << " and wei_scale_group_size " << wei_scale_group_size << std::endl;
-                adj_group_size = required_group_size;
+        // Align sub-byte integer sibling FCs with any i8/u8 sibling sharing the same activation input
+        // so SharedOpOptimization merges their DynamicQuantize nodes into a single execution.
+        if (is_wei_sub_byte && m_fc->get_input_element_type(1).is_integral() &&
+            adj_group_size == UINT64_MAX && group_size == UINT64_MAX && !asymmetric && use_gs128_for_int8_per_token) {
+            const auto target_inputs = m_fc->input_value(0).get_target_inputs();
+            bool adopted_from_sibling = false;
+            for (const auto& target_in : target_inputs) {
+                if (auto* dq_sib = ov::as_type<ov::op::internal::DynamicQuantize>(target_in.get_node())) {
+                    const auto& sib_attrs = dq_sib->get_attrs();
+                    if (sib_attrs.quantization_dt == element::i8 &&
+                        sib_attrs.quantization_type == QuantizationType::Symmetric &&
+                        sib_attrs.scale_dt == element::f16 &&
+                        !sib_attrs.group_sizes.empty()) {
+                        const uint64_t dq_sib_gs = sib_attrs.group_sizes.back();
+                        if (dq_sib_gs >= 32 && dq_sib_gs != UINT64_MAX && innermost_size % dq_sib_gs == 0) {
+                            adj_group_size = dq_sib_gs;
+                            config.precomputed_reduction = sib_attrs.precomputed_reduction;
+                            config.precomputed_reduction_dt = sib_attrs.precomputed_reduction_dt;
+                            adopted_from_sibling = true;
+                            break;
+                        }
+                    }
+                }
             }
-            const bool is_per_token = adj_group_size == innermost_size;
-            if (adj_group_size > 0 && required_group_size % adj_group_size == 0 && !is_per_token) {
-                config.precomputed_reduction_dt = element::i32; // it supports i32 only now
-                config.precomputed_reduction = true;
-            } else {
-                GPU_DEBUG_TAGGED(LOG, "dynquan") << m_fc->get_friendly_name() << " precomputed_reduction is turned off: group_size " << adj_group_size
-                                                 << " is not aligned with required_group_size " << required_group_size << std::endl;
+            if (!adopted_from_sibling) {
+                for (const auto& target_in : target_inputs) {
+                    if (target_in.get_node() == m_fc.get() || target_in.get_index() != 0) {
+                        continue;
+                    }
+                    auto fc_sib = ov::as_type_ptr<op::FullyConnectedCompressed>(target_in.get_node()->shared_from_this());
+                    if (!fc_sib || !cldnn::one_of(fc_sib->get_input_element_type(1), {ov::element::i8, ov::element::u8})) {
+                        continue;
+                    }
+                    if (transformation_callback(fc_sib)) {
+                        continue;
+                    }
+                    const auto sib_k_dim = op::fc_weight_dims(fc_sib->get_input_partial_shape(1), fc_sib->get_weights_layout()).K;
+                    if (sib_k_dim.is_dynamic()) {
+                        continue;
+                    }
+                    const size_t sib_innermost = sib_k_dim.get_length();
+                    auto [sib_gs, sib_precomp] = resolve_gs_and_precomp(fc_sib, sib_innermost, true, false, false);
+                    if (sib_gs >= 32 && sib_gs != UINT64_MAX &&
+                        sib_innermost % sib_gs == 0 && innermost_size % sib_gs == 0) {
+                        adj_group_size = sib_gs;
+                        config.precomputed_reduction = sib_precomp;
+                        if (sib_precomp) {
+                            config.precomputed_reduction_dt = element::i32;
+                        }
+                        break;
+                    }
+                }
             }
         }
 
@@ -129,25 +211,149 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
             config.zp_dt = element::u8; // it supports u8 only now
         }
 
-        std::shared_ptr<ov::op::internal::DynamicQuantize> dyn_quan = std::make_shared<ov::op::internal::DynamicQuantize>(m_fc->input_value(0), config);
+        std::shared_ptr<ov::op::internal::DynamicQuantize> dyn_quan;
+        ov::Output<ov::Node> fc_act_in;
+        ov::Output<ov::Node> fc_scale_in;
+        ov::Output<ov::Node> optional_a_zp;
+        ov::Output<ov::Node> optional_precomputed_reduction;
 
-        int dyn_quan_output_idx = 2;
-        auto optional_a_zp = config.quantization_type == QuantizationType::Symmetric ?
-                                make_placeholder() : dyn_quan->output(dyn_quan_output_idx++);
-        auto optional_precomputed_reduction = config.precomputed_reduction ?
-                                 dyn_quan->output(dyn_quan_output_idx++) : make_placeholder();
+        if (auto rms = ov::as_type_ptr<ov::op::internal::RMS>(m_fc->input_value(0).get_node_shared_ptr())) {
+            const auto& rms_in_ps = rms->get_input_partial_shape(0);
+            if (innermost_size >= 32 &&
+                rms->get_input_size() >= 1 && rms->get_output_size() == 1 &&
+                rms_in_ps.rank().is_static() && rms_in_ps.size() >= 2 &&
+                rms_in_ps.rbegin()->is_dynamic() &&
+                rms_in_ps.rbegin()->compatible(ov::Dimension(static_cast<ov::Dimension::value_type>(innermost_size)))) {
+                const int64_t rms_rank = static_cast<int64_t>(rms_in_ps.size());
+                const int64_t rms_axis = rms->get_axis() < 0 ? rms->get_axis() + rms_rank : rms->get_axis();
+                bool valid_static_gamma = !rms->get_elementwise_affine();
+                if (rms->get_elementwise_affine() && rms->get_input_size() >= 2 && rms->get_input_partial_shape(1).is_static()) {
+                    const auto gamma_shape = rms->get_input_partial_shape(1).to_shape();
+                    const size_t gamma_elems = ov::shape_size(gamma_shape);
+                    valid_static_gamma = (gamma_elems == 1) ||
+                                         (gamma_elems == innermost_size && !gamma_shape.empty() && gamma_shape.back() == innermost_size);
+                }
+                if (rms_axis == rms_rank - 1 && valid_static_gamma) {
+                    std::vector<int64_t> rms_static_k_pat(static_cast<size_t>(rms_rank), 0);
+                    rms_static_k_pat.back() = static_cast<int64_t>(innermost_size);
+                    auto rms_k_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{rms_static_k_pat.size()}, rms_static_k_pat);
+                    auto rms_k_reshape = std::make_shared<ov::op::v1::Reshape>(rms->input_value(0), rms_k_const, true);
+                    ov::copy_runtime_info(rms, {rms_k_const, rms_k_reshape});
+                    rms->input(0).replace_source_output(rms_k_reshape->output(0));
+                    rms->validate_and_infer_types();
+                    register_new_node(rms_k_reshape);
+                }
+            }
+        }
+
+        bool matched_2d_rms_reshape = false;
+        if (!asymmetric && !is_mxfp &&
+            config.quantization_type == QuantizationType::Symmetric &&
+            config.quantization_dt == element::i8 &&
+            config.scale_dt == element::f16 &&
+            adj_group_size == 128 &&
+            innermost_size >= 128 &&
+            (innermost_size % 128) == 0) {
+            if (auto* r = ov::as_type<ov::op::v1::Reshape>(m_fc->input_value(0).get_node())) {
+                const auto x = r->input_value(0);
+                const auto& x_ps = x.get_partial_shape();
+                const auto& r_out_ps = r->get_output_partial_shape(0);
+                if (r->output(0).get_target_inputs().size() == 1 &&
+                    x.get_target_inputs().size() == 1 &&
+                    x_ps.rank().is_static() && x_ps.size() == 2 &&
+                    x_ps[0].is_dynamic() && x_ps[1].is_static() && x_ps[1].get_length() == 128 &&
+                    r_out_ps.rank().is_static() && r_out_ps.size() == 3 &&
+                    r_out_ps[0].is_dynamic() &&
+                    r_out_ps[1].is_static() && r_out_ps[1].get_length() == 1 &&
+                    (r_out_ps[2].is_dynamic() || r_out_ps[2].get_length() == static_cast<int64_t>(innermost_size))) {
+                    const auto pat = r->input_value(1);
+                    bool valid_pat = false;
+                    if (const auto* concat_op = ov::as_type<const ov::op::v0::Concat>(pat.get_node())) {
+                        const auto c_ps = concat_op->get_output_partial_shape(0);
+                        const bool axis_zero = concat_op->get_axis() == 0 ||
+                                               (c_ps.rank().is_static() && c_ps.size() == 1 && concat_op->get_axis() == -1);
+                        if (axis_zero && concat_op->get_input_size() >= 2) {
+                            const auto* last_c = ov::as_type<const ov::op::v0::Constant>(
+                                concat_op->get_input_node_ptr(concat_op->get_input_size() - 1));
+                            if (last_c != nullptr && ov::shape_size(last_c->get_shape()) == 1 &&
+                                last_c->cast_vector<int64_t>()[0] == -1) {
+                                valid_pat = true;
+                            }
+                        }
+                    } else if (const auto* pat_c = ov::as_type<const ov::op::v0::Constant>(pat.get_node())) {
+                        if (ov::shape_size(pat_c->get_shape()) == 3) {
+                            const auto vals = pat_c->cast_vector<int64_t>();
+                            valid_pat = (vals[0] == -1 && vals[1] == 1 && vals[2] == static_cast<int64_t>(innermost_size));
+                        }
+                    }
+
+                    const auto* x_node = x.get_node();
+                    bool has_rms_producer = ov::is_type<ov::op::internal::RMS>(x_node);
+                    if (!has_rms_producer && ov::is_type<ov::op::v1::Multiply>(x_node)) {
+                        has_rms_producer = ov::is_type<ov::op::internal::RMS>(x_node->get_input_node_ptr(0)) ||
+                                           ov::is_type<ov::op::internal::RMS>(x_node->get_input_node_ptr(1));
+                    }
+
+                    if (valid_pat && has_rms_producer) {
+                        auto config_2d = config;
+                        config_2d.group_sizes = {1, 128};
+                        dyn_quan = std::make_shared<ov::op::internal::DynamicQuantize>(x, config_2d);
+
+                        auto q_pat = ov::op::v0::Constant::create(
+                            ov::element::i64,
+                            ov::Shape{3},
+                            std::vector<int64_t>{-1, 1, static_cast<int64_t>(innermost_size)});
+                        auto scale_pat = ov::op::v0::Constant::create(
+                            ov::element::i64,
+                            ov::Shape{3},
+                            std::vector<int64_t>{-1, 1, static_cast<int64_t>(innermost_size / 128)});
+
+                        auto q_out = std::make_shared<ov::op::v1::Reshape>(dyn_quan->output(0), q_pat, false);
+                        auto scale_out = std::make_shared<ov::op::v1::Reshape>(dyn_quan->output(1), scale_pat, false);
+                        new_ops.push_back(q_pat);
+                        new_ops.push_back(scale_pat);
+                        new_ops.push_back(q_out);
+                        new_ops.push_back(scale_out);
+
+                        fc_act_in = q_out->output(0);
+                        fc_scale_in = scale_out->output(0);
+                        optional_a_zp = make_placeholder();
+                        if (config_2d.precomputed_reduction && !is_wei_sub_byte) {
+                            auto red_out = std::make_shared<ov::op::v1::Reshape>(dyn_quan->output(2), scale_pat, false);
+                            new_ops.push_back(red_out);
+                            optional_precomputed_reduction = red_out->output(0);
+                        } else {
+                            optional_precomputed_reduction = make_placeholder();
+                        }
+                        matched_2d_rms_reshape = true;
+                    }
+                }
+            }
+        }
+
+        if (!matched_2d_rms_reshape) {
+            dyn_quan = std::make_shared<ov::op::internal::DynamicQuantize>(m_fc->input_value(0), config);
+
+            int dyn_quan_output_idx = 2;
+            fc_act_in = dyn_quan->output(0);
+            fc_scale_in = dyn_quan->output(1);
+            optional_a_zp = config.quantization_type == QuantizationType::Symmetric ?
+                                    make_placeholder() : dyn_quan->output(dyn_quan_output_idx++);
+            optional_precomputed_reduction = (config.precomputed_reduction && !is_wei_sub_byte) ?
+                                     dyn_quan->output(dyn_quan_output_idx++) : make_placeholder();
+        }
 
         auto output_type = m_fc->get_output_type();
         if (output_type.is_dynamic()) {
             output_type = m_fc->get_input_element_type(0);
         }
 
-        auto new_fc = std::make_shared<op::FullyConnectedCompressed>(dyn_quan->output(0),
+        auto new_fc = std::make_shared<op::FullyConnectedCompressed>(fc_act_in,
                                                                      m_fc->input_value(1),
                                                                      m_fc->input_value(2),
                                                                      m_fc->input_value(3),
                                                                      optional_w_zp->output(0),
-                                                                     dyn_quan->output(1),
+                                                                     fc_scale_in,
                                                                      optional_a_zp,
                                                                      optional_precomputed_reduction,
                                                                      output_type,

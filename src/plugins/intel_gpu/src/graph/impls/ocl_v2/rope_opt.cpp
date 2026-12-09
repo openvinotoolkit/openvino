@@ -3,6 +3,8 @@
 //
 #include "rope_opt.hpp"
 
+#include <algorithm>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/rope.hpp"
@@ -12,6 +14,24 @@
 
 namespace ov::intel_gpu::ocl {
 namespace {
+
+constexpr size_t max_rms_heads_per_wg = 32;
+
+size_t get_effective_head_size(const RuntimeParams& params) {
+    auto desc = params.typed_desc<rope>();
+    size_t head_size = desc->config.head_size;
+    if (!desc->config.is_qwen && !desc->config.is_chatglm && !desc->config.is_ltx_video && !params.output_layouts.empty()) {
+        const auto& out_ps = params.output_layouts[0].get_partial_shape();
+        if (out_ps.rank().is_static() && out_ps.rank().get_length() == 4 && out_ps[3].is_static()) {
+            head_size = std::max<size_t>(head_size, static_cast<size_t>(out_ps[3].get_length()));
+        }
+    }
+    return head_size;
+}
+
+bool is_plain_rotate_half_mode(const cldnn::rope& desc) {
+    return !desc.config.is_qwen && !desc.config.is_chatglm && !desc.config.is_ltx_video && !desc.config.is_interleaved;
+}
 
 size_t get_vec_size(const RuntimeParams& params) {
     const auto& input = params.get_input_layout(0);
@@ -34,10 +54,24 @@ size_t get_vec_size(const RuntimeParams& params) {
         vec_size = 1;
     }
 
-    // Some models use f32 precision for input1 (cos) and input2 (sin) for better accuracy.
-    // If input0 is not f32, we set vec_size as 1 for simple type conversion.
-    if (input1.data_type == ov::element::f32 && input.data_type != input1.data_type) {
+    const bool cos_sin_f32_on_half_or_bf16 =
+        is_plain_rotate_half_mode(*desc) &&
+        (input.data_type == ov::element::f16 || input.data_type == ov::element::bf16) &&
+        params.input_layouts.size() >= 3 &&
+        input1.data_type == ov::element::f32 &&
+        params.get_input_layout(2).data_type == ov::element::f32;
+
+    if (params.input_layouts.size() >= 3 && input1.data_type != params.get_input_layout(2).data_type) {
         vec_size = 1;
+    } else if (input1.data_type != input.data_type && !cos_sin_f32_on_half_or_bf16) {
+        vec_size = 1;
+    }
+
+    if (desc->fuse_rms_norm) {
+        const size_t effective_head_size = get_effective_head_size(params);
+        if (effective_head_size == 0 || effective_head_size % (2 * vec_size) != 0) {
+            vec_size = 1;
+        }
     }
 
     if (desc->config.is_qwen) {
@@ -69,13 +103,20 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        jit.make("HEAD_SIZE", desc->config.head_size);
+        const size_t effective_head_size = get_effective_head_size(params);
+        const size_t vec_size = get_vec_size(params);
+        const auto& dev_info = params.get_device_info();
+        const bool supports_sg16 =
+            std::find(dev_info.supported_simd_sizes.begin(), dev_info.supported_simd_sizes.end(), size_t{16}) !=
+            dev_info.supported_simd_sizes.end();
+
+        jit.make("HEAD_SIZE", effective_head_size);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
 
-        if (desc->config.head_size > desc->config.rotary_ndims) {
+        if (effective_head_size > desc->config.rotary_ndims) {
             jit.make("ENABLE_IO_COPY", true);
         }
 
@@ -116,16 +157,37 @@ protected:
             if (desc->config.input_interleaved) {
                 jit.make("INPUT_INTERLEAVED", true);
             }
-            if (get_vec_size(params) == 1) {
+            if (vec_size == 1) {
                 jit.make("REVERSED_GWS", true);
+            } else if (supports_sg16) {
+                jit.make("ROPE_SG16", true);
+            }
+            if (vec_size > 1 &&
+                (in_l.data_type == ov::element::f16 || in_l.data_type == ov::element::bf16) &&
+                params.input_layouts.size() >= 3 &&
+                params.get_input_layout(1).data_type == ov::element::f32 &&
+                params.get_input_layout(2).data_type == ov::element::f32) {
+                jit.make("COS_SIN_IS_FP32", true);
             }
         }
-        jit.make("VEC_SIZE", get_vec_size(params));
+        jit.make("VEC_SIZE", vec_size);
         if (fused_rms_enabled(params)) {
-            // One workgroup owns a whole head along gws[2], so the RMS reduction is workgroup-local.
+            const size_t rms_workers = effective_head_size / (2 * vec_size);
+            const size_t rotary_workers = desc->config.rotary_ndims / (2 * vec_size);
+            const size_t max_wgs = static_cast<size_t>(dev_info.max_work_group_size);
+            const size_t max_heads_in_wg = std::max<size_t>(1, std::min<size_t>(max_rms_heads_per_wg, max_wgs / rms_workers));
+            const bool use_sg_butterfly =
+                supports_sg16 && rms_workers >= 1 && rms_workers <= 16 && ((rms_workers & (rms_workers - 1)) == 0);
+            // Coalesce up to MAX_RMS_HEADS_PER_WG heads along gws[1] while keeping each head's RMS_WORKERS lanes in one workgroup.
             jit.make("FUSE_RMS_NORM", true);
+            jit.make("RMS_HAS_GAMMA", desc->rms_has_gamma ? 1 : 0);
             jit.make("RMS_EPSILON", desc->rms_epsilon);
-            jit.make("RMS_WORKERS", desc->config.rotary_ndims / (2 * get_vec_size(params)));
+            jit.make("RMS_WORKERS", rms_workers);
+            jit.make("ROTARY_WORKERS", rotary_workers);
+            jit.make("MAX_RMS_HEADS_PER_WG", max_heads_in_wg);
+            if (use_sg_butterfly) {
+                jit.make("RMS_USE_SUBGROUP_BUTTERFLY", true);
+            }
         }
         if (in_l.data_type == ov::element::bf16) {
             jit.add(make_type_jit_constants("ACCUMULATOR", ov::element::f32));
@@ -156,7 +218,7 @@ protected:
             args.push_back({ArgumentDescriptor::Types::INPUT, i});
         }
 
-        if (fused_rms_enabled(params)) {
+        if (fused_rms_enabled(params) && desc->rms_has_gamma) {
             args.push_back({ArgumentDescriptor::Types::INPUT, num_of_inputs});
         }
 
@@ -173,6 +235,9 @@ protected:
                 size_t vec_size = get_vec_size(params);
                 auto desc = params.typed_desc<rope>();
                 const auto& cfg = desc->config;
+                const bool is_fused_rms = fused_rms_enabled(params);
+                const size_t effective_head_size = get_effective_head_size(params);
+                const size_t rms_workers = is_fused_rms ? (effective_head_size / (2 * vec_size)) : 0;
                 std::vector<std::vector<ChannelName>> dims_by_gws = {{ChannelName::BATCH}, {ChannelName::FEATURE}, {ChannelName::Y, ChannelName::X}};
                 const auto& in_l = params.input_layouts[0];
                 const auto& out_l = params.output_layouts[0];
@@ -200,9 +265,10 @@ protected:
                     auto b = extract_channel(ChannelName::BATCH, out_l);
                     auto f = extract_channel(ChannelName::FEATURE, out_l);
                     auto y = extract_channel(ChannelName::Y, out_l);
-                    wgs.global = {b, f, y * cfg.rotary_ndims / 2UL / vec_size};
+                    const size_t workers_per_pos = is_fused_rms ? rms_workers : (cfg.rotary_ndims / 2UL / vec_size);
+                    wgs.global = {b, f, y * workers_per_pos};
                     if (cfg.support_3d_rope) {
-                        wgs.global = {b, f, cfg.rotary_ndims / 2UL / vec_size};
+                        wgs.global = {b, f, workers_per_pos};
                     }
                     // reverse gws when RotateHalf and vec_size is one
                     if (!desc->config.is_interleaved && vec_size == 1) {
@@ -213,9 +279,19 @@ protected:
                 }
 
                 // We need to set the 1st local workgroup size as large as possible for better performance.
-                if (fused_rms_enabled(params)) {
-                    // Keep every work item of one head in a single workgroup for the RMS reduction.
-                    wgs.local = {1, 1, cfg.rotary_ndims / (2 * vec_size)};
+                if (is_fused_rms) {
+                    // Coalesce multiple heads along dim 1 into one workgroup while keeping every work item
+                    // of each head along dim 2 in the same workgroup for RMS reduction.
+                    const size_t max_wgs = static_cast<size_t>(params.get_device_info().max_work_group_size);
+                    const size_t max_heads_in_wg = std::max<size_t>(1, std::min<size_t>(max_rms_heads_per_wg, max_wgs / rms_workers));
+                    size_t heads_per_wg = 1;
+                    for (size_t h = std::min(wgs.global[1], max_heads_in_wg); h > 1; --h) {
+                        if (wgs.global[1] % h == 0 && h * rms_workers <= max_wgs) {
+                            heads_per_wg = h;
+                            break;
+                        }
+                    }
+                    wgs.local = {1, heads_per_wg, rms_workers};
                 } else if (vec_size == 1) {
                     auto get_max_lws = [](size_t gws, size_t max_workgroup_size) -> size_t {
                         size_t val = 1;

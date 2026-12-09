@@ -196,7 +196,11 @@ void select_preferred_formats::run(program& p) {
 
     // Returns the chosen factory, if any.
     auto select_formats_for = [&](program_node* n) -> std::shared_ptr<ImplementationManager> {
-        n->recalc_output_layout();
+        if (n->get_outputs_count() > 1) {
+            n->recalc_output_layouts();
+        } else {
+            n->recalc_output_layout();
+        }
         if (n->is_input() || !n->is_in_data_flow()) {
             return nullptr;
         }

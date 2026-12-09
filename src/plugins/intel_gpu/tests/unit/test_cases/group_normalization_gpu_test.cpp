@@ -20,6 +20,7 @@
 #include "ocl_v2/primitive_ocl_base.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <tuple>
 
 
@@ -1090,3 +1091,180 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              return info.param.name;
                          });
 }  // namespace
+
+TEST(group_normalization, fsv16_multi_wg_sd35_swish_and_dynamic) {
+    auto& engine = get_test_engine();
+    const float epsilon = 1e-6f;
+    const int64_t num_groups = 32;
+    tests::random_generator rg{"GroupNormalizationFsv16MultiWGSD35"};
+
+    auto run_static_case = [&](const ov::Shape& shape, size_t expected_stages) {
+        const size_t channels = shape[1];
+        const size_t count = ov::shape_size(shape);
+        const layout in_layout{shape, data_types::f16, format::bfyx};
+        const layout sb_layout{ov::Shape{1, channels, 1, 1}, data_types::f16, format::bfyx};
+
+        auto in_vals = rg.generate_random_1d<ov::float16>(count, -2, 2);
+        auto scale_vals = rg.generate_random_1d<ov::float16>(channels, -1, 1);
+        auto bias_vals = rg.generate_random_1d<ov::float16>(channels, -1, 1);
+
+        auto input_mem = engine.allocate_memory(in_layout);
+        auto scale_mem = engine.allocate_memory(sb_layout);
+        auto bias_mem = engine.allocate_memory(sb_layout);
+        set_values(input_mem, in_vals);
+        set_values(scale_mem, scale_vals);
+        set_values(bias_mem, bias_vals);
+
+        topology tp(
+            input_layout("input", in_layout),
+            input_layout("scale", sb_layout),
+            input_layout("bias", sb_layout),
+            reorder("input_fsv16", input_info("input"), format::b_fs_yx_fsv16, data_types::f16),
+            group_normalization("group_norm",
+                                input_info("input_fsv16"),
+                                input_info("scale"),
+                                input_info("bias"),
+                                num_groups,
+                                epsilon),
+            activation("swish", input_info("group_norm"), activation_func::swish, {1.0f, 0.0f}),
+            reorder("output", input_info("swish"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        ov::intel_gpu::ImplementationDesc gn_impl = {format::b_fs_yx_fsv16, "", impl_types::ocl};
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"group_norm", gn_impl}}));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+
+        network net(engine, tp, config);
+        net.set_input_data("input", input_mem);
+        net.set_input_data("scale", scale_mem);
+        net.set_input_data("bias", bias_mem);
+
+        auto outputs = net.execute();
+        auto executed_primitives = net.get_executed_primitives();
+        ASSERT_EQ(executed_primitives.count("swish"), 0u);
+
+        auto gn_inst = net.get_primitive("group_norm");
+        ASSERT_NE(gn_inst, nullptr);
+        ASSERT_NE(gn_inst->get_impl(), nullptr);
+        ASSERT_NE(gn_inst->get_impl()->get_type_info().find("GroupNormalizationFsv16OptImpl"), std::string::npos)
+            << gn_inst->get_impl()->get_type_info();
+        auto* ocl_impl = dynamic_cast<ov::intel_gpu::ocl::PrimitiveImplOCL*>(gn_inst->get_impl());
+        ASSERT_NE(ocl_impl, nullptr);
+        EXPECT_EQ(ocl_impl->_order.size(), expected_stages);
+
+        cldnn::mem_lock<float, mem_lock_type::read> out_lock(outputs.at("output").get_memory(), get_test_stream());
+        ASSERT_EQ(out_lock.size(), count);
+
+        std::vector<float> in_f32(in_vals.begin(), in_vals.end());
+        std::vector<float> scale_f32(scale_vals.begin(), scale_vals.end());
+        std::vector<float> bias_f32(bias_vals.begin(), bias_vals.end());
+        std::vector<float> ref_gn(count);
+        ov::reference::group_normalization(in_f32.data(), scale_f32.data(), bias_f32.data(), ref_gn.data(), shape, num_groups, epsilon);
+
+        float max_abs = 0.0f;
+        size_t bad = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const float expected = ref_gn[i] / (1.0f + std::exp(-ref_gn[i]));
+            const float err = std::fabs(out_lock[i] - expected);
+            max_abs = std::max(max_abs, err);
+            bad += !(err <= 1e-2f);
+        }
+        EXPECT_EQ(bad, 0u) << "shape=" << shape << " max_abs=" << max_abs;
+    };
+
+    // 1a) SD3.5 VAE multi-WG 3-stage shape [1, 128, 128, 128] (spatial = 16384 > 4096, group_size = 4)
+    run_static_case(ov::Shape{1, 128, 128, 128}, 3u);
+
+    // 1b) SD3.5 VAE 1-stage fused shape [1, 512, 64, 64] (spatial = 4096, bf_blocks = 32, group_size = 16)
+    const size_t fused_expected_stages = (32u * 8u >= engine.get_device_info().execution_units_count) ? 1u : 3u;
+    run_static_case(ov::Shape{1, 512, 64, 64}, fused_expected_stages);
+
+    // 2) Dynamic [-1, 128, -1, -1] b_fs_yx_fsv16 + fused swish transitioning
+    //    [1, 128, 128, 128] -> [1, 128, 65, 33] -> [1, 128, 128, 128]
+    {
+        const size_t channels = 128;
+        const ov::PartialShape dyn_pshape{-1, static_cast<int64_t>(channels), -1, -1};
+        const layout sb_layout{ov::PartialShape{1, static_cast<int64_t>(channels), 1, 1}, data_types::f16, format::bfyx};
+
+        auto scale_vals = rg.generate_random_1d<ov::float16>(channels, -1, 1);
+        auto bias_vals = rg.generate_random_1d<ov::float16>(channels, -1, 1);
+        auto scale_mem = engine.allocate_memory(sb_layout);
+        auto bias_mem = engine.allocate_memory(sb_layout);
+        set_values(scale_mem, scale_vals);
+        set_values(bias_mem, bias_vals);
+
+        topology tp(
+            input_layout("input", layout{dyn_pshape, data_types::f16, format::bfyx}),
+            input_layout("scale", sb_layout),
+            input_layout("bias", sb_layout),
+            reorder("input_fsv16", input_info("input"), layout{dyn_pshape, data_types::f16, format::b_fs_yx_fsv16}),
+            group_normalization("group_norm",
+                                input_info("input_fsv16"),
+                                input_info("scale"),
+                                input_info("bias"),
+                                num_groups,
+                                epsilon),
+            activation("swish", input_info("group_norm"), activation_func::swish, {1.0f, 0.0f}),
+            reorder("output", input_info("swish"), layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        ov::intel_gpu::ImplementationDesc gn_impl = {format::b_fs_yx_fsv16, "", impl_types::ocl};
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"group_norm", gn_impl}}));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+
+        network net(engine, tp, config);
+
+        std::vector<float> scale_f32(scale_vals.begin(), scale_vals.end());
+        std::vector<float> bias_f32(bias_vals.begin(), bias_vals.end());
+
+        const std::vector<ov::Shape> dyn_shapes = {
+            ov::Shape{1, 128, 128, 128},
+            ov::Shape{1, 128, 65, 33},
+            ov::Shape{1, 128, 128, 128},
+        };
+
+        for (const auto& shape : dyn_shapes) {
+            const size_t count = ov::shape_size(shape);
+            auto in_vals = rg.generate_random_1d<ov::float16>(count, -2, 2);
+            auto input_mem = engine.allocate_memory(layout{shape, data_types::f16, format::bfyx});
+            set_values(input_mem, in_vals);
+
+            net.set_input_data("input", input_mem);
+            net.set_input_data("scale", scale_mem);
+            net.set_input_data("bias", bias_mem);
+
+            auto outputs = net.execute();
+            auto executed_primitives = net.get_executed_primitives();
+            ASSERT_EQ(executed_primitives.count("swish"), 0u);
+
+            auto gn_inst = net.get_primitive("group_norm");
+            ASSERT_NE(gn_inst, nullptr);
+            ASSERT_NE(gn_inst->get_impl(), nullptr);
+            ASSERT_NE(gn_inst->get_impl()->get_type_info().find("GroupNormalizationFsv16OptImpl"), std::string::npos)
+                << gn_inst->get_impl()->get_type_info();
+            auto* ocl_impl = dynamic_cast<ov::intel_gpu::ocl::PrimitiveImplOCL*>(gn_inst->get_impl());
+            ASSERT_NE(ocl_impl, nullptr);
+            EXPECT_EQ(ocl_impl->_order.size(), 3u);
+
+            ASSERT_EQ(outputs.at("output").get_layout().count(), count);
+            cldnn::mem_lock<float, mem_lock_type::read> out_lock(outputs.at("output").get_memory(), get_test_stream());
+            ASSERT_GE(out_lock.size(), count);
+
+            std::vector<float> in_f32(in_vals.begin(), in_vals.end());
+            std::vector<float> ref_gn(count);
+            ov::reference::group_normalization(in_f32.data(), scale_f32.data(), bias_f32.data(), ref_gn.data(), shape, num_groups, epsilon);
+
+            float max_abs = 0.0f;
+            size_t bad = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const float expected = ref_gn[i] / (1.0f + std::exp(-ref_gn[i]));
+                const float err = std::fabs(out_lock[i] - expected);
+                max_abs = std::max(max_abs, err);
+                bad += !(err <= 1e-2f);
+            }
+            EXPECT_EQ(bad, 0u) << "dynamic shape=" << shape << " max_abs=" << max_abs;
+        }
+    }
+}

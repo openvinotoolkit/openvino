@@ -130,6 +130,13 @@ public:
     }
 
     /**
+     * @brief Return pointer to the sole cached {key, value} pair when size() == 1 without hashing or splicing.
+     */
+    const data_type* sole_entry() const {
+        return _lru_data_list.size() == 1 ? &_lru_data_list.front() : nullptr;
+    }
+
+    /**
      * @brief Return capacity of the cache
      *
      * @return size_t

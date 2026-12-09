@@ -16,6 +16,10 @@ struct rms_params : public base_params {
     int32_t ov_input_rank = -1;
     int64_t axis = -1;
     bool elementwise_affine = true;
+    bool has_residual_input = false;
+    bool emit_residual_sum = false;
+    uint64_t dq_skip_threshold = 0;
+    Datatype unfused_output_dt = Datatype::F16;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

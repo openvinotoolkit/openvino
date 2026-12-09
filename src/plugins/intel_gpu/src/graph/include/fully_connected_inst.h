@@ -57,6 +57,10 @@ public:
 
     memory::ptr weights_memory() const {
         if (is_dynamic()) {
+            if (const auto* sole = _reordered_weights_cache.sole_entry();
+                sole != nullptr && fast_layout_equal(sole->first, *_impl_params->weights_layout)) {
+                return sole->second;
+            }
             auto weights_mem = _reordered_weights_cache.get(*_impl_params->weights_layout);
             OPENVINO_ASSERT(weights_mem != nullptr, "[GPU] Can't find proper weights memory buffer in cache");
             return weights_mem;

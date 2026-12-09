@@ -1835,3 +1835,176 @@ INSTANTIATE_TEST_SUITE_P(smoke_kv_cache_by_channel_large_head, kv_cache_by_chann
     paged_attention_test_params{ {{1, 10}, {1, 14}}, 2, 2, 512, 512, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2 },
 }));
 
+TEST(paged_attention_dual_intermediates_test, prefill_decode_ping_pong_retains_both_backings) {
+    auto& engine = tests::get_test_engine();
+    auto& stream = tests::get_test_stream();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    constexpr int num_heads = 4;
+    constexpr int num_kv_heads = 2;
+    constexpr int head_size = 128;
+    constexpr int block_size = 16;
+
+    PagedAttentionManager pam_prefill(rg,
+                                      engine,
+                                      stream,
+                                      {{32, 0}},
+                                      num_heads,
+                                      num_kv_heads,
+                                      head_size,
+                                      head_size,
+                                      block_size,
+                                      0,
+                                      false,
+                                      ov::internal::CacheQuantMode::BY_TOKEN,
+                                      false,
+                                      false,
+                                      DISABLE_ROTATION);
+
+    auto dyn_1d_i32 = cldnn::layout{ov::PartialShape{-1}, cldnn::data_types::i32, cldnn::format::bfyx};
+    auto query_layout = cldnn::layout{ov::PartialShape{-1, num_heads * head_size}, cldnn::data_types::f16, cldnn::format::bfyx};
+    auto kv_layout = cldnn::layout{ov::PartialShape{-1, num_kv_heads * head_size}, cldnn::data_types::f16, cldnn::format::bfyx};
+    auto key_cache_layout = cldnn::layout{ov::PartialShape{-1, num_kv_heads, head_size, block_size}, cldnn::data_types::f16, cldnn::format::bfyx};
+    auto value_cache_layout = cldnn::layout{ov::PartialShape{-1, num_kv_heads, block_size, head_size}, cldnn::data_types::f16, cldnn::format::bfyx};
+
+    std::vector<cldnn::input_info> pa_inputs = {
+        cldnn::input_info("query"), cldnn::input_info("key"), cldnn::input_info("value"),
+        cldnn::input_info("key_cache"), cldnn::input_info("value_cache"),
+        cldnn::input_info("past_lens"), cldnn::input_info("subsequence_begins"),
+        cldnn::input_info("block_indices"), cldnn::input_info("block_indices_begins"),
+        cldnn::input_info("scale"), cldnn::input_info("sliding_window"), cldnn::input_info("alibi"),
+        cldnn::input_info("max_context_len"), cldnn::input_info("score_aggregation_window"),
+        cldnn::input_info("rotated_block_indices"), cldnn::input_info("rotation_deltas"),
+        cldnn::input_info("rotation_trig_lut_modified"),
+        cldnn::input_info("xattention_threshold"), cldnn::input_info("xattention_block_size"),
+        cldnn::input_info("xattention_stride"), cldnn::input_info("sinks"),
+        cldnn::input_info("adaptive_rkv_start_size"), cldnn::input_info("adaptive_rkv_evictable_sizes"),
+        cldnn::input_info("adaptive_rkv_diversity_block_set_indices"), cldnn::input_info("adaptive_rkv_diversity_block_set_indices_begins"),
+        cldnn::input_info("token_type_ids"), cldnn::input_info("qq_bias"), cldnn::input_info("qq_bias_begins")
+    };
+
+    auto pa_prim = cldnn::paged_attention("paged_attention", pa_inputs);
+    pa_prim.k_head_size = head_size;
+    pa_prim.v_head_size = head_size;
+    pa_prim.kv_heads_num = num_kv_heads;
+    pa_prim.heads_num = num_heads;
+    pa_prim.scale_val = pam_prefill.get_default_scale();
+    pa_prim.has_alibi = false;
+    pa_prim.num_outputs = 1;
+    pa_prim.sliding_window = 0;
+    pa_prim.is_key_by_channel = false;
+
+    cldnn::topology topo;
+    topo.add(cldnn::input_layout("query", query_layout),
+             cldnn::input_layout("key", kv_layout),
+             cldnn::input_layout("value", kv_layout),
+             cldnn::input_layout("key_cache", key_cache_layout),
+             cldnn::input_layout("value_cache", value_cache_layout),
+             cldnn::input_layout("past_lens", dyn_1d_i32),
+             cldnn::input_layout("subsequence_begins", dyn_1d_i32),
+             cldnn::input_layout("block_indices", dyn_1d_i32),
+             cldnn::input_layout("block_indices_begins", dyn_1d_i32),
+             cldnn::input_layout("scale", pam_prefill.get_scale_memory()->get_layout()),
+             cldnn::input_layout("sliding_window", pam_prefill.get_sliding_window_memory()->get_layout()),
+             cldnn::input_layout("alibi", pam_prefill.get_alibi_memory()->get_layout()),
+             cldnn::input_layout("max_context_len", pam_prefill.get_max_context_len_memory()->get_layout()),
+             cldnn::input_layout("score_aggregation_window", dyn_1d_i32),
+             pa_prim,
+             cldnn::reorder("output_data", cldnn::input_info("paged_attention", 0), cldnn::format::bfyx, cldnn::data_types::f16));
+    topo.add(cldnn::input_layout("rotated_block_indices", dyn_1d_i32));
+    topo.add(cldnn::input_layout("rotation_deltas", cldnn::layout{ov::PartialShape{-1, -1}, cldnn::data_types::i32, cldnn::format::bfyx}));
+    topo.add(cldnn::input_layout("rotation_trig_lut", cldnn::layout{ov::PartialShape{-1, head_size}, cldnn::data_types::f32, cldnn::format::bfyx}));
+    topo.add(cldnn::activation("rotation_trig_lut_modified", cldnn::input_info("rotation_trig_lut"), cldnn::activation_func::none));
+    topo.add(cldnn::input_layout("xattention_threshold", cldnn::layout{ov::PartialShape{-1}, cldnn::data_types::f32, cldnn::format::bfyx}));
+    topo.add(cldnn::input_layout("xattention_block_size", pam_prefill.get_xattention_block_size_memory()->get_layout()));
+    topo.add(cldnn::input_layout("xattention_stride", pam_prefill.get_xattention_stride_memory()->get_layout()));
+    topo.add(cldnn::input_layout("sinks", pam_prefill.get_sinks_memory()->get_layout()));
+    topo.add(cldnn::input_layout("adaptive_rkv_start_size", pam_prefill.get_adaptive_rkv_start_size_memory()->get_layout()));
+    topo.add(cldnn::input_layout("adaptive_rkv_evictable_sizes", dyn_1d_i32));
+    topo.add(cldnn::input_layout("adaptive_rkv_diversity_block_set_indices", dyn_1d_i32));
+    topo.add(cldnn::input_layout("adaptive_rkv_diversity_block_set_indices_begins", dyn_1d_i32));
+    topo.add(cldnn::input_layout("token_type_ids", pam_prefill.get_token_type_ids_memory()->get_layout()));
+    topo.add(cldnn::input_layout("qq_bias", cldnn::layout{ov::PartialShape{-1}, cldnn::data_types::u8, cldnn::format::bfyx}));
+    topo.add(cldnn::input_layout("qq_bias_begins", dyn_1d_i32));
+
+    ov::intel_gpu::ExecutionConfig config = tests::get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::could_use_flashattn_v2(true));
+    config.set_property(ov::internal::key_cache_quant_mode(ov::internal::CacheQuantMode::BY_TOKEN));
+    auto net = tests::get_network(engine, topo, config, tests::get_test_stream_ptr(), false);
+    auto pa_inst = net->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+
+    auto run_with_pam = [&](PagedAttentionManager& m) -> const void* {
+        auto key_cache_mem = m.get_key_cache_memory();
+        auto value_cache_mem = m.get_value_cache_memory();
+        net->set_input_data("query", m.get_query_memory());
+        net->set_input_data("key", m.get_key_memory());
+        net->set_input_data("value", m.get_value_memory());
+        net->set_input_data("key_cache", key_cache_mem);
+        net->set_input_data("value_cache", value_cache_mem);
+        net->set_input_data("past_lens", m.get_past_lens_memory());
+        net->set_input_data("subsequence_begins", m.get_subsequence_begins_memory());
+        net->set_input_data("block_indices", m.get_block_indices_memory());
+        net->set_input_data("block_indices_begins", m.get_block_indices_begins_memory());
+        net->set_input_data("scale", m.get_scale_memory());
+        net->set_input_data("sliding_window", m.get_sliding_window_memory());
+        net->set_input_data("alibi", m.get_alibi_memory());
+        net->set_input_data("max_context_len", m.get_max_context_len_memory());
+        net->set_input_data("score_aggregation_window", m.get_score_aggregation());
+        net->set_input_data("rotated_block_indices", m.get_rotated_block_indices_memory());
+        net->set_input_data("rotation_deltas", m.get_rotation_deltas_memory());
+        net->set_input_data("rotation_trig_lut", m.get_rotation_trig_lut_memory());
+        net->set_input_data("xattention_threshold", m.get_xattention_threshold_memory());
+        net->set_input_data("xattention_block_size", m.get_xattention_block_size_memory());
+        net->set_input_data("xattention_stride", m.get_xattention_stride_memory());
+        net->set_input_data("sinks", m.get_sinks_memory());
+        net->set_input_data("adaptive_rkv_start_size", m.get_adaptive_rkv_start_size_memory());
+        net->set_input_data("adaptive_rkv_evictable_sizes", m.get_adaptive_rkv_evictable_sizes_memory());
+        net->set_input_data("adaptive_rkv_diversity_block_set_indices", m.get_adaptive_rkv_diversity_block_set_indices_memory());
+        net->set_input_data("adaptive_rkv_diversity_block_set_indices_begins", m.get_adaptive_rkv_diversity_block_set_indices_begins_memory());
+        net->set_input_data("token_type_ids", m.get_token_type_ids_memory());
+        net->set_input_data("qq_bias", m.get_qq_bias_memory());
+        net->set_input_data("qq_bias_begins", m.get_qq_bias_begins_memory());
+
+        auto outputs = net->execute();
+        auto out_mem = outputs.at("output_data").get_memory();
+        const auto ref = std::get<0>(PagedAttentionReference(m).get_reference(key_cache_mem));
+        EXPECT_EQ(outputs.at("output_data").get_layout().count(), ref.size());
+        cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> out_lock(out_mem, stream);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            EXPECT_NEAR(static_cast<float>(out_lock[i]), static_cast<float>(ref[i]), 1e-2f) << "idx=" << i;
+        }
+        const auto& inters = pa_inst->get_intermediates_memories();
+        return inters.size() > 3 && inters[3] ? inters[3]->buffer_ptr() : nullptr;
+    };
+
+    PagedAttentionManager pam_decode(rg,
+                                     engine,
+                                     stream,
+                                     {{1, 32}},
+                                     num_heads,
+                                     num_kv_heads,
+                                     head_size,
+                                     head_size,
+                                     block_size,
+                                     0,
+                                     false,
+                                     ov::internal::CacheQuantMode::BY_TOKEN,
+                                     false,
+                                     false,
+                                     DISABLE_ROTATION);
+
+    const void* prefill_ptr_0 = run_with_pam(pam_prefill);
+    const void* decode_ptr_0 = run_with_pam(pam_decode);
+    const void* prefill_ptr_1 = run_with_pam(pam_prefill);
+    const void* decode_ptr_1 = run_with_pam(pam_decode);
+
+    if (prefill_ptr_0 != nullptr) {
+        EXPECT_EQ(prefill_ptr_0, prefill_ptr_1);
+    }
+    if (decode_ptr_0 != nullptr) {
+        EXPECT_EQ(decode_ptr_0, decode_ptr_1);
+    }
+}

@@ -33,8 +33,14 @@ struct eltwise_impl : typed_primitive_impl_ocl<eltwise> {
     }
 
 protected:
+    bool fill_arguments_inplace(const typed_primitive_inst<eltwise>& instance, kernel_arguments_data& args) const override {
+        parent::fill_base_arguments(instance, args);
+        return true;
+    }
+
     kernel_arguments_data get_arguments(const typed_primitive_inst<eltwise>& instance) const override {
-        kernel_arguments_data args = parent::get_arguments(instance);
+        kernel_arguments_data args;
+        fill_arguments_inplace(instance, args);
         return args;
     }
 

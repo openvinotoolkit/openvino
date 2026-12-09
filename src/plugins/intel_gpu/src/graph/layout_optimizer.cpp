@@ -111,7 +111,7 @@ static bool fused_peers_can_fold_to_layout(const program_node& prev, const layou
         }
 
         for (size_t i = 0; i < outer_count; ++i) {
-            const auto peer_layout = prev.get_dependency(outer_idx + i).get_output_layout();
+            const auto peer_layout = prev.get_input_layout(outer_idx + i);
             if (peer_layout.get_rank() > reduced_rank && !fold_higher_rank_fused_peer(peer_layout, reduced_layout).has_value()) {
                 return false;
             }
@@ -493,10 +493,13 @@ bool layout_optimizer::can_fuse_reorder_to_prev(program_node& prev, reorder_node
         // However no such handle is existing yet. (To be done in the future when we need to optimize out the type converting
         // reorders in the body network)
         !node.get_program().is_body_program() && !prev.is_in_shape_of_subgraph() && prev.get_preferred_impl_type() != cldnn::impl_types::cpu) {
-        // case for truncate mode
+        // case for truncate mode (and floating-point precision conversion on rms)
         if ((prev.is_type<mvn>() || prev.is_type<concatenation>() || prev.is_type<gather>() || prev.is_type<broadcast>() ||
             prev.is_type<select>() || prev.is_type<eltwise>() || prev.is_type<rms>()) &&
-            node.is_type_conversion_only()) {
+            (node.is_type_conversion_only() ||
+             (prev.is_type<rms>() && node.only_precision_changed() && node.is_simple_reorder() &&
+              data_type_traits::is_floating_point(prev.get_output_layout().data_type) &&
+              data_type_traits::is_floating_point(node.get_output_layout().data_type)))) {
             return true;
         }
 

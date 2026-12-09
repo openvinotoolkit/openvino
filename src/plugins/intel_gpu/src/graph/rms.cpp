@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <string>
 
 #include "dynamic_quantize_inst.h"
+#include "fully_connected_inst.h"
+#include "intel_gpu/op/fc_weights_layout.hpp"
 #include "json_object.h"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "primitive_type_base.h"
+#include "reshape_inst.h"
 #include "rms_inst.h"
 
 namespace cldnn {
@@ -19,24 +23,135 @@ std::vector<layout> rms_inst::calc_output_layouts(rms_node const& node, kernel_i
     auto input_layout = impl_param.get_input_layout();
     auto output_type = desc->output_data_types[0].value_or(input_layout.data_type);
 
-	std::vector<layout> output_layouts;
+    std::vector<layout> output_layouts;
     if (impl_param.has_fused_primitives()) {
         auto dq_it = std::find_if(impl_param.fused_desc.begin(), impl_param.fused_desc.end(), [](const cldnn::fused_primitive_desc& f) {
             return f.is_type<dynamic_quantize>();
         });
         if (dq_it != impl_param.fused_desc.end()) {
             OPENVINO_ASSERT(std::addressof(*dq_it) == std::addressof(impl_param.fused_desc.back()), "Dynamic quantize should be the last fused operation!");
-            ov::op::internal::DynamicQuantize dq_op;
-            dq_op.set_attrs(impl_param.fused_desc.back().typed_desc<dynamic_quantize>()->attrs);
-            const auto output_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {input_layout.get_partial_shape()});
             auto dq_attrs = impl_param.fused_desc.back().typed_desc<dynamic_quantize>()->attrs;
-            output_layouts = {layout{output_shapes[0], dq_attrs.quantization_dt, input_layout.format}, layout{output_shapes[1], dq_attrs.scale_dt, input_layout.format}};
+            ov::op::internal::DynamicQuantize dq_op;
+            dq_op.set_attrs(dq_attrs);
+            const auto output_shapes = ov::op::internal::DynamicQuantize::shape_infer(&dq_op, {input_layout.get_partial_shape()});
+            output_layouts = {layout{output_shapes[0], dq_attrs.quantization_dt, input_layout.format},
+                              layout{output_shapes[1], dq_attrs.scale_dt, input_layout.format}};
+            if (dq_attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric &&
+                dq_attrs.output_storage_type == ov::op::internal::DynamicQuantize::OutputStorageType::Planar) {
+                output_layouts.emplace_back(layout{output_shapes[2], dq_attrs.zp_dt, input_layout.format});
+            }
+            if (dq_attrs.precomputed_reduction) {
+                OPENVINO_ASSERT(output_layouts.size() == 2,
+                                "Dynamic quantization in RMS is supposed to have 2 outputs before precomputed reduction, but got: ",
+                                output_layouts.size());
+                output_layouts.emplace_back(layout{output_shapes[2], dq_attrs.precomputed_reduction_dt, input_layout.format});
+            }
+
+            if (!cldnn::data_type_traits::is_floating_point(dq_attrs.quantization_dt) &&
+                node.is_dynamic() &&
+                input_layout.is_static()) {
+                const auto& in_ps = input_layout.get_partial_shape();
+                const size_t data_size =
+                    (in_ps.rank().is_static() && in_ps.size() > 0 && in_ps.rbegin()->is_static())
+                        ? static_cast<size_t>(in_ps.rbegin()->get_length())
+                        : 0;
+                const auto& users = node.get_users();
+                bool has_port0_user = false;
+                bool all_port0_users_fc = true;
+                bool has_reshape_fc_user = false;
+                size_t rows_per_tok = 1;
+                bool rows_per_tok_set = false;
+                for (const auto* u : users) {
+                    bool consumes_port0 = false;
+                    for (const auto& dep : u->get_dependencies()) {
+                        if (dep.first == &node && dep.second == 0) {
+                            consumes_port0 = true;
+                            break;
+                        }
+                    }
+                    if (consumes_port0) {
+                        has_port0_user = true;
+                        size_t u_rows_per_tok = 1;
+                        if (u->is_type<fully_connected>()) {
+                            u_rows_per_tok = 1;
+                        } else if (u->is_type<reshape>() &&
+                                   u->get_users().size() == 1 &&
+                                   u->get_users().front()->is_type<fully_connected>()) {
+                            has_reshape_fc_user = true;
+                            const auto& fc_node = u->get_users().front()->as<fully_connected>();
+                            size_t fc_K = 0;
+                            const auto& fc_in0_ps = fc_node.get_input_layout(0).get_partial_shape();
+                            if (fc_in0_ps.rank().is_static() && fc_in0_ps.size() >= 2 && fc_in0_ps.rbegin()->is_static()) {
+                                fc_K = static_cast<size_t>(fc_in0_ps.rbegin()->get_length());
+                            } else if (fc_node.get_dependencies().size() > 1) {
+                                const auto w_k = ov::intel_gpu::op::fc_weight_dims(
+                                    fc_node.get_input_layout(1).get_partial_shape(),
+                                    fc_node.get_primitive()->weights_layout).K;
+                                if (w_k.is_static()) {
+                                    fc_K = static_cast<size_t>(w_k.get_length());
+                                }
+                            }
+                            if (data_size > 0 && fc_K > data_size && (fc_K % data_size) == 0) {
+                                u_rows_per_tok = fc_K / data_size;
+                            }
+                        } else {
+                            all_port0_users_fc = false;
+                            break;
+                        }
+                        if (!rows_per_tok_set) {
+                            rows_per_tok = u_rows_per_tok;
+                            rows_per_tok_set = true;
+                        } else if (rows_per_tok != u_rows_per_tok) {
+                            all_port0_users_fc = false;
+                            break;
+                        }
+                    }
+                }
+                if (has_port0_user && all_port0_users_fc) {
+                    size_t input_batch = input_layout.batch();
+                    if (input_layout.format == format::bfyx && input_layout.get_partial_shape().size() != 2) {
+                        input_batch = input_layout.batch() * input_layout.feature();
+                    }
+                    const size_t threshold = node.get_program().get_config().get_dynamic_quantization_threshold();
+                    if (input_batch > 0 && threshold * rows_per_tok >= input_batch) {
+                        const auto unfused_dt = dq_it->input_layout.data_type;
+                        output_layouts[0] = layout{input_layout.get_partial_shape(), unfused_dt, input_layout.format};
+                        size_t skipped_rows = 1;
+                        if (has_reshape_fc_user) {
+                            bool port1_reshape_has_const_pattern = false;
+                            for (const auto* u : users) {
+                                if (u->is_type<reshape>()) {
+                                    for (const auto& dep : u->get_dependencies()) {
+                                        if (dep.first == &node && dep.second == 1) {
+                                            port1_reshape_has_const_pattern = !u->as<reshape>().get_primitive()->output_pattern.empty();
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            skipped_rows = port1_reshape_has_const_pattern
+                                               ? rows_per_tok
+                                               : ((rows_per_tok > 0 && (input_batch % rows_per_tok) == 0) ? (input_batch / rows_per_tok) : 1);
+                        }
+                        for (size_t i = 1; i < output_layouts.size(); ++i) {
+                            ov::Shape skipped_shape(output_shapes[i].size(), 1);
+                            if (!skipped_shape.empty()) {
+                                skipped_shape[0] = skipped_rows;
+                            }
+                            output_layouts[i].set_partial_shape(ov::PartialShape(skipped_shape));
+                        }
+                    }
+                }
+            }
         } else {
             output_type = impl_param.get_output_element_type();
         }
     }
     if (output_layouts.empty()) {
-	    output_layouts = { layout(input_layout.get_partial_shape(), output_type, input_layout.format) };
+        output_layouts = {layout(input_layout.get_partial_shape(), output_type, input_layout.format)};
+    }
+    if (desc->emit_residual_sum) {
+        output_layouts.emplace_back(layout(input_layout.get_partial_shape(), input_layout.data_type, input_layout.format));
     }
 
     return output_layouts;
@@ -67,6 +182,8 @@ std::string rms_inst::to_string(rms_node const& node) {
     json_composite rms_info;
     rms_info.add("input_id", node.input(0).id());
     rms_info.add("epsilon", desc->epsilon);
+    rms_info.add("has_residual_input", desc->has_residual_input);
+    rms_info.add("emit_residual_sum", desc->emit_residual_sum);
 
     node_info->add("rms_info", rms_info);
     node_info->dump(primitive_description);

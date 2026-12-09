@@ -116,6 +116,7 @@ protected:
 
     std::unordered_map<int, dnnl::memory> get_arguments(fully_connected_inst& instance) const override {
         std::unordered_map<int, dnnl::memory> args;
+        const uint32_t net_id = instance.get_network().get_id();
 
         auto input_layout = instance.get_input_layout(0);
         auto output_layout = instance.get_output_layout();
@@ -138,28 +139,30 @@ protected:
         {
             // An empty input may be a simple_attached_memory, which cannot be converted to a oneDNN memory.
             dnnl::memory input_mem;
-            if (input_layout.count() != 0) {
+            if (fast_static_count(input_layout) != 0) {
                 auto& input0 = instance.input_memory(0);
                 auto offset0 = onednn::get_offset(input_layout, in0_md);
-                input_mem = input0.get_onednn_memory(in0_md, offset0);
+                input_mem = get_cached_onednn_memory(net_id, DNNL_ARG_SRC, input0, in0_md, offset0);
             }
             args.insert({DNNL_ARG_SRC, input_mem});
         }
         {
             auto weights = instance.weights_memory();
-            auto offset = onednn::get_offset(instance.get_input_layout(1), _pd.dnnl::primitive_desc_base::weights_desc(0));
-            args.insert({DNNL_ARG_WEIGHTS, weights->get_onednn_memory(_pd.weights_desc(0), offset)});
+            const auto weights_md = _pd.dnnl::primitive_desc_base::weights_desc(0);
+            auto offset = onednn::get_offset(instance.get_input_layout(1), weights_md);
+            args.insert({DNNL_ARG_WEIGHTS, get_cached_onednn_memory(net_id, DNNL_ARG_WEIGHTS, *weights, _pd.weights_desc(0), offset)});
         }
         {
             auto& output = instance.output_memory();
             auto offset = onednn::get_offset(output_layout, out_md);
-            args.insert({DNNL_ARG_DST, output.get_onednn_memory(out_md, offset)});
+            args.insert({DNNL_ARG_DST, get_cached_onednn_memory(net_id, DNNL_ARG_DST, output, out_md, offset)});
         }
 
         if (instance.bias_term()) {
             auto bias = instance.bias_memory();
-            auto offset = onednn::get_offset(instance.get_input_layout(2), _pd.dnnl::primitive_desc_base::weights_desc(1));
-            args.insert({DNNL_ARG_BIAS, bias->get_onednn_memory(_pd.weights_desc(1), offset)});
+            const auto bias_md = _pd.dnnl::primitive_desc_base::weights_desc(1);
+            auto offset = onednn::get_offset(instance.get_input_layout(2), bias_md);
+            args.insert({DNNL_ARG_BIAS, get_cached_onednn_memory(net_id, DNNL_ARG_BIAS, *bias, _pd.weights_desc(1), offset)});
         }
 
         if (_scratchpad_md.get_size() != 0) {
@@ -171,7 +174,7 @@ protected:
                             _scratchpad_md.get_size(),
                             " bytes, but intermediates memory is missing");
             auto scratchpad = intermediates[0];
-            args.insert({DNNL_ARG_SCRATCHPAD, scratchpad->get_onednn_memory(_scratchpad_md, 0)});
+            args.insert({DNNL_ARG_SCRATCHPAD, get_cached_onednn_memory(net_id, DNNL_ARG_SCRATCHPAD, *scratchpad, _scratchpad_md, 0)});
         }
 
         configure_post_ops_arguments(instance, args);
@@ -187,14 +190,16 @@ protected:
                 auto decompression_scale_idx = idx++;
                 auto scale_mem = instance.dep_memory_ptr(decompression_scale_idx);
                 dnnl::memory::desc desc = onednn::layout_to_memory_desc_flatten(scale_mem->get_layout(), dnnl::memory::format_tag::a);
-                args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scale_mem->get_onednn_memory(desc)});
+                constexpr int arg_key = DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS;
+                args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, *scale_mem, desc)});
             }
 
             if (prim->decompression_zero_point.is_valid()) {
                 auto decompression_zp_idx = idx++;
                 auto zp_mem = instance.dep_memory_ptr(decompression_zp_idx);
                 dnnl::memory::desc desc = onednn::layout_to_memory_desc_flatten(zp_mem->get_layout(), dnnl::memory::format_tag::a);
-                args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp_mem->get_onednn_memory(desc)});
+                constexpr int arg_key = DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS;
+                args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, *zp_mem, desc)});
             }
 
             const auto input_dt = instance.get_input_layout(0).data_type;
@@ -204,21 +209,24 @@ protected:
                 const auto activation_scale_idx = idx++;
                 const auto act_scale_mem = instance.dep_memory_ptr(activation_scale_idx);
                 dnnl::memory::desc desc = onednn::layout_to_memory_desc_flatten(act_scale_mem->get_layout(), dnnl::memory::format_tag::ab);
-                args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC_0, act_scale_mem->get_onednn_memory(desc)});
+                constexpr int arg_key = DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC_0;
+                args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, *act_scale_mem, desc)});
             }
 
             if (is_dyn_quan_input && prim->activation_zero_point.is_valid()) {
                 const auto activation_zp_idx = idx++;
                 const auto act_zp_mem = instance.dep_memory_ptr(activation_zp_idx);
                 dnnl::memory::desc desc = onednn::layout_to_memory_desc_flatten(act_zp_mem->get_layout(), dnnl::memory::format_tag::ab);
-                args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC_0, act_zp_mem->get_onednn_memory(desc)});
+                constexpr int arg_key = DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC_0;
+                args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, *act_zp_mem, desc)});
             }
 
             if (is_dyn_quan_input && prim->activation_precomputed_reduction.is_valid()) {
                 const auto activation_precomputed_reduction_idx = idx++;
                 const auto act_precomputed_reduction_mem = instance.dep_memory_ptr(activation_precomputed_reduction_idx);
                 dnnl::memory::desc desc = onednn::layout_to_memory_desc_flatten(act_precomputed_reduction_mem->get_layout(), dnnl::memory::format_tag::ab);
-                args.insert({DNNL_ARG_ATTR_PRECOMPUTED_REDUCTIONS | DNNL_ARG_SRC_0, act_precomputed_reduction_mem->get_onednn_memory(desc)});
+                constexpr int arg_key = DNNL_ARG_ATTR_PRECOMPUTED_REDUCTIONS | DNNL_ARG_SRC_0;
+                args.insert({arg_key, get_cached_onednn_memory(net_id, arg_key, *act_precomputed_reduction_mem, desc)});
             }
         }
 

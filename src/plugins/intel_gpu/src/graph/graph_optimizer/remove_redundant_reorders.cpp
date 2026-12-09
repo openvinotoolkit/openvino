@@ -81,8 +81,16 @@ void remove_redundant_reorders::run(program& p) {
             }
 
             auto& node = node_ptr->as<reorder>();
+            if (node.get_dependencies().size() != 1 || node.get_primitive()->has_surface_input()) {
+                continue;
+            }
 
-            auto& input = node.input();
+            const auto [input_ptr, input_port] = node.get_dependency_with_port(0);
+            auto& input = *input_ptr;
+            if (input_port != 0 || input.get_outputs_count() > 1) {
+                continue;
+            }
+            const auto& input_layout = node.get_input_layout(0);
             auto output_layout = node.get_output_layout();
 
             if (!node.is_simple_reorder() || node.is_output()) {
@@ -105,16 +113,11 @@ void remove_redundant_reorders::run(program& p) {
             };
 
             // Avoid different data types between input and output
-            auto same_data_type = input.get_output_layout().data_type == output_layout.data_type;
-            auto i8_u8_input = input.get_output_layout().data_type == data_types::i8 || input.get_output_layout().data_type == data_types::u8;
+            auto same_data_type = input_layout.data_type == output_layout.data_type;
+            auto i8_u8_input = input_layout.data_type == data_types::i8 || input_layout.data_type == data_types::u8;
             auto quantize_user = has_quantize_user(node);
 
             if (!same_data_type && (!i8_u8_input || !quantize_user)) {
-                continue;
-            }
-
-            // Avoid optimization of nv12 reorder
-            if (node.get_dependencies().size() != 1 || node.get_primitive()->has_surface_input()) {
                 continue;
             }
 
@@ -122,7 +125,7 @@ void remove_redundant_reorders::run(program& p) {
             std::vector<program_node*> recalc_list;
 
             for (auto* usr : node.get_users()) {
-                if (!lo.can_fuse_reorder(input, *usr, input.get_output_layout().format, usr->get_output_layout().format)) {
+                if (!lo.can_fuse_reorder(input, *usr, input_layout.format, usr->get_output_layout().format)) {
                     all_users_fuse = false;
                     break;
                 }
@@ -146,7 +149,7 @@ void remove_redundant_reorders::run(program& p) {
                     continue;
                 }
 
-                if (input.is_type<input_layout>()) {
+                if (input.is_type<cldnn::input_layout>()) {
                     continue;
                 }
 
@@ -343,7 +346,7 @@ void remove_redundant_reorders::run(program& p) {
         auto o_layout = r_node.get_output_layout();
         const auto& i_layout = r_node.get_input_layout(0);
 
-        auto is_r_node_rank_changed = r_node.get_output_layout().get_rank() != dep_node.get_output_layout().get_rank();
+        auto is_r_node_rank_changed = o_layout.get_rank() != i_layout.get_rank();
         if (is_r_node_rank_changed && ((!update_implementations && dep_node.is_type<crop>()) || (dep_node.is_type<crop>() && dep_node.can_be_optimized()))) {
             continue;
         }

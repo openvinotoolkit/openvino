@@ -40,13 +40,17 @@ struct activation_impl : typed_primitive_impl_ocl<activation> {
         }
     }
 
-    kernel_arguments_data get_arguments(const typed_primitive_inst<activation>& instance) const override {
-        kernel_arguments_data args = parent::get_arguments(instance);
-
+    bool fill_arguments_inplace(const typed_primitive_inst<activation>& instance, kernel_arguments_data& args) const override {
+        parent::fill_base_arguments(instance, args);
         if (instance.is_parameterized()) {
             args.slope = instance.slope_memory();
         }
+        return true;
+    }
 
+    kernel_arguments_data get_arguments(const typed_primitive_inst<activation>& instance) const override {
+        kernel_arguments_data args;
+        fill_arguments_inplace(instance, args);
         return args;
     }
 
