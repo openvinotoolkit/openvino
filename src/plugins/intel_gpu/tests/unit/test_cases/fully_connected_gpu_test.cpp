@@ -3287,6 +3287,113 @@ public:
         }
     }
 
+    void test_compressed_int4_scale_eltwise_gemv(bool is_3d, long int ifm_num, long int ofm_num) {
+        tests::random_generator rg(GET_SUITE_NAME);
+        auto& engine = get_test_engine();
+        auto supports_immad = engine.get_device_info().supports_immad;
+
+        if (engine.get_device_info().dev_type == device_type::discrete_gpu || supports_immad)
+            GTEST_SKIP();
+
+        constexpr long int scales_group_size = 128;
+
+        // The fused operand holds a different value per output channel, so an element read at a wrong channel index
+        // shifts the result by far more than the tolerance of the comparison.
+        auto in_shape = is_3d ? ov::PartialShape{1, 1, ifm_num} : ov::PartialShape{1, ifm_num};
+        auto out_shape = is_3d ? ov::PartialShape{1, 1, ofm_num} : ov::PartialShape{1, ofm_num};
+
+        auto input_mem = engine.allocate_memory({in_shape, data_types::f16, format::bfyx});
+        auto weights_mem = engine.allocate_memory({{ofm_num, ifm_num}, data_types::i4, format::bfyx});
+        auto scale_mem =
+            engine.allocate_memory({{ofm_num, ifm_num / scales_group_size}, data_types::f16, format::bfyx});
+        auto bias_mem = engine.allocate_memory({{1, ofm_num}, data_types::f16, format::bfyx});
+        auto addend_mem = engine.allocate_memory({out_shape, data_types::f16, format::bfyx});
+
+        set_values(input_mem, rg.generate_random_1d<ov::float16>(ifm_num, -2.0f, 2.0f));
+        set_values(weights_mem, rg.generate_random_1d<uint8_t>(weights_mem->get_layout().bytes_count(), 0, 10));
+        set_values(scale_mem, rg.generate_random_1d<ov::float16>(ofm_num * ifm_num / scales_group_size, -4.0f, 4.0f));
+        set_values(bias_mem, rg.generate_random_1d<ov::float16>(ofm_num, -2.0f, 2.0f));
+        set_values(addend_mem, rg.generate_random_1d<ov::float16>(ofm_num, -1000.0f, 1000.0f));
+
+        // Only an FC with a dynamic shape takes the eltwise as a fused op; the gemv kernel runs once the shape is known.
+        auto in_layout = is_3d ? layout{{-1, -1, ifm_num}, data_types::f16, format::bfyx}
+                               : layout{{-1, ifm_num}, data_types::f16, format::bfyx};
+
+        auto fc_prim = fully_connected("fc_prim",
+                                       input_info("input"),
+                                       "weights",
+                                       "bias",
+                                       "scale",
+                                       "",
+                                       data_types::f16,
+                                       is_3d ? 3 : 2,
+                                       2);
+        fc_prim.decompression_zero_point_scalar = 8;
+
+        auto make_topology = [&]() {
+            return topology(input_layout("input", in_layout),
+                            input_layout("addend", addend_mem->get_layout()),
+                            data("weights", weights_mem),
+                            data("bias", bias_mem),
+                            data("scale", scale_mem),
+                            fc_prim,
+                            eltwise("sum", {input_info("fc_prim"), input_info("addend")}, eltwise_mode::sum),
+                            activation("out", input_info("sum"), activation_func::abs));
+        };
+
+        auto get_ref_results = [&]() {
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            ov::intel_gpu::ImplementationDesc fc_impl_desc = {format::bfyx,
+                                                              "fully_connected_gpu_bfyx_ref",
+                                                              impl_types::ocl};
+            config.set_property(
+                ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc_prim", fc_impl_desc}}));
+            config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+            network network(engine, make_topology(), config);
+            network.set_input_data("input", input_mem);
+            network.set_input_data("addend", addend_mem);
+
+            auto outputs = network.execute();
+            OPENVINO_ASSERT(outputs.size() == 1);
+            OPENVINO_ASSERT(outputs.begin()->first == "out");
+
+            auto output_layout = outputs.begin()->second.get_layout();
+            auto output_mem = outputs.begin()->second.get_memory();
+
+            return engine.reinterpret_buffer(*output_mem, output_layout);
+        };
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_user_property(ov::hint::dynamic_quantization_group_size(0));
+
+        auto topology = make_topology();
+        network::ptr network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+        network->set_input_data("input", input_mem);
+        network->set_input_data("addend", addend_mem);
+
+        auto outputs = network->execute();
+        // Wait for switching to gemv kernel due to it is async switch for dynamic shape
+        network->get_program()->get_compilation_context().wait_all();
+        outputs = network->execute();
+
+        ASSERT_EQ(outputs.size(), size_t(1));
+        ASSERT_EQ(outputs.begin()->first, "out");
+
+        auto inst = network->get_primitive("fc_prim");
+        ASSERT_TRUE(inst->get_node().has_fused_primitives());
+        auto impl = inst->get_impl();
+        ASSERT_TRUE(impl != NULL);
+        for (auto& it : impl->get_kernels()) {
+            ASSERT_TRUE(it->get_id().find("fully_connected_gpu_gemv") != std::string::npos);
+        }
+
+        compare_outputs<ov::float16>(outputs.begin()->second.get_memory(), get_ref_results(), 9.0f);
+    }
+
     void test_compressed_int4_scale_large_n_gemv(bool is_caching_test,
                                                  bool is_dynamic,
                                                  long int batch_num,
@@ -7098,6 +7205,24 @@ TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_relu_b2g128) {
 
 TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_relu_dynamic_b1g128) {
     this->test_compressed_int4_scale_activation_gemv(false, true, 1, 128);
+}
+
+// Fused eltwise with a per-channel operand: the operand index depends on the FC output rank (2D bf, 3D bfyx) and on the
+// weights layout chosen by the kernel (osv32_isv2 for 256x512, osv16 for 1536x256, osv64_isv2 for 256x16384).
+TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_eltwise_dynamic_b1g128) {
+    this->test_compressed_int4_scale_eltwise_gemv(false, 256, 512);
+}
+
+TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_eltwise_dynamic_osv16_b1g128) {
+    this->test_compressed_int4_scale_eltwise_gemv(false, 1536, 256);
+}
+
+TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_eltwise_dynamic_osv64_b1g128) {
+    this->test_compressed_int4_scale_eltwise_gemv(false, 256, 16384);
+}
+
+TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_eltwise_dynamic_3d_b1g128) {
+    this->test_compressed_int4_scale_eltwise_gemv(true, 256, 512);
 }
 
 TEST_F(fully_connected_gpu_tests, gemv_compressed_int4_scale_large_n_b1) {
