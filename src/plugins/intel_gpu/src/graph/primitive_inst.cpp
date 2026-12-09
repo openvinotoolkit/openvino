@@ -299,6 +299,11 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
     if (is_constant()) {
         ev = mem_new->copy_from(get_network().get_stream(), *_outputs[idx], false);
     } else {
+        // A pool buffer replaced by other memory is no longer used here. Return it, or the next realloc_outputs()
+        // releases the new memory instead and the pool keeps the buffer for good.
+        if (idx == 0 && is_dynamic()) {
+            release_and_clear_output_memory();
+        }
         _outputs[idx] = mem_new;
         _max_output_layout_count[idx] = mem_new->get_layout().get_linear_size();
         // Refresh dynamic arguments during preparation even if the input shape is unchanged.
@@ -1640,6 +1645,40 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
 void primitive_inst::realloc_if_needed(bool prev_execution_skipped) {
     realloc_outputs(prev_execution_skipped);
     realloc_intermediates();
+}
+
+bool primitive_inst::can_create_static_impl_ahead() const {
+    if (_node == nullptr || _impls_factory == nullptr || !_is_dynamic) {
+        return false;
+    }
+    const auto& node = get_node();
+    if (!node.is_type<convolution>() && !node.is_type<deconvolution>()) {
+        return false;
+    }
+    // Primitives with a shape-agnostic impl get their static impls from the async compilation instead
+    if (!_impls_factory->m_dynamic_impls_cache.empty() || !_impls_factory->has(impl_types::onednn)) {
+        return false;
+    }
+    const auto weights_idx = node.get_primitive()->input.size();
+    if (weights_idx >= node.get_dependencies().size() || !node.get_dependency(weights_idx).is_constant()) {
+        return false;
+    }
+    // create() of a convolution with zero points converts them in the shared data node
+    if (node.is_type<convolution>()) {
+        const auto& conv_node = node.as<convolution>();
+        if (conv_node.activations_zero_points_term() || conv_node.weights_zero_points_term()) {
+            return false;
+        }
+    }
+    // create_onednn_primitive_attributes() can fold a fused eltwise into the f32 buffer of a fused constant
+    // (program_node::try_optimize_post_ops()), so for such nodes it must run only in update_impl()
+    for (size_t i = 0; i < node.get_dependencies().size(); ++i) {
+        const auto& dep = node.get_dependency(i);
+        if (node.is_fused_dep(i) && dep.is_type<data>() && dep.get_output_layout().data_type == data_types::f32) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool primitive_inst::use_async_compilation() {
@@ -3307,6 +3346,17 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     };
 
     const auto& device_info = _engine.get_device_info();
+    GPU_DEBUG_IF(node.is_dynamic_output_layout() && !out_layout.is_static()) {
+        const auto element_size = data_type_traits::size_of(out_layout.data_type);
+        size_t max_shape_bytes = element_size;
+        for (const auto dim : out_layout.get_partial_shape().get_max_shape()) {
+            OPENVINO_ASSERT(dim == 0 || max_shape_bytes <= device_info.max_global_mem_size / dim,
+                            node.id(),
+                            ": dynamic output upper bound exceeds device memory: ",
+                            out_layout.to_short_string());
+            max_shape_bytes *= dim;
+        }
+    }
     auto layout = out_layout.clone_with_other_shape(out_layout.get_partial_shape().get_max_shape());
     bool usm_device_allocatable = true;
     const auto& total_device_input_mem_size = std::accumulate(impl_params.input_layouts.begin(), impl_params.input_layouts.end(), (uint64_t)0, device_mem_acc);
@@ -3712,31 +3762,33 @@ ImplementationsFactory::ImplementationsFactory(const program_node* node)
     }
 }
 
+// Managers are selected (shape type, support_shapes) with `params`; the impl is created from `create_params` if given.
+std::unique_ptr<primitive_impl> ImplementationsFactory::find_impl(const program_node* node,
+                                                                  const kernel_impl_params& params,
+                                                                  shape_types shape_type,
+                                                                  const kernel_impl_params* create_params) const {
+    OPENVINO_ASSERT(node != nullptr);
+    for (const auto& impl_manager : m_available_impls) {
+        if ((impl_manager->get_shape_type() & shape_type) != shape_type) {
+            continue;
+        }
+
+        if (!impl_manager->support_shapes(params)) {
+            continue;
+        }
+
+        auto impl = impl_manager->create(*node, create_params ? *create_params : params);
+        if (impl) {
+            return impl;
+        }
+    }
+
+    return nullptr;
+}
+
 std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_params(primitive_inst& inst,
                                                                                       const kernel_impl_params& params,
                                                                                       bool use_async_compilation) {
-    // Managers are selected (shape type, support_shapes) with `params`; the impl is created from `create_params` if given.
-    auto find_impl = [this](const program_node* node, const kernel_impl_params& params, shape_types shape_type,
-                            const kernel_impl_params* create_params = nullptr) -> std::unique_ptr<primitive_impl> {
-        OPENVINO_ASSERT(node != nullptr);
-        for (auto& impl_manager : m_available_impls) {
-            if ((impl_manager->get_shape_type() & shape_type) != shape_type) {
-                continue;
-            }
-
-            if (!impl_manager->support_shapes(params)) {
-                continue;
-            }
-
-            auto impl = impl_manager->create(*node, create_params ? *create_params : params);
-            if (impl) {
-                return impl;
-            }
-        }
-
-        return nullptr;
-    };
-
     const auto* const node = &inst.get_node();
     auto& prog = *inst.get_network().get_program();
     auto& kernels_cache = prog.get_kernels_cache();
@@ -3810,7 +3862,7 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     //    A shape-agnostic oneDNN impl would also create() on them in step 3, so revisit this if one is added for an async-eligible type.
     if (compile_async && dynamic_impl) {
         auto& compilation_context = prog.get_compilation_context();
-        compilation_context.push_task(updated_params, [&inst, &compilation_context, updated_params, find_impl]() {
+        compilation_context.push_task(updated_params, [this, &inst, &compilation_context, updated_params]() {
             if (compilation_context.is_stopped()) {
                 return;
             }
@@ -3847,7 +3899,17 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     if (!has_updated_params) {
         updated_params = get_updated_params();
     }
-    auto static_impl = find_impl(node, updated_params, shape_types::static_shape);
+    auto static_impl = inst.get_network().take_static_impl_created_ahead(updated_params);
+    if (!static_impl) {
+        // The shapes of the following nodes are often known now (e.g. right after a new input shape): create the static impls
+        // they will need in parallel instead of one by one when execution reaches them.
+        inst.get_network().create_static_impls_ahead(inst);
+        // A following primitive with equal params, e.g. an identical convolution, may have got this impl created ahead
+        static_impl = inst.get_network().take_static_impl_created_ahead(updated_params);
+        if (!static_impl) {
+            static_impl = find_impl(node, updated_params, shape_types::static_shape);
+        }
+    }
     if (!static_impl) {
         auto stringify_layouts = [](const std::vector<layout>& layouts) {
             if (layouts.empty()) {

@@ -88,8 +88,6 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/common/tensor_view.hpp
     ${CMAKE_CURRENT_LIST_DIR}/common/utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common/utils.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/common/zero_init_mock.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/common/zero_init_mock.hpp
     ${CMAKE_CURRENT_LIST_DIR}/core_config.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_device_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_infer_request_tests.cpp
