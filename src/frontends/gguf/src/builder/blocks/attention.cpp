@@ -9,6 +9,7 @@
 
 #include "builder/blocks/common.hpp"
 #include "builder/blocks/qkv_repack.hpp"
+#include "utils.hpp"
 
 namespace ov::frontend::gguf::blocks {
 
@@ -232,8 +233,11 @@ std::string attention(GraphEmitter& e,
     std::map<std::string, ov::Any> attn_attrs = {{"scale", kq_scale}};
     if (cfg.embedding_model)
         attn_attrs["f32_attention"] = true;
-    if (cfg.attn_soft_cap != 0.0f)
+    if (cfg.attn_soft_cap != 0.0f) {
         attn_attrs["kq_soft_cap"] = cfg.attn_soft_cap;
+        if (cfg.arch == "gemma2")
+            attn_attrs[genai_soft_cap_removal_key] = true;
+    }
     auto attn = e.add_op("GGML_OP_FLASH_ATTN_EXT",
                          p + "kqv",
                          attn_in,
