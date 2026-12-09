@@ -406,7 +406,7 @@ std::vector<Params> get_test_params() {
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 10, 4, 128, 96, 1, {1, 2, 0, 3}});
 
     // Large prefill (k/v_head_size=128, q=context_size=4096). SDPA_SKIP_REF_CHECK=1 skips the expensive CPU reference compare.
-    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 1, 1, 128, 128, 1, {0, 1, 2, 3}, 128});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 1, 1, 128, 128, 1, {0, 1, 2, 3}, ov::element::i8, 128});
 
     // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 2, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
