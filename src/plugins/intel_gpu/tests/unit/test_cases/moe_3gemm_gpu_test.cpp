@@ -257,6 +257,8 @@ struct Moe3GemmConfig {
     bool is_u4;
     bool is_signed = false;
     bool has_shared_expert = false;
+    // false: experts compute down(relu(up)^2) without a gate (GEMM2_ACT)
+    bool gated = true;
 };
 
 struct Moe3GemmReference {
@@ -598,10 +600,12 @@ private:
                     float x_val = static_cast<float>(hidden_states[b * config.seq_len * hidden_size + s * hidden_size + j]);
 
                     // w0_data is Row-Major: [num_experts, hidden_size, inter_size]
-                    size_t w0_cols = inter_size;
-                    size_t w0_r = expert_idx * hidden_size + j;
-                    float w0_val = w0_data[w0_r * w0_cols + i];
-                    gate_val += x_val * w0_val;
+                    if (config.gated) {
+                        size_t w0_cols = inter_size;
+                        size_t w0_r = expert_idx * hidden_size + j;
+                        float w0_val = w0_data[w0_r * w0_cols + i];
+                        gate_val += x_val * w0_val;
+                    }
 
                     // w1_data is Row-Major: [num_experts, hidden_size, inter_size]
                     size_t w1_cols = inter_size;
@@ -613,9 +617,14 @@ private:
                 up[i] = up_val;
             }
 
-            // SwiGLU
+            // SwiGLU, or relu(up)^2 without a gate
             std::vector<float> act(inter_size);
             for (size_t i = 0; i < inter_size; ++i) {
+                if (!config.gated) {
+                    const float relu = std::max(up[i], 0.0f);
+                    act[i] = relu * relu;
+                    continue;
+                }
                 float silu = gate[i] / (1.0f + std::exp(-gate[i]));
                 act[i] = silu * up[i];
             }
@@ -2019,6 +2028,10 @@ struct MoeMixedDtypeParams {
     // Down symmetric (signed weights, no zero point) next to asymmetric gate/up, as GGUF Q8_0 / Q6_K down with Q4_K gate/up
     bool down_symmetric = false;
     size_t group_size = 128;
+    // No gate: down(relu(up)^2) (GEMM2_ACT), with empty gate inputs
+    bool gateless = false;
+    // Up symmetric (signed weights, no zero point), as GGUF Q5_0 up; gate-less only
+    bool up_symmetric = false;
 };
 
 class moe_3gemm_compressed_gpu_mixed_dtype : public ::testing::TestWithParam<MoeMixedDtypeParams> {
@@ -2026,7 +2039,7 @@ public:
     static std::string GetTestCaseName(const testing::TestParamInfo<MoeMixedDtypeParams>& obj) {
         const auto& p = obj.param;
         return std::string(p.gate_up_u4 ? "gate_up_u4" : "gate_up_u8") + (p.down_u4 ? "_down_u4" : "_down_u8") + (p.down_symmetric ? "_sym" : "") + "_g" +
-               std::to_string(p.group_size) + "_seq" + std::to_string(p.seq_len);
+               std::to_string(p.group_size) + "_seq" + std::to_string(p.seq_len) + (p.gateless ? "_gateless" : "") + (p.up_symmetric ? "_up_sym" : "");
     }
 };
 
@@ -2048,6 +2061,7 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     config.group_size = param.group_size;
     // quantize(), pack() and dequantize() all key on config.is_u4, so each dtype gets its own reference.
     config.is_u4 = param.gate_up_u4;
+    config.gated = !param.gateless;
     Moe3GemmReference gate_up_ref(config, rg);
     config.is_u4 = param.down_u4;
     Moe3GemmReference down_ref(config, rg);
@@ -2064,7 +2078,14 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
         w2_data[i] /= 7.0f;
     }
     auto [w0_q, w0_scale, w0_zp] = gate_up_ref.quantize(w0_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
-    auto [w1_q, w1_scale, w1_zp] = gate_up_ref.quantize(w1_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    std::vector<uint8_t> w1_q, w1_zp;
+    std::vector<ov::float16> w1_scale;
+    gate_up_ref.config.is_signed = param.up_symmetric;
+    if (param.up_symmetric) {
+        std::tie(w1_q, w1_scale) = gate_up_ref.quantize_symmetric(w1_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    } else {
+        std::tie(w1_q, w1_scale, w1_zp) = gate_up_ref.quantize(w1_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
+    }
     std::vector<uint8_t> w2_q, w2_zp;
     std::vector<ov::float16> w2_scale;
     down_ref.config.is_signed = param.down_symmetric;
@@ -2123,17 +2144,26 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     topology topology;
     topology.add(input_layout("hidden_states", hidden_states_mem->get_layout()));
     topology.add(input_layout("routing_weights", routing_weights_mem->get_layout()));
-    topology.add(data("w0_weight", make_weight(gate_up_ref, w0_q, inter, group_num)));
-    topology.add(data("w0_scale", make_scale(w0_scale, inter, group_num)));
-    topology.add(data("w0_zp", make_zp(gate_up_ref, w0_zp, inter, group_num)));
+    auto make_empty = [&]() {
+        auto one_byte_mem = engine.allocate_memory(layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
+        return engine.reinterpret_buffer(*one_byte_mem, layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx));
+    };
+    if (param.gateless) {
+        topology.add(data("w0_weight", make_empty()));
+        topology.add(data("w0_scale", make_empty()));
+        topology.add(data("w0_zp", make_empty()));
+    } else {
+        topology.add(data("w0_weight", make_weight(gate_up_ref, w0_q, inter, group_num)));
+        topology.add(data("w0_scale", make_scale(w0_scale, inter, group_num)));
+        topology.add(data("w0_zp", make_zp(gate_up_ref, w0_zp, inter, group_num)));
+    }
     topology.add(data("w1_weight", make_weight(gate_up_ref, w1_q, inter, group_num)));
     topology.add(data("w1_scale", make_scale(w1_scale, inter, group_num)));
-    topology.add(data("w1_zp", make_zp(gate_up_ref, w1_zp, inter, group_num)));
+    topology.add(data("w1_zp", param.up_symmetric ? make_empty() : make_zp(gate_up_ref, w1_zp, inter, group_num)));
     topology.add(data("w2_weight", make_weight(down_ref, w2_q, hidden, group_num2)));
     topology.add(data("w2_scale", make_scale(w2_scale, hidden, group_num2)));
     if (param.down_symmetric) {
-        auto one_byte_mem = engine.allocate_memory(layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
-        topology.add(data("w2_zp", engine.reinterpret_buffer(*one_byte_mem, layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx))));
+        topology.add(data("w2_zp", make_empty()));
     } else {
         topology.add(data("w2_zp", make_zp(down_ref, w2_zp, hidden, group_num2)));
     }
@@ -2152,6 +2182,10 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     moe_config.group_size = config.group_size;
     moe_config.out_type = data_types::f16;
     moe_config.has_zp = true;
+    if (param.gateless) {
+        moe_config.expert_type = ov::op::internal::MOE::Expert_type::GEMM2_ACT;
+        moe_config.activation_type = ov::op::internal::MOE::Activation_type::RELU_SQUARED;
+    }
 
     std::vector<input_info> moe_inputs{input_info("hidden_states"),
                                        input_info("router", 0),
@@ -2203,7 +2237,22 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{33, true, false},
                              // GGUF Q4_K gate/up next to a Q8_0 (symmetric i8) down, 32-weight groups: decode and prefill.
                              MoeMixedDtypeParams{1, true, false, true, 32},
-                             MoeMixedDtypeParams{33, true, false, true, 32}),
+                             MoeMixedDtypeParams{33, true, false, true, 32},
+                             // No gate (Nemotron-H relu(up)^2): decode GEMV, batched GEMV and prefill GEMM, same and mixed
+                             // dtypes, and a symmetric 8-bit down with 32-weight groups
+                             MoeMixedDtypeParams{1, false, false, false, 128, true},
+                             MoeMixedDtypeParams{1, true, true, false, 128, true},
+                             MoeMixedDtypeParams{16, true, false, false, 128, true},
+                             MoeMixedDtypeParams{33, false, true, false, 128, true},
+                             MoeMixedDtypeParams{33, true, true, false, 128, true},
+                             MoeMixedDtypeParams{1, false, false, true, 32, true},
+                             MoeMixedDtypeParams{33, false, false, true, 32, true},
+                             // GGUF Nemotron-3-Nano experts at group 32: symmetric i8 up (Q5_0) next to a u4 down with a
+                             // zero point (Q4_1) or a symmetric i8 down (Q5_0)
+                             MoeMixedDtypeParams{1, false, true, false, 32, true, true},
+                             MoeMixedDtypeParams{33, false, true, false, 32, true, true},
+                             MoeMixedDtypeParams{1, false, false, true, 32, true, true},
+                             MoeMixedDtypeParams{33, false, false, true, 32, true, true}),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic

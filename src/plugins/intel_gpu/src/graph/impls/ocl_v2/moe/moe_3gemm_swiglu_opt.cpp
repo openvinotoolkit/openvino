@@ -61,6 +61,7 @@ using namespace ov::intel_gpu::ocl;
 // Bring shared onednn matmul wrappers into this anonymous namespace so existing call sites
 // that reference `onednn_matmul`, `onednn_linear`, etc. unqualified continue to compile after
 // the definitions moved to impls/onednn/grouped_matmul_helper.hpp.
+using cldnn::onednn::append_relu_squared;
 using cldnn::onednn::convert_data_type;
 using cldnn::onednn::onednn_linear;
 using cldnn::onednn::onednn_matmul;
@@ -71,6 +72,8 @@ inline dnnl::algorithm moe_activation_to_dnnl_algo(ov::op::internal::MOE::Activa
         return dnnl::algorithm::eltwise_gelu_tanh;
     case ov::op::internal::MOE::Activation_type::GEGLU_ERF:
         return dnnl::algorithm::eltwise_gelu_erf;
+    case ov::op::internal::MOE::Activation_type::RELU_SQUARED:
+        OPENVINO_THROW("MoE: relu_squared has no gate activation");
     case ov::op::internal::MOE::Activation_type::SWIGLU:
     default:
         return dnnl::algorithm::eltwise_swish;
@@ -514,11 +517,15 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down
     jit.make("DOWN_GROUP_SIZE", down_group_size);
     jit.make("MOE_DTYPE", params.get_input_layout(0).data_type == ov::element::f16 ? "half" : "float");
     jit.make("MOE_DTYPE_SIZE", params.get_input_layout(0).data_type == ov::element::f16 ? 2 : 4);
-    const auto own_zp = down ? MOE3GemmInputIndex::ZP_2 : MOE3GemmInputIndex::ZP_0;
-    jit.make("HAS_ZP", gemm_has_zp(desc->_config.has_zp, params.get_input_layout(static_cast<size_t>(own_zp))) ? 1 : 0);
+    const bool has_gate = ov::op::internal::MOE::is_gated(desc->_config.activation_type);
+    jit.make("MOE_HAS_GATE", has_gate ? 1 : 0);
+    const auto first = first_gemm(desc->_config);
+    const auto own_gemm = down ? 2 : first;
+    const auto own_zp = gemm_input(MOE3GemmInputIndex::ZP_0, own_gemm);
+    jit.make("HAS_ZP", gemm_has_zp(desc->_config.has_zp, params.get_input_layout(own_zp)) ? 1 : 0);
 
-    ov::element::Type weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
-    const auto own_weight_dt = params.get_input_layout(static_cast<size_t>(down ? MOE3GemmInputIndex::WEIGHT_2 : MOE3GemmInputIndex::WEIGHT_0)).data_type;
+    ov::element::Type weight_dt = params.get_input_layout(gemm_input(MOE3GemmInputIndex::WEIGHT_0, first)).data_type;
+    const auto own_weight_dt = params.get_input_layout(gemm_input(MOE3GemmInputIndex::WEIGHT_0, own_gemm)).data_type;
     bool is_signed_weight = (own_weight_dt == ov::element::i4 || own_weight_dt == ov::element::i8);
     jit.make("WEIGHT_IS_SIGNED", is_signed_weight ? 1 : 0);
     // auto scale_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0)).data_type;
@@ -1240,7 +1247,7 @@ public:
         }
         static constexpr std::array weights = {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2};
         static constexpr std::array zps = {MOE3GemmInputIndex::ZP_0, MOE3GemmInputIndex::ZP_1, MOE3GemmInputIndex::ZP_2};
-        for (size_t i = 0; i < weights.size(); ++i) {
+        for (size_t i = first_gemm(config); i < weights.size(); ++i) {
             const auto weight_dt = params.get_input_layout(static_cast<size_t>(weights[i])).data_type;
             const auto supported = gemm_has_zp(config.has_zp, params.get_input_layout(static_cast<size_t>(zps[i])))
                                        ? std::vector<data_types>{data_types::u4, data_types::i4}
@@ -1287,7 +1294,8 @@ public:
         // gpu mask gen kernel performance is worse than cpu mask gen, default is off
         force_gpu_mask_gen_prefill = config.get_moe_use_gpu_mask_gen_prefill();
 
-        const auto& weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
+        const auto& weight_dt =
+            params.get_input_layout(gemm_input(MOE3GemmInputIndex::WEIGHT_0, first_gemm(params.typed_desc<moe_3gemm_fused_compressed>()->_config))).data_type;
         decode_impl = select_decode_impl(params, weight_dt);
         prefill_impl = select_prefill_impl(params, weight_dt);
         onednn_dyn_quan = (prefill_impl == MoeGemmImpl::grouped_gemm || decode_impl == MoeGemmImpl::grouped_gemm) && is_onednn_dyn_quan_supported(params);
@@ -1427,7 +1435,7 @@ public:
                 moe_fusion_wei_addr.scale[2] ? ic_group_size_from_scale(_intermediate_size, moe_fusion_wei_addr.scale[2]) : _down_group_size;
             dnnl_weights[2].oc = _hidden_size;
             if (should_validate_dnnl_weights()) {
-                for (int i = 0; i < 3; i++) {
+                for (int i = static_cast<int>(first_gemm(cur_moe->_config)); i < 3; i++) {
                     // Cross-check ic/ic_group_size against scale shape (drift caused u8 inf bug).
                     {
                         const auto& sshape = moe_fusion_wei_addr.scale[i]->get_layout().get_shape();
@@ -2306,27 +2314,30 @@ public:
             convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES))->get_layout().data_type);
 
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
-        const auto gate_activation_algo = moe_activation_to_dnnl_algo(cur_moe->_config.activation_type);
-
         auto& dnnl_weights = _dnnl_weights[expert_no];
         auto kernel = std::make_shared<onednn_kernel>();
+        const bool has_gate = ov::op::internal::MOE::is_gated(cur_moe->_config.activation_type);
 
         // gate
-        auto gate_weight_layout_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0))->get_layout().data_type);
-        kernel->gate = onednn_linear::create(dnn_stream.get_engine(),
-                                             hidden_states_layout_dt,
-                                             gate_weight_layout_dt,
-                                             n_token,
-                                             dnnl_weights[0].ic,
-                                             dnnl_weights[0].oc,
-                                             dnnl_weights[0].ic_group_size,
-                                             onednn_matmul::type::with_gate_act_bin_mul,
-                                             dnnl_weights[0].weight,
-                                             dnnl_weights[0].scale,
-                                             dnnl_weights[0].zp,
-                                             gate_activation_algo);
+        if (has_gate) {
+            const auto gate_activation_algo = moe_activation_to_dnnl_algo(cur_moe->_config.activation_type);
+            auto gate_weight_layout_dt =
+                convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0))->get_layout().data_type);
+            kernel->gate = onednn_linear::create(dnn_stream.get_engine(),
+                                                 hidden_states_layout_dt,
+                                                 gate_weight_layout_dt,
+                                                 n_token,
+                                                 dnnl_weights[0].ic,
+                                                 dnnl_weights[0].oc,
+                                                 dnnl_weights[0].ic_group_size,
+                                                 onednn_matmul::type::with_gate_act_bin_mul,
+                                                 dnnl_weights[0].weight,
+                                                 dnnl_weights[0].scale,
+                                                 dnnl_weights[0].zp,
+                                                 gate_activation_algo);
+        }
 
-        // up
+        // up: without a gate it applies the activation itself
         auto up_weight_layout_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1))->get_layout().data_type);
         kernel->up = onednn_linear::create(dnn_stream.get_engine(),
                                            hidden_states_layout_dt,
@@ -2335,7 +2346,7 @@ public:
                                            dnnl_weights[1].ic,
                                            dnnl_weights[1].oc,
                                            dnnl_weights[1].ic_group_size,
-                                           onednn_matmul::type::none,
+                                           has_gate ? onednn_matmul::type::none : onednn_matmul::type::with_relu_squared,
                                            dnnl_weights[1].weight,
                                            dnnl_weights[1].scale,
                                            dnnl_weights[1].zp);
@@ -2375,7 +2386,6 @@ public:
         // In OTD mode, weight buffer holds only resident_slot_count() slots, not full num_expert.
         int num_experts = get_num_grouped_experts(static_cast<int>(config.num_expert));
         auto a_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES))->get_layout().data_type);
-        auto gw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0))->get_layout().data_type);
         auto uw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1))->get_layout().data_type);
         auto dw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2))->get_layout().data_type);
 
@@ -2470,7 +2480,9 @@ public:
         // Gate GEMM with fused eltwise(swish/gelu) + binary_mul(up_output) post-ops.
         // This eliminates the separate grouped_gemm_prefill_swiglu OCL kernel.
         // Execution order: up GEMM first, then gate GEMM with post-ops consuming up output.
-        {
+        const bool has_gate = ov::op::internal::MOE::is_gated(_activation_type);
+        if (has_gate) {
+            auto gw_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0))->get_layout().data_type);
             // Post-ops: eltwise(activation) + binary_mul(up_output as grouped tensor)
             dnnl::post_ops gate_po;
             auto activation_algo = moe_activation_to_dnnl_algo(_activation_type);
@@ -2489,7 +2501,12 @@ public:
             gk->gate_zp_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, zp_dts[0]);
         }
 
-        gk->up_pd = make_pd(K_gu, N_gu, _gate_up_group_size, uw_dt, 1, dnnl::post_ops());
+        // Without a gate the up GEMM applies the activation
+        dnnl::post_ops up_po;
+        if (!has_gate) {
+            append_relu_squared(up_po);
+        }
+        gk->up_pd = make_pd(K_gu, N_gu, _gate_up_group_size, uw_dt, 1, up_po);
         gk->up_prim = dnnl::matmul(gk->up_pd);
         gk->up_scale_md = gk->gate_scale_md;
         if (has_zp[1]) {
@@ -2599,18 +2616,22 @@ public:
                                          {1, lws_size},
                                          instance.needs_completion_event());
 
-            // up
-            kernel.up.forward(dnn_stream,
-                              n_token,
-                              convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[1].ic}, dnnl::memory::format_tag::ab),
-                              convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
-                              dnnl::memory());
+            // up; without a gate it writes the down input
+            const bool has_gate = ov::op::internal::MOE::is_gated(_activation_type);
+            kernel.up.forward(
+                dnn_stream,
+                n_token,
+                convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[1].ic}, dnnl::memory::format_tag::ab),
+                convert2dnnl(has_gate ? scratch.up : scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
+                dnnl::memory());
             // gate
-            kernel.gate.forward(dnn_stream,
-                                n_token,
-                                convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[0].ic}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab));
+            if (has_gate) {
+                kernel.gate.forward(dnn_stream,
+                                    n_token,
+                                    convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[0].ic}, dnnl::memory::format_tag::ab),
+                                    convert2dnnl(scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
+                                    convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab));
+            }
             // down
             kernel.down.forward(dnn_stream,
                                 n_token,
@@ -3032,6 +3053,7 @@ public:
             prim.execute(dnn_stream, cache.args);
         };
 
+        const bool has_gate = ov::op::internal::MOE::is_gated(_activation_type);
         // With post-ops fused: eltwise(swish/gelu) + binary_mul(up_output)
         // Execution order: up first (to produce binary input), then gate with fused activation+multiply.
         // This eliminates the separate grouped_gemm_prefill_swiglu OCL kernel launch.
@@ -3040,19 +3062,30 @@ public:
             // The int8 rows and their scales hold the gate/up input, then the down input
             auto gemm_input = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
             auto gemm_input_scales = intermediates_memories[MOE_INTERNAL_BUFFER_DQ_GEMM_INPUT_SCALES];
-            exec_gemm(1, gk.up_prim, gk.up_pd, gemm_input, scratch.up, gk.up_scale_md, gk.up_zp_md, nullptr, gemm_input_scales, gk.gate_up_src_scale_md);
-            exec_gemm(0,
-                      gk.gate_prim,
-                      gk.gate_pd,
+            exec_gemm(1,
+                      gk.up_prim,
+                      gk.up_pd,
                       gemm_input,
-                      scratch.gate,
-                      gk.gate_scale_md,
-                      gk.gate_zp_md,
-                      scratch.up,
+                      has_gate ? scratch.up : scratch.gate,
+                      gk.up_scale_md,
+                      gk.up_zp_md,
+                      nullptr,
                       gemm_input_scales,
                       gk.gate_up_src_scale_md);
+            if (has_gate) {
+                exec_gemm(0,
+                          gk.gate_prim,
+                          gk.gate_pd,
+                          gemm_input,
+                          scratch.gate,
+                          gk.gate_scale_md,
+                          gk.gate_zp_md,
+                          scratch.up,
+                          gemm_input_scales,
+                          gk.gate_up_src_scale_md);
+            }
             on_after_grouped_gemm(stream);
-            // Down input: act(gate) * up, which the gate GEMM wrote to scratch.gate
+            // Down input: act(gate) * up, which the gate GEMM wrote to scratch.gate (act(up) without a gate)
             ret_event = exec_dyn_quan_quantize(ret_event,
                                                instance,
                                                MoE3GemmDynQuan::Projection::DOWN,
@@ -3066,12 +3099,15 @@ public:
             return ret_event;
         }
 
-        // up GEMM: [total, hidden] * W_up[E,hidden,inter] -> [total, inter]
-        exec_gemm(1, gk.up_prim, gk.up_pd, scratch.x, scratch.up, gk.up_scale_md, gk.up_zp_md, nullptr, nullptr, {});
+        // up GEMM: [total, hidden] * W_up[E,hidden,inter] -> [total, inter]; without a gate it applies the activation and
+        // writes the down input
+        exec_gemm(1, gk.up_prim, gk.up_pd, scratch.x, has_gate ? scratch.up : scratch.gate, gk.up_scale_md, gk.up_zp_md, nullptr, nullptr, {});
 
         // gate GEMM with fused post-ops: gate_output = activation(X * W_gate) * up_output
         // Result written to scratch.gate, ready for down GEMM.
-        exec_gemm(0, gk.gate_prim, gk.gate_pd, scratch.x, scratch.gate, gk.gate_scale_md, gk.gate_zp_md, scratch.up, nullptr, {});
+        if (has_gate) {
+            exec_gemm(0, gk.gate_prim, gk.gate_pd, scratch.x, scratch.gate, gk.gate_scale_md, gk.gate_zp_md, scratch.up, nullptr, {});
+        }
 
         // down GEMM: [total, inter] * W_down[E,inter,hidden] -> [total, hidden]
         exec_gemm(2, gk.down_prim, gk.down_pd, scratch.gate, scratch.y, gk.down_scale_md, gk.down_zp_md, nullptr, nullptr, {});
