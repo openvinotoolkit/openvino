@@ -5,6 +5,7 @@
 #pragma once
 #include "primitive.hpp"
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/runtime/device_info.hpp"
 
 #include <vector>
 
@@ -46,6 +47,47 @@ struct paged_attention : public primitive_base<paged_attention> {
 
     static constexpr size_t block_size = 16;
     static constexpr size_t block_size_xattn = 256;
+
+    static size_t get_block_size(bool has_xattention) {
+        return has_xattention ? block_size_xattn : block_size;
+    }
+
+    size_t get_block_size() const {
+        return get_block_size(has_xattention);
+    }
+
+    // Device predicates of the sdpa_ocl kernels; the stage x device table is in docs/sdpa_ocl.md, "Where it runs".
+
+    // The sdpa_ocl lane (plain SDPA, PA PREFILL/MIXED). immad is needed: the xe_hpg arch also covers MTL (no XMX).
+    static bool sdpa_ocl_selected(const device_info& info) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        return info.supports_immad && info.arch >= gpu_arch::xe_hpg;
+#else
+        (void)info;
+        return false;
+#endif
+    }
+
+    // Rank-3 plain SDPA (Q/K/V [B, L, E]) on the sdpa_ocl lane for xe_hpc and Xe2+ (docs/sdpa_ocl.md, "Rank-3 plain SDPA"). On xe_hpg
+    // a rank-3 op stays on sdpa_opt and a static one is still decomposed on XMX devices (should_decompose_sdpa_for_memory_size()).
+    static bool sdpa_ocl_plain_3d_ok(const device_info& info) {
+        return sdpa_ocl_selected(info) && info.arch >= gpu_arch::xe_hpc;
+    }
+
+    // Rank-3 head sizes: a multiple of 16 in 64..256 (verified at 64, 80, 96, 128 and 256).
+    static bool sdpa_ocl_plain_3d_head_ok(int64_t head_size) {
+        return head_size >= 64 && head_size <= 256 && head_size % 16 == 0;
+    }
+
+    // ARL-H (gfx 12.74) keeps sdpa_opt for a static one-query plain SDPA (upstream's rule, "Where it runs" in the docs).
+    static bool sdpa_ocl_plain_single_token_ok(const device_info& info) {
+        return info.gfx_ver.major != 12 || info.gfx_ver.minor != 74;
+    }
+
+    // sdpa_ocl_decode serves PA GENERATE: the lane without xe_hpg.
+    static bool sdpa_ocl_decode_reader_available(const device_info& info) {
+        return sdpa_ocl_selected(info) && info.arch != gpu_arch::xe_hpg;
+    }
 
     paged_attention() : primitive_base("", {}) {}
 
@@ -92,22 +134,12 @@ struct paged_attention : public primitive_base<paged_attention> {
 
         auto rhs_casted = downcast<const paged_attention>(rhs);
 
-        return k_head_size == rhs_casted.k_head_size &&
-               v_head_size == rhs_casted.v_head_size &&
-               heads_num == rhs_casted.heads_num &&
-               kv_heads_num == rhs_casted.kv_heads_num &&
-               has_alibi == rhs_casted.has_alibi &&
-               has_rotated_blocks == rhs_casted.has_rotated_blocks &&
-               sliding_window == rhs_casted.sliding_window &&
-               has_score_aggregation == rhs_casted.has_score_aggregation &&
-               has_xattention == rhs_casted.has_xattention &&
-               has_sink_input == rhs_casted.has_sink_input &&
-               has_adaptive_rkv == rhs_casted.has_adaptive_rkv &&
-               has_token_type_ids == rhs_casted.has_token_type_ids &&
-               has_qq_bias == rhs_casted.has_qq_bias &&
-               write_kv_cache == rhs_casted.write_kv_cache &&
-               scale_val.value_or(1.0f) == rhs_casted.scale_val.value_or(1.0f) &&
-               is_key_by_channel == rhs_casted.is_key_by_channel;
+        return k_head_size == rhs_casted.k_head_size && v_head_size == rhs_casted.v_head_size && heads_num == rhs_casted.heads_num &&
+               kv_heads_num == rhs_casted.kv_heads_num && has_alibi == rhs_casted.has_alibi && has_rotated_blocks == rhs_casted.has_rotated_blocks &&
+               sliding_window == rhs_casted.sliding_window && has_score_aggregation == rhs_casted.has_score_aggregation &&
+               has_xattention == rhs_casted.has_xattention && has_sink_input == rhs_casted.has_sink_input && has_adaptive_rkv == rhs_casted.has_adaptive_rkv &&
+               has_token_type_ids == rhs_casted.has_token_type_ids && has_qq_bias == rhs_casted.has_qq_bias && write_kv_cache == rhs_casted.write_kv_cache &&
+               scale_val.value_or(1.0F) == rhs_casted.scale_val.value_or(1.0F) && is_key_by_channel == rhs_casted.is_key_by_channel;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -156,7 +188,7 @@ struct paged_attention : public primitive_base<paged_attention> {
         bool has_scale;
         ib >> has_scale;
         if (has_scale) {
-            float scale = 1.0f;
+            float scale = 1.0F;
             ib >> scale;
             scale_val = scale;
         } else {

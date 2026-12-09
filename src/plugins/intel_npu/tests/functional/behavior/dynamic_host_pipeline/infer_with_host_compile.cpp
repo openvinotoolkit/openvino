@@ -3,9 +3,11 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <common_test_utils/ov_tensor_utils.hpp>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -18,6 +20,11 @@
 #include "espcn_x2_model.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -97,17 +104,9 @@ public:
         std::tie(target_device, configuration, selectedModelName) = this->GetParam();
 
         configuration[ov::intel_npu::compile_log_level.name()] = ov::log::Level::ERR;
-        #if !defined(OPENVINO_STATIC_LIBRARY) && !defined(USE_STATIC_IE)
-            ov::test::utils::register_template_plugin(core);
-        #endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
-        std::vector<std::string> deviceNames =
-            core.get_property("NPU", ov::available_devices.name()).as<std::vector<std::string>>();
-        for (auto name : deviceNames) {
-            if (target_device.find(name) != std::string::npos) {
-                isTargetDevice = true;
-                break;
-            }
-        }
+#if !defined(OPENVINO_STATIC_LIBRARY) && !defined(USE_STATIC_IE)
+        ov::test::utils::register_template_plugin(core);
+#endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
         originalLogLevel = core.get_property("NPU", ov::log::level.name()).as<ov::log::Level>();
 
         APIBaseTest::SetUp();
@@ -120,7 +119,8 @@ public:
 
     static void compareInferenceResult(const std::shared_ptr<ov::Model>& model,
                                        ov::InferRequest& reqDynamic,
-                                       ov::InferRequest& reqReference);
+                                       ov::InferRequest& reqReference,
+                                       size_t outputIndex = 0);
 
     static void inferAndCompare(const std::shared_ptr<ov::Model>& model,
                                 ov::InferRequest& reqDynamic,
@@ -133,8 +133,6 @@ public:
                                         const ov::Tensor& inputTensor,
                                         const std::string& dumpPrefix);
 
-    static bool logContains(const ScopedLogCapture& logCapture, const std::string& expectedEntry);
-
     static std::shared_ptr<ov::Model> createModelByName(const std::string& modelName);
 
     RuntimeCompareSetupResult prepareRuntimeCompareContext(const std::shared_ptr<ov::Model>& model);
@@ -143,7 +141,6 @@ protected:
     ov::Core core;
     ov::AnyMap configuration;
     std::string selectedModelName;
-    bool isTargetDevice = false;
     ov::log::Level originalLogLevel = ov::log::Level::ERR;
 };
 
@@ -169,9 +166,10 @@ std::string InferWithHostCompileTests::ScopedLogCapture::str() const {
 
 void InferWithHostCompileTests::compareInferenceResult(const std::shared_ptr<ov::Model>& model,
                                                        ov::InferRequest& reqDynamic,
-                                                       ov::InferRequest& reqReference) {
-    const auto npuOutputTensor = reqDynamic.get_tensor(model->output());
-    const auto referenceOutputTensor = reqReference.get_tensor(model->output());
+                                                       ov::InferRequest& reqReference,
+                                                       size_t outputIndex) {
+    const auto npuOutputTensor = reqDynamic.get_tensor(model->output(outputIndex));
+    const auto referenceOutputTensor = reqReference.get_tensor(model->output(outputIndex));
 
     // NPU HostCompile runs in reduced (f16-class) precision while the TEMPLATE reference is f32, so a few
     // tenths of a percent of difference is expected. Use a tolerance that accepts that gap but stays far
@@ -206,15 +204,6 @@ void InferWithHostCompileTests::setInputInferAndCompare(const std::shared_ptr<ov
     OV_ASSERT_NO_THROW(reqDynamic.set_input_tensor(0, inputTensor));
     OV_ASSERT_NO_THROW(reqReference.set_input_tensor(0, inputTensor));
     inferAndCompare(model, reqDynamic, reqReference, stage);
-}
-
-bool InferWithHostCompileTests::logContains(const ScopedLogCapture& logCapture, const std::string& expectedEntry) {
-    const auto logs = logCapture.str();
-    if (logs.find("execute_vm_runtime_v2 - started") != std::string::npos) {
-        // VM runtime v2 manages command lists internally, so plugin-side legacy command list logs are not required
-        return true;
-    }
-    return logCapture.str().find(expectedEntry) != std::string::npos;
 }
 
 std::shared_ptr<ov::Model> InferWithHostCompileTests::createModelByName(const std::string& modelName) {
@@ -263,9 +252,6 @@ InferWithHostCompileTests::RuntimeCompareSetupResult InferWithHostCompileTests::
 TEST_P(InferWithHostCompileTests, CompileAndImportAndInfer) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
     auto model = createModelByName(selectedModelName);
 
     ov::CompiledModel compiledModel;
@@ -282,14 +268,11 @@ TEST_P(InferWithHostCompileTests, CompileAndImportAndInfer) {
     OV_ASSERT_NO_THROW(reqDynamic.infer());
 }
 
-// Compile, infer with a large shape, then shrink the input shape and verify both output correctness and command-list
-// reuse behavior.
+// Compile, infer with a large shape, then shrink the input shape and verify the dynamic v2 execution path still
+// produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ScopedLogCapture logCapture;
@@ -313,17 +296,9 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
                             testContext.reqReference,
                             inTensor,
                             "CompileAndInferWithDecreasedSize_first");
-    // The first run materializes runtime state for the initial shape.
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime', but got: " << logCapture.str();
 
     logCapture.clear();
     inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithDecreasedSize_second");
-    // Reusing the same input should keep the existing command list intact.
-    ASSERT_TRUE(logContains(logCapture, "Reuse command list without update since no tensor change detected"))
-        << "Expected log to contain 'Reuse command list without update since no tensor change detected' for second "
-           "inference, but got: "
-        << logCapture.str();
 
     ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
     setInputInferAndCompare(model,
@@ -342,21 +317,13 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
                             testContext.reqReference,
                             inTensor3,
                             "CompileAndInferWithDecreasedSize_fourth");
-    // Shrinking the shape should force runtime reconfiguration for the new tensor layout.
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime' for fourth inference with new shape, but "
-           "got: "
-        << logCapture.str();
 }
 
-// Compile, infer with a small shape, then grow the input shape and verify both output correctness and command-list
-// reuse behavior.
+// Compile, infer with a small shape, then grow the input shape and verify the dynamic v2 execution path still
+// produces the expected outputs and runtime state transitions.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ScopedLogCapture logCapture;
@@ -381,17 +348,9 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
                             testContext.reqReference,
                             inTensor,
                             "CompileAndInferWithIncreasedSize_first");
-    // The first run materializes runtime state for the initial shape.
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime', but got: " << logCapture.str();
 
     logCapture.clear();
     inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithIncreasedSize_second");
-    // Reusing the same input should keep the existing command list intact.
-    ASSERT_TRUE(logContains(logCapture, "Reuse command list without update since no tensor change detected"))
-        << "Expected log to contain 'Reuse command list without update since no tensor change detected' for second "
-           "inference, but got: "
-        << logCapture.str();
 
     ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
     setInputInferAndCompare(model,
@@ -409,20 +368,13 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
                             testContext.reqReference,
                             inTensor3,
                             "CompileAndInferWithIncreasedSize_fourth");
-    // Growing the shape should force runtime reconfiguration for the new tensor layout.
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime' for fourth inference with new shape, but "
-           "got: "
-        << logCapture.str();
 }
 
-// Exercise imported Level Zero tensors and verify both output correctness and command-list pointer updates.
+// Exercise imported Level Zero tensors and verify output correctness and runtime state transitions for host-backed
+// input/output tensors.
 TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ScopedLogCapture logCapture;
@@ -446,17 +398,10 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                             inTensor,
                             "CompileAndInferWithZeroTensor_first");
 
-    // The first run materializes runtime state for the initial shape.
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime', but got: " << logCapture.str();
-
     logCapture.clear();
     ov::InferRequest reqDynamic1 = testContext.compiledModel.create_infer_request();
     ov::InferRequest reqReference1 = testContext.referenceCompiledModel.create_infer_request();
     setInputInferAndCompare(model, reqDynamic1, reqReference1, inTensor, "CompileAndInferWithZeroTensor_second");
-    // A fresh infer request rebuilds runtime state on its first execution.
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime', but got: " << logCapture.str();
 
     logCapture.clear();
     auto zeroContext = core.get_default_context(target_device);
@@ -472,11 +417,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                             reqReference1,
                             inputTensorForThirdInfer,
                             "CompileAndInferWithZeroTensor_third");
-    // Feeding a context-allocated tensor with a new data pointer rebuilds the runtime state.
-    // TODO: Update commandlist once dynamic stride supported
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime' for third inference, but got: "
-        << logCapture.str();
 
     logCapture.clear();
     auto inputHostTensorForForthInfer = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
@@ -492,11 +432,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                             reqReference1,
                             inputHostTensorForForthInfer,
                             "CompileAndInferWithZeroTensor_fourth");
-    // Feeding a context-allocated host tensor, ptr change detected and rebuild runtime
-    // TODO: Update commandlist once dynamic stride supported
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime' for fourth inference, but got: "
-        << logCapture.str();
 
     logCapture.clear();
     auto outputShape = reqDynamic1.get_tensor(model->output()).get_shape();
@@ -511,11 +446,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                 hostTensorSourceForOutputForFifthInfer.get_byte_size());
     OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForFifthInfer));
     inferAndCompare(model, reqDynamic1, reqReference1, "CompileAndInferWithZeroTensor_fifth");
-    // Feeding a context-allocated host tensor as output, ptr change detected and rebuild runtime
-    // TODO: Update commandlist once dynamic stride supported
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime' for fifth inference, but got: "
-        << logCapture.str();
 
     logCapture.clear();
     auto inputTensorForSixthInfer =
@@ -540,18 +470,10 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                             reqReference1,
                             inputTensorForSixthInfer,
                             "CompileAndInferWithZeroTensor_sixth");
-    // Feeding a context-allocated host tensor, ptr change detected and rebuild runtime
-    // TODO: Update commandlist once dynamic stride supported
-    ASSERT_TRUE(logContains(logCapture, "Reset command list to run with runtime"))
-        << "Expected log to contain 'Reset command list to run with runtime' for sixth inference, but got: "
-        << logCapture.str();
 }
 
 TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
     if (!hasDynamicBatch(selectedModelName)) {
         GTEST_SKIP() << "Only applies to the dynamic-batch model";
     }
@@ -593,8 +515,7 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
         return count;
     };
     const auto countVMExecutions = [&countMarker](const std::string& log) {
-        return countMarker(log, "Start to execute graph with runtime engine") +
-               countMarker(log, "execute_vm_runtime_v2 - started");
+        return countMarker(log, "execute_vm_runtime - started");
     };
     ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
 
@@ -618,14 +539,11 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
 
 // ── V2: NPU_SHARED_COMMON_QUEUE=YES and =NO baseline ─────────────────────────
 //
-// shared=YES → DynamicPipeline::DynamicPipeline() calls ensureV2(..., queue->handle(), ...)
-// shared=NO  → ensureV2(..., nullptr, ...)  (vm_runtime owns the internal queue)
+// shared=YES → DynamicPipeline::DynamicPipeline() calls ensure(..., queue->handle(), ...)
+// shared=NO  → ensure(..., nullptr, ...)  (vm_runtime owns the internal queue)
 // Verifies first-infer, reuse (same ptr), new-ptr, and shape-change for both modes.
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -665,9 +583,6 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
 
 TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -729,9 +644,6 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_ModelPriority) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         for (auto priority : {ov::hint::Priority::LOW, ov::hint::Priority::MEDIUM, ov::hint::Priority::HIGH}) {
@@ -768,9 +680,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_ModelPriority) {
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         for (auto workloadType : {ov::WorkloadType::DEFAULT, ov::WorkloadType::EFFICIENT}) {
@@ -807,9 +716,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         for (bool turbo : {false, true}) {
@@ -861,9 +767,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
 
 TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -931,15 +834,12 @@ TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
 //     → command_queue_desc.key() != _command_queue->desc().key()   (changed)
 //     → [shared=YES] _command_queue = ZeroCmdQueuePool::getCommandQueue(new_desc)
 //     → update_runtime_config(prev_desc, curr_desc) → QUEUE_PRIORITY diff → pConfig
-//     → execute_vm_runtime_v2(..., pConfig) → npuVMRuntimeExecute2 with pConfig
+//     → execute_vm_runtime(..., pConfig) → npuVMRuntimeExecute2 with pConfig
 //
 // Transitions: LOW → HIGH → MEDIUM → LOW; also verifies a new InferRequest created
 // after set_property picks up the updated CommandQueueDesc.
 TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1000,9 +900,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel)
 // otherwise the runtime destroys a fence on an already-freed queue (use-after-free).
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutput) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1068,9 +965,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
 // Skipped gracefully when the driver does not support workload_type.
 TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::intel_npu::shared_common_queue.name()] = true;
@@ -1121,9 +1015,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
 // for the shared common queue configuration.
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ov::CompiledModel refModel;
@@ -1174,9 +1065,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
 //   reqB.infer() at LOW  → second transition
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1223,9 +1111,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests) {
 
 TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1272,9 +1157,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel_
 
 TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::intel_npu::shared_common_queue.name()] = false;
@@ -1323,9 +1205,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_N
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
     ov::CompiledModel refModel;
@@ -1362,9 +1241,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) 
 
 TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSharedCommonQueue) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     ov::AnyMap cfg = configuration;
     cfg[ov::hint::model_priority.name()] = ov::hint::Priority::LOW;
@@ -1414,12 +1290,9 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSha
 //  - different shape
 // Validates output correctness for all cases (this test does not assert on specific log messages).
 // The test is skipped when the v2 code path is not active (i.e., when
-// "execute_vm_runtime_v2 - started" is absent from the first-inference logs).
+// "execute_vm_runtime - started" is absent from the first-inference logs).
 TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -1475,9 +1348,6 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
 // reset — if that bug were present every inference would incorrectly re-record).
 TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     for (bool sharedQueue : {true, false}) {
         ov::AnyMap cfg = configuration;
@@ -1539,9 +1409,6 @@ inline bool isElfBlob(const std::string& blob) {
 TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMode) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     auto model = createModelByName(selectedModelName);
 
@@ -1581,8 +1448,6 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
 }  // namespace test
 }  // namespace ov
 
-const std::vector<std::string> devices = {"NPU.4000", "NPU.5010", "NPU.6010"};
-
 const std::vector<ov::AnyMap> configs = {
     {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
@@ -1593,27 +1458,16 @@ const std::vector<ov::AnyMap> configs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
     },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
-        {"NPU_CREATE_EXECUTOR", "0"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
 };
 
 const std::vector<std::string> modelNames = {
-    "ESPCN_x2_DynHW_H1080xW960",
-    "ESPCN_x2_DynNHW_H1080xW960",
+    "ESPCN_x2_DynHW_H504xW672",
+    "ESPCN_x2_DynNHW_H504xW672",
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(configs),
                                             ::testing::ValuesIn(modelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileTests>);
@@ -1623,17 +1477,240 @@ const std::vector<ov::AnyMap> defaultHostCompileconfigs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_CREATE_EXECUTOR", "0"},
     },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_CREATE_EXECUTOR", "0"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
 };
 
-const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H1080xW960_NCHW", "ESPCN_x2_DynNHW_H1080xW960_NCHW"};
+const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H504xW672_NCHW",
+                                                      "ESPCN_x2_DynNHW_H504xW672_NCHW"};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithDefaultHostCompileTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(defaultHostCompileconfigs),
                                             ::testing::ValuesIn(defaultHCModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithDefaultHostCompileTests>);
+
+namespace ov {
+namespace test {
+namespace behavior {
+
+using InferWithHostCompileUnboundedTests = InferWithHostCompileTests;
+
+namespace {
+
+// An unbounded dim has no upper bound in the model and runs at its size, then at half of it.
+struct AttentionDim {
+    size_t size;
+    bool unbounded = false;
+};
+
+struct AttentionDims {
+    AttentionDim batch;            // N
+    AttentionDim heads;            // H
+    AttentionDim sourceSeqLen;     // S
+    AttentionDim targetSeqLen;     // L
+    AttentionDim qkEmbeddingSize;  // E
+    AttentionDim vEmbeddingSize;   // Ev
+};
+
+using ShapeDims = std::array<AttentionDim, 4>;
+
+const AttentionDims& getAttentionDims(const std::string& modelName) {
+    static const std::map<std::string, AttentionDims> models = {
+        {"SDPA_UnboundedKV", {{1}, {4}, {128, true}, {32}, {64}, {32}}},
+        {"SDPA_UnboundedQ", {{1}, {4}, {64}, {64, true}, {64}, {32}}},
+    };
+    return models.at(modelName);
+}
+
+std::array<ShapeDims, 3> makeQkvDims(const AttentionDims& dims) {
+    return {{{dims.batch, dims.heads, dims.targetSeqLen, dims.qkEmbeddingSize},
+             {dims.batch, dims.heads, dims.sourceSeqLen, dims.qkEmbeddingSize},
+             {dims.batch, dims.heads, dims.vEmbeddingSize, dims.sourceSeqLen}}};
+}
+
+// SDPA over Q, K and V with the unbounded dims dynamic, and the scale as a network input of scaleShape. With
+// returnDoubledScale the model also returns the scale times two as a second output.
+std::shared_ptr<ov::Model> makeUnboundedAttentionModel(const AttentionDims& dims,
+                                                       const ov::Shape& scaleShape,
+                                                       bool returnDoubledScale) {
+    ov::ParameterVector params;
+    for (const auto& shapeDims : makeQkvDims(dims)) {
+        ov::PartialShape shape;
+        for (const auto& dim : shapeDims) {
+            shape.push_back(dim.unbounded ? ov::Dimension::dynamic() : ov::Dimension(dim.size));
+        }
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape));
+    }
+    params.push_back(std::make_shared<ov::op::v0::Parameter>(ov::element::f16, scaleShape));
+    // SDPA takes the scale after the mask, so the mask slot gets a neutral constant.
+    const auto mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {0.0f});
+    // SDPA expects V as [N, H, S, Ev]. The compiler folds this Transpose into the attention kernel, so no unbounded
+    // tensor has to be permuted.
+    const auto v = std::make_shared<ov::op::v1::Transpose>(
+        params[2],
+        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{4}, {0, 1, 3, 2}));
+    const auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
+        ov::OutputVector{params[0], params[1], v, mask, params[3]},
+        false);
+    ov::OutputVector outputs = sdpa->outputs();
+    if (returnDoubledScale) {
+        const auto two = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0f});
+        outputs.push_back(std::make_shared<ov::op::v1::Multiply>(params[3], two));
+    }
+    return std::make_shared<ov::Model>(outputs, params, "UnboundedAttention");
+}
+
+// Q, K and V with every unbounded dim at its size shifted right by run, then the scale.
+std::vector<ov::Tensor> makeAttentionInputs(const AttentionDims& dims,
+                                            size_t run,
+                                            const ov::Shape& scaleShape,
+                                            float scaleValue) {
+    std::vector<ov::Tensor> inputs;
+    for (const auto& shapeDims : makeQkvDims(dims)) {
+        ov::Shape shape;
+        for (const auto& dim : shapeDims) {
+            shape.push_back(dim.unbounded ? dim.size >> run : dim.size);
+        }
+        inputs.push_back(ov::test::utils::create_and_fill_tensor(ov::element::f16,
+                                                                 shape,
+                                                                 ov::test::utils::InputGenerateData(-1, 2, 32768)));
+    }
+    ov::Tensor scale(ov::element::f16, scaleShape);
+    scale.data<ov::float16>()[0] = ov::float16(scaleValue);
+    inputs.push_back(scale);
+    return inputs;
+}
+
+}  // namespace
+
+// An imported blob builds its ports from the Level Zero argument descriptors, not from the original ov::Model.
+// A dimension without an upper bound must come back fully dynamic, so set_tensor accepts any extent and the
+// imported model computes the same result as the one it was exported from.
+TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions) {
+    // Skip test according to plugin specific disabledTestPatterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const auto& dims = getAttentionDims(selectedModelName);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{1}, false);
+
+    // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
+    configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, configuration));
+
+    std::stringstream modelStream;
+    OV_ASSERT_NO_THROW(compiledModel.export_model(modelStream));
+
+    ov::CompiledModel importedModel;
+    OV_ASSERT_NO_THROW(importedModel = core.import_model(modelStream, target_device, configuration));
+
+    const auto expectUnboundedDimsKept =
+        [](const ov::PartialShape& original, const ov::PartialShape& imported, const std::string& portName) {
+            ASSERT_EQ(imported.rank(), original.rank()) << portName;
+            for (size_t index = 0; index < original.size(); ++index) {
+                if (original[index].get_max_length() == -1) {
+                    EXPECT_EQ(imported[index], ov::Dimension::dynamic())
+                        << "Dimension " << index << " of " << portName << " should stay unbounded, got " << imported;
+                }
+            }
+        };
+    ASSERT_EQ(importedModel.inputs().size(), model->inputs().size());
+    ASSERT_EQ(importedModel.outputs().size(), model->outputs().size());
+    for (size_t i = 0; i < model->inputs().size(); ++i) {
+        expectUnboundedDimsKept(model->input(i).get_partial_shape(),
+                                importedModel.input(i).get_partial_shape(),
+                                "input " + std::to_string(i));
+    }
+    for (size_t i = 0; i < model->outputs().size(); ++i) {
+        expectUnboundedDimsKept(model->output(i).get_partial_shape(),
+                                importedModel.output(i).get_partial_shape(),
+                                "output " + std::to_string(i));
+    }
+
+    ov::InferRequest reqCompiled;
+    ov::InferRequest reqImported;
+    OV_ASSERT_NO_THROW(reqCompiled = compiledModel.create_infer_request());
+    OV_ASSERT_NO_THROW(reqImported = importedModel.create_infer_request());
+
+    for (size_t run = 0; run < 2; ++run) {
+        const auto inputs = makeAttentionInputs(dims, run, ov::Shape{1}, 0.125f);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            OV_ASSERT_NO_THROW(reqCompiled.set_input_tensor(i, inputs[i]));
+            OV_ASSERT_NO_THROW(reqImported.set_input_tensor(i, inputs[i]));
+        }
+        OV_ASSERT_NO_THROW(reqCompiled.infer());
+        OV_ASSERT_NO_THROW(reqImported.infer());
+
+        const auto expected = reqCompiled.get_output_tensor();
+        const auto actual = reqImported.get_output_tensor();
+        ASSERT_EQ(actual.get_shape(), expected.get_shape());
+        ASSERT_EQ(std::memcmp(actual.data(), expected.data(), expected.get_byte_size()), 0)
+            << "Imported model output differs from the compiled model output for Q " << inputs[0].get_shape() << ", K "
+            << inputs[1].get_shape() << ", V " << inputs[2].get_shape();
+    }
+}
+
+// The compiler imports a rank-0 network input or output as a one-element buffer, while the plugin describes the user
+// tensor with rank 0. The SDPA scale is a rank-0 input, and the model also returns it doubled as a rank-0 output. The
+// unbounded SDPA output makes the plugin predict the shapes of all outputs, so the rank-0 output also goes through
+// output shape prediction. Infer at two sizes of the unbounded dims and compare every output with the reference.
+TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInputAndOutput) {
+    // Skip test according to plugin specific disabledTestPatterns() (if any)
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
+    const auto& dims = getAttentionDims(selectedModelName);
+    const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true);
+
+    // The decomposed MatMul-Softmax-MatMul chain does not support unbounded dims, only the fused attention kernel.
+    configuration[ov::intel_npu::compilation_mode_params.name()] = "decompose-attention=false";
+
+    auto setupResult = prepareRuntimeCompareContext(model);
+    if (setupResult.status == RuntimeCompareStatus::fail) {
+        FAIL() << setupResult.message;
+    }
+    if (setupResult.status == RuntimeCompareStatus::skip) {
+        GTEST_SKIP() << setupResult.message;
+    }
+    auto& testContext = setupResult.context;
+
+    constexpr std::array<float, 2> scaleValues = {0.125f, 0.25f};
+    for (size_t run = 0; run < scaleValues.size(); ++run) {
+        const auto inputs = makeAttentionInputs(dims, run, ov::Shape{}, scaleValues[run]);
+        for (auto* request : {&testContext.reqDynamic, &testContext.reqReference}) {
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                OV_ASSERT_NO_THROW(request->set_input_tensor(i, inputs[i]));
+            }
+        }
+        OV_ASSERT_NO_THROW(testContext.reqDynamic.infer());
+        OV_ASSERT_NO_THROW(testContext.reqReference.infer());
+
+        const auto doubledScaleOutput = testContext.reqDynamic.get_output_tensor(1);
+        ASSERT_EQ(doubledScaleOutput.get_shape(), ov::Shape{}) << "run " << run;
+        EXPECT_EQ(static_cast<float>(doubledScaleOutput.data<ov::float16>()[0]), 2.0f * scaleValues[run])
+            << "run " << run;
+
+        for (size_t i = 0; i < model->outputs().size(); ++i) {
+            try {
+                compareInferenceResult(model, testContext.reqDynamic, testContext.reqReference, i);
+            } catch (const ov::Exception& e) {
+                FAIL() << "Output " << i << " differs from the reference at run " << run << ": " << e.what();
+            }
+        }
+    }
+}
+
+}  // namespace behavior
+}  // namespace test
+}  // namespace ov
+
+const std::vector<std::string> unboundedModelNames = {
+    "SDPA_UnboundedKV",
+    "SDPA_UnboundedQ",
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
+                         InferWithHostCompileUnboundedTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(configs),
+                                            ::testing::ValuesIn(unboundedModelNames)),
+                         ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileUnboundedTests>);

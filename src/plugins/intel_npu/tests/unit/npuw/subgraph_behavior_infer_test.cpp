@@ -14,11 +14,13 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <ranges>
 #include <set>
 #include <vector>
 
 // Parse OpenVINO's exported classes before the private-access test shim;
 // changing Constant's access specifiers changes imported symbol names on MSVC.
+#include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/openvino.hpp"
 
@@ -26,6 +28,7 @@
 #include "compiled_model.hpp"
 #undef private
 #include "attn/attn_subgraph.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "embedding/redirect_new_kv_to_output.hpp"
 #include "just_sync_infer_request.hpp"
 #include "llm_test_helpers.hpp"
@@ -353,16 +356,29 @@ void FakeSubInferRequest::check_port(const ov::Output<const ov::Node>& port) con
                     port);
 }
 
+// Some ports (e.g. the Dynamic-attention sub-model's past-KV input) are intentionally dynamic;
+// substitute a placeholder for preallocation, since set_tensor() rebinds the real shape later.
+ov::Shape resolve_placeholder_shape(const ov::Output<const ov::Node>& port) {
+    const auto& pshape = port.get_partial_shape();
+    ov::Shape shape(pshape.rank().get_length());
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        shape[i] =
+            pshape[i].is_static() ? pshape[i].get_length() : static_cast<std::size_t>(pshape[i].get_min_length());
+    }
+    return shape;
+}
+
 FakeSubInferRequest::FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledModel> compiled_model)
     : ov::ISyncInferRequest(std::move(compiled_model)) {
     for (const auto& input : get_compiled_model()->inputs()) {
-        ov::ISyncInferRequest::set_tensor(input,
-                                          ov::get_tensor_impl(ov::Tensor(input.get_element_type(), input.get_shape())));
+        ov::ISyncInferRequest::set_tensor(
+            input,
+            ov::get_tensor_impl(ov::Tensor(input.get_element_type(), resolve_placeholder_shape(input))));
     }
     for (const auto& output : get_compiled_model()->outputs()) {
         ov::ISyncInferRequest::set_tensor(
             output,
-            ov::get_tensor_impl(ov::Tensor(output.get_element_type(), output.get_shape())));
+            ov::get_tensor_impl(ov::Tensor(output.get_element_type(), resolve_placeholder_shape(output))));
     }
     // Sparse request pools run a warmup before bindings are populated.
     for (const auto& input : get_compiled_model()->inputs()) {
@@ -853,6 +869,101 @@ TEST_F(SubgraphBehaviorInferTest, DynAttnBehaviorNotAttachedWithoutAttnIsolation
         << "DynAttnBehavior must NOT be attached when NPUW_ONLINE_ISOLATE=ATTN is not set";
 }
 
+TEST_F(SubgraphBehaviorInferTest, DynAttnPrologueRejectsOutOfRangeMaskIdx) {
+    auto model = ov::test::npuw::build_dynamic_attention_llm_model();
+
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+    bool corrupted = false;
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (auto* dynamic = ov::npuw::attn::get_compiled_dynamic(desc.pipeline.context)) {
+            dynamic->mask_idx = std::numeric_limits<std::size_t>::max();
+            corrupted = true;
+        }
+    }
+    ASSERT_TRUE(corrupted) << "No compiled submodel carried a Dynamic attention state to corrupt";
+
+    auto request = compiled->create_infer_request();
+    ASSERT_NE(request, nullptr);
+    for (const auto& input : compiled->inputs()) {
+        ov::Tensor tensor(input.get_element_type(), input.get_shape());
+        std::memset(tensor.data(), 0, tensor.get_byte_size());
+        request->set_tensor(input, ov::get_tensor_impl(tensor));
+    }
+    OV_EXPECT_THROW_HAS_SUBSTRING(request->infer(), ov::Exception, "mask_idx");
+}
+
+TEST_F(SubgraphBehaviorInferTest, DynAttnPrologueRejectsMaskIdxInClosureGap) {
+    auto model = ov::test::npuw::build_dynamic_attention_llm_model();
+
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+    // The constructor finalizes the weights bank on a background thread that walks the compiled
+    // submodels and their closures. The test below rewrites both (closure vectors, compiled_model),
+    // so wait for that thread first - otherwise a closure reallocation races with it and may crash.
+    if (compiled->m_eval_future.valid()) {
+        compiled->m_eval_future.wait();
+    }
+
+    ov::npuw::compiled::Attention* dynamic = nullptr;
+    std::size_t body_idx = 0;
+    for (std::size_t idx = 0; idx < compiled->m_compiled_submodels.size(); ++idx) {
+        auto& desc = compiled->m_compiled_submodels[idx];
+        if (desc.compiled_model) {
+            if (auto* found = ov::npuw::attn::get_compiled_dynamic(desc.pipeline.context)) {
+                dynamic = found;
+                body_idx = idx;
+                break;
+            }
+        }
+    }
+    ASSERT_NE(dynamic, nullptr) << "No compiled submodel carried a Dynamic attention state";
+
+    auto& body = compiled->m_compiled_submodels[body_idx];
+    const auto param_base = body.param_base;
+    auto extended_model = body.compiled_model->get_runtime_model()->clone();
+    ov::test::npuw::ModelBuilder mb;
+    auto extra_param = mb.parameter(ov::element::f32, ov::PartialShape{1}, "__closure_gap_probe__");
+    extended_model->add_parameters({extra_param});
+    body.compiled_model = ov::SoPtr<ov::ICompiledModel>{std::make_shared<FakeSubCompiledModel>(extended_model, plugin)};
+
+    ov::Tensor fake_closure_tensor(ov::element::f32, ov::Shape{1});
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (ov::npuw::attn::get_compiled_dynamic(desc.pipeline.context) == dynamic) {
+            auto& closure = desc.closure.unsafe_get();
+            closure.closure.push_back(fake_closure_tensor);
+            closure.closure_uid.push_back(-1);
+            closure.is_remote.push_back(false);
+            // closure and lazy_closure must stay the same size (see CompiledModelDesc). Forgetting
+            // this is a latent race: finalize_weights_bank() validates that invariant on a background
+            // thread (std::async in finalize_weights_bank()), so whether a mismatch here is caught
+            // depends on scheduling - it was missed on this machine but surfaced on CI as an unrelated
+            // "Malformed ORC blob" failure instead of the mask_idx assertion this test targets.
+            desc.lazy_closure.emplace_back();
+        }
+    }
+
+    // Valid mask_idx must stay within [0, param_base); param_base itself is out of range and
+    // should trigger the assertion.
+    dynamic->mask_idx = param_base;
+
+    auto request = compiled->create_infer_request();
+    ASSERT_NE(request, nullptr);
+    for (const auto& input : compiled->inputs()) {
+        ov::Tensor tensor(input.get_element_type(), input.get_shape());
+        std::memset(tensor.data(), 0, tensor.get_byte_size());
+        request->set_tensor(input, ov::get_tensor_impl(tensor));
+    }
+    OV_EXPECT_THROW_HAS_SUBSTRING(request->infer(), ov::Exception, "mask_idx");
+}
+
 // Regression test for "Cannot find tensor for port" on the first inference of an LLM imported
 // from CACHE_DIR with chunked prefill (PYRAMID prefill attention). The pyramid variants are
 // separate compiled models with their own infer requests; every port bound on a variant request
@@ -994,6 +1105,200 @@ TEST_F(SubgraphBehaviorInferTest, PyramidSelectionFollowsHistorySizeStateSetThro
     run();
     EXPECT_TRUE(executed(smallest));
     EXPECT_FALSE(executed(largest));
+}
+
+TEST_F(SubgraphBehaviorInferTest, HostGatherRejectsSrcIdxUnderflowingParamBase) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto model = build_static_llm_model();
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+    bool mutated = false;
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (desc.compiled_model && desc.compiled_model->inputs().size() >= 2) {
+            desc.host_gather.dst_idx = 0;
+            desc.host_gather.idx_idx = 1;
+            desc.host_gather.src_idx = 0;
+            desc.param_base = 4;
+            desc.closure.get().closure.resize(4);
+            desc.closure.get().closure_uid.resize(4, -1);
+            desc.closure.get().is_remote.resize(4, false);
+            mutated = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(mutated) << "No compiled submodel with >=2 inputs was available to inject host_gather into";
+
+    auto request = compiled->create_infer_request();
+    ASSERT_NE(request, nullptr);
+    OV_EXPECT_THROW_HAS_SUBSTRING(request->infer(), ov::Exception, "host_gather.src_idx >= param_base_idx");
+}
+
+TEST_F(SubgraphBehaviorInferTest, HostGatherRejectsSrcIdxBeyondClosure) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto model = build_static_llm_model();
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+    bool mutated = false;
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (desc.compiled_model && desc.compiled_model->inputs().size() >= 2) {
+            constexpr std::size_t closure_size = 4;
+            desc.host_gather.dst_idx = 0;
+            desc.host_gather.idx_idx = 1;
+            desc.host_gather.src_idx = static_cast<int64_t>(closure_size);
+            desc.param_base = 0;
+            desc.closure.get().closure.resize(closure_size);
+            desc.closure.get().closure_uid.resize(closure_size, -1);
+            desc.closure.get().is_remote.resize(closure_size, false);
+            mutated = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(mutated) << "No compiled submodel with >=2 inputs was available to inject host_gather into";
+
+    auto request = compiled->create_infer_request();
+    ASSERT_NE(request, nullptr);
+    OV_EXPECT_THROW_HAS_SUBSTRING(request->infer(), ov::Exception, "closure.size()");
+}
+
+TEST_F(SubgraphBehaviorInferTest, QuantUnpackGatherRejectsNonI64LookupTensor) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto model = build_static_llm_model();
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+    bool mutated = false;
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (!desc.compiled_model) {
+            continue;
+        }
+        const auto& inputs = desc.compiled_model->inputs();
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            if (inputs[i].get_element_type() != ov::element::i64) {
+                desc.quant_unpack_gather.dst_idx = 0;
+                desc.quant_unpack_gather.src_w_idx = 0;
+                desc.quant_unpack_gather.src_z_idx = -1;
+                desc.quant_unpack_gather.src_s_idx = -1;
+                desc.quant_unpack_gather.idx_idx = static_cast<int64_t>(i);
+                mutated = true;
+                break;
+            }
+        }
+        if (mutated) {
+            break;
+        }
+    }
+    ASSERT_TRUE(mutated) << "No compiled submodel with a non-i64 input was available to inject "
+                            "quant_unpack_gather.idx_idx into";
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(compiled->create_infer_request(), ov::Exception, "ids_shape[0] == 1");
+}
+
+bool append_malformed_lookup_input(std::shared_ptr<ov::npuw::CompiledModel>& compiled,
+                                   const std::shared_ptr<TestPlugin>& plugin,
+                                   const ov::element::Type& type,
+                                   const ov::Shape& shape) {
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (!desc.compiled_model) {
+            continue;
+        }
+        auto submodel_clone = desc.compiled_model->get_runtime_model()->clone();
+        auto malformed_lookup = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        auto malformed_result = std::make_shared<ov::op::v0::Result>(malformed_lookup);
+        submodel_clone->add_parameters({malformed_lookup});
+        submodel_clone->add_results({malformed_result});
+        const auto new_idx = submodel_clone->inputs().size() - 1;
+
+        desc.compiled_model =
+            ov::SoPtr<ov::ICompiledModel>{std::make_shared<FakeSubCompiledModel>(submodel_clone, plugin)};
+        desc.quant_unpack_gather.dst_idx = 0;
+        desc.quant_unpack_gather.src_w_idx = 0;
+        desc.quant_unpack_gather.src_z_idx = -1;
+        desc.quant_unpack_gather.src_s_idx = -1;
+        desc.quant_unpack_gather.idx_idx = static_cast<int64_t>(new_idx);
+        return true;
+    }
+    return false;
+}
+
+bool append_valid_lookup_and_weight_input(std::shared_ptr<ov::npuw::CompiledModel>& compiled,
+                                          const std::shared_ptr<TestPlugin>& plugin,
+                                          const ov::Shape& weight_shape) {
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (!desc.compiled_model) {
+            continue;
+        }
+        auto submodel_clone = desc.compiled_model->get_runtime_model()->clone();
+        auto lookup = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, kSeqLen});
+        auto weight = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, weight_shape);
+        submodel_clone->add_parameters({lookup, weight});
+        submodel_clone->add_results(
+            {std::make_shared<ov::op::v0::Result>(lookup), std::make_shared<ov::op::v0::Result>(weight)});
+        const auto new_idx = submodel_clone->inputs().size() - 2;
+
+        desc.compiled_model =
+            ov::SoPtr<ov::ICompiledModel>{std::make_shared<FakeSubCompiledModel>(submodel_clone, plugin)};
+        desc.quant_unpack_gather.dst_idx = 0;
+        desc.quant_unpack_gather.idx_idx = static_cast<int64_t>(new_idx);
+        desc.quant_unpack_gather.src_w_idx = static_cast<int64_t>(new_idx + 1);
+        desc.quant_unpack_gather.src_z_idx = -1;
+        desc.quant_unpack_gather.src_s_idx = -1;
+        return true;
+    }
+    return false;
+}
+
+TEST_F(SubgraphBehaviorInferTest, QuantUnpackGatherRejectsInvalidSourceRankWithValidLookup) {
+    for (const auto& weight_shape : {ov::Shape{8}, ov::Shape{1, 2, 3, 4}}) {
+        auto plugin = std::make_shared<TestPlugin>();
+        auto core = make_core(plugin);
+        plugin->set_core(core);
+
+        auto model = build_static_llm_model();
+        auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+        ASSERT_TRUE(append_valid_lookup_and_weight_input(compiled, plugin, weight_shape))
+            << "No compiled submodel was available to append lookup and weight inputs to";
+
+        OV_EXPECT_THROW_HAS_SUBSTRING(compiled->create_infer_request(),
+                                      ov::Exception,
+                                      "shape.size() == 2 || shape.size() == 3");
+    }
+}
+
+TEST_F(SubgraphBehaviorInferTest, QuantUnpackGatherRejectsRankBelowTwoLookupTensor) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto model = build_static_llm_model();
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+    ASSERT_TRUE(append_malformed_lookup_input(compiled, plugin, ov::element::i64, ov::Shape{kSeqLen}))
+        << "No compiled submodel was available to append a malformed lookup input to";
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(compiled->create_infer_request(), ov::Exception, "ids_shape.size() == 2");
+}
+
+TEST_F(SubgraphBehaviorInferTest, QuantUnpackGatherRejectsBatchOtherThanOneLookupTensor) {
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin);
+    plugin->set_core(core);
+
+    auto model = build_static_llm_model();
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, base_props());
+
+    ASSERT_TRUE(append_malformed_lookup_input(compiled, plugin, ov::element::i64, ov::Shape{2, kSeqLen}))
+        << "No compiled submodel was available to append a malformed lookup input to";
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(compiled->create_infer_request(), ov::Exception, "ids_shape[0] == 1");
 }
 
 }  // namespace

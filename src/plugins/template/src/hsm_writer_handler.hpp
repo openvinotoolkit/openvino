@@ -22,8 +22,8 @@ namespace ov::template_plugin {
 
 class HsmWriterHandler final : public runtime::hsm::ISectionWriterHandler {
 public:
-    /// Keeps @p model and streams its serialized form into the blob at IWriter::finalize(), so the structure and the
-    /// weights are never copied into temporary buffers.
+    /// Keeps @p model and streams its serialized form into the blob at IWriter::finalize(), so the weights are never
+    /// copied into temporary buffers; only the structure is.
     /// @p cache_options are the compile options that form the Core cache ID; they are persisted and hashed with the
     /// model.
     HsmWriterHandler(const std::shared_ptr<ov::Model>& model,
