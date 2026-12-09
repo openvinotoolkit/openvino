@@ -314,12 +314,8 @@ StatelessKVFusionMatcher::StatelessKVFusionMatcher() {
             }
             return {};
         };
-        // In the pure scatter-update case, the KV (and the mask) may only be trimmed to the present length when that length is
-        // known to be the total valid length (seqlens_k / total_seqlen). For an arbitrary write offset (e.g. ONNX TensorScatter)
-        // the rows after offset + update_len are still valid cache content, so the full output and mask must be kept.
-        const bool can_trim_kv = is_slice_concat || is_update_split || is_seq_len_present_len;
         // mask trimming for pure-scatter_update case
-        if (!is_slice_concat && !is_update_split && can_trim_kv && sdpa_node && sdpa_node->inputs().size() - sdpa_node->get_compression_inputs_num() >= 4 &&
+        if (!is_slice_concat && !is_update_split && sdpa_node && sdpa_node->inputs().size() - sdpa_node->get_compression_inputs_num() >= 4 &&
             m_trimmed_masks.count(sdpa_node->input_value(3)) == 0) {
             const auto full_mask = sdpa_node->input_value(3);
             if (full_mask.get_partial_shape().rank().is_dynamic()) {
@@ -329,10 +325,24 @@ StatelessKVFusionMatcher::StatelessKVFusionMatcher() {
             auto trimmed_mask = get_trimmed_mask(full_mask, cur_seqlen);
             if (!trimmed_mask) {
                 const auto present_len_type = seqlen_output.get_element_type();
-                OPENVINO_ASSERT(cache->present_kv_len.get_node() && is_seq_len_present_len);
                 ov::Output<ov::Node> present_len = cache->present_kv_len;
-                if (present_len.get_partial_shape().rank().get_length() > 1) {
-                    present_len = std::make_shared<v1::Reshape>(present_len, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
+                if (present_len.get_node()) {
+                    if (present_len.get_partial_shape().rank().get_length() > 1) {
+                        present_len = std::make_shared<v1::Reshape>(present_len, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}), false);
+                    }
+                } else {
+                    OPENVINO_ASSERT(!is_seq_len_present_len);
+                    std::shared_ptr<ov::Node> cur_seqlen_node;
+                    if (cur_seqlen.is_static()) {
+                        cur_seqlen_node = v0::Constant::create(present_len_type, ov::Shape{1}, {cur_seqlen.get_length()});
+                    } else {
+                        const auto zero_without_shape = v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+                        auto new_token_shape = std::make_shared<v3::ShapeOf>(new_token_output, present_len_type);
+                        cur_seqlen_node = std::make_shared<v8::Gather>(new_token_shape,
+                                                                       v0::Constant::create(ov::element::i64, ov::Shape{1}, {target_axis}),
+                                                                       zero_without_shape);
+                    }
+                    present_len = std::make_shared<v1::Add>(seqlen_output.get_node_shared_ptr(), cur_seqlen_node);
                 }
                 const auto split_lengths =
                     std::make_shared<v0::Concat>(ov::OutputVector{present_len, v0::Constant::create(present_len_type, ov::Shape{1}, {-1})}, 0);
@@ -374,10 +384,7 @@ StatelessKVFusionMatcher::StatelessKVFusionMatcher() {
         ov::copy_runtime_info(node_infos, stateless_kv);
         stateless_kv->output(0).set_names(result_node->output(0).get_names());
 
-        // In the pure scatter-update case, only SDPA is known to handle the trimmed (present-length) KV together with a trimmed mask.
-        // Other consumers (e.g. a static Reshape/Broadcast for GQA) rely on the original full shape, so keep the full output for them.
-        const bool use_full_output = !is_slice_concat && !is_update_split && (!sdpa_node || !can_trim_kv);
-        kv_sdpa_input->replace_source_output(stateless_kv->output(use_full_output ? 0 : 1));
+        kv_sdpa_input->replace_source_output(stateless_kv->output(1));
         result_node->input(0).replace_source_output(stateless_kv->output(0));
         for (auto& input : other_inputs) {
             // for full static case, need to keep other inputs to use original full shape
