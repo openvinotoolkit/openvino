@@ -25,6 +25,11 @@
 #include "openvino/pass/manager.hpp"
 #include "transformations/op_conversions/convert_convertlike.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
+#include "ov_ops/moe_compressed.hpp"
+#include "transformations/common_optimizations/convert_tiled_moe_block_to_gather_matmuls.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
+#include "transformations/low_precision/mark_dequantization_subgraph.hpp"
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 
 namespace ov::mp::tp::tests {
 namespace {
@@ -1383,5 +1388,206 @@ TEST(TPRankPassesGatedAttentionTest, MatchesReferenceNumericallyOnCpu) {
     }
 }
 
+
+// Verifies per-rank 3D/4D constant shapes and single Combined MoE AllReduce placement across N = 2, 4, 8.
+TEST(TPRankPassesMoETest, Shards3DAnd4DConstantsAndPlacesCombinedAllReduce) {
+    MoEConfig config;
+    config.hidden = 256;
+    config.num_heads = 16;
+    config.num_kv_heads = 2;
+    config.head_dim = 16;
+    config.num_experts = 8;
+    config.top_k = 2;
+    config.moe_intermediate = 1024;
+    config.group_size = 128;
+    config.weights_precision = ov::element::u4;
+    config.shared_expert = true;
+    config.shared_expert_gated = true;
+
+    for (const uint32_t world_size : {2u, 4u, 8u}) {
+        SCOPED_TRACE("world" + std::to_string(world_size));
+        auto model = make_tiled_3gemm_moe_block(config);
+        const auto shards = rank_models(model, world_size);
+        const size_t local_inter = config.moe_intermediate / world_size;
+        const size_t local_groups = local_inter / static_cast<size_t>(config.group_size);
+        const size_t h_groups = config.hidden / static_cast<size_t>(config.group_size);
+
+        for (uint32_t rank = 0; rank < world_size; ++rank) {
+            const auto& shard = shards[rank];
+            EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPAllReduce::get_type_info_static()), 2u);
+
+            std::map<std::string, std::shared_ptr<ov::Node>> by_name;
+            for (const auto& op : shard->get_ordered_ops())
+                by_name[op->get_friendly_name()] = op;
+
+            ASSERT_TRUE(by_name.count("moe_gate"));
+            ASSERT_TRUE(by_name.count("moe_up"));
+            ASSERT_TRUE(by_name.count("moe_down"));
+            ASSERT_TRUE(by_name.count("moe_router"));
+            ASSERT_TRUE(by_name.count("shared_gate"));
+            ASSERT_TRUE(by_name.count("shared_up"));
+            ASSERT_TRUE(by_name.count("shared_down"));
+            ASSERT_TRUE(by_name.count("shared_expert_gate"));
+            ASSERT_TRUE(by_name.count("moe_combine_add"));
+
+            // Routed 3D MatMul weight input shapes: [E, inter/N, H] and [E, H, inter/N].
+            EXPECT_EQ(by_name.at("moe_gate")->get_input_shape(1), (ov::Shape{8, local_inter, 256}));
+            EXPECT_EQ(by_name.at("moe_up")->get_input_shape(1), (ov::Shape{8, local_inter, 256}));
+            EXPECT_EQ(by_name.at("moe_down")->get_input_shape(1), (ov::Shape{8, 256, local_inter}));
+
+            // Shared 2D MatMul weight input shapes: [inter/N, H] and [H, inter/N].
+            EXPECT_EQ(by_name.at("shared_gate")->get_input_shape(1), (ov::Shape{local_inter, 256}));
+            EXPECT_EQ(by_name.at("shared_up")->get_input_shape(1), (ov::Shape{local_inter, 256}));
+            EXPECT_EQ(by_name.at("shared_down")->get_input_shape(1), (ov::Shape{256, local_inter}));
+
+            // Replicated router & shared_expert_gate remain untouched.
+            EXPECT_EQ(by_name.at("moe_router")->get_input_shape(1), (ov::Shape{8, 256}));
+            EXPECT_EQ(by_name.at("shared_expert_gate")->get_input_shape(1), (ov::Shape{1, 256}));
+
+            // Underlying 4D u4 constants inside routed down_mm are sliced along group axis: [E, H, local_groups, gs].
+            bool found_routed_down_u4 = false;
+            bool found_routed_gate_u4 = false;
+            for (const auto& op : shard->get_ordered_ops()) {
+                auto c = ov::as_type_ptr<ov::op::v0::Constant>(op);
+                if (!c || c->get_element_type() != ov::element::u4)
+                    continue;
+                if (c->get_shape() == (ov::Shape{8, 256, local_groups, 128}))
+                    found_routed_down_u4 = true;
+                if (c->get_shape() == (ov::Shape{8, local_inter, h_groups, 128}))
+                    found_routed_gate_u4 = true;
+            }
+            EXPECT_TRUE(found_routed_down_u4);
+            EXPECT_TRUE(found_routed_gate_u4);
+
+            // Combined MoE AllReduce sits directly on the output of moe_combine_add.
+            const auto add_targets = by_name.at("moe_combine_add")->output(0).get_target_inputs();
+            ASSERT_EQ(add_targets.size(), 1u);
+            EXPECT_TRUE(ov::is_type<ov::op::internal::TPAllReduce>(add_targets.begin()->get_node()));
+        }
+    }
+}
+
+// CPU-evaluated numerical equivalence (via ov::Model::evaluate(), no plugins needed):
+// unsharded tiled 3-GEMM MoE (+ gated shared expert, and routed-only variants) vs sum of N rank shards for N = 2, 4, 8.
+TEST(TPRankPassesMoETest, MatchesReferenceNumericallyOnCpu) {
+    struct Case {
+        bool shared_expert;
+        bool shared_expert_gated;
+        bool keep_dims_squeeze;
+        ov::element::Type weights_precision;
+        int group_size;
+    };
+    const std::vector<Case> cases{
+        {true, true, false, ov::element::u4, 16},
+        {true, false, false, ov::element::f32, -1},
+        {false, false, false, ov::element::u4, 16},
+        {false, false, true, ov::element::f32, -1},
+    };
+
+    for (const auto& tc : cases) {
+        MoEConfig config;
+        config.hidden = 64;
+        config.num_heads = 8;
+        config.num_kv_heads = 2;
+        config.head_dim = 8;
+        config.num_experts = 6;
+        config.top_k = 2;
+        config.moe_intermediate = 128;
+        config.group_size = tc.group_size;
+        config.weights_precision = tc.weights_precision;
+        config.shared_expert = tc.shared_expert;
+        config.shared_expert_gated = tc.shared_expert_gated;
+        config.keep_dims_squeeze = tc.keep_dims_squeeze;
+        config.with_attention = true;
+
+        auto ref = make_tiled_3gemm_moe_block(config);
+        const auto input = make_block_input(ov::Shape{1, 4, config.hidden}, /*seed=*/23);
+
+        auto ref_eval = prepare_for_cpu_eval(ref);
+        ov::TensorVector ref_out(1);
+        ASSERT_TRUE(ref_eval.model->evaluate(ref_out, {input}));
+
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE("shared=" + std::to_string(tc.shared_expert) +
+                         " gated=" + std::to_string(tc.shared_expert_gated) +
+                         " squeeze=" + std::to_string(tc.keep_dims_squeeze) +
+                         " prc=" + tc.weights_precision.to_string() + " world=" + std::to_string(world_size));
+            const auto shards = rank_models(ref, world_size);
+
+            std::vector<CutRankModel> ranks;
+            ranks.reserve(world_size);
+            for (uint32_t r = 0; r < world_size; ++r)
+                ranks.push_back(cut_at_all_reduces(shards[r]));
+
+            const auto actual = evaluate_sharded_step(ranks, input);
+            ASSERT_EQ(actual.get_shape(), ref_out[0].get_shape());
+
+            const auto* exp_data = ref_out[0].data<const float>();
+            const auto* act_data = actual.data<const float>();
+            for (size_t i = 0; i < ref_out[0].get_size(); ++i)
+                EXPECT_NEAR(act_data[i], exp_data[i], 1e-3f) << "index " << i;
+        }
+    }
+}
+
+// Verifies that rank-0 sharded tiled 3-GEMM MoE + gated shared expert (with Combined MoE AllReduce
+// placed after moe_combine_add) cleanly fuses through OpenVINO's MarkDequantization ->
+// ConvertTiledMoeBlockToGatherMatmuls -> ConvertGatherMatmulToGatherMatmulCompressed -> MoeOpFusion
+// into a single GEMM3_SWIGLU MOECompressed node feeding moe_combine_add -> TPAllReduce.
+TEST(TPRankPassesMoETest, ShardedMoEFusesThroughConvertTiledAndMoeOpFusion) {
+    MoEConfig config;
+    config.hidden = 512;
+    config.num_heads = 16;
+    config.num_kv_heads = 2;
+    config.head_dim = 32;
+    config.num_experts = 16;
+    config.top_k = 4;
+    config.moe_intermediate = 1024;
+    config.group_size = 128;
+    config.weights_precision = ov::element::u4;
+    config.activation_precision = ov::element::f16;
+    config.shared_expert = true;
+    config.shared_expert_gated = true;
+
+    auto model = make_tiled_3gemm_moe_block(config);
+    const auto shards = rank_models(model, /*world_size=*/4);
+    auto rank0 = shards[0]->clone();
+
+    const std::vector<ov::element::Type> wei_types{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8};
+    const std::vector<ov::element::Type> act_types{ov::element::f16, ov::element::f32};
+
+    ov::pass::Manager pm;
+    pm.register_pass<ov::pass::MarkDequantization>(wei_types, /*fold_subtract_const=*/false);
+    pm.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(wei_types, act_types);
+    pm.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(act_types, wei_types);
+    pm.register_pass<ov::pass::MoeOpFusion>();
+    pm.run_passes(rank0);
+
+    std::shared_ptr<ov::op::internal::MOECompressed> moe_op;
+    size_t moe_count = 0;
+    for (const auto& op : rank0->get_ordered_ops()) {
+        if (auto m = ov::as_type_ptr<ov::op::internal::MOECompressed>(op)) {
+            moe_op = m;
+            ++moe_count;
+        }
+    }
+    ASSERT_EQ(moe_count, 1u);
+    EXPECT_EQ(moe_op->get_config().expert_type, ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU);
+    EXPECT_EQ(moe_op->get_config().num_expert, 16u);
+    EXPECT_EQ(moe_op->get_config().top_k, 4u);
+    EXPECT_EQ(moe_op->get_config().hidden_size, 512u);
+    EXPECT_EQ(moe_op->get_config().inter_size, 256u);  // 1024 / world_size(4)
+    EXPECT_EQ(moe_op->get_config().group_size, 128u);
+
+    // MOECompressed feeds directly into moe_combine_add, which feeds directly into TPAllReduce
+    // (preserving FuseMOESharedExpert matching in intel_gpu).
+    const auto moe_targets = moe_op->output(0).get_target_inputs();
+    ASSERT_EQ(moe_targets.size(), 1u);
+    auto* combine_add = moe_targets.begin()->get_node();
+    ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(combine_add));
+    const auto add_targets = combine_add->output(0).get_target_inputs();
+    ASSERT_EQ(add_targets.size(), 1u);
+    EXPECT_TRUE(ov::is_type<ov::op::internal::TPAllReduce>(add_targets.begin()->get_node()));
+}
 
 }  // namespace ov::mp::tp::tests

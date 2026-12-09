@@ -21,7 +21,9 @@ ov_add_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/src/block_utils.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/block_utils.hpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/itt.hpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/linear_attention_blocks.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/mlp_blocks.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_blocks.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/rank_passes.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/rank_weights.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/verifier.cpp

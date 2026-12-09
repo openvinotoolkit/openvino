@@ -136,6 +136,39 @@ public:
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
 
+/// Tiled 3-GEMM MoE block (Expert-Intermediate TP + Combined MoE AllReduce):
+///
+///     Tile -> Reshape([E, -1, H]) -+- gate (3D) - act -+
+///                                  +- up   (3D) -------+ * - down (3D) - [Reshape] - * router - ReduceSum
+///
+///     gate, up           column-parallel along the expert intermediate dimension
+///     down               row-parallel with Collective::NONE (Partial sum)
+///     router             REPLICATED (Collective::NONE)
+///     shared_expert      optional attached gated MLP co-sharded along its intermediate dimension
+///                        (gate/up column-parallel, down row-parallel with Collective::NONE,
+///                        optional sigmoid gate REPLICATED)
+///     AllReduce anchor   Add(routed, shared) when shared_expert is present (Combined MoE AllReduce),
+///                        or ReduceSum (or its Squeeze when keep_dims=true) otherwise
+///
+/// Must run before TPGatedMLPBlock so an attached shared expert is not claimed separately.
+class TPTiled3GemmMoEBlock : public TPBlockPass {
+public:
+    OPENVINO_RTTI("TPTiled3GemmMoEBlock", "0", TPBlockPass);
+    using TPBlockPass::TPBlockPass;
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+};
+
+/// Replicated linear-attention block in hybrid models (PagedGatedDeltaNet, PagedCausalConv1D,
+/// PagedSelectiveSSM, and stateful Loop/GroupConvolution linear-attention blocks). Tags surrounding
+/// projections (in_proj_*, out_proj) REPLICATED with Collective::NONE so TPAnalysisReport::unclaimed
+/// reports only genuinely unrecognized linear layers.
+class TPReplicatedLinearAttentionBlock : public TPBlockPass {
+public:
+    OPENVINO_RTTI("TPReplicatedLinearAttentionBlock", "0", TPBlockPass);
+    using TPBlockPass::TPBlockPass;
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+};
+
 /// Gated MLP, y = down(act(gate(x)) * up(x)):
 ///
 ///     x -+- gate - [+ bias] - act -+

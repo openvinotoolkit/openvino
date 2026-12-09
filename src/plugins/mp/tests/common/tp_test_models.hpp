@@ -19,6 +19,9 @@
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_causal_conv1d.hpp"
+#include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_selective_ssm.hpp"
 
 namespace ov::mp::tp::tests {
 
@@ -707,6 +710,507 @@ inline std::shared_ptr<ov::Model> make_3d_gated_paged_attention_block(const Bloc
                                                            block_indices_begins,
                                                            max_context_len},
                                        "TPTest3DGatedPagedAttentionBlock");
+}
+
+/// Configuration for synthetic tiled 3-GEMM MoE (+ optional shared expert) blocks matching Qwen3.5 IR.
+struct MoEConfig {
+    size_t hidden = 256;
+    size_t num_heads = 16;
+    size_t num_kv_heads = 4;
+    size_t head_dim = 16;
+    size_t num_experts = 8;
+    size_t top_k = 2;
+    size_t moe_intermediate = 256;
+    size_t shared_intermediate = 0;  ///< 0 means same as moe_intermediate
+    int group_size = 32;             ///< quantization group; -1 disables compression
+    int shared_group_size = 0;       ///< 0 means same as group_size; -1 disables compression
+    ov::element::Type weights_precision = ov::element::u4;
+    ov::element::Type activation_precision = ov::element::f32;
+    bool transpose_b = true;
+    bool shared_expert = true;
+    bool shared_expert_gated = true;
+    bool commute_add = false;
+    bool keep_dims_squeeze = false;
+    bool shared_end_reshape = true;
+    bool with_attention = true;
+};
+
+/// Builds a deterministic 2D or 3D weight (plain f16/f32 or compressed u4/i4 decompression chain).
+inline ov::Output<ov::Node> make_moe_weight(const ov::Shape& logical_shape,
+                                            int group_size,
+                                            ov::element::Type weights_precision,
+                                            ov::element::Type activation_precision,
+                                            bool transpose_b,
+                                            size_t seed) {
+    const size_t rank = logical_shape.size();
+    OPENVINO_ASSERT(rank == 2 || rank == 3);
+    const size_t leading = rank == 3 ? logical_shape[0] : 1;
+    const size_t rows = logical_shape[rank - 2];
+    const size_t cols = logical_shape[rank - 1];
+
+    if (group_size <= 0 || weights_precision.is_real()) {
+        const size_t total = ov::shape_size(logical_shape);
+        std::vector<float> vals(total);
+        for (size_t i = 0; i < total; ++i) {
+            const int32_t v = static_cast<int32_t>((i * 131 + seed * 17 + 7) % 19) - 9;
+            vals[i] = static_cast<float>(v) * 0.03f;
+        }
+        auto c = ov::op::v0::Constant::create(weights_precision, logical_shape, vals);
+        if (weights_precision != activation_precision)
+            return std::make_shared<ov::op::v0::Convert>(c, activation_precision);
+        return c;
+    }
+
+    const size_t gs = static_cast<size_t>(group_size);
+    const size_t k_dim = transpose_b ? cols : rows;
+    OPENVINO_ASSERT(k_dim % gs == 0);
+    const size_t groups = k_dim / gs;
+
+    ov::Shape wei_shape;
+    ov::Shape param_shape;
+    if (rank == 3) {
+        if (transpose_b) {
+            wei_shape = {leading, rows, groups, gs};
+            param_shape = {leading, rows, groups, 1};
+        } else {
+            wei_shape = {leading, groups, gs, cols};
+            param_shape = {leading, groups, 1, cols};
+        }
+    } else {
+        if (transpose_b) {
+            wei_shape = {rows, groups, gs};
+            param_shape = {rows, groups, 1};
+        } else {
+            wei_shape = {groups, gs, cols};
+            param_shape = {groups, 1, cols};
+        }
+    }
+
+    const size_t w_elems = ov::shape_size(wei_shape);
+    const size_t p_elems = ov::shape_size(param_shape);
+    std::vector<int32_t> w_vals(w_elems);
+    std::vector<int32_t> zp_vals(p_elems);
+    std::vector<float> sc_vals(p_elems);
+    const bool is_signed = weights_precision.is_signed();
+    for (size_t i = 0; i < w_elems; ++i) {
+        const int32_t r = static_cast<int32_t>((i * 37 + seed * 13 + 3) % 11);
+        w_vals[i] = is_signed ? (r - 5) : (r + 2);
+    }
+    for (size_t i = 0; i < p_elems; ++i) {
+        zp_vals[i] = is_signed ? 0 : static_cast<int32_t>(5 + ((i + seed) % 3));
+        sc_vals[i] = 0.02f + 0.005f * static_cast<float>((i + seed) % 5);
+    }
+
+    auto wei = ov::op::v0::Constant::create(weights_precision, wei_shape, w_vals);
+    auto zp = ov::op::v0::Constant::create(weights_precision, param_shape, zp_vals);
+    auto scale = ov::op::v0::Constant::create(ov::element::f16, param_shape, sc_vals);
+
+    auto w_f16 = std::make_shared<ov::op::v0::Convert>(wei, ov::element::f16);
+    auto zp_f16 = std::make_shared<ov::op::v0::Convert>(zp, ov::element::f16);
+    auto sub = std::make_shared<ov::op::v1::Subtract>(w_f16, zp_f16);
+    auto mul = std::make_shared<ov::op::v1::Multiply>(sub, scale);
+
+    std::vector<int64_t> target(logical_shape.begin(), logical_shape.end());
+    auto reshape = std::make_shared<ov::op::v1::Reshape>(
+        mul,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{target.size()}, target),
+        /*special_zero=*/false);
+    if (activation_precision != ov::element::f16)
+        return std::make_shared<ov::op::v0::Convert>(reshape, activation_precision);
+    return reshape;
+}
+
+/// Builds the tiled 3-GEMM MoE (+ optional gated/ungated shared expert) subgraph over `input` ([B, S, H] or [T, H]).
+inline ov::Output<ov::Node> make_tiled_3gemm_moe_subgraph(const ov::Output<ov::Node>& input,
+                                                          const MoEConfig& config,
+                                                          const std::string& prefix = "") {
+    const auto H = static_cast<int64_t>(config.hidden);
+    const auto E = static_cast<int64_t>(config.num_experts);
+    const auto K = static_cast<int64_t>(config.top_k);
+    const auto sh_inter = static_cast<int64_t>(config.shared_intermediate > 0 ? config.shared_intermediate : config.moe_intermediate);
+    const int sh_gs = config.shared_group_size == 0 ? config.group_size : config.shared_group_size;
+    const auto act_et = config.activation_precision;
+    const bool is_3d_in = input.get_partial_shape().rank().get_length() == 3;
+
+    // Flatten to [-1, H] for router and tiled expert dispatch.
+    auto flat_x = std::make_shared<ov::op::v1::Reshape>(
+        input,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, H}),
+        /*special_zero=*/false);
+
+    // Router: MatMul([-1, H], [E, H], tb=true) -> SoftMax -> TopK -> ReduceSum -> Divide -> ScatterElementsUpdate -> Transpose -> Reshape -> [Unsqueeze]
+    auto router_w = make_moe_weight({config.num_experts, config.hidden}, -1, act_et, act_et, true, 101);
+    auto router_mm = std::make_shared<ov::op::v0::MatMul>(flat_x, router_w, false, true);
+    router_mm->set_friendly_name(prefix + "moe_router");
+
+    auto probs = std::make_shared<ov::op::v8::Softmax>(router_mm, -1);
+    auto topk = std::make_shared<ov::op::v11::TopK>(
+        probs,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{K}),
+        -1,
+        ov::op::v11::TopK::Mode::MAX,
+        ov::op::v11::TopK::SortType::SORT_VALUES);
+    auto topk_sum = std::make_shared<ov::op::v1::ReduceSum>(
+        topk->output(0),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}),
+        /*keep_dims=*/true);
+    auto norm_weights = std::make_shared<ov::op::v1::Divide>(topk->output(0), topk_sum);
+
+    auto router_shape = std::make_shared<ov::op::v3::ShapeOf>(router_mm, ov::element::i64);
+    auto zero = ov::op::v0::Constant::create(act_et, ov::Shape{}, std::vector<float>{0.0f});
+    auto zeros = std::make_shared<ov::op::v3::Broadcast>(zero, router_shape);
+    auto scatter = std::make_shared<ov::op::v12::ScatterElementsUpdate>(
+        zeros,
+        topk->output(1),
+        norm_weights,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1}));
+    auto r_trans = std::make_shared<ov::op::v1::Transpose>(
+        scatter,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, 0}));
+
+    ov::Output<ov::Node> router_weights;
+    if (is_3d_in) {
+        auto r_reshape = std::make_shared<ov::op::v1::Reshape>(
+            r_trans,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{E, 1, -1}),
+            /*special_zero=*/false);
+        router_weights = std::make_shared<ov::op::v0::Unsqueeze>(
+            r_reshape,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}));
+    } else {
+        auto r_reshape = std::make_shared<ov::op::v1::Reshape>(
+            r_trans,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{E, -1}),
+            /*special_zero=*/false);
+        router_weights = std::make_shared<ov::op::v0::Unsqueeze>(
+            r_reshape,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}));
+    }
+
+    // Routed experts: Tile -> Reshape([E, -1, H]) -> gate/up/down 3D MatMuls -> Reshape -> Multiply -> ReduceSum
+    auto tile = std::make_shared<ov::op::v0::Tile>(
+        flat_x,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{E, 1}));
+    auto tiled_3d = std::make_shared<ov::op::v1::Reshape>(
+        tile,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{E, -1, H}),
+        /*special_zero=*/false);
+
+    const ov::Shape gu_shape =
+        config.transpose_b ? ov::Shape{config.num_experts, config.moe_intermediate, config.hidden}
+                           : ov::Shape{config.num_experts, config.hidden, config.moe_intermediate};
+    const ov::Shape down_shape =
+        config.transpose_b ? ov::Shape{config.num_experts, config.hidden, config.moe_intermediate}
+                           : ov::Shape{config.num_experts, config.moe_intermediate, config.hidden};
+
+    auto gate_w = make_moe_weight(gu_shape, config.group_size, config.weights_precision, act_et, config.transpose_b, 201);
+    auto up_w = make_moe_weight(gu_shape, config.group_size, config.weights_precision, act_et, config.transpose_b, 202);
+    auto down_w = make_moe_weight(down_shape, config.group_size, config.weights_precision, act_et, config.transpose_b, 203);
+
+    auto gate_mm = std::make_shared<ov::op::v0::MatMul>(tiled_3d, gate_w, false, config.transpose_b);
+    gate_mm->set_friendly_name(prefix + "moe_gate");
+    auto swish = std::make_shared<ov::op::v4::Swish>(gate_mm);
+
+    auto up_mm = std::make_shared<ov::op::v0::MatMul>(tiled_3d, up_w, false, config.transpose_b);
+    up_mm->set_friendly_name(prefix + "moe_up");
+
+    auto swiglu = std::make_shared<ov::op::v1::Multiply>(swish, up_mm);
+    auto down_mm = std::make_shared<ov::op::v0::MatMul>(swiglu, down_w, false, config.transpose_b);
+    down_mm->set_friendly_name(prefix + "moe_down");
+
+    std::vector<int64_t> end_target = is_3d_in ? std::vector<int64_t>{E, 1, -1, H} : std::vector<int64_t>{E, -1, H};
+    auto end_reshape = std::make_shared<ov::op::v1::Reshape>(
+        down_mm,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{end_target.size()}, end_target),
+        /*special_zero=*/false);
+
+    auto weighted = std::make_shared<ov::op::v1::Multiply>(end_reshape, router_weights);
+    auto axis0 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
+
+    std::shared_ptr<ov::Node> routed_out;
+    if (config.keep_dims_squeeze) {
+        auto red = std::make_shared<ov::op::v1::ReduceSum>(weighted, axis0, /*keep_dims=*/true);
+        red->set_friendly_name(prefix + "moe_reduce_sum");
+        routed_out = std::make_shared<ov::op::v0::Squeeze>(red, axis0);
+        routed_out->set_friendly_name(prefix + "moe_reduce_squeeze");
+    } else {
+        routed_out = std::make_shared<ov::op::v1::ReduceSum>(weighted, axis0, /*keep_dims=*/false);
+        routed_out->set_friendly_name(prefix + "moe_reduce_sum");
+    }
+
+    if (!config.shared_expert)
+        return routed_out;
+
+    // Shared expert: gate -> Swish, up -> Multiply -> down -> [Sigmoid(gate_gate) * down] -> [Reshape] -> Add
+    const ov::Shape sh_gu_shape =
+        config.transpose_b ? ov::Shape{static_cast<size_t>(sh_inter), config.hidden}
+                           : ov::Shape{config.hidden, static_cast<size_t>(sh_inter)};
+    const ov::Shape sh_down_shape =
+        config.transpose_b ? ov::Shape{config.hidden, static_cast<size_t>(sh_inter)}
+                           : ov::Shape{static_cast<size_t>(sh_inter), config.hidden};
+
+    auto sh_gate_w = make_moe_weight(sh_gu_shape, sh_gs, config.weights_precision, act_et, config.transpose_b, 301);
+    auto sh_up_w = make_moe_weight(sh_gu_shape, sh_gs, config.weights_precision, act_et, config.transpose_b, 302);
+    auto sh_down_w = make_moe_weight(sh_down_shape, sh_gs, config.weights_precision, act_et, config.transpose_b, 303);
+
+    auto sh_gate = std::make_shared<ov::op::v0::MatMul>(flat_x, sh_gate_w, false, config.transpose_b);
+    sh_gate->set_friendly_name(prefix + "shared_gate");
+    auto sh_swish = std::make_shared<ov::op::v4::Swish>(sh_gate);
+
+    auto sh_up = std::make_shared<ov::op::v0::MatMul>(flat_x, sh_up_w, false, config.transpose_b);
+    sh_up->set_friendly_name(prefix + "shared_up");
+
+    auto sh_mul = std::make_shared<ov::op::v1::Multiply>(sh_swish, sh_up);
+    auto sh_down = std::make_shared<ov::op::v0::MatMul>(sh_mul, sh_down_w, false, config.transpose_b);
+    sh_down->set_friendly_name(prefix + "shared_down");
+
+    ov::Output<ov::Node> sh_out = sh_down;
+    if (config.shared_expert_gated) {
+        auto gg_w = make_moe_weight({1, config.hidden}, -1, act_et, act_et, true, 304);
+        auto gg_mm = std::make_shared<ov::op::v0::MatMul>(flat_x, gg_w, false, true);
+        gg_mm->set_friendly_name(prefix + "shared_expert_gate");
+        auto gg_sig = std::make_shared<ov::op::v0::Sigmoid>(gg_mm);
+        sh_out = std::make_shared<ov::op::v1::Multiply>(gg_sig, sh_down);
+    }
+
+    if (config.shared_end_reshape) {
+        std::vector<int64_t> sh_target = is_3d_in ? std::vector<int64_t>{1, -1, H} : std::vector<int64_t>{-1, H};
+        sh_out = std::make_shared<ov::op::v1::Reshape>(
+            sh_out,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{sh_target.size()}, sh_target),
+            /*special_zero=*/false);
+    } else if (is_3d_in) {
+        sh_out = std::make_shared<ov::op::v1::Reshape>(
+            sh_out,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, -1, H}),
+            /*special_zero=*/false);
+    }
+
+    auto combine = config.commute_add ? std::make_shared<ov::op::v1::Add>(sh_out, routed_out)
+                                      : std::make_shared<ov::op::v1::Add>(routed_out, sh_out);
+    combine->set_friendly_name(prefix + "moe_combine_add");
+    return combine;
+}
+
+/// Full transformer block: GQA attention (optional, enabled by default so TPLayerAnalyzer runs) + Tiled 3-GEMM MoE.
+inline std::shared_ptr<ov::Model> make_tiled_3gemm_moe_block(const MoEConfig& config) {
+    const auto act_et = config.activation_precision;
+    auto data = std::make_shared<ov::op::v0::Parameter>(
+        act_et,
+        ov::PartialShape{1, ov::Dimension::dynamic(), static_cast<int64_t>(config.hidden)});
+    data->set_friendly_name("input");
+    data->output(0).set_names({"input"});
+
+    ov::Output<ov::Node> mlp_in = data;
+    if (config.with_attention) {
+        BlockConfig attn;
+        attn.hidden = config.hidden;
+        attn.num_heads = config.num_heads;
+        attn.num_kv_heads = config.num_kv_heads;
+        attn.head_dim = config.head_dim;
+        attn.group_size = -1;
+        attn.weights_precision = act_et;
+
+        auto make_attn_proj = [&](const ov::Output<ov::Node>& x, size_t in_f, size_t out_f, size_t seed) {
+            auto w = make_moe_weight({out_f, in_f}, -1, act_et, act_et, true, seed);
+            return std::make_shared<ov::op::v0::MatMul>(x, w, false, true);
+        };
+        const size_t q_f = config.num_heads * config.head_dim;
+        const size_t kv_f = config.num_kv_heads * config.head_dim;
+        auto q = transpose_heads(reshape_to_heads(make_attn_proj(data, config.hidden, q_f, 1), config.num_heads, config.head_dim, false));
+        auto k = transpose_heads(reshape_to_heads(make_attn_proj(data, config.hidden, kv_f, 2), config.num_kv_heads, config.head_dim, false));
+        auto v = transpose_heads(reshape_to_heads(make_attn_proj(data, config.hidden, kv_f, 3), config.num_kv_heads, config.head_dim, false));
+
+        auto expand_typed = [&](const ov::Output<ov::Node>& kv) {
+            const auto group = config.num_heads / config.num_kv_heads;
+            auto ax = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{2});
+            auto unsq = std::make_shared<ov::op::v0::Unsqueeze>(kv, ax);
+            auto ones = ov::op::v0::Constant::create(act_et, ov::Shape{1, 1, group, 1, 1}, std::vector<float>(group, 1.0f));
+            auto exp = std::make_shared<ov::op::v1::Multiply>(unsq, ones);
+            auto merged = ov::op::v0::Constant::create(
+                ov::element::i64,
+                ov::Shape{4},
+                std::vector<int64_t>{0, static_cast<int64_t>(config.num_heads), -1, static_cast<int64_t>(config.head_dim)});
+            return std::make_shared<ov::op::v1::Reshape>(exp, merged, true);
+        };
+
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, expand_typed(k), expand_typed(v), true);
+        auto merged = ov::op::v0::Constant::create(
+            ov::element::i64,
+            ov::Shape{3},
+            std::vector<int64_t>{0, 0, static_cast<int64_t>(q_f)});
+        auto attn_out = std::make_shared<ov::op::v1::Reshape>(transpose_heads(sdpa), merged, true);
+        auto o_proj = make_attn_proj(attn_out, q_f, config.hidden, 4);
+        mlp_in = std::make_shared<ov::op::v1::Add>(data, o_proj);
+    }
+
+    auto moe_out = make_tiled_3gemm_moe_subgraph(mlp_in, config);
+    auto res = std::make_shared<ov::op::v1::Add>(mlp_in, moe_out);
+    res->set_friendly_name("layer_out");
+    return std::make_shared<ov::Model>(ov::OutputVector{res}, ov::ParameterVector{data}, "TPTestTiled3GemmMoEBlock");
+}
+
+/// Hybrid model combining one full-attention + MoE layer with a replicated linear-attention layer
+/// (PagedCausalConv1D + PagedGatedDeltaNet with in_proj_qkv/a/b/z + out_proj, and optional PagedSelectiveSSM
+/// and optional unrelated linear layer for negative unclaimed verification).
+inline std::shared_ptr<ov::Model> make_hybrid_linear_attention_model(const MoEConfig& config,
+                                                                     bool include_ssm = true,
+                                                                     bool include_unclaimed = false) {
+    const auto act_et = config.activation_precision;
+    const auto H = static_cast<int64_t>(config.hidden);
+    const size_t la_heads = 4;
+    const size_t la_k_dim = 8;
+    const size_t la_v_dim = 16;
+    const size_t qkv_dim = la_heads * (2 * la_k_dim + la_v_dim);
+    const size_t z_dim = la_heads * la_v_dim;
+
+    auto base = make_tiled_3gemm_moe_block(config);
+    ov::ParameterVector params = base->get_parameters();
+    ov::Output<ov::Node> x = base->get_results()[0]->input_value(0);
+
+    // Flatten [1, T, H] -> [T, H] for paged linear-attention ops.
+    auto flat_x = std::make_shared<ov::op::v1::Reshape>(
+        x,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, H}),
+        /*special_zero=*/false);
+
+    auto make_lin = [&](const ov::Output<ov::Node>& in, size_t in_f, size_t out_f, size_t seed, const std::string& name) {
+        auto w = make_moe_weight({out_f, in_f}, -1, act_et, act_et, true, seed);
+        auto mm = std::make_shared<ov::op::v0::MatMul>(in, w, false, true);
+        mm->set_friendly_name(name);
+        return mm;
+    };
+
+    auto meta_param = [&](const std::string& name) {
+        auto p = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+        p->set_friendly_name(name);
+        params.push_back(p);
+        return p;
+    };
+    auto subseq = meta_param("subsequence_begins");
+    auto block_idx = meta_param("la.block_indices");
+    auto block_begins = meta_param("la.block_indices_begins");
+    auto past_lens = meta_param("la.past_lens");
+    auto cache_interval = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{ov::Dimension::dynamic()});
+    cache_interval->set_friendly_name("la.cache_interval");
+    params.push_back(cache_interval);
+
+    // 1. PagedCausalConv1D + PagedGatedDeltaNet layer
+    auto in_proj_qkv = make_lin(flat_x, config.hidden, qkv_dim, 401, "la_in_proj_qkv");
+    auto in_proj_a = make_lin(flat_x, config.hidden, la_heads, 402, "la_in_proj_a");
+    auto in_proj_b = make_lin(flat_x, config.hidden, la_heads, 403, "la_in_proj_b");
+    auto in_proj_z = make_lin(flat_x, config.hidden, z_dim, 404, "la_in_proj_z");
+
+    auto conv_state = std::make_shared<ov::op::v0::Parameter>(
+        act_et,
+        ov::PartialShape{ov::Dimension::dynamic(), static_cast<int64_t>(qkv_dim), 4});
+    conv_state->set_friendly_name("conv_state_table.0");
+    params.push_back(conv_state);
+    auto conv_w = ov::op::v0::Constant::create(act_et, ov::Shape{qkv_dim, 1, 4}, std::vector<float>(qkv_dim * 4, 0.05f));
+    auto conv_b = ov::op::v0::Constant::create(act_et, ov::Shape{qkv_dim}, std::vector<float>(qkv_dim, 0.0f));
+    auto conv_out = std::make_shared<ov::op::internal::PagedCausalConv1D>(
+        ov::OutputVector{in_proj_qkv, conv_state, conv_w, conv_b, subseq, block_idx, block_begins, past_lens, cache_interval});
+    auto conv_act = std::make_shared<ov::op::v4::Swish>(conv_out);
+
+    auto qkv_split = std::make_shared<ov::op::v1::VariadicSplit>(
+        conv_act,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1}),
+        ov::op::v0::Constant::create(
+            ov::element::i64,
+            ov::Shape{3},
+            std::vector<int64_t>{static_cast<int64_t>(la_heads * la_k_dim),
+                                 static_cast<int64_t>(la_heads * la_k_dim),
+                                 static_cast<int64_t>(la_heads * la_v_dim)}));
+    auto reshape_3d = [&](const ov::Output<ov::Node>& t, size_t d) {
+        return std::make_shared<ov::op::v1::Reshape>(
+            t,
+            ov::op::v0::Constant::create(
+                ov::element::i64,
+                ov::Shape{3},
+                std::vector<int64_t>{-1, static_cast<int64_t>(la_heads), static_cast<int64_t>(d)}),
+            false);
+    };
+    auto q_la = reshape_3d(qkv_split->output(0), la_k_dim);
+    auto k_la = reshape_3d(qkv_split->output(1), la_k_dim);
+    auto v_la = reshape_3d(qkv_split->output(2), la_v_dim);
+
+    auto dt_bias = ov::op::v0::Constant::create(act_et, ov::Shape{la_heads}, std::vector<float>(la_heads, 0.1f));
+    auto a_scale = ov::op::v0::Constant::create(act_et, ov::Shape{la_heads}, std::vector<float>(la_heads, -0.5f));
+    auto gate_la = std::make_shared<ov::op::v1::Multiply>(
+        std::make_shared<ov::op::v4::SoftPlus>(std::make_shared<ov::op::v1::Add>(in_proj_a, dt_bias)),
+        a_scale);
+    auto beta_la = std::make_shared<ov::op::v0::Sigmoid>(in_proj_b);
+
+    auto gdn_state = std::make_shared<ov::op::v0::Parameter>(
+        act_et,
+        ov::PartialShape{ov::Dimension::dynamic(),
+                         static_cast<int64_t>(la_heads),
+                         static_cast<int64_t>(la_v_dim),
+                         static_cast<int64_t>(la_k_dim)});
+    gdn_state->set_friendly_name("gated_delta_state_table.0");
+    params.push_back(gdn_state);
+
+    auto gdn = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(
+        ov::OutputVector{q_la, k_la, v_la, gdn_state, gate_la, beta_la, subseq, block_idx, block_begins, past_lens, cache_interval});
+    auto gdn_flat = std::make_shared<ov::op::v1::Reshape>(
+        gdn->output(0),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, static_cast<int64_t>(z_dim)}),
+        false);
+    auto z_gated = std::make_shared<ov::op::v1::Multiply>(gdn_flat, std::make_shared<ov::op::v4::Swish>(in_proj_z));
+    auto la_out_proj = make_lin(z_gated, z_dim, config.hidden, 405, "la_out_proj");
+
+    ov::Output<ov::Node> cur = std::make_shared<ov::op::v1::Add>(flat_x, la_out_proj);
+
+    // 2. Optional PagedSelectiveSSM layer
+    if (include_ssm) {
+        const size_t ssm_heads = 4;
+        const size_t ssm_dim = 8;
+        const size_t ssm_groups = 2;
+        auto ssm_in = make_lin(cur, config.hidden, ssm_heads * ssm_dim, 411, "ssm_in_proj");
+        auto ssm_dt = make_lin(cur, config.hidden, ssm_heads, 412, "ssm_dt_proj");
+        auto ssm_b = make_lin(cur, config.hidden, ssm_groups * ssm_dim, 413, "ssm_b_proj");
+        auto ssm_c = make_lin(cur, config.hidden, ssm_groups * ssm_dim, 414, "ssm_c_proj");
+
+        auto ssm_A = ov::op::v0::Constant::create(act_et, ov::Shape{ssm_heads}, std::vector<float>(ssm_heads, -0.5f));
+        auto ssm_state = std::make_shared<ov::op::v0::Parameter>(
+            act_et,
+            ov::PartialShape{ov::Dimension::dynamic(),
+                             static_cast<int64_t>(ssm_heads),
+                             static_cast<int64_t>(ssm_dim),
+                             static_cast<int64_t>(ssm_dim)});
+        ssm_state->set_friendly_name("ssm_state_table.0");
+        params.push_back(ssm_state);
+
+        auto r_x = std::make_shared<ov::op::v1::Reshape>(
+            ssm_in,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, static_cast<int64_t>(ssm_heads), static_cast<int64_t>(ssm_dim)}),
+            false);
+        auto r_b = std::make_shared<ov::op::v1::Reshape>(
+            ssm_b,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, static_cast<int64_t>(ssm_groups), static_cast<int64_t>(ssm_dim)}),
+            false);
+        auto r_c = std::make_shared<ov::op::v1::Reshape>(
+            ssm_c,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{-1, static_cast<int64_t>(ssm_groups), static_cast<int64_t>(ssm_dim)}),
+            false);
+
+        auto ssm = std::make_shared<ov::op::internal::PagedSelectiveSSM>(
+            ov::OutputVector{ssm_A, ssm_dt, r_b, r_x, r_c, ssm_state, subseq, block_idx, block_begins, past_lens, cache_interval});
+        auto ssm_flat = std::make_shared<ov::op::v1::Reshape>(
+            ssm->output(0),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, static_cast<int64_t>(ssm_heads * ssm_dim)}),
+            false);
+        auto ssm_out = make_lin(ssm_flat, ssm_heads * ssm_dim, config.hidden, 415, "ssm_out_proj");
+        cur = std::make_shared<ov::op::v1::Add>(cur, ssm_out);
+    }
+
+    // 3. Optional unrelated projection to verify unclaimed stays accurate.
+    if (include_unclaimed) {
+        auto unrelated = make_lin(cur, config.hidden, config.hidden, 499, "unrecognized_proj");
+        cur = std::make_shared<ov::op::v1::Add>(cur, unrelated);
+    }
+
+    return std::make_shared<ov::Model>(ov::OutputVector{cur}, params, "TPTestHybridLinearAttentionModel");
 }
 
 }  // namespace ov::mp::tp::tests

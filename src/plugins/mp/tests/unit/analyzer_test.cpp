@@ -12,6 +12,7 @@
 
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/tp_all_reduce.hpp"
 #include "openvino/op/tp_gather.hpp"
@@ -617,6 +618,327 @@ TEST(TPAnalyzerTest, Recognizes3DGatedOutputPagedAttention) {
                 EXPECT_EQ(op->get_rt_info().at("num_k_heads").as<int64_t>(), 1);
             }
         }
+    }
+}
+
+TEST(TPAnalyzerTest, RecognizesTiled3GemmMoEWithoutSharedExpert) {
+    for (const bool keep_dims_squeeze : {false, true}) {
+        for (const auto& [precision, gs] : std::vector<std::pair<ov::element::Type, int>>{
+                 {ov::element::u4, 128},
+                 {ov::element::f16, -1},
+                 {ov::element::f32, -1},
+             }) {
+            MoEConfig config;
+            config.hidden = 256;
+            config.num_experts = 8;
+            config.top_k = 2;
+            config.moe_intermediate = 1024;
+            config.group_size = gs;
+            config.weights_precision = precision;
+            config.shared_expert = false;
+            config.keep_dims_squeeze = keep_dims_squeeze;
+
+            for (const uint32_t world_size : {2u, 4u, 8u}) {
+                SCOPED_TRACE("squeeze=" + std::to_string(keep_dims_squeeze) + " prc=" + precision.to_string() +
+                             " world=" + std::to_string(world_size));
+                auto model = make_tiled_3gemm_moe_block(config);
+                const auto report = analyze(model, world_size);
+
+                EXPECT_EQ(report->attention_blocks, 1u);
+                EXPECT_EQ(report->mlp_blocks, 1u);
+                EXPECT_EQ(report->intermediate_size, 1024);
+                EXPECT_TRUE(report->unclaimed.empty());
+
+                const auto claimed = roles(model);
+                ASSERT_TRUE(claimed.count("moe_gate"));
+                ASSERT_TRUE(claimed.count("moe_up"));
+                ASSERT_TRUE(claimed.count("moe_down"));
+                ASSERT_TRUE(claimed.count("moe_router"));
+                const std::string anchor = keep_dims_squeeze ? "moe_reduce_squeeze" : "moe_reduce_sum";
+                ASSERT_TRUE(claimed.count(anchor));
+
+                EXPECT_EQ(claimed.at("moe_gate").strategy, ShardStrategy::COLUMN_PARALLEL);
+                EXPECT_EQ(claimed.at("moe_gate").collective, Collective::NONE);
+                EXPECT_EQ(claimed.at("moe_up").strategy, ShardStrategy::COLUMN_PARALLEL);
+                EXPECT_EQ(claimed.at("moe_up").collective, Collective::NONE);
+                EXPECT_EQ(claimed.at("moe_down").strategy, ShardStrategy::ROW_PARALLEL);
+                EXPECT_EQ(claimed.at("moe_down").collective, Collective::NONE);
+                EXPECT_EQ(claimed.at("moe_router").strategy, ShardStrategy::REPLICATED);
+                EXPECT_EQ(claimed.at("moe_router").collective, Collective::NONE);
+                EXPECT_EQ(claimed.at(anchor).strategy, ShardStrategy::ROW_PARALLEL);
+                EXPECT_EQ(claimed.at(anchor).collective, Collective::ALL_REDUCE);
+
+                for (uint32_t rank = 0; rank < world_size; ++rank) {
+                    const auto shard = rank_model(model, rank, world_size);
+                    // 1 AllReduce for attention + 1 AllReduce for routed MoE.
+                    EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPAllReduce::get_type_info_static()), 2u);
+                }
+            }
+        }
+    }
+}
+
+TEST(TPAnalyzerTest, RecognizesTiled3GemmMoEWithGatedAndUngatedSharedExpert) {
+    struct Variant {
+        bool gated;
+        bool commute_add;
+        bool keep_dims_squeeze;
+        ov::element::Type precision;
+        int group_size;
+    };
+    const std::vector<Variant> variants{
+        {true, false, false, ov::element::u4, 128},
+        {true, true, false, ov::element::u4, 128},
+        {false, false, false, ov::element::u4, 128},
+        {true, false, true, ov::element::f16, -1},
+        {false, true, false, ov::element::f32, -1},
+    };
+
+    for (const auto& v : variants) {
+        MoEConfig config;
+        config.hidden = 256;
+        config.num_experts = 8;
+        config.top_k = 2;
+        config.moe_intermediate = 1024;
+        config.group_size = v.group_size;
+        config.weights_precision = v.precision;
+        config.shared_expert = true;
+        config.shared_expert_gated = v.gated;
+        config.commute_add = v.commute_add;
+        config.keep_dims_squeeze = v.keep_dims_squeeze;
+
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE("gated=" + std::to_string(v.gated) + " commute=" + std::to_string(v.commute_add) +
+                         " squeeze=" + std::to_string(v.keep_dims_squeeze) + " prc=" + v.precision.to_string() +
+                         " world=" + std::to_string(world_size));
+            auto model = make_tiled_3gemm_moe_block(config);
+            const auto report = analyze(model, world_size);
+
+            // TPGatedMLPBlock must NOT double-claim shared_expert: mlp_blocks == 1.
+            EXPECT_EQ(report->attention_blocks, 1u);
+            EXPECT_EQ(report->mlp_blocks, 1u);
+            EXPECT_EQ(report->intermediate_size, 1024);
+            EXPECT_TRUE(report->unclaimed.empty());
+
+            const auto claimed = roles(model);
+            for (const char* name : {"moe_gate", "moe_up", "shared_gate", "shared_up"}) {
+                ASSERT_TRUE(claimed.count(name)) << name;
+                EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::COLUMN_PARALLEL) << name;
+                EXPECT_EQ(claimed.at(name).collective, Collective::NONE) << name;
+                EXPECT_EQ(claimed.at(name).block, "TPTiled3GemmMoEBlock") << name;
+            }
+            for (const char* name : {"moe_down", "shared_down"}) {
+                ASSERT_TRUE(claimed.count(name)) << name;
+                EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::ROW_PARALLEL) << name;
+                EXPECT_EQ(claimed.at(name).collective, Collective::NONE) << name;
+                EXPECT_EQ(claimed.at(name).block, "TPTiled3GemmMoEBlock") << name;
+            }
+            ASSERT_TRUE(claimed.count("moe_router"));
+            EXPECT_EQ(claimed.at("moe_router").strategy, ShardStrategy::REPLICATED);
+            EXPECT_EQ(claimed.at("moe_router").collective, Collective::NONE);
+
+            if (v.gated) {
+                ASSERT_TRUE(claimed.count("shared_expert_gate"));
+                EXPECT_EQ(claimed.at("shared_expert_gate").strategy, ShardStrategy::REPLICATED);
+                EXPECT_EQ(claimed.at("shared_expert_gate").collective, Collective::NONE);
+            }
+
+            // Combined MoE AllReduce lives on moe_combine_add, NOT on ReduceSum or down projections.
+            ASSERT_TRUE(claimed.count("moe_combine_add"));
+            EXPECT_EQ(claimed.at("moe_combine_add").strategy, ShardStrategy::ROW_PARALLEL);
+            EXPECT_EQ(claimed.at("moe_combine_add").collective, Collective::ALL_REDUCE);
+            EXPECT_EQ(claimed.count("moe_reduce_sum"), 0u);
+            EXPECT_EQ(claimed.count("moe_reduce_squeeze"), 0u);
+
+            // Exactly 1 Combined MoE AllReduce per MoE+shared_expert layer (+ 1 for attention = 2 total, NOT 3).
+            for (uint32_t rank = 0; rank < world_size; ++rank) {
+                const auto shard = rank_model(model, rank, world_size);
+                EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPAllReduce::get_type_info_static()), 2u);
+            }
+        }
+    }
+}
+
+TEST(TPAnalyzerTest, RefusesTiled3GemmMoEWhenWorldSizeDoesNotDivideGroups) {
+    // inter_size = 1024, group_size = 128 => 8 quantization groups; world_size = 3 must be refused.
+    MoEConfig config;
+    config.hidden = 256;
+    config.num_experts = 8;
+    config.top_k = 2;
+    config.moe_intermediate = 1024;
+    config.group_size = 128;
+    config.weights_precision = ov::element::u4;
+    config.shared_expert = true;
+
+    auto model = make_tiled_3gemm_moe_block(config);
+    OV_EXPECT_THROW(analyze(model, 3), ov::Exception, HasSubstr("does not divide"));
+
+    // Joint granularity refusal: routed group_size=64 (16 groups), shared group_size=128 (8 groups) => joint unit=128 => N=16 refused.
+    MoEConfig joint = config;
+    joint.group_size = 64;
+    joint.shared_group_size = 128;
+    auto joint_model = make_tiled_3gemm_moe_block(joint);
+    OV_EXPECT_THROW(analyze(joint_model, 16), ov::Exception, HasSubstr("does not divide"));
+}
+
+TEST(TPAnalyzerTest, TagsReplicatedLinearAttentionProjectionsAndKeepsUnclaimedAccurate) {
+    MoEConfig config;
+    config.hidden = 128;
+    config.num_heads = 8;
+    config.num_kv_heads = 2;
+    config.head_dim = 16;
+    config.num_experts = 4;
+    config.top_k = 2;
+    config.moe_intermediate = 256;
+    config.group_size = 32;
+    config.shared_expert = true;
+
+    // Hybrid model with PagedCausalConv1D + PagedGatedDeltaNet + PagedSelectiveSSM: unclaimed must be empty.
+    for (const uint32_t world_size : {2u, 4u}) {
+        SCOPED_TRACE("world" + std::to_string(world_size));
+        auto model = make_hybrid_linear_attention_model(config, /*include_ssm=*/true, /*include_unclaimed=*/false);
+        const auto report = analyze(model, world_size);
+
+        EXPECT_EQ(report->attention_blocks, 1u);
+        EXPECT_EQ(report->mlp_blocks, 1u);
+        EXPECT_TRUE(report->unclaimed.empty());
+
+        const auto claimed = roles(model);
+        for (const char* name : {"la_in_proj_qkv",
+                                        "la_in_proj_a",
+                                        "la_in_proj_b",
+                                        "la_in_proj_z",
+                                        "la_out_proj",
+                                        "ssm_in_proj",
+                                        "ssm_dt_proj",
+                                        "ssm_b_proj",
+                                        "ssm_c_proj",
+                                        "ssm_out_proj"}) {
+            ASSERT_TRUE(claimed.count(name)) << name;
+            EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::REPLICATED) << name;
+            EXPECT_EQ(claimed.at(name).collective, Collective::NONE) << name;
+            EXPECT_EQ(claimed.at(name).block, "TPReplicatedLinearAttentionBlock") << name;
+        }
+
+        // Rank slicing succeeds and keeps linear-attention projections whole with zero extra collectives.
+        for (uint32_t rank = 0; rank < world_size; ++rank) {
+            const auto shard = rank_model(model, rank, world_size);
+            EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPAllReduce::get_type_info_static()), 2u);
+        }
+    }
+
+    // Adding an unrelated linear layer must still surface ONLY that layer in report->unclaimed.
+    auto with_extra = make_hybrid_linear_attention_model(config, /*include_ssm=*/true, /*include_unclaimed=*/true);
+    const auto extra_report = analyze(with_extra, 2);
+    ASSERT_EQ(extra_report->unclaimed.size(), 1u);
+    EXPECT_EQ(extra_report->unclaimed.front(), "unrecognized_proj");
+}
+
+TEST(TPAnalyzerTest, TagsStatefulLinearAttentionGroupConvAndGatedDeltaNetProjections) {
+    MoEConfig config;
+    config.hidden = 128;
+    config.num_heads = 8;
+    config.num_kv_heads = 2;
+    config.head_dim = 16;
+    config.num_experts = 4;
+    config.top_k = 2;
+    config.moe_intermediate = 256;
+    config.group_size = 32;
+    config.shared_expert = true;
+
+    auto base = make_tiled_3gemm_moe_block(config);
+    ov::ParameterVector params = base->get_parameters();
+    ov::Output<ov::Node> x = base->get_results()[0]->input_value(0);
+
+    auto make_lin = [&](const ov::Output<ov::Node>& in, size_t in_f, size_t out_f, size_t seed, const std::string& name) {
+        auto w = make_moe_weight({out_f, in_f}, -1, ov::element::f32, ov::element::f32, true, seed);
+        auto mm = std::make_shared<ov::op::v0::MatMul>(in, w, false, true);
+        mm->set_friendly_name(name);
+        return mm;
+    };
+
+    const size_t la_heads = 4;
+    const size_t la_k_dim = 8;
+    const size_t la_v_dim = 16;
+    const size_t qkv_dim = la_heads * (2 * la_k_dim + la_v_dim);
+    const size_t z_dim = la_heads * la_v_dim;
+
+    auto in_qkv = make_lin(x, config.hidden, qkv_dim, 501, "stateful_in_proj_qkv");
+    auto in_a = make_lin(x, config.hidden, la_heads, 502, "stateful_in_proj_a");
+    auto in_b = make_lin(x, config.hidden, la_heads, 503, "stateful_in_proj_b");
+    auto in_z = make_lin(x, config.hidden, z_dim, 504, "stateful_in_proj_z");
+
+    // Stateful causal Conv1D: ReadValue(conv_state) -> Concat -> GroupConvolution -> Swish
+    auto conv_var = std::make_shared<ov::op::util::Variable>(
+        ov::op::util::VariableInfo{ov::PartialShape{1, static_cast<int64_t>(qkv_dim), 3},
+                                   ov::element::f32,
+                                   "stateful_conv_state"});
+    auto conv_init = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, qkv_dim, 3}, {0.0f});
+    auto conv_rv = std::make_shared<ov::op::v6::ReadValue>(conv_init, conv_var);
+    auto qkv_t = std::make_shared<ov::op::v1::Transpose>(
+        in_qkv, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 2, 1}));
+    auto conv_in = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{conv_rv, qkv_t}, 2);
+    auto conv_w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{qkv_dim, 1, 1, 4}, {0.05f});
+    auto gconv = std::make_shared<ov::op::v1::GroupConvolution>(
+        conv_in, conv_w, ov::Strides{1}, ov::CoordinateDiff{0}, ov::CoordinateDiff{0}, ov::Strides{1});
+    auto conv_act = std::make_shared<ov::op::v1::Transpose>(
+        std::make_shared<ov::op::v4::Swish>(gconv),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 2, 1}));
+
+    auto qkv_split = std::make_shared<ov::op::v1::VariadicSplit>(
+        conv_act,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{-1}),
+        ov::op::v0::Constant::create(
+            ov::element::i64,
+            ov::Shape{3},
+            std::vector<int64_t>{static_cast<int64_t>(la_heads * la_k_dim),
+                                 static_cast<int64_t>(la_heads * la_k_dim),
+                                 static_cast<int64_t>(la_heads * la_v_dim)}));
+    auto to_4d = [&](const ov::Output<ov::Node>& t, size_t d) {
+        return std::make_shared<ov::op::v1::Reshape>(
+            t,
+            ov::op::v0::Constant::create(
+                ov::element::i64,
+                ov::Shape{4},
+                std::vector<int64_t>{1, -1, static_cast<int64_t>(la_heads), static_cast<int64_t>(d)}),
+            false);
+    };
+    auto gdn_var = std::make_shared<ov::op::util::Variable>(
+        ov::op::util::VariableInfo{ov::PartialShape{1, static_cast<int64_t>(la_heads), static_cast<int64_t>(la_k_dim), static_cast<int64_t>(la_v_dim)},
+                                   ov::element::f32,
+                                   "stateful_gdn_state"});
+    auto gdn_init = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, la_heads, la_k_dim, la_v_dim}, {0.0f});
+    auto gdn_rv = std::make_shared<ov::op::v6::ReadValue>(gdn_init, gdn_var);
+    auto gdn = std::make_shared<ov::op::internal::GatedDeltaNet>(
+        ov::OutputVector{to_4d(qkv_split->output(0), la_k_dim),
+                         to_4d(qkv_split->output(1), la_k_dim),
+                         to_4d(qkv_split->output(2), la_v_dim),
+                         gdn_rv,
+                         std::make_shared<ov::op::v4::SoftPlus>(in_a),
+                         std::make_shared<ov::op::v0::Sigmoid>(in_b)});
+    auto gdn_assign = std::make_shared<ov::op::v6::Assign>(gdn->output(1), gdn_var);
+    auto gdn_flat = std::make_shared<ov::op::v1::Reshape>(
+        gdn->output(0),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, -1, static_cast<int64_t>(z_dim)}),
+        false);
+    auto gated = std::make_shared<ov::op::v1::Multiply>(gdn_flat, std::make_shared<ov::op::v4::Swish>(in_z));
+    auto out_proj = make_lin(gated, z_dim, config.hidden, 505, "stateful_out_proj");
+    auto res = std::make_shared<ov::op::v1::Add>(x, out_proj);
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{res}, ov::SinkVector{gdn_assign}, params, "TPTestStatefulLA");
+    const auto report = analyze(model, 2);
+
+    EXPECT_TRUE(report->unclaimed.empty());
+    const auto claimed = roles(model);
+    for (const char* name : {"stateful_in_proj_qkv",
+                             "stateful_in_proj_a",
+                             "stateful_in_proj_b",
+                             "stateful_in_proj_z",
+                             "stateful_out_proj"}) {
+        ASSERT_TRUE(claimed.count(name)) << name;
+        EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::REPLICATED) << name;
+        EXPECT_EQ(claimed.at(name).collective, Collective::NONE) << name;
+        EXPECT_EQ(claimed.at(name).block, "TPReplicatedLinearAttentionBlock") << name;
     }
 }
 
