@@ -135,7 +135,8 @@ PagedQSAIndexerFusion::PagedQSAIndexerFusion(paged_attention::PaParams& pa_param
         pa_params.add("block_indices", ov::element::i32, ov::PartialShape{-1});
         pa_params.add("block_indices_begins", ov::element::i32, ov::PartialShape{-1});
 
-        // The caches use the main KV page table, so the page dimensions are dynamic.
+        // The caches use the main KV page table, so the page dimensions are dynamic. Keep cache precision dynamic;
+        // PagedQSAIndexer accepts cache precision independently of the floating-point activation precision.
         const auto layer = std::to_string(m_layer_index++);
         const auto add_cache = [&](const std::string& name, const ov::PartialShape& shape) {
             const auto cache = pa_params.add(name + "." + layer, ov::element::dynamic, shape);
