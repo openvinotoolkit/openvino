@@ -317,6 +317,11 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
     const auto& compute_type = Q.get_element_type();
     CHECK_VALID_NODE(node, compute_type != ov::element::dynamic, "Q input type must be static, got: ", compute_type);
 
+    // SDPA accumulates the softmax in at least f32, so only a narrower or differently rounded precision needs it.
+    const bool needs_softmax_cast = softmax_precision.is_static() && softmax_precision != compute_type &&
+                                    softmax_precision.bitwidth() <= compute_type.bitwidth();
+    const bool use_manual_path = softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad || needs_softmax_cast;
+
     // Build the additive attention mask (-inf for disallowed positions).
     ov::Output<ov::Node> attn_mask;
     if (has_attn_mask) {
@@ -330,7 +335,7 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
             attn_mask.get_element_type());
         if (attn_mask.get_element_type() == ov::element::boolean) {
             // opset-24+ always converts; opset-23 only when the manual path will be taken.
-            bool must_convert = is_opset24 || softcap > 0.0f || qk_matmul_output_mode >= 0 || is_causal;
+            bool must_convert = is_opset24 || use_manual_path || is_causal;
             if (must_convert)
                 attn_mask = convert_boolean_mask(attn_mask, compute_type);
         }
@@ -383,9 +388,8 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
     ov::Output<ov::Node> Y;
     ov::Output<ov::Node> qk_debug_output;
 
-    // opset-24+ forces the manual path when nonpad_kv_seqlen is present. The SDPA path does not honor
-    // softmax_precision: OpenVINO SDPA implementations accumulate the softmax in f32 already.
-    if (softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad) {
+    // opset-24+ forces the manual path when nonpad_kv_seqlen is present.
+    if (use_manual_path) {
         auto results = build_manual_attention(Q,
                                               K,
                                               V,
