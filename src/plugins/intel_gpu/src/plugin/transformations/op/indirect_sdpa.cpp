@@ -15,9 +15,11 @@ IndirectSDPA::IndirectSDPA(const OutputVector& data_inputs,
                            const std::vector<int64_t>& order_k,
                            const std::vector<int64_t>& order_v,
                            const std::vector<int64_t>& order_out,
-                           const ov::element::Type output_type)
-    : ov::intel_gpu::op::SDPA(data_inputs, is_causal, order_q, order_k, order_v, order_out, output_type)
-    , m_indirect_axis(indirect_axis) {
+                           const ov::element::Type output_type,
+                           const CausalMaskAlignment causal_mask_alignment,
+                           const int64_t sliding_window_size)
+    : ov::intel_gpu::op::SDPA(data_inputs, is_causal, order_q, order_k, order_v, order_out, output_type, causal_mask_alignment, sliding_window_size),
+      m_indirect_axis(indirect_axis) {
     auto beam_table_idx = data_inputs.size();
     set_argument(beam_table_idx, beam_table);
     validate_and_infer_types();
@@ -32,9 +34,20 @@ IndirectSDPA::IndirectSDPA(const OutputVector& data_inputs,
                            const std::vector<int64_t>& order_v,
                            const std::vector<int64_t>& order_out,
                            const QuantizationAttribute& quantization_attribute,
-                           const ov::element::Type output_type)
-    : ov::intel_gpu::op::SDPA(data_inputs, is_causal, order_q, order_k, order_v, order_out, quantization_attribute, output_type)
-    , m_indirect_axis(indirect_axis) {
+                           const ov::element::Type output_type,
+                           const CausalMaskAlignment causal_mask_alignment,
+                           const int64_t sliding_window_size)
+    : ov::intel_gpu::op::SDPA(data_inputs,
+                              is_causal,
+                              order_q,
+                              order_k,
+                              order_v,
+                              order_out,
+                              quantization_attribute,
+                              output_type,
+                              causal_mask_alignment,
+                              sliding_window_size),
+      m_indirect_axis(indirect_axis) {
     auto beam_table_idx = data_inputs.size();
     set_argument(beam_table_idx, beam_table);
     validate_and_infer_types();
@@ -55,7 +68,10 @@ std::shared_ptr<ov::Node> IndirectSDPA::clone_with_new_inputs(const ov::OutputVe
                                               m_order_k,
                                               m_order_v,
                                               m_order_out,
-                                              m_output_type);
+                                              m_quantization_attrs,
+                                              m_output_type,
+                                              m_causal_mask_alignment,
+                                              m_sliding_window_size);
     }
     return std::make_shared<IndirectSDPA>(data_inputs,
                                           new_args.back(),
@@ -65,8 +81,9 @@ std::shared_ptr<ov::Node> IndirectSDPA::clone_with_new_inputs(const ov::OutputVe
                                           m_order_k,
                                           m_order_v,
                                           m_order_out,
-                                          m_quantization_attrs,
-                                          m_output_type);
+                                          m_output_type,
+                                          m_causal_mask_alignment,
+                                          m_sliding_window_size);
 }
 
 void IndirectSDPA::validate_and_infer_types() {

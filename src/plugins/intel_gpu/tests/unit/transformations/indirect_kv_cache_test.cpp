@@ -8,6 +8,7 @@
 
 #include <string>
 #include <memory>
+#include <tuple>
 
 #include "openvino/core/model.hpp"
 #include "openvino/core/node_vector.hpp"
@@ -184,6 +185,78 @@ TEST_F(TransformationTestsF, IndirectKVCache4) {
         model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter_key, parameter_value, beam_idx, sdpa_q});
         comparator.enable(FunctionsComparator::ATTRIBUTES);
     }
+}
+
+// The lower-right causal alignment and the sliding window of the SDPA (the GQA decomposition's native causal form)
+// carry over to the IndirectSDPA.
+TEST_F(TransformationTestsF, IndirectKVCacheKeepsCausalAlignmentAndWindow) {
+    const std::vector<int64_t> order = {0, 1, 2, 3};
+    const auto alignment = ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT;
+    const int64_t window = 3;
+    auto make_cache_inputs = [](bool indirect) {
+        auto key_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 8, -1, 64}, ov::element::f16, "v0"});
+        auto value_variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{1, 8, -1, 64}, ov::element::f16, "v1"});
+        auto parameter_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 8, -1, 64});
+        auto parameter_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 8, -1, 64});
+        auto beam_idx = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1});
+        auto sdpa_q = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 32, -1, 64});
+        auto key_past = std::make_shared<ov::intel_gpu::op::ReadValue>(key_variable);
+        auto value_past = std::make_shared<ov::intel_gpu::op::ReadValue>(value_variable);
+        std::shared_ptr<ov::intel_gpu::op::KVCache> key_cache;
+        std::shared_ptr<ov::intel_gpu::op::KVCache> value_cache;
+        if (indirect) {
+            key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_past, parameter_key, beam_idx, key_variable, 2, 0, ov::element::f16);
+            value_cache = std::make_shared<ov::intel_gpu::op::KVCache>(value_past, parameter_value, beam_idx, value_variable, 2, 0, ov::element::f16);
+        } else {
+            auto axis = std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{}, 0);
+            auto key_gather_past = std::make_shared<ov::op::v8::Gather>(key_past, beam_idx, axis);
+            auto value_gather_past = std::make_shared<ov::op::v8::Gather>(value_past, beam_idx, axis);
+            key_cache = std::make_shared<ov::intel_gpu::op::KVCache>(key_gather_past, parameter_key, key_variable, 2, ov::element::f16);
+            value_cache = std::make_shared<ov::intel_gpu::op::KVCache>(value_gather_past, parameter_value, value_variable, 2, ov::element::f16);
+        }
+        return std::make_tuple(ov::ParameterVector{parameter_key, parameter_value, beam_idx, sdpa_q},
+                               ov::OutputVector{sdpa_q, key_cache, value_cache},
+                               key_cache);
+    };
+    {
+        auto [params, inputs, key_cache] = make_cache_inputs(false);
+        auto sdpa = std::make_shared<ov::intel_gpu::op::SDPA>(inputs, true, order, order, order, order, ov::element::dynamic, alignment, window);
+        model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)}, params);
+        manager.register_pass<IndirectKVCache>();
+    }
+    {
+        auto [params, inputs, key_cache] = make_cache_inputs(true);
+        auto sdpa = std::make_shared<
+            ov::intel_gpu::op::IndirectSDPA>(inputs, key_cache->output(1), true, 0, order, order, order, order, ov::element::dynamic, alignment, window);
+        model_ref = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)}, params);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+}
+
+// A clone keeps the causal alignment, the sliding window and the (absent) KV-cache compression.
+TEST(IndirectSDPATest, CloneKeepsCausalAlignmentWindowAndCompression) {
+    const std::vector<int64_t> order = {0, 1, 2, 3};
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 32, -1, 64});
+    auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 8, -1, 64});
+    auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{1, 8, -1, 64});
+    auto beam_table = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, -1});
+    auto sdpa = std::make_shared<ov::intel_gpu::op::IndirectSDPA>(ov::OutputVector{q, k, v},
+                                                                  beam_table,
+                                                                  true,
+                                                                  0,
+                                                                  order,
+                                                                  order,
+                                                                  order,
+                                                                  order,
+                                                                  ov::element::dynamic,
+                                                                  ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT,
+                                                                  3);
+    const auto clone = ov::as_type_ptr<ov::intel_gpu::op::IndirectSDPA>(sdpa->clone_with_new_inputs(sdpa->input_values()));
+    ASSERT_NE(clone, nullptr);
+    EXPECT_EQ(clone->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    EXPECT_EQ(clone->get_sliding_window_size(), 3);
+    EXPECT_FALSE(clone->get_kv_compressed());
+    EXPECT_EQ(clone->get_indirect_axis(), 0);
 }
 
 TEST_F(TransformationTestsF, IndirectKVCache5) {
