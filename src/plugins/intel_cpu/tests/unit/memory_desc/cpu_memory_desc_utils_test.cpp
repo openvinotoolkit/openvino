@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "memory_desc/cpu_memory_desc_utils.h"
+
 #include <gtest/gtest.h>
 
 #include <climits>
@@ -11,7 +13,7 @@
 #include <vector>
 
 #include "memory_desc/cpu_blocked_memory_desc.h"
-#include "memory_desc/cpu_memory_desc_utils.h"
+#include "nodes/common/blocked_desc_creator.h"
 #include "openvino/core/shape.hpp"
 #include "openvino/core/strides.hpp"
 #include "openvino/core/type/element_type.hpp"
@@ -148,13 +150,17 @@ TEST_P(GenerateCpuBlockedMemoryDescSubByteTest, ZeroSizedTensorKeepsShape) {
     EXPECT_EQ(desc->getShape().getStaticDims(), VectorDims({0, cols}));
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    SubByteTypes,
-    GenerateCpuBlockedMemoryDescSubByteTest,
-    ::testing::Values(ov::element::u2, ov::element::u4, ov::element::i4, ov::element::nf4, ov::element::f4e2m1),
-    [](const ::testing::TestParamInfo<ov::element::Type>& info) {
-        return info.param.get_type_name();
-    });
+INSTANTIATE_TEST_SUITE_P(SubByteTypes,
+                         GenerateCpuBlockedMemoryDescSubByteTest,
+                         ::testing::Values(ov::element::u1,
+                                           ov::element::u2,
+                                           ov::element::u4,
+                                           ov::element::i4,
+                                           ov::element::nf4,
+                                           ov::element::f4e2m1),
+                         [](const ::testing::TestParamInfo<ov::element::Type>& info) {
+                             return info.param.get_type_name();
+                         });
 
 TEST(GenerateCpuBlockedMemoryDescTest, NonByteAlignedBitWidthFallsBackToRowMajorStrides) {
     // u3 values straddle byte boundaries, so byte strides are not representable.
@@ -168,10 +174,21 @@ TEST(GenerateCpuBlockedMemoryDescTest, NonByteAlignedBitWidthFallsBackToRowMajor
 
 TEST(CpuBlockedMemoryDescTest, SubByteMemSizeIsBitPacked) {
     for (const auto& [type, dims, bytes] : {std::tuple{ov::element::u1, VectorDims{2, 8}, size_t{2}},
-                                             std::tuple{ov::element::u1, VectorDims{3, 5}, size_t{2}},
-                                             std::tuple{ov::element::u2, VectorDims{2, 8}, size_t{4}},
-                                             std::tuple{ov::element::u4, VectorDims{2, 8}, size_t{8}}}) {
+                                            std::tuple{ov::element::u1, VectorDims{3, 5}, size_t{2}},
+                                            std::tuple{ov::element::u2, VectorDims{2, 8}, size_t{4}},
+                                            std::tuple{ov::element::u4, VectorDims{2, 8}, size_t{8}}}) {
         SCOPED_TRACE(type.get_type_name());
         EXPECT_EQ(CpuBlockedMemoryDesc(type, Shape{dims}).getCurrentMemSize(), bytes);
+    }
+}
+
+TEST(CpuBlockedMemoryDescTest, U1NspcDescriptorPacksWholeBytesPerPixel) {
+    const auto& nspcCreator = BlockedDescCreator::getCommonCreators().at(LayoutType::nspc);
+    for (const size_t channels : {1UL, 3UL, 5UL, 8UL, 12UL, 33UL}) {
+        SCOPED_TRACE(channels);
+        const size_t pixels = 1 * 256;
+        const auto desc = nspcCreator->createDesc(ov::element::u1, Shape{VectorDims{1, channels, 1, 256}});
+        EXPECT_EQ(desc.getCurrentMemSize(), pixels * ((channels + 7) / 8));
+        EXPECT_EQ(desc.getStrides().at(2), (channels + 7) / 8 * 8);
     }
 }
