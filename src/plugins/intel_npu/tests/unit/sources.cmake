@@ -42,9 +42,12 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/insert_vocab_sub128_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kokoro_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kv_cache_block_manager_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/kv_cache_block_manager_test_access.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_block_kv_test_harness.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_compiled_model_factory_options_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_mode_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_prefix_caching_block_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_test_helpers.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_u2_vocabulary_host_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/moe_transformation_test.cpp
