@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-13-40-39-040-48311470471",
+  "timestamp": "2026-12-09T13:40:39Z",
+  "run_id": "48311470471",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48311470471",
+  "workflow_name": "Manylinux 2_28",
+  "pr_number": "40805",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40805",
+  "author": "praasz",
+  "category": "Code Issue",
+  "title": "GPU plugin build fails: undeclared OV_CAPTURE_CPY_AND_THIS in fuse_moe_shared_expert.cpp",
+  "signature": "'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope|Code Issue",
+  "signature_hash": "dd17ac9a421ab56a",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build",
+      "conclusion": "failure",
+      "symptom": "CMake build of ov_gpu_unit_tests / openvino_intel_gpu_plugin fails in fuse_moe_shared_expert.cpp: OV_CAPTURE_CPY_AND_THIS undeclared, followed by cascading 'not captured' errors; gmake exits with Error 2 (exit code 2 in Build OpenVINO step)."
+    },
+    {
+      "name": "ci/gha_overall_status_manylinux_2_28",
+      "conclusion": "failure",
+      "symptom": "Overall status gate fails in step 'Check status of all jobs' because the Build job failed; no independent error."
+    }
+  ],
+  "key_errors": [
+    "fuse_moe_shared_expert.cpp:181:43: error: 'OV_CAPTURE_CPY_AND_THIS' was not declared in this scope | 181 |     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {",
+    "fuse_moe_shared_expert.cpp:184:81: error: 'moe_m' is not captured",
+    "fuse_moe_shared_expert.cpp:186:36: error: 'this' was not captured for this lambda function",
+    "fuse_moe_shared_expert.cpp:260:40: error: 'gate_gate_wei_m' is not captured",
+    "fuse_moe_shared_expert.cpp:282:99: error: no matching function for call to 'ov::Shape::Shape(<brace-enclosed initializer list>)'",
+    "gmake[2]: *** [src/plugins/intel_gpu/tests/unit/CMakeFiles/ov_gpu_unit_tests.dir/__/__/src/plugin/transformations/...] Error 2",
+    "gmake: *** [Makefile:166: all] Error 2"
+  ],
+  "root_cause": "PR #40805 removes the OV_CAPTURE_CPY_AND_THIS workaround macro from src/common/util/include/openvino/util/pp.hpp. The GPU source src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp, which is present on master (local checkout 21c22105), still uses [OV_CAPTURE_CPY_AND_THIS] at lines 92 and 181 and is not among the PR changed files visible in pr-info.json (first 100 of 212 entries; the rest were not readable). With the macro undefined GCC rejects the capture list at line 181, and the lambda body then reports cascading 'not captured' and 'this not captured' errors (lines 184-282), which stops ov_gpu_unit_tests and the Build job. The error is deterministic and is a merge interaction between master and PR #40805, not a flaky or infrastructure failure.",
+  "reproduction_steps": "On a tree where PR #40805 is applied to master, build the GPU plugin with C++20 on Linux: cmake --build <build-dir> --target openvino_intel_gpu_plugin ov_gpu_unit_tests. The error appears at fuse_moe_shared_expert.cpp:181:43 because the macro is no longer defined.",
+  "recommended_actions": [
+    "Replace [OV_CAPTURE_CPY_AND_THIS] with [=, this] at src/plugins/intel_gpu/src/plugin/transformations/fuse_moe_shared_expert.cpp lines 92 and 181 (the callbacks use members transformation_callback and config, so this capture is required).",
+    "After merging master into PR #40805, run: grep -rn OV_CAPTURE_CPY_AND_THIS src docs and convert every remaining use, since master gained new uses after the PR branched.",
+    "Re-run the Manylinux 2_28 merge-queue pipeline on the updated head."
+  ],
+  "prevention_strategies": "When a PR removes or renames a shared macro, grep the whole tree on the rebased branch (not only the files in the PR diff) before merge-queue entry. A rebase of PR #40805 onto master would have caught this file.",
+  "historical_context": "Same signature dd17ac9a421ab56a seen three times earlier on 2026-12-09: run 48274955918 (Linux Ubuntu 24.04, PR 40805, 10:08 UTC), run 48275987419 (Clang-tidy, PR 40590, 10:43 UTC), run 48276129416 (Windows VS 2022, PR 40680, 11:34 UTC). This is the fourth occurrence; no prior fix has landed. Pattern count is now 4."
+}
