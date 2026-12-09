@@ -197,7 +197,7 @@ public:
     /**
      * @brief Number of manifest entries matching (@p device, @p tag) - no section payload is read.
      * @note Matches the tag id and the reserved bytes exactly, as #IWriter::add_section() writes them; a bare
-     * #SectionTag converts to a #SectionTagReserved with zero reserved bytes. The inline/pointer flag is ignored.
+     * #SectionTag converts to a #SectionTagReserved with zeros as reserved bytes. The inline/pointer flag is ignored.
      *
      * @param device The device ID to match.
      * @param tag The tag and reserved bytes to match.
@@ -214,7 +214,8 @@ public:
 
     /**
      * @brief Finds the first manifest entry matching (@p device, @p tag) and returns a #Section handle for it.
-     * @note Matches like #count().
+     * @note Matches the tag id and the reserved bytes exactly, as #IWriter::add_section() writes them; a bare
+     * #SectionTag converts to a #SectionTagReserved with zeros as reserved bytes. The inline/pointer flag is ignored.
      *
      * @param device The device ID to match.
      * @param tag The tag and reserved bytes to match.
@@ -232,7 +233,8 @@ public:
     /**
      * @brief Finds all manifest entries matching (@p device, @p tag) and returns a #Section handle for each, in
      * manifest order.
-     * @note Matches like #count().
+     * @note Matches the tag id and the reserved bytes exactly, as #IWriter::add_section() writes them; a bare
+     * #SectionTag converts to a #SectionTagReserved with zeros as reserved bytes. The inline/pointer flag is ignored.
      *
      * @param device The device ID to match.
      * @param tag The tag and reserved bytes to match.
@@ -251,7 +253,7 @@ public:
      * @brief Runs @p decoder over the first manifest entry matching (@p device, @p tag).
      * @note Returns std::nullopt if no matching entry is found, or if @p decoder itself returns std::nullopt.
      * @param device The device ID to match.
-     * @param tag The tag and reserved bytes to match - see #count().
+     * @param tag The tag and reserved bytes to match - see #count() for more details on how the matching is performed.
      * @param decoder The decoder to run over the matching section.
      * @return A decoded value if the section is found and the decoder succeeds; otherwise, `std::nullopt`.
      */
@@ -275,14 +277,12 @@ public:
      * @note If no matching entries are found, an empty vector is returned.
      *
      * @param device The device ID to match.
-     * @param tag The tag and reserved bytes to match - see #count().
+     * @param tag The tag and reserved bytes to match - see #count() for more details on how the matching is performed.
      * @param decoder The decoder to run over the matching sections.
      * @return A vector of decoded values for the matching sections that the decoder accepts.
      */
     template <typename T>
-    std::vector<T> decode_all(DeviceId device,
-                              const SectionTagReserved& tag,
-                              const SectionDecoder<T>& decoder) const {
+    std::vector<T> decode_all(DeviceId device, const SectionTagReserved& tag, const SectionDecoder<T>& decoder) const {
         std::vector<T> result;
         for (const auto& found : sections(device, tag)) {
             if (auto value = decoder(found)) {
