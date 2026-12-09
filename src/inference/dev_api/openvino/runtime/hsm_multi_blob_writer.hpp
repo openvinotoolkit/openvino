@@ -20,7 +20,8 @@ namespace ov::runtime::hsm {
 inline namespace v1 {
 
 /**
- * @brief Owns one multi-blob file and hands out places to write blobs to, each starting at a #blob_alignment
+ * @brief Owns one multi-blob file and hands out places to write blobs to, each starting at an
+ * `ov::util::min_page_alignment`
  * boundary. The caller (e.g. a DeferredWriter) does the writing.
  * @note It doesn't check what is written, doesn't write the shared-context blob, and takes no file lock.
  * One instance uses either #next_stream() or #next_buffer(), never both - create a new instance to switch.
@@ -44,7 +45,7 @@ public:
 
     /**
      * @brief Starts a new blob and returns the stream to write it to.
-     * Every call starts a new blob: the end of the file is zero-padded to the next #blob_alignment boundary and
+     * Every call starts a new blob: the end of the file is zero-padded to the next page-alignment boundary and
      * the stream is positioned there. Write exactly one blob per call; the last blob is not padded.
      * @return A seekable stream owned by this writer; write errors are left in its state.
      * @throw ov::Exception if #next_buffer() was already used on this writer.
@@ -53,7 +54,7 @@ public:
 
     /**
      * @brief Starts a new blob of exactly @p size bytes and returns a writable mapping of it.
-     * Every call starts a new blob: the file grows to the next #blob_alignment boundary (zero-filled) plus
+     * Every call starts a new blob: the file grows to the next page-alignment boundary (zero-filled) plus
      * @p size. The last blob is not padded.
      * @return The mapped bytes; valid until the next call or the writer's destruction.
      * @throw ov::Exception if #next_stream() was already used on this writer, or the file can't be grown.

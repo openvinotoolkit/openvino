@@ -26,7 +26,7 @@ namespace {
 
 using hsm::MultiBlobWriter;
 
-constexpr auto alignment = hsm::blob_alignment;
+constexpr auto alignment = ov::util::min_page_alignment;
 
 std::string read_file(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);

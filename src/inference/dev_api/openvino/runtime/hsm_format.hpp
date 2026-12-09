@@ -81,12 +81,6 @@ struct FormatVersion {
 };
 
 /**
- * @brief Every container in a multi-blob file starts at a multiple of this, counted from the file start; the
- * gap after the previous container is zero-filled. The file may or may not end with such padding.
- */
-inline constexpr size_t blob_alignment = 4096;
-
-/**
  * @brief Fixed header at offset 0 of every HSM v1.x container. Compatibility lives in sections/manifest
  * entries, not in this header's layout.
  *
@@ -474,8 +468,8 @@ private:
  * @brief View over a multi-blob HSM file, providing access to individual blob containers.
  *
  * This class allows iterating over and accessing the #BlobMagic::single containers within a multi-blob HSM file,
- * skipping over shared-context containers and the zero padding up to the next #blob_alignment boundary.
- * @note The view must start at the file start (or at a #blob_alignment boundary of the file).
+ * skipping over shared-context containers and the zero padding up to the next `ov::util::min_page_alignment`
+ * boundary, where every container starts.
  */
 class OPENVINO_RUNTIME_API MultiBlobView {
 public:

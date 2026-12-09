@@ -88,9 +88,9 @@ std::ostream& MultiBlobWriter::next_stream() {
     }
     m_stream->seekp(0, std::ios::end);
     if (const auto end = m_stream->tellp(); end != std::streampos(-1)) {
-        static constexpr std::array<char, blob_alignment> zeros{};
+        static constexpr std::array<char, ov::util::min_page_alignment> zeros{};
         const auto end_offset = static_cast<size_t>(std::streamoff(end));
-        const auto padding = ov::util::align_size_up(end_offset, blob_alignment) - end_offset;
+        const auto padding = ov::util::align_size_up(end_offset, ov::util::min_page_alignment) - end_offset;
         m_stream->write(zeros.data(), static_cast<std::streamsize>(padding));
     }
     return *m_stream;
@@ -108,7 +108,7 @@ std::span<std::byte> MultiBlobWriter::next_buffer(size_t size) {
                     "HSM multi-blob writer: file size exceeds the addressable range: ",
                     m_path);
     const auto end = static_cast<size_t>(file_size);
-    const auto start = ov::util::align_size_up_overflow(end, blob_alignment);
+    const auto start = ov::util::align_size_up_overflow(end, ov::util::min_page_alignment);
     OPENVINO_ASSERT(start && size <= std::numeric_limits<size_t>::max() - *start,
                     "HSM multi-blob writer: a blob of ",
                     size,

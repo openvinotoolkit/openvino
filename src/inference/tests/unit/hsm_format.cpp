@@ -65,9 +65,9 @@ std::vector<uint8_t> make_multi_blob_container(size_t blob_count) {
     return buffer;
 }
 
-// Appends `container` at the next blob_alignment boundary of `buffer`, zero-filling the gap.
+// Appends `container` at the next page-alignment boundary of `buffer`, zero-filling the gap.
 void append_aligned(std::vector<uint8_t>& buffer, const std::vector<uint8_t>& container) {
-    buffer.resize(ov::util::align_size_up(buffer.size(), hsm::blob_alignment));
+    buffer.resize(ov::util::align_size_up(buffer.size(), ov::util::min_page_alignment));
     buffer.insert(buffer.end(), container.begin(), container.end());
 }
 
@@ -531,7 +531,7 @@ TEST(HsmMultiBlobViewTest, reads_multiple_blobs) {
 
 TEST(HsmMultiBlobViewTest, reads_a_file_with_final_padding) {
     auto blob = make_multi_blob_file(2);
-    blob.resize(ov::util::align_size_up(blob.size(), hsm::blob_alignment));
+    blob.resize(ov::util::align_size_up(blob.size(), ov::util::min_page_alignment));
     const hsm::MultiBlobView view(blob.data(), blob.size());
 
     EXPECT_EQ(view.blob_count(), 2u);
@@ -571,7 +571,7 @@ TEST(HsmMultiBlobViewTest, stops_on_oversized_total_size) {
 
 TEST(HsmMultiBlobViewTest, stops_on_invalid_magic) {
     auto blob = make_multi_blob_file(1);
-    const auto second_container_offset = hsm::blob_alignment;
+    const auto second_container_offset = ov::util::min_page_alignment;
     blob[second_container_offset] = 'X';  // corrupt the blob's magic to neither single nor multi
 
     const hsm::MultiBlobView view(blob.data(), blob.size());
