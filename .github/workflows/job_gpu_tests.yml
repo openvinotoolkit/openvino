@@ -39,6 +39,11 @@ on:
         type: boolean
         required: false
         default: false
+      python-version:
+        description: 'Python version to use for the tests'
+        type: string
+        required: false
+        default: '3.14'
 
 permissions: read-all
 
@@ -94,6 +99,13 @@ jobs:
       - name: Verify devices
         timeout-minutes: 5
         run: clinfo
+
+      - name: Setup Python ${{ inputs.python-version }}
+        uses: ./.github/actions/setup_python
+        with:
+          version: ${{ inputs.python-version }}
+          set-pip-install-path: 'false'
+          self-hosted-runner: 'true'
 
       #
       # Samples
