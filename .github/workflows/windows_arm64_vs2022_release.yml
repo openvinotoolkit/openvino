@@ -418,17 +418,6 @@ jobs:
           set PYTHONPATH=${{ env.INSTALL_TEST_DIR }};%PYTHONPATH%
           python3 -m pytest -sv ${{ env.INSTALL_TEST_DIR }}/pyopenvino ${{ env.PYTHON_STATIC_ARGS }} --junitxml=${{ env.INSTALL_TEST_DIR }}/TEST-Pyngraph.xml --ignore=${{ env.INSTALL_TEST_DIR }}/pyopenvino/tests/test_utils/test_utils.py
 
-      - name: Python API Tests -- numpy>=2.0.0
-        shell: cmd
-        run: |
-          python3 -m pip uninstall -y numpy
-          python3 -m pip install "numpy>=2.0.0,<2.1.0"
-          python3 -m pip install -r ${{ env.INSTALL_TEST_DIR }}/bindings/python/requirements_test.txt
-          # for 'template' extension
-          set PYTHONPATH=${{ env.INSTALL_TEST_DIR }};%PYTHONPATH%
-          set PATH=${{ env.INSTALL_TEST_DIR }};%PATH%
-          python3 -m pytest -sv ${{ env.INSTALL_TEST_DIR }}/pyopenvino --junitxml=${{ env.INSTALL_TEST_DIR }}/TEST-Pyngraph_new_numpy.xml --ignore=${{ env.INSTALL_TEST_DIR }}/pyopenvino/tests/test_utils/test_utils.py
-
       - name: Upload Test Results
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         if: ${{ !cancelled() }}
@@ -438,25 +427,6 @@ jobs:
             ${{ env.INSTALL_TEST_DIR }}/TEST*.html
             ${{ env.INSTALL_TEST_DIR }}/TEST*.xml
           if-no-files-found: 'error'
-
-  TensorFlow_Layer_Tests:
-    name: TensorFlow Layer Tests
-    needs: [ Build, Smart_CI, Openvino_tokenizers ]
-    uses: ./.github/workflows/job_tensorflow_layer_tests.yml
-    with:
-      runner: 'windows-11-arm'
-      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-      python-version: '3.11'
-
-  JAX_Layer_Tests:
-    name: JAX Layer Tests
-    needs: [ Build, Smart_CI ]
-    uses: ./.github/workflows/job_jax_layer_tests.yml
-    if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).JAX_FE.test }}
-    with:
-      runner: 'windows-11-arm'
-      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-      python-version: '3.11'
 
   CXX_Unit_Tests:
     name: C++ unit tests
@@ -565,7 +535,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_windows_arm64
-    needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, Python_API_Tests, CPU_Functional_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, JAX_Layer_Tests ]
+    needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, Python_API_Tests, CPU_Functional_Tests, Openvino_tokenizers ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

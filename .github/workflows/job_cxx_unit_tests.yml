@@ -57,7 +57,7 @@ jobs:
       SOURCE_COMMAND: ${{ contains(inputs.runner, 'linux') && 'source' || '.' }}
       SETUPVARS: ${{ github.workspace }}/install/${{ contains(inputs.runner, 'win') && 'setupvars.ps1' || 'setupvars.sh' }}
       # skip flaky short/long path mismatch on Win ARM64
-      GTEST_FILTER: ${{ inputs.runner == 'windows-11-arm' && '--gtest_filter=-SanitizePathTest.valid_nested_relative_path' || '' }}
+      OV_UTIL_GTEST_ARGS: ${{ inputs.runner == 'windows-11-arm' && '--gtest_filter=-SanitizePathTest.valid_nested_relative_path' || '' }}
       # Precision issues on ARM CPU (Windows ARM64 only) - Ticket 122663
       ONNX_FE_GTEST_FILTER: ${{ inputs.runner == 'windows-11-arm' && '-*IE_GPU*:*attention_extra_add:*lp_pool_p3_dilations:*lstm_fwd_with_clip_const:*rnn_rev_clip_const:*rnn_fwd_bias_initial_h_const:*rnn_bidirectional:*rnn_bidirectional_layout_1' || '-*IE_GPU*' }}
     steps:
@@ -194,7 +194,7 @@ jobs:
         if: ${{ runner.os != 'macOS' }} # Ticket: 134469
         run: |
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
-          ${{ env.INSTALL_TEST_DIR }}/ov_util_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-CommonUtilTests.xml ${{ env.GTEST_FILTER }}
+          ${{ env.INSTALL_TEST_DIR }}/ov_util_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-CommonUtilTests.xml ${{ env.OV_UTIL_GTEST_ARGS }}
 
       - name: Snippets func tests
         if: fromJSON(inputs.affected-components).snippets.test
@@ -253,7 +253,7 @@ jobs:
         if: ${{ runner.os != 'macOS' }} # Ticket: 134469
         run: |
           ${{ env.SOURCE_COMMAND }} ${{ env.SETUPVARS }}
-          ${{ env.INSTALL_TEST_DIR }}/ov_util_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-ov_util_tests.xml ${{ env.GTEST_FILTER }}
+          ${{ env.INSTALL_TEST_DIR }}/ov_util_tests --gtest_print_time=1 --gtest_output=xml:${{ env.INSTALL_TEST_DIR }}/TEST-ov_util_tests.xml ${{ env.OV_UTIL_GTEST_ARGS }}
 
       - name: OpenVINO C API tests
         if: ${{ fromJSON(inputs.affected-components).C_API.test }}
