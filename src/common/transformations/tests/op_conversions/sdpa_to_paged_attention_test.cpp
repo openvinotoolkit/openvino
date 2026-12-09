@@ -7661,7 +7661,6 @@ TEST(SDPAToPA_SelectiveSSM_Unconvertible, StatefulSSMLeftInGraphThrows) {
                                                      /*num_groups=*/2,
                                                      /*head_dim=*/8,
                                                      /*state_size=*/16,
-                                                     /*with_post_loop=*/false,
                                                      /*break_body=*/false,
                                                      /*plain_parameter_state=*/true);
     model->add_parameters(ssm_model->get_parameters());

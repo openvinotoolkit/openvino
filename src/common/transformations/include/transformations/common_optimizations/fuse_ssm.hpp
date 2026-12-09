@@ -4,63 +4,13 @@
 #pragma once
 
 #include "openvino/pass/graph_rewrite.hpp"
+#include "transformations/common_optimizations/remove_concat_slice_after_loop.hpp"
 #include "transformations_visibility.hpp"
 
 namespace ov::pass {
 
-/**
- * @ingroup ov_transformation_common_api
- * @brief Removes the flatten/Concat/Slice/Reshape pattern inserted after the SSM Loop and
- *        reconnects the consumers directly to the Loop outputs.
- *
- * The exporter packs the Loop's two results (the main output and the final recurrent state) into a
- * single tensor to satisfy a single-output op interface: each result is flattened to 1D and
- * concatenated; downstream the blob is sliced back into two segments and reshaped to the original
- * shapes. This flatten/Concat/Slice/Reshape round-trip is a semantic identity. This pass detects it
- * and rewires the consumers straight to `Loop` output 0 (output) and output 1 (recurrent state),
- * which both removes the redundant glue and exposes the native two-output Loop that
- * `FuseSSMLoop` then replaces with `SelectiveSSM`.
- *
- * Before:
- *  ┌──────────────┐        ┌──────────────┐
- *  │ Loop output0 │        │ Loop output1 │
- *  │  (output)    │        │   (state)    │
- *  └──────┬───────┘        └──────┬───────┘
- *         │                       │
- *  ┌──────┴───────┐        ┌──────┴───────┐
- *  │ Reshape([-1])│        │ Reshape([-1])│   flatten each result to 1D
- *  └──────┬───────┘        └──────┬───────┘
- *         │                       │
- *         └───────────┬───────────┘
- *                     │
- *              ┌──────┴──────┐
- *              │   Concat    │                pack both into one 1D blob
- *              └──────┬──────┘
- *              ┌──────┴───────┐
- *          ┌───┴───┐      ┌───┴───┐
- *          │ Slice │      │ Slice │           cut the blob back into two segments
- *          └───┬───┘      └───┬───┘
- *          ┌───┴────┐     ┌───┴────┐
- *          │Reshape │     │Reshape │          restore original shapes
- *          └───┬────┘     └───┬────┘
- *              │              │
- *        [?,?,H,P]        [?,H,P,N]
- *          (output)         (state)
- *
- * After (glue removed, consumers wired to Loop outputs directly):
- *  ┌──────────────┐        ┌──────────────┐
- *  │ Loop output0 │        │ Loop output1 │
- *  └──────┬───────┘        └──────┬───────┘
- *         │                       │
- *    [?,?,H,P]               [?,H,P,N]
- *     (output)                 (state)
- */
-
-class TRANSFORMATIONS_API RemoveConcatSliceAfterLoopSSM : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("RemoveConcatSliceAfterLoopSSM");
-    RemoveConcatSliceAfterLoopSSM();
-};
+// Compatibility name for the shared Loop output cleanup pass.
+using RemoveConcatSliceAfterLoopSSM = RemoveConcatSliceAfterLoop;
 
 /**
  * @ingroup ov_transformation_common_api

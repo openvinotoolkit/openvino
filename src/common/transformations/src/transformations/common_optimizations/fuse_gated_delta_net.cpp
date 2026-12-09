@@ -130,59 +130,6 @@ bool matches_linear_attention_loop(const std::shared_ptr<ov::Node>& node) {
 
 }  // namespace
 
-ov::pass::RemoveConcatSliceAfterLoop::RemoveConcatSliceAfterLoop() {
-    auto value = pattern::any_input(pattern::shape_matches("[?, head_num, ?, v_head_size]"));
-    auto init_state = pattern::any_input(pattern::rank_equals((4)));
-
-    auto loop_inputs = ov::OutputVector{pattern::any_input(),
-                                        pattern::any_input(),
-                                        pattern::any_input(),
-                                        pattern::any_input(),
-                                        value,
-                                        pattern::any_input(),
-                                        pattern::any_input(),
-                                        init_state,
-                                        pattern::any_input()};
-
-    auto loop = pattern::wrap_type_strict_index<ov::op::v5::Loop>(loop_inputs);
-
-    auto reshape_core_attn = pattern::wrap_type<v1::Reshape>({loop->output(0), {-1}});
-    auto reshape_core_state = pattern::wrap_type<v1::Reshape>({loop->output(1), {-1}});
-    auto concat_loop = pattern::wrap_type<v0::Concat>({reshape_core_attn, reshape_core_state}, {{"axis", 0}});
-    auto out_numel = pattern::any_input(pattern::has_static_shape());
-    auto slice_attn = pattern::wrap_type<ov::op::v8::Slice>({concat_loop, {0}, out_numel, {1}, {0}});
-    auto reshape_attn = pattern::wrap_type<v1::Reshape>({slice_attn, pattern::any_input()},
-                                                        pattern::shape_matches("[?, head_num, ?, v_head_size]"));
-    auto slice_state = pattern::wrap_type<ov::op::v8::Slice>({concat_loop, out_numel, pattern::any_input(), {1}, {0}});
-    auto reshape_state =
-        pattern::wrap_type<v1::Reshape>({slice_state, pattern::any_input()},
-                                        pattern::shape_matches("[?, head_num, k_head_size, v_head_size]"));
-    ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
-        const auto& pattern_map = m.get_pattern_value_map();
-        bool changed = false;
-        auto loop_node = m.get_pattern_map().at(loop);
-        if (pattern_map.count(reshape_attn)) {
-            auto reshape_attn_out = pattern_map.at(reshape_attn);
-            if (!ov::replace_output_update_name(pattern_map.at(reshape_attn), loop_node->output(0))) {
-                reshape_attn_out.replace(loop_node->output(0));
-            }
-            changed = true;
-        }
-
-        if (pattern_map.count(reshape_state)) {
-            auto reshape_state_out = pattern_map.at(reshape_state);
-            if (!ov::replace_output_update_name(reshape_state_out, loop_node->output(1))) {
-                reshape_state_out.replace(loop_node->output(1));
-            }
-            changed = true;
-        }
-        return changed;
-    };
-
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(reshape_attn | reshape_state, "RemoveConcatSliceAfterLoop");
-    register_matcher(m, callback);
-}
-
 ov::pass::FuseGDNLoop::FuseGDNLoop() {
     // fuse standalone loop into a single GatedDeltaNet op
     auto query = pattern::any_input(pattern::shape_matches("[?, head_num, ?, qk_head_size]"));
@@ -522,7 +469,6 @@ bool ov::pass::GatedDeltaNetFusion::run_on_model(const std::shared_ptr<ov::Model
     RUN_ON_MODEL_SCOPE(GatedDeltaNetFusion);
     ov::pass::SymbolicOptimizations symbolic_optimizations(false, get_pass_config());
     auto symbolic_ctx_manager = symbolic_optimizations.get_manager();
-    symbolic_ctx_manager->register_pass<ov::pass::RemoveConcatSliceAfterLoop>();
     symbolic_ctx_manager->register_pass<ov::pass::FuseGDNLoop>();
     // remove redundant transpose after loop fusion, which are inserted by FuseGDNLoop
     symbolic_ctx_manager->register_pass<ov::pass::TransposeFuse>();

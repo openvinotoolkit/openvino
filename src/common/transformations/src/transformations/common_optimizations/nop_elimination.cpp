@@ -50,6 +50,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/log.hpp"
 #include "openvino/util/util.hpp"
+#include "transformations/common_optimizations/remove_concat_slice_after_loop.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
@@ -1382,6 +1383,7 @@ PrepareShapeOpsForEliminationAroundBE::PrepareShapeOpsForEliminationAroundBE() {
 
 ov::pass::NopElimination::NopElimination(bool use_shape_for_elimination) {
     // shape-agnostic transformations
+    ADD_MATCHER_FOR_THIS(RemoveConcatSliceAfterLoop)
     ADD_MATCHER_FOR_THIS(EliminatePad)
     ADD_MATCHER_FOR_THIS(EliminateReduceReshape)
     ADD_MATCHER_FOR_THIS(EliminateConvert)

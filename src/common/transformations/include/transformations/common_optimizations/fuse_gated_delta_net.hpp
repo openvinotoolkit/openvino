@@ -10,17 +10,6 @@ namespace ov::pass {
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief Remove Concat of Loop
- */
-
-class TRANSFORMATIONS_API RemoveConcatSliceAfterLoop : public ov::pass::MatcherPass {
-public:
-    OPENVINO_MATCHER_PASS_RTTI("RemoveConcatSliceAfterLoop");
-    RemoveConcatSliceAfterLoop();
-};
-
-/**
- * @ingroup ov_transformation_common_api
  * @brief Fuses a loop-based gated delta net sub-graph into an internal GatedDeltaNet operation.
  *
  * Expected Loop body semantics per step:

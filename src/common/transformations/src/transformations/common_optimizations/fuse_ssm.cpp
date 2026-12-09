@@ -12,7 +12,6 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
-#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
@@ -23,7 +22,6 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/selective_ssm.hpp"
-#include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -105,60 +103,6 @@ bool match_ssm_body(const std::shared_ptr<ov::Node>& node) {
 
 }  // namespace
 
-ov::pass::RemoveConcatSliceAfterLoopSSM::RemoveConcatSliceAfterLoopSSM() {
-    auto init_state = pattern::any_input(pattern::rank_equals(4));
-
-    // External inputs: trip_count, exec_cond, dA, dBx, C, recurrent_state, output_buffer.
-    auto loop_inputs = ov::OutputVector{pattern::any_input(),
-                                        pattern::any_input(),
-                                        pattern::any_input(),
-                                        pattern::any_input(),
-                                        pattern::any_input(),
-                                        init_state,
-                                        pattern::any_input()};
-
-    auto loop = pattern::wrap_type_strict_index<ov::op::v5::Loop>(loop_inputs);
-
-    auto reshape_output = pattern::wrap_type<v1::Reshape>({loop->output(0), {-1}});
-    auto reshape_state = pattern::wrap_type<v1::Reshape>({loop->output(1), {-1}});
-    auto concat_loop = pattern::wrap_type<v0::Concat>({reshape_output, reshape_state}, {{"axis", 0}});
-    auto out_numel = pattern::any_input(pattern::has_static_shape());
-    auto slice_output = pattern::wrap_type<ov::op::v8::Slice>({concat_loop, {0}, out_numel, {1}, {0}});
-    auto restored_output = pattern::wrap_type<v1::Reshape>({slice_output, pattern::any_input()},
-                                                           pattern::shape_matches("[?, ?, head_num, head_dim]"));
-    auto slice_state = pattern::wrap_type<ov::op::v8::Slice>({concat_loop, out_numel, pattern::any_input(), {1}, {0}});
-    auto restored_state =
-        pattern::wrap_type<v1::Reshape>({slice_state, pattern::any_input()},
-                                        pattern::shape_matches("[?, head_num, head_dim, state_size]"));
-
-    auto restored_root = restored_output | restored_state;
-
-    ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
-        const auto& pattern_map = m.get_pattern_value_map();
-        bool changed = false;
-        auto loop_node = m.get_pattern_map().at(loop);
-        if (pattern_map.count(restored_output)) {
-            auto restored_output_out = pattern_map.at(restored_output);
-            if (!ov::replace_output_update_name(restored_output_out, loop_node->output(0))) {
-                restored_output_out.replace(loop_node->output(0));
-            }
-            changed = true;
-        }
-
-        if (pattern_map.count(restored_state)) {
-            auto restored_state_out = pattern_map.at(restored_state);
-            if (!ov::replace_output_update_name(restored_state_out, loop_node->output(1))) {
-                restored_state_out.replace(loop_node->output(1));
-            }
-            changed = true;
-        }
-        return changed;
-    };
-
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(restored_root, "RemoveConcatSliceAfterLoopSSM");
-    register_matcher(m, callback);
-}
-
 ov::pass::FuseSSMLoop::FuseSSMLoop(size_t& fused_count) {
     auto dt = pattern::any_input(pattern::shape_matches("[?, ?, head_num]"));
     auto x = pattern::any_input(pattern::shape_matches("[?, ?, head_num, head_dim]"));
@@ -234,7 +178,6 @@ bool ov::pass::SelectiveSSMFusion::run_on_model(const std::shared_ptr<ov::Model>
     RUN_ON_MODEL_SCOPE(SelectiveSSMFusion);
     ov::pass::SymbolicOptimizations symbolic_optimizations(false, get_pass_config());
     auto symbolic_ctx_manager = symbolic_optimizations.get_manager();
-    symbolic_ctx_manager->register_pass<ov::pass::RemoveConcatSliceAfterLoopSSM>();
     symbolic_ctx_manager->register_pass<ov::pass::FuseSSMLoop>(m_fused_count);
     return symbolic_optimizations.run_on_model(model);
 }
