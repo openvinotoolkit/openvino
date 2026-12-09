@@ -6,6 +6,7 @@
 #include "transformations/utils/utils.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 #include "openvino/op/tanh.hpp"
@@ -48,6 +49,7 @@
 #include "openvino/op/round.hpp"
 
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 
 namespace ov::intel_gpu {
@@ -92,12 +94,19 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
     } else if (out_shape.size() >= 2) {
         auto inputs = p.GetInputInfo(op);
         std::string layerName = layer_type_name_ID(op);
-        // Align a runtime slope to the output rank as ops/constant.cpp does for constant slopes; a [C] slope stays per channel
-        if (!slope_node && slope_shape.is_static() && out_shape.rank().is_static() && slope_shape.size() < out_shape.size()) {
+        // Align the slope to the output rank for this PRelu only, as one slope can feed PRelus of different ranks.
+        // Runtime slopes are aligned only here. Constant slopes get one layout for all users in ops/constant.cpp,
+        // which is right for a 1D slope only in the legacy shape inference up to 4D (getConstTensor puts [C] on the feature
+        // axis), so 1D constant slopes are also aligned here for the new shape inference and for ranks above 4.
+        const bool align_slope = slope_shape.is_static() && out_shape.rank().is_static() && slope_shape.size() < out_shape.size() &&
+                                 (!slope_node || (slope_shape.size() == 1 && (p.use_new_shape_infer() || out_shape.size() > 4)));
+        if (align_slope) {
             const auto slope_dims = slope_shape.to_shape();
             ov::Shape aligned_slope_shape(out_shape.size(), 1);
+            // A [C] slope that matches the channel dimension is per channel. A constant [C] slope is also taken per channel
+            // when the channel dimension is dynamic, as ov::pass::ReshapePRelu does for CPU.
             const bool is_per_channel_vector =
-                slope_dims.size() == 1 && out_shape[1].is_static() && slope_dims[0] == static_cast<size_t>(out_shape[1].get_length());
+                slope_dims.size() == 1 && (out_shape[1].is_static() ? slope_dims[0] == static_cast<size_t>(out_shape[1].get_length()) : slope_node != nullptr);
             if (is_per_channel_vector) {
                 aligned_slope_shape[1] = slope_dims[0];
             } else {
@@ -107,10 +116,27 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
                 }
             }
 
-            const auto reshape_name = layerName + "_slope_reshape";
-            const std::vector<int64_t> pattern(aligned_slope_shape.begin(), aligned_slope_shape.end());
-            p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], false, pattern, ov::PartialShape(aligned_slope_shape)));
-            inputs[1].pid = reshape_name;
+            if (slope_node) {
+                // Copy a constant slope into its own data in the aligned layout. A reshape would not do: handle_reshape folds
+                // a reshape of a constant into the constant's layout, which would change it for the other users of the constant.
+                const cldnn::layout slope_layout(aligned_slope_shape,
+                                                 cldnn::element_type_to_data_type(slope_node->get_output_element_type(0)),
+                                                 cldnn::format::get_default_format(aligned_slope_shape.size()));
+                OPENVINO_ASSERT(slope_layout.bytes_count() == slope_node->get_byte_size(), "[GPU] Unsupported slope type in ", op->get_friendly_name());
+                auto slope_mem = p.get_engine().allocate_memory(slope_layout, false);
+                {
+                    cldnn::mem_lock<char> lock{slope_mem, p.get_engine().get_service_stream()};
+                    std::memcpy(lock.data(), slope_node->get_data_ptr(), slope_layout.bytes_count());
+                }
+                const auto slope_name = layerName + "_slope";
+                p.add_primitive(*op, cldnn::data(slope_name, slope_mem));
+                inputs[1].pid = slope_name;
+            } else {
+                const auto reshape_name = layerName + "_slope_reshape";
+                const std::vector<int64_t> pattern(aligned_slope_shape.begin(), aligned_slope_shape.end());
+                p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], false, pattern, ov::PartialShape(aligned_slope_shape)));
+                inputs[1].pid = reshape_name;
+            }
         }
         auto activationPrimitive = cldnn::activation(layerName,
                                                      inputs[0],
