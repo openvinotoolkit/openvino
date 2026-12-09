@@ -11,8 +11,11 @@ endif()
 # Disable adhoc codesign on Apple AARCH64 by default for internal builds.
 # For wheel builds (ENABLE_WHEEL=ON) or community distribution channels (e.g. conda, brew),
 # enable adhoc codesign (or pass -DOV_FORCE_ADHOC_SIGN=ON).
-if(APPLE AND AARCH64 AND NOT OV_FORCE_ADHOC_SIGN AND NOT ENABLE_WHEEL)
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-no_adhoc_codesign")
+if(APPLE AND AARCH64 AND NOT OV_FORCE_ADHOC_SIGN)
+    include("${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/options.cmake")
+    if(NOT ENABLE_WHEEL)
+        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-no_adhoc_codesign")
+    endif()
 endif()
 
 
