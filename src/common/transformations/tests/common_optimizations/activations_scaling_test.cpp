@@ -679,3 +679,28 @@ TEST_F(TransformationTestsF, MulShareTransformationRMSWithoutGammaTest) {
     }
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
+
+// A second run of ScaleDownSingleLayer must leave the model unchanged (issue #40713).
+TEST(TransformationTests, ScaleDownSingleLayerIsIdempotent) {
+    const float scale_factor = 8.f;
+    auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 16});
+    auto weights = v0::Constant::create(ov::element::f16, ov::Shape{16, 8}, {1});
+    auto matmul = std::make_shared<v0::MatMul>(input, weights);
+    auto bias = v0::Constant::create(ov::element::f16, ov::Shape{8}, {1});
+    auto add = std::make_shared<v1::Add>(matmul, bias);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input});
+
+    auto run_pass = [&]() {
+        ov::pass::Manager manager;
+        manager.register_pass<ov::pass::activations_scaling::ScaleDownSingleLayer>(scale_factor, ov::element::f16);
+        return manager.run_passes(model);
+    };
+
+    ASSERT_TRUE(run_pass()) << "the first run must scale the MatMul";
+    const auto after_first_run = model->clone();
+
+    EXPECT_FALSE(run_pass()) << "the second run must not change the model";
+    const auto res =
+        FunctionsComparator::with_default().enable(FunctionsComparator::CONST_VALUES).compare(model, after_first_run);
+    EXPECT_TRUE(res.valid) << res.message;
+}
