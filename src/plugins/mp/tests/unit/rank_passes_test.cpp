@@ -20,6 +20,9 @@
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
+#include "openvino/pass/manager.hpp"
+#include "transformations/op_conversions/convert_convertlike.hpp"
+#include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 
 namespace ov::mp::tp::tests {
 namespace {
@@ -577,6 +580,265 @@ TEST_F(TPRankPassesReferenceTest, PutsAGatherOnTheVocabularyProjection) {
     model_ref = lm_head(false, true);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
     enable_soft_names_comparison();
+}
+
+// Gated Output Attention: verify per-rank shapes across Q/K/V/O, VariadicSplit, gate_reshape, and
+// attention ops for Q=32, KV=2 (kv_replicas = 1, 2, 4 at N = 2, 4, 8).
+TEST(TPRankPassesGatedAttentionTest, LocalizesShapesAndWeightsAcrossWorldSizes) {
+    BlockConfig config;
+    config.hidden = 256;
+    config.num_heads = 32;
+    config.num_kv_heads = 2;
+    config.head_dim = 64;
+    config.intermediate = 512;
+    config.group_size = 32;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    for (const bool paged : {false, true}) {
+        config.stateful = !paged;
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE((paged ? "paged_world" : "sdpa_world") + std::to_string(world_size));
+            auto base = paged ? make_paged_attention_block(config) : make_transformer_block(config);
+            const auto models = rank_models(base, world_size);
+            const auto local_q = static_cast<int64_t>(config.num_heads / world_size);
+            const auto local_kv = static_cast<int64_t>(world_size > config.num_kv_heads ? 1 : config.num_kv_heads / world_size);
+            const auto hd = static_cast<int64_t>(config.head_dim);
+
+            for (uint32_t rank = 0; rank < world_size; ++rank) {
+                SCOPED_TRACE("rank " + std::to_string(rank));
+                const auto& shard = models[rank];
+                EXPECT_EQ(count_ops_of_type(shard, all_reduce), 2u);
+
+                bool checked_split = false;
+                bool checked_gate_reshape = false;
+                bool checked_attn = false;
+                for (const auto& op : shard->get_ordered_ops()) {
+                    if (ov::is_type<ov::op::v1::VariadicSplit>(op)) {
+                        EXPECT_EQ(op->get_input_partial_shape(0)[2].get_length(), local_q);
+                        EXPECT_EQ(op->get_input_partial_shape(0)[3].get_length(), 2 * hd);
+                        EXPECT_EQ(op->get_output_partial_shape(0)[2].get_length(), local_q);
+                        EXPECT_EQ(op->get_output_partial_shape(0)[3].get_length(), hd);
+                        EXPECT_EQ(op->get_output_partial_shape(1)[2].get_length(), local_q);
+                        EXPECT_EQ(op->get_output_partial_shape(1)[3].get_length(), hd);
+                        checked_split = true;
+                    } else if (op->get_friendly_name() == "gate_reshape") {
+                        EXPECT_EQ(op->get_output_partial_shape(0)[2].get_length(), local_q * hd);
+                        checked_gate_reshape = true;
+                    } else if (ov::is_type<ov::op::v13::ScaledDotProductAttention>(op)) {
+                        for (size_t i = 0; i < 3; ++i)
+                            EXPECT_EQ(op->get_input_partial_shape(i)[1].get_length(), local_q);
+                        checked_attn = true;
+                    } else if (ov::is_type<ov::op::PagedAttentionExtension>(op)) {
+                        EXPECT_EQ(op->get_input_partial_shape(0)[1].get_length(), local_q * hd);
+                        EXPECT_EQ(op->get_input_partial_shape(1)[1].get_length(), local_kv * hd);
+                        EXPECT_EQ(op->get_input_partial_shape(2)[1].get_length(), local_kv * hd);
+                        EXPECT_EQ(op->get_rt_info().at("num_k_heads").as<int64_t>(), local_kv);
+                        EXPECT_EQ(op->get_rt_info().at("num_v_heads").as<int64_t>(), local_kv);
+                        checked_attn = true;
+                    }
+                }
+                EXPECT_TRUE(checked_split);
+                EXPECT_TRUE(checked_gate_reshape);
+                EXPECT_TRUE(checked_attn);
+            }
+        }
+    }
+}
+
+namespace {
+
+/// Converts ReadValue/Assign variables into explicit past/present KV parameters & results and
+/// decomposes SDPA so ov::Model::evaluate() can run multi-step stateful attention on CPU.
+struct StatelessEvalModel {
+    std::shared_ptr<ov::Model> model;
+    std::vector<ov::Tensor> kv_state;  ///< [past_key, past_value] carried between steps
+};
+
+StatelessEvalModel prepare_for_cpu_eval(const std::shared_ptr<ov::Model>& original) {
+    auto cloned = original->clone();
+    ov::pass::Manager pm;
+    pm.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+    pm.register_pass<ov::pass::ConvertConvertLike>();
+    pm.run_passes(cloned);
+
+    std::map<std::string, std::shared_ptr<ov::op::v0::Parameter>> past_params;
+    std::map<std::string, ov::Output<ov::Node>> present_outputs;
+    for (const auto& op : cloned->get_ordered_ops()) {
+        if (auto rv = ov::as_type_ptr<ov::op::v6::ReadValue>(op)) {
+            const auto& info = rv->get_variable()->get_info();
+            auto param = std::make_shared<ov::op::v0::Parameter>(info.data_type, info.data_shape);
+            param->set_friendly_name("past_" + info.variable_id);
+            rv->output(0).replace(param->output(0));
+            past_params[info.variable_id] = param;
+        }
+    }
+    for (const auto& sink : cloned->get_sinks()) {
+        if (auto assign = ov::as_type_ptr<ov::op::v6::Assign>(sink))
+            present_outputs[assign->get_variable_id()] = assign->input_value(0);
+    }
+
+    ov::ParameterVector params = cloned->get_parameters();
+    ov::OutputVector results{cloned->get_results()[0]->input_value(0)};
+    std::vector<ov::Tensor> initial_kv;
+    for (const auto& [id, param] : past_params) {
+        params.push_back(param);
+        results.push_back(present_outputs.at(id));
+        const auto& ps = param->get_partial_shape();
+        ov::Shape init_shape{static_cast<size_t>(ps[0].get_length()),
+                             static_cast<size_t>(ps[1].get_length()),
+                             0u,
+                             static_cast<size_t>(ps[3].get_length())};
+        initial_kv.emplace_back(param->get_element_type(), init_shape);
+    }
+    return {std::make_shared<ov::Model>(results, params), std::move(initial_kv)};
+}
+
+/// Splits a prepared rank model at its TPAllReduce boundaries so partial sums can be summed across
+/// ranks while carrying each rank's local KV state across prefill + decode steps.
+struct CutRankModel {
+    std::vector<std::shared_ptr<ov::Model>> stages;
+    std::vector<ov::Tensor> kv_state;
+};
+
+CutRankModel cut_at_all_reduces(const std::shared_ptr<ov::Model>& rank_model) {
+    auto prepared = prepare_for_cpu_eval(rank_model);
+    auto& m = prepared.model;
+    std::vector<std::shared_ptr<ov::Node>> reduces;
+    for (const auto& op : m->get_ordered_ops()) {
+        if (ov::is_type<ov::op::internal::TPAllReduce>(op))
+            reduces.push_back(op);
+    }
+    EXPECT_EQ(reduces.size(), 2u);
+
+    ov::ParameterVector all_params = m->get_parameters();  // [input, past_k, past_v]
+    const auto orig_results = m->get_results();            // [output, present_k, present_v]
+
+    CutRankModel cut;
+    cut.kv_state = std::move(prepared.kv_state);
+
+    // Stage 0 (attention): takes [input, past_k, past_v], outputs [o_proj_partial, present_k, present_v].
+    {
+        ov::OutputVector outs{reduces[0]->input_value(0)};
+        for (size_t i = 1; i < orig_results.size(); ++i)
+            outs.push_back(orig_results[i]->input_value(0));
+        cut.stages.push_back(std::make_shared<ov::Model>(outs, all_params));
+    }
+
+    auto attn_reduced = std::make_shared<ov::op::v0::Parameter>(reduces[0]->get_output_element_type(0),
+                                                                reduces[0]->get_output_partial_shape(0));
+    reduces[0]->output(0).replace(attn_reduced->output(0));
+
+    // Stage 1 (MLP): takes [input, attn_reduced], outputs [down_proj_partial].
+    cut.stages.push_back(
+        std::make_shared<ov::Model>(ov::OutputVector{reduces[1]->input_value(0)},
+                                    ov::ParameterVector{all_params[0], attn_reduced}));
+
+    auto mlp_reduced = std::make_shared<ov::op::v0::Parameter>(reduces[1]->get_output_element_type(0),
+                                                               reduces[1]->get_output_partial_shape(0));
+    reduces[1]->output(0).replace(mlp_reduced->output(0));
+
+    // Stage 2 (final residual add): takes [input, attn_reduced, mlp_reduced], outputs [result].
+    cut.stages.push_back(
+        std::make_shared<ov::Model>(ov::OutputVector{orig_results[0]->input_value(0)},
+                                    ov::ParameterVector{all_params[0], attn_reduced, mlp_reduced}));
+    return cut;
+}
+
+ov::Tensor sum_tensors(const std::vector<ov::Tensor>& partials) {
+    ov::Tensor total(partials[0].get_element_type(), partials[0].get_shape());
+    auto* dst = total.data<float>();
+    std::fill(dst, dst + total.get_size(), 0.0f);
+    for (const auto& t : partials) {
+        const auto* src = t.data<const float>();
+        for (size_t i = 0; i < total.get_size(); ++i)
+            dst[i] += src[i];
+    }
+    return total;
+}
+
+ov::Tensor evaluate_sharded_step(std::vector<CutRankModel>& ranks, const ov::Tensor& input) {
+    // Stage 0: attention partial + per-rank KV cache update.
+    std::vector<ov::Tensor> attn_partials(ranks.size());
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        ov::TensorVector ins{input};
+        ins.insert(ins.end(), ranks[r].kv_state.begin(), ranks[r].kv_state.end());
+        ov::TensorVector outs(1 + ranks[r].kv_state.size());
+        EXPECT_TRUE(ranks[r].stages[0]->evaluate(outs, ins));
+        attn_partials[r] = outs[0];
+        for (size_t k = 0; k < ranks[r].kv_state.size(); ++k)
+            ranks[r].kv_state[k] = outs[1 + k];
+    }
+    const auto attn_sum = sum_tensors(attn_partials);
+
+    // Stage 1: MLP partial.
+    std::vector<ov::Tensor> mlp_partials(ranks.size());
+    for (size_t r = 0; r < ranks.size(); ++r) {
+        ov::TensorVector outs(1);
+        EXPECT_TRUE(ranks[r].stages[1]->evaluate(outs, {input, attn_sum}));
+        mlp_partials[r] = outs[0];
+    }
+    const auto mlp_sum = sum_tensors(mlp_partials);
+
+    // Stage 2: residual output.
+    ov::TensorVector final_out(1);
+    EXPECT_TRUE(ranks[0].stages[2]->evaluate(final_out, {input, attn_sum, mlp_sum}));
+    return final_out[0];
+}
+
+}  // namespace
+
+// CPU-evaluated numerical equivalence (via ov::Model::evaluate, no plugins needed):
+// reference stateful Gated Output Attention block vs summing all N rank shards across
+// prefill + decode steps at N = 2 (kv_replicas = 1) and N = 4 (kv_replicas = 2).
+TEST(TPRankPassesGatedAttentionTest, MatchesReferenceNumericallyOnCpu) {
+    BlockConfig config;
+    config.hidden = 64;
+    config.num_heads = 16;
+    config.num_kv_heads = 2;
+    config.head_dim = 16;
+    config.intermediate = 128;
+    config.group_size = 16;
+    config.stateful = true;
+    config.with_bias = true;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+
+    for (const uint32_t world_size : {2u, 4u}) {
+        SCOPED_TRACE("world" + std::to_string(world_size));
+        auto ref = make_transformer_block(config);
+        const auto sharded_models = rank_models(ref, world_size);
+
+        auto ref_eval = prepare_for_cpu_eval(ref);
+        std::vector<CutRankModel> ranks;
+        ranks.reserve(world_size);
+        for (uint32_t r = 0; r < world_size; ++r)
+            ranks.push_back(cut_at_all_reduces(sharded_models[r]));
+
+        // Step 0: prefill (4 tokens), Step 1: decode (1 token) reusing stateful KV cache.
+        for (const auto& [step, tokens] : std::vector<std::pair<int, size_t>>{{0, 4}, {1, 1}}) {
+            SCOPED_TRACE("step " + std::to_string(step));
+            const auto input = make_block_input(config, tokens, /*seed=*/11 + step);
+            ov::TensorVector ref_in{input};
+            ref_in.insert(ref_in.end(), ref_eval.kv_state.begin(), ref_eval.kv_state.end());
+            ov::TensorVector ref_out(1 + ref_eval.kv_state.size());
+            ASSERT_TRUE(ref_eval.model->evaluate(ref_out, ref_in));
+            for (size_t k = 0; k < ref_eval.kv_state.size(); ++k)
+                ref_eval.kv_state[k] = ref_out[1 + k];
+
+            const auto actual = evaluate_sharded_step(ranks, input);
+            ASSERT_EQ(actual.get_shape(), ref_out[0].get_shape());
+
+            const auto* exp_data = ref_out[0].data<const float>();
+            const auto* act_data = actual.data<const float>();
+            for (size_t i = 0; i < ref_out[0].get_size(); ++i)
+                EXPECT_NEAR(act_data[i], exp_data[i], 1e-3f) << "index " << i;
+        }
+    }
 }
 
 }  // namespace ov::mp::tp::tests

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <optional>
+#include <queue>
 #include <unordered_set>
 
 #include "block_utils.hpp"
@@ -10,6 +12,8 @@
 #include "openvino/core/except.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/util/binary_elementwise_arithmetic.hpp"
+#include "openvino/op/util/unary_elementwise_arithmetic.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/label.hpp"
 #include "transformations/utils/utils.hpp"
@@ -51,6 +55,223 @@ std::shared_ptr<ov::Node> output_reshape(const std::shared_ptr<ov::Node>& out_pr
         node = ov::is_type<ov::op::v0::Convert>(node) ? node->get_input_node_shared_ptr(0) : nullptr;
     }
     return node && ov::is_type<ov::op::v1::Reshape>(node) ? node : nullptr;
+}
+
+/// Annotates element `element` of a shape vector (Constant or Concat of static 1D vectors) when
+/// its leaf value equals `expected` (or -1 when `annotate_inferred` is true).
+bool try_annotate_size(const std::shared_ptr<ov::Node>& consumer,
+                       size_t port,
+                       size_t element,
+                       int64_t expected,
+                       const std::vector<Segment>& segments,
+                       const std::string& block,
+                       bool annotate_inferred,
+                       bool follow_concat) {
+    const auto source = consumer->get_input_node_shared_ptr(port);
+    if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(source)) {
+        const auto data = c->cast_vector<int64_t>();
+        if (element < data.size() && (data[element] == expected || (annotate_inferred && data[element] == -1)))
+            return annotate_shape_input(consumer, port, {element}, segments, block);
+        return false;
+    }
+    if (follow_concat && ov::is_type<ov::op::v0::Concat>(source)) {
+        size_t offset = 0;
+        for (size_t i = 0; i < source->get_input_size(); ++i) {
+            const auto& shape = source->get_input_partial_shape(i);
+            if (!shape.is_static() || shape.size() != 1)
+                break;
+            const auto length = static_cast<size_t>(shape[0].get_length());
+            if (element < offset + length) {
+                return try_annotate_size(source,
+                                         i,
+                                         element - offset,
+                                         expected,
+                                         segments,
+                                         block,
+                                         /*annotate_inferred=*/false,
+                                         /*follow_concat=*/true);
+            }
+            offset += length;
+        }
+    }
+    return false;
+}
+
+/// Structure of Gated Output Attention: q_proj packs (Q, gate) per head as [..., heads, 2 * head_dim],
+/// split along the last axis into Query -> attention and Gate -> Sigmoid -> Multiply(attn_out, gate) -> o_proj.
+struct OutputGate {
+    ov::Output<ov::Node> query_part;
+    std::vector<std::shared_ptr<ov::Node>> gate_reshapes;
+    std::shared_ptr<ov::Node> attn_out_reshape;
+};
+
+ov::Output<ov::Node> skip_converts_back(ov::Output<ov::Node> value) {
+    for (uint32_t hops = 0; hops < 4 && ov::is_type<ov::op::v0::Convert>(value.get_node()); ++hops)
+        value = value.get_node()->input_value(0);
+    return value;
+}
+
+bool trace_gate_branch(ov::Output<ov::Node> cur,
+                       const ov::Output<ov::Node>& target_part,
+                       std::vector<std::shared_ptr<ov::Node>>& reshapes) {
+    bool saw_sigmoid = false;
+    reshapes.clear();
+    for (uint32_t hops = 0; hops < 16; ++hops) {
+        if (cur == target_part)
+            return saw_sigmoid;
+        const auto node = cur.get_node_shared_ptr();
+        if (ov::is_type<ov::op::v0::Sigmoid>(node)) {
+            saw_sigmoid = true;
+            cur = node->input_value(0);
+        } else if (ov::is_type<ov::op::v1::Reshape>(node)) {
+            reshapes.push_back(node);
+            cur = node->input_value(0);
+        } else if (ov::is_type_any_of<ov::op::v0::Convert, ov::op::v1::Transpose>(node)) {
+            cur = node->input_value(0);
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+std::optional<OutputGate> detect_output_gate(const ov::Output<ov::Node>& q_part,
+                                             const std::shared_ptr<ov::Node>& out_proj,
+                                             int64_t heads,
+                                             int64_t q_last_dim) {
+    if (heads <= 0 || q_last_dim <= 0 || q_last_dim % 2 != 0)
+        return std::nullopt;
+    const int64_t head_dim = q_last_dim / 2;
+    const auto out_axes = weight_axes(out_proj);
+    if (weight_dim(out_proj, out_axes.in_features) != heads * head_dim)
+        return std::nullopt;
+
+    std::shared_ptr<ov::Node> q_head_reshape;
+    for (const auto& target : q_part.get_target_inputs()) {
+        auto consumer = target.get_node()->shared_from_this();
+        if (!ov::is_type<ov::op::v1::Reshape>(consumer))
+            continue;
+        const auto& out = consumer->get_output_partial_shape(0);
+        if (!out.rank().is_static() || out.rank().get_length() < 3)
+            continue;
+        const auto r = static_cast<size_t>(out.rank().get_length());
+        if (out[r - 2].is_static() && out[r - 2].get_length() == heads && out[r - 1].is_static() &&
+            out[r - 1].get_length() == q_last_dim) {
+            q_head_reshape = std::move(consumer);
+            break;
+        }
+    }
+    if (!q_head_reshape)
+        return std::nullopt;
+
+    auto parts = feature_parts(q_head_reshape->output(0));
+    if (parts.empty()) {
+        std::shared_ptr<ov::Node> convert;
+        for (const auto& target : q_head_reshape->output(0).get_target_inputs()) {
+            if (ov::is_type_any_of<ov::op::v0::ShapeOf, ov::op::v3::ShapeOf>(target.get_node()))
+                continue;
+            if (ov::is_type<ov::op::v0::Convert>(target.get_node()) && !convert) {
+                convert = target.get_node()->shared_from_this();
+            } else {
+                convert = nullptr;
+                break;
+            }
+        }
+        if (convert)
+            parts = feature_parts(convert->output(0));
+    }
+    if (parts.size() != 2)
+        return std::nullopt;
+    for (const auto& part : parts) {
+        const auto& ps = part.get_partial_shape();
+        if (!ps.rank().is_static() || ps.rank().get_length() < 3)
+            return std::nullopt;
+        const auto& last = ps[ps.rank().get_length() - 1];
+        if (!last.is_static() || last.get_length() != head_dim)
+            return std::nullopt;
+    }
+
+    ov::Output<ov::Node> before_out = skip_converts_back(out_proj->input_value(0));
+    std::shared_ptr<ov::Node> post_mul_reshape;
+    if (ov::is_type<ov::op::v1::Reshape>(before_out.get_node())) {
+        post_mul_reshape = before_out.get_node_shared_ptr();
+        before_out = skip_converts_back(post_mul_reshape->input_value(0));
+        if (ov::is_type<ov::op::v1::Transpose>(before_out.get_node()))
+            before_out = skip_converts_back(before_out.get_node()->input_value(0));
+    }
+    const auto mul = ov::as_type_ptr<ov::op::v1::Multiply>(before_out.get_node_shared_ptr());
+    if (!mul)
+        return std::nullopt;
+
+    for (size_t gate_idx = 0; gate_idx < 2; ++gate_idx) {
+        for (const size_t part_idx : {size_t{1}, size_t{0}}) {
+            std::vector<std::shared_ptr<ov::Node>> gate_reshapes;
+            if (!trace_gate_branch(mul->input_value(gate_idx), parts[part_idx], gate_reshapes))
+                continue;
+            OutputGate gate;
+            gate.query_part = parts[1 - part_idx];
+            gate.gate_reshapes = std::move(gate_reshapes);
+            if (post_mul_reshape) {
+                gate.attn_out_reshape = std::move(post_mul_reshape);
+            } else {
+                const auto attn_in = skip_converts_back(mul->input_value(1 - gate_idx));
+                if (ov::is_type<ov::op::v1::Reshape>(attn_in.get_node()))
+                    gate.attn_out_reshape = attn_in.get_node_shared_ptr();
+            }
+            return gate;
+        }
+    }
+    return std::nullopt;
+}
+
+/// Annotates optional [..., heads, head_dim] Reshapes along the query branch before head Transpose.
+void annotate_query_branch_reshapes(const ov::Output<ov::Node>& query_part,
+                                    const std::shared_ptr<ov::Node>& attention,
+                                    int64_t heads,
+                                    int64_t head_dim,
+                                    const std::vector<Segment>& q_heads,
+                                    const std::string& block) {
+    std::queue<ov::Output<ov::Node>> work;
+    std::unordered_set<ov::Node*> visited;
+    work.push(query_part);
+    while (!work.empty()) {
+        const auto current = work.front();
+        work.pop();
+        for (const auto& target : current.get_target_inputs()) {
+            auto node = target.get_node()->shared_from_this();
+            if (!visited.insert(node.get()).second)
+                continue;
+            if (node == attention || ov::is_type_any_of<ov::op::v1::Transpose,
+                                                        ov::op::v0::MatMul,
+                                                        ov::op::v0::ShapeOf,
+                                                        ov::op::v3::ShapeOf,
+                                                        ov::op::PagedAttentionExtension,
+                                                        ov::op::v13::ScaledDotProductAttention>(node))
+                continue;
+            if (ov::is_type<ov::op::v1::Reshape>(node)) {
+                const auto& out_ps = node->get_output_partial_shape(0);
+                if (out_ps.rank().is_static() && out_ps.rank().get_length() >= 3) {
+                    const auto r = static_cast<size_t>(out_ps.rank().get_length());
+                    if (out_ps[r - 2].is_static() && out_ps[r - 2].get_length() == heads && out_ps[r - 1].is_static() &&
+                        out_ps[r - 1].get_length() == head_dim) {
+                        try_annotate_size(node,
+                                          1,
+                                          r - 2,
+                                          heads,
+                                          q_heads,
+                                          block,
+                                          /*annotate_inferred=*/false,
+                                          /*follow_concat=*/true);
+                    }
+                }
+                work.push(node->output(0));
+            } else if (ov::is_type_any_of<ov::op::v0::Convert,
+                                          ov::op::util::BinaryElementwiseArithmetic,
+                                          ov::op::util::UnaryElementwiseArithmetic>(node)) {
+                work.push(node->output(0));
+            }
+        }
+    }
 }
 
 struct Geometry {
@@ -108,9 +329,14 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
     };
 
     Geometry g;
-    OPENVINO_ASSERT(read_head_layout(parts[0], g.heads, g.head_dim),
+    int64_t q_last_dim = 0;
+    OPENVINO_ASSERT(read_head_layout(parts[0], g.heads, q_last_dim),
                     "[MP][TP] Could not determine the head layout of '", attention->get_friendly_name(),
                     "': its query projection is not followed by a Reshape with a static shape constant");
+    const auto output_gate = detect_output_gate(parts[0], out, g.heads, q_last_dim);
+    g.head_dim = output_gate ? q_last_dim / 2 : q_last_dim;
+    const int64_t q_head_multiplier = output_gate ? 2 : 1;
+
     const int64_t q_features = features(parts[0]);
     const int64_t kv_features = features(parts[1]);
     OPENVINO_ASSERT(features(parts[2]) == kv_features,
@@ -121,9 +347,10 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
     g.kv_heads = kv_features / g.head_dim;
     OPENVINO_ASSERT(g.heads % g.kv_heads == 0,
                     "[MP][TP] ", g.heads, " query heads do not group evenly over ", g.kv_heads, " KV heads");
-    OPENVINO_ASSERT(q_features == g.heads * g.head_dim,
+    const int64_t o_features = g.heads * g.head_dim;
+    OPENVINO_ASSERT(q_features == g.heads * q_head_multiplier * g.head_dim,
                     "[MP][TP] The query projection produces ", q_features, " features, which does not match ", g.heads,
-                    " heads x ", g.head_dim, " head_dim");
+                    " heads x ", q_head_multiplier * g.head_dim, " head_dim");
     const int64_t world_size = config.world_size;
     const bool even = world_size > g.kv_heads ? world_size % g.kv_heads == 0 && g.heads % world_size == 0
                                               : g.kv_heads % world_size == 0;
@@ -140,7 +367,9 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
     const auto q_unit = group / g.replicas;
     const auto head_dim = static_cast<size_t>(g.head_dim);
     const uint32_t kv_count = g.replicas > 1 ? config.world_size / g.replicas : 0;
-    const std::vector<Segment> q_features_split{{static_cast<size_t>(q_features), q_unit * head_dim}};
+    const std::vector<Segment> q_proj_split{
+        {static_cast<size_t>(q_features), q_unit * static_cast<size_t>(q_head_multiplier) * head_dim}};
+    const std::vector<Segment> o_features_split{{static_cast<size_t>(o_features), q_unit * head_dim}};
     const std::vector<Segment> kv_features_split{{static_cast<size_t>(kv_features), head_dim, g.replicas, kv_count}};
     g.q_heads = {{static_cast<size_t>(g.heads), q_unit}};
     g.kv_heads_split = {{static_cast<size_t>(g.kv_heads), 1, g.replicas, kv_count}};
@@ -153,42 +382,83 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
                        Collective collective) {
         annotate_projection(matmul, strategy, segments, collective, config.world_size, block);
     };
-    project(out, ShardStrategy::ROW_PARALLEL, q_features_split, Collective::ALL_REDUCE);
+    project(out, ShardStrategy::ROW_PARALLEL, o_features_split, Collective::ALL_REDUCE);
     if (fused) {
         // Every rank's weight is its Q heads, then its K head(s), then its V head(s).
-        const std::vector<Segment> qkv_split{q_features_split[0], kv_features_split[0], kv_features_split[0]};
+        const std::vector<Segment> qkv_split{q_proj_split[0], kv_features_split[0], kv_features_split[0]};
         project(qkv[0], ShardStrategy::COLUMN_PARALLEL, qkv_split, Collective::NONE);
         annotate_feature_parts(projection_output(qkv[0]), qkv_split, block);
     } else {
-        project(qkv[0], ShardStrategy::COLUMN_PARALLEL, q_features_split, Collective::NONE);
+        project(qkv[0], ShardStrategy::COLUMN_PARALLEL, q_proj_split, Collective::NONE);
         project(qkv[1], ShardStrategy::COLUMN_PARALLEL, kv_features_split, Collective::NONE);
         project(qkv[2], ShardStrategy::COLUMN_PARALLEL, kv_features_split, Collective::NONE);
     }
 
-    // [.., features] -> [.., heads, head_dim] after every projection.
+    // [.., features] -> [.., heads, head_dim] (or [.., heads, 2 * head_dim] for gated Q) after every projection.
     for (size_t i = 0; i < 3; ++i) {
+        const int64_t expected_heads = i == 0 ? g.heads : g.kv_heads;
+        const auto& head_segments = i == 0 ? q_heads : kv_heads;
         for (const auto& target : parts[i].get_target_inputs()) {
             const auto reshape = target.get_node()->shared_from_this();
             if (!ov::is_type<ov::op::v1::Reshape>(reshape))
                 continue;
-            const auto shape = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1));
-            if (shape && shape_size(shape->get_shape()) > 2)
-                annotate_shape_input(reshape, 1, {2}, i == 0 ? q_heads : kv_heads, block);
+            const auto& out_ps = reshape->get_output_partial_shape(0);
+            if (!out_ps.rank().is_static() || out_ps.rank().get_length() < 3)
+                continue;
+            const auto head_axis = static_cast<size_t>(out_ps.rank().get_length() - 2);
+            try_annotate_size(reshape,
+                              1,
+                              head_axis,
+                              expected_heads,
+                              head_segments,
+                              block,
+                              /*annotate_inferred=*/true,
+                              /*follow_concat=*/true);
         }
     }
 
-    // [.., heads, head_dim] -> [.., features] in front of the O projection; exports that compute
-    // this shape with ShapeOf + Concat are relative already.
-    if (const auto reshape = output_reshape(out)) {
+    if (output_gate) {
+        annotate_query_branch_reshapes(output_gate->query_part, attention, g.heads, g.head_dim, q_heads, block);
+        for (const auto& reshape : output_gate->gate_reshapes) {
+            const auto& out_ps = reshape->get_output_partial_shape(0);
+            if (!out_ps.rank().is_static() || out_ps.rank().get_length() < 2)
+                continue;
+            const auto r = static_cast<size_t>(out_ps.rank().get_length());
+            if (out_ps[r - 1].is_static() && out_ps[r - 1].get_length() == o_features) {
+                try_annotate_size(reshape,
+                                  1,
+                                  r - 1,
+                                  o_features,
+                                  o_features_split,
+                                  block,
+                                  /*annotate_inferred=*/false,
+                                  /*follow_concat=*/true);
+            } else if (r >= 3 && out_ps[r - 2].is_static() && out_ps[r - 2].get_length() == g.heads &&
+                       out_ps[r - 1].is_static() && out_ps[r - 1].get_length() == g.head_dim) {
+                try_annotate_size(reshape,
+                                  1,
+                                  r - 2,
+                                  g.heads,
+                                  q_heads,
+                                  block,
+                                  /*annotate_inferred=*/false,
+                                  /*follow_concat=*/true);
+            }
+        }
+    }
+
+    // [.., heads, head_dim] -> [.., features] in front of the O projection (or before gate Multiply);
+    // exports that compute this shape with ShapeOf + Concat are relative already.
+    if (const auto reshape = output_gate ? output_gate->attn_out_reshape : output_reshape(out)) {
         if (const auto shape = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1))) {
             std::vector<size_t> elements;
             const auto data = shape->cast_vector<int64_t>();
             for (size_t e = 0; e < data.size(); ++e) {
-                if (data[e] == q_features)
+                if (data[e] == o_features)
                     elements.push_back(e);
             }
             if (!elements.empty())
-                annotate_shape_input(reshape, 1, elements, q_features_split, block);
+                annotate_shape_input(reshape, 1, elements, o_features_split, block);
         }
     }
 

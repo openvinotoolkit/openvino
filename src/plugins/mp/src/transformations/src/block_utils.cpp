@@ -141,20 +141,28 @@ bool read_head_layout(const ov::Output<ov::Node>& projection, int64_t& heads, in
         auto consumer = target.get_node()->shared_from_this();
         if (!ov::is_type<ov::op::v1::Reshape>(consumer))
             continue;
-        auto shape = ov::as_type_ptr<ov::op::v0::Constant>(consumer->get_input_node_shared_ptr(1));
-        if (!shape)
-            continue;
-        const auto data = shape->cast_vector<int64_t>();
-        if (data.size() < 4)
-            continue;
-        // A -1 is inferred from the features: the Reshape's output has the number.
         const auto& out = consumer->get_output_partial_shape(0);
-        auto size = [&](size_t i) -> int64_t {
-            return data[i] == -1 && out.rank().is_static() && out[i].is_static() ? out[i].get_length() : data[i];
-        };
-        heads = size(2);
-        head_dim = size(3);
-        return true;
+        if (const auto shape = ov::as_type_ptr<ov::op::v0::Constant>(consumer->get_input_node_shared_ptr(1))) {
+            const auto data = shape->cast_vector<int64_t>();
+            if (data.size() < 3)
+                continue;
+            const size_t n = data.size();
+            // A -1 is inferred from the features: the Reshape's output has the number.
+            auto size = [&](size_t i) -> int64_t {
+                return data[i] == -1 && out.rank().is_static() && out[i].is_static() ? out[i].get_length() : data[i];
+            };
+            heads = size(n - 2);
+            head_dim = size(n - 1);
+            return true;
+        }
+        if (out.rank().is_static() && out.rank().get_length() >= 3) {
+            const auto n = static_cast<size_t>(out.rank().get_length());
+            if (out[n - 2].is_static() && out[n - 1].is_static()) {
+                heads = out[n - 2].get_length();
+                head_dim = out[n - 1].get_length();
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -497,8 +505,13 @@ std::vector<ov::Output<ov::Node>> feature_parts(const ov::Output<ov::Node>& outp
     if (last < 0)
         return {};
     const auto targets = output.get_target_inputs();
-    if (targets.size() == 1) {
-        const auto node = targets.begin()->get_node()->shared_from_this();
+    std::vector<ov::Input<ov::Node>> data_targets;
+    for (const auto& target : targets) {
+        if (!ov::is_type_any_of<ov::op::v0::ShapeOf, ov::op::v3::ShapeOf>(target.get_node()))
+            data_targets.push_back(target);
+    }
+    if (data_targets.size() == 1 && data_targets[0].get_index() == 0) {
+        const auto node = data_targets[0].get_node()->shared_from_this();
         if (ov::is_type_any_of<ov::op::v1::Split, ov::op::v1::VariadicSplit>(node) &&
             scalar_axis(node->input_value(1), last + 1) == last)
             return node->outputs();
