@@ -69,10 +69,8 @@ from tests import (
     xfail_issue_onnx122_newdtype,
     xfail_issue_onnx122_accuracy,
     xfail_issue_onnx122_cast_infinity,
-    xfail_issue_onnx123_swiglu,
     xfail_issue_onnx123_celu,
     xfail_issue_onnx123_mod,
-    xfail_issue_onnx123_bitshift,
     xfail_issue_onnx123_bfloat16,
     xfail_issue_onnx123_attention,
 )
@@ -731,13 +729,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_expanded_cpu",
     ),
     (
-        xfail_issue_onnx123_swiglu,
-        # SwiGLU-28 is a new op in ONNX opset 28; the expanded variants decompose and pass.
-        "OnnxBackendNodeModelTest.test_swiglu_alpha_cpu",
-        "OnnxBackendNodeModelTest.test_swiglu_cpu",
-        "OnnxBackendNodeModelTest.test_swiglu_float16_cpu",
-    ),
-    (
         xfail_issue_onnx123_celu,
         # Celu-28 conversion fails for bfloat16/float16 inputs.
         "OnnxBackendNodeModelTest.test_celu_bfloat16_cpu",
@@ -753,17 +744,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_mod_float16_mixed_sign_fmod_0_cpu",
         "OnnxBackendNodeModelTest.test_mod_float32_mixed_sign_fmod_0_cpu",
         "OnnxBackendNodeModelTest.test_mod_float64_mixed_sign_fmod_0_cpu",
-    ),
-    (
-        xfail_issue_onnx123_bitshift,
-        # BitShift reference-data mismatch for overflow / negative shift / shift >= bit-width edge cases.
-        "OnnxBackendNodeModelTest.test_bitshift_left_int32_shift_ge_width_cpu",
-        "OnnxBackendNodeModelTest.test_bitshift_left_int8_overflow_cpu",
-        "OnnxBackendNodeModelTest.test_bitshift_left_int8_shift_ge_width_cpu",
-        "OnnxBackendNodeModelTest.test_bitshift_right_int32_negative_shift_cpu",
-        "OnnxBackendNodeModelTest.test_bitshift_right_int32_shift_ge_width_cpu",
-        "OnnxBackendNodeModelTest.test_bitshift_right_int8_negative_shift_cpu",
-        "OnnxBackendNodeModelTest.test_bitshift_right_int8_shift_ge_width_cpu",
     ),
     (
         xfail_issue_onnx123_bfloat16,

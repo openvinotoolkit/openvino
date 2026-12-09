@@ -204,16 +204,11 @@ xfail_issue_onnx122_cast_infinity = xfail_test(
 # ONNX 1.23.2 — operators, data types and reference-data changes not yet handled
 # by the OpenVINO ONNX frontend. These were surfaced when bumping the bundled ONNX
 # dependency to 1.23.2 (opset 28). Tracked by CVS-190467 for a proper fix.
-xfail_issue_onnx123_swiglu = xfail_test(
-    reason="OV ONNX FE does not support SwiGLU-28 (new op in ONNX opset 28)")
 xfail_issue_onnx123_celu = xfail_test(
     reason="OV ONNX FE Celu-28 conversion fails for bfloat16/float16 inputs (ONNX opset 28)")
 xfail_issue_onnx123_mod = xfail_test(
     reason="OV ONNX FE Mod-28 conversion fails for fmod float edge cases / mixed-sign "
            "fmod by zero (ONNX opset 28)")
-xfail_issue_onnx123_bitshift = xfail_test(
-    reason="BitShift reference-data mismatch for opset edge cases (overflow, negative "
-           "shift, shift >= bit width) exposed by ONNX 1.23")
 xfail_issue_onnx123_bfloat16 = xfail_test(
     reason="bfloat16 data-type handling / accuracy mismatch exposed by ONNX 1.23 "
            "(Compress, Einsum, OneHot, ReverseSequence, Unique)")
