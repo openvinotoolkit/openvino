@@ -15,6 +15,8 @@ namespace intel_npu {
 // shape prediction (infer request) and execution (pipeline) so the same context is reused.
 struct VMExecutionContext {
     npu_vm_runtime_execution_context_handle_t _handle = nullptr;
+    // Shared queues the VM runtime may still hold a fence on. Released only after the handle is destroyed.
+    std::vector<std::shared_ptr<CommandQueue>> _referencedCommandQueues;
 
     VMExecutionContext() = default;
     VMExecutionContext(const VMExecutionContext&) = delete;
@@ -23,10 +25,11 @@ struct VMExecutionContext {
     VMExecutionContext& operator=(VMExecutionContext&&) = delete;
     ~VMExecutionContext();
 
+    // commandQueue is nullptr when the VM runtime owns its internal queue (shared common queue disabled).
     npu_vm_runtime_execution_context_handle_t ensure(npu_vm_runtime_handle_t vmRuntime,
                                                      ze_context_handle_t ctx,
                                                      ze_device_handle_t device,
-                                                     ze_command_queue_handle_t commandQueue,
+                                                     const std::shared_ptr<CommandQueue>& commandQueue,
                                                      ze_graph_dditable_ext_t* graphDdiTableExt,
                                                      ze_command_queue_npu_dditable_ext_t* queueDdiTableExt);
     npu_vm_runtime_execution_context_handle_t handle() const {
@@ -111,7 +114,8 @@ public:
                     const std::shared_ptr<IGraph>& graph,
                     const Config& config,
                     const std::vector<std::vector<std::shared_ptr<ZeroTensor>>>& input_tensors,
-                    const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors);
+                    const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors,
+                    std::shared_ptr<VMExecutionContext> executionContext);
 
     DynamicPipeline(const DynamicPipeline&) = delete;
     DynamicPipeline& operator=(const DynamicPipeline&) = delete;
@@ -130,10 +134,6 @@ public:
 
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 
-    npu_vm_runtime_execution_context_handle_t execution_context() const {
-        return _executionContext.handle();
-    }
-
 private:
     void execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
                             DynamicArguments& args,
@@ -142,11 +142,8 @@ private:
     const npu_vm_runtime_config_desc_t* update_runtime_config(const CommandQueueDesc& previousCommandQueueDesc,
                                                               const CommandQueueDesc& currentCommandQueueDesc);
 
-    // Shared queues the VM runtime may still hold a fence on: a successful Execute2 rebinds to the passed queue, a
-    // failed one may fail before or after rebinding. Declared before _executionContext so these outlive it.
-    std::vector<std::shared_ptr<CommandQueue>> _vm_referenced_command_queues;
-    // VM execution context owned by this pipeline; shared between shape prediction and execution.
-    VMExecutionContext _executionContext;
+    // VM execution context shared with the infer request, which may create it before this pipeline exists.
+    std::shared_ptr<VMExecutionContext> _executionContext;
     npu_vm_runtime_version_t _apiVersion = NPU_VM_RUNTIME_VERSION_2_0;
     NpuVMRuntimeConfigChain _runtimeConfigChain;
     CommandQueueDesc _runtime_config_command_queue_desc;

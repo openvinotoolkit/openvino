@@ -7,6 +7,7 @@
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/prefix.hpp"
 #include "intel_npu/utils/utils.hpp"
+#include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 
 using namespace intel_npu;
@@ -20,14 +21,31 @@ ZeroDynamicInferRequest::ZeroDynamicInferRequest(const std::shared_ptr<ZeroInitS
 
 void ZeroDynamicInferRequest::create_pipeline_impl() {
     _logger.debug("create_pipeline_impl - constructing pipeline");
-    // Construct pipeline. The pipeline owns the VM execution context shared by shape prediction and execution.
     _pipeline = std::make_unique<DynamicPipeline>(_initStructs,
                                                   _graph,
                                                   _config,
                                                   _levelZeroInputTensors,
-                                                  _levelZeroOutputTensors);
+                                                  _levelZeroOutputTensors,
+                                                  _executionContext);
 
     _logger.debug("create_pipeline_impl - completed");
+}
+
+npu_vm_runtime_execution_context_handle_t ZeroDynamicInferRequest::ensure_execution_context() {
+    if (_executionContext->handle() == nullptr) {
+        const auto commandQueueDesc = _graph->get_command_queue_desc();
+        // The pool hands the same queue to the pipeline created later, as long as the context keeps it alive.
+        const auto commandQueue = commandQueueDesc.sharedCommonQueue()
+                                      ? ZeroCmdQueuePool::getInstance().getCommandQueue(_initStructs, commandQueueDesc)
+                                      : nullptr;
+        _executionContext->ensure(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
+                                  _initStructs->getContext(),
+                                  _initStructs->getDevice(),
+                                  commandQueue,
+                                  _initStructs->getGraphDdiTable().getImpl(),
+                                  _initStructs->getCommandQueueDdiTable().getImpl());
+    }
+    return _executionContext->handle();
 }
 
 void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest::FoundPort& foundPort,
@@ -179,9 +197,6 @@ std::shared_ptr<ZeroTensor> ZeroDynamicInferRequest::allocate_tensor(const size_
 void ZeroDynamicInferRequest::infer_async() {
     _logger.debug("infer_async - started");
     OV_ITT_TASK_CHAIN(ZERO_INFER, itt::domains::LevelZeroBackend, "infer_async", "start");
-    // Create (or reuse) the dynamic pipeline first. Shape prediction now runs through the pipeline instance and
-    // shares the pipeline-owned VM execution context with execution.
-    prepare_inputs();
 
     const bool requiresOutputShapePrediction =
         std::any_of(_metadata.outputs.begin(), _metadata.outputs.end(), [](const IODescriptor& output) {
@@ -190,11 +205,12 @@ void ZeroDynamicInferRequest::infer_async() {
         });
     // Only outputs known to be static in IR metadata can skip the optional VM output_shape entrypoint.
     if (requiresOutputShapePrediction) {
-        // Predict dynamic output shapes and validate user output tensors; prepare_outputs() then resizes the Level
-        // Zero output buffers to the predicted shapes.
+        // Runs before prepare_inputs(), so an undersized user output is rejected before any input is copied or the
+        // pipeline is created. prepare_outputs() then resizes the Level Zero output buffers to the predicted shapes.
         predict_output_shapes(_predictedShapes);
         check_tensor_and_predicted_shapes(_predictedShapes);
     }
+    prepare_inputs();
     prepare_outputs();
 
     OV_ITT_TASK_NEXT(ZERO_INFER, "push");
@@ -240,12 +256,8 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
             }
         }
 
-        OPENVINO_ASSERT(_pipeline != nullptr, "Dynamic pipeline must be created before predicting output shapes");
-        // ZeroDynamicInferRequest always constructs a DynamicPipeline in create_pipeline_impl,
-        // so this downcast is safe.
-        const auto* dynamicPipeline = static_cast<DynamicPipeline*>(_pipeline.get());
         predictedShapes = predict_vm_output_shapes(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
-                                                   dynamicPipeline->execution_context(),
+                                                   ensure_execution_context(),
                                                    _metadata,
                                                    inputTensors,
                                                    outputTensors,
