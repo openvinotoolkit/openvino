@@ -1699,7 +1699,18 @@ TEST(sum_root_pool_p1c1_onednn, C_9_downgraded_writer_becomes_root) {
     cfg_ref.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     auto ref = program::build_program(eng, g_ref.t, cfg_ref, false, false);
     network n_on(prog, 0), n_ref(ref, 0);
-    EXPECT_EQ(run_real(n_on, eng, g), run_real(n_ref, eng, g_ref));
+    const auto got = run_real(n_on, eng, g);
+    const auto want = run_real(n_ref, eng, g_ref);
+    ASSERT_EQ(got.size(), want.size());
+    for (const auto& kv : want) {   // different fusion changes the fp16 rounding: compare with the fp16 tolerance, not bit for bit
+        const auto& a = got.at(kv.first);
+        ASSERT_EQ(a.size(), kv.second.size()) << kv.first;
+        size_t bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            bad += std::abs(a[i] - kv.second[i]) > 2e-2f + 0.05f * std::abs(kv.second[i]) ? 1 : 0;
+        }
+        EXPECT_EQ(bad, 0u) << kv.first << ": " << bad << " of " << a.size() << " elements differ beyond the fp16 tolerance";
+    }
     EXPECT_TRUE(sum_lifetime_violations(n_on).empty());
 }
 
