@@ -243,8 +243,13 @@ void ZeroDynamicInferRequest::predict_output_shapes(std::vector<ov::Shape>& pred
         OPENVINO_ASSERT(_pipeline != nullptr, "Dynamic pipeline must be created before predicting output shapes");
         // ZeroDynamicInferRequest always constructs a DynamicPipeline in create_pipeline_impl,
         // so this downcast is safe.
-        predictedShapes =
-            static_cast<DynamicPipeline*>(_pipeline.get())->predict_output_shapes(inputTensors, outputTensors);
+        const auto* dynamicPipeline = static_cast<DynamicPipeline*>(_pipeline.get());
+        predictedShapes = predict_vm_output_shapes(static_cast<npu_vm_runtime_handle_t>(_graph->get_handle()),
+                                                   dynamicPipeline->execution_context(),
+                                                   _metadata,
+                                                   inputTensors,
+                                                   outputTensors,
+                                                   _logger);
     }
 }
 

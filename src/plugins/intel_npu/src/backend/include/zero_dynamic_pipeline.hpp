@@ -130,11 +130,9 @@ public:
 
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 
-    // Predicts VM runtime output shapes for the given input/output tensors. A nullptr tensor entry falls
-    // back to the graph metadata max shape. Uses the pipeline's own graph handle and VM execution context,
-    // which is the same context reused by execute_vm_runtime.
-    std::vector<ov::Shape> predict_output_shapes(const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
-                                                 const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors);
+    npu_vm_runtime_execution_context_handle_t execution_context() const {
+        return _executionContext.handle();
+    }
 
 private:
     void execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
@@ -155,5 +153,14 @@ private:
     bool _runtime_config_command_queue_desc_valid = false;
     std::unique_ptr<PipelinedCommandLists> _command_list_group;
 };
+
+// Predicts VM runtime output shapes for the given input/output tensors. A nullptr tensor entry falls back to the
+// metadata max shape. Pass the execution context of the pipeline that runs the inference, so the VM reuses it.
+std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntime,
+                                                npu_vm_runtime_execution_context_handle_t executionContext,
+                                                const NetworkMetadata& metadata,
+                                                const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
+                                                const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors,
+                                                const Logger& logger);
 
 }  // namespace intel_npu

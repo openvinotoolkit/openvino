@@ -340,17 +340,18 @@ void DynamicPipeline::execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
     _logger.debug("execute_vm_runtime - completed");
 }
 
-std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
-    const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
-    const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors) {
-    _logger.debug("predict_output_shapes - started");
+std::vector<ov::Shape> predict_vm_output_shapes(npu_vm_runtime_handle_t vmRuntime,
+                                                npu_vm_runtime_execution_context_handle_t executionContext,
+                                                const NetworkMetadata& metadata,
+                                                const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
+                                                const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors,
+                                                const Logger& logger) {
+    logger.debug("predict_output_shapes - started");
 
-    const npu_vm_runtime_handle_t vmRuntime = static_cast<npu_vm_runtime_handle_t>(_graph->get_handle());
     OPENVINO_ASSERT(vmRuntime != nullptr, "predict_output_shapes requires a valid VM runtime engine");
 
-    // Convert OV tensors/metadata into MemRef descriptors. A nullptr tensor falls back to the graph metadata
-    // max shape. This keeps MemRef/DynamicArguments knowledge confined to the pipeline layer.
-    const auto& metadata = _graph->get_metadata();
+    // Convert OV tensors/metadata into MemRef descriptors. A nullptr tensor falls back to the metadata
+    // max shape. This keeps MemRef knowledge confined to the pipeline layer.
     auto buildMemRefs = [](const std::vector<std::shared_ptr<ov::ITensor>>& tensors,
                            const std::vector<IODescriptor>& descriptors) {
         OPENVINO_ASSERT(tensors.size() == descriptors.size(),
@@ -403,14 +404,13 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
     processMemRefs(outputsMemRefs, outputMemRefHandles);
 
     npu_vm_runtime_result_t result = NPU_VM_RUNTIME_RESULT_SUCCESS;
-    _logger.debug("VM runtime version: %u.%u", ZE_MAJOR_VERSION(_apiVersion), ZE_MINOR_VERSION(_apiVersion));
 
     npu_vm_runtime_predict_output_shape_params_t2 params{};
     params.pInputs = inputMemRefHandles.data();
     params.numOfInputs = static_cast<uint32_t>(inputMemRefHandles.size());
     params.pOutputs = outputMemRefHandles.data();
     params.numOfOutputs = static_cast<uint32_t>(outputMemRefHandles.size());
-    params.executionContext = _executionContext.handle();
+    params.executionContext = executionContext;
 
     result = npuVMRuntimePredictOutputShape2(vmRuntime, &params);
 
@@ -426,7 +426,7 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
                             "MemRefType implementation is broken, unknown error happens in shape prediction.");
             outImpl->alignWithHandle(out);
         }
-        _logger.debug("Output shape prediction is done successfully.");
+        logger.debug("Output shape prediction is done successfully.");
     }
 
     // Build predicted output shapes (OV shapes) and detect whether prediction changed any
@@ -447,12 +447,12 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
         }
     }
     if (outputShapeChanged) {
-        _logger.debug("predict_output_shapes - output shape change detected");
+        logger.debug("predict_output_shapes - output shape change detected");
     }
 
-    if (_logger.level() >= ov::log::Level::DEBUG) {
+    if (logger.level() >= ov::log::Level::DEBUG) {
         for (size_t i = 0; i < predictedShapes.size(); ++i) {
-            _logger.debug("predict_output_shapes - output %zu predicted shape: %s",
+            logger.debug("predict_output_shapes - output %zu predicted shape: %s",
                           i,
                           predictedShapes[i].to_string().c_str());
         }
