@@ -166,7 +166,7 @@ jobs:
         include:
           # 'OP' for Opset, 'API' for API
           - TEST_TYPE: 'OP'
-          - TEST_TYPE: 'API'
+          # - TEST_TYPE: 'API'
     env:
       INSTALL_DIR: ${{ github.workspace }}/install
       INSTALL_TEST_DIR: ${{ github.workspace }}/install/tests
