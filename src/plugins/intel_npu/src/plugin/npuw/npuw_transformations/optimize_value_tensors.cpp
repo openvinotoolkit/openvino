@@ -118,10 +118,10 @@ protected:
         } else {
             // SDPA is kept: explicit Transpose restores the V layout SDPA expects
             auto order_cst = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{4}, {0, 1, 3, 2});
-            auto restore = std::make_shared<ov::op::v1::Transpose>(matched_v_consumer->input_value(2), order_cst);
-            restore->set_friendly_name(matched_v_consumer->get_friendly_name() + "/vt_restore");
-            ov::copy_runtime_info(matched_v_consumer, {restore, order_cst});
-            matched_v_consumer->input(2).replace_source_output(restore);
+            auto transpose_v = std::make_shared<ov::op::v1::Transpose>(matched_v_consumer->input_value(2), order_cst);
+            transpose_v->set_friendly_name(matched_v_consumer->get_friendly_name() + "/v_transpose");
+            ov::copy_runtime_info(matched_v_consumer, {transpose_v, order_cst});
+            matched_v_consumer->input(2).replace_source_output(transpose_v);
         }
         ctx.get().bTransposed = true;
     }
