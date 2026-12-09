@@ -99,7 +99,8 @@ struct gqa_beam_params {
 class gqa_stateful_beam_test : public ::testing::TestWithParam<gqa_beam_params> {};
 
 // A 4-token prefill, a 2-token chunk and a decode step: the beam-search (IndirectSDPA) model must match the same model
-// without the beam Gather (plain SDPA), and the decode step without a window sees keys 0..6 (mean 3).
+// without the beam Gather (plain SDPA), and the decode step at position 6 sees keys 0..6 (mean 3), or with a window of W
+// keys 7 - W..6. Q = 0 makes the scale irrelevant: the explicit-scale cases cover the decomposition's other graph form.
 TEST_P(gqa_stateful_beam_test, matches_plain_cache) {
     const auto p = GetParam();
     ov::Core core;
@@ -111,8 +112,9 @@ TEST_P(gqa_stateful_beam_test, matches_plain_cache) {
         ASSERT_EQ(beam_out.size(), plain_out.size());
         for (size_t i = 0; i < beam_out.size(); ++i) {
             ASSERT_NEAR(beam_out[i], plain_out[i], 1e-2F) << "past " << past << " cur " << cur << " at " << i;
-            if (cur == 1 && p.local_window_size < 0) {
-                ASSERT_NEAR(beam_out[i], 3.0F, 1e-2F) << "decode at position 6 must see keys 0..6";
+            if (cur == 1) {
+                const float first_key = p.local_window_size > 0 ? static_cast<float>(7 - p.local_window_size) : 0.0F;
+                ASSERT_NEAR(beam_out[i], (first_key + 6.0F) / 2.0F, 1e-2F) << "decode at position 6, first visible key " << first_key;
             }
         }
     }
