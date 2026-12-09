@@ -33,12 +33,6 @@ namespace ov::frontend::gguf::blocks {
 
 namespace {
 
-// Whether MaterializeGGUFWeights can fold a scalar multiplier of this weight into its f16 dequantization scales.
-bool has_foldable_scales(const ov::Output<ov::Node>& value) {
-    const auto constant = ov::as_type_ptr<GGUFConstant>(value.get_node_shared_ptr());
-    return constant && constant->source().native && gguf_weight_scale_type(constant->source()) == ov::element::f16;
-}
-
 std::string gated_gate_up(GraphEmitter& e,
                           const std::string& glu_op,
                           const std::string& gate_w,
@@ -100,10 +94,6 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     const std::array<std::string, 3> names{p + "ffn_gate_exps.weight",
                                            p + "ffn_up_exps.weight",
                                            p + "ffn_down_exps.weight"};
-    // Keep the F16 SwiGLU product and down output of the fused GPU MoE in range: dividing the up projection by a
-    // power of two shrinks both, and the routing weight multiplies the expert output back.
-    constexpr float up_scale = 32.0f;
-    bool static_rescale = false;
     for (size_t i = 0; i < names.size(); ++i) {
         e.add_weight(names[i]);
         auto value = e.value(names[i]);
@@ -111,10 +101,6 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
         if (!shape.is_static() || shape.size() < 3 || shape.size() > 4 || (shape.size() == 4 && shape[0] != 1) ||
             !ov::op::util::is_on_path<v0::Constant, GGUFConstant>(value))
             return std::nullopt;
-        if (i == 1 && cfg.moe_rescale_down_input && has_foldable_scales(value)) {
-            value = e.value(scale(e, names[i], 1.0f / up_scale, p + "moe_scaled_up"));
-            static_rescale = true;
-        }
         if (shape.size() == 4)
             value = std::make_shared<v1::Reshape>(
                 value,
@@ -135,17 +121,14 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
         x = std::make_shared<v0::Convert>(x, ov::element::f32);
     const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
     ov::Output<ov::Node> routing = e.value(weights);
-    if (static_rescale)
-        routing = e.value(scale(e, weights, up_scale, p + "moe_scaled_routing"));
     const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
     const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
     ov::Output<ov::Node> up_out = up;
     ov::Output<ov::Node> slot_weights = std::make_shared<v0::Unsqueeze>(
         std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(routing, ints({-1, used}), false), ints({1, 0})),
         ints({-1}));  // [K, T, 1]
-    if (cfg.moe_rescale_down_input && !static_rescale) {
-        // Same F16 bound as the MUL_MAT_ID form below, for weights without F16 dequantization scales. The extra ops
-        // keep the GPU MoE fusion away.
+    if (cfg.moe_rescale_down_input) {
+        // The fused GPU MoE preserves this activation-dependent protection without changing weight scales.
         const auto amax = [&](const ov::Output<ov::Node>& value) {
             const auto reduced = std::make_shared<v1::ReduceMax>(std::make_shared<v0::Abs>(value), ints({-1}), true);
             return std::make_shared<v1::Multiply>(reduced, v0::Constant::create(ov::element::f32, {}, {1.0f / 32.0f}));

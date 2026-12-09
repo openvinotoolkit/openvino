@@ -37,7 +37,9 @@ FuseMOESharedExpert::FuseMOESharedExpert() {
 
     auto is_gemm3_swiglu = [](const ov::Output<ov::Node>& output) {
         auto moe = ov::as_type_ptr<ov::op::internal::MOE>(output.get_node_shared_ptr());
-        return moe && moe->get_config().expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        const auto compressed = ov::as_type_ptr<ov::op::internal::MOECompressed>(moe);
+        return moe && moe->get_config().expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU &&
+               (!compressed || !compressed->get_config().rescale_down_input);
     };
 
     auto moe_base_m = wrap_type<ov::op::internal::MOE>({hidden_states_m, routing_weights_m, topk_m,

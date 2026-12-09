@@ -6,17 +6,20 @@
 
 #include <memory>
 #include <openvino/core/model.hpp>
+#include <openvino/op/abs.hpp>
 #include <openvino/op/add.hpp>
 #include <openvino/op/clamp.hpp>
 #include <openvino/op/concat.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
+#include <openvino/op/divide.hpp>
 #include <openvino/op/gelu.hpp>
 #include <openvino/op/matmul.hpp>
 #include <openvino/op/minimum.hpp>
 #include <openvino/op/moe.hpp>
 #include <openvino/op/multiply.hpp>
 #include <openvino/op/parameter.hpp>
+#include <openvino/op/reduce_max.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
 #include <openvino/op/slice.hpp>
@@ -324,7 +327,10 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     const std::optional<MoeCompression>& gate_compression = std::nullopt,
     const std::optional<MoeCompression>& up_compression = std::nullopt,
     const std::optional<MoeCompression>& down_compression = std::nullopt,
-    float routing_scale = 1.0f) {
+    float routing_scale = 1.0f,
+    bool rescale_down_input = false,
+    bool compensate_routing = true,
+    bool paired_factor = true) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -386,7 +392,21 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
         gate_act = std::make_shared<op::v4::Swish>(bgm_gate);
     }
     auto bgm_up = make_bgm(unsqueeze, intermediate_size, hidden_size, up_compression);
-    auto swiglu = std::make_shared<op::v1::Multiply>(gate_act, bgm_up);
+    Output<Node> up_output = bgm_up;
+    Output<Node> factor;
+    if (rescale_down_input) {
+        const auto amax = [](const Output<Node>& value) {
+            const auto abs = std::make_shared<op::v0::Abs>(value);
+            const auto max =
+                std::make_shared<op::v1::ReduceMax>(abs, op::v0::Constant::create(element::i64, Shape{1}, {-1}), true);
+            return std::make_shared<op::v1::Multiply>(max, op::v0::Constant::create(element::f32, Shape{}, {0.03125f}));
+        };
+        factor = std::make_shared<op::v0::Clamp>(std::make_shared<op::v1::Multiply>(amax(bgm_gate), amax(bgm_up)),
+                                                 1.0,
+                                                 65504.0);
+        up_output = std::make_shared<op::v1::Divide>(bgm_up, factor);
+    }
+    auto swiglu = std::make_shared<op::v1::Multiply>(gate_act, up_output);
     auto bgm_down = make_bgm(swiglu, hidden_size, intermediate_size, down_compression);
 
     // Compact routing: chosen_experts → Transpose({1,0}) → Unsqueeze(-1)
@@ -397,7 +417,15 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
         std::make_shared<op::v0::Unsqueeze>(router_transpose, op::v0::Constant::create(element::i32, Shape{}, {-1}));
 
     // Final: Multiply → ReduceSum → Reshape
-    auto final_mul = std::make_shared<op::v1::Multiply>(bgm_down, router_unsqueeze);
+    Output<Node> slot_routing = router_unsqueeze;
+    if (rescale_down_input && compensate_routing) {
+        Output<Node> routing_factor = factor;
+        if (!paired_factor)
+            routing_factor =
+                factor.get_node_shared_ptr()->clone_with_new_inputs(factor.get_node_shared_ptr()->input_values());
+        slot_routing = std::make_shared<op::v1::Multiply>(slot_routing, routing_factor);
+    }
+    auto final_mul = std::make_shared<op::v1::Multiply>(bgm_down, slot_routing);
     auto reduce_sum =
         std::make_shared<op::v1::ReduceSum>(final_mul,
                                             op::v0::Constant::create(element::i64, Shape{1}, std::vector<int64_t>{0}),
@@ -421,7 +449,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     bool restore_output_shape = false,
     const std::optional<MoeCompression>& compression = std::nullopt,
     const std::optional<MoeCompression>& down_compression = std::nullopt,
-    float routing_scale = 1.0f) {
+    float routing_scale = 1.0f,
+    bool rescale_down_input = false) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -487,6 +516,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
                 moe_inputs[11].get_element_type() != element::dynamic,
             element::f16,
         };
+        config.rescale_down_input = rescale_down_input;
         auto moe = std::make_shared<MOECompressed>(moe_inputs, config);
         output = std::make_shared<op::v0::Convert>(moe, input->get_element_type());
     } else {
@@ -944,6 +974,39 @@ TEST_F(TransformationTestsF, MoeOpFusion_CompressedExpertsWithScaledRouting) {
     manager.register_pass<ov::pass::MoeOpFusion>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression, compression, 32.0f);
     comparator.enable(FunctionsComparator::CONST_VALUES);
+}
+
+TEST_F(TransformationTestsF, MoeOpFusion_CompressedExpertsWithDynamicRescale) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    const MoeCompression compression{ov::element::i8,
+                                     ov::test::utils::DecompressionType::empty,
+                                     ov::element::dynamic,
+                                     32};
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression, 1.0f, true);
+    manager.register_pass<ov::pass::MoeOpFusion>();
+    model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SWIGLU, true, false, compression, compression, 1.0f, true);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, MoeOpFusion_DynamicRescaleRequiresCompensation) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    const MoeCompression compression{ov::element::i8,
+                                     ov::test::utils::DecompressionType::empty,
+                                     ov::element::dynamic,
+                                     32};
+    model = build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression, 1.0f, true, false);
+    manager.register_pass<ov::pass::MoeOpFusion>();
+}
+
+TEST_F(TransformationTestsF, MoeOpFusion_DynamicRescaleRequiresTheSameFactor) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    const MoeCompression compression{ov::element::i8,
+                                     ov::test::utils::DecompressionType::empty,
+                                     ov::element::dynamic,
+                                     32};
+    model =
+        build_3gemm_bgm_model(AT::SWIGLU, true, false, compression, compression, compression, 1.0f, true, true, false);
+    manager.register_pass<ov::pass::MoeOpFusion>();
 }
 
 // Sub-byte zp of other types keeps its precision

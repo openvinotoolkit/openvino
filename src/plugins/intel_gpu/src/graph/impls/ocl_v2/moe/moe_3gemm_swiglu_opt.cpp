@@ -107,6 +107,7 @@ protected:
         jit.make("HIDDEN_SIZE", desc->_config.hidden_size);
         jit.make("MOE_DTYPE", params.get_input_layout(0).data_type == ov::element::f16 ? "half" : "float");
         jit.make("MOE_DTYPE_SIZE", params.get_input_layout(0).data_type == ov::element::f16 ? 2 : 4);
+        jit.make("ROUTING_DTYPE", desc->_config.rescale_down_input ? "float" : "MOE_DTYPE");
         jit.make("SUBGROUP_SIZE", info.arch >= gpu_arch::xe2 ? 32 : 16);
         return jit;
     }
@@ -356,6 +357,32 @@ protected:
     }
 };
 
+class MoE3GemmRescaleDownInput : public KernelGenerator {
+public:
+    explicit MoE3GemmRescaleDownInput(bool rescale_routing)
+        : KernelGenerator("moe_3gemm_swiglu_fuse", "rescale_down_input"),
+          m_rescale_routing(rescale_routing) {}
+
+protected:
+    bool m_rescale_routing;
+
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = KernelGenerator::get_jit_constants(params);
+        const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+        jit.make("RESCALE_DOWN_INPUT_ENABLE", 1);
+        jit.make("RESCALE_ROUTING", m_rescale_routing ? 1 : 0);
+        jit.make("INTERMEDIA_SIZE", config.inter_size);
+        add_gate_activation_jit(jit, config.activation_type);
+        return jit;
+    }
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
+        return {};
+    }
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+};
+
 class MoE3GemmSwigluPrefillScatterReduceRowLut : public KernelGenerator {
 public:
     MoE3GemmSwigluPrefillScatterReduceRowLut() : KernelGenerator("moe_scatter_reduction_row_lut", "prefill_scatter_reduce") {}
@@ -381,6 +408,7 @@ protected:
         jit.make("INPUT1_TYPE", "half");  // experts router weights
         jit.make("INPUT2_TYPE", "int");   // gathered row index per (token, top_k)
         jit.make("OUTPUT_TYPE", "half");
+        jit.make("RESCALE_DOWN_INPUT", desc->_config.rescale_down_input ? 1 : 0);
 
         return jit;
     }
@@ -719,6 +747,8 @@ public:
     Stage::Ptr grouped_gemm_prefill_gather = make_stage<MoE3GemmSwigluPrefillGather>();
     Stage::Ptr grouped_gemm_prefill_gather_aligned = make_stage<MoE3GemmSwigluPrefillGather>(MoeGatherRows::hidden_states, /*aligned_input=*/true);
     Stage::Ptr grouped_gemm_prefill_swiglu = make_stage<MoE3GemmSwigluPrefillSwiglu>();
+    Stage::Ptr rescale_down_input = make_stage<MoE3GemmRescaleDownInput>(false);
+    Stage::Ptr rescale_routing = make_stage<MoE3GemmRescaleDownInput>(true);
     Stage::Ptr prefill_scatter_reduce_row_lut = make_stage<MoE3GemmSwigluPrefillScatterReduceRowLut>();
     // Single-token decode of weights without a batched GEMV kernel (u3 outside MoE3GemmInt3Gemv::is_supported) goes through grouped GEMM.
     // The CPU mask gen would cost a host sync on topk in every MoE layer (~1 ms/token on Qwen3.6-35B-A3B int3). For one token
@@ -1290,7 +1320,16 @@ public:
         const auto& weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
         decode_impl = select_decode_impl(params, weight_dt);
         prefill_impl = select_prefill_impl(params, weight_dt);
+        const bool protected_activation = params.typed_desc<moe_3gemm_fused_compressed>()->_config.rescale_down_input;
+        if (protected_activation) {
+            OPENVINO_ASSERT(params.typed_desc<moe_3gemm_fused_compressed>()->_config.num_shared_expert == 0,
+                            "Protected MoE activation does not support a fused shared expert");
+            // GEMV and dynamically quantized epilogues store F16 products before a row bound is available.
+            decode_impl = MoeGemmImpl::grouped_gemm;
+            prefill_impl = MoeGemmImpl::grouped_gemm;
+        }
         onednn_dyn_quan = (prefill_impl == MoeGemmImpl::grouped_gemm || decode_impl == MoeGemmImpl::grouped_gemm) && is_onednn_dyn_quan_supported(params);
+        onednn_dyn_quan &= !protected_activation;
         dyn_quan_threshold = config.get_moe_dynamic_quantization_threshold();
         if (dyn_quan_threshold == 0) {
             // The u3 int8 GEMMs beat OneDNN u3 on f16 activations at every token count
@@ -1351,6 +1390,10 @@ public:
         // Don't change the order of stages
         add_stage(gather, params);
         add_stage(scatter, params);
+        if (protected_activation) {
+            add_stage(rescale_down_input, params);
+            add_stage(rescale_routing, params);
+        }
         // The batched GEMV kernels have no code path for this weight type, so they are not built
         if (decode_impl == MoeGemmImpl::batched_gemv) {
             // Checked here: add_stage() swallows exceptions from kernel generation and drops the stage.
@@ -1692,7 +1735,9 @@ public:
         std::vector<BufferDescriptor> internal_buffers;
         // Prefill allocates max_topk * token_num rows for the gathered input and the GEMM outputs
         auto max_batch = has_shared_expert ? (max_topk + 1) * token_num : max_topk * token_num;
-        layout layout_gateup_out(ov::Shape{max_batch, static_cast<size_t>(config.inter_size)}, data_type, cldnn::format::bfyx);
+        layout layout_gateup_out(ov::Shape{max_batch, static_cast<size_t>(config.inter_size)},
+                                 config.rescale_down_input ? data_types::f32 : data_type,
+                                 cldnn::format::bfyx);
         layout layout_down_out(ov::Shape{max_batch, static_cast<size_t>(config.hidden_size)}, data_type, cldnn::format::bfyx);
         internal_buffers.emplace_back(layout_gateup_out, false);  // 0: up output (GPU-only)
         internal_buffers.emplace_back(layout_down_out, false);    // 1: down output (GPU-only)
@@ -1704,12 +1749,14 @@ public:
         // int8 gathered rows instead, the gate/up input and then the down input.
         const bool dyn_quan = uses_dyn_quan(select_impl(token_num), token_num);
         size_t gate_up_input_size = static_cast<size_t>(config.hidden_size);
+        if (config.rescale_down_input)
+            gate_up_input_size = std::max(gate_up_input_size, config.inter_size);
         if (dyn_quan) {
             const size_t max_k = std::max(config.hidden_size, config.inter_size);
             gate_up_input_size = std::max(gate_up_input_size, ceil_div(max_k, ov::element::Type(data_type).size()));
         }
         internal_buffers.emplace_back(layout(ov::Shape{max_batch, gate_up_input_size}, data_type, cldnn::format::bfyx), false);
-        layout routing_layout(ov::Shape{max_batch}, data_type, cldnn::format::bfyx);
+        layout routing_layout(ov::Shape{max_batch}, config.rescale_down_input ? data_types::f32 : data_type, cldnn::format::bfyx);
         internal_buffers.emplace_back(routing_layout, false);     // 3: routing_weights
         internal_buffers.emplace_back(layout_gateup_out, false);  // 4: gate output, scratch.gate has same layout with up (GPU-only)
 
@@ -2307,6 +2354,8 @@ public:
 
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
         const auto gate_activation_algo = moe_activation_to_dnnl_algo(cur_moe->_config.activation_type);
+        const bool rescale = cur_moe->_config.rescale_down_input;
+        const auto projection_dt = rescale ? dnnl::memory::data_type::f32 : hidden_states_layout_dt;
 
         auto& dnnl_weights = _dnnl_weights[expert_no];
         auto kernel = std::make_shared<onednn_kernel>();
@@ -2320,11 +2369,12 @@ public:
                                              dnnl_weights[0].ic,
                                              dnnl_weights[0].oc,
                                              dnnl_weights[0].ic_group_size,
-                                             onednn_matmul::type::with_gate_act_bin_mul,
+                                             rescale ? onednn_matmul::type::none : onednn_matmul::type::with_gate_act_bin_mul,
                                              dnnl_weights[0].weight,
                                              dnnl_weights[0].scale,
                                              dnnl_weights[0].zp,
-                                             gate_activation_algo);
+                                             gate_activation_algo,
+                                             projection_dt);
 
         // up
         auto up_weight_layout_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1))->get_layout().data_type);
@@ -2338,7 +2388,9 @@ public:
                                            onednn_matmul::type::none,
                                            dnnl_weights[1].weight,
                                            dnnl_weights[1].scale,
-                                           dnnl_weights[1].zp);
+                                           dnnl_weights[1].zp,
+                                           gate_activation_algo,
+                                           projection_dt);
 
         // down
         auto down_weight_layout_dt = convert_data_type(instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2))->get_layout().data_type);
@@ -2352,7 +2404,10 @@ public:
                                              onednn_matmul::type::with_bin_mul_per_row,
                                              dnnl_weights[2].weight,
                                              dnnl_weights[2].scale,
-                                             dnnl_weights[2].zp);
+                                             dnnl_weights[2].zp,
+                                             gate_activation_algo,
+                                             hidden_states_layout_dt,
+                                             rescale ? dnnl::memory::data_type::f32 : hidden_states_layout_dt);
         return kernel;
     }
 
@@ -2439,7 +2494,8 @@ public:
 
             // Grouped src/dst: tokens are grouped by expert along axis-0
             auto src_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, K}, src_dt, 0, num_experts, dnnl::memory::data_type::s32);
-            auto dst_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
+            const auto dst_dt = config.rescale_down_input && gemm_idx != 2 ? dnnl::memory::data_type::f32 : a_dt;
+            auto dst_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N}, dst_dt, 0, num_experts, dnnl::memory::data_type::s32);
             // Weight: logical [E, K, N], physical layout acb -> stored as [E, N, K]
             auto w_md = dnnl::memory::desc(dnnl::memory::dims{num_experts, K, N}, w_dt, dnnl::memory::format_tag::acb);
 
@@ -2474,14 +2530,16 @@ public:
             // Post-ops: eltwise(activation) + binary_mul(up_output as grouped tensor)
             dnnl::post_ops gate_po;
             auto activation_algo = moe_activation_to_dnnl_algo(_activation_type);
-            gate_po.append_eltwise(activation_algo, 1.0F, 0.0F);
+            if (!config.rescale_down_input)
+                gate_po.append_eltwise(activation_algo, 1.0F, 0.0F);
             // binary_mul with grouped descriptor matching dst layout
             auto bin_md = dnnl::memory::desc::grouped(dnnl::memory::dims{total_tokens, N_gu}, a_dt, 0, num_experts, dnnl::memory::data_type::s32);
-            gate_po.append_binary(dnnl::algorithm::binary_mul, bin_md);
+            if (!config.rescale_down_input)
+                gate_po.append_binary(dnnl::algorithm::binary_mul, bin_md);
 
             gk->gate_pd = make_pd(K_gu, N_gu, _gate_up_group_size, gw_dt, 0, gate_po);
             gk->gate_prim = dnnl::matmul(gk->gate_pd);
-            gk->gate_has_post_ops = true;
+            gk->gate_has_post_ops = !config.rescale_down_input;
             gk->gate_bin_po_idx = 1;  // eltwise is index 0, binary is index 1
         }
         gk->gate_scale_md = make_quant_md(num_experts, K_gu, _gate_up_group_size, N_gu, dnnl::memory::data_type::f16);
@@ -2586,7 +2644,6 @@ public:
                 OPENVINO_THROW("n_token * max_topk overflow detected, n_token=", n_token, " max_topk=", max_topk);
             }
 
-            int64_t routing_weights_size = static_cast<int64_t>(n_token * max_topk);
             onednn_kernel& kernel = get_kernel(n_token, static_cast<int>(expert_no), instance);
 
             // gather
@@ -2610,13 +2667,22 @@ public:
                                 n_token,
                                 convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[0].ic}, dnnl::memory::format_tag::ab),
                                 convert2dnnl(scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab));
+                                config.rescale_down_input
+                                    ? dnnl::memory()
+                                    : convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab));
+            auto down_input = scratch.gate;
+            if (config.rescale_down_input) {
+                on_after_grouped_gemm(stream);
+                result_event = exec_rescale(result_event, instance, scratch, static_cast<size_t>(n_token), true);
+                on_before_grouped_gather(stream);
+                down_input = scratch.x;
+            }
             // down
             kernel.down.forward(dnn_stream,
                                 n_token,
-                                convert2dnnl(scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
+                                convert2dnnl(down_input, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
                                 convert2dnnl(scratch.y, {static_cast<int64_t>(n_token), _hidden_size}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.routing_weights, {routing_weights_size}, dnnl::memory::format_tag::a));
+                                convert2dnnl(scratch.routing_weights, {static_cast<int64_t>(n_token), 1}, dnnl::memory::format_tag::ab));
             // index_add
             result_event = execute_stage({result_event},
                                          instance,
@@ -2936,18 +3002,37 @@ public:
             auto [local_threads_count, batches_per_thread, _unused] =
                 calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
 
-            ret_event = execute_stage(
-                {ret_event},
-                instance,
-                *prefill_scatter_reduce_row_lut,
-                {intermediates_memories[MOE_INTERNAL_BUFFER_DOWN_OUTPUT], scratch.topk_weights, intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]},
-                {instance.output_memory_ptr(0)},
-                {token_num * local_threads_count, 1, 1},
-                {local_threads_count, 1, 1},
-                true /*needs_completion_event*/);
+            std::vector<memory::ptr> scatter_inputs{intermediates_memories[MOE_INTERNAL_BUFFER_DOWN_OUTPUT],
+                                                    scratch.topk_weights,
+                                                    intermediates_memories[MOE_INTERNAL_BUFFER_ROW_LUT]};
+            if (config.rescale_down_input)
+                scatter_inputs.push_back(scratch.routing_weights);
+            ret_event = execute_stage({ret_event},
+                                      instance,
+                                      *prefill_scatter_reduce_row_lut,
+                                      scatter_inputs,
+                                      {instance.output_memory_ptr(0)},
+                                      {token_num * local_threads_count, 1, 1},
+                                      {local_threads_count, 1, 1},
+                                      true /*needs_completion_event*/);
         }
 
         return ret_event;
+    }
+
+    cldnn::event::ptr exec_rescale(cldnn::event::ptr event,
+                                   typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                   scratch_buffers& scratch,
+                                   size_t rows,
+                                   bool compensate_routing) {
+        return execute_stage({event},
+                             instance,
+                             compensate_routing ? *rescale_routing : *rescale_down_input,
+                             {scratch.gate, scratch.up},
+                             {scratch.x, scratch.routing_weights},
+                             {rows * 64, 1, 1},
+                             {64, 1, 1},
+                             false);
     }
 
     // Steps 2-5 on OneDNN grouped GEMM: gather, gate, up, SiLU, down. Above dyn_quan_threshold tokens, where
@@ -3071,10 +3156,26 @@ public:
 
         // gate GEMM with fused post-ops: gate_output = activation(X * W_gate) * up_output
         // Result written to scratch.gate, ready for down GEMM.
-        exec_gemm(0, gk.gate_prim, gk.gate_pd, scratch.x, scratch.gate, gk.gate_scale_md, gk.gate_zp_md, scratch.up, nullptr, {});
+        exec_gemm(0,
+                  gk.gate_prim,
+                  gk.gate_pd,
+                  scratch.x,
+                  scratch.gate,
+                  gk.gate_scale_md,
+                  gk.gate_zp_md,
+                  gk.gate_has_post_ops ? scratch.up : nullptr,
+                  nullptr,
+                  {});
+        auto down_input = scratch.gate;
+        if (instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.rescale_down_input) {
+            on_after_grouped_gemm(stream);
+            ret_event = exec_rescale(ret_event, instance, scratch, static_cast<size_t>(total_gathered_tokens), false);
+            on_before_grouped_gather(stream);
+            down_input = scratch.x;
+        }
 
         // down GEMM: [total, inter] * W_down[E,inter,hidden] -> [total, hidden]
-        exec_gemm(2, gk.down_prim, gk.down_pd, scratch.gate, scratch.y, gk.down_scale_md, gk.down_zp_md, nullptr, nullptr, {});
+        exec_gemm(2, gk.down_prim, gk.down_pd, down_input, scratch.y, gk.down_scale_md, gk.down_zp_md, nullptr, nullptr, {});
 
         // Ensure all grouped GEMMs complete before scatter_reduce (OTD sync)
         on_after_grouped_gemm(stream);

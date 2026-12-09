@@ -38,6 +38,12 @@ compatible two-bit projections sharing an activation. A scalar `Multiply` applie
 native leaf with f16 scales folds into those scales while it is repacked. No `GGUFConstant`
 survives conversion.
 
+Flint's routed experts keep activation-dependent down-input normalization in the graph.
+The GPU MoE fusion preserves this as a `MOECompressed` attribute: F32 gate/up outputs determine
+the per-row bound before the gated product is stored in F16, with compensation applied to
+routing in F32. Expert weights are not rescaled. Protected blocks use grouped GEMM for decode
+and prefill rather than the unprotected GEMV or dynamically quantized epilogues.
+
 Compatible matrix row patterns use the existing native unpacker for each format; plain
 row patterns also fold.
 Inputs must share their format and conversion policy. Aligned column permutations move complete

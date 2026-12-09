@@ -2,7 +2,39 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#if GATHER_ENABLE
+#if RESCALE_DOWN_INPUT_ENABLE
+
+#include "moe_gate_activation.cl"
+
+KERNEL(rescale_down_input)(
+    const __global float* gate,
+    const __global float* up,
+    __global half* output,
+    __global float* routing_scale) {
+    const size_t row = get_group_id(0);
+    const size_t base = row * INTERMEDIA_SIZE;
+    float gate_max = 0.0f;
+    float up_max = 0.0f;
+    for (size_t i = get_local_id(0); i < INTERMEDIA_SIZE; i += get_local_size(0)) {
+        gate_max = fmax(gate_max, fabs(gate[base + i]));
+        up_max = fmax(up_max, fabs(up[base + i]));
+    }
+    gate_max = work_group_reduce_max(gate_max);
+    up_max = work_group_reduce_max(up_max);
+    const float factor = clamp((gate_max / 32.0f) * (up_max / 32.0f), 1.0f, 65504.0f);
+    for (size_t i = get_local_id(0); i < INTERMEDIA_SIZE; i += get_local_size(0)) {
+        output[base + i] = convert_half_rte(MOE_GATE_ACT(gate[base + i]) * (up[base + i] / factor));
+    }
+    if (get_local_id(0) == 0) {
+#if RESCALE_ROUTING
+        routing_scale[row] *= factor;
+#else
+        routing_scale[row] = factor;
+#endif
+    }
+}
+
+#elif GATHER_ENABLE
 __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE)))
 KERNEL (gather_2d_ref)(
     const __global MOE_DTYPE* src_tok,       // input tokens [total_token, hidden_size] - hidden_states_mem_ptr
@@ -10,7 +42,7 @@ KERNEL (gather_2d_ref)(
     __global int * tok_index,                // token index [expert_idx][] = [actual_token_num]   - expert_mask_mem.batch
     __global int * top_index,                // topk  index [expert_idx][] = [actual_token_num]   - expert_mask_mem.topk
     __global MOE_DTYPE* dst_tok,             // output tokens [batch_size, hidden_size] - scratch.x
-    __global MOE_DTYPE* dst_rweight) {       // output topk_weights [batch_size] - scratch.routing_weights
+    __global ROUTING_DTYPE* dst_rweight) {   // output topk_weights [batch_size] - scratch.routing_weights
 
     int k = get_global_id(0);   // token_idx
     int off = get_global_id(1); // hidden_size offset

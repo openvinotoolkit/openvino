@@ -58,7 +58,7 @@ protected:
     }
 
     // Only the routed weights are streamed from the weights file (partially uploaded constants), scales and zero points stay resident
-    topology build_topology(size_t tokens, bool is_u4, bool shared, size_t capacity) {
+    topology build_topology(size_t tokens, bool is_u4, bool shared, size_t capacity, bool rescale = false) {
         auto& engine = get_test_engine();
         auto& stream = get_test_stream();
         const auto weight_type = is_u4 ? data_types::u4 : data_types::u8;
@@ -88,14 +88,17 @@ protected:
                     if (kind == 1) {
                         std::vector<ov::float16> scales(count * hidden);
                         for (size_t e = 0; e < count; ++e) {
-                            std::fill_n(scales.begin() + e * hidden, hidden, ov::float16(routed ? routed_scale(e) : 0.01f));
+                            const float scale = rescale ? (projection == 2 ? 1.0f / 8192.0f : 1.0f) : (routed ? routed_scale(e) : 0.01f);
+                            std::fill_n(scales.begin() + e * hidden, hidden, ov::float16(scale));
                         }
                         set_values(full, scales);
                     } else {
                         std::vector<uint8_t> bytes(full_layout.bytes_count(), 0);
                         const size_t expert_bytes = bytes.size() / count;
                         for (size_t e = 0; e < count; ++e) {
-                            const uint8_t value = kind == 0 ? (routed ? routed_weight(e, projection) : 2) : (routed ? routed_zp(e) : 0);
+                            const uint8_t value = rescale     ? (kind == 0 ? (projection == 2 ? 1 : 127) : 0)
+                                                  : kind == 0 ? (routed ? routed_weight(e, projection) : 2)
+                                                              : (routed ? routed_zp(e) : 0);
                             std::fill_n(bytes.begin() + e * expert_bytes, expert_bytes, pack(value));
                         }
                         set_values(full, bytes);
@@ -137,6 +140,7 @@ protected:
         config.num_shared_expert = shared ? 1 : 0;
         config.has_zp = true;
         config.out_type = data_types::f16;
+        config.rescale_down_input = rescale;
         topo.add(moe_3gemm_fused_compressed("moe", inputs, config, offsets, weights_path, capacity));
         return topo;
     }
@@ -224,6 +228,57 @@ TEST_P(moe_3gemm_offload_fallback, one_slot_matches_reference) {
 }
 
 class moe_3gemm_offload_streams : public moe_3gemm_offload_fallback {};
+
+class moe_3gemm_protected : public moe_3gemm_offload_fallback {};
+
+TEST_P(moe_3gemm_protected, dynamic_rescale_prevents_f16_overflow) {
+    const auto [tokens, is_u4, shared, capacity] = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "No immad support";
+    auto topo = build_topology(tokens, is_u4, shared, capacity, true);
+    auto net = get_network(engine, topo, get_config(), get_test_stream_ptr(), capacity == 0);
+    auto input = engine.allocate_memory(layout{ov::Shape{1, tokens, hidden}, data_types::f16, format::bfyx});
+    auto routing = engine.allocate_memory(layout{ov::Shape{1, tokens, top_k}, data_types::f16, format::bfyx});
+    auto indices = engine.allocate_memory(layout{ov::Shape{1, tokens, top_k}, data_types::i32, format::bfyx});
+    std::vector<ov::float16> x(tokens * hidden, ov::float16(0));
+    std::vector<ov::float16> routes(tokens * top_k);
+    std::vector<int32_t> ids(tokens * top_k);
+    for (size_t t = 0; t < tokens; ++t) {
+        x[t * hidden] = ov::float16(t % 2 == 0 ? 16.0f : 0.01f);
+        routes[t * top_k] = ov::float16(0.25f);
+        routes[t * top_k + 1] = ov::float16(0.75f);
+        ids[t * top_k] = 0;
+        ids[t * top_k + 1] = 1;
+    }
+    set_values(input, x);
+    set_values(routing, routes);
+    set_values(indices, ids);
+    net->set_input_data("hidden", input);
+    net->set_input_data("routing", routing);
+    net->set_input_data("indices", indices);
+    const auto outputs = net->execute();
+    mem_lock<ov::float16, mem_lock_type::read> result(outputs.at("moe").get_memory(), net->get_stream());
+    for (size_t t = 0; t < tokens; ++t) {
+        const float projection = 127.0f * static_cast<float>(x[t * hidden]);
+        const float expected = projection / (1.0f + std::exp(-projection)) * projection / 64.0f;
+        for (size_t h = 0; h < hidden; ++h) {
+            const float actual = static_cast<float>(result[t * hidden + h]);
+            ASSERT_TRUE(std::isfinite(actual));
+            EXPECT_NEAR(actual, expected, std::abs(expected) * 0.01f + 0.002f);
+        }
+    }
+    mem_lock<ov::float16, mem_lock_type::read> unchanged(routing, net->get_stream());
+    for (size_t i = 0; i < routes.size(); ++i)
+        EXPECT_EQ(unchanged[i], routes[i]);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         moe_3gemm_protected,
+                         ::testing::Combine(::testing::Values(size_t{1}, size_t{33}),
+                                            ::testing::Values(false),
+                                            ::testing::Values(false),
+                                            ::testing::Values(size_t{0}, size_t{1}, size_t{2})));
 
 // The expert slots are bound to the first network that executes; another network of the program fails explicitly
 TEST_F(moe_3gemm_offload_streams, second_network_is_rejected) {

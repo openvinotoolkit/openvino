@@ -34,6 +34,8 @@ public:
         bool has_zp = false;
         ov::element::Type out_type = ov::element::dynamic;
         std::optional<float> scale_factor;
+        // Normalize the gated product per routed row before F16 storage and compensate routing.
+        bool rescale_down_input = false;
     };
 
     /// \brief Constructs a MOECompressed operation with config only
