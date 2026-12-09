@@ -225,6 +225,7 @@
 #    include "transformations/cpu_opset/common/pass/causal_mask_preprocess_fusion.hpp"
 #    include "transformations/cpu_opset/common/pass/convert_fq_rnn_to_quantized_rnn.hpp"
 #    include "transformations/cpu_opset/x64/pass/convert_to_interaction.hpp"
+#    include "transformations/cpu_opset/x64/pass/disable_fp16_comp_sdpa.hpp"
 #    include "transformations/cpu_opset/x64/pass/mlp_fusion.hpp"
 #    include "transformations/cpu_opset/x64/pass/qkv_proj_fusion.hpp"
 #    include "transformations/cpu_opset/x64/pass/sparse_attention_kv_cache_fusion.hpp"
@@ -573,6 +574,14 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
         type_to_fuse_map fuse_map = {};
 #else
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
+#endif
+#if defined(OPENVINO_ARCH_X86_64)
+        // Keep the SDPA of a model without state in f32: in f16 its scores can overflow and Softmax returns NaN.
+        // Models with state are skipped: SDPASubgraphFusion may turn their SDPA into the CPU SDPA node, and the
+        // Converts around a marked SDPA would block that fusion.
+        if (model->get_variables().empty()) {
+            CPU_REGISTER_PASS_X64(manager, DisableFP16CompSDPA);
+        }
 #endif
         const bool keep_precision_sensitive_in_fp32 = true;
         CPU_REGISTER_PASS_COMMON(manager,
