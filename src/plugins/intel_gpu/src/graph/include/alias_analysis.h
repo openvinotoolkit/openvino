@@ -25,6 +25,10 @@ namespace cldnn {
 struct program;
 struct program_node;
 
+// True when memory_optimization_mode requests unified_pool. Every consumer of the alias classes (class-level pool admission, in-place conflict
+// resolution, the defect B owner marking) is gated by this single predicate; with the default `legacy` mode none of them runs.
+bool memory_mode_unified(const program& p);
+
 enum class tensor_space : uint8_t { OUTPUT, INTERNAL };
 
 // Input ports are not tensors. The uid is projected to uint32 (restriction sets are keyed by uint32).
@@ -146,6 +150,11 @@ public:
     size_t duplicate_uid_count() const {
         return m_duplicate_uids;
     }
+    // P1-B-S: uid level view of the same collision data (the private m_colliding_keys is keyed by (uid, space, index)). True if the uid
+    // projection of any OUTPUT tensor of a node with this uid collided with an earlier tensor, i.e. the uid is shared by several nodes
+    // (or several tensors of different identity). Class level generators must not promote a class that contains such a uid.
+    bool uid_is_ambiguous(uint32_t uid) const;
+    size_t ambiguous_uid_count() const;
 
 private:
     // Orders members and classes deterministically. NOT a time axis: the lifetime axis is network::_exec_order (F9).

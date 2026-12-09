@@ -64,7 +64,9 @@ public:
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
     // v3: custom primitives persist dispatch rules and their shape-inference operation.
     // v4: rope primitive persists config.cos_sin_ndims.
-    static constexpr uint32_t runtime_requirements_version = 4;
+    // v5: program_node blob gained the class-level pool flags (pool_class_root, alias_pool_root_uid), written right after share_buffer.
+    //     The version only gates blob compatibility; it does not encode the memory_optimization_mode option.
+    static constexpr uint32_t runtime_requirements_version = 5;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this
