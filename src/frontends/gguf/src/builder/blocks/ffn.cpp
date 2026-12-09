@@ -25,7 +25,6 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "ov_ops/gather_matmul.hpp"
-#include "quant/gguf.hpp"
 #include "transformations/utils/utils.hpp"
 #include "utils.hpp"
 
@@ -120,12 +119,12 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     if (x.get_element_type() != ov::element::f32)
         x = std::make_shared<v0::Convert>(x, ov::element::f32);
     const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
-    ov::Output<ov::Node> routing = e.value(weights);
     const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
     const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
     ov::Output<ov::Node> up_out = up;
     ov::Output<ov::Node> slot_weights = std::make_shared<v0::Unsqueeze>(
-        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(routing, ints({-1, used}), false), ints({1, 0})),
+        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(e.value(weights), ints({-1, used}), false),
+                                        ints({1, 0})),
         ints({-1}));  // [K, T, 1]
     if (cfg.moe_rescale_down_input) {
         // The fused GPU MoE preserves this activation-dependent protection without changing weight scales.

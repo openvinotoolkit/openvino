@@ -190,10 +190,14 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t 
             return false;
         float rescale_scale = 0.0f;
         if (rescale_down_input) {
-            const auto scale = [&](const std::shared_ptr<ov::Node>& node) {
-                return ov::as_type_ptr<v0::Constant>(pm.at(node).get_node_shared_ptr())->cast_vector<float>()[0];
+            float gate_scale = 0.0f, up_scale = 0.0f;
+            const auto constant = [&](const std::shared_ptr<ov::Node>& node) {
+                return ov::as_type_ptr<v0::Constant>(pm.at(node).get_node_shared_ptr());
             };
-            rescale_scale = scale(gate_amax_scale_m) * scale(up_amax_scale_m);
+            if (!ov::op::util::get_single_value(constant(gate_amax_scale_m), gate_scale) ||
+                !ov::op::util::get_single_value(constant(up_amax_scale_m), up_scale))
+                return false;
+            rescale_scale = gate_scale * up_scale;
             if (!(rescale_scale > 0.0f && rescale_scale <= std::numeric_limits<float>::max()))
                 return false;
         }

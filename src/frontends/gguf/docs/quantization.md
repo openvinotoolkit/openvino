@@ -34,9 +34,7 @@ GGUF format and mapped payload. Builders emit frontend-only `GGUFConstant` leave
 `Concat`, `Slice` and `Gather` operations; they do not unpack or concatenate packed components.
 Normalization folds compatible weight-only row concatenations, slices and gathers before
 repacking directly into the final code, scale and zero-point buffers. It also combines
-compatible two-bit projections sharing an activation. A scalar `Multiply` applied directly to a
-native leaf with f16 scales folds into those scales while it is repacked. No `GGUFConstant`
-survives conversion.
+compatible two-bit projections sharing an activation. No `GGUFConstant` survives conversion.
 
 Flint's routed experts keep activation-dependent down-input normalization in the graph.
 The GPU MoE fusion preserves this as a `MOECompressed` attribute: F32 gate/up outputs determine

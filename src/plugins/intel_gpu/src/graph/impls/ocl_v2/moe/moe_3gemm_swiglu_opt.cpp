@@ -1321,16 +1321,16 @@ public:
         const auto& weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
         decode_impl = select_decode_impl(params, weight_dt);
         prefill_impl = select_prefill_impl(params, weight_dt);
-        const bool protected_activation = params.typed_desc<moe_3gemm_fused_compressed>()->_config.rescale_down_input;
+        const auto& moe_config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
+        const bool protected_activation = moe_config.rescale_down_input;
         if (protected_activation) {
-            OPENVINO_ASSERT(params.typed_desc<moe_3gemm_fused_compressed>()->_config.num_shared_expert == 0,
-                            "Protected MoE activation does not support a fused shared expert");
+            OPENVINO_ASSERT(moe_config.num_shared_expert == 0, "Protected MoE activation does not support a fused shared expert");
             // GEMV and dynamically quantized epilogues store F16 products before a row bound is available.
             decode_impl = MoeGemmImpl::grouped_gemm;
             prefill_impl = MoeGemmImpl::grouped_gemm;
         }
-        onednn_dyn_quan = (prefill_impl == MoeGemmImpl::grouped_gemm || decode_impl == MoeGemmImpl::grouped_gemm) && is_onednn_dyn_quan_supported(params);
-        onednn_dyn_quan &= !protected_activation;
+        onednn_dyn_quan = !protected_activation && (prefill_impl == MoeGemmImpl::grouped_gemm || decode_impl == MoeGemmImpl::grouped_gemm) &&
+                          is_onednn_dyn_quan_supported(params);
         dyn_quan_threshold = config.get_moe_dynamic_quantization_threshold();
         if (dyn_quan_threshold == 0) {
             // The u3 int8 GEMMs beat OneDNN u3 on f16 activations at every token count

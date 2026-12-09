@@ -899,15 +899,18 @@ TEST(GGUFMoE, FlintQuantizedExpertsPreserveAccuracyWithDynamicRescale) {
     using namespace ov::frontend::gguf;
     const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/flint-rescale.npz");
     const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto is_routed_expert = [](const std::string& name) {
+        return name.find("ffn_gate_exps") != std::string::npos || name.find("ffn_up_exps") != std::string::npos ||
+               name.find("ffn_down_exps") != std::string::npos;
+    };
     const auto convert = [&](bool quantize) {
         auto loaded = get_gguf_data(temporary.path);
         auto& weights = std::get<1>(loaded);
         // Use 32 expert channels so all three Q8_0 projections have one complete quantization group.
         for (auto& [name, weight] : weights) {
-            const bool down = name.find("ffn_down_exps") != std::string::npos;
-            if (!down && name.find("ffn_gate_exps") == std::string::npos &&
-                name.find("ffn_up_exps") == std::string::npos)
+            if (!is_routed_expert(name))
                 continue;
+            const bool down = name.find("ffn_down_exps") != std::string::npos;
             const auto shape = weight.data.get_shape();
             auto aligned_shape = shape;
             aligned_shape[down ? 2 : 1] = 32;
@@ -927,8 +930,7 @@ TEST(GGUFMoE, FlintQuantizedExpertsPreserveAccuracyWithDynamicRescale) {
         std::get<0>(loaded)["flint.expert_feed_forward_length"] = expert_channels;
         if (quantize) {
             for (auto& [name, weight] : std::vector<std::pair<std::string, GgufWeight>>(weights.begin(), weights.end()))
-                if (name.find("ffn_gate_exps") != std::string::npos || name.find("ffn_up_exps") != std::string::npos ||
-                    name.find("ffn_down_exps") != std::string::npos)
+                if (is_routed_expert(name))
                     ov_gguf_test::quantize_weight(weights, name, GGUF_TYPE_Q8_0);
         }
         const detail::MetadataStore store{std::get<0>(loaded)};

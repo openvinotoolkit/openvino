@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <map>
 #include <numeric>
@@ -17,13 +16,11 @@
 #include "openvino/core/model.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
-#include "openvino/op/abs.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
@@ -353,114 +350,12 @@ void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-bool is_exact_downscale(float factor) {
-    const auto magnitude = std::abs(factor);
-    int exponent = 0;
-    return std::isfinite(factor) && magnitude != 0.0f && magnitude <= 1.0f && std::frexp(magnitude, &exponent) == 0.5f;
-}
-
-void copy_runtime_info_to_materialized_nodes(const ov::NodeVector& sources,
-                                             const std::shared_ptr<ov::Node>& materialized) {
-    ov::NodeVector nodes;
-    ov::traverse_nodes(ov::NodeVector{materialized}, [&](const std::shared_ptr<ov::Node>& node) {
-        nodes.push_back(node);
-    });
-    ov::copy_runtime_info(sources, nodes);
-}
-
-// Exact binary downscales preserve F16 mantissas if the decompression stays normal and finite.
-std::optional<ov::Tensor> fold_scale_factor(const WeightTensors& tensors, float factor) {
-    constexpr float min_normal_f16 = 6.103515625e-5f;
-    constexpr float max_finite_f16 = 65504.0f;
-    constexpr float max_integer_delta = 255.0f;
-    if (tensors.zero_point && tensors.zero_point.get_element_type() == ov::element::f16)
-        return std::nullopt;
-
-    const auto scale = std::make_shared<ov::op::v0::Constant>(tensors.scales);
-    const auto scale_f32 = std::make_shared<ov::op::v0::Convert>(scale, ov::element::f32);
-    const auto scale_f32_const = ov::util::get_constant_from_source(scale_f32);
-    const auto max_abs_scale = ov::util::get_constant_from_source(std::make_shared<ov::op::v1::Multiply>(
-        std::make_shared<ov::op::v0::Abs>(scale_f32),
-        ov::op::v0::Constant::create(ov::element::f32, {}, {max_integer_delta})));
-    const auto scaled_f32 = ov::util::get_constant_from_source(
-        std::make_shared<ov::op::v1::Multiply>(scale_f32,
-                                               ov::op::v0::Constant::create(ov::element::f32, {}, {factor})));
-    const auto scaled_f16 =
-        scaled_f32
-            ? ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(scaled_f32, ov::element::f16))
-            : nullptr;
-    const auto roundtrip_f32 =
-        scaled_f16
-            ? ov::util::get_constant_from_source(std::make_shared<ov::op::v0::Convert>(scaled_f16, ov::element::f32))
-            : nullptr;
-    if (!scale_f32_const || !max_abs_scale || !scaled_f32 || !scaled_f16 || !roundtrip_f32)
-        return std::nullopt;
-
-    const auto scales = scale_f32_const->cast_vector<float>();
-    const auto max_abs_scales = max_abs_scale->cast_vector<float>();
-    const auto scaled = scaled_f32->cast_vector<float>();
-    const auto roundtrip = roundtrip_f32->cast_vector<float>();
-    for (size_t i = 0; i < scales.size(); ++i) {
-        if (!std::isfinite(scales[i]) || max_abs_scales[i] > max_finite_f16 ||
-            (scales[i] != 0.0f && std::abs(scales[i]) < min_normal_f16) || !std::isfinite(roundtrip[i]) ||
-            roundtrip[i] != scaled[i] || (scaled[i] != 0.0f && std::abs(scaled[i]) < min_normal_f16))
-            return std::nullopt;
-    }
-
-    ov::Tensor result(ov::element::f16, scaled_f16->get_shape());
-    std::memcpy(result.data(), scaled_f16->get_data_ptr(), result.get_byte_size());
-    return result;
-}
-
-bool fold_scaled_weights(const std::shared_ptr<ov::Model>& model) {
-    bool changed = false;
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto multiply = ov::as_type_ptr<ov::op::v1::Multiply>(node);
-        if (!multiply)
-            continue;
-        const auto leaf = ov::as_type_ptr<GGUFConstant>(multiply->get_input_node_shared_ptr(0));
-        const auto factor = ov::as_type_ptr<ov::op::v0::Constant>(multiply->get_input_node_shared_ptr(1));
-        if (!leaf || !factor || !leaf->source().native || ov::shape_size(factor->get_shape()) != 1 ||
-            factor->get_element_type() != ov::element::f32 || leaf->get_output_target_inputs(0).size() != 1 ||
-            gguf_weight_scale_type(leaf->source()) != ov::element::f16 ||
-            multiply->get_output_partial_shape(0) != leaf->get_output_partial_shape(0))
-            continue;
-        if (leaf->source().qtype == GGUF_TYPE_Q6_K && leaf->source().source_name.find("_exps") != std::string::npos)
-            continue;
-        const auto scale = factor->cast_vector<float>()[0];
-        if (!is_exact_downscale(scale))
-            continue;
-        auto tensors = unpack_gguf_weight(leaf->source());
-        auto folded_scales = fold_scale_factor(tensors, scale);
-        if (!folded_scales) {
-            auto materialized = make_weight_node(tensors, leaf->qtype(), leaf->source().source_name);
-            copy_runtime_info_to_materialized_nodes(ov::NodeVector{leaf}, materialized);
-            ov::replace_node_update_name(leaf, materialized);
-            changed = true;
-            continue;
-        }
-        tensors.scales = std::move(*folded_scales);
-        auto materialized = make_weight_node(tensors, leaf->qtype(), leaf->source().source_name);
-        OPENVINO_ASSERT(materialized->get_output_partial_shape(0) == multiply->get_output_partial_shape(0) &&
-                            materialized->get_output_element_type(0) == multiply->get_output_element_type(0),
-                        "Scaled GGUF weight has unexpected shape or type: ",
-                        leaf->source().source_name);
-        copy_runtime_info_to_materialized_nodes(ov::NodeVector{leaf, multiply}, materialized);
-        ov::replace_node_update_name(multiply, materialized);
-        changed = true;
-    }
-    return changed;
-}
-
 }  // namespace
 
 bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
     bool changed = false;
     for (const auto& node : model->get_ordered_ops())
         changed |= ov::op::util::process_subgraph(*this, node);
-    // Folding depends on scale values, which a custom materializer does not read; keep the multiply instead.
-    if (!m_materializer)
-        changed |= fold_scaled_weights(model);
     separate_incompatible_projections(model);
     fuse_projections(model);
     Plans plans;
@@ -511,7 +406,6 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
                                 materialized->get_output_element_type(0) == weight->get_output_element_type(0),
                             "Materialized GGUF weight has unexpected shape or type: ",
                             weight->source().source_name);
-            copy_runtime_info_to_materialized_nodes(ov::NodeVector{weight}, materialized);
             ov::replace_node_update_name(weight, materialized);
             changed = true;
         }
