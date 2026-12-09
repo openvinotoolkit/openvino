@@ -703,7 +703,7 @@ TEST_F(RuntimeRequirementsCPU, smoke_ImportOnMoreCapableHostWarns) {
 
 TEST_F(RuntimeRequirementsCPU, smoke_ConflictingImportPrecisionWarns) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    const auto host_bf16 =
+    const auto resolved_bf16 =
         core.compile_model(model, ov::test::utils::DEVICE_CPU, ov::hint::inference_precision(ov::element::bf16))
             .get_property(ov::hint::inference_precision);
     auto f32_model = core.compile_model(model,
@@ -727,9 +727,11 @@ TEST_F(RuntimeRequirementsCPU, smoke_ConflictingImportPrecisionWarns) {
     EXPECT_EQ(import_log(f32_blob, warn).find(warning), std::string::npos);
     EXPECT_EQ(import_log(f32_blob, with(ov::element::f32)).find(warning), std::string::npos);
     const auto log = import_log(f32_blob, with(ov::element::bf16));
-    EXPECT_EQ(log.find(warning) != std::string::npos, host_bf16 == ov::element::bf16) << log;
-    if (host_bf16 == ov::element::bf16) {
-        EXPECT_NE(log.find("requested inference precision bf16 is ignored"), std::string::npos) << log;
+    EXPECT_EQ(log.find(warning) != std::string::npos, resolved_bf16 != ov::element::f32) << log;
+    if (resolved_bf16 != ov::element::f32) {
+        EXPECT_NE(log.find("requested inference precision " + resolved_bf16.to_string() + " is ignored"),
+                  std::string::npos)
+            << log;
         EXPECT_EQ(import_log(f32_blob, {ov::hint::inference_precision(ov::element::bf16)}).find(warning),
                   std::string::npos);
     }
@@ -828,6 +830,7 @@ struct GoldenBlob {
     ov::AnyMap config;
     std::string caps;  // capabilities the stored descriptor must list
     float tolerance;
+    ov::element::Type low_precision = ov::element::dynamic;
 };
 
 std::vector<GoldenBlob> golden_blobs() {
@@ -839,7 +842,8 @@ std::vector<GoldenBlob> golden_blobs() {
          make_conv_relu_model,
          {ov::hint::inference_precision(ov::element::f16)},
          "dnnl.avx2,f16",
-         1e-2f},
+         1e-2f,
+         ov::element::f16},
         {"eltwise_chain_f32", make_eltwise_chain_model, f32, "dnnl.avx2", 1e-4f},
         {"rms_f32", make_rms_model, f32, "ov.avx2", 1e-4f},
         {"compressed_fc_u8_f32", make_compressed_fc_model, f32, "dnnl.avx2,ov.avx2", 1e-3f},
@@ -849,14 +853,16 @@ std::vector<GoldenBlob> golden_blobs() {
          },
          accuracy,
          "dnnl.avx2",
-         1e-2f},
+         1e-2f,
+         ov::element::bf16},
         {"movement_f16_accuracy",
          [] {
              return make_movement_model(ov::element::f16);
          },
          accuracy,
          "dnnl.avx2",
-         1e-2f},
+         1e-2f,
+         ov::element::f16},
     };
 }
 
@@ -887,6 +893,16 @@ void expect_close(const ov::Tensor& actual, const ov::Tensor& expected, float to
         const float e = expected.data<float>()[i];
         ASSERT_NEAR(actual.data<float>()[i], e, tolerance * std::max(1.f, std::abs(e))) << "element " << i;
     }
+}
+
+bool has_hardware_support(ov::Core& core, const ov::element::Type& precision) {
+    if (precision == ov::element::dynamic) {
+        return true;
+    }
+    return core.compile_model(make_conv_relu_model(),
+                              ov::test::utils::DEVICE_CPU,
+                              ov::hint::inference_precision(precision))
+               .get_property(ov::hint::inference_precision) == precision;
 }
 
 TEST(GoldenBlobsCPU, smoke_StoredBlobsAreImportedOrRejectedByCapabilities) {
@@ -924,7 +940,7 @@ TEST(GoldenBlobsCPU, smoke_StoredBlobsAreImportedOrRejectedByCapabilities) {
         OV_ASSERT_NO_THROW(imported = core.import_model(stream, ov::test::utils::DEVICE_CPU, golden.config));
         auto fresh = core.compile_model(golden.make_model(), ov::test::utils::DEVICE_CPU, golden.config);
         expect_close(infer(imported), infer(fresh), golden.tolerance);
-        if (std::getenv("OV_CPU_MAX_ISA") == nullptr && std::getenv("ONEDNN_MAX_CPU_ISA") == nullptr) {
+        if (has_hardware_support(core, golden.low_precision)) {
             EXPECT_EQ(get_field(fresh.get_property(ov::runtime_requirements), "caps"), golden.caps);
         }
     }

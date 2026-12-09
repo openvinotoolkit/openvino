@@ -74,7 +74,6 @@
 
 #    include "emitters/snippets/riscv64/cpu_generator.hpp"
 #    include "executors/riscv64/subgraph.hpp"
-#    include "openvino/core/except.hpp"
 #    include "snippets/lowered/pass/insert_loops.hpp"
 #    include "transformations/snippets/riscv64/pass/brgemm_to_brgemm_cpu.hpp"
 #    include "transformations/snippets/riscv64/pass/lowered/brgemm_cpu_blocking.hpp"
@@ -250,7 +249,7 @@ static _ov_dnnl_cpu_isa getHostIsa() {
 #endif
 }
 
-Capabilities Subgraph::requiredCapabilities(const std::shared_ptr<const ov::Node>& op) {
+Capabilities Subgraph::requiredCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op) {
     auto caps = hostIsaCapabilities();
 #if defined(OPENVINO_ARCH_X86_64)
     if (const auto subgraph = ov::as_type_ptr<const ov::snippets::op::Subgraph>(op)) {
