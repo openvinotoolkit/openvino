@@ -189,7 +189,7 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
                                         ? cldnn::allocation_type::usm_device
                                         : engine.get_lockable_preferred_memory_allocation_type(is_image);
             if (alloc_type == cldnn::allocation_type::usm_device && op->get_output_element_type(0) == ov::element::Type(out_dtype)) {
-                mem = engine.attach_memory(constLayout, const_cast<char*>(data));
+                mem = cldnn::engine::attach_memory(constLayout, const_cast<char*>(data));
             } else {
                 mem = engine.allocate_memory(constLayout, alloc_type, false);
             }
