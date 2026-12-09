@@ -8538,6 +8538,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_write_indices) {
 // zero and writes slots [3, 0].
 OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_negative_write_index) {
     const auto model = convert_model("tensor_scatter_negative_write_index.onnx");
+    EXPECT_EQ(count_ops_of_type<op::v3::ScatterUpdate>(model), 1);
+    EXPECT_EQ(count_ops_of_type<op::v3::ScatterNDUpdate>(model), 0);
     auto test_case = test::TestCase(model, s_device);
 
     test_case.add_input<float>(Shape{1, 4, 1}, {10.f, 11.f, 12.f, 13.f});
