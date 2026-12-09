@@ -84,6 +84,12 @@ public:
         m_platform = std::move(platform);
     }
 
+    // Without a device, NPU_PLATFORM is supported only by this compiler, as in the NPU plugin with the DRIVER
+    // compiler as the default.
+    void set_platform_compiler(std::string compiler_type) {
+        m_platform_compiler = std::move(compiler_type);
+    }
+
     // The devices by DEVICE_ID with their architecture. Once set, the architecture query of another ID throws, as
     // in the NPU plugin.
     void set_devices(std::map<std::string, std::string> arch_by_id) {
@@ -99,6 +105,11 @@ public:
             const auto device = m_arch_by_id.find(id->second.as<std::string>());
             OPENVINO_ASSERT(device != m_arch_by_id.end(), "No NPU device ", id->second.as<std::string>());
             return device->second;
+        }
+        if (name == ov::intel_npu::platform.name() && !m_platform_compiler.empty()) {
+            const auto type = arguments.find(ov::intel_npu::compiler_type.name());
+            OPENVINO_ASSERT(type != arguments.end() && type->second.as<std::string>() == m_platform_compiler,
+                            "Unsupported configuration key: NPU_PLATFORM");
         }
         if (name == ov::intel_npu::platform.name() && !m_platform.empty()) {
             return m_platform;
@@ -129,6 +140,7 @@ private:
     std::map<std::string, int64_t> m_compiler_version_by_type;
     std::string m_platform;
     std::map<std::string, std::string> m_arch_by_id;
+    std::string m_platform_compiler;
 };
 
 std::shared_ptr<ov::MockICore> attach_mock_core_with_npu_device(
@@ -1785,7 +1797,7 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
 // The smallest normal f16 scale (2^-14) keeps the shift, the next smaller value is a subnormal.
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, SubnormalScaleBoundary) {
     EXPECT_EQ(compile_untied({}, 6.103515625e-05f).lm_head, 2u);
-    EXPECT_EQ(compile_untied({}, 6.0e-05f).lm_head, 0u);
+    EXPECT_EQ(compile_untied({}, static_cast<float>(ov::float16::from_bits(0x03ff))).lm_head, 0u);
 }
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithoutHostGatherInHead) {
@@ -1835,6 +1847,33 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfNpuwDevicesTargetsNpu37xx)
     EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_DEVICES", "NPU,CPU"}}}}).lm_head, 2u);
     EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"NPUW_DEVICES", "NPU.3720,CPU"}}}}).lm_head,
               0u);
+}
+
+// Core flattens DEVICE_PROPERTIES of NPU into the config of the head compilation.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedIfHeadDevicePropertiesTargetNpu37xx) {
+    m_plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    const auto core = attach_mock_core_with_npu_device(m_plugin);
+    const auto head_props = [](const std::string& device) {
+        return ov::AnyMap{
+            {"++NPUW_LLM_SHARED_HEAD_CONFIG",
+             ov::AnyMap{{"DEVICE_PROPERTIES", ov::AnyMap{{device, ov::AnyMap{{"NPU_PLATFORM", "3720"}}}}}}}};
+    };
+    EXPECT_EQ(compile_untied(head_props("CPU")).lm_head, 2u);
+    EXPECT_EQ(compile_untied(head_props("NPU")).lm_head, 0u);
+}
+
+// No device and the DRIVER compiler as the default: the platform is queried with the PLUGIN compiler of the head,
+// which compiles offline for its DEVICE_ID.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, ShiftedIfHeadCompilesOfflineWithPluginCompiler) {
+    auto plugin = std::make_shared<ArchAwarePlugin>("5020", 1, ONEAPI_MAKE_VERSION(8, 6));
+    plugin->set_devices({{"0", "5020"}});
+    plugin->set_platform_compiler("PLUGIN");
+    m_plugin = plugin;
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG", ov::AnyMap{{"DEVICE_ID", "5010"}}}}).lm_head, 0u);
+    EXPECT_EQ(compile_untied({{"++NPUW_LLM_SHARED_HEAD_CONFIG",
+                               ov::AnyMap{{"NPU_COMPILER_TYPE", "PLUGIN"}, {"DEVICE_ID", "5010"}}}})
+                  .lm_head,
+              2u);
 }
 
 // The head config has no NPU_PLATFORM: it inherits the plugin-wide one.

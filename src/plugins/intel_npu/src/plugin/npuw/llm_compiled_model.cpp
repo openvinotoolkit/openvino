@@ -381,21 +381,46 @@ std::optional<std::string> lm_head_device_id(const ov::AnyMap& lm_head_config) {
     return std::nullopt;
 }
 
+// The LM head config as the NPU plugin gets it: Core flattens DEVICE_PROPERTIES of NPU, then of NPU.<id>, over it.
+ov::AnyMap lm_head_npu_config(const ov::AnyMap& lm_head_config) {
+    ov::AnyMap config = lm_head_config;
+    const auto it = config.find(ov::device::properties.name());
+    if (it == config.end()) {
+        return config;
+    }
+    const auto per_device = it->second.as<ov::AnyMap>();
+    config.erase(it);
+    const auto flatten = [&](const std::string& device) {
+        if (const auto props = per_device.find(device); props != per_device.end()) {
+            for (const auto& [key, value] : props->second.as<ov::AnyMap>()) {
+                config[key] = value;
+            }
+        }
+    };
+    flatten("NPU");
+    if (const auto device_id = lm_head_device_id(config); device_id.has_value()) {
+        flatten("NPU." + *device_id);
+    }
+    return config;
+}
+
 // The LM head can read its u8 asymmetric vocabulary as an i8 weights-as-inputs closure, with the zero point and the
 // scale as inputs too. Otherwise it becomes several times slower. The target platform and the compiler are resolved
-// like in the LM head compilation: NPU_PLATFORM of the final LM head config or the plugin-wide one, then the device
-// of its DEVICE_ID (a DEVICE_ID without a device is an offline target), then the detected device. They can differ
-// from the top-level ones.
+// like in the LM head compilation: NPU_PLATFORM of the final LM head config (with its DEVICE_PROPERTIES of NPU) or
+// the plugin-wide one, then the device of its DEVICE_ID (a DEVICE_ID without a device is an offline target), then the
+// detected device. They can differ from the top-level ones. The plugin is queried with the compiler and the DEVICE_ID
+// of the head.
 bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
                                const std::optional<NPUDesc>& npudesc,
                                const ov::AnyMap& lm_head_config) {
+    const auto config = lm_head_npu_config(lm_head_config);
     ov::AnyMap target;
     for (const auto& key : {ov::intel_npu::compiler_type.name(), ov::intel_npu::platform.name()}) {
-        if (const auto it = lm_head_config.find(key); it != lm_head_config.end()) {
+        if (const auto it = config.find(key); it != config.end()) {
             target.emplace(key, it->second.as<std::string>());
         }
     }
-    const auto device_id = lm_head_device_id(lm_head_config);
+    const auto device_id = lm_head_device_id(config);
     if (device_id.has_value()) {
         target.emplace(ov::device::id.name(), *device_id);
     }
@@ -403,8 +428,7 @@ bool lm_head_supports_asym_wai(const std::shared_ptr<const ov::IPlugin>& plugin,
     try {
         if (const auto it = target.find(ov::intel_npu::platform.name()); it != target.end()) {
             platform = it->second.as<std::string>();
-        } else if (const auto value = plugin->get_property(ov::intel_npu::platform.name(), ov::AnyMap{});
-                   !value.empty()) {
+        } else if (const auto value = plugin->get_property(ov::intel_npu::platform.name(), target); !value.empty()) {
             platform = value.as<std::string>();
         }
     } catch (const ov::Exception& ex) {
