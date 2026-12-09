@@ -291,10 +291,7 @@ kernels_cache::kernels_cache(engine& engine,
     , _config(config)
     , _prog_id(prog_id)
     , batch_headers(std::move(batch_headers)) {
-#ifdef OV_GPU_VENDOR_NVIDIA
-    // Only NVIDIA builds embed the compatibility headers in the primitive DB, so only they can target NVIDIA.
     _targets_nvidia = engine.runtime_type() == runtime_types::sycl && _device->get_info().vendor_id == NVIDIA_VENDOR_ID;
-#endif
 }
 
 std::vector<std::string> kernels_cache::get_nvidia_compat_headers() const {
