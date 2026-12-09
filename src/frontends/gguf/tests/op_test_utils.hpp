@@ -471,4 +471,16 @@ struct TemporaryGguf {
     }
 };
 
+// The block-sparse attention ops have plugin kernels on some platforms only (not on ARM CPUs).
+inline std::string unsupported_sparse_attention_op(const std::shared_ptr<ov::Model>& model,
+                                                   const std::string& device = "CPU") {
+    const auto supported = ov::Core().query_model(model, device);
+    for (const auto& node : model->get_ops()) {
+        const std::string type = node->get_type_name();
+        if ((type == "QSAIndexer" || type == "SparseAttention") && !supported.count(node->get_friendly_name()))
+            return type;
+    }
+    return {};
+}
+
 }  // namespace ov_gguf_test

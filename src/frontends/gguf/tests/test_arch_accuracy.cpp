@@ -643,6 +643,13 @@ TEST(GGUFQwen4ExpMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
         const auto found = models.find(name);
         return found == models.end() ? nullptr : found->second;
     };
+    {
+        FrontEnd frontend;
+        const auto models = adapt_to_genai(frontend.convert(frontend.load(full.path, LoadOptions{true})), {});
+        for (const auto& name : {"language", "mtp_draft"})
+            if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(models.at(name)); !type.empty())
+                GTEST_SKIP() << "The CPU plugin does not support " << type;
+    }
     for (const auto mode : {InputMode::IDS_TO_LOGITS, InputMode::EMBEDS_TO_LOGITS_TEXT}) {
         SCOPED_TRACE(static_cast<int>(mode));
         std::shared_ptr<ov::Model> lookup;
@@ -3414,13 +3421,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const std::string device = real_checkpoint && device_override ? device_override : "CPU";
     RecordProperty("device", device);
     ov::Core core;
-    // Block-sparse attention needs plugin kernels for QSAIndexer and SparseAttention.
-    const auto supported = core.query_model(model, device);
-    for (const auto& node : model->get_ops()) {
-        const std::string type = node->get_type_name();
-        if ((type == "QSAIndexer" || type == "SparseAttention") && !supported.count(node->get_friendly_name()))
-            GTEST_SKIP() << "The " << device << " plugin does not support " << type;
-    }
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model, device); !type.empty())
+        GTEST_SKIP() << "The " << device << " plugin does not support " << type;
     ov::AnyMap config{ov::num_streams(1),
                       ov::hint::dynamic_quantization_group_size(0),
                       ov::hint::kv_cache_precision(ov::element::f16)};

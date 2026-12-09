@@ -240,6 +240,8 @@ TEST(GGUFSparseAttentionOps, QsaIndexerAppliesQueryNormAndRopeAndGrowsTheBlockCa
     EXPECT_EQ(model->output(3).get_partial_shape(), (ov::PartialShape{1, 3, 12}));
     for (const auto& node : model->get_ops())
         EXPECT_FALSE(ov::is_type<ov::op::internal::RMS>(node) || ov::is_type<ov::op::internal::RoPE>(node));
+    if (const auto type = ov_gguf_test::unsupported_sparse_attention_op(model); !type.empty())
+        GTEST_SKIP() << "The CPU plugin does not support " << type;
 
     const auto filled = [](const ov::Shape& shape, float scale) {
         ov::Tensor t(ov::element::f32, shape);
