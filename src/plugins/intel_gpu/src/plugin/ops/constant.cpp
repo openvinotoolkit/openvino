@@ -100,19 +100,8 @@ struct ConstProperties {
     bool needsBatchInterpretation;
 };
 
-// Copies host data to usm_device memory through the builder's usm_host staging buffer, in pieces of at most 64 MiB.
-// The data may be a memory-mapped model file, which some drivers cannot copy to usm_device directly (DG2 on Windows:
-// clEnqueueMemcpyINTEL returns CL_OUT_OF_RESOURCES).
 static void upload_to_device(ProgramBuilder& p, cldnn::memory& dst, const char* src, size_t size) {
-    constexpr size_t max_staging_bytes = 64 * 1024 * 1024;
-    auto& stream = p.get_engine().get_service_stream();
-    auto staging = p.get_constant_staging_buffer(std::min(size, max_staging_bytes));
-    for (size_t offset = 0; offset < size;) {
-        const size_t n = std::min(staging->size(), size - offset);
-        std::memcpy(staging->buffer_ptr(), src + offset, n);
-        dst.copy_from(stream, *staging, 0, offset, n, true);
-        offset += n;
-    }
+    cldnn::upload_through_staging(p.get_engine().get_service_stream(), dst, src, size, p.get_constant_staging_buffer());
 }
 
 static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const std::shared_ptr<ov::op::v0::Constant>& op, const ConstProperties& props) {
@@ -186,16 +175,24 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         if (partial_upload.enabled) {
             mem = partial_upload.memory;
         } else if (constLayout.bytes_count() > 0) {
-            // Allocating in usm_device right away avoids holding a host copy of every constant until
-            // program::transfer_memory_to_device() runs at the end of the build. Integrated GPUs keep the host
-            // allocation: there the per-constant uploads and the host reads cost more compile time than they save.
+            // Discrete GPUs keep constants in usm_device, so the build holds no host copy of them. Integrated GPUs keep
+            // the host allocation: there the per-constant uploads and the host reads cost more compile time than they
+            // save.
+            // A constant that needs no conversion stays a view of the model data until
+            // program::transfer_memory_to_device() copies it, which makes the weights the last device allocations of
+            // the build, smallest first. Weights allocated between other device buffers make decode several times
+            // slower on DG2 with the Windows driver when the model nearly fills the device memory.
             auto& engine = p.get_engine();
             const bool is_image = constLayout.format.is_image_2d();
             const bool is_dgpu = engine.get_device_info().dev_type == cldnn::device_type::discrete_gpu;
             const auto alloc_type = engine.keeps_constants_in_device_memory() && is_dgpu && !is_image
                                         ? cldnn::allocation_type::usm_device
                                         : engine.get_lockable_preferred_memory_allocation_type(is_image);
-            mem = engine.allocate_memory(constLayout, alloc_type, false);
+            if (alloc_type == cldnn::allocation_type::usm_device && op->get_output_element_type(0) == ov::element::Type(out_dtype)) {
+                mem = engine.attach_memory(constLayout, const_cast<char*>(data));
+            } else {
+                mem = engine.allocate_memory(constLayout, alloc_type, false);
+            }
         } else {
             // In the case of empty const data with {0} shape, it has zero byte.
             // To avoid zero byte memory allocation issue, reinterpret one dimension memory to zero dimension memory.
@@ -207,7 +204,8 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
         GPU_DEBUG_LOG << "[" << initialconstPrimID << ": constant] layout: " << constLayout.to_short_string() << ", mem_ptr(" << mem << ", " << mem->size()
                       << " bytes)" << std::endl;
 
-        if (!partial_upload.enabled) {
+        const bool attached = !mem->is_allocated_by(p.get_engine());
+        if (!partial_upload.enabled && !attached) {
             auto& stream = p.get_engine().get_service_stream();
             auto bufSize = constLayout.bytes_count();
             auto upload_count = ov::shape_size(const_shape);
@@ -235,8 +233,12 @@ static void create_data(ProgramBuilder& p, const ov::Shape& const_shape, const s
                 }
             }
         }
-        ov::wsh::Extension::hint_evict(*op);
         auto data_prim = cldnn::data(initialconstPrimID, mem, partial_upload.enabled);
+        if (attached) {
+            data_prim.attached_constant = op;
+        } else {
+            ov::wsh::Extension::hint_evict(*op);
+        }
         p.add_primitive(*op, data_prim);
         p.blobMemCache[cache_key] = initialconstPrimID;
         constPrimID = initialconstPrimID;
