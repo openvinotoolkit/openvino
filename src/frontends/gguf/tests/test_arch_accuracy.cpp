@@ -34,8 +34,12 @@
 #include "gtest/gtest.h"
 #include "helper_ops/gguf_constant.hpp"
 #include "model_contract.hpp"
+#include "op_table.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/preprocess/pre_post_process.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/frontend/extension/conversion.hpp"
 #include "openvino/frontend/extension/decoder_transformation.hpp"
 #include "openvino/frontend/gguf/adapt_mmproj_to_genai.hpp"
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
@@ -46,15 +50,20 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/moe.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_causal_conv1d.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "openvino/op/read_value.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
@@ -62,11 +71,465 @@
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/util/common_util.hpp"
+#include "ov_ops/gather_matmul.hpp"
 #include "quant/gguf.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
+#include "transformations/convert_precision.hpp"
 #include "utils.hpp"
 
 namespace {
 class GGUFArchitectureAccuracy : public ::testing::TestWithParam<const char*> {};
+
+void check_gemma3n_magnitudes(bool gpu) {
+    using namespace ov::frontend::gguf;
+    ov::Core core;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/gemma3n.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    auto loaded = get_gguf_data(temporary.path);
+    detail::MetadataStore store{std::get<0>(loaded)};
+    const auto parameters = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox);
+    detail::WeightStore tensors{std::get<1>(loaded)};
+    const BuildContext context{GgufMetadata(store), parameters.architecture, &tensors};
+
+    for (const std::string scenario : {"altup_proj", "altup_unembd", "sparsity"}) {
+        SCOPED_TRACE(scenario);
+        const auto graph = DecoderBuilder(context, parameters).build();
+        const auto& values = *graph->values;
+        const bool sparsity = scenario == "sparsity";
+        const auto output_name = sparsity ? "blk.0.sparse_gate" : scenario + ".rescale";
+        ov::OutputVector outputs{values.at(output_name)};
+        if (sparsity)
+            outputs.push_back(values.at("blk.0.sparsity.deviation"));
+        ov::ParameterVector inputs;
+        const auto replace_input = [&](const std::shared_ptr<ov::Node>& original, const std::string& name) {
+            auto input =
+                std::make_shared<ov::op::v0::Parameter>(ov::element::f32, original->get_output_partial_shape(0));
+            input->set_friendly_name(name);
+            input->output(0).set_names({name});
+            ov::replace_node(original, input);
+            inputs.push_back(input);
+        };
+        if (sparsity) {
+            replace_input(values.at("blk.0.sparsity.delta").get_node()->input_value(0).get_node_shared_ptr(), "x");
+        } else {
+            replace_input(values.at(scenario + ".rescale.input").get_node_shared_ptr(), "x");
+            const auto scaled = values.at(scenario + ".target_magnitude").get_node()->input_value(0);
+            replace_input(scaled.get_node()->input_value(0).get_node_shared_ptr(), "target");
+        }
+        auto model = std::make_shared<ov::Model>(outputs, inputs);
+        std::vector<ov::Tensor> data;
+        for (const auto& input : inputs) {
+            ov::Shape shape;
+            for (const auto& dim : input->get_partial_shape())
+                shape.push_back(dim.is_dynamic() ? 2 : static_cast<size_t>(dim.get_length()));
+            ASSERT_EQ(shape.size(), 4);
+            data.emplace_back(ov::element::f32, shape);
+        }
+        auto& x = data[0];
+        const auto width = x.get_shape().back();
+        ASSERT_GT(width, 1);
+        for (size_t i = 0; i < x.get_size(); ++i)
+            x.data<float>()[i] =
+                sparsity ? (i % width == 0 ? 900.f : -200.f) : (i % 2 ? -360.f - float(i % 23) : 320.f + float(i % 29));
+        if (!sparsity) {
+            auto& target = data[1];
+            ASSERT_EQ(x.get_shape()[0], 1);
+            ASSERT_EQ(target.get_shape()[0], 1);
+            ASSERT_EQ(target.get_shape()[1], 1);
+            ASSERT_EQ(target.get_shape()[2], x.get_shape()[2]);
+            ASSERT_EQ(target.get_shape()[3], width);
+            for (size_t i = 0; i < target.get_size(); ++i)
+                target.data<float>()[i] = 400.f + float(i % 37);
+        }
+        auto cpu =
+            core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+        for (size_t i = 0; i < data.size(); ++i)
+            cpu.set_input_tensor(i, data[i]);
+        cpu.infer();
+        const auto reference = cpu.get_output_tensor(0);
+        ASSERT_EQ(reference.get_size(), x.get_size());
+        const auto tokens = x.get_shape()[2];
+        for (size_t row = 0; row < x.get_size() / width; ++row) {
+            float mean = 0.f;
+            if (sparsity) {
+                for (size_t col = 0; col < width; ++col)
+                    mean += x.data<const float>()[row * width + col];
+                mean /= static_cast<float>(width);
+            }
+            float sum = 0.f;
+            float target_sum = 0.f;
+            for (size_t col = 0; col < width; ++col) {
+                const float value = x.data<const float>()[row * width + col] - mean;
+                sum += value * value;
+                if (!sparsity) {
+                    const float target = data[1].data<const float>()[(row % tokens) * width + col];
+                    target_sum += target * target;
+                }
+            }
+            const float deviation = std::sqrt(sum / static_cast<float>(width - 1));
+            if (sparsity) {
+                EXPECT_NEAR(cpu.get_output_tensor(1).data<const float>()[row], deviation, 0.02f);
+            }
+            for (size_t col = 0; col < width; ++col) {
+                const auto index = row * width + col;
+                const float expected =
+                    sparsity ? std::max(0.f, x.data<const float>()[index] - mean - 1.6448533535003662f * deviation)
+                             : x.data<const float>()[index] * std::sqrt(target_sum / sum);
+                EXPECT_NEAR(reference.data<const float>()[index], expected, 0.02f);
+            }
+        }
+        if (!gpu)
+            continue;
+        auto half_model = model->clone();
+        ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true)
+            .run_on_model(half_model);
+        auto device = core.compile_model(half_model, "GPU", ov::hint::inference_precision(ov::element::f16))
+                          .create_infer_request();
+        for (size_t i = 0; i < data.size(); ++i) {
+            ov::Tensor half(ov::element::f16, data[i].get_shape());
+            for (size_t j = 0; j < half.get_size(); ++j)
+                half.data<ov::float16>()[j] = data[i].data<const float>()[j];
+            device.set_input_tensor(i, half);
+        }
+        device.infer();
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            const auto actual = device.get_output_tensor(i);
+            const auto expected = cpu.get_output_tensor(i);
+            ASSERT_EQ(actual.get_element_type(), ov::element::f16);
+            ASSERT_EQ(actual.get_size(), expected.get_size());
+            for (size_t j = 0; j < actual.get_size(); ++j) {
+                const float value = actual.data<const ov::float16>()[j];
+                const float ref = expected.data<const float>()[j];
+                EXPECT_TRUE(std::isfinite(value)) << j;
+                EXPECT_NEAR(value, ref, 2.f + 0.015f * std::abs(ref)) << j;
+            }
+        }
+    }
+}
+
+TEST(GGUFGemma3nMagnitudes, EmittedGraphMatchesF32Reference) {
+    check_gemma3n_magnitudes(false);
+}
+
+TEST(GGUFGemma3nMagnitudes, EmittedGraphAvoidsF16OverflowOnGPU) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device.rfind("GPU", 0) == 0;
+        }))
+        GTEST_SKIP() << "No GPU device is available";
+    const auto capabilities = core.get_property("GPU", ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) == capabilities.end())
+        GTEST_SKIP() << "GPU does not support FP16";
+    check_gemma3n_magnitudes(true);
+}
+
+TEST(GGUFGemma3nMagnitudes, SmallF16ValuesRemainFiniteOnGPU) {
+    using namespace ov::frontend::gguf;
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device.rfind("GPU", 0) == 0;
+        }))
+        GTEST_SKIP() << "No GPU device is available";
+    const auto capabilities = core.get_property("GPU", ov::device::capabilities);
+    if (std::find(capabilities.begin(), capabilities.end(), ov::device::capability::FP16) == capabilities.end())
+        GTEST_SKIP() << "GPU does not support FP16";
+
+    constexpr size_t width = 2048;
+    const float scale = 1.f / std::sqrt(static_cast<float>(width));
+    GgufWeightTable weights;
+    const auto make_model = [&](ov::element::Type type) {
+        GraphEmitter emitter(weights, "test");
+        const auto x = emitter.add_input("x", type, {1, 1, -1, width});
+        const auto target = emitter.add_input("target", type, {1, 1, -1, width});
+        const auto magnitude = emitter.add_op("GGML_OP_L2_NORM", "magnitude", {"x"}, 101, {{"scale", scale}});
+        const auto target_magnitude =
+            emitter.add_op("GGML_OP_L2_NORM", "target_magnitude", {"target"}, 101, {{"scale", scale}});
+        const auto rescaled =
+            emitter.add_op("GGML_OP_L2_NORM", "rescaled", {"x", target_magnitude}, 102, {{"scale", scale}});
+        return std::make_shared<ov::Model>(ov::OutputVector{emitter.value(magnitude), emitter.value(rescaled)},
+                                           ov::ParameterVector{x, target});
+    };
+    const auto model = make_model(ov::element::f32);
+    auto cpu = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    auto half_model = model->clone();
+    ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true).run_on_model(half_model);
+    std::vector<std::pair<ov::InferRequest, bool>> gpu_requests;
+    for (const auto& graph : {half_model, make_model(ov::element::f16)})
+        gpu_requests.emplace_back(
+            core.compile_model(graph, "GPU", ov::hint::inference_precision(ov::element::f16)).create_infer_request(),
+            true);
+    gpu_requests.emplace_back(
+        core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16)).create_infer_request(),
+        false);
+
+    for (const float value : {0.001f, 0.00001f}) {
+        SCOPED_TRACE(value);
+        const ov::Shape shape{1, 1, 2, width};
+        ov::Tensor x32(ov::element::f32, shape), target32(ov::element::f32, shape);
+        ov::Tensor x16(ov::element::f16, shape), target16(ov::element::f16, shape);
+        for (size_t i = 0; i < x16.get_size(); ++i) {
+            x16.data<ov::float16>()[i] = i % 2 ? -value : value;
+            target16.data<ov::float16>()[i] = 1.f;
+            x32.data<float>()[i] = static_cast<float>(x16.data<ov::float16>()[i]);
+            target32.data<float>()[i] = 1.f;
+        }
+        cpu.set_input_tensor(0, x32);
+        cpu.set_input_tensor(1, target32);
+        cpu.infer();
+        for (auto& [gpu, half] : gpu_requests) {
+            SCOPED_TRACE(half ? "f16 inputs" : "f32 inputs");
+            gpu.set_input_tensor(0, half ? x16 : x32);
+            gpu.set_input_tensor(1, half ? target16 : target32);
+            gpu.infer();
+            for (size_t output = 0; output < 2; ++output) {
+                const auto actual = gpu.get_output_tensor(output);
+                const auto expected = cpu.get_output_tensor(output);
+                ASSERT_EQ(actual.get_element_type(), half ? ov::element::f16 : ov::element::f32);
+                ASSERT_EQ(actual.get_size(), expected.get_size());
+                for (size_t i = 0; i < actual.get_size(); ++i) {
+                    const float result =
+                        half ? static_cast<float>(actual.data<const ov::float16>()[i]) : actual.data<const float>()[i];
+                    const float reference = expected.data<const float>()[i];
+                    EXPECT_TRUE(std::isfinite(result)) << output << " " << i;
+                    EXPECT_NEAR(result, reference, 1e-7f + std::abs(reference) * 0.01f) << output << " " << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(GGUFGemma3nMagnitudes, MagnitudesUseConversionExtension) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/gemma3n.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    FrontEnd frontend;
+    const auto input = frontend.load(temporary.path);
+    std::set<std::string> converted;
+    const auto original = get_supported_ops().at("GGML_OP_L2_NORM");
+    frontend.add_extension(std::make_shared<ov::frontend::ConversionExtension>(
+        "GGML_OP_L2_NORM",
+        [&](const ov::frontend::NodeContext& context) {
+            const auto& gguf_context = dynamic_cast<const NodeContext&>(context);
+            auto result = original(gguf_context);
+            if (gguf_context.get_op_case() == 101 || gguf_context.get_op_case() == 102) {
+                converted.insert(gguf_context.get_name());
+                const auto two = ov::op::v0::Constant::create(result[0].get_element_type(), {}, {2.f});
+                auto marker = std::make_shared<ov::op::v1::Multiply>(result[0], two);
+                marker->set_friendly_name("override." + gguf_context.get_name());
+                result[0] = marker;
+            }
+            return result;
+        }));
+    const auto model = frontend.convert(input);
+    std::set<std::string> reachable;
+    for (const auto& node : model->get_ops())
+        reachable.insert(node->get_friendly_name());
+    for (const auto* name : {"altup_proj.target_magnitude",
+                             "altup_proj.rescale",
+                             "blk.0.sparsity.deviation",
+                             "altup_unembd.target_magnitude",
+                             "altup_unembd.rescale"}) {
+        EXPECT_EQ(converted.count(name), 1) << name;
+        EXPECT_EQ(reachable.count("override." + std::string(name)), 1) << name;
+    }
+}
+
+TEST(GGUFQwenMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
+    using namespace ov::frontend::gguf;
+    using InputMode = pass::AdaptToGenAI::InputMode;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen35-mtp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    ov::Core core;
+    const auto compile = [&](const std::shared_ptr<ov::Model>& graph) {
+        return core
+            .compile_model(graph,
+                           "CPU",
+                           ov::hint::inference_precision(ov::element::f32),
+                           ov::hint::dynamic_quantization_group_size(0),
+                           ov::hint::kv_cache_precision(ov::element::f32))
+            .create_infer_request();
+    };
+    const auto check = [&](std::shared_ptr<ov::Model> model,
+                           const std::shared_ptr<ov::Model>& lookup_model,
+                           bool mtp,
+                           bool hidden) {
+        SCOPED_TRACE(mtp ? "draft" : "target");
+        // GatedDeltaNet has no IR opset, so only the full-attention draft can round-trip.
+        if (mtp)
+            model = ov_gguf_test::reload_ir_model(model);
+        ov::pass::ConvertPrecision(ov::element::Type_t::f16, ov::element::Type_t::f32).run_on_model(model);
+        for (const auto& operation : model->get_ops()) {
+            for (const auto& output : operation->outputs())
+                EXPECT_NE(output.get_element_type(), ov::element::f16) << operation->get_friendly_name();
+        }
+        if (mtp) {
+            EXPECT_EQ(model->get_variables().size(), 2);
+            EXPECT_EQ(model->input("hidden_states").get_partial_shape(), (ov::PartialShape{-1, -1, 32}));
+        } else {
+            EXPECT_THROW(model->input("hidden_states"), ov::Exception);
+        }
+        if (hidden)
+            EXPECT_NO_THROW(model->output("last_hidden_state"));
+        else
+            EXPECT_EQ(model->outputs().size(), 1);
+        EXPECT_EQ(model->input("position_ids").get_partial_shape(), (ov::PartialShape{-1, -1}));
+        auto request = compile(model);
+        for (const auto& state : request.query_state())
+            EXPECT_EQ(state.get_state().get_element_type(), ov::element::f32);
+        ov::InferRequest lookup;
+        if (lookup_model)
+            lookup = compile(lookup_model);
+        int64_t offset = 0;
+        for (size_t step = 0; step < 3; ++step) {
+            SCOPED_TRACE(step);
+            const auto& hidden_input = ov_gguf_test::npz_array(arrays, "hidden_input_" + std::to_string(step));
+            const auto length = hidden_input.shape[1];
+            ov::Tensor ids(ov::element::i64, {1, length}), positions(ov::element::i64, {1, length});
+            ov::Tensor mask(ov::element::i64, {1, static_cast<size_t>(offset) + length});
+            ov::Tensor beam(ov::element::i32, {1});
+            beam.data<int32_t>()[0] = 0;
+            std::fill_n(mask.data<int64_t>(), mask.get_size(), 1);
+            for (size_t i = 0; i < length; ++i) {
+                ids.data<int64_t>()[i] = offset + i + 1;
+                positions.data<int64_t>()[i] = offset + i;
+            }
+            if (lookup) {
+                lookup.set_tensor("input_ids", ids);
+                lookup.infer();
+                request.set_tensor("inputs_embeds", lookup.get_tensor("inputs_embeds"));
+            } else {
+                request.set_tensor("input_ids", ids);
+            }
+            if (mtp)
+                request.set_tensor("hidden_states",
+                                   ov::Tensor(ov::element::f32, hidden_input.shape, hidden_input.data<float>()));
+            request.set_tensor("attention_mask", mask);
+            request.set_tensor("position_ids", positions);
+            request.set_tensor("beam_idx", beam);
+            request.infer();
+            std::vector<std::pair<const char*, const char*>> outputs{{"logits", mtp ? "logits_" : "target_logits_"}};
+            if (hidden)
+                outputs.emplace_back("last_hidden_state", mtp ? "hidden_output_" : "target_hidden_");
+            for (const auto& [output, key] : outputs) {
+                SCOPED_TRACE(output);
+                const auto& expected = ov_gguf_test::npz_array(arrays, std::string(key) + std::to_string(step));
+                const auto actual = request.get_tensor(output);
+                const bool logits = std::string(output) == "logits";
+                const ov::Shape shape = logits ? ov::Shape{1, length, 32} : expected.shape;
+                ASSERT_EQ(actual.get_shape(), shape);
+                // The target oracle stores only last-token logits; compare that position.
+                const size_t compared = logits ? 32 : actual.get_size();
+                const auto* reference = expected.data<float>() + (expected.num_vals - compared);
+                ov_gguf_test::expect_nmse_below(
+                    ov_gguf_test::nmse(actual.data<const float>() + (actual.get_size() - compared),
+                                       reference,
+                                       compared),
+                    1e-5);
+            }
+            offset += length;
+        }
+    };
+    const auto constant_data = [](const std::shared_ptr<ov::Model>& model) {
+        std::set<const void*> data;
+        for (const auto& operation : model->get_ordered_ops())
+            if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(operation);
+                constant && constant->get_byte_size() >= 256)
+                data.insert(constant->get_data_ptr());
+        return data;
+    };
+    for (const auto& [mode, component, stateful_extension] :
+         {std::tuple{InputMode::IDS_TO_LOGITS, std::string{}, false},
+          {InputMode::EMBEDS_TO_LOGITS_TEXT, std::string{}, false},
+          {InputMode::IDS_TO_LOGITS, std::string{"mtp"}, false},
+          {InputMode::EMBEDS_TO_LOGITS_TEXT, std::string{"mtp"}, false},
+          {InputMode::IDS_TO_LOGITS, std::string{"mtp"}, true},
+          {InputMode::EMBEDS_TO_LOGITS_TEXT, std::string{"mtp"}, true}}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        SCOPED_TRACE(component);
+        SCOPED_TRACE(stateful_extension);
+        FrontEnd frontend;
+        if (stateful_extension)
+            frontend.add_extension(
+                std::make_shared<ov::frontend::DecoderTransformationExtension>(pass::GGUFMakeStateful()));
+        auto models =
+            adapt_to_genai(frontend.convert(frontend.load(temporary.path, LoadOptions{!component.empty()})), {mode});
+        const auto model = models.at("language");
+        const auto draft_it = models.find("mtp_draft");
+        const auto draft = draft_it == models.end() ? nullptr : draft_it->second;
+        const auto lookup_it = models.find("text_embeddings");
+        const auto lookup = lookup_it == models.end() ? nullptr : lookup_it->second;
+        ASSERT_EQ(draft != nullptr, !component.empty());
+        if (draft && mode == InputMode::IDS_TO_LOGITS) {
+            // Both lookups read one token embedding buffer instead of unpacking it twice.
+            const auto target_data = constant_data(model);
+            const auto draft_data = constant_data(draft);
+            EXPECT_TRUE(std::any_of(draft_data.begin(), draft_data.end(), [&](const void* data) {
+                return target_data.count(data) != 0;
+            }));
+        }
+        check(model, lookup, false, draft != nullptr);
+        // In embeddings mode the draft consumes the target's lookup model.
+        if (draft)
+            check(draft, lookup, true, true);
+    }
+}
+
+TEST(GGUFQwenMtpAccuracy, DraftRejectsMalformedNextNKvProjection) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen35-mtp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    auto loaded = get_gguf_data(temporary.path);
+    detail::MetadataStore store{std::get<0>(loaded)};
+    auto parameters = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Interleaved);
+    auto& kv_heads = parameters.dimensions.kv_heads_per_layer;
+    if (kv_heads.empty())
+        kv_heads.assign(parameters.dimensions.layers, static_cast<uint32_t>(parameters.dimensions.kv_heads));
+    kv_heads.pop_back();
+    auto& weights = std::get<1>(loaded);
+    const auto key = "blk." + std::to_string(parameters.dimensions.layers - 1) + ".attn_k.weight";
+    weights.at(key).shape[0] = parameters.dimensions.head_size + 1;
+    detail::WeightStore tensors{weights};
+    const BuildContext context{GgufMetadata(store), parameters.architecture, &tensors, nullptr, "mtp"};
+    OV_EXPECT_THROW(DecoderBuilder(context, parameters).build(),
+                    ov::Exception,
+                    testing::HasSubstr("invalid NextN KV head dimensions"));
+}
+
+TEST(GGUFQwenMtpAccuracy, TargetGraphsDoNotDependOnNextNMetadata) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen35-mtp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    auto loaded = get_gguf_data(temporary.path);
+    detail::MetadataStore store{std::get<0>(loaded)};
+    const auto parameters = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Interleaved);
+    auto target_only = parameters;
+    target_only.dimensions.layers -= target_only.hybrid.nextn_layers;
+    target_only.hybrid.nextn_layers = 0;
+    detail::WeightStore tensors{std::get<1>(loaded)};
+    for (const auto& component : {std::string{}, std::string{"mtp"}}) {
+        SCOPED_TRACE(component);
+        const BuildContext context{GgufMetadata(store), parameters.architecture, &tensors, nullptr, component};
+        const auto with_nextn = DecoderBuilder(context, parameters).build();
+        const auto without_nextn = DecoderBuilder(context, target_only).build();
+        EXPECT_EQ(with_nextn->mtp_draft != nullptr, !component.empty());
+        EXPECT_EQ(without_nextn->mtp_draft, nullptr);
+        EXPECT_EQ(with_nextn->model_output_names, without_nextn->model_output_names);
+        EXPECT_EQ(with_nextn->model_contract.sequence_outputs,
+                  component.empty() ? std::vector<std::string>{} : std::vector<std::string>{"last_hidden_state"});
+        EXPECT_EQ(with_nextn->model_contract.sequence_outputs, without_nextn->model_contract.sequence_outputs);
+        ASSERT_EQ(with_nextn->nodes.size(), without_nextn->nodes.size());
+        for (size_t i = 0; i < with_nextn->nodes.size(); ++i) {
+            const auto& actual = with_nextn->nodes[i];
+            const auto& reference = without_nextn->nodes[i];
+            EXPECT_EQ(actual.name, reference.name);
+            EXPECT_EQ(actual.op_type, reference.op_type);
+            EXPECT_EQ(actual.input_names, reference.input_names);
+            EXPECT_EQ(actual.op_case, reference.op_case);
+        }
+    }
+}
 
 void register_deferred_decoder(ov::frontend::gguf::FrontEnd& frontend, const std::string& family) {
     using namespace ov::frontend::gguf;
@@ -169,11 +632,11 @@ TEST(GGUFQwen3TTSAdaptation, NativeHiddenStateContractSurvivesIRReloadAndArchite
     const auto expected = reference.get_tensor("qwen3tts.hidden_states");
     const auto actual = adapted.get_tensor("last_hidden_state");
     ASSERT_EQ(expected.get_shape().size(), 4);
-    EXPECT_EQ(actual.get_shape(),
-              (ov::Shape{expected.get_shape()[0], expected.get_shape()[2], expected.get_shape()[3]}));
-    ASSERT_EQ(actual.get_size(), expected.get_size());
+    ASSERT_EQ(actual.get_shape(), (ov::Shape{expected.get_shape()[0], 3, expected.get_shape()[3]}));
+    const auto last = ov_gguf_test::last_position_logits(actual);
+    ASSERT_EQ(last.size(), expected.get_size());
     ov_gguf_test::expect_near(
-        actual,
+        ov::Tensor(ov::element::f32, expected.get_shape(), const_cast<float*>(last.data())),
         std::vector<float>(expected.data<const float>(), expected.data<const float>() + expected.get_size()));
 }
 
@@ -246,45 +709,68 @@ TEST(GGUFInkling, PaddedVocabularyAndIntegerPositionState) {
     *unpadded.data<uint32_t>() = 29;
     metadata["inkling2.vocab_size_unpadded"] = unpadded;
     detail::MetadataStore store{metadata};
-    detail::WeightStore tensors{std::get<1>(loaded)};
-    const auto graph = make_inkling_builder({GgufMetadata(store), "inkling2", &tensors})->build();
-    FrontEnd frontend;
-    frontend.add_extension(std::make_shared<GenAIExtension>());
-    std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
-    const auto model = frontend.convert(frontend.load(decoder));
-    ov::Core core;
-    auto request = core.compile_model(model,
-                                      "CPU",
-                                      ov::hint::inference_precision(ov::element::f32),
-                                      ov::hint::dynamic_quantization_group_size(0),
-                                      ov::inference_num_threads(4))
-                       .create_infer_request();
-    set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
-    set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
-    set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
-    set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
-    request.infer();
-    const auto logits = request.get_tensor("logits");
-    ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 1, 29}));
-    const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
-    ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(logits.data<const float>(), expected.data<float>(), 29), 1e-5);
-    for (auto state : request.query_state())
-        state.reset();
-    const std::vector<int64_t> large_positions{257, 2049, 16777217};
-    set_tensor(request, "position_ids", ov::element::i64, {1, 3}, large_positions);
-    request.infer();
-    bool found_positions = false;
-    for (const auto& state : request.query_state()) {
-        if (state.get_name() != "cache_positions")
+    const auto head = std::get<1>(loaded).at("output.weight");
+    // Leading singleton dimensions must not shift the vocabulary axis that the head trim slices.
+    for (const size_t leading : {0, 1, 2}) {
+        SCOPED_TRACE(leading);
+        auto weights = std::get<1>(loaded);
+        auto& reshaped = weights.at("output.weight");
+        reshaped.shape.insert(reshaped.shape.begin(), leading, 1);
+        if (reshaped.data.get_shape() == head.shape) {
+            reshaped.data = ov::Tensor(head.data.get_element_type(), reshaped.shape);
+            std::memcpy(reshaped.data.data(), head.data.data(), head.data.get_byte_size());
+        }
+        detail::WeightStore tensors{weights};
+        const auto graph = make_inkling_builder({GgufMetadata(store), "inkling2", &tensors})->build();
+        FrontEnd frontend;
+        frontend.add_extension(std::make_shared<GenAIExtension>());
+        std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
+        const auto model = frontend.convert(frontend.load(decoder));
+        // GenAI selects the sampled rows before the LM head, so it must reach the head MatMul from the
+        // logits through the softcap only.
+        auto head_mm = model->output("logits").get_node()->input_value(0).get_node_shared_ptr();
+        while (ov::is_type_any_of<ov::op::v1::Multiply, ov::op::v1::Divide, ov::op::v0::Tanh>(head_mm))
+            head_mm = head_mm->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(head_mm));
+        EXPECT_EQ(head_mm->get_output_partial_shape(0)[2], 29);
+        ov::Core core;
+        auto request = core.compile_model(model,
+                                          "CPU",
+                                          ov::hint::inference_precision(ov::element::f32),
+                                          ov::hint::dynamic_quantization_group_size(0),
+                                          ov::inference_num_threads(4))
+                           .create_infer_request();
+        set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
+        set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
+        set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
+        request.infer();
+        const auto logits = request.get_tensor("logits");
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 3, 29}));
+        const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(ov_gguf_test::last_position_logits(logits).data(), expected.data<float>(), 29),
+            1e-5);
+        if (leading != 0)
             continue;
-        found_positions = true;
-        const auto cached = state.get_state();
-        ASSERT_EQ(cached.get_element_type(), ov::element::i32);
-        ASSERT_EQ(cached.get_size(), large_positions.size());
-        for (size_t i = 0; i < large_positions.size(); ++i)
-            EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
+        for (auto state : request.query_state())
+            state.reset();
+        const std::vector<int64_t> large_positions{257, 2049, 16777217};
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, large_positions);
+        request.infer();
+        bool found_positions = false;
+        for (const auto& state : request.query_state()) {
+            if (state.get_name() != "cache_positions")
+                continue;
+            found_positions = true;
+            const auto cached = state.get_state();
+            ASSERT_EQ(cached.get_element_type(), ov::element::i32);
+            ASSERT_EQ(cached.get_size(), large_positions.size());
+            for (size_t i = 0; i < large_positions.size(); ++i)
+                EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
+        }
+        EXPECT_TRUE(found_positions);
     }
-    EXPECT_TRUE(found_positions);
 }
 
 TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
@@ -370,6 +856,47 @@ TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
     }
 }
 
+// Routed experts with separate gate and up weights are emitted in the Optimum layout, which the
+// MoE fusion recognizes; a fused gate/up projection keeps MUL_MAT_ID. Flint keeps its F16 rescale
+// in that layout, so it is not fused.
+TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
+    const std::map<std::string, bool> families{{"qwen3moe", true},
+                                               {"qwen3vlmoe", true},
+                                               {"qwen35moe", true},
+                                               {"afmoe", true},
+                                               {"olmoe", true},
+                                               {"ernie4_5-moe", true},
+                                               {"glm4moe", true},
+                                               {"minimax-m2", true},
+                                               {"flint-rescale", false},
+                                               {"qwen35moe-fused", false},
+                                               {"gemma4-moe", false}};
+    for (const auto& [family, fused] : families) {
+        SCOPED_TRACE(family);
+        const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + family + ".npz");
+        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+        ov::frontend::gguf::FrontEnd frontend;
+        auto model = frontend.convert(frontend.load(temporary.path));
+        const auto count = [&](const auto& is_target) {
+            const auto ops = model->get_ops();
+            return std::count_if(ops.begin(), ops.end(), is_target);
+        };
+        const auto gather_matmuls = count([](const auto& node) {
+            return ov::is_type<ov::op::internal::GatherMatmul>(node);
+        });
+        ASSERT_GT(gather_matmuls, 0);
+        ov::pass::MoeOpFusion().run_on_model(model);
+        const auto moes = count([](const auto& node) {
+            return ov::is_type<ov::op::internal::MOE>(node);
+        });
+        if (fused) {
+            EXPECT_EQ(moes * 3, gather_matmuls);
+        } else {
+            EXPECT_EQ(moes, 0);
+        }
+    }
+}
+
 TEST(GGUFAFMoE, MissingAndZeroRoutingUseSigmoidDefaults) {
     using namespace ov::frontend::gguf;
     const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/afmoe.npz");
@@ -445,6 +972,55 @@ TEST(GGUFAFMoE, ExplicitRoutingWindowAndRopeOverrides) {
     options.rope_skip_period = 0;
     const auto with_rope = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox, options);
     EXPECT_EQ(DecoderConfig(with_rope, std::get<1>(loaded)).rope_skip_period, 0);
+}
+
+TEST(GGUFFlint, RopePatternSlidingRopeAndLayerOverrides) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/flint.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    auto loaded = get_gguf_data(temporary.path);
+    auto& metadata = std::get<0>(loaded);
+    const auto& weights = std::get<1>(loaded);
+    {
+        detail::MetadataStore store{metadata};
+        auto parameters = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox);
+        EXPECT_EQ(parameters.attention.rope_layers, (std::vector<int32_t>{0, 1, 1, 0}));
+        EXPECT_FLOAT_EQ(parameters.attention.sliding_rope.freq_base, parameters.attention.rope.freq_base);
+        const DecoderConfig config(parameters, weights);
+        EXPECT_TRUE(config.has_sinks);
+        EXPECT_TRUE(config.moe_sigmoid_gating);
+        EXPECT_TRUE(config.expert_weights_norm);
+        EXPECT_TRUE(config.moe_rescale_down_input);
+        for (int layer = 0; layer < 4; ++layer) {
+            const bool sliding = layer == 1 || layer == 2;
+            EXPECT_EQ(config.layer_is_swa(layer), sliding);
+            EXPECT_EQ(config.layer_has_rope(layer), sliding);
+            EXPECT_EQ(config.layer_is_moe(layer), layer > 0);
+            EXPECT_FLOAT_EQ(config.layer_rope_config(layer).freq_base, 100.0f);
+        }
+        parameters.layers.resize(4);
+        parameters.layers[0].rope_enabled = true;
+        parameters.layers[1].rope_enabled = false;
+        const DecoderConfig overridden(parameters, weights);
+        EXPECT_TRUE(overridden.layer_has_rope(0));
+        EXPECT_FALSE(overridden.layer_has_rope(1));
+        EXPECT_TRUE(overridden.layer_has_rope(2));
+        parameters.layers.clear();
+        parameters.attention.rope_skip_period = 2;
+        const DecoderConfig periodic(parameters, weights);
+        for (int layer = 0; layer < 4; ++layer)
+            EXPECT_EQ(periodic.layer_has_rope(layer), layer % 2 == 0);
+        parameters.attention.rope_skip_period = 0;
+        parameters.attention.rope_layers = {1, 0};
+        EXPECT_THROW(DecoderConfig(parameters, weights), ov::Exception);
+    }
+    ov::Tensor no_rope(ov::element::boolean, {});
+    *no_rope.data<bool>() = false;
+    metadata["flint.attention.rope_pattern"] = no_rope;
+    detail::MetadataStore store{metadata};
+    const DecoderConfig config(resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox), weights);
+    for (int layer = 0; layer < 4; ++layer)
+        EXPECT_FALSE(config.layer_has_rope(layer));
 }
 
 TEST(GGUFDSparkAccuracy, ConfidenceAndMarkovHeadsAreIndependent) {
@@ -1014,8 +1590,7 @@ void check_batched_decode(const std::shared_ptr<ov::Model>& model) {
         set_tensor(request, "position_ids", ov::element::i64, {batch_size, positions.size() / batch_size}, positions);
         set_tensor(request, "beam_idx", ov::element::i32, {batch_size}, beams);
         request.infer();
-        auto output = request.get_tensor("logits");
-        return std::vector<float>(output.data<const float>(), output.data<const float>() + output.get_size());
+        return ov_gguf_test::last_position_logits(request.get_tensor("logits"));
     };
     const auto compare =
         [](const std::vector<float>& actual, const std::vector<float>& first, const std::vector<float>& second) {
@@ -1823,6 +2398,145 @@ TEST(GGUFArchitectureAccuracy, Lfm3D1WholePromptMatchesLlamaCPU) {
         1e-5);
 }
 
+TEST(GGUFArchitectureAccuracy, Qwen35ClassifierRejectsUnsupportedHeads) {
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen35-cls.npz");
+    const auto& model = ov_gguf_test::npz_array(arrays, "model");
+    const std::vector<uint8_t> original(model.data<uint8_t>(), model.data<uint8_t>() + model.num_vals);
+    using Edit = std::function<void(std::vector<GgufKeyValue>&)>;
+    const auto drop = [](const std::string& key) {
+        return [key](std::vector<GgufKeyValue>& kvs) {
+            kvs.erase(std::remove_if(kvs.begin(),
+                                     kvs.end(),
+                                     [&key](const GgufKeyValue& kv) {
+                                         return kv.key == key;
+                                     }),
+                      kvs.end());
+        };
+    };
+    for (const auto& [name, edit, diagnostic] : std::vector<std::tuple<std::string, Edit, std::string>>{
+             {"pooling_none",
+              [](std::vector<GgufKeyValue>& kvs) {
+                  set_gguf_value(kvs, gguf_u32("qwen35.pooling_type", 0));
+              },
+              "requires LAST pooling"},
+             {"no_labels", drop("qwen35.classifier.output_labels"), "requires LAST pooling"},
+             {"output_width",
+              [](std::vector<GgufKeyValue>& kvs) {
+                  set_gguf_value(kvs, gguf_u32("qwen35.embedding_length_out", 3));
+              },
+              "does not match"}}) {
+        SCOPED_TRACE(name);
+        const auto bytes = rewrite_gguf_metadata(original, edit);
+        cnpy::NpyArray patched({bytes.size()}, sizeof(uint8_t), false);
+        std::copy(bytes.begin(), bytes.end(), patched.data<uint8_t>());
+        const ov_gguf_test::TemporaryGguf temporary(patched);
+        ov::frontend::gguf::FrontEnd frontend;
+        OV_EXPECT_THROW(frontend.convert(frontend.load(temporary.path)), ov::Exception, testing::HasSubstr(diagnostic));
+    }
+}
+
+TEST(GGUFArchitectureAccuracy, Qwen35ClassifierScoresEveryTokenLikeLlamaCPU) {
+    using namespace ov::frontend::gguf;
+    for (const std::string fixture : {"qwen35-cls", "qwen35-cls-bias"}) {
+        SCOPED_TRACE(fixture);
+        auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + fixture + ".npz");
+        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+        const auto& expected = ov_gguf_test::npz_array(arrays, "scores");
+        ASSERT_EQ(expected.shape.size(), 2);
+        const size_t count = expected.shape[0];
+        const size_t labels = expected.shape[1];
+        ASSERT_EQ(count, 6);
+        ASSERT_EQ(labels, 2);
+        for (const auto mode :
+             {GenAIExtension::InputMode::IDS_TO_LOGITS, GenAIExtension::InputMode::EMBEDS_TO_LOGITS}) {
+            const bool embeds = mode == GenAIExtension::InputMode::EMBEDS_TO_LOGITS;
+            SCOPED_TRACE(embeds ? "inputs_embeds" : "input_ids");
+            FrontEnd frontend;
+            auto genai = std::make_shared<GenAIExtension>(mode);
+            frontend.add_extension(genai);
+            auto model = frontend.convert(frontend.load(temporary.path));
+            const auto info = model->get_rt_info<ov::AnyMap>("gguf_classifier");
+            EXPECT_EQ(info.at("num_labels").as<std::string>(), "2");
+            const auto id2label = info.at("id2label").as<ov::AnyMap>();
+            EXPECT_EQ(id2label.at("0").as<std::string>(), "inconsistent");
+            EXPECT_EQ(id2label.at("1").as<std::string>(), "consistent");
+            // A sequence-classification consumer pools the last attended row itself.
+            const auto& logits_shape = model->output("logits").get_partial_shape();
+            ASSERT_EQ(logits_shape.rank().get_length(), 3);
+            EXPECT_EQ(logits_shape[2], static_cast<int64_t>(labels));
+
+            ov::Core core;
+            const auto properties = ov::AnyMap{ov::hint::inference_precision(ov::element::f32),
+                                               ov::hint::dynamic_quantization_group_size(0),
+                                               ov::hint::kv_cache_precision(ov::element::f16)};
+            const auto positions_rank = model->input("position_ids").get_partial_shape().rank().get_length();
+            auto request = core.compile_model(model, "CPU", properties).create_infer_request();
+            // The sequence-classification consumer pools the last attended row behind the "logits" Result.
+            ov::preprocess::PrePostProcessor processor(model);
+            processor.output("logits").postprocess().custom([&model](const ov::Output<ov::Node>& logits) {
+                using namespace ov::op;
+                auto axis = v0::Constant::create(ov::element::i64, {1}, {1});
+                auto last = std::make_shared<v1::Subtract>(
+                    std::make_shared<v1::ReduceSum>(model->input("attention_mask"), axis),
+                    v0::Constant::create(ov::element::i64, {1}, {1}));
+                return std::make_shared<v8::Gather>(logits, last, axis, 1);
+            });
+            auto pooled = core.compile_model(processor.build(), "CPU", properties).create_infer_request();
+            EXPECT_FALSE(request.query_state().empty());
+            const auto ids_tensor = [count](const ov::element::Type& type) {
+                ov::Tensor ids(type, {1, count});
+                for (size_t i = 0; i < count; ++i) {
+                    if (type == ov::element::i64)
+                        ids.data<int64_t>()[i] = static_cast<int64_t>(i + 1);
+                    else
+                        ids.data<int32_t>()[i] = static_cast<int32_t>(i + 1);
+                }
+                return ids;
+            };
+            if (embeds) {
+                ASSERT_NE(genai->get_embedding_model(), nullptr);
+                auto lookup =
+                    core.compile_model(genai->get_embedding_model(), "CPU", properties).create_infer_request();
+                lookup.set_input_tensor(ids_tensor(lookup.get_compiled_model().input().get_element_type()));
+                lookup.infer();
+                for (auto* target : {&request, &pooled})
+                    target->set_tensor("inputs_embeds", lookup.get_output_tensor());
+            } else {
+                for (auto* target : {&request, &pooled})
+                    target->set_tensor("input_ids", ids_tensor(ov::element::i64));
+            }
+            ov::Tensor mask(ov::element::i64, {1, count});
+            std::fill_n(mask.data<int64_t>(), count, int64_t{1});
+            const size_t sections = positions_rank == 3 ? 4 : 1;
+            ov::Tensor positions(ov::element::i64,
+                                 positions_rank == 3 ? ov::Shape{sections, 1, count} : ov::Shape{1, count});
+            // GenAI's first M-RoPE section is llama.cpp's fourth, 0 for text tokens.
+            for (size_t section = 0; section < sections; ++section)
+                for (size_t i = 0; i < count; ++i)
+                    positions.data<int64_t>()[section * count + i] =
+                        sections == 4 && section == 0 ? 0 : static_cast<int64_t>(i);
+            ov::Tensor beams(ov::element::i32, {1});
+            beams.data<int32_t>()[0] = 0;
+            for (auto* target : {&request, &pooled}) {
+                target->set_tensor("attention_mask", mask);
+                target->set_tensor("position_ids", positions);
+                target->set_tensor("beam_idx", beams);
+                target->infer();
+            }
+            const auto output = request.get_tensor("logits");
+            ASSERT_EQ(output.get_shape(), (ov::Shape{1, count, labels}));
+            ov_gguf_test::expect_nmse_below(
+                ov_gguf_test::nmse(output.data<const float>(), expected.data<float>(), output.get_size()),
+                1e-5);
+            const auto last = pooled.get_tensor("logits");
+            ASSERT_EQ(last.get_shape(), (ov::Shape{1, labels}));
+            ov_gguf_test::expect_nmse_below(
+                ov_gguf_test::nmse(last.data<const float>(), expected.data<float>() + (count - 1) * labels, labels),
+                1e-5);
+        }
+    }
+}
+
 TEST(GGUFEmbeddingAccuracy, RealCheckpointTokenEmbeddingsMatchLlamaCPU) {
     const auto* directory = std::getenv("OV_GGUF_EMBEDDING_DATA");
     if (!directory)
@@ -1953,7 +2667,9 @@ TEST_P(GGUFDecoderPagedAttentionParity, MatchesStatefulSDPAFullLogits) {
         request.infer();
         const auto output = request.get_tensor("logits");
         OPENVINO_ASSERT(output.get_element_type() == ov::element::f32);
-        OPENVINO_ASSERT(output.get_shape() == ov::Shape({1, gemma3n ? tokens.size() : 1, vocab}));
+        OPENVINO_ASSERT(output.get_shape() == ov::Shape({1, tokens.size(), vocab}));
+        if (!gemma3n)
+            return ov_gguf_test::last_position_logits(output);
         return std::vector<float>(output.data<const float>(), output.data<const float>() + output.get_size());
     };
     const std::vector<std::vector<int64_t>> schedule{{1, 2, 3}, {4}, {5, 6}};
@@ -2005,8 +2721,8 @@ TEST_P(GGUFDecoderPagedAttentionParity, MatchesStatefulSDPAFullLogits) {
             batched.set_tensor("beam_idx", beam);
             batched.infer();
             const auto logits = batched.get_tensor("logits");
-            ASSERT_EQ(logits.get_shape(), (ov::Shape{2, 1, vocab}));
-            const std::vector<float> actual(logits.data<const float>(), logits.data<const float>() + logits.get_size());
+            ASSERT_EQ(logits.get_shape(), (ov::Shape{2, count, vocab}));
+            const auto actual = ov_gguf_test::last_position_logits(logits);
             for (size_t row = 0; row < batch.size(); ++row)
                 check_logits(actual, row, infer_sdpa(independent[row], batch[row], past));
             past += count;
@@ -2154,25 +2870,33 @@ INSTANTIATE_TEST_SUITE_P(Architectures, GGUFDecoderPagedAttentionParity, ::testi
 TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const char* override_dir = std::getenv("OV_GGUF_ACCURACY_DATA");
     const bool legacy_hadamard = std::string(GetParam()) == "qwen3next-legacy-hadamard";
-    const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : GetParam();
+    // Keeps the exact llama.cpp attention soft cap, which the default adaptation drops.
+    const bool exact_soft_cap = std::string(GetParam()) == "gemma2-exact-softcap";
+    const bool bundled_only = legacy_hadamard || exact_soft_cap;
+    const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : exact_soft_cap ? "gemma2" : GetParam();
     const bool inkling = std::string(GetParam()).find("inkling2") == 0;
     const bool mamba = inkling || std::string(GetParam()).find("mamba2") == 0 ||
                        std::string(GetParam()) == "nemotron_h" || std::string(GetParam()).find("lfm2") == 0 ||
                        std::string(GetParam()).find("lfm3") == 0;
     const bool lfm2 = std::string(GetParam()).find("lfm2") == 0 || std::string(GetParam()).find("lfm3") == 0;
-    const auto directory = override_dir && !legacy_hadamard
+    const auto directory = override_dir && !bundled_only
                                ? std::filesystem::path(override_dir)
                                : std::filesystem::path(ov_gguf_test::test_data_dir()) / "arch_accuracy";
     ASSERT_TRUE(std::filesystem::exists(directory)) << "Missing architecture reference data: " << directory;
     const auto base = directory / fixture_family;
-    const bool real_checkpoint = override_dir && !legacy_hadamard && !std::filesystem::exists(base.string() + ".npz");
+    const bool real_checkpoint = override_dir && !bundled_only && !std::filesystem::exists(base.string() + ".npz");
     const bool gemma3n_fixture = !real_checkpoint && GetParam() == std::string("gemma3n");
+    // By default GenAI Gemma2 graphs use SDPA without the attention soft cap, as Optimum IRs do. The
+    // fixture's cap of 2 is much stronger than the cap of 50 in real checkpoints.
+    const bool gemma2_fixture = !real_checkpoint && GetParam() == std::string("gemma2");
     // Gemma3n half attention rounding differs across CPU kernels and the nonflash llama.cpp oracle.
 #if defined(OPENVINO_ARCH_ARM64)
-    const double nmse_tolerance = gemma3n_fixture ? 3e-4 : 1e-5;
+    const double base_tolerance = gemma3n_fixture ? 3e-4 : 1e-5;
 #else
-    const double nmse_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
+    const double base_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
 #endif
+    const double nmse_tolerance = gemma2_fixture ? 1e-3 : base_tolerance;
+    const bool require_top1 = gemma3n_fixture || gemma2_fixture;
     std::vector<std::vector<int64_t>> schedule{{1, 2, 3}, {4}, {5, 6}};
     std::vector<float> reference;
     std::vector<float> draft_features;
@@ -2243,7 +2967,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     using GenAIExtension = ov::frontend::gguf::GenAIExtension;
     auto extension = std::make_shared<GenAIExtension>(deepstack_layers ? GenAIExtension::InputMode::EMBEDS_TO_LOGITS
                                                                        : GenAIExtension::InputMode::IDS_TO_LOGITS);
-    fe.add_extension(extension);
+    if (!exact_soft_cap)
+        fe.add_extension(extension);
     std::shared_ptr<ov::Model> model;
     if (legacy_hadamard) {
         using namespace ov::frontend::gguf;
@@ -2297,6 +3022,10 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         DecoderBuilder builder(context, parameters);
         std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(builder.build());
         model = fe.convert(fe.load(decoder));
+    } else if (exact_soft_cap) {
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.keep_attention_soft_cap = true;
+        model = ov::frontend::gguf::adapt_to_genai(fe.convert(fe.load(model_path)), options).at("language");
     } else {
         model = fe.convert(fe.load(model_path));
     }
@@ -2420,7 +3149,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
             }
         } else {
             EXPECT_LT(metric.value(), nmse_tolerance) << "Normalized MSE against llama.cpp CPU";
-            if (gemma3n_fixture) {
+            if (require_top1) {
                 EXPECT_EQ(predicted, wanted);
             }
         }
@@ -2510,6 +3239,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "qwen3moe",
                                            "gemma",
                                            "gemma2",
+                                           "gemma2-exact-softcap",
                                            "gemma3",
                                            "exaone4",
                                            "ernie4_5-moe",
@@ -2519,6 +3249,10 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "smollm3",
                                            "spark2_5",
                                            "mellum",
+                                           "mellum-yarn",
+                                           "mellum-yarn-logmul",
+                                           "flint",
+                                           "flint-rescale",
                                            "muse-glimmer",
                                            "deepseek2-ocr",
                                            "devstral-small",
