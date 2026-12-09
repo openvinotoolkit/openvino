@@ -8,6 +8,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/convert_promote_types.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/loop.hpp"
@@ -30,6 +31,10 @@ Output<Node> promote_cumprod_input(const NodeContext& context, Output<Node> x) {
     const auto type = get_input_element_type(context, 0);
     if (type == element::boolean || (type.is_static() && type.is_integral_number())) {
         return context.mark_node(std::make_shared<v0::Convert>(x, element::i64));
+    }
+    if (type.is_dynamic()) {
+        auto i64_scalar = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
+        return context.mark_node(std::make_shared<v14::ConvertPromoteTypes>(x, i64_scalar, true, false))->output(0);
     }
     return x;
 }

@@ -78,3 +78,28 @@ class TestCumProd(PytorchLayerTest):
     def test_cumprod_out(self, axis, ie_device, precision, ir_version):
         self._test(aten_cumprod_out(axis), "aten::cumprod", ie_device, precision, ir_version,
                    kwargs_to_prepare_input={"out": True})
+
+
+class aten_cumprod_direct(torch.nn.Module):
+    def __init__(self, axis):
+        super().__init__()
+        self.axis = axis
+
+    def forward(self, x):
+        return torch.cumprod(x, self.axis)
+
+
+class TestCumProdDirectInput(PytorchLayerTest):
+    def _prepare_input(self, input_dtype):
+        if input_dtype == "bool":
+            return (self.random.randint(0, 2, size=(3, 9)).astype(bool),)
+        return (self.random.randint(-3, 4, size=(3, 9)).astype(input_dtype),)
+
+    @pytest.mark.parametrize("input_dtype", ["int32", "int64", "uint8", "bool", "float32"])
+    @pytest.mark.parametrize("axis", [0, -1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cumprod_direct_input(self, input_dtype, axis, ie_device, precision, ir_version):
+        self._test(aten_cumprod_direct(axis), "aten::cumprod", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"input_dtype": input_dtype})
