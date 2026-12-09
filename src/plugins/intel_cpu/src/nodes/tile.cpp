@@ -15,7 +15,6 @@
 #include "common/cpu_memcpy.h"
 #include "cpu_types.h"
 #include "graph_context.h"
-#include "memory_desc/blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
 #include "openvino/core/except.hpp"
@@ -140,8 +139,9 @@ void Tile::prepareParams() {
         }
     }
 
-    auto srcBlockedDims = getParentEdgeAt(TILE_INPUT)->getMemory().getDescWithType<BlockedMemoryDesc>()->getBlockDims();
-    auto dstBlockedDims = getChildEdgeAt(0)->getMemory().getDescWithType<BlockedMemoryDesc>()->getBlockDims();
+    auto srcBlockedDims = getBlockedDims(getBaseMemDescAtInputPort(TILE_INPUT),
+                                         getParentEdgeAt(TILE_INPUT)->getMemory().getStaticDims());
+    auto dstBlockedDims = getBlockedDims(getBaseMemDescAtOutputPort(0), getChildEdgeAt(0)->getMemory().getStaticDims());
 
     optimizedCase = prepareOptimizedParams(this, srcBlockedDims, dstBlockedDims);
 }
