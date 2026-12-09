@@ -8,6 +8,8 @@ Install OpenVINO™ Runtime with WinGet
 
    Due to the community-driven nature of this distribution channel, the OpenVINO team does not guarantee timely updates aligned with official releases, nor update availability for all OpenVINO versions.
 
+   Packages in this community channel may become available some time after the official OpenVINO release. If the latest OpenVINO version is not yet available, use an official distribution channel or the previous version.
+
 .. note::
 
    The WinGet distribution:

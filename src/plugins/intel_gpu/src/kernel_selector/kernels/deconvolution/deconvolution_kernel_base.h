@@ -62,6 +62,7 @@ protected:
         return (params.groups > 1) ? WeightsLayout::goizyx : WeightsLayout::oizyx;
     }
     bool Validate(const Params& p) const override;
+    void GetUpdateDispatchDataFunc(KernelData& kd) const override;
 
     virtual Datatype GetAccumulatorType(const deconvolution_params& params) const;
     virtual Datatype GetActivationType(const deconvolution_params& params) const;

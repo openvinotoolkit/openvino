@@ -67,18 +67,14 @@ Performance Information F.A.Q.
         - Hugginface
         - Reasoning, agentic and developer use cases.
         - 128K
-      * - `Kokoro-82m <https://huggingface.co/hexgrad/Kokoro-82M>`__
-        - Hexgrad
-        - Lightweight text-to-speech open-weight model. Multi-lingual, including accents.
-        - 128K
       * - `Llama-3.2-3B-Instruct <https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct>`__
         - Meta AI
         - Auto regressive language
         - 128K
-      * - `MiniCPM-v-2_6 <https://huggingface.co/openbmb/MiniCPM-V-2_6>`__
+      * - `MiniCPM5-2B <https://huggingface.co/openbmb/MiniCPM5-2B>`__
         - OpenBMB
         - Multimodal, image-text to text
-        - 32K
+        - 128K
       * - `Mistral-7B-Instruct-V0.3 <https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3>`__
         - Mistral AI
         - Auto regressive language
@@ -87,11 +83,19 @@ Performance Information F.A.Q.
         - Hugginface
         - Auto regressive language
         - 4096
+      * - `Qwen-3-ASR <https://huggingface.co/Qwen/Qwen3-ASR-0.6B>`__
+        - Huggingface
+        - Speech recognition
+        - 32K tok / 20 mins of speech
       * - `Qwen-3.5-9B <https://huggingface.co/Qwen/Qwen3.5-9B>`__
         - Huggingface
         - Multimodal, Gated Delta Networks, Sparse MoE
         - 256K
       * - `Qwen-3.6-27B <https://huggingface.co/Qwen/Qwen3.6-27B>`__
+        - Huggingface
+        - Causal Language with Vision Encoder
+        - 256K (up to 1M)
+      * - `Qwen-3.8-27B <https://huggingface.co/Qwen/Qwen3.8-27B>`__
         - Huggingface
         - Causal Language with Vision Encoder
         - 256K (up to 1M)
