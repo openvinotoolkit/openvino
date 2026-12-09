@@ -460,7 +460,7 @@ def test_infer_bf16_scalar_input(device, shape, value, expected, share_inputs, a
     assert np.array_equal(result[0], np.full(result[0].shape, expected, dtype=np.float32))
 
 
-@pytest.mark.parametrize("shape", [[], [1]])
+@pytest.mark.parametrize("shape", [[], [1], PartialShape.dynamic(1)])
 @pytest.mark.parametrize("numpy_dtype", [np.float16, np.int16, np.uint16])
 @pytest.mark.parametrize("share_inputs", [True, False])
 def test_infer_bf16_scalar_16bit_keeps_raw_bits(device, shape, numpy_dtype, share_inputs):
@@ -472,8 +472,12 @@ def test_infer_bf16_scalar_16bit_keeps_raw_bits(device, shape, numpy_dtype, shar
 
     result = request.infer(data, share_inputs=share_inputs)
 
-    assert np.array_equal(request.get_input_tensor(0).data.view(np.uint16), np.full(shape, 0x3FC0, dtype=np.uint16))
-    assert np.array_equal(result[0], np.full(shape, 1.5, dtype=np.float32))
+    expected_shape = [1] if isinstance(shape, PartialShape) else shape
+    assert np.array_equal(
+        request.get_input_tensor(0).data.view(np.uint16),
+        np.full(expected_shape, 0x3FC0, dtype=np.uint16),
+    )
+    assert np.array_equal(result[0], np.full(expected_shape, 1.5, dtype=np.float32))
 
 
 @pytest.mark.parametrize(("ov_type", "numpy_dtype"), [
