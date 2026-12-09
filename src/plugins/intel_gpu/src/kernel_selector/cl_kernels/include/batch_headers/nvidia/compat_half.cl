@@ -9,12 +9,16 @@
 //
 // The file covers the forms the kernels are known to call, not the whole of cl_khr_fp16. Among those left out:
 // - vloadN from __private memory, and vstoreN to __local or __private memory
+// - convert_ulong_sat and the vector _sat conversions of half, the _rtz and _rtn conversions of half, the half to float
+//   conversions with a rounding suffix, and the float to half conversions with a rounding suffix
+// - the half pown, fract, sign and ldexp, and the M_*_H constants
 // - select() on a half scalar with an unsigned mask (uchar, ushort, uint, ulong)
 // - the scalar isgreater and islessequal, and the relational built-ins other than isgreater, islessequal, isinf,
 //   isnan, isfinite, signbit and select
 // - the half atomics of cl_ext_float_atomics
-// A kernel that calls one fails to compile, as an ambiguous call or one with no matching function, rather than running
-// another overload.
+// A kernel that calls one fails to build rather than running another overload: as an ambiguous call, a call with no
+// matching function or an undeclared identifier, or, for the float to half conversions (convert_half_rte and the
+// like), as an unresolved function in ptxas.
 //
 // Depends on:
 //     nvidia/compat_common.cl   the cl_khr_fp16 pragma
