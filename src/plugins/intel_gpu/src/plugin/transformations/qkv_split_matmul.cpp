@@ -129,7 +129,7 @@ QKVSplitMatMul::QKVSplitMatMul() {
     using namespace ov::pass::pattern;
 
     auto weight_m = any_input(rank_equals(2) && has_static_shape() && is_constant_subgraph);
-    auto matmul_m = wrap_type<ov::op::v0::MatMul>({any_input(), weight_m},
+    auto matmul_m = wrap_type<ov::op::v0::MatMul>({any_input(has_static_shape()), weight_m},
                                                   consumers_count(1) && shape_matches("[batch, seq_len, ?]"),
                                                   {{"transpose_a", false}, {"transpose_b", false}});
     auto reshape_m =

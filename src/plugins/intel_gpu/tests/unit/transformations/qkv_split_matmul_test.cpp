@@ -68,14 +68,15 @@ std::shared_ptr<ov::Node> gather_part(const ov::Output<ov::Node>& data, int64_t 
 // x[1, L, K] -> MatMul(W[K, P*H*D]) -> Reshape [1, L, P, H, D] -> Transpose(order) -> Gather(k) for k in `parts`
 std::shared_ptr<ov::Model> getModel(const std::vector<int64_t>& parts,
                                     const ov::Output<ov::Node>& weight = dequantized_weight(0, N),
-                                    const std::vector<int64_t>& order = {2, 0, 3, 1, 4}) {
-    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, L, K});
+                                    const std::vector<int64_t>& order = {2, 0, 3, 1, 4},
+                                    const ov::PartialShape& input_shape = {1, L, K}) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
     ov::ParameterVector params{x};
     if (auto weight_param = ov::as_type_ptr<ov::op::v0::Parameter>(weight.get_node_shared_ptr()))
         params.push_back(weight_param);
     auto matmul = std::make_shared<ov::op::v0::MatMul>(x, weight);
     auto split =
-        std::make_shared<ov::op::v1::Reshape>(matmul, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{1, L, P, H, D}), false);
+        std::make_shared<ov::op::v1::Reshape>(matmul, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, std::vector<int64_t>{0, 0, P, H, D}), true);
     auto transpose = std::make_shared<ov::op::v1::Transpose>(split, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{5}, order));
     ov::OutputVector outputs;
     for (auto k : parts)
@@ -140,6 +141,11 @@ TEST_F(QKVSplitMatMulTests, OtherTransposeOrderNotSplit) {
 // 0 and -3 are the same part, so it would be computed twice
 TEST_F(QKVSplitMatMulTests, DuplicatePartsNotSplit) {
     model = getModel({0, -3});
+}
+
+// FullyConnectedHorizontalFusion merges the per-part projections back for a dynamic input
+TEST_F(QKVSplitMatMulTests, DynamicInputNotSplit) {
+    model = getModel({0, 1, 2}, dequantized_weight(0, N), {2, 0, 3, 1, 4}, {-1, -1, K});
 }
 
 TEST_F(QKVSplitMatMulTests, NonConstantWeightNotSplit) {
