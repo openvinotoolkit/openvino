@@ -17,6 +17,24 @@
 
 namespace {
 
+class ScopedThreadJoiner {
+public:
+    explicit ScopedThreadJoiner(std::vector<std::thread>& threads) : m_threads(threads) {}
+    ScopedThreadJoiner(const ScopedThreadJoiner&) = delete;
+    ScopedThreadJoiner& operator=(const ScopedThreadJoiner&) = delete;
+
+    ~ScopedThreadJoiner() {
+        for (auto& thread : m_threads) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
+
+private:
+    std::vector<std::thread>& m_threads;
+};
+
 class CPUStreamsExecutorErrorTest : public testing::TestWithParam<std::tuple<int, int>> {
 protected:
     std::unique_ptr<ov::threading::CPUStreamsExecutor> make_executor() const {
@@ -87,23 +105,23 @@ TEST_P(CPUStreamsExecutorErrorTest, IndependentCallersRecoverAfterErrors) {
     std::atomic<int> reported{0};
     std::atomic<int> recovered{0};
     std::vector<std::thread> callers;
-    for (int index = 0; index < 3; ++index) {
-        callers.emplace_back([&] {
-            try {
+    {
+        ScopedThreadJoiner join_callers(callers);
+        for (int index = 0; index < 3; ++index) {
+            callers.emplace_back([&] {
+                try {
+                    executor->execute([&] {
+                        ++failed;
+                        throw std::runtime_error("caller error");
+                    });
+                } catch (const std::runtime_error&) {
+                    ++reported;
+                }
                 executor->execute([&] {
-                    ++failed;
-                    throw std::runtime_error("caller error");
+                    ++recovered;
                 });
-            } catch (const std::runtime_error&) {
-                ++reported;
-            }
-            executor->execute([&] {
-                ++recovered;
             });
-        });
-    }
-    for (auto& caller : callers) {
-        caller.join();
+        }
     }
     EXPECT_EQ(failed.load(), 3);
     EXPECT_EQ(reported.load(), 3);
