@@ -158,10 +158,13 @@ OV_NV_H_TERNARY(mad)
 OV_NV_H_TERNARY(clamp)
 OV_NV_H_TERNARY(mix)
 
-// fma rounds once, which going through float does not guarantee: rounding to float first can make the second
-// rounding pick the other half neighbour (fma(48, 64.0625, -2^-13) gives 3076 instead of 3074). fma.rn.f16 (sm_53
-// and later) rounds once; vectors apply it lane by lane. The double rounding comes from the compiler having no half
-// fma of its own; drop this overload once the built-in half fma lowers to fma.rn.f16.
+// cl_khr_fp16 ("Relative Error as ULPs") requires half fma to be correctly rounded, i.e. to round once.
+// cl_kernel.h declares fma for float and double only, so a half call is ambiguous, and the float route the other
+// overloads take rounds twice: rounding to float first can make the second rounding pick the other half neighbour
+// (fma(48, 64.0625, -2^-13) gives 3076 instead of 3074). fma.rn.f16 (sm_53 and later) rounds once; vectors apply it
+// lane by lane. The compiler has no builtin for it (__builtin_fmaf16 is unknown) and contracting a half a * b + c
+// into fma.rn.f16 is not guaranteed. Drop this overload once cl_kernel.h declares a half fma that lowers to
+// fma.rn.f16.
 static inline half __attribute__((overloadable)) fma(half a, half b, half c) {
     ushort r;
     __asm__("fma.rn.f16 %0, %1, %2, %3;"
