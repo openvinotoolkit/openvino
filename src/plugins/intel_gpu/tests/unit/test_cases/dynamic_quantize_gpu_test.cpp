@@ -15,6 +15,7 @@
 #include <intel_gpu/primitives/quantize.hpp>
 #include <intel_gpu/primitives/data.hpp>
 
+#include "dynamic_quantize/dynamic_quantize_kernel_opt.h"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "fully_connected_inst.h"
 
@@ -171,10 +172,12 @@ public:
         auto outputs = network->execute();
 
         std::vector<memory::ptr> output_buffers;
+        std::vector<primitive_id> output_ids;
         for (const auto& output : outputs) {
             auto output_layout = output.second.get_layout();
             auto output_mem = output.second.get_memory();
             output_buffers.push_back(engine.reinterpret_buffer(*output_mem, output_layout));
+            output_ids.push_back(output.first);
         }
 
         auto ref_output_buffers = get_ref_results();
@@ -186,14 +189,24 @@ public:
             cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_buffers[i], get_test_stream());
             cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr_ref(ref_output_buffers[i], get_test_stream());
 
+            // The tolerance depends on what the buffer holds. The scales are small values (about 0.16 for the inputs generated here), so the
+            // +-2 of the quantized (u)int8 values would accept any scale; allow a couple of ulps of the scale type instead (the buffers are
+            // compared as fp16 after the reorder, so f16 is the finest resolution). e8m0 scales are powers of two and must match exactly.
+            // Everything else is exact for real quantized types and +-2 for (u)int8.
+            const bool is_scale = output_ids[i] == "reorder_scale";
+            const bool is_real_dt = ov::element::Type(quant_dt).is_real();
+            float scale_rel_tolerance = 2e-3f;  // 2 ulps of f16 (10 mantissa bits)
+            float scale_abs_tolerance = 1.5e-7f;  // about 2.5 steps of the smallest fp16 subnormal
+            if (scale_dt == data_types::f8e8m0) {
+                scale_rel_tolerance = 0.0f;
+                scale_abs_tolerance = 0.0f;
+            } else if (scale_dt == data_types::bf16) {
+                scale_rel_tolerance = 1.6e-2f;  // 2 ulps of bf16 (7 mantissa bits)
+            }
             for (size_t j = 0; j < output_ptr_ref.size(); ++j) {
-                if (ov::element::Type(quant_dt).is_real()) {
-                    auto abs_diff = std::abs(output_ptr_ref[j] - output_ptr[j]);
-                    ASSERT_EQ(abs_diff, 0);
-                } else { // (u)int8
-                    const int abs_error_threshold = 2;
-                    ASSERT_NEAR(output_ptr_ref[j], output_ptr[j], abs_error_threshold);
-                }
+                const float ref_value = static_cast<float>(output_ptr_ref[j]);
+                const float tolerance = is_scale ? std::max(scale_rel_tolerance * std::abs(ref_value), scale_abs_tolerance) : (is_real_dt ? 0.0f : 2.0f);
+                ASSERT_NEAR(ref_value, static_cast<float>(output_ptr[j]), tolerance) << output_ids[i] << " element " << j;
             }
         }
 
@@ -635,6 +648,68 @@ TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_gs16_multi_row_odd_g
     this->test_dynamic_quantization(false, {1, 37, 480}, {1, 37, 480}, QuantizationType::Symmetric, 16,
                                 data_types::i8, data_types::f16, data_types::dynamic, OutputStorageType::Planar,
                                 "dynamic_quantize_gpu_opt");
+}
+
+// The results of the multi-row tests above do not depend on the local size, so they cannot tell {1, L, 1} from {1, 1, 1}. Check the
+// dispatch of the opt kernel itself, at kernel selection and after the dispatch data update of a shape-agnostic kernel: the global size
+// is exactly {rows, groups, 1} and the local size is the largest divisor of the group count that is <= 16 (the sub-group size).
+namespace {
+struct small_gs_dispatch_case {
+    size_t rows;
+    size_t f_size;
+    uint64_t group_size;
+    size_t expected_local_groups;
+};
+
+kernel_selector::dynamic_quantize_params make_small_gs_params(const small_gs_dispatch_case& c) {
+    using kernel_selector::DataLayout;
+    using kernel_selector::DataTensor;
+    using kernel_selector::Datatype;
+    kernel_selector::dynamic_quantize_params params;
+    // [B, F, Y] viewed as bfyx with X == 1: B = 1, F = rows, Y = f_size
+    params.inputs = {DataTensor(std::vector<size_t>{1, c.f_size, c.rows, 1}, Datatype::F16, DataLayout::bfyx)};
+    params.outputs = {DataTensor(std::vector<size_t>{1, c.f_size, c.rows, 1}, Datatype::INT8, DataLayout::bfyx),
+                      DataTensor(std::vector<size_t>{1, c.f_size / c.group_size, c.rows, 1}, Datatype::F16, DataLayout::bfyx)};
+    params.group_sizes = {1, 1, c.group_size};
+    params.scales_output_order = {0, 1, 2};
+    params.fc_ifm_size = c.f_size;
+    // the dispatch data is validated against the device limit, the default engine info has none
+    params.engineInfo.maxWorkGroupSize = get_test_engine().get_device_info().max_work_group_size;
+    return params;
+}
+}  // namespace
+
+TEST_F(dynamic_quantization_gpu_tests, dynamic_quantize_opt_small_gs_dispatch) {
+    // rows, f_size, group size, expected local size along the groups
+    const std::vector<small_gs_dispatch_case> cases = {
+        {37, 4096, 32, 16},   // 128 groups
+        {37, 480, 32, 15},    // 15 groups
+        {37, 480, 16, 15},    // 30 groups
+        {37, 11008, 32, 8},   // 344 groups
+        {37, 544, 32, 1},     // 17 groups (prime)
+        {1, 64, 32, 2},       // 2 groups
+    };
+    kernel_selector::DynamicQuantizeKernelOpt kernel;
+    for (const auto& c : cases) {
+        const size_t groups = c.f_size / c.group_size;
+        SCOPED_TRACE("rows " + std::to_string(c.rows) + " groups " + std::to_string(groups));
+
+        auto params = make_small_gs_params(c);
+        auto kernels_data = kernel.GetKernelsData(params);
+        ASSERT_EQ(kernels_data.size(), 1u);
+        const auto& wgs = kernels_data[0].kernels[0].params.workGroups;
+        ASSERT_EQ(wgs.global, (std::vector<size_t>{c.rows, groups, 1}));
+        ASSERT_EQ(wgs.local, (std::vector<size_t>{1, c.expected_local_groups, 1}));
+
+        // the dispatch update of a shape-agnostic kernel, here with a different number of rows
+        auto other = c;
+        other.rows = c.rows + 5;
+        ASSERT_TRUE(static_cast<bool>(kernels_data[0].update_dispatch_data_func));
+        kernels_data[0].update_dispatch_data_func(make_small_gs_params(other), kernels_data[0]);
+        const auto& updated = kernels_data[0].kernels[0].params.workGroups;
+        ASSERT_EQ(updated.global, (std::vector<size_t>{other.rows, groups, 1}));
+        ASSERT_EQ(updated.local, (std::vector<size_t>{1, c.expected_local_groups, 1}));
+    }
 }
 
 // For bf16 the input storage type is a raw ushort, so the kernels have to decode bf16 (instead of
