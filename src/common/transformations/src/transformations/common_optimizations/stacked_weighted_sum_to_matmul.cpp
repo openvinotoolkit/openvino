@@ -148,20 +148,18 @@ bool StackedWeightedSumToMatMul::run_on_model(const std::shared_ptr<ov::Model>& 
         }
         // All parts have the same shape. A sum has the shape of the first part: [d...] before it was unsqueezed, or
         // [1, d...] after it with keep_dims = true.
+        const auto unsqueezed_part = concat->input_value(0);
         std::shared_ptr<ov::Node> sum_shapes[2];  // indexed by keep_dims
-        const auto sum_shape = [&](bool keep_dims) {
-            auto& shape = sum_shapes[keep_dims];
-            if (!shape) {
-                const auto unsqueezed_part = concat->input_value(0);
-                const auto part = keep_dims ? unsqueezed_part : unsqueezed_part.get_node()->input_value(0);
-                shape = rg.add(ov::op::util::make_try_fold<v3::ShapeOf>(part, element::i64));
-            }
-            return shape;
-        };
 
         ov::NodeVector sources;
         for (size_t k = 0; k < sums.size(); ++k) {
-            const auto result = rg.make<v1::Reshape>(outputs[k], sum_shape(sums[k].reduce->get_keep_dims()), false);
+            const bool keep_dims = sums[k].reduce->get_keep_dims();
+            auto& sum_shape = sum_shapes[keep_dims];
+            if (!sum_shape) {
+                const auto part = keep_dims ? unsqueezed_part : unsqueezed_part.get_node()->input_value(0);
+                sum_shape = rg.add(ov::op::util::make_try_fold<v3::ShapeOf>(part, element::i64));
+            }
+            const auto result = rg.make<v1::Reshape>(outputs[k], sum_shape, false);
             result->set_friendly_name(sums[k].reduce->get_friendly_name());
             sources.insert(sources.end(), {sums[k].mul, sums[k].reduce});
             ov::replace_node(sums[k].reduce, result);
