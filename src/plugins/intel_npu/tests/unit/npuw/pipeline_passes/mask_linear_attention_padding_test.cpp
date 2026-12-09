@@ -646,10 +646,21 @@ TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePass) {
 // history-repositioning ScatterUpdate (".../pad_aware") per ple_conv state in the prefill sub-model.
 TEST_F(MaskLinearAttentionPaddingTest, ChunkedPrefillPipelineAppliesThePassToPleConvStates) {
     RecordingFactory recorder;
-    auto base = stateless(ov::test::npuw::build_hybrid_llm_test_model());
-    rename_conv_states_to_ple_conv(base);
+    // Stay stateful and rename the conv variable ids to the Qwen4 PLE convention: the compilation
+    // pipeline runs StatefulToStateless itself, and converting here first would leave no beam_idx
+    // for that pass to remove.
+    auto base = ov::test::npuw::build_hybrid_llm_test_model();
+    for (const auto& variable : base->get_variables()) {
+        auto info = variable->get_info();
+        std::string::size_type pos = 0;
+        while ((pos = info.variable_id.find(".conv.", pos)) != std::string::npos) {
+            info.variable_id.replace(pos, 6, ".ple_conv.");
+            pos += 10;
+        }
+        variable->update(info);
+    }
     std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
-    ASSERT_NO_THROW(compiled = create_compiled_model(base, {"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"}}, recorder));
+    ASSERT_NO_THROW(compiled = create_compiled_model(base, {{"NPUW_LLM_PREFILL_CHUNK_SIZE", "64"}}, recorder));
 
     const auto& prefill = require_sub_model(recorder, "_prefill");
     EXPECT_EQ(count_masked_loop_inputs(prefill.model), 2u * count_inputs(prefill.model, "cache_params.past.ssm"));

@@ -1554,18 +1554,27 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
                     static_cast<uint32_t>(current_prompts_len));
             }
 
+            // Qwen4: stage the current chunk of ngram_embeddings right-aligned on the token axis, the
+            // same as input_ids above (the caller tensor is delta-relative during a continued
+            // prefill). The token count must match the prompt, otherwise the per-token stride and
+            // the chunk size would be computed from mismatched lengths and overflow the staging
+            // tensor.
             if (ngram_embeddings) {
+                OPENVINO_ASSERT(ngram_embeddings->get_shape().size() == 4u &&
+                                    ngram_embeddings->get_shape()[1] == input_prompt_len,
+                                "ngram_embeddings must be a rank-4 tensor whose token axis matches the prompt: "
+                                "expected ",
+                                input_prompt_len,
+                                " tokens, got shape ",
+                                ngram_embeddings->get_shape());
                 auto ngram_in_tensor =
                     m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::ngram_embeddings));
-                const auto ngram_per_token_bytes = ngram_embeddings->get_byte_size() / input_prompt_len;
-                const auto ngram_chunk_bytes = current_prompts_len * ngram_per_token_bytes;
-                const auto ngram_prefilled_bytes =
-                    (kvcache_desc.num_stored_tokens - m_continued_prefill_base) * ngram_per_token_bytes;
                 ov::npuw::util::fill_tensor_bytes(ngram_in_tensor, 0u);
-                std::copy_n(reinterpret_cast<const uint8_t*>(ngram_embeddings->data()) + ngram_prefilled_bytes,
-                            ngram_chunk_bytes,
-                            reinterpret_cast<uint8_t*>(ngram_in_tensor->data()) +
-                                ngram_in_tensor->get_byte_size() - ngram_chunk_bytes);
+                ov::npuw::util::copy_per_layer_inputs_chunk_to_right(
+                    ngram_embeddings,
+                    ngram_in_tensor,
+                    kvcache_desc.num_stored_tokens - m_continued_prefill_base,
+                    static_cast<uint32_t>(current_prompts_len));
             }
 
             // Gemma4-26B-A4B MoE: token_type_ids is [BATCH, SEQ_LEN].
