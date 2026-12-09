@@ -12,7 +12,6 @@
 #include "openvino/core/constant_fold_utils.hpp"
 #include "openvino/op/gather_nd.hpp"
 #include "openvino/op/ops.hpp"
-#include "ov_ops/fully_connected.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/common_optimizations/disable_shapeof_constant_folding.hpp"
 #include "transformations/utils/utils.hpp"
@@ -4181,17 +4180,76 @@ TEST(constant_folding, loop_with_node_which_has_no_evaluate) {
     EXPECT_EQ(count_ops_of_type<op::v5::Loop>(model), 1);
 }
 
-TEST_F(TransformationTestsF, ConstantFoldingNodeWithDynamicTypeConstantInput) {
-    // FullyConnected without bias gets an empty Constant of dynamic type as its bias input.
-    // With constant activations and weights, all its inputs are constants. The dynamic type one
-    // cannot be wrapped in a tensor, and folding must not throw because of it.
+namespace {
+// Test-only op with a data input and an input that is an empty Constant of dynamic type, as an absent
+// optional input. Its evaluate either cannot handle the empty input and returns false, or it can and
+// copies the data input to the output.
+class OpWithDynamicTypeInput : public ov::op::Op {
+public:
+    OPENVINO_OP("OpWithDynamicTypeInput", "test");
+
+    OpWithDynamicTypeInput() = default;
+
+    OpWithDynamicTypeInput(const Output<Node>& data, const Output<Node>& optional, bool can_evaluate)
+        : Op({data, optional}),
+          m_can_evaluate(can_evaluate) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        set_output_type(0, get_input_element_type(0), get_input_partial_shape(0));
+    }
+
+    std::shared_ptr<Node> clone_with_new_inputs(const OutputVector& new_args) const override {
+        check_new_args_count(this, new_args);
+        return std::make_shared<OpWithDynamicTypeInput>(new_args.at(0), new_args.at(1), m_can_evaluate);
+    }
+
+    bool has_evaluate() const override {
+        return true;
+    }
+
+    bool evaluate(TensorVector& outputs, const TensorVector& inputs) const override {
+        // The dynamic type input must arrive as an empty tensor.
+        if (!m_can_evaluate || inputs[1]) {
+            return false;
+        }
+        inputs[0].copy_to(outputs[0]);
+        return true;
+    }
+
+private:
+    bool m_can_evaluate = false;
+};
+
+std::shared_ptr<op::v0::Constant> make_dynamic_type_constant() {
+    return std::make_shared<op::v0::Constant>(element::dynamic, Shape{0});
+}
+}  // namespace
+
+TEST_F(TransformationTestsF, ConstantFoldingNodeWithDynamicTypeConstantInputNotEvaluated) {
+    // The op cannot handle the empty input and returns false, so folding must not throw and the
+    // model must stay unchanged.
     {
-        auto activations = op::v0::Constant::create(element::i8, Shape{3, 4}, {1});
-        auto weights = op::v0::Constant::create(element::i8, Shape{5, 4}, {1});
-        auto fc = std::make_shared<op::internal::FullyConnected>(activations, weights, element::i8);
-        ASSERT_TRUE(fc->get_input_element_type(2).is_dynamic());
-        model = std::make_shared<Model>(fc->outputs(), ParameterVector{});
+        auto data = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        auto node = std::make_shared<OpWithDynamicTypeInput>(data, make_dynamic_type_constant(), false);
+        model = std::make_shared<Model>(node->outputs(), ParameterVector{});
         manager.register_pass<pass::ConstantFolding>();
     }
+}
+
+TEST_F(TransformationTestsF, ConstantFoldingNodeWithDynamicTypeConstantInputEvaluated) {
+    // The op can handle the empty input, so it is folded to a constant with its result.
+    {
+        auto data = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        auto node = std::make_shared<OpWithDynamicTypeInput>(data, make_dynamic_type_constant(), true);
+        model = std::make_shared<Model>(node->outputs(), ParameterVector{});
+        manager.register_pass<pass::ConstantFolding>();
+    }
+    {
+        auto folded = op::v0::Constant::create(element::i32, Shape{2, 2}, {1, 2, 3, 4});
+        model_ref = std::make_shared<Model>(folded->outputs(), ParameterVector{});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
 }  // namespace ov::test
