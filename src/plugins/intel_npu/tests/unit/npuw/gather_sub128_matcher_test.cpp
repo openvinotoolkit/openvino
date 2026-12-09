@@ -62,29 +62,27 @@ std::shared_ptr<ov::Model> make_vocab_sharing_model(bool shared,
     auto hidden = std::make_shared<ov::opset10::Parameter>(ov::element::f32, ov::Shape{1, 1, 2});
     auto axis = ov::opset10::Constant::create(ov::element::i32, ov::Shape{}, {0});
 
-    auto embedding_weights = symmetric
-                                 ? ov::opset10::Constant::create(ov::element::i4, ov::Shape{4, 2},
-                                                                 std::vector<int8_t>(8, 1))
-                                 : ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 2},
-                                                                 std::vector<uint8_t>(8, 200));
-    auto embedding_zero_point = ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 1},
-                                                              std::vector<uint8_t>(4, 128));
-    auto embedding_scale = ov::opset10::Constant::create(ov::element::f16, scale_shape,
+    auto embedding_weights =
+        symmetric ? ov::opset10::Constant::create(ov::element::i4, ov::Shape{4, 2}, std::vector<int8_t>(8, 1))
+                  : ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 2}, std::vector<uint8_t>(8, 200));
+    auto embedding_zero_point =
+        ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 1}, std::vector<uint8_t>(4, 128));
+    auto embedding_scale = ov::opset10::Constant::create(ov::element::f16,
+                                                         scale_shape,
                                                          std::vector<float>(ov::shape_size(scale_shape), 1.0f));
 
-    auto lm_head_weights = shared
-                               ? embedding_weights
-                               : (symmetric ? ov::opset10::Constant::create(ov::element::i4, ov::Shape{4, 2},
-                                                                             std::vector<int8_t>(8, 1))
-                                            : ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 2},
-                                                                            std::vector<uint8_t>(8, 200)));
-    auto lm_head_zero_point = shared
-                                  ? embedding_zero_point
-                                  : ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 1},
-                                                                  std::vector<uint8_t>(4, 128));
-    auto lm_head_scale = shared ? embedding_scale : ov::opset10::Constant::create(ov::element::f16,
-                                                                                    scale_shape,
-                                                                                    std::vector<float>(ov::shape_size(scale_shape), 1.0f));
+    auto lm_head_weights =
+        shared ? embedding_weights
+               : (symmetric
+                      ? ov::opset10::Constant::create(ov::element::i4, ov::Shape{4, 2}, std::vector<int8_t>(8, 1))
+                      : ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 2}, std::vector<uint8_t>(8, 200)));
+    auto lm_head_zero_point =
+        shared ? embedding_zero_point
+               : ov::opset10::Constant::create(ov::element::u8, ov::Shape{4, 1}, std::vector<uint8_t>(4, 128));
+    auto lm_head_scale = shared ? embedding_scale
+                                : ov::opset10::Constant::create(ov::element::f16,
+                                                                scale_shape,
+                                                                std::vector<float>(ov::shape_size(scale_shape), 1.0f));
 
     auto embedding_convert = std::make_shared<ov::opset10::Convert>(embedding_weights, ov::element::f16);
     ov::Output<ov::Node> embedding_dequantized = embedding_convert;
@@ -96,21 +94,22 @@ std::shared_ptr<ov::Model> make_vocab_sharing_model(bool shared,
     }
     auto embedding_scaled = std::make_shared<ov::opset10::Multiply>(embedding_dequantized, embedding_scale);
     auto embedding_gather = std::make_shared<ov::opset10::Gather>(
-        std::make_shared<ov::opset10::Convert>(embedding_scaled, ov::element::f32), ids, axis);
+        std::make_shared<ov::opset10::Convert>(embedding_scaled, ov::element::f32),
+        ids,
+        axis);
 
     auto lm_head_convert = std::make_shared<ov::opset10::Convert>(lm_head_weights, ov::element::f16);
     ov::Output<ov::Node> lm_head_dequantized = lm_head_convert;
     if (!symmetric) {
-        auto lm_head_zero_point_convert =
-            std::make_shared<ov::opset10::Convert>(lm_head_zero_point, ov::element::f16);
+        auto lm_head_zero_point_convert = std::make_shared<ov::opset10::Convert>(lm_head_zero_point, ov::element::f16);
         lm_head_dequantized = std::make_shared<ov::opset10::Subtract>(lm_head_convert, lm_head_zero_point_convert);
     }
     auto lm_head_scaled = std::make_shared<ov::opset10::Multiply>(lm_head_dequantized, lm_head_scale);
-    auto lm_head_matmul = std::make_shared<ov::opset10::MatMul>(
-        hidden,
-        std::make_shared<ov::opset10::Convert>(lm_head_scaled, ov::element::f32),
-        false,
-        true);
+    auto lm_head_matmul =
+        std::make_shared<ov::opset10::MatMul>(hidden,
+                                              std::make_shared<ov::opset10::Convert>(lm_head_scaled, ov::element::f32),
+                                              false,
+                                              true);
 
     auto embedding_result = std::make_shared<ov::opset10::Result>(embedding_gather);
     auto lm_head_result = std::make_shared<ov::opset10::Result>(lm_head_matmul);
@@ -122,21 +121,20 @@ std::shared_ptr<ov::Model> make_full_precision_vocab_sharing_model(bool shared) 
     auto ids = std::make_shared<ov::opset10::Parameter>(ov::element::i32, ov::Shape{1, 1});
     auto hidden = std::make_shared<ov::opset10::Parameter>(ov::element::f32, ov::Shape{1, 1, 2});
     auto axis = ov::opset10::Constant::create(ov::element::i32, ov::Shape{}, {0});
-    auto embedding_weights = ov::opset10::Constant::create(ov::element::f16,
-                                                            ov::Shape{4, 2},
-                                                            std::vector<float>(8, 1.0f));
-    auto lm_head_weights = shared
-                               ? embedding_weights
-                               : ov::opset10::Constant::create(ov::element::f16,
-                                                               ov::Shape{4, 2},
-                                                               std::vector<float>(8, 1.0f));
+    auto embedding_weights =
+        ov::opset10::Constant::create(ov::element::f16, ov::Shape{4, 2}, std::vector<float>(8, 1.0f));
+    auto lm_head_weights =
+        shared ? embedding_weights
+               : ov::opset10::Constant::create(ov::element::f16, ov::Shape{4, 2}, std::vector<float>(8, 1.0f));
     auto embedding = std::make_shared<ov::opset10::Gather>(
-        std::make_shared<ov::opset10::Convert>(embedding_weights, ov::element::f32), ids, axis);
-    auto lm_head = std::make_shared<ov::opset10::MatMul>(
-        hidden,
-        std::make_shared<ov::opset10::Convert>(lm_head_weights, ov::element::f32),
-        false,
-        true);
+        std::make_shared<ov::opset10::Convert>(embedding_weights, ov::element::f32),
+        ids,
+        axis);
+    auto lm_head =
+        std::make_shared<ov::opset10::MatMul>(hidden,
+                                              std::make_shared<ov::opset10::Convert>(lm_head_weights, ov::element::f32),
+                                              false,
+                                              true);
     return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::opset10::Result>(embedding),
                                                         std::make_shared<ov::opset10::Result>(lm_head)},
                                        ov::ParameterVector{ids, hidden});
@@ -554,14 +552,18 @@ TEST_P(DetectVocabSharingScaleTest, ComparesStorageWithoutRestrictingScaleShape)
     EXPECT_EQ(model->get_ordered_ops(), original_nodes);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ScaleLayouts,
-    DetectVocabSharingScaleTest,
-    ::testing::Combine(::testing::Bool(),
-                       ::testing::Bool(),
-                       ::testing::Values(ov::Shape{}, ov::Shape{1}, ov::Shape{2}, ov::Shape{1, 1},
-                                         ov::Shape{1, 2}, ov::Shape{4, 1}, ov::Shape{4, 2})),
-    DetectVocabSharingScaleTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(ScaleLayouts,
+                         DetectVocabSharingScaleTest,
+                         ::testing::Combine(::testing::Bool(),
+                                            ::testing::Bool(),
+                                            ::testing::Values(ov::Shape{},
+                                                              ov::Shape{1},
+                                                              ov::Shape{2},
+                                                              ov::Shape{1, 1},
+                                                              ov::Shape{1, 2},
+                                                              ov::Shape{4, 1},
+                                                              ov::Shape{4, 2})),
+                         DetectVocabSharingScaleTest::getTestCaseName);
 
 TEST(DetectVocabSharingTest, RejectsMissingVocabularyBranchAndResetsState) {
     bool shared = false;
@@ -623,12 +625,12 @@ TEST_P(DetectVocabSharingTerminalTest, DetectsSharedVocabularyThroughLmHeadTermi
 }
 
 INSTANTIATE_TEST_SUITE_P(LmHeadTerminal,
-                       DetectVocabSharingTerminalTest,
-                       ::testing::Values(VocabMatMulTerminal::Add,
-                                         VocabMatMulTerminal::Transpose,
-                                         VocabMatMulTerminal::Convert,
-                                         VocabMatMulTerminal::Divide,
-                                         VocabMatMulTerminal::Gated));
+                         DetectVocabSharingTerminalTest,
+                         ::testing::Values(VocabMatMulTerminal::Add,
+                                           VocabMatMulTerminal::Transpose,
+                                           VocabMatMulTerminal::Convert,
+                                           VocabMatMulTerminal::Divide,
+                                           VocabMatMulTerminal::Gated));
 
 // InsertVocabSub128 marks every LM head that it matches. Thus detection must stop for a model with
 // more than one LM head, else an extra head with its own u8 vocabulary is marked too.
@@ -724,10 +726,7 @@ TEST(HostGatherQuantAsymmTest, MarksPairedSub128Sources) {
 }
 
 TEST(HostGatherQuantAsymmTest, KeepsRawSourcesWithoutMarkedPattern) {
-    const auto model = make_parameter_gather_model(std::nullopt,
-                                                   std::nullopt,
-                                                   ov::element::u8,
-                                                   ov::element::u8);
+    const auto model = make_parameter_gather_model(std::nullopt, std::nullopt, ov::element::u8, ov::element::u8);
     ov::npuw::patterns::opt::Context context(model, 0);
 
     EXPECT_TRUE(run_host_gather(model, context));
