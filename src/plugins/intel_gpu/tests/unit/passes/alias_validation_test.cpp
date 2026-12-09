@@ -3,8 +3,6 @@
 //
 
 // Phase 0.5b: provider edge table (E*), exec_axis (X*), compile-time R/V rules and war_safe (W*, R*, V1).
-// Design: /home/ceciliapeng/repos/reports/memman/layer1/13_p05b_design.zh-CN.md (r1 + Appendix B r2).
-//
 // Hand graphs are built with no_optimizations; flags (can_be_optimized / runtime_skippable / output / impl type) are set by the test, so
 // the engine and the rules are exercised as pure functions of the node flags. Tests that need a oneDNN in-place writer are GTEST_SKIPped
 // without supports_immad (a SKIP counts as "not covered").

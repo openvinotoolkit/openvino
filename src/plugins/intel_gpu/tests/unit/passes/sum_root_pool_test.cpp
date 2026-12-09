@@ -3,11 +3,9 @@
 //
 
 // P1-C-0 (behaviour neutral): the census of oneDNN in-place sum classes and its white-box mask (L1S rules).
-// Design: /home/ceciliapeng/repos/reports/memman/layer1/18_p1c_design.zh-CN.md (r2) sections 3.2, 3.5, 3.8 and 7 (C0-1 ... C0-9).
-//
 // "Hand" graphs (no optimization passes, hypothetical in-place edges, injected marks) cover the pure mask function without a oneDNN device.
 // "Real" graphs (FC onednn + fused sum) are GTEST_SKIPped when the device has no oneDNN support or when the sum did not form (a SKIP counts as
-// "not covered"). With enable_sum_root_pool the pass only reports: flags, restrictions and pool fields must be bit-identical to the switch off.
+// "not covered"). With memory_optimization_mode=unified_pool the census only reports: flags, restrictions and pool fields must be bit-identical to the switch off.
 //
 // P1-C-1 (design 18 r3): C0-7b is now the "switch on promotes" state comparison (the census-only neutrality it checked ended with P1-C-0); the
 // C1-* / C-* tests further below cover the deferral, the backfill, L3 step (5) and the real graphs.
@@ -439,7 +437,7 @@ TEST(sum_root_pool_census, C0_4_oooq_bit_identical_with_the_switch_on) {
     EXPECT_FALSE(class_level::sum_root_pool_active(*on, &why));
     EXPECT_EQ(why, "oooq");
     expect_same_state(*on, *off, "oooq switch on vs off");
-    // the NB-9 log line ("enable_sum_root_pool ignored: oooq") is emitted by the pass under GPU_DEBUG; its text is not captured here.
+    // the NB-9 log line ("sum root pool inactive: oooq") is emitted by the pass under GPU_DEBUG; its text is not captured here.
 }
 
 TEST(sum_root_pool_census, C0_5_program_level_predicate) {

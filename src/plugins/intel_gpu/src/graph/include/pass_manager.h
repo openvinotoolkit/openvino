@@ -462,7 +462,7 @@ public:
 // upgrades. Runs at the very end of post_optimize_graph, outside the dry_run gate, for every program (internal and body included).
 //
 // Phase 1a (resolve_inplace_conflicts, design 17): after the F5 structural downgrade the same pass plans (alias_validation.h, pure over
-// war_safe + exec_axis) and applies the WAR downgrade of the surviving oneDNN sum writers. Switch: enable_inplace_conflict_resolution.
+// war_safe + exec_axis) and applies the WAR downgrade of the surviving oneDNN sum writers. Runs only for memory_optimization_mode=unified_pool.
 struct inplace_conflict_plan;
 struct inplace_conflict_report;
 class refreeze_onednn_inplace_post_ops : public base_pass {

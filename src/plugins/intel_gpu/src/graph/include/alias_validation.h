@@ -86,7 +86,7 @@ const alias_edge* inplace_edge_of(const alias_analysis& aa, const war_query& q);
 const char* to_string(war_verdict v);
 
 // ------------------------------------------------------------------------------------------------------------------------------
-// Phase 1a (resolve_inplace_conflicts): the planner. Design: /home/ceciliapeng/repos/reports/memman/layer1/17_p1a_design.zh-CN.md §5.
+// Phase 1a (resolve_inplace_conflicts): the planner.
 // The planner is a pure function over war_safe (the single WAR implementation) and exec_axis (the only time axis): it only maps a verdict to
 // an action. It reads no kernel_impl_params and triggers no lazy oneDNN initialisation. The executor (refreeze_onednn_inplace_post_ops) applies it.
 // ------------------------------------------------------------------------------------------------------------------------------

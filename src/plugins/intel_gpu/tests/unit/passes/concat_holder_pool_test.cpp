@@ -1082,8 +1082,8 @@ TEST(concat_holder_pool_hand, m1_reshape_predecessor_is_not_zero_alloc) {
 }
 
 // TB22. A dynamic reader of a static holder: the class is not promoted (decision moved to P1-B-D), outputs are identical.
-// P1-B-D note (dynamic_concat_holder_pool_test.cpp, TD15): this stays true after P1-B-D, with or without enable_dynamic_concat_holder_pool: the
-// sub-switch only admits classes whose ROOT is dynamic; a class with a static root keeps the static L1-5 rule (any dynamic reader sets rj_dynamic).
+// P1-B-D note (dynamic_concat_holder_pool_test.cpp, TD15): this stays true after P1-B-D, in unified_pool: the
+// dynamic admission only covers classes whose ROOT is dynamic; a class with a static root keeps the static L1-5 rule (any dynamic reader sets rj_dynamic).
 TEST(concat_holder_pool, tb22_dynamic_reader_keeps_the_legacy_path) {
     auto& eng = get_test_engine();
     auto mk = []() {
@@ -1743,7 +1743,7 @@ TEST(concat_holder_pool_onednn, tb11_promoted_holder_next_to_an_unrelated_sum) {
     ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog.get_node("W")), -1) << "precondition: W carries the in-place sum\n" << dump_nodes(prog);
     EXPECT_TRUE(prog.get_node("C").is_pool_class_root()) << dump_nodes(prog);
     EXPECT_EQ(class_level::check_b4_prime(prog), "");
-    // Switch aware (P1-C, OV_GPU_ENABLE_SUM_ROOT_POOL=1): the chain root X of the unrelated sum may be a promoted sum class root (POOL_AS_ROOT,
+    // Switch aware (P1-C, memory_optimization_mode=unified_pool): the chain root X of the unrelated sum may be a promoted sum class root (POOL_AS_ROOT,
     // zero-alloc members never). With the sum switch off nothing here may carry a class route (the original B4' expectation).
     const bool sum_pool = class_level::sum_root_pool_active(prog);
     for (auto id : {"W", "X"}) {

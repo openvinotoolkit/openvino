@@ -3,9 +3,7 @@
 //
 
 // P1-B-D: dynamic in-place Concat holder as pool class root (first slice).
-// Design: /home/ceciliapeng/repos/reports/memman/layer1/12_p1bd_design.zh-CN.md (test ids TD* follow its section 6).
-//
-// Switches: enable_concat_holder_pool (P1-B-S, main) and enable_dynamic_concat_holder_pool (P1-B-D, sub). Both default off.
+// Switch: memory_optimization_mode=unified_pool (the static and the dynamic holder classes are admitted together; default legacy).
 // Tests that need oneDNN GTEST_SKIP when it is not available (SKIP == uncovered).
 #include <algorithm>
 #include <functional>

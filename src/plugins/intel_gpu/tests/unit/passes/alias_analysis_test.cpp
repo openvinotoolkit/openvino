@@ -3,8 +3,6 @@
 //
 
 // Phase 0.5a: alias_analysis engine core and the defect B transition marking in basic_memory_dependencies.
-// Design: /home/ceciliapeng/repos/reports/memman/layer1/11_p1_design_r2.zh-CN.md section 2 (r3) and 08 B.8 (A1-A16).
-//
 // Two kinds of graphs are used:
 //   * "hand" graphs: built with no_optimizations, the can_be_optimized / runtime_skippable / output / preferred impl flags are set by the
 //     test itself. They exercise the engine as a pure function of node flags, without depending on any optimization pass;
@@ -1510,7 +1508,7 @@ TEST(alias_analysis, A6a_sum_writer_joins_addend_class) {
     EXPECT_EQ(c->root_node, &prog->get_node("X")) << dump_aa(aa);
     EXPECT_KIND(c, prog, "X", alias_kind::NONE, offset_tag::ZERO, alias_role::allocator);
     EXPECT_KIND(c, prog, "W", alias_kind::MUST_INPLACE, offset_tag::ZERO, alias_role::zero_alloc_member);
-    // legacy marking of the chain root; with the P1-C sum root pool active (OV_GPU_ENABLE_SUM_ROOT_POOL) and the class promoted, the root
+    // legacy marking of the chain root; with the P1-C sum root pool active (unified_pool) and the class promoted, the root
     // is the pool class root and shareable (route POOL_AS_ROOT). The writer W stays off the pool either way.
     if (class_level::sum_root_pool_active(*prog) && prog->get_node("X").is_pool_class_root()) {
         EXPECT_TRUE(prog->get_node("X").can_share_buffer()) << "promoted chain root";

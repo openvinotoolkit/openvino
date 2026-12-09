@@ -3,7 +3,7 @@
 //
 
 // Phase 1a slice 1a-0 (tests only): war_safe verdicts on the target shapes of resolve_inplace_conflicts, on OCL hand graphs with
-// hypothetical in-place writers. Design: /home/ceciliapeng/repos/reports/memman/layer1/17_p1a_design.zh-CN.md §4 and Appendix A (C1, C2, N2).
+// hypothetical in-place writers.
 //
 // Every case first asserts that the construction really formed (no rejected hypothetical edge, view nodes are can_be_optimized and have a view
 // edge, the readers sit on the expected side of the writer on exec_axis); otherwise it is GTEST_SKIPped with the reason. Reader/writer order is

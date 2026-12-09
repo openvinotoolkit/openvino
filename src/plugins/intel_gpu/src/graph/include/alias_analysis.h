@@ -7,8 +7,6 @@
 // Phase 0.5a: the single engine that partitions output tensors into alias classes (views, in-place concat slots, oneDNN in-place
 // writers) and reports, per class, the root allocator, the member kinds and why the class cannot be handled by a class-level
 // allocation policy (fallback reasons) or must live outside the activation pool (domain reasons).
-// Design: /home/ceciliapeng/repos/reports/memman/layer1/11_p1_design_r2.zh-CN.md section 2 (r3).
-//
 // This engine is a pure function of the graph. It never mutates nodes and has no influence on allocation or restrictions;
 // every consumer (class-level restriction generation, shadow validation, intervals, war_safe, arenas) must go through it and
 // must not re-implement owner / view / slot / writer detection.
