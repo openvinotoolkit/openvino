@@ -75,15 +75,19 @@ inline bool fc_has_scalar_zero_point(const fully_connected& prim, const layout& 
     return prim.decompression_zero_point_scalar.has_value() && zero_point.is_static() && zero_point.get_linear_size() == 1;
 }
 
-// Whether an FC with f32 activations and compressed weights computes the same on the optimized OCL FC kernels (all but
+// Whether an FC with f32 activations and compressed 8-bit weights computes the same on the optimized OCL FC kernels (all but
 // fully_connected_gpu_bfyx_ref, mainly bf_tiled) as on oneDNN and on the reference OCL kernel, so that it may run on them. Only
-// FCs that all three read alike qualify: 2D weights without padding in the transposed layout (OCL flattens 3D weights but not
-// their scales, and its weights reorder cannot read padded ones), an f16 or f32 bias and scales and a scalar or 8-bit zero point
-// (OCL reads them as plain numbers, without bf16 decoding or sub-byte unpacking), a bias of one unpadded vector (oneDNN also takes
-// one per row, OCL adds the same vector to every row), a scale and zero point without padding (the optimized kernels and oneDNN
-// read them from their first element, only the reference kernel honors the padding) that OCL and oneDNN read the same way, no more
-// than three input dims (OCL flattens more dims to [rows, K] but keeps their padding, and takes the feature size from the fourth
-// dim with the legacy shape inference), and an f32 or f16 output (an integer output may be rounded and saturated differently).
+// FCs that all three read alike qualify: 2D weights without padding in the transposed layout and in bfyx or a weights format
+// (OCL flattens 3D weights but not their scales, its weights reorder cannot read padded ones, see below), an f16 or f32 bias and
+// scales and a scalar or 8-bit zero point (OCL reads them as plain numbers, without bf16 decoding or sub-byte unpacking), a bias of
+// one unpadded vector (oneDNN also takes one per row, OCL adds the same vector to every row), a scale and zero point without
+// padding (the optimized kernels and oneDNN read them from their first element, only the reference kernel honors the padding) that
+// OCL and oneDNN read the same way, no more than three input dims (OCL flattens more dims to [rows, K] but keeps their padding, and
+// takes the feature size from the fourth dim with the legacy shape inference), and an f32 output (a narrower or an integer output
+// is converted, rounded and saturated by the kernels each in its own way).
+// 4-bit weights are left to oneDNN on purpose: with f32 activations the OCL kernels compute wrong values for scale groups that
+// cut the 64-value blocks they work in (e.g. 96 values, with one row), the weights reorder reads past the end of the weights when
+// the number of output channels is not a multiple of 32 (a GPU page fault at worst) and finds no kernel for some dynamic shapes.
 // The weights, bias, scale and zero point must be constants: the padding of an input that is not a constant is dropped when the
 // impl type is chosen (see test_no_input_pad), so the checks of the padding above can't see it. input_layout(i) returns the
 // layout of input i and is_constant(i) tells whether it is a constant: the activations, the weights, then the optional bias,
@@ -96,17 +100,22 @@ bool fc_f32_compressed_fits_ocl(const fully_connected& prim, data_types output_t
     // chosen: the padding of the inputs is dropped then, and a padded input is made fit for oneDNN only afterwards (see
     // eliminate_pad_for_onednn_impl in add_required_reorders.cpp). So every such input stays on oneDNN.
     if (prim.input_size > 3 || !prim.compressed_weights || !prim.weights_transposed || prim.weights_rank > 2 || input_layout(0).data_type != data_types::f32 ||
-        !one_of(output_type, {data_types::f32, data_types::f16}) ||
-        !one_of(weights.data_type, {data_types::u4, data_types::i4, data_types::u8, data_types::i8})) {
+        output_type != data_types::f32 || !one_of(weights.data_type, {data_types::u8, data_types::i8})) {
         return false;
     }
     const auto unpadded = [](const layout& param) {
         return param.is_static() && !param.data_padding && !param.data_padding.is_dynamic();
     };
-    // The weights reorder of the OCL FC cannot read padded weights: no impl is found for it when the network is built.
+    // The OCL FC takes weights in bfyx without padding: its weights reorder can't read padded weights, and finds no impl for
+    // weights in a blocked format such as b_fs_yx_fsv16 (the network can't be built, or fails to run with a dynamic shape), so
+    // such FCs stay on oneDNN. Once an FC got its OCL impl its weights are reordered to a weights format of that impl
+    // (post_optimize_weights), and the answer must not change then: with a dynamic shape it is asked again for each runtime
+    // shape, and a no for the reordered weights would give the FC a oneDNN impl that reads them as plain ones. So a weights
+    // format passes, except custom, the format of the weights reordered for oneDNN.
     const auto& weights_shape = weights.get_partial_shape();
-    if (!is_constant(1) || !unpadded(weights) || weights_shape.rank().is_dynamic() || weights_shape.size() < 2 || weights_shape[0].is_dynamic() ||
-        weights_shape[1].is_dynamic()) {
+    const bool weights_format_fits = weights.format == format::bfyx || (format::is_weights_format(weights.format) && weights.format != format::custom);
+    if (!is_constant(1) || !unpadded(weights) || !weights_format_fits || weights_shape.rank().is_dynamic() || weights_shape.size() < 2 ||
+        weights_shape[0].is_dynamic() || weights_shape[1].is_dynamic()) {
         return false;
     }
     const auto channels = weights_shape[0].get_length();

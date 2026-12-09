@@ -33,10 +33,10 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     // 1.02 vs 1.35 ms at M=32). Rows up to this count go to OCL.
     static constexpr size_t max_ocl_rows_f32_int8 = 16;
 
-    // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
-    // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
-    // 8-bit weights. Only an FC that OCL computes as oneDNN does qualifies (fc_f32_compressed_fits_ocl). input_layout(i) returns
-    // the layout of input i and is_constant(i) tells whether it is a constant.
+    // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: for up to
+    // max_ocl_rows_f32_int8 rows with 8-bit weights, and only if OCL computes it the way oneDNN does
+    // (fc_f32_compressed_fits_ocl, which leaves out 4-bit weights). input_layout(i) returns the layout of input i and
+    // is_constant(i) tells whether it is a constant.
     template <typename InputLayout, typename IsConstant>
     static bool prefer_ocl_for_f32_compressed(const fully_connected& prim,
                                               const layout& out_layout,
@@ -44,9 +44,6 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                                               const IsConstant& is_constant) {
         if (!fc_f32_compressed_fits_ocl(prim, out_layout.data_type, input_layout, is_constant)) {
             return false;
-        }
-        if (one_of(input_layout(1).data_type, {data_types::u4, data_types::i4})) {
-            return true;
         }
         const auto& shape = input_layout(0).get_partial_shape();
         const size_t rank = std::min(shape.size(), prim.input_size);
