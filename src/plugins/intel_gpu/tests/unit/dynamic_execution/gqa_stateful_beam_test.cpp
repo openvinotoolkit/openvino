@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -24,42 +24,28 @@ namespace {
 // is j in every channel, so a row's output is the mean of its visible key positions.
 constexpr int64_t H = 4, KVH = 2, D = 64;
 
+// Inputs: query, key, value, seqlens_k, total_sequence_length, beam_idx (unused without the beam Gather).
 std::shared_ptr<ov::Model> make_stateful_gqa(float scale, int64_t local_window_size, bool beam) {
     const auto f16 = ov::element::f16;
-    auto make_param = [](ov::element::Type t, const ov::PartialShape& s, const std::string& name) {
-        auto p = std::make_shared<ov::op::v0::Parameter>(t, s);
-        p->set_friendly_name(name);
-        p->output(0).set_names({name});
-        return p;
-    };
-    auto query = make_param(f16, {1, H, -1, D}, "query");
-    auto key = make_param(f16, {1, KVH, -1, D}, "key");
-    auto value = make_param(f16, {1, KVH, -1, D}, "value");
-    auto seqlens_k = make_param(ov::element::i32, {1}, "seqlens_k");
-    auto total = make_param(ov::element::i32, {}, "total");
-    auto beam_idx = make_param(ov::element::i32, {1}, "beam_idx");
-
-    auto make_past = [&](const std::string& name, std::shared_ptr<ov::op::util::Variable>& var) -> ov::Output<ov::Node> {
-        var = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ov::PartialShape{1, KVH, -1, D}, f16, name});
-        auto init = ov::op::v0::Constant::create(f16, ov::Shape{1, KVH, 0, D}, std::vector<float>{});
-        auto read = std::make_shared<ov::op::v6::ReadValue>(init, var);
-        if (!beam) {
-            return read;
-        }
-        return std::make_shared<ov::op::v8::Gather>(read, beam_idx, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
-    };
-    std::shared_ptr<ov::op::util::Variable> var_k;
-    std::shared_ptr<ov::op::util::Variable> var_v;
-    ov::OutputVector inputs(14);
-    inputs[0] = query;
-    inputs[1] = key;
-    inputs[2] = value;
-    inputs[3] = make_past("past_key", var_k);
-    inputs[4] = make_past("past_value", var_v);
-    inputs[5] = seqlens_k;
-    inputs[6] = total;
-    for (size_t i = 7; i < inputs.size(); ++i) {
-        inputs[i] = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{0}, {});
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, H, -1, D}),
+                               std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, KVH, -1, D}),
+                               std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{1, KVH, -1, D}),
+                               std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1}),
+                               std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{}),
+                               std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1})};
+    ov::SinkVector assigns;
+    std::vector<std::shared_ptr<ov::op::util::Variable>> vars;
+    ov::OutputVector inputs{params[0], params[1], params[2]};
+    for (const char* name : {"past_key", "past_value"}) {
+        vars.push_back(std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{ov::PartialShape{1, KVH, -1, D}, f16, name}));
+        auto read = std::make_shared<ov::op::v6::ReadValue>(ov::op::v0::Constant::create(f16, ov::Shape{1, KVH, 0, D}, std::vector<float>{}), vars.back());
+        inputs.push_back(beam ? std::make_shared<ov::op::v8::Gather>(read, params[5], ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0}))
+                              : read->output(0));
+    }
+    inputs.push_back(params[3]);
+    inputs.push_back(params[4]);
+    while (inputs.size() < 14) {
+        inputs.push_back(ov::op::v0::Constant::create(ov::element::f32, ov::Shape{0}, {}));
     }
     auto gqa = std::make_shared<ov::op::internal::GroupQueryAttention>(inputs,
                                                                        H,
@@ -71,13 +57,9 @@ std::shared_ptr<ov::Model> make_stateful_gqa(float scale, int64_t local_window_s
                                                                        ov::op::internal::GroupQueryAttentionQuantType::NONE,
                                                                        ov::op::internal::GroupQueryAttentionQuantType::NONE,
                                                                        local_window_size);
-    auto assign_k = std::make_shared<ov::op::v6::Assign>(gqa->output(1), var_k);
-    auto assign_v = std::make_shared<ov::op::v6::Assign>(gqa->output(2), var_v);
-    ov::ParameterVector params{query, key, value, seqlens_k, total};
-    if (beam) {
-        params.push_back(beam_idx);
-    }
-    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(gqa->output(0))}, ov::SinkVector{assign_k, assign_v}, params);
+    assigns.push_back(std::make_shared<ov::op::v6::Assign>(gqa->output(1), vars[0]));
+    assigns.push_back(std::make_shared<ov::op::v6::Assign>(gqa->output(2), vars[1]));
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(gqa->output(0))}, assigns, params);
 }
 
 // [1, heads, cur, D]: zeros, or the key position (past + row) in every channel.
@@ -90,30 +72,23 @@ ov::Tensor positions(int64_t heads, int past, int cur, bool zero) {
     return t;
 }
 
-std::vector<float> run_step(ov::InferRequest& request, bool beam, int past, int cur) {
-    request.set_tensor("query", positions(H, past, cur, true));
-    request.set_tensor("key", positions(KVH, past, cur, true));
-    request.set_tensor("value", positions(KVH, past, cur, false));
-    ov::Tensor seqlens_k(ov::element::i32, {1});
-    seqlens_k.data<int32_t>()[0] = past + cur - 1;
-    ov::Tensor total(ov::element::i32, {});
-    total.data<int32_t>()[0] = past + cur;
-    request.set_tensor("seqlens_k", seqlens_k);
-    request.set_tensor("total", total);
-    if (beam) {
-        ov::Tensor beam_idx(ov::element::i32, {1});
-        beam_idx.data<int32_t>()[0] = 0;
-        request.set_tensor("beam_idx", beam_idx);
-    }
+ov::Tensor i32(const ov::Shape& shape, int32_t v) {
+    ov::Tensor t(ov::element::i32, shape);
+    t.data<int32_t>()[0] = v;
+    return t;
+}
+
+std::vector<float> run_step(ov::InferRequest& request, int past, int cur) {
+    request.set_input_tensor(0, positions(H, past, cur, true));
+    request.set_input_tensor(1, positions(KVH, past, cur, true));
+    request.set_input_tensor(2, positions(KVH, past, cur, false));
+    request.set_input_tensor(3, i32({1}, past + cur - 1));
+    request.set_input_tensor(4, i32({}, past + cur));
+    request.set_input_tensor(5, i32({1}, 0));
     request.infer();
-    const auto out = request.get_output_tensor(0);
-    ov::Tensor host(ov::element::f16, out.get_shape());
-    out.copy_to(host);
-    std::vector<float> values(host.get_size());
-    for (size_t i = 0; i < values.size(); ++i) {
-        values[i] = static_cast<float>(host.data<ov::float16>()[i]);
-    }
-    return values;
+    ov::Tensor host(ov::element::f16, request.get_output_tensor(0).get_shape());
+    request.get_output_tensor(0).copy_to(host);
+    return {host.data<ov::float16>(), host.data<ov::float16>() + host.get_size()};
 }
 
 struct gqa_beam_params {
@@ -130,18 +105,14 @@ TEST_P(gqa_stateful_beam_test, matches_plain_cache) {
     ov::Core core;
     auto beam_request = core.compile_model(make_stateful_gqa(p.scale, p.local_window_size, true), "GPU").create_infer_request();
     auto plain_request = core.compile_model(make_stateful_gqa(p.scale, p.local_window_size, false), "GPU").create_infer_request();
-    const float tol = 1e-2F;
-    const int steps[][2] = {{0, 4}, {4, 2}, {6, 1}};
-    for (const auto& s : steps) {
-        const auto beam_out = run_step(beam_request, true, s[0], s[1]);
-        const auto plain_out = run_step(plain_request, false, s[0], s[1]);
+    for (const auto& [past, cur] : std::vector<std::pair<int, int>>{{0, 4}, {4, 2}, {6, 1}}) {
+        const auto beam_out = run_step(beam_request, past, cur);
+        const auto plain_out = run_step(plain_request, past, cur);
         ASSERT_EQ(beam_out.size(), plain_out.size());
         for (size_t i = 0; i < beam_out.size(); ++i) {
-            ASSERT_NEAR(beam_out[i], plain_out[i], tol) << "past " << s[0] << " cur " << s[1] << " at " << i;
-        }
-        if (s[1] == 1 && p.local_window_size < 0) {
-            for (const float v : beam_out) {
-                ASSERT_NEAR(v, 3.0F, tol) << "decode at position 6 must see keys 0..6";
+            ASSERT_NEAR(beam_out[i], plain_out[i], 1e-2F) << "past " << past << " cur " << cur << " at " << i;
+            if (cur == 1 && p.local_window_size < 0) {
+                ASSERT_NEAR(beam_out[i], 3.0F, 1e-2F) << "decode at position 6 must see keys 0..6";
             }
         }
     }
