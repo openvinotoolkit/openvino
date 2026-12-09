@@ -455,41 +455,6 @@ bool has_shared_kv_cache_vars(const std::shared_ptr<ov::Model>& model) {
 
 }  // namespace
 
-// Model passes carry RTTI with hidden visibility, which GCC rejects for types in an anonymous namespace.
-namespace ov::intel_gpu {
-
-// The GatherMatmulCompressed primitive takes a zero point only when it has one value per scale group
-// (has_zp = shape_size(zp) > 1), so a scalar (per-tensor) zero point left on an unfused node is dropped and the
-// result is wrong. Broadcast it to the scales' shape; u3 zero points are given as u8 for the oneDNN grouped matmul.
-class ExpandGatherMatmulScalarZeroPoint : public ov::pass::ModelPass {
-public:
-    OPENVINO_MODEL_PASS_RTTI("ExpandGatherMatmulScalarZeroPoint");
-    bool run_on_model(const std::shared_ptr<ov::Model>& model) override {
-        bool changed = false;
-        for (const auto& node : model->get_ordered_ops()) {
-            if (!ov::is_type<ov::op::internal::GatherMatmulCompressed>(node) || node->get_input_size() < 6) {
-                continue;
-            }
-            const auto wei_type = node->get_input_element_type(1);
-            const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
-            const auto scales = node->input_value(4);
-            if (!zp || zp->get_element_type() == ov::element::dynamic || ov::shape_size(zp->get_shape()) != 1 ||
-                scales.get_partial_shape().is_dynamic() || ov::shape_size(scales.get_shape()) <= 1 || !wei_type.is_integral()) {
-                continue;
-            }
-            const auto value = zp->cast_vector<int64_t>()[0];
-            const auto zp_type = wei_type == ov::element::u3 ? ov::element::u8 : wei_type;
-            auto full = ov::op::v0::Constant::create(zp_type, scales.get_shape(), {value});
-            full->set_friendly_name(zp->get_friendly_name() + "/broadcast");
-            ov::copy_runtime_info(zp, full);
-            node->input(5).replace_source_output(full);
-            changed = true;
-        }
-        return changed;
-    }
-};
-}  // namespace ov::intel_gpu
-
 static bool should_decompose_sdpa_for_memory_size(size_t max_size,
                                                     std::shared_ptr<const ov::op::v13::ScaledDotProductAttention> sdpa) {
     const auto& q = sdpa->get_input_partial_shape(0);
@@ -1197,8 +1162,15 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             }
             manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
                                                                                  supported_activation_types);
+            // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
+            // Keep other scalar zero points on the decompressed GatherMatmul path.
+            auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
+                const auto zp = op->input_value(5);
+                return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
+            };
             manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
-                                                                                         supported_compressed_weights_types);
+                                                                                         supported_compressed_weights_types,
+                                                                                         supports_gather_compression);
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {
@@ -1211,8 +1183,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
-            // Runs after the MoE fusions, which consume scalar zero points themselves.
-            manager.register_pass<ExpandGatherMatmulScalarZeroPoint>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {

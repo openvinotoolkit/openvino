@@ -623,13 +623,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmulSymmetricI8,
                                             ::testing::Values(true)),
                          MoECompressedFusionTest::getTestCaseName);
 
-// Unfused GatherMatmul with a scalar (per-tensor) zero point: the compressed path must not drop it.
+// Unfused GatherMatmul with a scalar zero point: u3 uses compressed weights, while u4/u8
+// keep the decompression subgraph and exercise the numeric fallback.
 INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmul_scalar_zp,
                          MoECompressedFusionTest,
                          ::testing::Combine(::testing::ValuesIn(moe_params_smoke),
                                             ::testing::Values(MoePatternType::GEMM3),
                                             ::testing::Values(MoERoutingType::SOFTMAX),
-                                            ::testing::Values(ov::element::u8, ov::element::u4),
+                                            ::testing::Values(ov::element::u3, ov::element::u8, ov::element::u4),
                                             ::testing::Values(ov::element::f16),  // decompression_precision
                                             ::testing::Values(ov::element::f16),  // scale_precision
                                             ::testing::Values(ov::test::utils::DecompressionType::full),
@@ -639,9 +640,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmul_scalar_zp,
                                             ::testing::Values(size_t{0}),  // gate_idx unused for GEMM3
                                             ::testing::Values(true),       // force_gather_matmul
                                             ::testing::Values(MoEActivationType::SWISH),
-                                            ::testing::Values(false),   // use_per_expert_scale
-                                            ::testing::Values(false),   // use_layernorm_multiply
-                                            ::testing::Values(true)),   // use_weight_decompression
+                                            ::testing::Values(false),  // use_per_expert_scale
+                                            ::testing::Values(false),  // use_layernorm_multiply
+                                            ::testing::Values(true)),  // use_weight_decompression
                          MoECompressedFusionTest::getTestCaseName);
 
 // 2-GEMM unfused: covers GatherMatmul OCL clamp/bias/swiglu compile path.

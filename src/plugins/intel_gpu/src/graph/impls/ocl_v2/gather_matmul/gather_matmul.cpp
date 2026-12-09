@@ -72,6 +72,8 @@ inline dnnl::memory::data_type convert_data_type(cldnn::data_types dt) {
         return dnnl::memory::data_type::s4;
     case cldnn::data_types::u4:
         return dnnl::memory::data_type::u4;
+    case cldnn::data_types::u3:
+        return dnnl::memory::data_type::u3;
     default:
         throw std::invalid_argument("[GPU] gather_matmul: unsupported cldnn->onednn type conversion");
     }
@@ -303,12 +305,14 @@ private:
         auto w_dt = convert_data_type(weights_layout.data_type);
         // Zero points can be wider than the weights (e.g. u4 weights with u8 zero points).
         auto zp_dt = desc->has_zp ? convert_data_type(impl_params.input_layouts[gather_matmul::BGMInputIdx::WEIGHT_ZP].data_type) : w_dt;
+        const bool scalar_zp = desc->has_zp && ov::shape_size(impl_params.input_layouts[gather_matmul::BGMInputIdx::WEIGHT_ZP].get_shape()) == 1;
 
         const dnnl::memory::dim num_experts = static_cast<dnnl::memory::dim>(wshape[0]);
         const dnnl::memory::dim N = static_cast<dnnl::memory::dim>(wshape[1]);
         const dnnl::memory::dim K = wshape.size() == 4 ? static_cast<dnnl::memory::dim>(wshape[2] * wshape[3]) : static_cast<dnnl::memory::dim>(wshape[2]);
 
-        static const std::vector<cldnn::data_types> quantized_types = {cldnn::data_types::u4,
+        static const std::vector<cldnn::data_types> quantized_types = {cldnn::data_types::u3,
+                                                                       cldnn::data_types::u4,
                                                                        cldnn::data_types::i4,
                                                                        cldnn::data_types::u8,
                                                                        cldnn::data_types::i8};
@@ -346,13 +350,17 @@ private:
             if (has_groups) {
                 // per-expert(0) × per-K-group(1) × per-N-channel(2)
                 attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {weight_group_size, 1}, dnnl::memory::data_type::f16);
-                if (desc->has_zp) {
+                if (desc->has_zp && scalar_zp) {
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {1}, zp_dt);
+                } else if (desc->has_zp) {
                     attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {weight_group_size, 1}, zp_dt);
                 }
             } else {
                 // per-expert(0) × per-N-channel(2), no K-grouping
                 attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, dnnl::memory::data_type::f16);
-                if (desc->has_zp) {
+                if (desc->has_zp && scalar_zp) {
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, 0, {1}, zp_dt);
+                } else if (desc->has_zp) {
                     attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 2), {}, zp_dt);
                 }
             }
@@ -388,12 +396,14 @@ private:
                 const dnnl::memory::dim num_k_groups = K / weight_group_size;
                 gk->scale_md = dnnl::memory::desc({num_experts, num_k_groups, N}, s_dt, dnnl::memory::format_tag::abc);
                 if (gk->has_zp) {
-                    gk->zp_md = dnnl::memory::desc({num_experts, num_k_groups, N}, zp_dt, dnnl::memory::format_tag::abc);
+                    gk->zp_md = scalar_zp ? dnnl::memory::desc({1}, zp_dt, dnnl::memory::format_tag::a)
+                                          : dnnl::memory::desc({num_experts, num_k_groups, N}, zp_dt, dnnl::memory::format_tag::abc);
                 }
             } else {
                 gk->scale_md = dnnl::memory::desc({num_experts, N}, s_dt, dnnl::memory::format_tag::ab);
                 if (gk->has_zp) {
-                    gk->zp_md = dnnl::memory::desc({num_experts, N}, zp_dt, dnnl::memory::format_tag::ab);
+                    gk->zp_md = scalar_zp ? dnnl::memory::desc({1}, zp_dt, dnnl::memory::format_tag::a)
+                                          : dnnl::memory::desc({num_experts, N}, zp_dt, dnnl::memory::format_tag::ab);
                 }
             }
         }
