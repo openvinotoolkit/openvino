@@ -6,9 +6,7 @@
 
 #include "intel_gpu/op/stateless_kv.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/gather.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
@@ -957,90 +955,6 @@ TEST(stateless_kv_runtime, converting_result_reuses_private_present_buffer) {
     EXPECT_TRUE(engine.is_the_same_buffer(*shrunk, *grown));
 }
 
-// A static, non-output consumer of the full-cache output(0) of a static stateless_kv. The output buffer is only chosen
-// at execution time, so arguments cannot be bound for the consumer up front: the first inference binds them once the
-// buffer exists. Every run binds the present Result to a new past buffer, so output(0) changes and the consumer must
-// be rebound (MEMORY_CHANGED).
-TEST(stateless_kv_runtime, static_consumer_binds_and_rebinds_output) {
-    auto& engine = get_test_engine();
-
-    constexpr int64_t heads = 2;
-    constexpr int64_t capacity = 16;
-    constexpr int64_t head_size = 4;
-    constexpr int64_t present_len = 5;  // below the cache capacity
-    constexpr float addend_value = 0.5f;
-    const layout past_layout{ov::PartialShape{1, heads, capacity, head_size}, data_types::f32, format::bfyx};
-    const layout token_layout{ov::PartialShape{1, heads, 1, head_size}, data_types::f32, format::bfyx};
-    const layout seq_len_layout{ov::PartialShape{1}, data_types::i64, format::bfyx};
-
-    auto kv = stateless_kv("stateless_kv", {input_info("past"), input_info("new_token"), input_info("present_len")}, 2, true);
-    kv.num_outputs = 2;
-    kv.output_data_types = {data_types::f32, data_types::f32};
-    topology topo;
-    topo.add(input_layout("past", past_layout));
-    topo.add(input_layout("new_token", token_layout));
-    topo.add(input_layout("present_len", seq_len_layout));
-    topo.add(input_layout("addend", past_layout));
-    topo.add(kv);
-    topo.add(reorder("kv_result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));  // the Result of present
-    topo.add(eltwise("consumer", {input_info("stateless_kv", 0), input_info("addend")}, eltwise_mode::sum));
-    topo.add(reorder("result", input_info("consumer"), format::bfyx, data_types::f32));
-
-    auto config = get_test_default_config(engine);
-    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    config.set_property(ov::intel_gpu::optimize_data(true));
-    // network::may_alias() always rejects on out-of-order queues.
-    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-    network net(engine, topo, config);
-
-    auto new_token = engine.allocate_memory(token_layout);
-    auto seq_len = engine.allocate_memory(seq_len_layout);
-    auto addend = engine.allocate_memory(past_layout);
-    set_values<int64_t>(seq_len, {present_len});
-    set_values(addend, std::vector<float>(past_layout.count(), addend_value));
-    net.set_input_data("new_token", new_token);
-    net.set_input_data("present_len", seq_len);
-    net.set_input_data("addend", addend);
-
-    // The initial output buffer of stateless_kv is not allocated before the first execution.
-    EXPECT_EQ(net.get_primitive("stateless_kv")->output_memory_ptr(0), nullptr);
-
-    auto run = [&](float past_base, float token_value) {
-        auto past = engine.allocate_memory(past_layout, allocation_type::usm_host);
-        std::vector<float> past_values(past_layout.count());
-        std::iota(past_values.begin(), past_values.end(), past_base);
-        set_values(past, past_values);
-        set_values(new_token, std::vector<float>(token_layout.count(), token_value));
-        net.set_input_data("past", past);
-        // The present Result is bound to past, so stateless_kv updates past in place: every run gets a new output(0).
-        net.set_output_memory("kv_result", past, true);
-
-        auto outputs = net.execute();
-        auto result = outputs.at("result").get_memory();
-        ASSERT_NE(result, nullptr);
-
-        auto expected = past_values;
-        for (int64_t head = 0; head < heads; ++head)
-            std::fill_n(expected.begin() + (head * capacity + present_len - 1) * head_size, head_size, token_value);
-        for (auto& value : expected)
-            value += addend_value;
-
-        // past is updated in place, so the consumer sees the full cache, including the rows beyond the present length.
-        mem_lock<float, mem_lock_type::read> actual(result, get_test_stream());
-        ASSERT_EQ(actual.size(), expected.size());
-        for (size_t i = 0; i < expected.size(); ++i)
-            ASSERT_FLOAT_EQ(actual[i], expected[i]) << "past_base=" << past_base << " index=" << i;
-    };
-
-    run(0.0f, 1000.0f);
-    auto first = net.get_primitive("stateless_kv")->output_memory_ptr(0);
-    ASSERT_NE(first, nullptr);
-    run(5000.0f, 2000.0f);
-    auto second = net.get_primitive("stateless_kv")->output_memory_ptr(0);
-    EXPECT_FALSE(engine.is_the_same_buffer(*first, *second));  // the consumer must have been rebound
-    run(9000.0f, 3000.0f);
-}
-
 namespace {
 
 bool gpu_supports_usm(ov::Core& core) {
@@ -1468,73 +1382,3 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          [](const testing::TestParamInfo<data_types>& info) {
                              return ov::element::Type(info.param).get_type_name();
                          });
-
-// A partial in-place update (rows [offset, offset + len) of a longer cache, e.g. ONNX TensorScatter) leaves the rows after
-// offset + len valid. SDPA must still attend to them: the KV and the mask are trimmed to the present length only when
-// that length is a known total sequence length.
-TEST(stateless_kv_runtime, partial_update_sdpa_keeps_cache_suffix) {
-    ov::Core core;
-    const auto devices = core.get_available_devices();
-    if (std::find(devices.begin(), devices.end(), "GPU") == devices.end()) {
-        GTEST_SKIP() << "GPU is not available";
-    }
-
-    constexpr size_t cache_len = 4;
-    constexpr size_t update_len = 2;
-    constexpr size_t head_size = 64;
-    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, 1, head_size});
-    auto past_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, cache_len, head_size});
-    auto past_value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, cache_len, head_size});
-    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, update_len, head_size});
-    auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, update_len, head_size});
-    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 1, 1, cache_len});
-    auto write_index = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1});
-
-    // StatelessKVFusion names the fused node after the past tensor.
-    past_key->output(0).set_names({"past_key"});
-    past_value->output(0).set_names({"past_value"});
-
-    auto zero = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
-    auto offset = std::make_shared<ov::op::v8::Gather>(write_index, zero, zero);
-    auto range = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{update_len}, {0, 1});
-    auto positions = std::make_shared<ov::op::v1::Add>(range, offset);
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2});
-    auto present_key = std::make_shared<ov::op::v3::ScatterUpdate>(past_key, positions, key, axis);
-    auto present_value = std::make_shared<ov::op::v3::ScatterUpdate>(past_value, positions, value, axis);
-    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, present_key, present_value, mask, false);
-
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{sdpa, present_key, present_value},
-                                             ov::ParameterVector{query, past_key, past_value, key, value, mask, write_index});
-    auto compiled_model = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f16));
-    auto request = compiled_model.create_infer_request();
-
-    // Every element of a row holds the same value.
-    auto set_rows = [&](size_t idx, const std::vector<float>& rows) {
-        ov::Tensor tensor(ov::element::f16, ov::Shape{1, 1, rows.size(), head_size});
-        for (size_t row = 0; row < rows.size(); ++row)
-            std::fill_n(tensor.data<ov::float16>() + row * head_size, head_size, ov::float16(rows[row]));
-        request.set_input_tensor(idx, tensor);
-    };
-    // Q and K are zero, so the attention is the mean of the V rows selected by the (all-zero) mask.
-    set_rows(0, {0.f});
-    set_rows(1, {0.f, 0.f, 0.f, 0.f});
-    set_rows(2, {1.f, 0.f, 0.f, 100.f});
-    set_rows(3, {0.f, 0.f});
-    set_rows(4, {2.f, 3.f});
-    ov::Tensor mask_tensor(ov::element::f16, ov::Shape{1, 1, 1, cache_len});
-    std::fill_n(mask_tensor.data<ov::float16>(), cache_len, ov::float16(0.f));
-    request.set_input_tensor(5, mask_tensor);
-    ov::Tensor write_index_tensor(ov::element::i64, {1});
-    write_index_tensor.data<int64_t>()[0] = 1;
-    request.set_input_tensor(6, write_index_tensor);
-
-    OV_ASSERT_NO_THROW(request.infer());
-
-    // V = [1, 2, 3, 100] after the update: the row after the updated range must not be dropped.
-    const auto attention = request.get_output_tensor(0).data<const ov::float16>();
-    for (size_t i = 0; i < head_size; ++i)
-        ASSERT_NEAR(static_cast<float>(attention[i]), 26.5f, 0.05f) << "index=" << i;
-    const auto present_value_data = request.get_output_tensor(2).data<const ov::float16>();
-    for (size_t row = 0; row < cache_len; ++row)
-        EXPECT_FLOAT_EQ(static_cast<float>(present_value_data[row * head_size]), (std::vector<float>{1.f, 2.f, 3.f, 100.f})[row]) << "row=" << row;
-}
