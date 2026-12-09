@@ -247,24 +247,28 @@ auto sdotScalar(float value) {
     return op::v0::Constant::create(element::f32, Shape{}, {value});
 }
 
-class ConvAndFQSdotU8Oc16Direct : public testing::WithParamInterface<size_t>,
+using SdotU8Oc16DirectParams = std::tuple<size_t, cpu_memory_format_t>;
+
+class ConvAndFQSdotU8Oc16Direct : public testing::WithParamInterface<SdotU8Oc16DirectParams>,
                                   public SubgraphBaseTest,
                                   public CPUTestsBase {
 public:
-    static std::string getTestCaseName(const testing::TestParamInfo<size_t>& obj) {
-        return "OC=" + std::to_string(obj.param);
+    static std::string getTestCaseName(const testing::TestParamInfo<SdotU8Oc16DirectParams>& obj) {
+        const auto& [oc, inputFormat] = obj.param;
+        return "OC=" + std::to_string(oc) + "_input=" + cpu_fmt2str(inputFormat);
     }
 
 protected:
     void SetUp() override {
-        const size_t oc = GetParam();
+        const auto& [oc, inputFormat] = GetParam();
         constexpr size_t batch = 2;
         constexpr size_t ic = 3;
         constexpr size_t height = 16;
         constexpr size_t width = 65;
         targetDevice = utils::DEVICE_CPU;
         selectedType = "jit_I8";
-        configuration = {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)};
+        inFmts = {inputFormat};
+        outFmts = {nhwc};
         const Shape inShape{batch, ic, height, width};
         init_input_shapes(static_partial_shapes_to_test_representation({inShape}));
 
@@ -289,6 +293,7 @@ protected:
             CoordinateDiff{1, 1},
             CoordinateDiff{1, 1},
             Strides{1, 1});
+        conv->get_rt_info() = getCPUInfo();
         function = std::make_shared<Model>(OutputVector{conv}, ParameterVector{param});
 
         const auto refData = std::make_shared<op::v0::Convert>(param, element::f32);
@@ -313,32 +318,39 @@ protected:
         }
         inputs = {{param, tensor}};
     }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        ASSERT_EQ(GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"}).size(), 1U);
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+    }
 };
 
 TEST_P(ConvAndFQSdotU8Oc16Direct, CompareWithRefs) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
     if (!ov::with_cpu_arm_dotprod()) {
         GTEST_SKIP() << "Arm DotProd is required";
     }
     run();
-    CheckPluginRelatedResults(compiledModel, "Convolution");
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Direct,
                          ConvAndFQSdotU8Oc16Direct,
-                         testing::Values(16U, 32U, 64U),
+                         testing::Values(SdotU8Oc16DirectParams{16U, nchw},
+                                         SdotU8Oc16DirectParams{32U, nchw},
+                                         SdotU8Oc16DirectParams{64U, nchw},
+                                         SdotU8Oc16DirectParams{32U, nhwc}),
                          ConvAndFQSdotU8Oc16Direct::getTestCaseName);
 
 struct SdotU8Oc16PreluParams {
     size_t oc;
     float inputLow;
-    bool biasFirst;
-    bool pdpdBias;
-    bool spatialBias;
-    bool disableSnippets;
-    bool weightFakeQuantize;
-    bool fqTail;
-    bool expectJit;
+    bool biasFirst = false;
+    bool pdpdBias = false;
+    bool spatialBias = false;
+    bool disableSnippets = false;
+    bool weightFakeQuantize = false;
+    bool fqTail = false;
+    bool expectJit = true;
 };
 
 class ConvAndFQSdotU8Oc16Prelu : public testing::WithParamInterface<SdotU8Oc16PreluParams>,
@@ -359,10 +371,8 @@ protected:
         const auto& p = GetParam();
         targetDevice = utils::DEVICE_CPU;
         selectedType = p.expectJit ? "jit_I8" : CPUTestsBase::any_type;
-        if (p.spatialBias || p.fqTail) {
+        if (p.spatialBias || (p.fqTail && !p.pdpdBias)) {
             configuration = {ov::hint::inference_precision(element::f32)};
-        } else {
-            configuration = {ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)};
         }
         if (p.disableSnippets) {
             configuration.emplace(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
@@ -469,39 +479,46 @@ protected:
         }
         inputs = {{param, tensor}};
     }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+        const auto& p = GetParam();
+        if (!p.expectJit) {
+            const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+            ASSERT_EQ(convolutions.size(), 1U);
+            const auto& rtInfo = convolutions.front()->get_rt_info();
+            EXPECT_NE(rtInfo.at(exec_model_info::IMPL_TYPE).as<std::string>(), "jit_I8");
+            if (p.pdpdBias && p.fqTail) {
+                EXPECT_EQ(rtInfo.at(exec_model_info::RUNTIME_PRECISION).as<element::Type>(), element::f32);
+            }
+        }
+    }
 };
 
 TEST_P(ConvAndFQSdotU8Oc16Prelu, CompareWithRefs) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
     if (!ov::with_cpu_arm_dotprod()) {
         GTEST_SKIP() << "Arm DotProd is required";
     }
     run();
-    CheckPluginRelatedResults(compiledModel, "Convolution");
-    if (!GetParam().expectJit) {
-        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
-        ASSERT_EQ(convolutions.size(), 1U);
-        EXPECT_NE(convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>(), "jit_I8");
-    }
 }
 
 const std::vector<SdotU8Oc16PreluParams> sdotU8Oc16PreluCases{
-    {16U, 0.F, false, false, false, false, false, false, true},      // standard u8 zp=0 -> jit_I8
-    {16U, 0.F, true, false, false, false, false, false, true},       // Add(bias, conv) -> jit_I8
-    {16U, 0.F, false, true, false, false, false, false, true},       // PDPD axis=0 bias -> jit_I8
-    {16U, -0.32F, false, false, false, false, false, false, false},  // non-zero zp -> fallback
-    {16U, 0.F, false, false, false, true, false, false, true},   // Snippets disabled (fused bias + dqScales) -> jit_I8
-    {16U, 0.F, false, false, false, false, true, false, true},   // symmetric constant-weight FakeQuantize -> jit_I8
-    {32U, 0.F, false, false, false, false, false, false, true},  // multi-block OC=32 -> jit_I8
-    {64U, 0.F, false, false, false, false, false, false, true},  // multi-block OC=64 -> jit_I8
-    {16U, 0.F, false, false, true, false, false, false, false},  // spatial bias Add(conv, bias) -> rejected
-    {16U, 0.F, true, false, true, false, false, false, false},   // spatial bias Add(bias, conv) -> rejected
-    {16U, 0.F, false, false, false, false, false, true, false},  // Conv->Add(conv, bias)->FQ -> compiles & matches ref
-    {16U, 0.F, true, false, false, false, false, true, false},   // Conv->Add(bias, conv)->FQ -> compiles & matches ref
-    {16U, 0.F, false, true, false, false, false, true, false},  // Conv->Add(PDPD axis=1, [16])->FQ -> preserves channel
-                                                                // axis
-    {16U, 0.F, false, false, true, false, false, true, false},  // Conv->Add(conv, spatial)->FQ -> rejected
-    {16U, 0.F, true, false, true, false, false, true, false},   // Conv->Add(spatial, conv)->FQ -> rejected
+    {.oc = 16U, .inputLow = 0.F},
+    {.oc = 16U, .inputLow = 0.F, .biasFirst = true},
+    {.oc = 16U, .inputLow = 0.F, .pdpdBias = true},
+    {.oc = 16U, .inputLow = -0.32F, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .disableSnippets = true},
+    {.oc = 16U, .inputLow = 0.F, .weightFakeQuantize = true},
+    {.oc = 32U, .inputLow = 0.F},
+    {.oc = 64U, .inputLow = 0.F},
+    {.oc = 16U, .inputLow = 0.F, .spatialBias = true, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .biasFirst = true, .spatialBias = true, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .fqTail = true, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .biasFirst = true, .fqTail = true, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .pdpdBias = true, .fqTail = true, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .spatialBias = true, .fqTail = true, .expectJit = false},
+    {.oc = 16U, .inputLow = 0.F, .biasFirst = true, .spatialBias = true, .fqTail = true, .expectJit = false},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_SdotU8Oc16Prelu,

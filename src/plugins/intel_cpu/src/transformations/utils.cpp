@@ -276,7 +276,8 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
     }
 
     if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
-        return is_channel_bias_add(conv, add);
+        // The requantization pass moves bias before the scale using NUMPY broadcasting.
+        return add->get_autob().m_type == ov::op::AutoBroadcastType::NUMPY && is_channel_bias_add(conv, add);
     }
 
     if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {
