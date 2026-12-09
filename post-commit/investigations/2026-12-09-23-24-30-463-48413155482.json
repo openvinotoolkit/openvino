@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-09-23-24-30-463-48413155482",
+  "timestamp": "2026-12-09T23:24:30Z",
+  "run_id": "48413155482",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48413155482",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "b4cabb7bcf108cd5b97946c97ca2f84f982c4d94",
+  "pr_number": "40630",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40630",
+  "author": "akashchi",
+  "category": "Infrastructure",
+  "title": "TF Hub convert tests fail with Windows Access is denied when renaming tfhub_modules temp dir on NPU runner",
+  "signature": "TF Hub atomic_download rename of tfhub_modules tmp dir to final dir fails with Windows Access is denied (UnknownError Input/output error) in TF model hub convert tests|Infrastructure",
+  "signature_hash": "707b40097aaea564",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5010",
+      "conclusion": "failure",
+      "symptom": "test_convert_model_precommit[NPU-efficientnet/lite0/classification] fails: tensorflow_hub cannot rename tfhub_modules tmp dir (Access is denied); 1 failed, 7 passed, 7 skipped"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails only because NPU Models Tests / 5010 failed"
+    }
+  ],
+  "key_errors": [
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "File \"C:\\HostedTools\\Python\\3.11.9\\x64\\Lib\\site-packages\\tensorflow_hub\\resolver.py\", line 433, in atomic_download: tf.compat.v1.gfile.Rename(tmp_dir, module_dir)",
+    "UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\901703499002e2a8955884b71b25fce5121948ef.7f7a78fed1f0403fa0dc22c3defdbe44.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\901703499002e2a8955884b71b25fce5121948ef : Access is denied.",
+    "; Input/output error",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-efficientnet\\lite0\\classification-...] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 154.96s (0:02:34) ="
+  ],
+  "root_cause": "tensorflow_hub's atomic_download writes the downloaded module into a '.tmp' directory under %TEMP%\\tfhub_modules and then renames it to the final module directory. On this self-hosted Windows NPU runner the rename failed with 'Access is denied' (Input/output error), which means another handle (a leftover child process from an earlier multiprocessing test run, a scanner, or the indexer) was still holding the directory or a file inside it. test_tf_convert_model.py load_model() calls hub.load() without any retry, so one transient OS-level lock fails the whole job. The triggering commit (PR #40630) only changes .github/scripts/workflow_rerun/* and .github/workflows/dev_gpu_linux_level_zero.yml, none of which run on this path, and the other TF Hub models in the same job downloaded and converted fine, which points to a transient lock rather than a deterministic regression. Confidence is Medium because the lock holder is not visible in the logs.",
+  "reproduction_steps": "N/A - depends on file locking in the shared %TEMP%\\tfhub_modules cache on the self-hosted Windows NPU runner; not reproducible reliably outside CI.",
+  "recommended_actions": [
+    "Re-run NPU Models Tests / 5010 to confirm the failure is transient (maintainer action; this doctor does not re-run pipelines).",
+    "Give each job its own TFHUB_CACHE_DIR (for example under the job workspace) so concurrent or leftover jobs do not share module directories; constants.py already honours the TFHUB_CACHE_DIR override.",
+    "Wrap hub.load() in tests/model_hub_tests/tensorflow/test_tf_convert_model.py load_model() with a bounded retry for UnknownError / Access is denied file-lock errors, and clean the partial .tmp directory before retrying.",
+    "Check whether a leftover child process from the multiprocessing_run timeout path keeps handles open on tfhub_modules, and whether Defender or indexer exclusions cover the runner temp directory."
+  ],
+  "prevention_strategies": "Isolate TF Hub caches per job and per run, and add retry-with-cleanup for atomic download renames in the model hub test helpers so a single Windows file lock does not fail a whole NPU shard.",
+  "historical_context": "Not a repeat of an existing pattern. Closest matches: 8cb9f3fca1ccce19 (TF Hub Kaggle download failing on DNS getaddrinfo on Windows NPU runners, run 47267156652, Network) and 30a2eda292a88eb7 (TF Hub Keras ResNet50 DNS failure, investigation 2026-10-21-01-02-30-562-39512513588, Network). Both are network failures with a different root cause than this file-lock rename error."
+}

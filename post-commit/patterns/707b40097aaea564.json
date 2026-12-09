@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "TF Hub atomic_download rename of tfhub_modules tmp dir to final dir fails with Windows Access is denied (UnknownError Input/output error) in TF model hub convert tests|Infrastructure",
+  "signature_hash": "707b40097aaea564",
+  "title": "TF Hub convert tests fail with Windows Access is denied when renaming tfhub_modules temp dir on NPU runner",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-09T23:24:30Z",
+  "last_seen": "2026-12-09T23:24:30Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48413155482"
+  ],
+  "affected_commits": [
+    "b4cabb7bcf108cd5b97946c97ca2f84f982c4d94"
+  ],
+  "recent_timestamps": [
+    "2026-12-09T23:24:30Z"
+  ]
+}
