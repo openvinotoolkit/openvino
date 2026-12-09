@@ -9891,11 +9891,23 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset24_qk_mode3_softmax_pre
     EXPECT_EQ(model->output(1).get_element_type(), element::f32);
 
     auto test_case = test::TestCase(model, s_device);
-    test_case.add_input<float>({1.0f});  // Q: (1, 1, 1, 1)
+    test_case.add_input<float>({1.0f});        // Q: (1, 1, 1, 1)
     test_case.add_input<float>({0.0f, 1.0f});  // K: (1, 1, 2, 1)
     test_case.add_input<float>({0.0f, 1.0f});  // V: (1, 1, 2, 1)
     test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.73095703125f});
     test_case.add_expected_output<float>(Shape{1, 1, 1, 2}, {0.26904296875f, 0.73095703125f});
+    test_case.run_with_tolerance_as_fp(1e-6f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_bfloat16_bool_mask) {
+    // Y-only model: logits [256, 257] are equal in BFLOAT16, so Y must be 0.5 rather than ~0.731 from f32.
+    auto model = convert_model("attention_opset23_softmax_precision_bfloat16_bool_mask.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f});            // Q: (1, 1, 1, 1)
+    test_case.add_input<float>({256.0f, 257.0f});  // K: (1, 1, 2, 1)
+    test_case.add_input<float>({0.0f, 1.0f});      // V: (1, 1, 2, 1)
+    test_case.add_input<bool>({true, true});       // M: (1, 1, 1, 2)
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.5f});
     test_case.run_with_tolerance_as_fp(1e-6f);
 }
 
