@@ -10,6 +10,7 @@
 #endif
 #include "impls/ocl_v2/utils/kernels_db.hpp"
 #include "intel_gpu/runtime/kernel_args.hpp"
+#include "intel_gpu/runtime/engine_configuration.hpp"
 #include "openvino/util/pp.hpp"
 #include "intel_gpu/graph/serialization/set_serializer.hpp"
 #include "intel_gpu/graph/serialization/vector_serializer.hpp"
@@ -22,7 +23,7 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/file_util.hpp"
 
-#ifdef WIN32
+#ifdef _WIN32
 #include <sdkddkver.h>
 #ifdef NTDDI_WIN10_RS5
 #include <appmodel.h>
@@ -30,6 +31,8 @@
 #endif
 
 #include <cassert>
+#include <cstring>
+#include <exception>
 #include <sstream>
 #include <fstream>
 #include <set>
@@ -42,11 +45,11 @@
 #include <malloc.h>
 #endif
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 #ifndef NOMINMAX
 # define NOMINMAX
 #endif
-#include "gpu/intel/gemm/jit/include/gemmstone/microkernel/fuser.hpp"
+#include "gemmstone/microkernel/fuser.hpp"
 #endif
 
 namespace {
@@ -54,12 +57,12 @@ std::mutex cacheAccessMutex;
 
 std::string join_strings(const std::vector<std::string> &strings) {
     size_t total_size = 0;
-    for (auto &str : strings) {
+    for (const auto& str : strings) {
         total_size += str.size();
     }
     std::string acc_str;
     acc_str.reserve(total_size);
-    for (auto &str : strings) {
+    for (const auto& str : strings) {
         acc_str.append(str);
     }
     return acc_str;
@@ -115,16 +118,20 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
     std::map<std::string, std::tuple<int32_t, std::vector<batch_program>>> program_buckets;
 
     for (const auto& k : kernels_source_code) {
-        auto& code = k.second;
+        const auto& code = k.second;
         bool dump_custom_program = code.dump_custom_program;
 
         for (size_t kernel_part_idx = 0; kernel_part_idx < code.kernel_strings.size(); kernel_part_idx++) {
-            auto& kernel_string = code.kernel_strings[kernel_part_idx];
+            const auto& kernel_string = code.kernel_strings[kernel_part_idx];
             std::string full_code = kernel_string->jit + kernel_string->str + kernel_string->undefs;
             std::string entry_point = kernel_string->entry_point;
             std::string options = kernel_string->options;
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
+
+            if (!is_cm && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+                options += " -cl-uniform-work-group-size";
+            }
 
             // Order matters for cm options
             if (batch_compilation && !is_cm) {
@@ -133,7 +140,7 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
 
             std::string key = options;
 
-            if (batch_compilation == false) {
+            if (!batch_compilation) {
                 key += " __PROGRAM__" + std::to_string(program_buckets.size());
             }
 
@@ -229,13 +236,18 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
                 }
             };
 
-            if (b.language == kernel_language::OCLC_V2 || b.language == kernel_language::CM)
+            if (b.language == kernel_language::OCLC_V2 || b.language == kernel_language::CM) {
                 process_batch_includes(b);
+            }
 
             std::string full_code = options + " " + _device->get_info().driver_version;
             full_code += _device->get_info().dev_name;
-            for (auto& ss : b.source)
+            // Partition the kernel cache per runtime: OCL and ZE store incompatible native
+            // binaries, so their .cl_cache files must never share a hash (wrong-format load).
+            full_code += get_runtime_cache_tag();
+            for (auto& ss : b.source) {
                 full_code += ss;
+            }
 
             b.hash_value = std::hash<std::string>()(full_code);
 
@@ -246,8 +258,9 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             // Note: Skip adding -g -s for CM kernels as these options are not supported by CM compiler
             if (!dump_sources_dir.empty() && b.language != kernel_language::CM) {
                 std::string current_dump_file_name = std::move(dump_sources_dir);
-                if (!current_dump_file_name.empty() && current_dump_file_name.back() != '/')
+                if (!current_dump_file_name.empty() && current_dump_file_name.back() != '/') {
                     current_dump_file_name += '/';
+                }
 
                 current_dump_file_name += "clDNN_program_" + std::to_string(_prog_id) + "_bucket_" + std::to_string(b.bucket_id)
                                         + "_part_" + std::to_string(b.batch_id) + "_" + std::to_string(b.hash_value) + ".cl";
@@ -272,6 +285,29 @@ kernels_cache::kernels_cache(engine& engine,
     , _prog_id(prog_id)
     , batch_headers(std::move(batch_headers)) { }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// GRF size in bytes of the device. It is needed to locate the end of the host kernel thread payload when checking that
+// the microkernel registers do not overlap it. Listed explicitly (no default) so that a new architecture is flagged by -Wswitch.
+static int get_grf_bytes(gpu_arch arch) {
+    switch (arch) {
+    case gpu_arch::gen9:
+    case gpu_arch::gen11:
+    case gpu_arch::xe_lp:
+    case gpu_arch::xe_hp:
+    case gpu_arch::xe_hpg:
+        return 32;
+    case gpu_arch::xe_hpc:
+    case gpu_arch::xe2:
+    case gpu_arch::xe3:
+    case gpu_arch::xe3p:
+        return 64;
+    case gpu_arch::unknown:
+        break;
+    }
+    OPENVINO_THROW("[GPU] Unknown GRF size for GPU architecture ", static_cast<int>(arch));
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
 void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& compiled_kernels) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::build_batch");
     bool dump_sources = batch.dump_custom_program;
@@ -287,8 +323,9 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
     std::string current_dump_file_name;
     if (dump_sources) {
         current_dump_file_name = std::move(dump_sources_dir);
-        if (!current_dump_file_name.empty() && current_dump_file_name.back() != '/')
+        if (!current_dump_file_name.empty() && current_dump_file_name.back() != '/') {
             current_dump_file_name += '/';
+        }
 
         // Use .cm extension for CM kernels, .cl for OpenCL kernels
         std::string ext = (batch.language == kernel_language::CM) ? ".cm" : ".cl";
@@ -300,8 +337,9 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
     if (dump_sources) {
         dump_file.open(current_dump_file_name);
         if (dump_file.good()) {
-            for (auto& s : batch.source)
+            for (const auto& s : batch.source) {
                 dump_file << s;
+            }
         }
     }
     std::string cached_bin_name = get_cache_path() + std::to_string(batch.hash_value) + ".cl_cache";
@@ -327,16 +365,21 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
             dump_file << "\n*/\n";
         }
         if (batch.has_microkernels) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
             OPENVINO_ASSERT(batch.kernels_counter == 1 && kernels.size() == 1);
             std::vector<uint8_t> binary = kernels[0]->get_binary();
             kernels.clear();
-            // Update binary and rebuild kernel
-            gemmstone::microkernel::fuse(binary, combined_source.c_str());
+            // Update binary and rebuild kernel.
+            // Passing grfBytes enables validation of the microkernel registers against the host kernel thread payload;
+            // fuse() throws if they overlap. Returns false if the payload could not be checked.
+            const int grf_bytes = get_grf_bytes(_device->get_info().arch);
+            if (!gemmstone::microkernel::fuse(binary, combined_source.c_str(), grf_bytes)) {
+                GPU_DEBUG_LOG << "[GPU] Microkernels were fused, but their registers could not be checked against the host kernel payload" << std::endl;
+            }
             _builder->build_kernels(binary.data(), binary.size(), KernelFormat::NATIVE_BIN, "", kernels);
-#else  // ENABLE_ONEDNN_FOR_GPU
+#else  // OV_GPU_WITH_ONEDNN_MICROKERNELS
             OPENVINO_THROW("[GPU] Can't compile kernel w/ microkernels as onednn is not available");
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS
         }
         if (is_cache_enabled()) {
                 // If kernels caching is enabled, then we save compiled bucket to binary file with name ${code_hash_value}.cl_cache
@@ -354,7 +397,7 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
             auto entry_point = k->get_id();
             const auto& iter = batch.entry_point_to_id.find(entry_point);
             if (iter != batch.entry_point_to_id.end()) {
-                auto& params = iter->second.first;
+                const auto& params = iter->second.first;
                 auto kernel_part_idx = iter->second.second;
                 if (compiled_kernels.find(params) != compiled_kernels.end()) {
                     compiled_kernels[params].push_back(std::make_pair(k, kernel_part_idx));
@@ -390,8 +433,8 @@ std::vector<kernel::ptr> kernels_cache::get_kernels(const kernel_impl_params& pa
     OPENVINO_ASSERT(!res->second.empty(), "Number of kernels should not be zero for " + current_node_id);
 
     std::vector<kernel::ptr> kernels(res->second.size());
-    for (auto& k : res->second) {
-        auto& kernel_ptr = k.first;
+    for (const auto& k : res->second) {
+        const auto& kernel_ptr = k.first;
         auto kernel_part_idx = k.second;
         kernels[kernel_part_idx] = kernel_ptr->clone(_reuse_kernels);
     }
@@ -400,8 +443,9 @@ std::vector<kernel::ptr> kernels_cache::get_kernels(const kernel_impl_params& pa
 
 void kernels_cache::build_all() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::BuildAll");
-    if (!_pending_compilation)
+    if (!_pending_compilation) {
         return;
+    }
 
     std::vector<batch_program> batches;
     {
@@ -412,7 +456,7 @@ void kernels_cache::build_all() {
     // build_batch crashes randomly when threaded while running from a Microsoft Store app
     // it seems to be a bug in Intel's graphics driver, disabling threading is a work around
     auto use_threads{true};
-#if defined(WIN32) && defined(NTDDI_WIN10_RS5)
+#if defined(_WIN32) && defined(NTDDI_WIN10_RS5)
     UINT32 length{0};
     auto error_code{GetCurrentPackageFullName(&length, nullptr)};
     // If we get this error, it means we're a regular desktop application, and we can use threads
@@ -493,7 +537,7 @@ std::string kernels_cache::get_cached_kernel_id(kernel::ptr kernel) const {
 std::vector<std::string> kernels_cache::get_cached_kernel_ids(const std::vector<kernel::ptr>& kernels) const {
     std::vector<std::string> kernel_ids;
 
-    for (auto& kernel : kernels) {
+    for (const auto& kernel : kernels) {
         auto key = get_cached_kernel_id(kernel);
         kernel_ids.emplace_back(key);
     }
@@ -504,42 +548,41 @@ std::vector<std::string> kernels_cache::get_cached_kernel_ids(const std::vector<
 void kernels_cache::add_to_cached_kernels(const std::vector<kernel::ptr>& kernels) {
     static std::atomic<uint32_t> id_gen{0};
 
-    for (auto& kernel : kernels) {
+    for (const auto& kernel : kernels) {
         auto program_binaries = kernel->get_binary();
 
         std::lock_guard<std::mutex> lock(_mutex);
         auto iter = _cached_binaries.find(program_binaries);
         if (iter == _cached_binaries.end()) {
-            _cached_binaries[program_binaries] = id_gen++;
+            iter = _cached_binaries.emplace(std::move(program_binaries), id_gen++).first;
         }
-        auto key = get_cached_kernel_id(kernel);
-
-        if (_cached_kernels.find(key) == _cached_kernels.end()) {
-            _cached_kernels[key] = kernel;
-        }
+        _cached_kernels.try_emplace(kernel->get_id() + "@" + std::to_string(iter->second), kernel);
     }
 }
 
 void kernels_cache::save(BinaryOutputBuffer& ob) const {
     ob << _cached_binaries.size();
 
-    auto is_zebin = [](const std::vector<unsigned char>& bin) {
+    // zebin (ELF format) or SPIR-V.
+    auto is_driver_agnostic = [](const std::vector<unsigned char>& bin) {
         constexpr uint32_t ELF_MAGIC = 0x464C457F;
+        constexpr uint32_t SPIRV_MAGIC = 0x07230203;
 
         if (bin.size() < sizeof(uint32_t)) {
             return false;
         }
-        auto magic = reinterpret_cast<const uint32_t*>(bin.data())[0];
-        return magic == ELF_MAGIC;
+        uint32_t magic;
+        std::memcpy(&magic, bin.data(), sizeof(magic));
+        return magic == ELF_MAGIC || magic == SPIRV_MAGIC;
     };
 
-    for (auto& cached_binary : _cached_binaries) {
-        auto is_zebin_binary = is_zebin(cached_binary.first);
+    for (const auto& cached_binary : _cached_binaries) {
+        auto is_driver_agnostic_binary = is_driver_agnostic(cached_binary.first);
 
         ob << cached_binary.second;
         ob << cached_binary.first;
-        ob << is_zebin_binary;
-        if (!is_zebin_binary) {
+        ob << is_driver_agnostic_binary;
+        if (!is_driver_agnostic_binary) {
             auto driver_version = _device->get_info().driver_version;
             ob << driver_version;
         }
@@ -552,13 +595,13 @@ void kernels_cache::load(BinaryInputBuffer& ib) {
     size_t num_cached_binaries;
     ib >> num_cached_binaries;
     for (size_t i = 0; i < num_cached_binaries; ++i) {
-        bool is_zebin_binary = true;
+        bool is_driver_agnostic_binary = true;
 
         uint32_t id;
         ib >> id;
         ib >> precompiled_kernels[id];
-        ib >> is_zebin_binary;
-        if (!is_zebin_binary) {
+        ib >> is_driver_agnostic_binary;
+        if (!is_driver_agnostic_binary) {
             // Legacy patchtoken path
             std::string driver_version, current_driver_version;
             ib >> driver_version;
@@ -593,8 +636,9 @@ kernels_cache::compiled_kernels kernels_cache::compile(const kernel_impl_params&
                                             const std::vector<std::shared_ptr<kernel_string>>& kernel_sources,
                                             bool dump_custom_program) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::compile");
-    if (kernel_sources.empty())
+    if (kernel_sources.empty()) {
         return {};
+    }
 
     kernels_code t_kernels_code;
 

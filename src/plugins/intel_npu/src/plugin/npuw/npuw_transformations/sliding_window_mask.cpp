@@ -5,12 +5,15 @@
 #include "sliding_window_mask.hpp"
 
 #include "../logging.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/op/optional.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/util/pp.hpp"
 
 namespace opp = ov::pass::pattern;
 
@@ -134,6 +137,132 @@ void rebuild_sliding_window_mask(const std::shared_ptr<ov::Node>& attention_mask
 
     LOG_INFO(std::string(log_prefix) + " sliding window attention mask pattern found and patched.");
 }
+
+// True only for a single-element constant holding zero.
+bool is_zero_scalar_constant(const ov::Output<ov::Node>& output) {
+    auto constant = ov::as_type_ptr<ov::op::v0::Constant>(output.get_node_shared_ptr());
+    if (!constant || ov::shape_size(constant->get_shape()) != 1u) {
+        return false;
+    }
+    const auto values = constant->cast_vector<int64_t>();
+    return !values.empty() && values.front() == 0;
+}
+
+class DistanceSlidingMaskMatcher : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::npuw::patterns::DistanceSlidingMaskMatcher");
+
+    explicit DistanceSlidingMaskMatcher(const std::shared_ptr<ov::Node>& attention_mask) {
+        // Sliding window mask built from the query-key distance, nested in the causal/padding mask, as
+        // emitted by optimum-intel exports that keep the window extractable for SDPAToPagedAttention
+        // (ex.: LFM3):
+        //
+        //   Q = Range(past_kv_len, past_kv_len + seq_len) as [seq, 1], K = Range(0, total_seq) as [1, total_seq]
+        //   Select(!(K <= Q && key_valid), fill, Select(Q - K >= window, fill, 0))
+        //
+        // With static KV buffers Q is a physical cache position. Past tokens are left-aligned in the buffer,
+        // so all of them end up out of the window and SWA layers drop the whole history. Measure the distance
+        // to past keys from the position of the query among the valid tokens instead. Keep Q for the causal
+        // bound and for keys of the current chunk, which is contiguous at the right end of the buffer.
+        auto integer = [](int64_t value) {
+            return opp::wrap_type<ov::op::v0::Constant>([value](const ov::Output<ov::Node>& output) {
+                auto c = ov::as_type_ptr<ov::op::v0::Constant>(output.get_node_shared_ptr());
+                return c && c->get_element_type().is_integral_number() && ov::shape_size(c->get_shape()) == 1 &&
+                       c->cast_vector<int64_t>().front() == value;
+            });
+        };
+        auto past_shape = opp::wrap_type<ov::op::v3::ShapeOf>({opp::any_input()});
+        auto past_len = opp::wrap_type<ov::op::v8::Gather>({past_shape, integer(2), integer(0)});
+        auto full_len = opp::wrap_type<ov::op::v1::Add>({past_len, opp::any_input()});
+        auto query_range =
+            opp::wrap_type<ov::op::v4::Range>({past_len, full_len, integer(1)}, opp::type_matches(ov::element::i64));
+        auto query_col = opp::wrap_type<ov::op::v0::Unsqueeze>({query_range, integer(1)});
+        // The attention mask of the model itself, [batch, total_seq].
+        auto mask_param = opp::wrap_type<ov::op::v0::Parameter>([attention_mask](const ov::Output<ov::Node>& output) {
+            return output.get_node() == attention_mask.get() && output.get_partial_shape().rank() == 2;
+        });
+        auto mask_shape = opp::wrap_type<ov::op::v3::ShapeOf>({mask_param});
+        auto mask_len = opp::wrap_type<ov::op::v8::Gather>({mask_shape, integer(1), integer(0)});
+        auto key_range =
+            opp::wrap_type<ov::op::v4::Range>({integer(0), mask_len, integer(1)}, opp::type_matches(ov::element::i64));
+        auto key_row = opp::wrap_type<ov::op::v0::Unsqueeze>({key_range, integer(0)});
+        auto distance = opp::wrap_type<ov::op::v1::Subtract>({query_col, key_row});
+        // A positive scalar-broadcast window. The distance is a signed i64, so is the window.
+        auto window = opp::wrap_type<ov::op::v0::Constant>([](const ov::Output<ov::Node>& output) {
+            auto c = ov::as_type_ptr<ov::op::v0::Constant>(output.get_node_shared_ptr());
+            return c && c->get_element_type() == ov::element::i64 && ov::shape_size(c->get_shape()) == 1 &&
+                   c->get_shape().size() <= 2 && c->cast_vector<int64_t>().front() > 0;
+        });
+        auto forget = opp::wrap_type<ov::op::v1::GreaterEqual>({distance, window});
+        auto expand_mask = [&](const std::shared_ptr<ov::Node>& mask) {
+            auto batch = opp::wrap_type<ov::op::v0::Unsqueeze>({mask, integer(0)});
+            return opp::wrap_type<ov::op::v0::Unsqueeze>({batch, integer(1)});
+        };
+        auto causal = opp::wrap_type<ov::op::v1::LessEqual>({key_row, query_col});
+        auto valid = opp::wrap_type<ov::op::v13::BitwiseAnd>({expand_mask(causal), opp::any_input()});
+        auto invalid = opp::wrap_type<ov::op::v13::BitwiseNot>({valid});
+        auto sliding_select =
+            opp::wrap_type<ov::op::v1::Select>({expand_mask(forget), opp::any_input(), opp::any_input()});
+        auto mask_select = opp::wrap_type<ov::op::v1::Select>({invalid, opp::any_input(), sliding_select});
+
+        auto callback = [OV_CAPTURE_CPY_AND_THIS](opp::Matcher& m) {
+            const auto& values = m.get_pattern_value_map();
+            const auto mask = values.at(mask_param);
+            const auto k = values.at(key_row);
+
+            auto zero = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {0});
+            auto one = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+            auto one_1d = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+            auto column = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {-1, 1});
+            auto past_len_1d = std::make_shared<ov::op::v1::Reshape>(values.at(past_len), one_1d, false);
+            auto mask_len_1d = std::make_shared<ov::op::v1::Reshape>(values.at(mask_len), one_1d, false);
+
+            // Query positions in the cache coordinates of the left-aligned history, where slot k holds the k-th
+            // valid token. The invalid slots are the tail of the history buffer and the left padding of the
+            // current chunk, all of them before the valid tokens of the chunk, so:
+            //   q_cache = Q - (total_seq - ReduceSum(attention_mask))
+            // Derived from the attention mask only, it does not depend on the baseline of the RoPE positions.
+            auto num_valid = std::make_shared<ov::op::v1::ReduceSum>(mask, one_1d, false);
+            auto num_invalid = std::make_shared<ov::op::v1::Subtract>(values.at(mask_len), num_valid);
+            auto query_cache_col = std::make_shared<ov::op::v1::Subtract>(values.at(query_col), num_invalid);
+
+            // History keys: distance in the cache coordinates. Keys of the current chunk are contiguous at the
+            // right end of the buffer: keep Q - K there, including for chunks longer than a window. The shared
+            // Q/K ranges are not replaced.
+            auto history_distance = std::make_shared<ov::op::v1::Subtract>(query_cache_col, k);
+            auto forget_history = std::make_shared<ov::op::v1::GreaterEqual>(history_distance, values.at(window));
+            auto is_history = std::make_shared<ov::op::v1::Less>(k, values.at(past_len));
+            auto mapped_forget = std::make_shared<ov::op::v1::Select>(is_history, forget_history, values.at(forget));
+
+            // The outputs of padded query rows are discarded. Mask them out fully, so that they do not depend on
+            // the positions computed for the padding.
+            auto query_valid = std::make_shared<ov::op::v8::Slice>(mask, past_len_1d, mask_len_1d, one_1d, one_1d);
+            auto query_valid_bool = std::make_shared<ov::op::v0::Convert>(query_valid, ov::element::boolean);
+            auto query_valid_col = std::make_shared<ov::op::v1::Reshape>(query_valid_bool, column, false);
+            auto query_invalid = std::make_shared<ov::op::v1::LogicalNot>(query_valid_col);
+            auto clean_forget = std::make_shared<ov::op::v1::LogicalOr>(mapped_forget, query_invalid);
+            auto batch = std::make_shared<ov::op::v0::Unsqueeze>(clean_forget, zero);
+            auto heads = std::make_shared<ov::op::v0::Unsqueeze>(batch, one);
+
+            // Change only the inner condition; preserve both fill values and the outer causal/key-padding
+            // Select, which is shared with the full attention layers.
+            auto sliding_select_node = values.at(sliding_select).get_node_shared_ptr();
+            const auto old_condition = sliding_select_node->get_input_node_shared_ptr(0);
+            ov::copy_runtime_info(
+                old_condition,
+                {zero,       one,           one_1d,           column,          past_len_1d,      mask_len_1d,
+                 num_valid,  num_invalid,   query_cache_col,  query_valid,     history_distance, forget_history,
+                 is_history, mapped_forget, query_valid_bool, query_valid_col, query_invalid,    clean_forget,
+                 batch,      heads});
+            heads->set_friendly_name(old_condition->get_friendly_name());
+            sliding_select_node->input(0).replace_source_output(heads);
+            LOG_INFO("Distance-based sliding window attention mask pattern found and patched.");
+            return true;
+        };
+        register_matcher(std::make_shared<opp::Matcher>(mask_select, "DistanceSlidingMaskMatcher"),
+                         std::move(callback));
+    }
+};
 
 class OldPhi3SlidingMaskMatcher : public ov::pass::MatcherPass {
 public:
@@ -465,6 +594,20 @@ public:
         auto opt_key_range_f32 = opp::optional<ov::op::v0::Convert>({key_range_row->output(0)});
 
         // Q (query) side: Gemma4-specific -- cache_pos = Range(0, seq_len) + past_kv_len
+        //
+        //   Gather (past_kv_len) --------------------------------.
+        //     |                                                  |
+        //     v                                                  |
+        //   Add (past_kv_len + seq_len = full_ctx_len)           |
+        //     |                                                  |
+        //     v                                                  v
+        //   Range (0, full_ctx_len, 1)          Add (Range(0, seq_len, 1), past_kv_len)
+        //     |  K positions                      |  Q positions (cache_position)
+        //   Unsqueeze x3                        Unsqueeze x3
+        //      \                                  /
+        //       `---> Greater / LessEqual -> sliding & causal masks
+        //
+        // Both sides consume the very same shape Gather.
         auto q_range = opp::wrap_type<ov::op::v4::Range>({opp::any_input(), opp::any_input(), opp::any_input()});
         auto cache_position = opp::wrap_type<ov::op::v1::Add>({q_range, past_kv_len_squeeze});
         auto query_range_column = unsqueeze_sequence(cache_position);
@@ -512,6 +655,115 @@ public:
     }
 };
 
+class Gemma4UnifiedSlidingMaskMatcher : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::npuw::patterns::Gemma4UnifiedSlidingMaskMatcher");
+
+    Gemma4UnifiedSlidingMaskMatcher(const std::shared_ptr<ov::Node>& attention_mask_node_ptr,
+                                    const std::shared_ptr<ov::Node>& position_ids_node_ptr) {
+        // Same fix as Gemma4SlidingMaskMatcher, for the sliding window mask emitted by
+        // "Gemma 4 Unified" exports (optimum-intel 3eb79ef3 / huggingface/optimum-intel#1770
+        // and later).
+        //
+        // Those exports no longer feed the shape Gather into the Q-side Add. They build the
+        // whole cache_position range first and take its first element, which is numerically
+        // the same past_kv_len, reached through a different subgraph:
+        //
+        //   Gather (past_kv_len) --------------------------------.
+        //     |                                                  |
+        //     v                                                  v
+        //   Add (past_kv_len + seq_len = full_ctx_len)          Range (past_kv_len, full_ctx_len, 1)
+        //     |                                                  |
+        //     v                                                  v
+        //   Range (0, full_ctx_len, 1)                          Gather (.., 0)  -- cache_position[0]
+        //     |  K positions                                      |             -- == past_kv_len
+        //   Unsqueeze x3                                        Add (Range(0, seq_len, 1), ..)
+        //      \                                                  |  Q positions
+        //       \                                               Unsqueeze x3
+        //        `---> Greater / LessEqual -> sliding & causal masks
+        //
+        // Left unmatched, the mask keeps the form that assumes unpadded KV, and every SWA
+        // layer drops the whole prefill context once the static KV buffer grows past the
+        // sliding window.
+        auto unsqueeze_sequence = [&](std::shared_ptr<ov::Node> node) {
+            auto u1 = opp::wrap_type<ov::op::v0::Unsqueeze>({node, opp::any_input()});
+            auto u2 = opp::wrap_type<ov::op::v0::Unsqueeze>({u1, opp::any_input()});
+            auto u3 = opp::wrap_type<ov::op::v0::Unsqueeze>({u2, opp::any_input()});
+            return u3;
+        };
+
+        // K (key) side: Range(0, past_kv_len + seq_len, 1) -- unchanged from the pattern above
+        auto past_kv_len = opp::wrap_type<ov::op::v8::Gather>({opp::any_input(), opp::any_input(), opp::any_input()});
+        auto past_kv_len_squeeze = opp::optional<ov::op::v0::Squeeze>({past_kv_len});
+        auto zero_const = opp::wrap_type<ov::op::v0::Constant>();
+        auto full_ctx_len = opp::wrap_type<ov::op::v1::Add>({opp::any_input(), past_kv_len_squeeze});
+        auto key_range = opp::wrap_type<ov::op::v4::Range>({zero_const, full_ctx_len, opp::any_input()});
+        auto key_range_row = unsqueeze_sequence(key_range);
+        auto opt_key_range_f32 = opp::optional<ov::op::v0::Convert>({key_range_row->output(0)});
+
+        // Q (query) side: past length taken as the first element of the cache_position range.
+        // The Range still starts from the same past_kv_len, which keeps this pattern anchored
+        // to the subgraph the K side was matched on.
+        auto cache_pos_range =
+            opp::wrap_type<ov::op::v4::Range>({past_kv_len_squeeze, opp::any_input(), opp::any_input()});
+        auto past_kv_len_select =
+            opp::wrap_type<ov::op::v8::Gather>({cache_pos_range, opp::any_input(), opp::any_input()});
+        auto q_range = opp::wrap_type<ov::op::v4::Range>({opp::any_input(), opp::any_input(), opp::any_input()});
+        auto cache_position = opp::wrap_type<ov::op::v1::Add>({q_range, past_kv_len_select});
+        auto query_range_column = unsqueeze_sequence(cache_position);
+
+        // Sliding window & causal masks (positive form: 1 = attend)
+        auto neg_window_size = opp::wrap_type<ov::op::v0::Constant>();
+        auto query_left_bound = opp::wrap_type<ov::op::v1::Add>({query_range_column, neg_window_size});
+        auto sliding_mask = opp::wrap_type<ov::op::v1::Greater>({opt_key_range_f32, query_left_bound});
+        auto sliding_and_true = opp::wrap_type<ov::op::v13::BitwiseAnd>({opp::any_input(), sliding_mask});
+        auto causal_mask = opp::wrap_type<ov::op::v1::LessEqual>({opt_key_range_f32, query_range_column});
+        auto sliding_and_causal_mask = opp::wrap_type<ov::op::v13::BitwiseAnd>({sliding_and_true, causal_mask});
+
+        auto callback = [=](opp::Matcher& m) {
+            auto& node_to_output = m.get_pattern_value_map();
+
+            // Only cache_position[0] equals past_kv_len. Any other element of the range is
+            // a different value, and rewriting the mask around it would silently shift the
+            // window, so leave such a subgraph alone.
+            auto matched_select = node_to_output.at(past_kv_len_select).get_node_shared_ptr();
+            if (!is_zero_scalar_constant(matched_select->input_value(1)) ||
+                !is_zero_scalar_constant(matched_select->input_value(2))) {
+                return false;
+            }
+
+            // Extract matched nodes from pattern
+            auto optional_squeeze = node_to_output.find(past_kv_len_squeeze);
+            auto matched_past_kv_len = optional_squeeze != node_to_output.end()
+                                           ? optional_squeeze->second.get_node_shared_ptr()
+                                           : node_to_output.at(past_kv_len).get_node_shared_ptr();
+            auto matched_full_ctx_len = node_to_output.at(full_ctx_len).get_node_shared_ptr();
+            auto matched_neg_window_size = node_to_output.at(neg_window_size).get_node_shared_ptr();
+            auto matched_sliding_mask = node_to_output.at(sliding_mask).get_node_shared_ptr();
+            auto matched_sliding_and_causal_mask = node_to_output.at(sliding_and_causal_mask).get_node_shared_ptr();
+
+            auto optional_convert = node_to_output.find(opt_key_range_f32);
+            auto matched_key_range_row = optional_convert != node_to_output.end()
+                                             ? optional_convert->second.get_node_shared_ptr()
+                                             : node_to_output.at(key_range_row).get_node_shared_ptr();
+
+            // Call shared transformation helper
+            rebuild_sliding_window_mask(attention_mask_node_ptr,
+                                        position_ids_node_ptr,
+                                        matched_past_kv_len,
+                                        matched_full_ctx_len,
+                                        matched_key_range_row,
+                                        matched_neg_window_size,
+                                        matched_sliding_mask,
+                                        matched_sliding_and_causal_mask,
+                                        "Gemma4 Unified");
+            return true;
+        };
+        register_matcher(std::make_shared<opp::Matcher>(sliding_and_causal_mask, "Gemma4UnifiedSlidingMaskMatcher"),
+                         std::move(callback));
+    }
+};
+
 #ifdef __GNUC__
 #    pragma GCC diagnostic pop
 #endif
@@ -545,7 +797,9 @@ bool SlidingWindowMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager manager;
     manager.set_per_pass_validation(true);
     const auto rewriter = manager.register_pass<ov::pass::GraphRewrite>();
+    rewriter->add_matcher<DistanceSlidingMaskMatcher>(attention_mask_node_ptr);
     rewriter->add_matcher<Gemma4SlidingMaskMatcher>(attention_mask_node_ptr, position_ids_node_ptr);
+    rewriter->add_matcher<Gemma4UnifiedSlidingMaskMatcher>(attention_mask_node_ptr, position_ids_node_ptr);
     rewriter->add_matcher<Phi3SlidingMaskMatcher>(attention_mask_node_ptr, position_ids_node_ptr);
     rewriter->add_matcher<OldPhi3SlidingMaskMatcher>();
     return manager.run_passes(model);

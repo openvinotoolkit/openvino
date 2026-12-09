@@ -27,7 +27,7 @@ public:
         // Target transform: Rotate feature dim to back to be taken as inner-most axis
         // ex) 0(b), 2(f), 3(x), 4(y), 1(z)
         // ex) 0(b), 2(f), 3(x), 1(y)
-        auto& order = get_primitive()->permute_order;
+        const auto& order = get_primitive()->permute_order;
         if ((int32_t) order[order.size() - 2] != order.size() - 1) return false;
         if ((int32_t) order[0] != 0) return false;
         for (int32_t i = 2; i < (int32_t) order.size(); ++i) {
@@ -40,7 +40,7 @@ public:
         // Target transform: Rotate feature dim to front to be taken as second outer axis
         // ex) 0(b), 4(f), 1(x), 2(y), 3(z)
         // ex) 0(b), 3(f), 1(x), 2(y)
-        auto& order = get_primitive()->permute_order;
+        const auto& order = get_primitive()->permute_order;
         if ((int32_t) order[order.size() - 2] != 1) return false;
         if ((int32_t) order[0] != 0) return false;
         for (int32_t i = 2; i < (int32_t) order.size(); ++i) {
@@ -65,8 +65,7 @@ public:
     static layout calc_output_layout(permute_node const& node, kernel_impl_params const& impl_param);
     static std::string to_string(permute_node const& node);
 
-public:
-    typed_primitive_inst(network& network, permute_node const& node);
+    typed_primitive_inst(network& network, const permute_node& node);
     void update_output_memory() override;
 
 private:

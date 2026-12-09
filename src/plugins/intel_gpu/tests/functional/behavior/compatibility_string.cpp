@@ -9,6 +9,7 @@
 
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
@@ -48,6 +49,20 @@ TEST_F(CompatibilityStringGPU, CompatibilityCheckListedInSupportedProperties) {
     ASSERT_NE(std::find(supported.begin(), supported.end(), ov::compatibility_check.name()), supported.end());
 }
 
+TEST_F(CompatibilityStringGPU, ModelSharingContextPropertyIsNotSupportedYet) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+
+    auto internal_supported = core.get_property(ov::test::utils::DEVICE_GPU, ov::internal::supported_properties);
+    ASSERT_EQ(std::find(internal_supported.begin(), internal_supported.end(),
+                        ov::internal::model_sharing_context.name()),
+              internal_supported.end());  // Expect it not to be found in internal supported properties
+
+    auto supported = core.get_property(ov::test::utils::DEVICE_GPU, ov::supported_properties);
+    ASSERT_EQ(std::find(supported.begin(), supported.end(), ov::internal::model_sharing_context.name()),
+              supported.end()); // Expect it not to be found in public supported properties either
+}
+
 // A descriptor generated on this device is reported as SUPPORTED.
 TEST_F(CompatibilityStringGPU, GenerateAndCheckSupported) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
@@ -62,6 +77,25 @@ TEST_F(CompatibilityStringGPU, GenerateAndCheckSupported) {
                                                   ov::compatibility_check,
                                                   {{ov::runtime_requirements.name(), requirements}}));
     ASSERT_EQ(result, ov::CompatibilityCheck::SUPPORTED);
+}
+
+// Cache shape-operation metadata requires a distinct outer compatibility schema.
+TEST_F(CompatibilityStringGPU, CustomCacheSchemaRejectsLegacyRequirements) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    ov::Core core;
+    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU);
+    const auto requirements = compiled.get_property(ov::runtime_requirements);
+    ASSERT_EQ(requirements.find("meta=1.1;"), 0u);
+    auto legacy = requirements;
+    legacy.replace(0, std::string("meta=1.1;").size(), "meta=1.0;");
+    EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
+                               ov::compatibility_check,
+                               {{ov::runtime_requirements.name(), requirements}}),
+              ov::CompatibilityCheck::SUPPORTED);
+    EXPECT_EQ(core.get_property(ov::test::utils::DEVICE_GPU,
+                               ov::compatibility_check,
+                               {{ov::runtime_requirements.name(), legacy}}),
+              ov::CompatibilityCheck::UNSUPPORTED);
 }
 
 // A tampered descriptor is reported as UNSUPPORTED.

@@ -48,9 +48,7 @@ using namespace ov::frontend::paddle::op::default_opset;
 using namespace ov;
 using namespace ov::frontend;
 
-namespace ov {
-namespace frontend {
-namespace paddle {
+namespace ov::frontend::paddle {
 namespace {
 
 NamedOutputs make_ng_node(const std::map<paddle::TensorName, Output<Node>>& nodes,
@@ -147,7 +145,7 @@ std::istream* variant_to_stream_ptr(const ov::Any& variant, std::fstream& fs, st
         return variant.as<std::istream*>();
     } else if (variant.is<std::shared_ptr<ov::AlignedBuffer>>()) {
         auto& aligned_weights_buffer = variant.as<std::shared_ptr<ov::AlignedBuffer>>();
-        ss.write(aligned_weights_buffer->get_ptr<char>(), aligned_weights_buffer->size());
+        ss.write(aligned_weights_buffer->data_as<char>(), aligned_weights_buffer->size());
         FRONT_END_INITIALIZATION_CHECK(ss && ss.good(), "Cannot open ov::tensor.");
         return &ss;
     } else if (const auto path = ov::frontend::get_path_from_any(variant)) {
@@ -561,9 +559,7 @@ void FrontEnd::normalize(const std::shared_ptr<ov::Model>& model) const {
     manager.run_passes(model);
 }
 
-}  // namespace paddle
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::paddle
 
 PADDLE_FRONTEND_C_API FrontEndVersion get_api_version() {
     return OV_FRONTEND_API_VERSION;
@@ -579,7 +575,7 @@ PADDLE_FRONTEND_C_API void* get_front_end_data() {
 #ifndef OPENVINO_DEBUG_ENABLE
     // disable protobuf logging
 #    ifdef OV_PROTOBUF_ABSL_IS_USED
-    absl::SetGlobalVLogLevel(0);
+    absl::SetMinLogLevel(absl::LogSeverityAtLeast::kInfinity);
 #    else
     google::protobuf::SetLogHandler(nullptr);
 #    endif

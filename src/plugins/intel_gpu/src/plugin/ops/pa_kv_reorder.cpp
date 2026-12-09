@@ -79,9 +79,9 @@ static void CreatePA_KV_ReorderOp(ProgramBuilder& p, const std::shared_ptr<ov::o
                     "[GPU] pa_kv_reorder expects 4D value cache, got rank ", value_cache_ps.rank());
 
     const auto& rt_info = op->get_rt_info();
-    const auto k_head_size_id = "k_head_size";
-    const auto v_head_size_id = "v_head_size";
-    const auto num_k_heads_id = "num_k_heads";
+    const auto* const k_head_size_id = "k_head_size";
+    const auto* const v_head_size_id = "v_head_size";
+    const auto* const num_k_heads_id = "num_k_heads";
 
     OPENVINO_ASSERT(rt_info.find(k_head_size_id) != rt_info.end() &&
                     rt_info.find(v_head_size_id) != rt_info.end() &&
@@ -93,7 +93,7 @@ static void CreatePA_KV_ReorderOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     const size_t v_head_size = rt_info.at(v_head_size_id).as<int64_t>();
     const size_t kv_heads_num = rt_info.at(num_k_heads_id).as<int64_t>();
 
-    const size_t block_size = prim.has_xattention ? cldnn::paged_attention::block_size_xattn : cldnn::paged_attention::block_size;
+    const size_t block_size = cldnn::paged_attention::get_block_size(prim.has_xattention);
 
     prim.kv_heads_num = kv_heads_num;
     if (prim.is_kv_compressed) {

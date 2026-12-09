@@ -53,6 +53,15 @@ def get_models_list(file_name: str):
                 f'Incorrect model info fields {items}. It must contain either 2 or 4 or more than 4 fields.'
     return models
 
+
+def model_list_path(models_dir: str, list_name: str):
+    if 'NPU' in os.environ.get("TEST_DEVICE", ""):
+        npu_list = os.path.join(models_dir, "npu_" + list_name)
+        if os.path.isfile(npu_list):
+            return npu_list
+    return os.path.join(models_dir, list_name)
+
+
 def get_skipped_model_links(file_name: str):
     return {line_items[1] for line_items in parse_list_file(file_name)}
 
@@ -116,6 +125,31 @@ def cleanup_dir(dir: str):
                 shutil.rmtree(file_path)
         except Exception as e:
             pass
+
+
+def list_hf_cache_entries(cache_dir: str) -> set:
+    entries = set()
+    if not os.path.isdir(cache_dir):
+        return entries
+    for root, dir_names, file_names in os.walk(cache_dir):
+        rel_root = os.path.relpath(root, cache_dir)
+        for name in dir_names + file_names:
+            entries.add(os.path.normpath(os.path.join(rel_root, name)))
+    return entries
+
+
+def cleanup_new_hf_cache_entries(cache_dir: str, known_entries: set):
+    removed = []
+    for entry in sorted(list_hf_cache_entries(cache_dir) - known_entries):
+        # Entries inside an already removed new directory are gone together with it
+        if any(entry.startswith(parent + os.sep) for parent in removed):
+            continue
+        path = os.path.join(cache_dir, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+            removed.append(entry)
+        elif os.path.lexists(path):
+            os.unlink(path)
 
 
 def round_num(n: float) -> str:

@@ -12,6 +12,7 @@
 
 #include <string>
 #include <map>
+#include <unordered_set>
 #include <vector>
 #include <memory>
 #include <atomic>
@@ -61,7 +62,7 @@ struct TensorWrapper {
     size_t actual_size;
 };
 
-// Couples the lazily-allocated user-input map with its mutex so the map is reachable only
+// Couples a lazily-allocated user tensor map with its mutex so the map is reachable only
 // through a held lock: read() takes a shared lock (read-only view), write() an exclusive one.
 class GuardedMap {
 public:
@@ -106,7 +107,7 @@ public:
     std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override;
 
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override;
-    void set_tensors_impl(const ov::Output<const ov::Node> port, const std::vector<ov::SoPtr<ov::ITensor>>& tensors) override;
+    void set_tensors_impl(ov::Output<const ov::Node> port, const std::vector<ov::SoPtr<ov::ITensor>>& tensors) override;
 
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override;
 
@@ -127,10 +128,13 @@ private:
     // an exclusive lock on m_user_inputs.
     void ensure_input_allocated(size_t input_idx) const;
 
+    // Materializes a deferred (lazy) static output slot on first access (get_tensor/enqueue).
+    void ensure_output_allocated(size_t output_idx) const;
+
     // Mutable so the const lazy-alloc path (get_tensor) can take a write lock.
     // Self-guarding: reachable only via read()/write(), which lock internally.
     mutable GuardedMap m_user_inputs;
-    std::unordered_map<size_t, TensorWrapper> m_user_outputs;
+    mutable GuardedMap m_user_outputs;
 
     std::unordered_map<size_t, TensorWrapper> m_plugin_inputs;
     std::unordered_map<size_t, TensorWrapper> m_plugin_outputs;
@@ -142,6 +146,8 @@ private:
 
     std::map<cldnn::primitive_id, cldnn::network_output> m_internal_outputs;
     VariablesMap m_variables;
+    /// beam_idx inputs that must be the identity (KV caches read without their beam table), checked on enqueue
+    std::unordered_set<cldnn::primitive_id> m_identity_beam_idx_inputs;
 
     std::shared_ptr<Graph> m_graph;
     RemoteContextImpl::Ptr m_context = nullptr;
@@ -154,7 +160,8 @@ private:
     std::vector<cldnn::event::ptr> prepare_input(const std::string& internal_name,
                                                  size_t input_idx,
                                                  const ov::Output<const ov::Node>& port,
-                                                 const TensorWrapper& user_tensor_wrapper);
+                                                 const TensorWrapper& user_tensor_wrapper,
+                                                 bool is_temporary_repacked_input = false);
     std::vector<cldnn::event::ptr> prepare_output(size_t output_idx, const ov::Output<const ov::Node>& port, const TensorWrapper& user_tensor_wrapper);
     std::vector<cldnn::event::ptr> prepare_batched_input(size_t input_idx,
                                                          const ov::Output<const ov::Node>& port,
@@ -165,19 +172,39 @@ private:
                                                 const ov::PartialShape& pshape,
                                                 ov::element::Type element_type,
                                                 bool need_lockable_mem) const;
-    std::shared_ptr<ov::ITensor> reinterpret_device_tensor(std::shared_ptr<RemoteTensorImpl> tensor, const ov::Shape new_shape) const;
+    std::shared_ptr<ov::ITensor> reinterpret_device_tensor(std::shared_ptr<RemoteTensorImpl> tensor, ov::Shape new_shape) const;
     std::shared_ptr<ov::ITensor> create_host_tensor(const ov::PartialShape& port_shape, const ov::element::Type& port_element_type) const;
-    std::shared_ptr<ov::ITensor> create_device_tensor(const ov::PartialShape& pshape, ov::element::Type element_type, bool need_lockable_memory = false) const;
+    std::shared_ptr<ov::ITensor> create_device_tensor(const ov::PartialShape& port_shape,
+                                                      ov::element::Type element_type,
+                                                      bool need_lockable_memory = false) const;
 
     void allocate_inputs();
     void allocate_outputs();
     void allocate_states();
     void allocate_input(size_t input_idx, GuardedMap::map_t& user_inputs);
-    void allocate_output(const ov::Output<const ov::Node>& port, size_t output_idx);
+    void allocate_output(const ov::Output<const ov::Node>& port,
+                         size_t output_idx,
+                         GuardedMap::map_t& user_outputs);
     cldnn::event::ptr copy_output_data(cldnn::memory::ptr src, ov::ITensor& dst) const;
 
     void init_mappings();
     bool is_batched_input(const ov::Output<const ov::Node>& port) const;
+
+    // Reject partial/offset or multiple exact overlaps; compare host tensors and RemoteTensorImpl by GPU memory range.
+    // Validate a single exact overlap downstream; output_capacity_bytes covers tail space after shrink/grow.
+    bool can_use_caller_output_memory(const std::shared_ptr<ov::ITensor>& output_tensor, size_t output_capacity_bytes);
+    // Checks the exact overlap left by can_use_caller_output_memory() against the graph via network::may_alias().
+    bool may_bind_caller_output(const std::string& output_id, const void* output_ptr) const;
+
+    struct InputAliasRange {
+        const void* ptr;
+        size_t size;
+        size_t port_idx;
+    };
+    // Rebuilt every enqueue(): a host tensor may reallocate on set_shape() without set_tensor().
+    std::vector<InputAliasRange> m_input_alias_ranges;
+    bool m_input_alias_ranges_valid = false;
+
     uint64_t total_output_bytes = 0;
 
     // Per-output-port OutputMemoryBlock for zero-copy dynamic output.

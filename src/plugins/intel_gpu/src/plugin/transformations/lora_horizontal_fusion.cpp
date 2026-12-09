@@ -4,23 +4,18 @@
 
 #include "lora_horizontal_fusion.hpp"
 
-#include "openvino/core/rt_info.hpp"
-#include "openvino/pass/pattern/op/or.hpp"
-#include "openvino/pass/pattern/op/wrap_type.hpp"
+#include <algorithm>
 
 #include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/variadic_split.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/split.hpp"
-#include "openvino/op/variadic_split.hpp"
+#include "openvino/pass/pattern/op/or.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 
 namespace {
 void copy_runtime_info_from_outputs(const ov::OutputVector& from, const std::shared_ptr<ov::Node>& to) {
@@ -57,19 +52,14 @@ LoRAHorizontalFusion::LoRAHorizontalFusion() {
             const auto& variable_alpha =
                 ov::as_type_ptr<ov::op::util::ReadValueBase>(multiply->get_input_node_shared_ptr(alpha_idx));                 check(variable_alpha)
 
-            const auto& variable_a = ov::as_type_ptr<ov::op::util::ReadValueBase>(matmul1->get_input_node_shared_ptr(1));     check(variable_a)
+            const auto& variable_a = ov::as_type_ptr<ov::op::util::ReadValueBase>(matmul1->get_input_node_shared_ptr(1));
 
             #undef check
-            return true;
+            return variable_a != nullptr;
         };
 
-        for (const auto& user : split_node->get_users()) {
-            if (!is_lora_pattern(user)) {
-                return false;
-            }
-        }
-
-        return true;
+        const auto users = split_node->get_users();
+        return std::all_of(users.begin(), users.end(), is_lora_pattern);
     };
 
     auto lora_input = any_input();

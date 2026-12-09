@@ -10,10 +10,11 @@
 
 #include <mutex>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
+#include "intel_npu/common/iprofiling_decoder.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "openvino/runtime/so_ptr.hpp"
 #include "ze_graph_ext_wrappers.hpp"
 
 namespace intel_npu {
@@ -25,14 +26,15 @@ public:
           const GraphDescriptor& graphDesc,
           NetworkMetadata metadata,
           std::optional<ov::Tensor> blob,
-          const FilteredConfig& config,
           const std::optional<std::string>& compatibilityDescriptor = std::nullopt,
           const bool blobIsPersistent = false,
-          const bool calledFromWeightlessGraph = false);
+          const std::shared_ptr<IProfilingDecoder>& profilingDecoder = nullptr);
 
     std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const override;
 
     std::vector<ov::ProfilingInfo> process_profiling_output(const std::vector<uint8_t>& profData) const override;
+
+    bool has_profiling_decoder() const override;
 
     void set_argument_value(uint32_t id, const void* data) const override;
     void set_argument_value_with_strides(uint32_t id,
@@ -46,6 +48,8 @@ public:
 
     CommandQueueDesc get_command_queue_desc() const override;
     void set_workload_type(const ov::WorkloadType workloadType) override;
+    void set_qos(const ov::QoS qos) override;
+    ov::QoSInfo get_qos_info() const override;
     void set_model_priority(const ov::hint::Priority modelPriority) override;
 
     void set_last_submitted_event(const std::shared_ptr<Event>& event, size_t indexOfCommandList) override;
@@ -68,9 +72,11 @@ public:
     ~Graph() override;
 
 protected:
-    void initialize_impl(const FilteredConfig& config) override;
+    void initialize_impl(const Config& config) override;
 
-    bool release_blob(const FilteredConfig& config);
+    CommandQueueDesc create_command_queue_desc(const CommandQueueParams& commandQueueParams) const;
+
+    bool release_blob(const Config& config);
     std::optional<size_t> determine_batch_size();
 
     std::shared_ptr<ZeGraphExtWrappers> _zeGraphExt;
@@ -91,6 +97,8 @@ protected:
 
     std::optional<ov::Tensor> _blob;
     std::optional<std::string> _compatibilityDescriptor;
+
+    std::shared_ptr<IProfilingDecoder> _profilingDecoder;
 
     // In the case of the import path, the blob is released after graph initialization so it can not be any longer
     // exported

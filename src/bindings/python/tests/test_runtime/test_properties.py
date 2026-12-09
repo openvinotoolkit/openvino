@@ -21,6 +21,8 @@ import openvino.properties.streams as streams
 from openvino import Core, Type, OVAny
 from openvino import properties
 
+from tests.utils.helpers import get_relu_model
+
 
 ###
 # Base properties API
@@ -138,6 +140,17 @@ def test_properties_rw_base():
                 (intel_auto.SchedulePolicy.DEFAULT, "SchedulePolicy.DEVICE_PRIORITY", 1),
             ),
         ),
+        (
+            props.QoS,
+            (
+                (props.QoS.DEFAULT, "QoS.DEFAULT", 0),
+                (props.QoS.HIGH, "QoS.HIGH", 1),
+                (props.QoS.MEDIUM, "QoS.MEDIUM", 2),
+                (props.QoS.LOW, "QoS.LOW", 3),
+                (props.QoS.UTILITY, "QoS.UTILITY", 4),
+                (props.QoS.ECO, "QoS.ECO", 5),
+            ),
+        ),
     ],
 )
 def test_properties_enums(ov_enum, expected_values):
@@ -212,7 +225,8 @@ def test_conflicting_enum(proxy_enums, expected_values):
         (intel_npu.device_total_mem_size, "NPU_DEVICE_TOTAL_MEM_SIZE"),
         (intel_npu.driver_version, "NPU_DRIVER_VERSION"),
         (intel_npu.compiler_version, "NPU_COMPILER_VERSION"),
-        (intel_npu.max_tiles, "NPU_MAX_TILES")
+        (intel_npu.max_tiles, "NPU_MAX_TILES"),
+        (props.qos_info, "QOS_INFO"),
     ],
 )
 def test_properties_ro(ov_property_ro, expected_value):
@@ -420,6 +434,16 @@ def test_properties_ro(ov_property_ro, expected_value):
                 (0, False),
             ),
         ),
+        (
+            intel_auto.compile_for_all,
+            "COMPILE_FOR_ALL",
+            (
+                (True, True),
+                (False, False),
+                (1, True),
+                (0, False),
+            ),
+        ),
         (device.id, "DEVICE_ID", (("0", "0"),)),
         (
             log.level,
@@ -548,6 +572,104 @@ def test_properties_rw(ov_property_rw, expected_value, test_values):
 ###
 # Special cases
 ###
+def test_properties_qos_info():
+    # QoSInfo is output-only: it is returned by ov::qos_info and cannot be constructed from Python
+    with pytest.raises(TypeError):
+        props.QoSInfo()
+    assert isinstance(props.QoSInfo.level, property)
+    assert isinstance(props.QoSInfo.is_overridden, property)
+    assert props.QoSInfo.level.fset is None
+    assert props.QoSInfo.is_overridden.fset is None
+    # __eq__ is defined without __hash__, so instances are intentionally unhashable
+    assert props.QoSInfo.__hash__ is None
+
+
+@pytest.mark.parametrize("level", [props.QoS.DEFAULT, props.QoS.HIGH, props.QoS.MEDIUM,
+                                   props.QoS.LOW, props.QoS.UTILITY, props.QoS.ECO])
+def test_properties_qos(level):
+    # Access through the public openvino.properties module, which wraps the binding in Property
+    assert props.qos == "QOS"
+    assert props.qos() == "QOS"
+
+    property_tuple = props.qos(level)
+    assert property_tuple[0] == "QOS"
+    assert property_tuple[1].value == level
+
+
+@pytest.mark.parametrize("level", [props.QoS.DEFAULT, props.QoS.HIGH, props.QoS.MEDIUM,
+                                   props.QoS.LOW, props.QoS.UTILITY, props.QoS.ECO])
+def test_properties_qos_from_ov_any(level):
+    # ov::Any holding ov::QoS must convert back to the Python QoS enum, not a string or int
+    value = OVAny(level).value
+    assert isinstance(value, props.QoS)
+    assert value == level
+
+
+def test_properties_qos_in_config_dict():
+    config = dict([props.qos(props.QoS.ECO)])  # noqa: C406
+    assert list(config.keys()) == ["QOS"]
+    assert config["QOS"].value == props.QoS.ECO
+
+
+# The qos_info tests below need a device that supports QOS (NPU with the command queue QoS driver extension).
+# Python tests do not run on such a device in CI, so these tests are always skipped there and must be run manually,
+def skip_if_qos_not_supported(core, device):
+    # QOS is registered only by devices (and drivers) that support Quality of Service
+    if props.qos() not in core.get_property(device, props.supported_properties):
+        pytest.skip(f"{device} does not support the {props.qos()} property")
+
+
+@pytest.mark.parametrize("level", [props.QoS.HIGH, props.QoS.MEDIUM, props.QoS.LOW,
+                                   props.QoS.UTILITY, props.QoS.ECO])
+def test_properties_qos_info_requested_level(device, level):
+    core = Core()
+    skip_if_qos_not_supported(core, device)
+    compiled_model = core.compile_model(get_relu_model(), device, dict([props.qos(level)]))  # noqa: C406
+
+    info = compiled_model.get_property(props.qos_info)
+    assert isinstance(info, props.QoSInfo)
+    # The driver/OS may adjust the effective level, so only require a concrete level, not the requested one
+    assert info.level != props.QoS.DEFAULT
+    assert info.is_overridden is True
+    assert str(info.level).split(".")[-1] in repr(info)
+
+
+def test_properties_qos_info_driver_default(device):
+    core = Core()
+    skip_if_qos_not_supported(core, device)
+    compiled_model = core.compile_model(get_relu_model(), device)
+
+    info = compiled_model.get_property(props.qos_info)
+    # The reported level is the resolved driver/OS default, never DEFAULT
+    assert info.level != props.QoS.DEFAULT
+    assert info.is_overridden is False
+
+
+def test_properties_qos_info_equality_and_immutability(device):
+    core = Core()
+    skip_if_qos_not_supported(core, device)
+    compiled_model = core.compile_model(get_relu_model(), device, dict([props.qos(props.QoS.LOW)]))  # noqa: C406
+
+    info = compiled_model.get_property(props.qos_info)
+    assert info.is_overridden is True
+    assert info == compiled_model.get_property(props.qos_info)
+    assert info != "LOW"
+
+    # Resetting to DEFAULT clears the override, so is_overridden is guaranteed to change
+    compiled_model.set_property(dict([props.qos(props.QoS.DEFAULT)]))  # noqa: C406
+    updated_info = compiled_model.get_property(props.qos_info)
+    assert updated_info.level != props.QoS.DEFAULT
+    assert updated_info.is_overridden is False
+    assert updated_info != info
+
+    with pytest.raises(AttributeError):
+        info.level = props.QoS.ECO
+    with pytest.raises(AttributeError):
+        info.is_overridden = False
+    with pytest.raises(TypeError):
+        hash(info)
+
+
 def test_compiled_blob_property():
     assert hints.compiled_blob == "COMPILED_BLOB"
     compiled_blob = hints.compiled_blob(ov.Tensor(Type.u8, [2, 5]))
@@ -590,6 +712,98 @@ def test_properties_device_properties():
            "GPU": make_dict(streams.num(1), hints.inference_precision(Type.f16))},
           {"CPU": {"INFERENCE_PRECISION_HINT": Type.f32, "NUM_STREAMS": streams.Num(2)},
            "GPU": {"INFERENCE_PRECISION_HINT": Type.f16, "NUM_STREAMS": streams.Num(1)}})
+
+
+def test_properties_devices_utilization_threshold():
+    # Assert the property name is correctly registered
+    assert intel_auto.devices_utilization_threshold == "DEVICES_UTILIZATION_THRESHOLD"
+
+    def check(value1, value2):
+        ret = intel_auto.devices_utilization_threshold(value1)
+        assert ret[0] == "DEVICES_UTILIZATION_THRESHOLD"
+        assert ret[1].value == value2
+
+    # Test cases for different input formats and expected outputs
+    check({"GPU": 88}, {"GPU": 88})
+    check({"CPU": 75, "GPU": 88}, {"CPU": 75, "GPU": 88})
+    with pytest.raises(TypeError) as e:
+        value = {"GPU": "75"}
+        intel_auto.devices_utilization_threshold(value)
+    assert "incompatible function arguments" in str(e.value)
+
+    with pytest.raises(TypeError) as e:
+        value = {23: "CPU"}
+        intel_auto.devices_utilization_threshold(value)
+    assert "incompatible function arguments" in str(e.value)
+
+
+def test_properties_perf_curve_table():
+    # Assert the property name is correctly registered
+    assert intel_auto.perf_curve_table == "PERF_CURVE_TABLE"
+
+    def check(value1, value2):
+        ret = intel_auto.perf_curve_table(value1)
+        assert ret[0] == "PERF_CURVE_TABLE"
+        assert ret[1].value == value2
+
+    # Nested dict form: device -> {utilization: score}
+    check({"CPU": {0: 0.0, 100: 100.0}}, {"CPU": {0: 0.0, 100: 100.0}})
+    check({"CPU": {50: 25.5}, "NPU": {50: 40.0}},
+          {"CPU": {50: 25.5}, "NPU": {50: 40.0}})
+
+    # String form is accepted and parsed to the same nested map.
+    check("{CPU:{0:0,100:100}}", {"CPU": {0: 0.0, 100: 100.0}})
+
+    # bool is accepted as int/float (bool is an int subclass in Python).
+    check({"CPU": {True: 1.0}}, {"CPU": {1: 1.0}})
+    check({"CPU": {10: True}}, {"CPU": {10: 1.0}})
+
+    # Type mismatches are rejected by pybind11's overload dispatch with TypeError.
+    with pytest.raises(TypeError) as e:
+        intel_auto.perf_curve_table({23: {0: 1.0}})
+    assert "incompatible function arguments" in str(e.value)
+
+    with pytest.raises(TypeError) as e:
+        intel_auto.perf_curve_table({"CPU": {0: "high"}})
+    assert "incompatible function arguments" in str(e.value)
+
+
+def test_properties_perf_curve_table_set_property_roundtrip():
+    core = Core()
+    # AUTO is a bundled virtual plugin; skip if it cannot be loaded in this environment.
+    try:
+        core.get_property("AUTO", props.supported_properties)
+    except RuntimeError:
+        pytest.skip("AUTO plugin is not available in this environment")
+
+    # Dict form: the helper builds a typed PerfCurveTable, so set/get round-trips to a dict.
+    expected = {"CPU": {0: 0.0, 100: 100.0}, "NPU": {50: 40.0}}
+    core.set_property("AUTO", intel_auto.perf_curve_table(expected))
+    assert core.get_property("AUTO", intel_auto.perf_curve_table) == expected
+
+    # Helper string form is parsed to the same typed map before it is set.
+    core.set_property("AUTO", intel_auto.perf_curve_table("{CPU:{0:0,100:100}}"))
+    assert core.get_property("AUTO", intel_auto.perf_curve_table) == {"CPU": {0: 0.0, 100: 100.0}}
+
+    # Raw string in a property dict exercises py_object_to_any -> validator parsing.
+    core.set_property("AUTO", {"PERF_CURVE_TABLE": "{NPU:{0:0,100:50}}"})
+    assert core.get_property("AUTO", intel_auto.perf_curve_table) == {"NPU": {0: 0.0, 100: 50.0}}
+
+    # Semantic rules are enforced by PerfCurveTableValidator at set_property time.
+    with pytest.raises(RuntimeError):
+        core.set_property("AUTO", intel_auto.perf_curve_table({"CPU": {}}))        # empty curve
+    with pytest.raises(RuntimeError):
+        core.set_property("AUTO", intel_auto.perf_curve_table({"XXX": {0: 1.0}}))  # non-whitelisted device
+    with pytest.raises(RuntimeError):
+        core.set_property("AUTO", {"PERF_CURVE_TABLE": "not-a-valid-table"})       # unparsable string
+
+
+def test_properties_low_power_device():
+    assert intel_auto.low_power_device == "LOW_POWER_DEVICE"
+
+    property_tuple = intel_auto.low_power_device("NPU")
+    assert property_tuple[0] == "LOW_POWER_DEVICE"
+    assert property_tuple[1].value == "NPU"
 
 
 def test_properties_streams():

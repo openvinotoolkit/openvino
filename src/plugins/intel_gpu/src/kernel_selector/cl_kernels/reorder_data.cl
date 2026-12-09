@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#define IS_F8 (F8E5M2_INPUT || F8E4M3_INPUT || F8E8M0_INPUT || F8E5M2_OUTPUT || F8E4M3_OUTPUT || F8E8M0_OUTPUT)
+#define IS_FP4 (F4E2M1_INPUT || F4E2M1_OUTPUT)
 
-#if IS_F8
-#include "include/batch_headers/common.cl"
-#include "include/f8_utils.cl"
+#if IS_FP4
+#include "include/f4_utils.cl"
 #endif
 
 #include "include/reshape_dims.cl"
@@ -160,8 +159,19 @@ KERNEL (reorder_data)(
     #elif defined UINT4_INPUT
         const uint uint4_idx = input_idx >> 1;
         OUTPUT_COMPUTE_TYPE res_tmp = TO_OUTPUT_REORDER_COMPUTE_TYPE(convert_as_uint4_float(input[uint4_idx], input_idx));
-    #elif (F8E5M2_INPUT || F8E4M3_INPUT || F8E8M0_INPUT)
-            OUTPUT_COMPUTE_TYPE res_tmp = TO_OUTPUT_REORDER_COMPUTE_TYPE(_convert_float(input[input_idx]));
+    #elif defined UINT2_INPUT
+        const uint uint2_byte_idx = input_idx >> 2;
+        OUTPUT_COMPUTE_TYPE res_tmp = TO_OUTPUT_REORDER_COMPUTE_TYPE(convert_as_uint2_float(input[uint2_byte_idx], input_idx));
+    #elif F4E2M1_INPUT
+        // FP4 unpacking: 2 elements per byte
+        const uint byte_idx = input_idx / 2;
+        const uint sub_idx = input_idx % 2;
+        const uint shift = sub_idx * 4;
+
+        uchar packed_byte = ((const __global uchar*)input)[byte_idx];
+        uchar val_u8 = (packed_byte >> shift) & 0x0F;
+
+        OUTPUT_COMPUTE_TYPE res_tmp = TO_OUTPUT_REORDER_COMPUTE_TYPE(_convert_float(as_fp4e2m1_t(val_u8)));
     #else
         CALC_TYPE res_tmp = TO_CALC_TYPE(DECODE_INPUT_REORDER_COMPUTE_TYPE(input[input_idx]));
     #endif
@@ -233,11 +243,6 @@ KERNEL (reorder_data)(
         #define __TO_OUTPUT_REORDER_TYPE(res) TO_OUTPUT_REORDER_TYPE_SAT(res)
     #endif
 	    #define __TO_OUTPUT_REORDER_COMPUTE_TYPE(res) __TO_OUTPUT_REORDER_TYPE(res)
-    #elif F8E5M2_OUTPUT || F8E4M3_OUTPUT || F8E8M0_OUTPUT
-        // fp8 encoders are overloaded on float/half only; a non-float `res` (e.g. uchar from an integer
-        // input) makes the call ambiguous, so encode from float. (f8->f8 identity is handled below.)
-        #define __TO_OUTPUT_REORDER_TYPE(res) TO_OUTPUT_REORDER_TYPE(convert_float(res))
-		#define __TO_OUTPUT_REORDER_COMPUTE_TYPE(res) __TO_OUTPUT_REORDER_TYPE(res)
     #else
         #define __TO_OUTPUT_REORDER_TYPE(res) TO_OUTPUT_REORDER_TYPE(res)
 		#define __TO_OUTPUT_REORDER_COMPUTE_TYPE(res) TO_OUTPUT_REORDER_COMPUTE_TYPE(res)
@@ -247,6 +252,36 @@ KERNEL (reorder_data)(
         OUTPUT_REORDER_TYPE res = __TO_OUTPUT_REORDER_TYPE(res_tmp);
         FUSED_OPS;
         output[output_idx] = FUSED_OPS_RESULT;
+    #elif F4E2M1_OUTPUT
+        // FP4 packing: 2 elements per byte
+        OUTPUT_TYPE val_fp_out = ACTIVATION_TYPED(OUTPUT_REORDER, __TO_OUTPUT_REORDER_TYPE(res), ACTIVATION_PARAMS_TYPED);
+        half val_half_out = (half)val_fp_out;
+        fp4e2m1_t val_fp4_out = _convert_fp4e2m1_t(val_half_out);
+        uchar val_u8_out = val_fp4_out.data;
+
+        volatile __global uint* output_u32 = (volatile __global uint*)output;
+        uint main_idx_out = output_idx / 8;
+        uint sub_idx_u32_out = output_idx % 8;
+        uint shift_u32_out = sub_idx_u32_out * 4;
+        uint val_u32_out = (uint)(val_u8_out & 0x0F);
+        
+        atomic_and(&output_u32[main_idx_out], ~(0x0F << shift_u32_out));
+        atomic_or(&output_u32[main_idx_out], (val_u32_out << shift_u32_out));
+    #elif defined(UINT2_OUTPUT)
+        OUTPUT_TYPE val_char = __TO_OUTPUT_REORDER_TYPE(res_tmp);
+        int val_i32 = convert_int(val_char);
+        #if !CONVERT_TRUNCATE
+            val_i32 = clamp(val_i32, 0, 3);
+        #endif
+        uint val_u32 = (uint)(val_i32 & 0x03);
+
+        volatile __global uint* output_u32 = (volatile __global uint*)output;
+        uint main_idx = output_idx / 16;
+        uint sub_idx  = output_idx % 16;
+        uint shift    = sub_idx * 2;
+
+        atomic_and(&output_u32[main_idx], ~(0x03u << shift));
+        atomic_or(&output_u32[main_idx], (val_u32 << shift));
     #elif defined(INT4_OUTPUT) || defined(UINT4_OUTPUT)
         OUTPUT_TYPE val_char = __TO_OUTPUT_REORDER_TYPE(res_tmp);
         int val_i32 = convert_int(val_char);
@@ -268,10 +303,6 @@ KERNEL (reorder_data)(
 
         atomic_and(&output_u32[main_idx], ~(0x0F << shift));
         atomic_or(&output_u32[main_idx], (val_u32 << shift));
-    #elif (F8E5M2_INPUT && F8E5M2_OUTPUT) || (F8E4M3_INPUT && F8E4M3_OUTPUT) || (F8E8M0_INPUT && F8E8M0_OUTPUT)
-        // f8->f8 layout reorder: `res` is already the fp8 OUTPUT_TYPE, so store it directly. Re-encoding
-        // via TO_OUTPUT_TYPE/ACTIVATION has no overload for the fp8 struct (and a copy needs none).
-        output[output_idx] = res_tmp;
     #else
         output[output_idx] = TO_OUTPUT_REORDER_TYPE(ACTIVATION_TYPED(OUTPUT_REORDER, __TO_OUTPUT_REORDER_COMPUTE_TYPE(res_tmp), ACTIVATION_PARAMS_TYPED));
     #endif

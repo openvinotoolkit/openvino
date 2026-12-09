@@ -66,6 +66,8 @@ class OVDict(Mapping):
         # or alternatively:
         out1, out2, out3, _ = request.infer(inputs).to_tuple()
     """
+    __slots__ = ("_dict", "_names", "__weakref__")
+
     def __init__(self, _dict: dict[ConstOutput, np.ndarray]) -> None:
         self._dict = _dict
         self._names: Optional[dict[ConstOutput, set[str]]] = None
@@ -135,12 +137,12 @@ class OVDict(Mapping):
         return tuple(self._names.values())
 
     def to_dict(self) -> dict[ConstOutput, np.ndarray]:
-        """Return underlaying native dictionary.
+        """Return a shallow copy of the underlying native dictionary.
 
         Function performs shallow copy, thus any modifications to
         returned values may affect this class as well.
         """
-        return self._dict
+        return dict(self._dict)
 
     def to_tuple(self) -> tuple:
         """Convert values of this dictionary to a tuple."""

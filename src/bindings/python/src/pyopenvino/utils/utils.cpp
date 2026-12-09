@@ -7,10 +7,13 @@
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
+#include <cmath>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "Python.h"
@@ -19,6 +22,7 @@
 #include "openvino/frontend/decoder.hpp"
 #include "openvino/frontend/graph_iterator.hpp"
 #include "openvino/runtime/intel_cpu/properties.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 
@@ -184,6 +188,10 @@ py::object from_ov_any(const ov::Any& any) {
     else if (any.is<std::map<std::string, std::string>>()) {
         return py::cast(any.as<std::map<std::string, std::string>>());
     }
+    // Check for std::map<std::string, unsigned>
+    else if (any.is<std::map<std::string, unsigned>>()) {
+        return py::cast(any.as<std::map<std::string, unsigned>>());
+    }
     // Check for std::map<std::string, int>
     else if (any.is<std::map<std::string, int>>()) {
         return py::cast(any.as<std::map<std::string, int>>());
@@ -191,6 +199,10 @@ py::object from_ov_any(const ov::Any& any) {
     // Check for std::map<std::string, uint64_t>
     else if (any.is<std::map<std::string, uint64_t>>()) {
         return py::cast(any.as<std::map<std::string, uint64_t>>());
+    }
+    // Check for ov::intel_auto::PerfCurveTable (std::map<std::string, std::map<unsigned, float>>)
+    else if (any.is<ov::intel_auto::PerfCurveTable>()) {
+        return py::cast(any.as<ov::intel_auto::PerfCurveTable>());
     }
     // Check for std::map<element::Type, float>
     else if (any.is<std::map<ov::element::Type, float>>()) {
@@ -261,6 +273,10 @@ py::object from_ov_any(const ov::Any& any) {
         return py::cast(any.as<ov::WorkloadType>());
     } else if (any.is<ov::CacheMode>()) {
         return py::cast(any.as<ov::CacheMode>());
+    } else if (any.is<ov::QoS>()) {
+        return py::cast(any.as<ov::QoS>());
+    } else if (any.is<ov::QoSInfo>()) {
+        return py::cast(any.as<ov::QoSInfo>());
     } else if (any.is<ov::device::UUID>()) {
         std::stringstream uuid_stream;
         uuid_stream << any.as<ov::device::UUID>();
@@ -288,9 +304,56 @@ py::object from_ov_any(const ov::Any& any) {
         return py::cast(any.as<ov::frontend::type::PyScalar>());
     } else if (any.is<ov::Tensor>()) {
         return py::cast(any.as<ov::Tensor>());
+    } else if (any.is<void*>()) {
+        return py::int_(reinterpret_cast<uintptr_t>(any.as<void*>()));
     } else {
         PyErr_SetString(PyExc_TypeError, "Failed to convert parameter to Python representation!");
         return py::cast<py::object>((PyObject*)NULL);
+    }
+}
+
+template <typename T, ov::PropertyMutability mutability>
+static bool is_pointer(const ov::Property<T, mutability>& property, const std::string& name) {
+    return std::is_same_v<T, void*> && name == property.name();
+}
+
+// ov::intel_gpu::os_handle and ov::intel_gpu::dev_object_handle are void* only on Windows.
+static bool is_pointer_property(const std::string& name) {
+    return is_pointer(ov::intel_gpu::ocl_context, name) || is_pointer(ov::intel_gpu::ocl_queue, name) ||
+           is_pointer(ov::intel_gpu::va_device, name) || is_pointer(ov::intel_gpu::mem_handle, name) ||
+           is_pointer(ov::intel_gpu::cpu_va, name) || is_pointer(ov::intel_gpu::os_handle, name) ||
+           is_pointer(ov::intel_gpu::dev_object_handle, name);
+}
+
+static void* to_pointer(const std::string& name, py::object value) {
+    constexpr auto expected_types = " property should be an int address, ctypes.c_void_p or None";
+    if (py::isinstance<ov::Any>(value)) {
+        value = from_ov_any(value.cast<const ov::Any&>());
+        if (!value) {
+            PyErr_Clear();
+            OPENVINO_THROW("The value of ", name, expected_types);
+        }
+    }
+    if (py::isinstance(value, py::module_::import("ctypes").attr("c_void_p"))) {
+        value = value.attr("value");
+    }
+    if (value.is_none()) {
+        return nullptr;
+    }
+    OPENVINO_ASSERT(
+        !py::isinstance<py::bool_>(value) && !py::isinstance(value, py::module_::import("numpy").attr("bool_")),
+        "The value of ",
+        name,
+        expected_types);
+    const auto index = py::reinterpret_steal<py::object>(PyNumber_Index(value.ptr()));
+    if (!index) {
+        PyErr_Clear();
+        OPENVINO_THROW("The value of ", name, expected_types);
+    }
+    try {
+        return reinterpret_cast<void*>(index.cast<uintptr_t>());
+    } catch (const py::cast_error&) {
+        OPENVINO_THROW("The value of ", name, " property should be an int address in range [0, ", UINTPTR_MAX, "]");
     }
 }
 
@@ -333,6 +396,36 @@ std::map<std::string, ov::Any> properties_to_any_map(const std::map<std::string,
         } else if (property.first == ov::hint::model.name()) {
             auto model = Common::utils::convert_to_model(property.second);
             properties_to_cpp[property.first] = std::static_pointer_cast<const ov::Model>(model);
+        } else if (property.first == ov::intel_auto::devices_utilization_threshold.name() &&
+                   py::isinstance<py::dict>(property.second)) {
+            std::map<std::string, unsigned> thresholds;
+            auto dict = py::cast<py::dict>(property.second);
+            for (const auto& item : dict) {
+                if (!py::isinstance<py::str>(item.first)) {
+                    OPENVINO_THROW("The key type of ",
+                                   ov::intel_auto::devices_utilization_threshold.name(),
+                                   " should be dict[str, int in [0, 100]] with string keys");
+                }
+                if (!py::isinstance<py::int_>(item.second) || py::isinstance<py::bool_>(item.second)) {
+                    OPENVINO_THROW("The value type of ",
+                                   ov::intel_auto::devices_utilization_threshold.name(),
+                                   " should be dict[str, int in [0, 100]] with integer values");
+                }
+                const auto key = py::str(item.first).cast<std::string>();
+                const auto value = py::cast<long long>(item.second);
+                if (value < 0 || value > 100) {
+                    OPENVINO_THROW("The value type of ",
+                                   ov::intel_auto::devices_utilization_threshold.name(),
+                                   " should be dict[str, int in [0, 100]]");
+                }
+                thresholds[key] = static_cast<unsigned>(value);
+            }
+            properties_to_cpp[property.first] = thresholds;
+        } else if (property.first == ov::intel_auto::perf_curve_table.name() &&
+                   py::isinstance<py::dict>(property.second)) {
+            properties_to_cpp[property.first] = property.second.cast<ov::intel_auto::PerfCurveTable>();
+        } else if (is_pointer_property(property.first)) {
+            properties_to_cpp[property.first] = to_pointer(property.first, property.second);
         } else {
             properties_to_cpp[property.first] = Common::utils::py_object_to_any(property.second);
         }
@@ -545,6 +638,8 @@ ov::Any py_object_to_any(const py::object& py_obj) {
         return py::cast<ov::streams::Num>(py_obj);
     } else if (py::isinstance<ov::WorkloadType>(py_obj)) {
         return py::cast<ov::WorkloadType>(py_obj);
+    } else if (py::isinstance<ov::QoS>(py_obj)) {
+        return py::cast<ov::QoS>(py_obj);
     } else if (py::isinstance<ov::intel_npu::CompilerType>(py_obj)) {
         return py::cast<ov::intel_npu::CompilerType>(py_obj);
     } else if (py::isinstance<ov::Tensor>(py_obj)) {

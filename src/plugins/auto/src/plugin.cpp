@@ -3,30 +3,34 @@
 //
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-#include <string>
-#include <vector>
-#include <memory>
+#include "plugin.hpp"
+
+#include <algorithm>
+#include <cmath>
 #include <map>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <transformations/utils/utils.hpp>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
-#include <transformations/utils/utils.hpp>
-
+#include "auto_compiled_model.hpp"
+#include "auto_schedule.hpp"
+#include "cumulative_compiled_model.hpp"
+#include "cumulative_schedule.hpp"
+#include "itt.hpp"
+#include "utils/device_telemetry.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/runtime/auto/properties.hpp"
+#include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/device_id_parser.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/iremote_context.hpp"
-#include "openvino/runtime/compilation_context.hpp"
 #include "openvino/util/file_util.hpp"
-#include "plugin.hpp"
-#include "auto_schedule.hpp"
-#include "auto_compiled_model.hpp"
-#include "cumulative_compiled_model.hpp"
-#include "cumulative_schedule.hpp"
-#include "itt.hpp"
 
 namespace {
     const std::string get_model_precision(const std::shared_ptr<const ov::Model> &model) {
@@ -356,6 +360,9 @@ static const ov::Version version = {CI_BUILD_NUMBER, "openvino_auto_plugin"};
 OV_DEFINE_PLUGIN_CREATE_FUNCTION(ov::auto_plugin::Plugin, version)
 // ! [plugin:create_plugin_engine]
 
+// This plugin does not participate in device-name dispatch; export the probe as a stub.
+OV_DEFINE_PLUGIN_ENUMERATE_STUB()
+
 Plugin::Plugin() {
     set_device_name("AUTO");
 }
@@ -455,8 +462,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
     bool is_cumulative =
         (auto_s_context->m_performance_hint == ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT) ? true : false;
     std::list<DeviceInformation> devices_with_priority(support_devices.begin(), support_devices.end());
+    bool is_stateful_model = false;
     if (model_path.empty()) {
-        support_devices = filter_device_by_model(support_devices_by_property, model, load_config);
+        support_devices = filter_device_by_model(support_devices_by_property, model, load_config, is_stateful_model);
     } else {
         // AUTO / MULTI don't support caching explicitly, but can redirect this functionality to actual HW plugin
         LOG_INFO_TAG("compile model with model path");
@@ -479,8 +487,138 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
         }
         LOG_INFO_TAG("device:%s, priority:%ld", iter->device_name.c_str(), iter->device_priority);
     }
+    auto device_utilization_thresholds = load_config.get_property(ov::intel_auto::devices_utilization_threshold);
+    if (!device_utilization_thresholds.empty()) {
+        auto_s_context->m_selection_policy.utilization_thresholds.insert(device_utilization_thresholds.begin(),
+                                                                        device_utilization_thresholds.end());
+        for (const auto& item : device_utilization_thresholds) {
+            LOG_DEBUG_TAG("Device: %s. Utilization threshold: %s",
+                          item.first.c_str(),
+                          std::to_string(item.second).c_str());
+        }
+    }
+    // Values are already validated by PerfCurveTableValidator when the property is set, so no re-check here.
+    auto perf_curve_table = load_config.get_property(ov::intel_auto::perf_curve_table);
+    if (!perf_curve_table.empty()) {
+        auto_s_context->m_selection_policy.perf_curve_table = perf_curve_table;
+        LOG_DEBUG_TAG("PERF_CURVE_TABLE contains %s device curves", std::to_string(perf_curve_table.size()).c_str());
+        for (const auto& [device_key, curve] : perf_curve_table) {
+            LOG_DEBUG_TAG("PERF_CURVE_TABLE[%s] contains %s points", device_key.c_str(), std::to_string(curve.size()).c_str());
+            for (const auto& [utilization, score] : curve) {
+                LOG_DEBUG_TAG("PERF_CURVE_TABLE[%s]: utilization=%u, score=%lf", device_key.c_str(), utilization, score);
+            }
+        }
+    }
+    auto low_power_device = load_config.get_property(ov::intel_auto::low_power_device);
+    if (!low_power_device.empty()) {
+        OPENVINO_ASSERT(!is_meta_device(low_power_device),
+                        "The meta device should not be used as low_power_device: ",
+                        low_power_device);
+        try {
+            // prefer a candidate matching by exact or base name, so "GPU" keeps resolving to the listed GPU
+            const auto candidate = std::find_if(
+                devices_with_priority.begin(),
+                devices_with_priority.end(),
+                [&low_power_device](const DeviceInformation& device) {
+                    return device.device_name == low_power_device ||
+                           ov::DeviceIDParser(device.device_name).get_device_name() == low_power_device;
+                });
+            if (candidate != devices_with_priority.end()) {
+                auto_s_context->m_low_power_device = *candidate;
+            } else {
+                auto resolved_low_power_device = parse_meta_devices(low_power_device, full_property);
+                if (!resolved_low_power_device.empty())
+                    auto_s_context->m_low_power_device = resolved_low_power_device.front();
+            }
+        } catch (const ov::Exception& ex) {
+            LOG_WARNING_TAG("low_power_device '%s' is not available and will be ignored: %s",
+                            low_power_device.c_str(),
+                            ex.what());
+        }
+        if (auto_s_context->m_low_power_device)
+            LOG_INFO_TAG("low_power_device is set to %s", low_power_device.c_str());
+    }
     auto_s_context->m_startup_fallback = load_config.get_property(ov::intel_auto::enable_startup_fallback);
     auto_s_context->m_runtime_fallback = load_config.get_property(ov::intel_auto::enable_runtime_fallback);
+    auto_s_context->m_bind_buffer = load_config.get_property(ov::intel_auto::device_bind_buffer);
+    const bool has_resource_aware_property = !auto_s_context->m_selection_policy.utilization_thresholds.empty() ||
+                                             !auto_s_context->m_selection_policy.perf_curve_table.empty() ||
+                                             auto_s_context->m_low_power_device.has_value();
+    const auto& low_power_info = auto_s_context->m_low_power_device;
+    // there is nothing to switch to unless a second candidate or a low power device out of the candidates exists
+    const bool has_alternative_device =
+        support_devices.size() > 1 ||
+        (low_power_info.has_value() &&
+         std::none_of(support_devices.begin(), support_devices.end(), [&](const DeviceInformation& device) {
+             return device.unique_name == low_power_info->unique_name;
+         }));
+    const bool is_throughput = auto_s_context->m_performance_hint == ov::hint::PerformanceMode::THROUGHPUT;
+    const bool is_dynamic_candidate =
+        // dynamic selection requires an in-memory model and is incompatible with bind_buffer
+        model_path.empty() && !is_cumulative && !is_stateful_model && !auto_s_context->m_bind_buffer &&
+        !is_throughput && has_alternative_device && has_resource_aware_property;
+    // without the telemetry backend nothing could be evaluated, it would only serialize the inference
+    const bool telemetry_available = !is_dynamic_candidate || is_telemetry_available();
+    auto_s_context->m_dynamic_device_selection = is_dynamic_candidate && telemetry_available;
+    if (auto_s_context->m_dynamic_device_selection) {
+        auto_s_context->m_selection_policy.reserve_device = false;
+        LOG_INFO_TAG("[dynamic] per inference device selection enabled by the resource aware selection properties");
+        // load_config treats every property as user set by now, so read the explicit ones from the inputs
+        const auto is_enabled_by_user = [&](const auto& property) {
+            const auto iter = properties.find(property.name());
+            if (iter != properties.end()) {
+                return iter->second.template as<bool>();
+            }
+            return m_plugin_config.is_set_by_user(property) && m_plugin_config.get_property(property);
+        };
+        OPENVINO_ASSERT(!is_enabled_by_user(ov::intel_auto::enable_startup_fallback),
+                        "ENABLE_STARTUP_FALLBACK is not supported together with the resource aware device selection");
+        OPENVINO_ASSERT(!is_enabled_by_user(ov::intel_auto::enable_runtime_fallback),
+                        "ENABLE_RUNTIME_FALLBACK is not supported together with the resource aware device selection");
+        if (properties.count(ov::hint::model_priority.name()) || m_plugin_config.is_set_by_user(ov::hint::model_priority)) {
+            LOG_WARNING_TAG("MODEL_PRIORITY is ignored when the resource aware device selection is active");
+        }
+        const auto has_multiple_streams = [](const ov::AnyMap& config) {
+            const auto iter = config.find(ov::num_streams.name());
+            return iter != config.end() && iter->second.as<ov::streams::Num>().num > 1;
+        };
+        bool multiple_streams = has_multiple_streams(properties);
+        for (const auto& device : support_devices) {
+            multiple_streams = multiple_streams || has_multiple_streams(device.config);
+        }
+        multiple_streams =
+            multiple_streams || (low_power_info.has_value() && has_multiple_streams(low_power_info->config));
+        OPENVINO_ASSERT(!multiple_streams,
+                        "More than one NUM_STREAMS is not supported together with the resource aware device selection");
+        // the inference is serialized, so unless the user chose a stream count one stream is enough
+        const auto set_single_stream = [&](DeviceInformation& device) {
+            if (properties.count(ov::num_streams.name()) || device.config.count(ov::num_streams.name())) {
+                return;
+            }
+            const auto supported = get_core()->get_supported_property(device.device_name, {ov::num_streams(1)});
+            device.config.insert(supported.begin(), supported.end());
+        };
+        for (auto& device : support_devices) {
+            set_single_stream(device);
+        }
+        if (auto_s_context->m_low_power_device) {
+            set_single_stream(*auto_s_context->m_low_power_device);
+        }
+        // disable startup fallback and runtime fallback
+        auto_s_context->m_startup_fallback = false;
+        auto_s_context->m_runtime_fallback = false;
+    } else if (has_resource_aware_property) {
+        if (is_stateful_model) {
+            LOG_WARNING_TAG("resource aware device selection properties are ignored for stateful models");
+        } else if (is_throughput) {
+            LOG_WARNING_TAG("resource aware device selection properties are ignored for THROUGHPUT performance hint");
+        } else if (!has_alternative_device) {
+            LOG_INFO_TAG("resource aware device selection properties are ignored, there is only one candidate device");
+        } else if (!telemetry_available) {
+            LOG_WARNING_TAG("resource aware device selection properties are ignored, the telemetry backend (IPF) is "
+                            "not available");
+        }
+    }
     // in case of mismatching shape conflict when AUTO creates the infer requests for actual device with reshaped model
     auto_s_context->m_model = model_path.empty() ? std::const_pointer_cast<ov::Model>(model) : nullptr;
     auto_s_context->m_model_path = model_path;
@@ -496,7 +634,40 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
     OPENVINO_ASSERT(auto_s_context->m_ov_core);
     auto_s_context->m_log_tag = get_device_name();
     auto_s_context->m_model_precision = model_precision;
-    auto_s_context->m_bind_buffer = load_config.get_property(ov::intel_auto::device_bind_buffer);
+    auto_s_context->m_compile_for_all = load_config.get_property(ov::intel_auto::compile_for_all);
+    if (auto_s_context->m_compile_for_all) {
+        std::vector<const DeviceInformation*> warmup_candidates;
+        for (const auto& device : auto_s_context->m_device_priorities_initial) {
+            if (ov::DeviceIDParser(device.device_name).get_device_name() != "CPU")
+                warmup_candidates.push_back(&device);
+        }
+        // A user blob ID does not identify a device, so blobs warmed up for other devices would overwrite each other.
+        const bool has_blob_id =
+            full_property.count(ov::cache_blob_id.name()) != 0 ||
+            std::any_of(auto_s_context->m_device_priorities_initial.begin(),
+                        auto_s_context->m_device_priorities_initial.end(),
+                        [](const DeviceInformation& device) {
+                            return device.config.count(ov::cache_blob_id.name()) != 0;
+                        });
+        if (is_cumulative || has_blob_id) {
+            LOG_WARNING_TAG("compile_for_all is ignored: %s",
+                            is_cumulative ? "not supported in cumulative mode" : "not supported with ov::cache_blob_id");
+            auto_s_context->m_compile_for_all = false;
+        } else if (!std::any_of(auto_s_context->m_device_priorities_initial.begin(),
+                                auto_s_context->m_device_priorities_initial.end(),
+                                [this](const DeviceInformation& device) {
+                                    return !CacheWarmupManager::get_cache_location(*get_core(),
+                                                                                   device.config,
+                                                                                   device.device_name)
+                                                .empty();
+                                })) {
+            // Independent of how many devices the host has, so the contract of an explicit true is the same everywhere.
+            OPENVINO_THROW(ov::intel_auto::compile_for_all.name(), " requires ov::cache_dir or ov::cache_path to be set");
+        } else if (warmup_candidates.empty() || auto_s_context->m_device_priorities_initial.size() < 2) {
+            LOG_WARNING_TAG("compile_for_all is ignored: no other candidate device to compile");
+            auto_s_context->m_compile_for_all = false;
+        }
+    }
     auto_s_context->m_schedule_policy = load_config.get_property(ov::intel_auto::schedule_policy);
     auto_s_context->m_mtx = m_mtx;
     auto_s_context->m_priority_map = m_priority_map;
@@ -571,14 +742,49 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     return res;
 }
 
-std::list<DeviceInformation> Plugin::get_valid_device(
-    const std::vector<DeviceInformation>& meta_devices,
-    const std::string& model_precision) const {
+std::unordered_map<std::string, float> Plugin::get_device_utilizations(const std::list<DeviceInformation>& devices) {
+    std::call_once(m_telemetry_client_init_once, [this]() {
+        m_telemetry_client = std::make_unique<device_monitor::TelemetryClient>();
+    });
+    std::vector<std::pair<std::string, std::string>> device_name_and_type;
+    device_name_and_type.reserve(devices.size());
+    for (const auto& device : devices) {
+        device_name_and_type.emplace_back(device.device_name, resolve_device_key(device.device_name).device_type);
+    }
+    const auto query_start_time = std::chrono::steady_clock::now();
+    const auto result = m_telemetry_client->utilizations(device_name_and_type);
+    LOG_DEBUG_TAG("[IPF] utilization query took %lf ms",
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - query_start_time).count());
+    for (const auto& device : devices) {
+        if (result.find(device.device_name) == result.end()) {
+            LOG_DEBUG_TAG("[IPF] Device %s utilization query failed/unavailable", device.device_name.c_str());
+        }
+    }
+    return result;
+}
+
+std::optional<bool> Plugin::get_low_power_mode() {
+    std::call_once(m_telemetry_client_init_once, [this]() {
+        m_telemetry_client = std::make_unique<device_monitor::TelemetryClient>();
+    });
+    return m_telemetry_client->is_low_power_mode();
+}
+
+bool Plugin::is_telemetry_available() const {
+    std::call_once(m_telemetry_client_init_once, [this]() {
+        m_telemetry_client = std::make_unique<device_monitor::TelemetryClient>();
+    });
+    return m_telemetry_client->is_available();
+}
+
+std::list<DeviceInformation> Plugin::get_valid_device(const std::vector<DeviceInformation>& meta_devices,
+                                                      const std::string& model_precision) const {
     if (meta_devices.empty()) {
         OPENVINO_THROW("No available device to select in ", get_device_name());
     }
     bool is_default_list = true;
     std::list<DeviceInformation> valid_devices;
+    std::list<DeviceInformation> valid_filtered_devices;
     std::list<DeviceInformation> CPU;
     std::list<DeviceInformation> dGPU;
     std::list<DeviceInformation> iGPU;
@@ -588,7 +794,7 @@ std::list<DeviceInformation> Plugin::get_valid_device(
         std::vector<std::string> capability;
         try {
             capability = get_core()->get_property(device_name, ov::device::capabilities);
-        } catch (std::exception&) {
+        } catch (const ov::Exception&) {
             LOG_DEBUG_TAG("cannot get device capabity from device: %s", device_name.c_str());
         }
         auto support_model = std::find(capability.begin(), capability.end(), (model_precision));
@@ -596,27 +802,21 @@ std::list<DeviceInformation> Plugin::get_valid_device(
             model_precision == "FP32" && std::find(capability.begin(), capability.end(), ("FP16")) != capability.end();
         return support_model != capability.end() || is_support_fp16;
     };
-
     for (auto&& device_info : meta_devices) {
         if (device_info.device_priority > 0)
             is_default_list = false;
         // check if device support this model precision
         if (!is_supported_model(device_info.device_name) && meta_devices.size() > 1)
             continue;
+
+        valid_filtered_devices.push_back(device_info);
         if (device_info.device_name.find("CPU") == 0) {
             CPU.push_back(device_info);
         } else if (device_info.device_name.find("GPU") == 0) {
-            std::string device_type;
-            try {
-                // can optimize to typed function when gpu swith to 2.0 api
-                device_type =
-                    get_core()->get_property(device_info.device_name, ov::device::type.name(), {}).as<std::string>();
-            } catch (const ov::Exception&) {
-                LOG_DEBUG_TAG("get property :%s for %s failed ", "DEVICE_TYPE", device_info.device_name.c_str());
-            }
-            if (device_type == "integrated") {
+            const auto device_key = resolve_device_key(device_info.device_name);
+            if (device_key.logical_key == "iGPU") {
                 iGPU.push_back(device_info);
-            } else if (device_type == "discrete") {
+            } else if (device_key.logical_key == "dGPU") {
                 dGPU.push_back(device_info);
             } else {
                 LOG_DEBUG_TAG("Unknown device type for %s", device_info.device_name.c_str());
@@ -638,24 +838,67 @@ std::list<DeviceInformation> Plugin::get_valid_device(
     if (is_default_list) {
         // Generate the default device priority for selecting logic of AUTO.
         // Default priority of selecting device: dGPU > iGPU > 3rd part devices > CPU
-        valid_devices.clear();
-        valid_devices.splice(valid_devices.end(), dGPU);
-        valid_devices.splice(valid_devices.end(), iGPU);
-        valid_devices.splice(valid_devices.end(), Others);
-        valid_devices.splice(valid_devices.end(), CPU);
-        return valid_devices;
+        std::list<DeviceInformation> default_valid_devices;
+        default_valid_devices.splice(default_valid_devices.end(), dGPU);
+        default_valid_devices.splice(default_valid_devices.end(), iGPU);
+        default_valid_devices.splice(default_valid_devices.end(), Others);
+        default_valid_devices.splice(default_valid_devices.end(), CPU);
+        return default_valid_devices.empty() ? (valid_filtered_devices.empty() ? valid_devices : valid_filtered_devices)
+                                             : default_valid_devices;
     }
-    // sort validDevices
-    valid_devices.sort([](const DeviceInformation& a, const DeviceInformation& b) {
+    auto compare_by_priority = [](const DeviceInformation& a, const DeviceInformation& b) {
         return a.device_priority < b.device_priority;
-    });
-    return valid_devices;
+    };
+    // sort validDevices
+    valid_devices.sort(compare_by_priority);
+    if (valid_filtered_devices.empty())
+        return valid_devices;
+
+    valid_filtered_devices.sort(compare_by_priority);
+    return valid_filtered_devices;
+}
+
+Plugin::DeviceKey Plugin::resolve_device_key(const std::string& device_name) const {
+    DeviceKey key;
+    key.base_name = ov::DeviceIDParser(device_name).get_device_name();
+    key.logical_key = key.base_name;
+    if (key.base_name != "GPU") {
+        return key;
+    }
+    // A GPU maps to "iGPU"/"dGPU" via ov::device::type; leave logical_key empty when it is unavailable.
+    // Read as std::string for consistency with get_valid_device() (the typed GPU 2.0 API is future work).
+    try {
+        key.device_type = get_core()->get_property(device_name, ov::device::type.name(), {}).as<std::string>();
+    } catch (const ov::Exception&) {
+        key.device_type.clear();
+    }
+    if (key.device_type == "integrated") {
+        key.logical_key = "iGPU";
+    } else if (key.device_type == "discrete") {
+        key.logical_key = "dGPU";
+    } else {
+        key.logical_key.clear();
+    }
+    return key;
 }
 
 DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& meta_devices,
-        const std::string& model_precision, unsigned int priority) {
+                                        const std::string& model_precision,
+                                        unsigned int priority,
+                                        const DeviceSelectionPolicy& selection_policy,
+                                        const std::optional<DeviceInformation>& low_power_device) {
     OV_ITT_SCOPED_TASK(itt::domains::AutoPlugin, "Plugin::SelectDevice");
 
+    // every candidate has been excluded, only a low power device outside of the list can still run
+    if (meta_devices.empty() && low_power_device.has_value() && get_low_power_mode().value_or(false)) {
+        if (selection_policy.reserve_device) {
+            register_priority(priority, low_power_device->unique_name);
+        }
+        return *low_power_device;
+    }
+
+    const auto& utilization_thresholds = selection_policy.utilization_thresholds;
+    const auto& perf_curve_table = selection_policy.perf_curve_table;
     std::list<DeviceInformation> valid_devices = get_valid_device(meta_devices, model_precision);
 
     // all available Devices are in valid_devices now
@@ -663,8 +906,8 @@ DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& me
     // save the last device first
     DeviceInformation last_device = valid_devices.back();
     {
-        // begin to filter devices
-        if (m_mtx && m_priority_map) {
+        // begin to filter devices, a selection which reserves nothing takes no part in the priority arbitration
+        if (selection_policy.reserve_device && m_mtx && m_priority_map) {
             std::lock_guard<std::mutex> lck(*m_mtx);
             for (auto&& kvp : *m_priority_map) {
                 if (kvp.first >= priority) {
@@ -686,30 +929,227 @@ DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& me
         }
     }
 
-    DeviceInformation* ptr_select_device =  NULL;
-    if (valid_devices.empty()) {
+    const DeviceInformation* ptr_select_device = nullptr;
+    std::list<DeviceInformation> perf_curve_sorted_devices;
+    // Resolve a device's effective utilization threshold: prefer an exact device-name match
+    // (e.g. "GPU.0"), then fall back to the base device name (e.g. "GPU").
+    auto find_utilization_threshold =
+        [&utilization_thresholds](const std::string& device_name,
+                                  const std::string& base_name) -> std::optional<unsigned> {
+        if (utilization_thresholds.empty()) {
+            return std::nullopt;
+        }
+        const auto exact_it = utilization_thresholds.find(device_name);
+        if (exact_it != utilization_thresholds.end()) {
+            return exact_it->second;
+        }
+        const auto base_it = utilization_thresholds.find(base_name);
+        if (base_it != utilization_thresholds.end()) {
+            return base_it->second;
+        }
+        return std::nullopt;
+    };
+    // Finds the configured low-power device
+    auto find_low_power_device = [&]() -> const DeviceInformation* {
+        if (!low_power_device.has_value() || !get_low_power_mode().value_or(false)) {
+            return nullptr;
+        }
+        auto it = std::find_if(valid_devices.begin(), valid_devices.end(), [&](const DeviceInformation& device) {
+            return device.unique_name == low_power_device->unique_name;
+        });
+        return it != valid_devices.end() ? &(*it) : &low_power_device.value();
+    };
+    if (auto* low_power_selected = find_low_power_device()) {
+        ptr_select_device = low_power_selected;
+    } else if (valid_devices.empty()) {
         // after remove higher priority device,but the available devices is null,
         // so select the last device of all available Devices.
         ptr_select_device = &last_device;
     } else {
-        // select the first device in the rest of available devices.
-        ptr_select_device = &valid_devices.front();
+        std::unordered_map<std::string, float> device_utilizations;
+        if (!utilization_thresholds.empty() || !perf_curve_table.empty()) {
+            device_utilizations = get_device_utilizations(valid_devices);
+        }
+        // Apply utilization thresholds before performance-curve ranking.
+        if (!utilization_thresholds.empty()) {
+            last_device = valid_devices.front();
+            std::list<DeviceInformation> threshold_filtered_devices;
+
+            for (const auto& device : valid_devices) {
+                bool is_excluded = false;
+                const auto base_name = ov::DeviceIDParser(device.device_name).get_device_name();
+                const auto device_threshold = find_utilization_threshold(device.device_name, base_name);
+                if (device_threshold.has_value()) {
+                    const auto utilization_it = device_utilizations.find(device.device_name);
+                    if (utilization_it == device_utilizations.end()) {
+                        LOG_DEBUG_TAG("Cannot get utilization for %s. Will keep it in the list", device.device_name.c_str());
+                    } else {
+                        is_excluded = utilization_it->second >= device_threshold.value();
+                        LOG_DEBUG_TAG("Device: %s utilization: %s, threshold: %s%s",
+                                      device.device_name.c_str(),
+                                      std::to_string(utilization_it->second).c_str(),
+                                      std::to_string(device_threshold.value()).c_str(),
+                                      is_excluded ? ", exceeded" : "");
+                    }
+                }
+                if (!is_excluded) {
+                    threshold_filtered_devices.push_back(device);
+                }
+            }
+
+            if (threshold_filtered_devices.empty()) {
+                // Nothing is under its threshold, so take the device with the lowest absolute utilization instead of
+                // the highest priority one. Every candidate has a known utilization here (only those were excluded),
+                // and std::min_element keeps the priority order on ties.
+                last_device = *std::min_element(valid_devices.begin(),
+                                                valid_devices.end(),
+                                                [&](const DeviceInformation& a, const DeviceInformation& b) {
+                                                    return device_utilizations.at(a.device_name) <
+                                                           device_utilizations.at(b.device_name);
+                                                });
+                LOG_DEBUG_TAG("All candidate devices exceed their utilization thresholds. Falling back to the least "
+                              "loaded one: %s",
+                              last_device.device_name.c_str());
+                ptr_select_device = &last_device;
+            } else {
+                valid_devices = std::move(threshold_filtered_devices);
+            }
+        }
+
+        if (!ptr_select_device && !perf_curve_table.empty()) {
+            // Rank candidates with performance curves.
+            size_t scored_count = 0;
+            perf_curve_sorted_devices =
+                sort_device_by_perf_curve(device_utilizations, valid_devices, perf_curve_table, &scored_count);
+            if (scored_count > 0) {
+                ptr_select_device = &perf_curve_sorted_devices.front();
+            }
+        }
+
+        if (!ptr_select_device) {
+            // No scored device from perf_curve_table: choose the highest-priority remaining candidate.
+            ptr_select_device = &valid_devices.front();
+        }
     }
     //recode the device priority
-    register_priority(priority, ptr_select_device->unique_name);
+    if (selection_policy.reserve_device) {
+        register_priority(priority, ptr_select_device->unique_name);
+    }
     return *ptr_select_device;
 }
+
+float Plugin::interpolate_perf_score(const std::map<unsigned, float>& curve, float utilization) {
+    if (curve.empty()) {
+        OPENVINO_THROW("perf_curve_table contains an empty curve; cannot compute performance score");
+    }
+    if (!std::isfinite(utilization)) {
+        OPENVINO_THROW("Device utilization is not a finite value; cannot compute performance score");
+    }
+    const float min_key = static_cast<float>(curve.begin()->first);
+    const float max_key = static_cast<float>(curve.rbegin()->first);
+    if (utilization < min_key || utilization > max_key) {
+        OPENVINO_THROW("Device utilization ",
+                       utilization,
+                       " is out of the perf_curve_table range [",
+                       min_key,
+                       ", ",
+                       max_key,
+                       "]");
+    }
+    // upper_bound(floor(util)) is the upper bracket; when util equals a key, the lower bracket
+    // yields ratio == 0 so exact matches need no special case.
+    auto hi_it = curve.upper_bound(static_cast<unsigned>(utilization));
+    if (hi_it == curve.end()) {
+        // utilization == max_key: no upper bracket, return the last entry.
+        return curve.rbegin()->second;
+    }
+    auto lo_it = std::prev(hi_it);
+    const float lo_key = static_cast<float>(lo_it->first);
+    const float hi_key = static_cast<float>(hi_it->first);
+    const float ratio = (utilization - lo_key) / (hi_key - lo_key);
+    return lo_it->second + ratio * (hi_it->second - lo_it->second);
+}
+
+std::list<DeviceInformation> Plugin::sort_device_by_perf_curve(
+        const std::unordered_map<std::string, float>& device_utilizations,
+        const std::list<DeviceInformation>& valid_devices,
+        const ov::intel_auto::PerfCurveTable& perf_curve_table,
+        size_t* out_scored_count) {
+    // Use (index, score) pairs to avoid copying DeviceInformation during sorting.
+    const std::vector<const DeviceInformation*> device_ptrs = [&] {
+        std::vector<const DeviceInformation*> v;
+        v.reserve(valid_devices.size());
+        for (const auto& d : valid_devices) {
+            v.push_back(&d);
+        }
+        return v;
+    }();
+    const size_t n = device_ptrs.size();
+    std::vector<std::optional<float>> scores(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& device = *device_ptrs[i];
+        const auto device_key = resolve_device_key(device.device_name);
+        if (device_key.logical_key.empty()) {
+            // GPU whose integrated/discrete type is unavailable: leave unscored.
+            LOG_DEBUG_TAG("[%s] No logical device key resolved for perf_curve_table lookup; treat as no-score",
+                          device.device_name.c_str());
+            continue;
+        }
+        const auto curve_it = perf_curve_table.find(device_key.logical_key);
+        if (curve_it == perf_curve_table.end()) {
+            LOG_DEBUG_TAG("[%s] No perf_curve_table entry for key %s; treat as no-score",
+                          device.device_name.c_str(),
+                          device_key.logical_key.c_str());
+            continue;  // no curve entry for this device -> unscored
+        }
+        const auto utilization_it = device_utilizations.find(device.device_name);
+        if (utilization_it == device_utilizations.end()) {
+            LOG_DEBUG_TAG("Cannot get utilization for %s via perf_curve_table lookup", device.device_name.c_str());
+            continue;
+        }
+        try {
+            scores[i] = interpolate_perf_score(curve_it->second, utilization_it->second);
+            LOG_DEBUG_TAG("[%s] perf_curve_table: key=%s, utilization=%lf, performance_score=%lf",
+                          device.device_name.c_str(),
+                          device_key.logical_key.c_str(),
+                          utilization_it->second,
+                          scores[i].value());
+        } catch (const ov::Exception& ex) {
+            LOG_DEBUG_TAG("[%s] perf_curve_table score computation failed: %s. Treat as no-score",
+                          device.device_name.c_str(),
+                          ex.what());
+        }
+    }
+    // Sort indices: scored devices ascending, unscored devices trailing in original order.
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    const auto boundary_it = std::stable_partition(order.begin(), order.end(), [&scores](size_t i) {
+        return scores[i].has_value();
+    });
+    if (out_scored_count) {
+        *out_scored_count = static_cast<size_t>(std::distance(order.begin(), boundary_it));
+    }
+    std::stable_sort(order.begin(), boundary_it, [&scores](size_t a, size_t b) {
+        return scores[a].value() < scores[b].value();
+    });
+    std::list<DeviceInformation> result;
+    for (size_t idx : order) {
+        result.push_back(*device_ptrs[idx]);
+    }
+    return result;
+}
+
 
 void Plugin::unregister_priority(const unsigned int& priority, const std::string& device_name) {
     if (m_mtx && m_priority_map) {
         std::lock_guard<std::mutex> lck(*m_mtx);
         auto& priority_devices = (*m_priority_map)[priority];
-        for (auto iter = priority_devices.begin(); iter != priority_devices.end();) {
+        // remove the most recently registered matching entry
+        for (auto iter = priority_devices.rbegin(); iter != priority_devices.rend(); ++iter) {
             if (*iter == device_name) {
-                priority_devices.erase(iter);
+                priority_devices.erase(std::next(iter).base());
                 break;
             }
-            iter++;
         }
     }
 }
@@ -748,38 +1188,66 @@ std::string Plugin::get_device_list(ov::AnyMap& properties,
         get_device_name() != "AUTO" ||
         (properties.count(ov::hint::performance_mode.name()) &&
          properties.at(ov::hint::performance_mode.name()).as<std::string>() == "CUMULATIVE_THROUGHPUT");
+    const bool preserve_cpu_for_compile_retry = !is_cumulative_tput &&
+                                                properties.count(ov::cache_blob_id.name()) == 0 &&
+                                                properties.count(ov::intel_auto::compile_for_all.name()) &&
+                                                properties.at(ov::intel_auto::compile_for_all.name()).as<bool>();
     if (device_list_config != properties.end() && !(device_list_config->second.as<std::string>().empty())) {
         auto priorities = device_list_config->second;
         // parsing the string and splitting the comma-separated tokens
         std::vector<std::string> devices_to_be_merged =
             m_plugin_config.parse_priorities_devices(priorities.as<std::string>());
+        bool can_preserve_cpu_for_compile_retry = preserve_cpu_for_compile_retry;
+        if (can_preserve_cpu_for_compile_retry) {
+            for (const auto& device : devices_to_be_merged) {
+                if (device.empty())
+                     continue;
+                if (device.front() == '-')
+                    continue;
+                try {
+                    const auto device_config = get_core()->get_supported_property(device, properties);
+                    if (device_config.count(ov::cache_blob_id.name())) {
+                        can_preserve_cpu_for_compile_retry = false;
+                        break;
+                    }
+                } catch (const std::exception&) {
+                    can_preserve_cpu_for_compile_retry = false;
+                    break;
+                }
+            }
+        }
         std::size_t num_blob_files = 0;
-        std::string cache_dir = properties.count(ov::cache_dir.name())
-                                    ? properties.at(ov::cache_dir.name()).as<std::string>()
-                                    : get_core()->get_property("", ov::cache_dir);
-        bool if_need_cache_check =
-            !is_cumulative_tput && enable_startup_cpu && (model || !model_path.empty()) && !cache_dir.empty();
+        bool if_need_cache_check = !is_cumulative_tput && enable_startup_cpu && !can_preserve_cpu_for_compile_retry &&
+                                   (model || !model_path.empty()) && properties.count(ov::cache_blob_id.name()) == 0;
         if (if_need_cache_check) {
             for (auto&& device : devices_to_be_merged) {
+                // Skip the excluded device
+                if (device.front() == '-')
+                    continue;
                 ov::DeviceIDParser parsed{device};
                 if (parsed.get_device_name().find("CPU") != std::string::npos)
                     continue;
                 // check if cached model exists for other devices
-                auto dev_properties = get_core()->get_supported_property(parsed.get_device_name(), properties);
-                dev_properties = get_core()->create_compile_config(parsed.get_device_name(), dev_properties);
-                std::string blobId;
-
-                if (model)
-                    blobId = ov::ModelCache::compute_hash(model, dev_properties);
-                else
-                    blobId = ov::ModelCache::compute_hash(model_path, dev_properties);
-                const auto cached_model_path = ov::util::make_path(cache_dir) / (blobId + ".blob");
-                bool is_blob_file_exist = ov::util::file_exists(cached_model_path);
+                bool is_blob_file_exist = false;
+                try {
+                    // Device-scoped settings take precedence over the global ones.
+                    const auto device_config = get_core()->get_supported_property(device, properties);
+                    const auto cache_location =
+                        CacheWarmupManager::get_cache_location(*get_core(), device_config, device);
+                    if (cache_location.empty() || device_config.count(ov::cache_blob_id.name()))
+                        continue;
+                    is_blob_file_exist = CacheWarmupManager::is_blob_cached(*get_core(),
+                                                                            device,
+                                                                            device_config,
+                                                                            model,
+                                                                            model_path,
+                                                                            cache_location);
+                } catch (const std::exception& ex) {
+                    // The probe is an optimization only; a failing device must not break compilation.
+                    LOG_DEBUG_TAG("cache probe failed for %s: %s", device.c_str(), ex.what());
+                }
                 num_blob_files += is_blob_file_exist;
-                LOG_DEBUG_TAG("device: %s %s cached blob: %s ",
-                              device.c_str(),
-                              is_blob_file_exist ? "found" : "not found",
-                              ov::util::path_to_string(cached_model_path).c_str());
+                LOG_DEBUG_TAG("device: %s %s cached blob", device.c_str(), is_blob_file_exist ? "found" : "not found");
             }
 
             if (enable_startup_cpu && num_blob_files) {
@@ -847,7 +1315,7 @@ std::string Plugin::get_device_list(ov::AnyMap& properties,
                             continue;
                         }
                         // Disable CPU if enable_startup_cpu and enable_runtime_cpu are both disabled
-                        if (!enable_startup_cpu && !enable_runtime_cpu) {
+                        if (!enable_startup_cpu && !enable_runtime_cpu && !can_preserve_cpu_for_compile_retry) {
                             continue;
                         }
                     }
@@ -957,7 +1425,9 @@ std::vector<DeviceInformation> Plugin::filter_device(const std::vector<DeviceInf
 
 std::vector<DeviceInformation> Plugin::filter_device_by_model(const std::vector<DeviceInformation>& meta_devices,
                                                               const std::shared_ptr<const ov::Model>& model,
-                                                              PluginConfig& load_config) const {
+                                                              PluginConfig& load_config,
+                                                              bool& is_stateful_model) const {
+    is_stateful_model = false;
     if (meta_devices.empty()) {
         OPENVINO_THROW("No available device to filter ", get_device_name(), " plugin");
     }
@@ -973,10 +1443,8 @@ std::vector<DeviceInformation> Plugin::filter_device_by_model(const std::vector<
         }
     };
 
-    if (meta_devices.size() == 1) {
-        return meta_devices;
-    }
-
+    // detect statefulness before the single-candidate early return below, so callers that gate behavior on
+    // is_stateful_model (e.g. per inference dynamic device selection) get a correct answer even then
     std::vector<std::string> stateful_node_names;
     for (auto& op : model->get_ops()) {
         if (ov::as_type_ptr<ov::op::util::AssignBase>(op) ||
@@ -984,13 +1452,18 @@ std::vector<DeviceInformation> Plugin::filter_device_by_model(const std::vector<
             stateful_node_names.push_back(op->get_friendly_name());
         }
     }
-    if (stateful_node_names.empty()) {
-        // not stateful model
+    is_stateful_model = !stateful_node_names.empty();
+
+    if (!is_stateful_model) {
         return meta_devices;
     }
 
-    // disable CPU_HELP and runtime fallback if model is stateful
+    // disable CPU_HELP and runtime fallback if model is stateful, including the single candidate case
     disable_startup_runtime_fallback();
+
+    if (meta_devices.size() == 1) {
+        return meta_devices;
+    }
 
     bool isCumulative = (get_device_name() == "MULTI") || (load_config.get_property(ov::hint::performance_mode) ==
                                                            ov::hint::PerformanceMode::CUMULATIVE_THROUGHPUT);

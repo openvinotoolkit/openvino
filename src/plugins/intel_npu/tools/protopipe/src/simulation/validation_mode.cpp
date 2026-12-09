@@ -1,4 +1,3 @@
-//
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -85,6 +84,7 @@ void OutputDataVisitor::operator()(const std::string& path_str) {
     auto layers_data = uploadData(path, infer.tag, infer.output_layers, LayersType::OUTPUT);
     for (uint32_t i = 0; i < infer.output_layers.size(); ++i) {
         const auto& layer = infer.output_layers[i];
+        per_layer_metrics.at(layer.name)->bindLayer(layer.dims);
         LayerValidator validator{infer.tag, layer.name, per_layer_metrics.at(layer.name)};
         metas[i].set(Validate{std::move(validator), layers_data.at(layer.name)});
     }
@@ -131,7 +131,7 @@ Result reportValidationResult(const std::vector<FailedIter>& failed_iters, const
     if (!failed_iters.empty()) {
         const auto kItersToShow = 10u;
         const auto kLimit = failed_iters.size() < kItersToShow ? failed_iters.size() : kItersToShow;
-        ss << "Accuraccy check failed on " << failed_iters.size() << " iteration(s)"
+        ss << "Accuracy check failed on " << failed_iters.size() << " iteration(s)"
            << " (first " << kLimit << "):";
         ss << "\n";
         for (uint32_t i = 0; i < kLimit; ++i) {

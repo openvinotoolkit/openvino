@@ -4,8 +4,21 @@
 
 set(TARGET_NAME "benchmark_app")
 
-file (GLOB SRC ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
-file (GLOB HDR ${CMAKE_CURRENT_SOURCE_DIR}/*.hpp)
+set(SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/inputs_filling.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/remote_tensors_filling.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/statistics_report.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/utils.cpp
+)
+set(HDR
+    ${CMAKE_CURRENT_SOURCE_DIR}/benchmark_app.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/infer_request_wrap.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/inputs_filling.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/remote_tensors_filling.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/statistics_report.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/utils.hpp
+)
 
 ov_add_sample(NAME ${TARGET_NAME}
               SOURCES ${SRC}
@@ -92,16 +105,8 @@ if(SAMPLES_ENABLE_OPENCL)
             list(APPEND OpenCL_HEADERS ${CL2_HPP_INCLUDE_DIR})
         endif()
 
-        # cmake cannot set properties for imported targets
-        get_target_property(opencl_target OpenCL::OpenCL ALIASED_TARGET)
-        if(NOT TARGET ${opencl_target})
-            set(opencl_target OpenCL::OpenCL)
-        endif()
-
-        set_property(TARGET ${opencl_target} APPEND PROPERTY
-            INTERFACE_INCLUDE_DIRECTORIES ${OpenCL_HEADERS})
-        set_property(TARGET ${opencl_target} APPEND PROPERTY
-            INTERFACE_COMPILE_DEFINITIONS ${OpenCL_DEFINITIONS})
+        target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_HEADERS})
+        target_compile_definitions(${TARGET_NAME} PRIVATE ${OpenCL_DEFINITIONS})
 
         target_link_libraries(${TARGET_NAME} PRIVATE OpenCL::OpenCL)
     else()
@@ -117,4 +122,6 @@ if(NOT OpenCV_FOUND OR NOT OpenCV_VERSION VERSION_GREATER_EQUAL 3)
 else()
     target_compile_definitions(${TARGET_NAME} PRIVATE USE_OPENCV)
     target_link_libraries(${TARGET_NAME} PRIVATE opencv_core)
+    # OpenCV headers do enum arithmetic that C++20 deprecates; treat them as system headers
+    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 endif()

@@ -75,8 +75,9 @@ static inline std::string stringify_vector(std::vector<float> v) {
 
     for (size_t i = 0; i < v.size(); ++i) {
         s << v.at(i);
-        if (i + 1 < v.size())
+        if (i + 1 < v.size()) {
             s << ", ";
+        }
     }
 
     s << " }";
@@ -100,13 +101,13 @@ std::string proposal_inst::to_string(proposal_node const& node) {
 
     std::stringstream primitive_description;
 
-    auto swap_xy = desc->swap_xy ? "true" : "false";
-    auto initial_clip = desc->initial_clip ? "true" : "false";
-    auto round_ratios = desc->round_ratios ? "true" : "false";
-    auto shift_anchors = desc->shift_anchors ? "true" : "false";
-    auto clip_before_nms = desc->clip_before_nms ? "true" : "false";
-    auto clip_after_nms = desc->clip_after_nms ? "true" : "false";
-    auto for_deformable = desc->clip_after_nms ? "true" : "false";
+    const auto* swap_xy = desc->swap_xy ? "true" : "false";
+    const auto* initial_clip = desc->initial_clip ? "true" : "false";
+    const auto* round_ratios = desc->round_ratios ? "true" : "false";
+    const auto* shift_anchors = desc->shift_anchors ? "true" : "false";
+    const auto* clip_before_nms = desc->clip_before_nms ? "true" : "false";
+    const auto* clip_after_nms = desc->clip_after_nms ? "true" : "false";
+    const auto* for_deformable = desc->clip_after_nms ? "true" : "false";
 
     json_composite proposal_info;
     proposal_info.add("cls score", stringify_port(node.cls_score()));
@@ -158,8 +159,8 @@ static void generate_anchors(unsigned int base_size,
                              bool shift_anchors,
                              bool round_ratios) {
     const float base_area = static_cast<float>(base_size * base_size);
-    const float half_base_size = base_size * 0.5f;
-    const float center = 0.5f * (base_size - coordinates_offset);
+    const float half_base_size = base_size * 0.5F;
+    const float center = 0.5F * (base_size - coordinates_offset);
 
     anchors.clear();
     // enumerate all transformed boxes
@@ -178,8 +179,8 @@ static void generate_anchors(unsigned int base_size,
         for (size_t scale = 0; scale < scales.size(); ++scale) {
             proposal_inst::anchor anchor;
             // transformed width & height for given scale factors
-            const float scale_w = 0.5f * (ratio_w * scales[scale] - coordinates_offset);
-            const float scale_h = 0.5f * (ratio_h * scales[scale] - coordinates_offset);
+            const float scale_w = 0.5F * (ratio_w * scales[scale] - coordinates_offset);
+            const float scale_h = 0.5F * (ratio_h * scales[scale] - coordinates_offset);
 
             // (x1, y1, x2, y2) for transformed box
             anchor.start_x = center - scale_w;

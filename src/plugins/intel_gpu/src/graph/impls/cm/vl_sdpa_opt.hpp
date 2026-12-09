@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "registry/implementation_manager.hpp"
 #include "vl_sdpa_inst.h"
@@ -63,11 +64,7 @@ struct VLSDPAOptImplementationManager : public ImplementationManager {
             return false;
         }
 
-        if (!one_of(in0_layout.data_type, supported_types) || !one_of(out_layout.data_type, supported_types)) {
-            return false;
-        }
-
-        return true;
+        return one_of(in0_layout.data_type, supported_types) && one_of(out_layout.data_type, supported_types);
     }
 };
 

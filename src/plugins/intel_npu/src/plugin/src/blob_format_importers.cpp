@@ -4,7 +4,6 @@
 
 #include "blob_format_importers.hpp"
 
-#include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/common/parser_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -20,9 +19,18 @@ namespace {
 
 using namespace intel_npu;
 
-constexpr std::string_view HANDLER_FACTOR_LOGGER_NAME = "blob_format_importer_factory";
+ov::Tensor allocate_aligned_tensor(size_t blobSize) {
+    ov::Allocator customAllocator{utils::AlignedAllocator{utils::STANDARD_PAGE_SIZE}};
+    if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
+        OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
+    }
+
+    return ov::Tensor(ov::element::u8, ov::Shape{blobSize}, customAllocator);
+}
+
+constexpr std::string_view HANDLER_FACTORY_LOGGER_NAME = "blob_format_importer_factory";
 constexpr std::string_view RAW_BLOB_HANDLER_LOGGER_NAME = "RawBlobImporter";
-constexpr std::string_view BLOB_V1_HADNLER_LOGGER_NAME = "BlobFormatV1Importer";
+constexpr std::string_view BLOB_V1_HANDLER_LOGGER_NAME = "BlobFormatV1Importer";
 
 constexpr std::string_view BLOB_COMPATIBILITY_SKIPPED_MESSAGE = "Blob compatibility check skipped.";
 constexpr std::string_view MISSING_METADATA_MESSAGE = "The blob is missing the NPU metadata!";
@@ -32,34 +40,10 @@ constexpr std::string_view BLOB_SIZE_SMALLER_THAN_MAGIC =
 constexpr std::string_view EMPTY_COMPILER_PAYLOAD_MESSAGE =
     "The blob provided for import doesn't have any compiler payload";
 constexpr std::string_view DECRYPTING_PAYLOAD_MESSAGE = "Decrypting the compiler payload";
+constexpr std::string_view NEW_PAGE_ALIGNED_BUFFER_MESSAGE =
+    "The compiler payload has been copied into a new, page aligned buffer";
 
 const std::vector<size_t> CONSTANT_NODE_DUMMY_SHAPE{1};
-
-ov::Tensor allocate_aligned_tensor(size_t blobSize) {
-    ov::Allocator customAllocator{utils::AlignedAllocator{utils::STANDARD_PAGE_SIZE}};
-    ov::Tensor tensor(ov::element::u8, ov::Shape{blobSize}, customAllocator);
-    if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {
-        OPENVINO_THROW("Blob size is too large to be represented on a std::streamsize!");
-    }
-
-    return tensor;
-}
-
-/**
- * @brief Special case for PERF_COUNT as it requires compiler_type detection in case it is still set to PREFER_PLUGIN
- */
-void update_compiler_type_if_perf_count(FilteredConfig& config,
-                                        const ov::SoPtr<IEngineBackend>& backend,
-                                        const std::string_view device_name) {
-    if (config.has<PERF_COUNT>() && config.get<PERF_COUNT>() &&
-        config.get<COMPILER_TYPE>() == ov::intel_npu::CompilerType::PREFER_PLUGIN) {
-        ov::intel_npu::CompilerType compilerType = config.get<COMPILER_TYPE>();
-        CompilerAdapterFactory factory;
-        (void)factory.getCompiler(backend, compilerType, device_name);
-
-        config.update({{ov::intel_npu::compiler_type.name(), COMPILER_TYPE::toString(compilerType)}});
-    }
-}
 
 /**
  * @brief Uses the provided decryption callback to decrypt the given payload.
@@ -102,7 +86,7 @@ void decrypt_payload(ov::Tensor& payload, const ov::EncryptionCallbacks& encrypt
  */
 std::shared_ptr<ov::Model> create_dummy_model(const std::vector<IODescriptor>& inputDescriptors,
                                               const std::vector<IODescriptor>& outputDescriptors,
-                                              const std::optional<int> batchSize,
+                                              const std::optional<int64_t> batchSize,
                                               const std::optional<std::vector<ov::Layout>>& inputLayouts,
                                               const std::optional<std::vector<ov::Layout>>& outputLayouts) {
     ov::ParameterVector parameters;
@@ -175,29 +159,24 @@ std::shared_ptr<ov::Model> create_dummy_model(const std::vector<IODescriptor>& i
  */
 class RawBlobImporter : public IBlobFormatImporter {
 public:
-    explicit RawBlobImporter(std::istream& compiler_main_schedule,
+    explicit RawBlobImporter(BlobSource& compiler_main_schedule,
                              const std::shared_ptr<const ov::Model>& original_model,
-                             const FilteredConfig& config)
+                             const Config& config)
         : IBlobFormatImporter(original_model,
                               config,
                               Logger(RAW_BLOB_HANDLER_LOGGER_NAME.data(), config.get<LOG_LEVEL>())) {
-        const size_t blob_size = MetadataBase::get_stream_remaining_size(compiler_main_schedule);
+        const size_t blob_size = compiler_main_schedule.get_remaining_size();
         OPENVINO_ASSERT(blob_size > 0, EMPTY_BLOB_MESSAGE);
 
-        m_main_schedule = allocate_aligned_tensor(blob_size);
-        compiler_main_schedule.read(m_main_schedule.data<char>(), static_cast<std::streamsize>(blob_size));
-    }
+        if (!compiler_main_schedule.is_contiguous()) {
+            m_main_schedule = allocate_aligned_tensor(blob_size);
+            compiler_main_schedule.read_into_buffer(m_main_schedule.data(), blob_size);
 
-    explicit RawBlobImporter(const ov::Tensor& compiler_main_schedule,
-                             const std::shared_ptr<const ov::Model>& original_model,
-                             const FilteredConfig& config)
-        : IBlobFormatImporter(original_model,
-                              config,
-                              Logger(RAW_BLOB_HANDLER_LOGGER_NAME.data(), config.get<LOG_LEVEL>())) {
-        const size_t blob_size = compiler_main_schedule.get_byte_size();
-        OPENVINO_ASSERT(blob_size > 0, EMPTY_BLOB_MESSAGE);
+            m_logger.info(NEW_PAGE_ALIGNED_BUFFER_MESSAGE.data());
+            return;
+        }
 
-        m_main_schedule = ov::Tensor(compiler_main_schedule, ov::Coordinate{0}, ov::Coordinate{blob_size});
+        m_main_schedule = compiler_main_schedule.create_roi_tensor(blob_size);
     }
 
 private:
@@ -236,7 +215,7 @@ private:
      * @note N/A
      * @return Always std::nullopt
      */
-    std::optional<int> extract_batch_size() const override {
+    std::optional<int64_t> extract_batch_size() const override {
         return std::nullopt;
     }
 
@@ -256,6 +235,10 @@ private:
         return std::nullopt;
     }
 
+    std::optional<BlobType> extract_blob_type() const override {
+        return std::nullopt;
+    }
+
     /**
      * @brief The compiler main schedule, that is also the whole blob received to be imported.
      */
@@ -267,38 +250,28 @@ private:
  */
 class BlobFormatV1Importer : public IBlobFormatImporter {
 public:
-    explicit BlobFormatV1Importer(std::istream& npu_formatted_blob,
+    explicit BlobFormatV1Importer(BlobSource& npu_formatted_blob,
                                   const std::shared_ptr<const ov::Model>& original_model,
-                                  const FilteredConfig& config)
+                                  const Config& config)
         : IBlobFormatImporter(original_model,
                               config,
-                              Logger(BLOB_V1_HADNLER_LOGGER_NAME.data(), config.get<LOG_LEVEL>())) {
-        // Read only the metadata from the stream and check if the blob is compatible. Load the blob into memory only if
+                              Logger(BLOB_V1_HANDLER_LOGGER_NAME.data(), config.get<LOG_LEVEL>())) {
+        // Read only the metadata from the source and check if the blob is compatible. Load the blob into memory only if
         // it passes the compatibility checks.
         m_metadata = read_metadata_from(npu_formatted_blob);
 
-        const size_t blob_size = m_metadata->get_blob_size();
-        OPENVINO_ASSERT(blob_size > 0, EMPTY_COMPILER_PAYLOAD_MESSAGE);
+        const size_t compiler_payload_size = m_metadata->get_compiler_payload_size();
+        OPENVINO_ASSERT(compiler_payload_size > 0, EMPTY_COMPILER_PAYLOAD_MESSAGE);
 
-        m_compiler_payload = allocate_aligned_tensor(blob_size);
-        npu_formatted_blob.read(m_compiler_payload.data<char>(), static_cast<std::streamsize>(blob_size));
+        if (!npu_formatted_blob.is_contiguous()) {
+            m_compiler_payload = allocate_aligned_tensor(compiler_payload_size);
+            npu_formatted_blob.read_into_buffer(m_compiler_payload.data(), compiler_payload_size);
 
-        register_compiler_version();
-    }
-
-    explicit BlobFormatV1Importer(const ov::Tensor& npu_formatted_blob,
-                                  const std::shared_ptr<const ov::Model>& original_model,
-                                  const FilteredConfig& config)
-        : IBlobFormatImporter(original_model,
-                              config,
-                              Logger(BLOB_V1_HADNLER_LOGGER_NAME.data(), config.get<LOG_LEVEL>())) {
-        m_metadata = read_metadata_from(npu_formatted_blob);
-
-        const size_t blob_size = m_metadata->get_blob_size();
-        OPENVINO_ASSERT(blob_size > 0, EMPTY_COMPILER_PAYLOAD_MESSAGE);
-
-        // ROI tensor to skip the NPU plugin metadata
-        m_compiler_payload = ov::Tensor(npu_formatted_blob, ov::Coordinate{0}, ov::Coordinate{blob_size});
+            m_logger.info(NEW_PAGE_ALIGNED_BUFFER_MESSAGE.data());
+        } else {
+            // ROI tensor to skip the NPU plugin metadata
+            m_compiler_payload = npu_formatted_blob.create_roi_tensor(compiler_payload_size);
+        }
 
         register_compiler_version();
     }
@@ -353,13 +326,12 @@ private:
         return init_schedules;
     }
 
-    std::optional<int> extract_batch_size() const override {
+    std::optional<int64_t> extract_batch_size() const override {
         const std::optional<int64_t> batch_size = m_metadata->get_batch_size();
         if (batch_size.has_value()) {
-            m_logger.debug("Extracted batch size: %d", batch_size.value());
-            return std::make_optional<int>(static_cast<int>(batch_size.value()));
+            m_logger.debug("Extracted batch size: %lld", static_cast<long long>(batch_size.value()));
         }
-        return std::nullopt;
+        return batch_size;
     }
 
     std::optional<std::pair<std::vector<ov::Layout>, std::vector<ov::Layout>>> extract_layouts() const override {
@@ -383,6 +355,10 @@ private:
                    : std::nullopt;
     }
 
+    std::optional<BlobType> extract_blob_type() const override {
+        return m_metadata->get_blob_type();
+    }
+
     /**
      * @brief Registers the compiler version inside the configuration attribute if the version is found within the
      * metadata.
@@ -390,7 +366,7 @@ private:
     void register_compiler_version() {
         std::optional<uint32_t> compiler_version = m_metadata->get_compiler_version();
         if (compiler_version.has_value()) {
-            m_config.update({{ov::intel_npu::compiler_version.name(), std::to_string(compiler_version.value())}});
+            m_config.update(ov::intel_npu::compiler_version.name(), std::to_string(compiler_version.value()));
             m_logger.debug("Imported model was compiled with compiler version: %u.%u",
                            ONEAPI_VERSION_MAJOR(compiler_version.value()),
                            ONEAPI_VERSION_MINOR(compiler_version.value()));
@@ -409,7 +385,7 @@ private:
 namespace intel_npu {
 
 IBlobFormatImporter::IBlobFormatImporter(const std::shared_ptr<const ov::Model>& original_model,
-                                         const FilteredConfig& config,
+                                         const Config& config,
                                          const Logger& logger)
     : m_config(config),
       m_logger(logger),
@@ -417,8 +393,8 @@ IBlobFormatImporter::IBlobFormatImporter(const std::shared_ptr<const ov::Model>&
 
 std::shared_ptr<IGraph> IBlobFormatImporter::create_graph(const ov::SoPtr<IEngineBackend>& backend,
                                                           const std::string_view network_name,
-                                                          const std::string_view device_name,
-                                                          const std::shared_ptr<ov::ICore>& core) {
+                                                          const std::shared_ptr<ov::ICore>& core,
+                                                          const VCLFunctionTableProvider& vclFunctionsProvider) {
     OV_ITT_TASK_CHAIN(PARSE_AND_CREATE_GRAPH, itt::domains::NPUPlugin, "IBlobFormatImporter", "create_graph");
     m_logger.debug("Creating a graph");
 
@@ -432,12 +408,10 @@ std::shared_ptr<IGraph> IBlobFormatImporter::create_graph(const ov::SoPtr<IEngin
     const std::optional<std::vector<ov::Tensor>> init_schedules = extract_init_schedules();
     m_batch_size = extract_batch_size();
 
-    update_compiler_type_if_perf_count(m_config, backend, device_name);
-
     OV_ITT_TASK_NEXT(PARSE_AND_CREATE_GRAPH, "get_parser");
     m_logger.trace("Creating the parser");
     ParserFactory parserFactory;
-    auto parser = parserFactory.getParser(backend->getInitStructs());
+    auto parser = parserFactory.getParser(backend->getInitStructs(), vclFunctionsProvider, m_config.get<PERF_COUNT>());
 
     std::variant<std::monostate, std::shared_ptr<const ov::Model>, std::pair<std::string, std::shared_ptr<ov::ICore>>>
         weights_source;
@@ -457,9 +431,12 @@ std::shared_ptr<IGraph> IBlobFormatImporter::create_graph(const ov::SoPtr<IEngin
                             m_config,
                             std::move(weights_source),
                             init_schedules,
-                            extract_compiler_compatibility_descriptor());
+                            extract_compiler_compatibility_descriptor(),
+                            extract_blob_type());
 
     m_graph->update_network_name(network_name);
+    blob_format_importer_utils::validate_main_schedule_descriptors(m_graph->get_metadata());
+    blob_format_importer_utils::validate_batch_size(m_graph->get_metadata(), m_batch_size);
     if (m_batch_size.has_value() && m_batch_size.value() > 0) {
         // Initial batch setup for static cases
         m_graph->set_batch_size(m_batch_size.value());
@@ -482,72 +459,120 @@ std::shared_ptr<ov::Model> IBlobFormatImporter::create_dummy_model() const {
                                 layouts.has_value() ? std::make_optional<>(layouts->second) : std::nullopt);
 }
 
-FilteredConfig IBlobFormatImporter::get_config() const {
+Config IBlobFormatImporter::get_config() const {
     return m_config;
 }
 
 namespace blob_format_importer_factory {
 
-std::unique_ptr<IBlobFormatImporter> create(std::istream& npu_formatted_blob,
+std::unique_ptr<IBlobFormatImporter> create(BlobSource& npu_formatted_blob,
                                             const bool is_raw_blob,
                                             const std::shared_ptr<const ov::Model>& original_model,
-                                            const FilteredConfig& config) {
-    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "blob_format_importer_factory::create(std::istream)");
-    const size_t input_size = MetadataBase::get_stream_remaining_size(npu_formatted_blob);
+                                            const Config& config) {
+    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "blob_format_importer_factory::create");
+    const size_t input_size = npu_formatted_blob.get_remaining_size();
     OPENVINO_ASSERT(input_size > 0, EMPTY_BLOB_MESSAGE);
 
-    const Logger logger(HANDLER_FACTOR_LOGGER_NAME.data(), config.get<LOG_LEVEL>());
+    const Logger logger(HANDLER_FACTORY_LOGGER_NAME.data(), config.get<LOG_LEVEL>());
     if (is_raw_blob) {
         logger.info(BLOB_COMPATIBILITY_SKIPPED_MESSAGE.data());
 
-        logger.debug("Creating a raw blob format import handler from a stream using the factory");
+        logger.debug("Creating a raw blob format import handler using the factory");
         return std::make_unique<RawBlobImporter>(npu_formatted_blob, original_model, config);
     }
 
     // The V1 format is identified by some magic bytes at the end of the input
-    const size_t magic_bytes_size = MAGIC_BYTES.size();
-    OPENVINO_ASSERT(input_size >= magic_bytes_size, BLOB_SIZE_SMALLER_THAN_MAGIC);
+    OPENVINO_ASSERT(input_size >= MAGIC_BYTES.size(), BLOB_SIZE_SMALLER_THAN_MAGIC);
 
-    std::string blob_magic_bytes;
-    blob_magic_bytes.resize(magic_bytes_size);
+    const size_t compiler_payload_beginning = npu_formatted_blob.tellg();
+    npu_formatted_blob.seekg(-static_cast<int>(MAGIC_BYTES.size()), std::ios::end);
 
-    std::streampos compiler_payload_beggining = npu_formatted_blob.tellg();
-    npu_formatted_blob.seekg(-std::streampos(magic_bytes_size), std::ios::end);
-    npu_formatted_blob.read(blob_magic_bytes.data(), magic_bytes_size);
+    std::string blob_magic_bytes(MAGIC_BYTES.size(), 0);
+    npu_formatted_blob.read_into_buffer(blob_magic_bytes.data(), MAGIC_BYTES.size());
 
     OPENVINO_ASSERT(MAGIC_BYTES == blob_magic_bytes, MISSING_METADATA_MESSAGE);
+    npu_formatted_blob.seekg(compiler_payload_beginning, std::ios::beg);
 
-    npu_formatted_blob.seekg(compiler_payload_beggining, std::ios::beg);
-
-    logger.debug("Creating a blob format v1 import handler from a stream using the factory");
-    return std::make_unique<BlobFormatV1Importer>(npu_formatted_blob, original_model, config);
-}
-
-std::unique_ptr<IBlobFormatImporter> create(const ov::Tensor& npu_formatted_blob,
-                                            const bool is_raw_blob,
-                                            const std::shared_ptr<const ov::Model>& original_model,
-                                            const FilteredConfig& config) {
-    OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "blob_format_importer_factory::create(ov::Tensor)");
-
-    const Logger logger(HANDLER_FACTOR_LOGGER_NAME.data(), config.get<LOG_LEVEL>());
-    if (is_raw_blob) {
-        logger.info(BLOB_COMPATIBILITY_SKIPPED_MESSAGE.data());
-
-        logger.debug("Creating a raw blob format import handler from a tensor using the factory");
-        return std::make_unique<RawBlobImporter>(npu_formatted_blob, original_model, config);
-    }
-
-    size_t magic_bytes_size = MAGIC_BYTES.size();
-    std::string_view blob_magic_bytes(
-        npu_formatted_blob.data<const char>() + npu_formatted_blob.get_byte_size() - magic_bytes_size,
-        magic_bytes_size);
-
-    OPENVINO_ASSERT(MAGIC_BYTES == blob_magic_bytes, MISSING_METADATA_MESSAGE);
-
-    logger.debug("Creating a blob format v1 import handler from a tensor using the factory");
+    logger.debug("Creating a blob format v1 import handler using the factory");
     return std::make_unique<BlobFormatV1Importer>(npu_formatted_blob, original_model, config);
 }
 
 }  // namespace blob_format_importer_factory
+namespace blob_format_importer_utils {
+
+void validate_main_schedule_descriptors(const NetworkMetadata& metadata) {
+    auto check_descriptors = [](const std::vector<IODescriptor>& descriptors) {
+        for (const IODescriptor& descriptor : descriptors) {
+            OPENVINO_ASSERT(!descriptor.isInitInputWeights && !descriptor.isInitOutputWeights,
+                            "The I/O descriptor \"",
+                            descriptor.nameFromCompiler,
+                            "\" of the main schedule is marked as an init schedule weights descriptor");
+        }
+    };
+
+    check_descriptors(metadata.inputs);
+    check_descriptors(metadata.outputs);
+}
+
+void validate_batch_size(const NetworkMetadata& metadata, const std::optional<int64_t>& batch_size) {
+    if (!batch_size.has_value()) {
+        return;
+    }
+
+    // Any non-positive value other than the dynamic batch marker cannot be produced by a valid export.
+    OPENVINO_ASSERT(batch_size.value() > 0 || batch_size.value() == utils::DYNAMIC_BATCH_SIZE,
+                    "The blob metadata declares an invalid batch size: ",
+                    batch_size.value());
+
+    // The schedule is compiled with a batch of 1 for both a static and a dynamic batch handled by the plugin. The
+    // plugin runs it once per batch slice, advancing the I/O buffers by one slice per execution, so a descriptor which
+    // is not batched would be written out of bounds when the actual batch is greater than 1.
+    const std::string declared_batch_size = batch_size.value() == utils::DYNAMIC_BATCH_SIZE
+                                                ? "a dynamic batch size"
+                                                : "a batch size of " + std::to_string(batch_size.value());
+
+    auto check_descriptors = [&declared_batch_size](const std::vector<IODescriptor>& descriptors, const char* kind) {
+        for (const IODescriptor& descriptor : descriptors) {
+            // States and shape tensors cannot be combined with the plugin batching: models with variables or with
+            // dynamic dimensions other than the batch are compiled by the compiler as a whole
+            OPENVINO_ASSERT(!descriptor.isStateInput && !descriptor.isStateOutput && !descriptor.isShapeTensor,
+                            "The blob metadata declares ",
+                            declared_batch_size,
+                            ", but the ",
+                            kind,
+                            " \"",
+                            descriptor.nameFromCompiler,
+                            "\" is a ",
+                            descriptor.isShapeTensor ? "shape tensor" : "state",
+                            ", which is not supported when batching is handled by the plugin");
+
+            // The weights of the main schedule have nothing to do with the batch. The init schedule weights are
+            // rejected by "validate_main_schedule_descriptors".
+            if (descriptor.isMainInputWeights) {
+                continue;
+            }
+
+            const ov::PartialShape& shape = descriptor.shapeFromCompiler;
+            // Every descriptor must have a static batch of 1: a dynamic rank, a scalar or a dynamic batch dimension
+            // means there is no batch slice to advance over. Dynamic dimensions other than the batch are accepted.
+            OPENVINO_ASSERT(shape.rank().is_static() && shape.size() > 0 && shape[utils::BATCH_AXIS].is_static() &&
+                                static_cast<size_t>(shape[utils::BATCH_AXIS].get_length()) == utils::DEFAULT_BATCH_SIZE,
+                            "The blob metadata declares ",
+                            declared_batch_size,
+                            ", but the ",
+                            kind,
+                            " \"",
+                            descriptor.nameFromCompiler,
+                            "\" was compiled with the shape ",
+                            shape.to_string(),
+                            ". Batching on the plugin requires a batch of 1 in the compiled schedule");
+        }
+    };
+
+    check_descriptors(metadata.inputs, "input");
+    check_descriptors(metadata.outputs, "output");
+}
+
+}  // namespace blob_format_importer_utils
 
 }  // namespace intel_npu

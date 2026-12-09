@@ -4,6 +4,8 @@
 
 #include "pyopenvino/core/properties/properties.hpp"
 
+#include <pybind11/stl.h>
+
 #include "openvino/runtime/auto/properties.hpp"
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
@@ -30,6 +32,30 @@ void regmodule_properties(py::module m) {
         .value("NOT_APPLICABLE", ov::CompatibilityCheck::NOT_APPLICABLE)
         .value("SUPPORTED", ov::CompatibilityCheck::SUPPORTED)
         .value("UNSUPPORTED", ov::CompatibilityCheck::UNSUPPORTED);
+
+    py::enum_<ov::QoS>(m_properties, "QoS", py::arithmetic())
+        .value("DEFAULT", ov::QoS::DEFAULT)
+        .value("HIGH", ov::QoS::HIGH)
+        .value("MEDIUM", ov::QoS::MEDIUM)
+        .value("LOW", ov::QoS::LOW)
+        .value("UTILITY", ov::QoS::UTILITY)
+        .value("ECO", ov::QoS::ECO);
+
+    // Special case: ov::QoSInfo
+    py::class_<ov::QoSInfo, std::shared_ptr<ov::QoSInfo>> cls_qosinfo(m_properties, "QoSInfo");
+    cls_qosinfo.def_readonly("level", &ov::QoSInfo::level);
+    cls_qosinfo.def_readonly("is_overridden", &ov::QoSInfo::is_overridden);
+    cls_qosinfo.def("__repr__", [](const ov::QoSInfo& info) {
+        std::stringstream qosinfo_stream;
+        qosinfo_stream << info;
+        return py::cast(qosinfo_stream.str());
+    });
+    cls_qosinfo.def(
+        "__eq__",
+        [](const ov::QoSInfo& lhs, const ov::QoSInfo& rhs) {
+            return lhs.level == rhs.level && lhs.is_overridden == rhs.is_overridden;
+        },
+        py::is_operator());
 
     // Submodule properties - properties
     wrap_property_RW(m_properties, ov::enable_profiling, "enable_profiling");
@@ -61,8 +87,14 @@ void regmodule_properties(py::module m) {
     wrap_property_RO(m_properties, ov::loaded_from_cache, "loaded_from_cache");
     wrap_property_RO(m_properties, ov::compatibility_check, "compatibility_check");
     wrap_property_RO(m_properties, ov::runtime_requirements, "runtime_requirements");
+    wrap_property_RO(m_properties, ov::qos_info, "qos_info");
 
     wrap_property_WO(m_properties, ov::cache_encryption_callbacks, "cache_encryption_callbacks");
+    wrap_property_WO(m_properties, ov::qos, "qos");
+    // Zero-argument overload returning the name, required by the openvino.properties Property wrapper
+    m_properties.def("qos", []() {
+        return ov::qos.name();
+    });
 
     // Submodule hint
     py::module m_hint =
@@ -338,7 +370,29 @@ void regmodule_properties(py::module m) {
     wrap_property_RW(m_intel_auto, ov::intel_auto::device_bind_buffer, "device_bind_buffer");
     wrap_property_RW(m_intel_auto, ov::intel_auto::enable_startup_fallback, "enable_startup_fallback");
     wrap_property_RW(m_intel_auto, ov::intel_auto::enable_runtime_fallback, "enable_runtime_fallback");
+    wrap_property_RW(m_intel_auto, ov::intel_auto::compile_for_all, "compile_for_all");
     wrap_property_RW(m_intel_auto, ov::intel_auto::schedule_policy, "schedule_policy");
+    wrap_property_RW(m_intel_auto, ov::intel_auto::devices_utilization_threshold, "devices_utilization_threshold");
+    // perf_curve_table: name/string/map overloads (map form uses pybind11's default STL caster).
+    m_intel_auto.def("perf_curve_table", []() {
+        return ov::intel_auto::perf_curve_table.name();
+    });
+    // String form, e.g. "{CPU:{0:0,100:100}}".
+    m_intel_auto.def("perf_curve_table", [](const std::string& value) {
+        try {
+            return ov::intel_auto::perf_curve_table(
+                ov::Any(value).as<std::map<std::string, std::map<unsigned, float>>>());
+        } catch (const ov::Exception& e) {
+            OPENVINO_THROW("PERF_CURVE_TABLE: failed to parse string '",
+                           value,
+                           "'. Expected format: {DeviceName:{util:score,...},...}. ",
+                           e.what());
+        }
+    });
+    m_intel_auto.def("perf_curve_table", [](const std::map<std::string, std::map<unsigned, float>>& value) {
+        return ov::intel_auto::perf_curve_table(value);
+    });
+    wrap_property_RW(m_intel_auto, ov::intel_auto::low_power_device, "low_power_device");
 
     // Submodule npu
     py::module m_intel_npu =

@@ -6,10 +6,14 @@ project(opencv_c_wrapper)
 
 set(TARGET_NAME ${PROJECT_NAME})
 
-file(GLOB SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp
-                  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.h
-                  ${CMAKE_CURRENT_SOURCE_DIR}/src/*.c)
-file(GLOB HEADERS ${CMAKE_CURRENT_SOURCE_DIR}/include/*.h)
+set(SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/bmp_reader.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/bmp_reader.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/opencv_c_wrapper.cpp
+)
+set(HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/opencv_c_wrapper.h
+)
 
 # create library
 add_library(${TARGET_NAME} STATIC ${HEADERS} ${SOURCES})
@@ -21,6 +25,8 @@ if(NOT OpenCV_FOUND OR NOT OpenCV_VERSION VERSION_GREATER_EQUAL 3)
 else()
     target_compile_definitions(${TARGET_NAME} PRIVATE USE_OPENCV)
     target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCV_LIBRARIES})
+    # OpenCV headers do enum arithmetic that C++20 deprecates; treat them as system headers
+    target_include_directories(${TARGET_NAME} SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 endif()
 
 target_include_directories(${TARGET_NAME} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"

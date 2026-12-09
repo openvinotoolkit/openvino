@@ -5,13 +5,15 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <variant>
 #include <vector>
 
-#include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/mmap_object.hpp"
 
@@ -20,7 +22,7 @@ namespace ov::frontend::gguf {
 // GGUF tensor (quantization) type ids, matching the on-disk GGUF format numbering.
 // Only the subset the frontend handles is enumerated explicitly; others are accepted
 // numerically but rejected at dequant time.
-enum gguf_tensor_type {
+enum GgufTensorType {
     GGUF_TYPE_F32 = 0,
     GGUF_TYPE_F16 = 1,
     GGUF_TYPE_Q4_0 = 2,
@@ -42,11 +44,15 @@ enum gguf_tensor_type {
     GGUF_TYPE_F64 = 28,
     GGUF_TYPE_BF16 = 30,
     GGUF_TYPE_MXFP4 = 39,  // 4-bit microscaling (gpt-oss): 1-byte E8M0 scale + 32x E2M1
+    GGUF_TYPE_Q1_0 = 41,   // binary: f16 scale + 128x 1-bit codes, value = bit ? +scale : -scale
+    GGUF_TYPE_Q2_0 = 42,   // ternary: f16 scale + 64x 2-bit codes, value = (code - 1) * scale
+    GGUF_TYPE_PQ2_0 = 142,
+    GGUF_TYPE_PTQ1_0 = 143,
     GGUF_TYPE_COUNT,
 };
 
 // GGUF metadata value type ids (the kv-pair value encoding).
-enum gguf_value_type {
+enum GgufValueType {
     GGUF_VALUE_TYPE_UINT8 = 0,
     GGUF_VALUE_TYPE_INT8 = 1,
     GGUF_VALUE_TYPE_UINT16 = 2,
@@ -66,10 +72,10 @@ enum gguf_value_type {
 // into the memory-mapped file (zero-copy); the owning reader keeps the mapping alive.
 // Field names mirror the classic gguf-tools layout so the dequant code in
 // gguf_quants.cpp reads them unchanged.
-struct gguf_tensor {
+struct GgufTensor {
     const char* name = nullptr;  // points into the mmap (not null-terminated)
     size_t namelen = 0;
-    uint32_t type = 0;  // gguf_tensor_type
+    uint32_t type = 0;  // GgufTensorType
     uint32_t ndim = 0;
     uint64_t dim[4] = {1, 1, 1, 1};
     uint64_t offset = 0;       // offset from the start of the tensor-data section
@@ -84,58 +90,94 @@ struct gguf_tensor {
 using GGUFMetaData =
     std::variant<std::monostate, float, int, ov::Tensor, std::string, std::vector<std::string>, std::vector<int32_t>>;
 
-// GGUFLoad result: (metadata, tensor arrays, qtype map, mmap, quant_buf).
-// - mmap: must stay alive while arrays tensors are used (non-quantized tensors are mmap views).
-// - quant_buf: single AlignedBuffer holding all repacked quantized weight/scale/bias data;
-//   tensors in `arrays` for quantized weights are SharedBuffer slices into this buffer.
-using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
-                            std::unordered_map<std::string, ov::Tensor>,
-                            std::unordered_map<std::string, gguf_tensor_type>,
-                            std::shared_ptr<ov::MappedMemory>,
-                            std::shared_ptr<ov::AlignedBuffer>>;
+struct GgufWeight {
+    ov::Tensor data;
+    ov::Shape shape;
+    GgufTensorType qtype = GGUF_TYPE_F32;
+    std::string source_name;
+    bool native = true;
+    std::shared_ptr<ov::MappedMemory> mapped;
 
-// Fill pre-allocated i4 weights (u32-packed, XORed for i4 sign) and f16 scales from a
-// Q4_0 tensor. No bias: Q4_0 is symmetric (zp = -8*scale is implicit, not stored).
-void gguf_fill_q4_0(const gguf_tensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
+    GgufWeight() = default;
+    GgufWeight(const ov::Tensor& tensor);
+};
+
+using GgufWeightTable = std::unordered_map<std::string, GgufWeight>;
+
+// Raw weight descriptors retain the source mapping without unpacking quantized tensors.
+using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
+                            GgufWeightTable,
+                            std::vector<std::shared_ptr<ov::MappedMemory>>>;
+
+// Q3_K embedding tables keep centered i4 codes because plugins have no u3 Gather.
+inline bool q3_k_keeps_i4(const std::string& name) {
+    return name.find("token_embd") != std::string::npos;
+}
 
 // Fill pre-allocated weights and f16 scales from a symmetric GGUF tensor
-// (Q8_0/Q5_0/Q6_K: i8 weights; Q3_K: i4 weights packed as u8).
-// No zero-point: the center value is subtracted during unpacking so weights are centered at 0.
-void gguf_fill_sym(const gguf_tensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
+// (Q8_0/Q8_1/Q5_0/Q6_K: i8 weights; Q4_0: i4 weights; Q3_K: u3 or i4 codes; Q1_0: u1 codes).
+// Q1_0 and Q3_K apply their code offsets in the graph; other weights are centered during unpacking.
+void gguf_fill_sym(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
 
 // Fill pre-allocated weights, f16 scales, and integer zero-points from an asymmetric GGUF
 // tensor (Q4_1: u4 zp; Q4_K: u4 zp; Q5_K/Q5_1: u8 zp; Q2_K: u8 zp).
 // Tensor shapes must match quant_sizes.
-void gguf_fill_asym(const gguf_tensor& tensor, ov::Tensor& weights, ov::Tensor& scales, ov::Tensor& zp);
+void gguf_fill_asym(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales, ov::Tensor& zp);
 
 // Fill pre-allocated f4e2m1 weights and f8e8m0 scales from an MXFP4 GGUF tensor.
-void gguf_fill_mxfp4(const gguf_tensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
+void gguf_fill_mxfp4(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
+
+// Fill pre-allocated u2 weights, f16 scales and u8 zero-points from a Q2_0 (ternary) tensor.
+// The zero-point is the constant 1 for every block: value = (code - 1) * scale.
+void gguf_fill_q2_0(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales, ov::Tensor& zp);
+
+// Quantize one row to Q8_0_C: a single channel-wise f16 scale (amax/127) plus signed int8
+// weights. Shared by every channel-wise requant source so the rounding and the zero-row rule
+// live in one place.
+void quantize_row_q8_0_c(const float* x, size_t cols, int8_t* out_weights, ov::float16& out_scale);
 
 // Fused bit-exact ggml dequant + channel-wise Q8_0_C requant for the token_embd/output/Q6_K/Q5_K
 // requant path. Streams one row at a time (never materializes the full f32 weight). Fills i8
 // weights [rows,cols] + f16 scales [rows,1]; matches upstream's to_float->quantize_q8_0 exactly so
 // those tensors are bit-identical to the vendored backend. Returns false for unsupported qtypes.
-bool requantize_q8_0_channelwise_faithful(const gguf_tensor& tensor,
+bool requantize_q8_0_channelwise_faithful(const GgufTensor& tensor,
                                           size_t rows,
                                           size_t cols,
-                                          gguf_tensor_type qtype,
+                                          GgufTensorType qtype,
                                           int8_t* out_weights,
                                           ov::float16* out_scales);
+
+void gguf_fill_q5_k_i8(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
 
 // Test-only accessors for the per-row faithful K-quant dequant (see test_dequant_vs_ggml.cpp).
 void dequant_row_q4_k_f32_for_test(const uint8_t* row, size_t cols, float* y);
 void dequant_row_q5_k_f32_for_test(const uint8_t* row, size_t cols, float* y);
 void dequant_row_q6_k_f32_for_test(const uint8_t* row, size_t cols, float* y);
 
-// Parse a GGUF file: returns (metadata, tensors-by-ggml-name, qtype map, mmap, quant_buf).
-// Non-quantized tensors are zero-copy views into the mmap (mmap must outlive arrays use).
-// Quantized tensors are SharedBuffer slices of a single AlignedBuffer (quant_buf) so all
-// repacked weight/scale/bias data lives in one allocation (IR-frontend pattern).
-GGUFLoad get_gguf_data(const std::string& file);
+struct WeightTensors;
 
-// Extract the architecture config (architecture, layer_num, head_num, head_size,
-// head_num_kv, hidden_size, max_position_embeddings, rms_norm_eps, rope_freq_base,
-// file_type) from parsed metadata.
-std::map<std::string, GGUFMetaData> config_from_meta(const std::unordered_map<std::string, GGUFMetaData>& metadata);
+using WeightTensorAllocator = std::function<ov::Tensor(const ov::element::Type&, const ov::Shape&)>;
+WeightTensors allocate_gguf_weight(const GgufWeight& source,
+                                   const ov::Shape& shape,
+                                   const WeightTensorAllocator& allocator = {});
+void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destination);
+WeightTensors unpack_gguf_weight(const GgufWeight& source);
+bool gguf_column_groups_are_aligned(const GgufWeight& source, const std::vector<int64_t>& columns);
+size_t gguf_weight_group_size(const GgufWeight& source);
+// Q2_0, PQ2_0 and PTQ1_0 share the ternary Q2_0 code layout.
+bool gguf_is_q2_0_family(GgufTensorType type);
+// Whether rows of `a` and `b` unpack into tensors of the same types, so they can share one buffer.
+bool gguf_same_unpacked_layout(const GgufWeight& a, const GgufWeight& b);
+// Hint the OS to drop the mmap pages backing source.data after it has been unpacked.
+void evict_gguf_weight(const GgufWeight& source);
+// Types unpacked to u2 weights: the Q2_0 family plus Q2_K.
+bool gguf_has_u2_weights(GgufTensorType type);
+
+// Parse GGUF metadata and raw weight descriptors.
+GGUFLoad get_gguf_data(const std::filesystem::path& file);
+GGUFLoad get_gguf_data(const std::vector<std::filesystem::path>& files);
+
+// Reverse of the GGML dimension order (GGUF stores dims fastest-first).
+ov::Shape get_shape(const GgufTensor& tensor);
 
 }  // namespace ov::frontend::gguf

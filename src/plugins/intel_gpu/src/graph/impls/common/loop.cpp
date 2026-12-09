@@ -94,7 +94,7 @@ struct loop_impl : typed_primitive_impl<loop> {
         return std::make_unique<loop_impl>(*this);
     }
 
-    void init_kernels(const kernels_cache& , const kernel_impl_params&) override {}
+    void init_kernels(const kernels_cache& /*kernels_cache*/, const kernel_impl_params& /*params*/) override {}
 
     loop_impl() : parent() {}
 
@@ -150,6 +150,10 @@ struct loop_impl : typed_primitive_impl<loop> {
         // read trip_count from outer network
         int64_t trip_count = -1;
         if (!instance.get_trip_count_id().empty()) {
+            // Only the producer of the host-read control tensor must finish here.
+            if (outer_network.has_event(instance.get_trip_count_id())) {
+                outer_network.get_primitive_event(instance.get_trip_count_id())->wait();
+            }
             memory::ptr trip_count_mem = outer_network.get_primitive(instance.get_trip_count_id())->output_memory_ptr();
             trip_count = read_scalar_value(std::move(trip_count_mem), stream);
         } else {
@@ -168,8 +172,9 @@ struct loop_impl : typed_primitive_impl<loop> {
         int64_t execution_condition = 1;
         if (!instance.get_initial_execution_id().empty()) {
             // Wait for completion of the execution_condition of outer_network
-            if (outer_network.has_event(instance.get_initial_execution_id()))
+            if (outer_network.has_event(instance.get_initial_execution_id())) {
                 outer_network.get_primitive_event(instance.get_initial_execution_id())->wait();
+            }
             memory::ptr first_execution_condition_mem = outer_network.get_primitive(instance.get_initial_execution_id())->output_memory_ptr();
             execution_condition = read_scalar_value(first_execution_condition_mem, stream);
         }
@@ -233,7 +238,7 @@ struct loop_impl : typed_primitive_impl<loop> {
             }
 
             // Collect output events for waiting for all iterations finishing
-            for (auto& out : body_network->get_outputs()) {
+            for (const auto& out : body_network->get_outputs()) {
                 auto output_id = out->id();
                 if (body_network->has_event(output_id)) {
                     auto output_event = body_network->get_primitive_event(output_id);
@@ -279,15 +284,16 @@ struct loop_impl : typed_primitive_impl<loop> {
         GPU_DEBUG_LOG << "current_iteration_idx(" << instance.get_num_iterations_id() << ", "
                         << num_actual_iterations_mem << ")  : " << current_iteration_idx << std::endl;
 
-        if (is_dynamic)
+        if (is_dynamic) {
             instance.update_output_layout();
+        }
         instance.postprocess_output_memory(is_dynamic, current_iteration_idx);
 
         ev->set();
         return ev;
     }
 
-    static std::unique_ptr<primitive_impl> create(const loop_node& arg, const kernel_impl_params&) {
+    static std::unique_ptr<primitive_impl> create(const loop_node& arg, const kernel_impl_params& /*unused*/) {
         return std::make_unique<loop_impl>(arg);
     }
 

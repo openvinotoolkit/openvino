@@ -6,6 +6,7 @@ set(TESTS_ROOT_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/const_folding_prior_box.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hash_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/make_stateful_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ov_ops/moe_compressed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/pa_kv_reorder_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/prelu_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/resolve_names_collisions.cpp
@@ -20,11 +21,11 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/add_fake_quantize_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/align_eltwise_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/align_mixed_fp32_fp16_types_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/attention_mask_shape_replacer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/augru_cell_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/batch_to_space_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/binarize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/broadcast_elementwise_fusion_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/broadcast_matmul_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/broadcast_transition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/change_placeholder_types_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/clamp_fusion.cpp
@@ -66,8 +67,11 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fuse_clamp_and_fake_quantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fuse_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fuse_moe_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fuse_qsa_indexer_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fuse_rotary_positional_embeddings.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fuse_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/fused_names_cleanup.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/gated_residual_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/gelu_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/glu_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/group_normalization_fusion_tests.cpp
@@ -91,17 +95,22 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/moe_transpose_weights_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/move_eltwise_up_data_movement_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/mul_fake_quantize_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/multi_scale_deformable_attn_grid_sample_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/mvn_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/nearest_neighbor_upsampling_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/ngraph_fq_transpose_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/ngram_hash_function_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/nonzero_horizontal_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/nop_elimination.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/normalize_l2_fusion_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/normalize_vllm_rope_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/optimize_strided_slice_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/pack_multi_head_attention_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/pad_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/paged_causal_conv1d_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/paged_gated_delta_net_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/paged_qsa_indexer_fusion_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/paged_selective_ssm_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/preprocessing_fusion_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/pull_through_reduce_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/push_constant_to_subgraphs.cpp
@@ -137,6 +146,7 @@ set(COMMON_OPTIMIZATIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/transpose_reshape_elimination_for_matmul.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/transpose_sinking_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/transpose_to_reshape_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/vllm_gating_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/weights_dequantize_to_fake_quantize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/common_optimizations/wrap_interpolate_into_transposes_test.cpp
 )
@@ -174,11 +184,13 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_embedding_bag_offsets15_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_embedding_bag_packed15_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_fc_to_compressed_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gated_residual_to_compressed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_0d_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_to_compressed_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_gather_upgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_grouped_matmul_to_gather_matmul_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_grouped_matmul_to_matmul_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_interpolate11_downgrade_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_interpolate1_to_interpolate4_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/convert_matrix_nms_to_matrix_nms_ie_internal.cpp
@@ -223,6 +235,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/fq_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/gelu7_downgrade.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/group_normalization_decomposition_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/group_query_attention_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/hsigmoid_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/hswish_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/log_softmax_decomposition_test.cpp
@@ -232,6 +245,7 @@ set(OP_CONVERSIONS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/normalize_l2_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/reduce_l1_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/reduce_l2_decomposition_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/op_conversions/rnn_cell_decomposition_clip_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/scaled_dot_product_decomposition_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/sdpa_to_paged_attention_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/op_conversions/simplify_ctc_greedy_decoder_seq_len_test.cpp
@@ -245,6 +259,7 @@ set(SMART_RESHAPE_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/broadcast_const_range_replacement.cpp
     ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/lstm_states_broadcast.cpp
     ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/reshape_sinking.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/restore_traced_batch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/shape_of_const_folding.cpp
     ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/sr_mimicking_sbs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/smart_reshape/sr_proposal_scales.cpp

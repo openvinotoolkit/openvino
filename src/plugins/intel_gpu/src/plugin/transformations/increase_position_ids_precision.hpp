@@ -4,9 +4,24 @@
 
 #pragma once
 
+#include <memory>
+#include <unordered_set>
+
 #include "openvino/pass/graph_rewrite.hpp"
 
 namespace ov::intel_gpu {
+
+class CollectSinCosConstantsForPrecisionPreservation : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("CollectSinCosConstantsForPrecisionPreservation");
+    using ConstantSet = std::unordered_set<const ov::Node*>;
+
+    explicit CollectSinCosConstantsForPrecisionPreservation(const std::shared_ptr<ConstantSet>& constants);
+    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+
+private:
+    std::shared_ptr<ConstantSet> m_constants;
+};
 
 class IncreasePositionIdsPrecisionForRoPE : public ov::pass::MatcherPass {
 public:
@@ -38,12 +53,11 @@ public:
     IncreasePositionIdsPrecisionForGPTOSS();
 };
 
-class IncreasePositionIdsPrecisionForGemma4 : public ov::pass::MatcherPass {
+class IncreasePositionIdsPrecisionForDirectMatMulSinCos : public ov::pass::MatcherPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("IncreasePositionIdsPrecisionForGemma4");
-    IncreasePositionIdsPrecisionForGemma4();
+    OPENVINO_MATCHER_PASS_RTTI("IncreasePositionIdsPrecisionForDirectMatMulSinCos");
+    IncreasePositionIdsPrecisionForDirectMatMulSinCos();
 };
-
 
 /**
  * @brief This pass adds additional convert nodes on the position_ids input branch (around MatMul or Multiply operation),

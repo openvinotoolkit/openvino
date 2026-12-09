@@ -3,26 +3,38 @@
 //
 
 #define IS_F8 (F8E5M2_OUTPUT || F8E4M3_OUTPUT)
+#define IS_F8_F4 (IS_F8 || F4E2M1_OUTPUT)
 
-#include "include/batch_headers/fetch_data.cl"
-#if IS_F8
-#include "include/f8_utils.cl"
+#include "include/dynamic_quantize_utils.cl"
+
+#if F4E2M1_OUTPUT
+#include "include/f4_utils.cl"
+#endif
+
+#if F4E2M1_OUTPUT
+#define ELEMENTS_PER_BYTE 2
+#else
+#define ELEMENTS_PER_BYTE 1
 #endif
 
 #if OUTPUT_DIMS != 4 && OUTPUT_DIMS != 2
 #error "dynamic_quantize_gpu_opt.cl: Unsupported output dimension"
 #endif
 
-#if IS_F8
+#if IS_F8_F4
     #define SCALE_TYPE float
-    #define TO_SCALE_TYPE(x) _convert_float(x)
+    #if (F4E2M1_OUTPUT)
+        #define TO_SCALE_TYPE(x) _convert_float(x)
+    #else
+        #define TO_SCALE_TYPE(x) convert_float(x)
+    #endif
     #define ACT_MIN_VAL 0.000000059604645h // min half dtype val
     #define TO_TYPE_N_(type, n, x) convert_##type##n(x)
     #define TO_TYPE_N_SAT_(type, n, x) _convert_##type##n##_sat(x)
 #else
-    #define SCALE_TYPE half
-    #define TO_SCALE_TYPE(x) convert_half(x)
-    #define ACT_MIN_VAL 0.003h      // Too small value may generate inf during 127/ACT_MIN_VAL
+    #define SCALE_TYPE INPUT0_COMPUTE_TYPE
+    #define TO_SCALE_TYPE(x) TO_INPUT0_COMPUTE_TYPE(x)
+    #define ACT_MIN_VAL DQ_I8_MIN_ABS_MAX
     #define TO_TYPE_N_(type, n, x) convert_##type##n(x)
     #define TO_TYPE_N_SAT_(type, n, x) convert_##type##n##_sat(x)
 #endif
@@ -37,6 +49,22 @@
 #define AS_TYPE_N_(type, n, x) as_##type##n(x)
 #define AS_TYPE_N(type, n, x) AS_TYPE_N_(type, n, x)
 #define AS_INPUT_TYPE_N(x) AS_TYPE_N(INPUT0_TYPE, VEC_SIZE, x)
+
+#define INPUT_VEC_TYPE MAKE_VECTOR_TYPE(INPUT0_COMPUTE_TYPE, VEC_SIZE)
+
+#if F4E2M1_OUTPUT
+#if VEC_SIZE == 2
+#define VSTORE_F4(vec, off, ptr)  (*((ptr) + (off)) = (vec))
+#elif VEC_SIZE == 4
+#define VSTORE_F4(vec, off, ptr) vstore2(vec, off, ptr)
+#elif VEC_SIZE == 8
+#define VSTORE_F4(vec, off, ptr) vstore4(vec, off, ptr)
+#elif VEC_SIZE == 16
+#define VSTORE_F4(vec, off, ptr) vstore8(vec, off, ptr)
+#else
+#error "Unsupported VEC_SIZE for F4 packing"
+#endif
+#endif
 
 #if GENERATE_PRECOMPUTED_REDUCTION
     #define FOR_PRECOMPUTED_REDUCTION(x)  x
@@ -67,45 +95,56 @@ KERNEL(dynamic_quantize_gpu_opt)(
     const uint b = get_global_id(0);
     const uint f_grp = get_global_id(1);
     const uint input_offset = INPUT0_GET_INDEX(b, f_grp * QUANTIZE_GROUP_SIZE, 0, 0);
-    const uint output_offset = OUTPUT_GET_INDEX(b, f_grp * QUANTIZE_GROUP_SIZE, 0, 0);
+    const uint output_offset = (OUTPUT_GET_INDEX(b, f_grp * QUANTIZE_GROUP_SIZE, 0, 0)) / ELEMENTS_PER_BYTE;
 #else
     const uint bf = get_global_id(0);
     const uint b = bf / INPUT0_FEATURE_NUM;
     const uint f = bf % INPUT0_FEATURE_NUM;
     const uint y_grp = get_global_id(1);
     const uint input_offset = INPUT0_GET_INDEX(b, f, y_grp * QUANTIZE_GROUP_SIZE, 0);
-    const uint output_offset = OUTPUT_GET_INDEX(b, f, y_grp * QUANTIZE_GROUP_SIZE, 0);
+    const uint output_offset = (OUTPUT_GET_INDEX(b, f, y_grp * QUANTIZE_GROUP_SIZE, 0)) / ELEMENTS_PER_BYTE;
 
 #endif
     const uint quantize_block = QUANTIZE_GROUP_SIZE / 4;
-    half4 input_0[quantize_block];
+    MAKE_VECTOR_TYPE(INPUT0_COMPUTE_TYPE, 4) input_0[quantize_block];
     MAKE_VECTOR_TYPE(OUTPUT_TYPE, 4) quantized_value[quantize_block];
-    half  max[quantize_block];
+    INPUT0_COMPUTE_TYPE max[quantize_block];
 
     unroll_for (uint i = 0 ; i < quantize_block; ++i) {
-        input_0[i] = vload4(0, &input[input_offset + i * 4]);
+        input_0[i] = DECODE_INPUT0_COMPUTE_VECTOR_TYPE(vload4(0, &input[input_offset + i * 4]), 4);
         max[i] = fmax(fmax(fabs(input_0[i][0]), fabs(input_0[i][1])), fmax(fabs(input_0[i][2]), fabs(input_0[i][3])));
     }
 
-    half max_value = fmax(ACT_MIN_VAL, max[0]);
+    INPUT0_COMPUTE_TYPE max_value = fmax((INPUT0_COMPUTE_TYPE)ACT_MIN_VAL, max[0]);
     for (uint i = 1; i < quantize_block; i++) {
         max_value = fmax(max_value, max[i]);
     }
 
 #if IS_MXFP
-    SCALE_TYPE quan_scale = (SCALE_TYPE)(exp2(floor(log2(_convert_float(OUTPUT_VAL_MAX) / convert_float(max_value)))));
+    #if F4E2M1_OUTPUT // TODO: remove once fp4 rework is done
+        SCALE_TYPE quan_scale = (SCALE_TYPE)(exp2(floor(log2(_convert_float(OUTPUT_VAL_MAX) / max_value))));
+    #else
+        SCALE_TYPE quan_scale = DQ_COMPUTE_MXFP_SCALE(max_value);
+    #endif
 #else
+#if IS_F8_F4
     SCALE_TYPE quan_scale = TO_SCALE_TYPE(OUTPUT_VAL_MAX) / max_value;
+#else
+    SCALE_TYPE quan_scale = DQ_I8_SCALE(SCALE_TYPE, max_value);
+#endif
     FOR_PRECOMPUTED_REDUCTION(int precomputed_reduction = 0);
 #endif // MXFP
 
     unroll_for (uint i = 0 ; i < quantize_block; ++i) {
-#if IS_F8
-        quantized_value[i] = TO_TYPE_N_SAT(OUTPUT_TYPE, 4, convert_float4(input_0[i]) * (MAKE_VECTOR_TYPE(SCALE_TYPE, 4))quan_scale);
-        vstore4(quantized_value[i].data, 0, (char*)(&output[output_offset + i * 4]));
+#if F4E2M1_OUTPUT
+        quantized_value[i] = TO_TYPE_N_SAT(OUTPUT_TYPE, 4, TO_TYPE_N(float, 4, input_0[i]) * (MAKE_VECTOR_TYPE(float, 4))quan_scale);
+        vstore2(quantized_value[i].data, 0, (uchar*)(&output[output_offset + i * 2]));
+#elif IS_F8
+        quantized_value[i] = DQ_COMPUTE_OUTPUT_VALUE_N(4, input_0[i], quan_scale);
+        vstore4(quantized_value[i], 0, &output[output_offset + i * 4]);
 #else
-        quantized_value[i] = convert_char4_rte(input_0[i] * (half4)quan_scale);
-        FOR_PRECOMPUTED_REDUCTION(precomputed_reduction += quantized_value[i][0] + quantized_value[i][1] + quantized_value[i][2] + quantized_value[i][3]);
+        quantized_value[i] = DQ_I8_QUANTIZE_N(4, input_0[i], quan_scale);
+        FOR_PRECOMPUTED_REDUCTION(DQ_SUM_N(4, quantized_value[i], precomputed_reduction));
         vstore4(quantized_value[i], 0, &output[output_offset + i * 4]);
 #endif // IS_F8
     }
@@ -115,11 +154,9 @@ KERNEL(dynamic_quantize_gpu_opt)(
 #else
     const uint output_idx = OUTPUT1_GET_INDEX(b, f, y_grp, 0);
 #endif
-    output_scale[output_idx] = TO_OUTPUT1_TYPE(1.0h / quan_scale);
+    output_scale[output_idx] = TO_OUTPUT1_TYPE(1.0f / quan_scale);
 
-#if !(IS_MXFP)
     FOR_PRECOMPUTED_REDUCTION(output_precomputed_reduction[output_idx] = precomputed_reduction);
-#endif
 }
 
 // ***********************************************
@@ -145,15 +182,18 @@ KERNEL(dynamic_quantize_gpu_opt)(
     )
 {
     const uint b = (uint)get_global_id(2);
-    const uint f_grp = get_global_id(1) * VEC_SIZE * SIMD / QUANTIZE_GROUP_SIZE;
+    const uint global_block_idx = (uint)get_global_id(1);
+    const uint f_grp = global_block_idx * VEC_SIZE * SIMD / QUANTIZE_GROUP_SIZE;
     const uint sglid = get_sub_group_local_id();
     const uint blockid = (uint)get_global_id(1) % BLOCKS_PER_GROUP;
+    const bool is_valid_block = (global_block_idx < TOTAL_BLOCK_NUM);
+    
 #if OUTPUT_DIMS == 2
     const uint input_offset = INPUT0_GET_INDEX (b, f_grp * QUANTIZE_GROUP_SIZE + VEC_SIZE * sglid, 0, 0);
-    const uint output_offset = OUTPUT_GET_INDEX(b, f_grp * QUANTIZE_GROUP_SIZE + VEC_SIZE * sglid, 0, 0);
+    const uint output_offset = (OUTPUT_GET_INDEX(b, f_grp * QUANTIZE_GROUP_SIZE + VEC_SIZE * sglid, 0, 0)) / ELEMENTS_PER_BYTE;
 #else
     const uint input_offset = INPUT0_GET_INDEX (0, b, f_grp * QUANTIZE_GROUP_SIZE + VEC_SIZE * sglid, 0);
-    const uint output_offset = OUTPUT_GET_INDEX(0, b, f_grp * QUANTIZE_GROUP_SIZE + VEC_SIZE * sglid, 0);
+    const uint output_offset = (OUTPUT_GET_INDEX(0, b, f_grp * QUANTIZE_GROUP_SIZE + VEC_SIZE * sglid, 0)) / ELEMENTS_PER_BYTE;
 #endif
 
     const uint block_size = SIMD * VEC_SIZE;
@@ -166,34 +206,42 @@ KERNEL(dynamic_quantize_gpu_opt)(
 
 #if BLOCKS_PER_GROUP > 1
     const uint local_id = get_local_id(1);
-    __local half local_mem_max[BLOCK_NUM];
-    __local half local_mem_min[BLOCK_NUM];
+    __local INPUT0_COMPUTE_TYPE local_mem_max[BLOCK_NUM];
+    __local INPUT0_COMPUTE_TYPE local_mem_min[BLOCK_NUM];
     FOR_PRECOMPUTED_REDUCTION(__local int local_mem_reduction[BLOCK_NUM]);
 #endif
 
-    MAKE_VECTOR_TYPE(INPUT0_TYPE, VEC_SIZE) val;
-    MAKE_VECTOR_TYPE(INPUT0_TYPE, VEC_SIZE) abs_val;
-    half grp_max = ACT_MIN_VAL;
-    half grp_min = ACT_MIN_VAL;
-    half max_value = 0.0h;
-    half min_value = 0.0h;
-    val = AS_INPUT_TYPE_N(VLOAD_N(0, input + input_offset + (blockid * block_size)));
+    INPUT_VEC_TYPE val;
+    INPUT0_COMPUTE_TYPE grp_max = ACT_MIN_VAL;
+    INPUT0_COMPUTE_TYPE grp_min = ACT_MIN_VAL;
+    INPUT0_COMPUTE_TYPE max_value = 0.0h;
+    INPUT0_COMPUTE_TYPE min_value = 0.0h;
+    
+    if (is_valid_block) {
+        val = DECODE_INPUT0_COMPUTE_VECTOR_TYPE(VLOAD_N(0, input + input_offset + (blockid * block_size)), VEC_SIZE);
+    } else {
+        // Initialize with zero for skipped blocks  
+        val = (INPUT_VEC_TYPE)(0);
+    }
 
 #if ASYMMETRIC_QUANTIZATION
-    unroll_for (int j = 0; j < VEC_SIZE; j++) {
-        max_value = fmax(max_value, val[j]);
-        min_value = fmin(min_value, val[j]);
+    if (is_valid_block) {
+        unroll_for (int j = 0; j < VEC_SIZE; j++) {
+            max_value = fmax(max_value, val[j]);
+            min_value = fmin(min_value, val[j]);
+        }
+        grp_max = fmax(grp_max, max_value);
+        grp_min = fmin(grp_min, min_value);
+    } else {
+        grp_max = -INFINITY;
+        grp_min = INFINITY;
     }
-    grp_max = fmax(grp_max, max_value);
-    grp_min = fmin(grp_min, min_value);
 #else
-    abs_val = fabs(val);
-
-    unroll_for (int j = 0; j < VEC_SIZE; j++) {
-        max_value = fmax(max_value, abs_val[j]);
+    if (is_valid_block) {
+        DQ_ABS_MAX_N(VEC_SIZE, val, grp_max)
+    } else {
+        grp_max = -INFINITY;
     }
-
-    grp_max = fmax(grp_max, max_value);
 #endif
 
     max_value = sub_group_reduce_max(grp_max);
@@ -232,30 +280,35 @@ KERNEL(dynamic_quantize_gpu_opt)(
 #if ASYMMETRIC_QUANTIZATION
     OUTPUT1_TYPE scale = (OUTPUT1_TYPE)((CHAR_MAX - CHAR_MIN) / (max_value - min_value));
     OUTPUT2_TYPE zp = (OUTPUT2_TYPE)(-min_value * scale);
-#else
+#elif IS_F8_F4
     SCALE_TYPE scale = TO_SCALE_TYPE(OUTPUT_VAL_MAX) / max_value;
+#else
+    SCALE_TYPE scale = DQ_I8_SCALE(SCALE_TYPE, max_value);
 #endif
 
-#if IS_F8
-    val = TO_TYPE_N(INPUT0_TYPE, VEC_SIZE, TO_TYPE_N(SCALE_TYPE, VEC_SIZE, val) * (MAKE_VECTOR_TYPE(SCALE_TYPE, VEC_SIZE))scale);
-    MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out = TO_TYPE_N_SAT(OUTPUT_TYPE, VEC_SIZE, val);
-    VSTORE_N(out.data, 0, (char*)(&output[output_offset + (blockid * block_size)]));
+    // Local reduction of this work-item
+    FOR_PRECOMPUTED_REDUCTION(int precomputed_reduction = 0);
+    if (is_valid_block) {
+#if F4E2M1_OUTPUT
+        MAKE_VECTOR_TYPE(SCALE_TYPE, VEC_SIZE) val_scaled = TO_TYPE_N(SCALE_TYPE, VEC_SIZE, val) * (MAKE_VECTOR_TYPE(SCALE_TYPE, VEC_SIZE))scale;
+        val_scaled = clamp(val_scaled, -TO_SCALE_TYPE(OUTPUT_VAL_MAX), TO_SCALE_TYPE(OUTPUT_VAL_MAX));
+        MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out_f4 = TO_TYPE_N_SAT(OUTPUT_TYPE, VEC_SIZE, val_scaled);
+        VSTORE_F4(out_f4.data, 0, (uchar*)(&output[output_offset + (blockid  * block_size) / ELEMENTS_PER_BYTE]));
+#elif IS_F8
+        MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out = DQ_COMPUTE_OUTPUT_VALUE_N(VEC_SIZE, val, scale);
+        VSTORE_N(out, 0, &output[output_offset + (blockid * block_size)]);
 #elif ASYMMETRIC_QUANTIZATION
-    val *= scale;
-    val += zp;
-    VSTORE_N(CAT(CONVERT_UCHAR_N, _rte)(val), 0, output + output_offset + (blockid * block_size));
+        val *= scale;
+        val += zp;
+        VSTORE_N(CAT(CONVERT_UCHAR_N, _rte)(val), 0, output + output_offset + (blockid * block_size));
 #else // i8 symmetric
-    val *= scale;
-    VSTORE_N(CAT(CONVERT_CHAR_N, _rte)(val), 0, output + output_offset + (blockid * block_size));
+        const MAKE_VECTOR_TYPE(char, VEC_SIZE) quantized = DQ_I8_QUANTIZE_N(VEC_SIZE, val, scale);
+        VSTORE_N(quantized, 0, output + output_offset + (blockid * block_size));
+        FOR_PRECOMPUTED_REDUCTION(DQ_SUM_N(VEC_SIZE, quantized, precomputed_reduction));
 #endif
+    }
 
 #if GENERATE_PRECOMPUTED_REDUCTION
-    // Calculate local reduction for this work-item
-    int precomputed_reduction = 0;
-    MAKE_VECTOR_TYPE(OUTPUT2_TYPE, VEC_SIZE) val_int = CAT(CONVERT_INT_N, _rte)(val);
-    unroll_for (int j = 0; j < VEC_SIZE; j++) {
-        precomputed_reduction += val_int[j];
-    }
     // Reduce within subgroup
     precomputed_reduction = sub_group_reduce_add(precomputed_reduction);
 
@@ -278,7 +331,7 @@ KERNEL(dynamic_quantize_gpu_opt)(
 #endif
 #endif
 
-    if (sglid == 0 && blockid == 0) {
+    if (sglid == 0 && blockid == 0 && is_valid_block) {
 #if OUTPUT_DIMS == 2
         const int output_idx = OUTPUT1_GET_INDEX(b, f_grp, 0, 0);
 #else
@@ -325,24 +378,25 @@ KERNEL(dynamic_quantize_gpu_opt)(
     const uint b_offset = bf * INPUT0_FEATURE_PITCH;
 #endif
     const uint offset = b_offset + VEC_SIZE * sglid;
+    const uint output_byte_offset = offset / ELEMENTS_PER_BYTE;
 
     const uint iteration = ALIGNED_BLOCK_NUM / BLOCK_NUM;
 
-    __local half local_mem_max[BLOCK_NUM];
-    __local half local_mem_min[BLOCK_NUM];
+    __local INPUT0_COMPUTE_TYPE local_mem_max[BLOCK_NUM];
+    __local INPUT0_COMPUTE_TYPE local_mem_min[BLOCK_NUM];
 
-    MAKE_VECTOR_TYPE(INPUT0_TYPE, VEC_SIZE) val[iteration];
-    MAKE_VECTOR_TYPE(INPUT0_TYPE, VEC_SIZE) abs_val;
-    half grp_max = ACT_MIN_VAL;
-    half grp_min = ACT_MIN_VAL;
-    half max_value = 0.0h;
-    half min_value = 0.0h;
+    INPUT_VEC_TYPE val[iteration];
+    INPUT_VEC_TYPE abs_val;
+    INPUT0_COMPUTE_TYPE grp_max = ACT_MIN_VAL;
+    INPUT0_COMPUTE_TYPE grp_min = ACT_MIN_VAL;
+    INPUT0_COMPUTE_TYPE max_value = 0.0h;
+    INPUT0_COMPUTE_TYPE min_value = 0.0h;
 
     unroll_for(int i = 0; i < iteration; ++i) {
         if ((local_id * iteration + i) >= TOTAL_BLOCK_NUM)
             continue;
 
-        val[i] = AS_INPUT_TYPE_N(VLOAD_N(0, input + offset + ((local_id * iteration + i) * block_size)));
+        val[i] = DECODE_INPUT0_COMPUTE_VECTOR_TYPE(VLOAD_N(0, input + offset + ((local_id * iteration + i) * block_size)), VEC_SIZE);
 #if ASYMMETRIC_QUANTIZATION
         unroll_for (int j = 0; j < VEC_SIZE; j++) {
             max_value = fmax(max_value, val[i][j]);
@@ -384,8 +438,10 @@ KERNEL(dynamic_quantize_gpu_opt)(
 #if ASYMMETRIC_QUANTIZATION
     OUTPUT1_TYPE scale = (OUTPUT1_TYPE)((CHAR_MAX - CHAR_MIN) / (max_value - min_value));
     OUTPUT2_TYPE zp = (OUTPUT2_TYPE)(-min_value * scale);
-#else
+#elif IS_F8_F4
     SCALE_TYPE scale = TO_SCALE_TYPE(OUTPUT_VAL_MAX) / max_value;
+#else
+    SCALE_TYPE scale = DQ_I8_SCALE(SCALE_TYPE, max_value);
 #endif
 
 
@@ -393,15 +449,20 @@ KERNEL(dynamic_quantize_gpu_opt)(
         if ((local_id * iteration + i) >= TOTAL_BLOCK_NUM)
             continue;
 
-        val[i] = TO_TYPE_N(INPUT0_TYPE, VEC_SIZE, TO_TYPE_N(SCALE_TYPE, VEC_SIZE, val[i]) * (MAKE_VECTOR_TYPE(SCALE_TYPE, VEC_SIZE))scale);
-#if IS_F8
-        MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out = TO_TYPE_N_SAT(OUTPUT_TYPE, VEC_SIZE, val[i]);
-        VSTORE_N(out.data, 0, (char*)(&output[offset + ((local_id * iteration + i) * block_size)]));
+MAKE_VECTOR_TYPE(SCALE_TYPE, VEC_SIZE) val_scaled = TO_TYPE_N(SCALE_TYPE, VEC_SIZE, val[i]) * (MAKE_VECTOR_TYPE(SCALE_TYPE, VEC_SIZE))scale;
+#if F4E2M1_OUTPUT
+        val_scaled = clamp(val_scaled, -TO_SCALE_TYPE(OUTPUT_VAL_MAX), TO_SCALE_TYPE(OUTPUT_VAL_MAX));
+        MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out_f4 = TO_TYPE_N_SAT(OUTPUT_TYPE, VEC_SIZE, val_scaled);
+        VSTORE_F4(out_f4.data, 0, (uchar*)(&output[output_byte_offset + ((local_id * iteration + i) * block_size) / ELEMENTS_PER_BYTE]));
+#elif IS_F8
+        MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE) out = DQ_COMPUTE_OUTPUT_VALUE_N(VEC_SIZE, val[i], scale);
+        VSTORE_N(out, 0, &output[offset + ((local_id * iteration + i) * block_size)]);
 #elif ASYMMETRIC_QUANTIZATION
+        val[i] = TO_TYPE_N(INPUT0_COMPUTE_TYPE, VEC_SIZE, val_scaled);
         val[i] += zp;
         VSTORE_N(CAT(CONVERT_UCHAR_N, _rte)(val[i]), 0, output + offset + ((local_id * iteration + i) * block_size));
 #else // i8 symmetric
-        VSTORE_N(CAT(CONVERT_CHAR_N, _rte)(val[i]), 0, output + offset + ((local_id * iteration + i) * block_size));
+        VSTORE_N(DQ_I8_QUANTIZE_N(VEC_SIZE, val[i], scale), 0, output + offset + ((local_id * iteration + i) * block_size));
 #endif
     }
 

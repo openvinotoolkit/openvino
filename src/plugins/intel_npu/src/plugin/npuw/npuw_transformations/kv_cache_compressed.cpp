@@ -7,16 +7,19 @@
 #include <limits>
 
 #include "../util.hpp"
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_min.hpp"
 #include "openvino/op/round.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -29,6 +32,13 @@ constexpr auto g_key_cache_name = "key";
 constexpr auto g_value_cache_name = "value";
 constexpr auto g_past_name = "past_key_values";
 constexpr auto g_present_name = "present";
+
+size_t get_kv_embedding_index(bool is_key, bool v_tensors_transposed) {
+    if (is_key) {
+        return 3u;
+    }
+    return v_tensors_transposed ? 2u : 3u;
+}
 
 bool isKey(const std::string& n) {
     return n.find(g_key_cache_name) != std::string::npos;
@@ -176,7 +186,7 @@ ov::OutputVector dynamic_quantize_linear_v3(const ov::Output<ov::Node>& input,
 
 // ── V2: ONNX DynamicQuantizeLinear style, u8 [0, 255] ────────────────────────
 
-ov::npuw::DecomposeDynamicQuantize2::DecomposeDynamicQuantize2() {
+ov::npuw::DecomposeDynamicQuantize2::DecomposeDynamicQuantize2(bool v_tensors_transposed) {
     auto dynamic_quantize = opp::wrap_type<ov::op::internal::DynamicQuantize>({opp::any_input()});
     auto callback = [=](opp::Matcher& m) {
         auto& node_to_output = m.get_pattern_value_map();
@@ -193,10 +203,7 @@ ov::npuw::DecomposeDynamicQuantize2::DecomposeDynamicQuantize2() {
         LOG_DEBUG("Found DynamicQuantize : " << dq_ptr->get_friendly_name() << " decomposing");
         LOG_BLOCK();
 
-        constexpr size_t k_embedding_index = 3;
-        constexpr size_t v_embedding_index = 2;
-
-        auto reduction_axis = isKey(dq_ptr->get_friendly_name()) ? k_embedding_index : v_embedding_index;
+        const auto reduction_axis = get_kv_embedding_index(isKey(dq_ptr->get_friendly_name()), v_tensors_transposed);
 
         auto dq_input = dq_ptr->input_value(0);
         auto has_zp = dq_ptr->outputs().size() == 3;
@@ -217,7 +224,7 @@ ov::npuw::DecomposeDynamicQuantize2::DecomposeDynamicQuantize2() {
 
 // ── V3: compiler pattern style, i8 [-128, 127] ───────────────────────────────
 
-ov::npuw::DecomposeDynamicQuantize3::DecomposeDynamicQuantize3() {
+ov::npuw::DecomposeDynamicQuantize3::DecomposeDynamicQuantize3(bool v_tensors_transposed) {
     auto dynamic_quantize = opp::wrap_type<ov::op::internal::DynamicQuantize>({opp::any_input()});
     auto callback = [=](opp::Matcher& m) {
         auto& node_to_output = m.get_pattern_value_map();
@@ -240,10 +247,7 @@ ov::npuw::DecomposeDynamicQuantize3::DecomposeDynamicQuantize3() {
         LOG_DEBUG("Found DynamicQuantize : " << dq_ptr->get_friendly_name() << " decomposing");
         LOG_BLOCK();
 
-        constexpr size_t k_embedding_index = 3;
-        constexpr size_t v_embedding_index = 2;
-
-        auto reduction_axis = isKey(dq_ptr->get_friendly_name()) ? k_embedding_index : v_embedding_index;
+        const auto reduction_axis = get_kv_embedding_index(isKey(dq_ptr->get_friendly_name()), v_tensors_transposed);
 
         auto dq_input = dq_ptr->input_value(0);
         auto has_zp = dq_ptr->outputs().size() == 3;
@@ -263,9 +267,9 @@ ov::npuw::DecomposeDynamicQuantize3::DecomposeDynamicQuantize3() {
     register_matcher(std::make_shared<opp::Matcher>(dynamic_quantize, "DecomposeDynamicQuantize"), callback);
 }
 
-// ── V1: handcrafted symmetric-style, i8 [-127, 127] ──────────────────────────
+// ── V1: handcrafted, i8 [-127, 127] / i4 [-7, 7], symmetric or asymmetric ──────
 
-ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize() {
+ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize(bool v_tensors_transposed) {
     auto dynamic_quantize = opp::wrap_type<ov::op::internal::DynamicQuantize>({opp::any_input()});
 
     auto callback = [=](opp::Matcher& m) {
@@ -294,17 +298,15 @@ ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize() {
         LOG_BLOCK();
 
         // dequantize k and v caches in different layouts
-        constexpr size_t k_embedding_index = 3;
-        constexpr size_t v_embedding_index = 2;
-
-        auto reduction_axis = isKey(dq_ptr->get_friendly_name()) ? k_embedding_index : v_embedding_index;
-
-        //
-        auto cst_0 =
-            ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f / quant_max});  // for scale normalization
+        const auto reduction_axis = get_kv_embedding_index(isKey(dq_ptr->get_friendly_name()), v_tensors_transposed);
 
         auto dq_input = dq_ptr->input_value(0);
         auto has_zp = dq_ptr->outputs().size() == 3;
+
+        // Asymmetric spans the whole [quant_min, quant_max] grid, symmetric uses [-quant_max, quant_max]
+        // around 0 and its scale only has to cover max(|x|).
+        const float quant_span = has_zp ? quant_max - quant_min : quant_max;
+        auto cst_0 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f / quant_span});
 
         auto set_friendly_name = [&dq_ptr](auto node, auto name) {
             node->set_friendly_name(dq_ptr->get_friendly_name() + "/" + name);
@@ -325,18 +327,42 @@ ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize() {
 
         set_friendly_name(reduce_max, "ReduceMax");
 
-        // optional clamp
-        auto clamped_min = std::make_shared<ov::op::v0::Clamp>(reduce_min, quant_min, quant_max);
-        auto clamped_max = std::make_shared<ov::op::v0::Clamp>(reduce_max, quant_min, quant_max);
-
-        set_friendly_name(clamped_min, "clamp_min");
-        set_friendly_name(clamped_max, "clamp_max");
-
         // --- Compute range and scale ---
-        auto range = std::make_shared<ov::op::v1::Subtract>(clamped_max, clamped_min);  // max - min
-        auto scale = std::make_shared<ov::op::v1::Multiply>(range, cst_0);              // scale = range / quant_max
+        // Asymmetric: lo = min(x, 0), hi = max(x, 0), scale = (hi - lo) / (quant_max - quant_min) and
+        // zp = round(quant_min - lo / scale), so lo maps to quant_min and hi to quant_max (EISW-242001).
+        // The range has to contain 0: otherwise zp leaves the integer range for a token whose values are
+        // far from 0 relative to their spread, e.g. [10, 11] would need zp = -1270 and clips.
+        // Symmetric: no zero-point, values map to [-quant_max, quant_max] around 0, so the scale has to
+        // cover the largest magnitude: scale = max(|min|, |max|) / quant_max. With (max - min) a token
+        // with values of one sign would clip, e.g. [1, 2] would dequantize to [1, 1].
+        // Neither uses min / max clamped to the integer range: that would clip every value beyond
+        // +-quant_max (e.g. +-7 for i4, +-127 for i8).
+        auto cst_zero = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.0f});
+        std::shared_ptr<ov::Node> range, range_lo;
+        if (has_zp) {
+            range_lo = std::make_shared<ov::op::v1::Minimum>(reduce_min, cst_zero);
+            auto range_hi = std::make_shared<ov::op::v1::Maximum>(reduce_max, cst_zero);
+            set_friendly_name(range_lo, "range_lo");
+            set_friendly_name(range_hi, "range_hi");
+            range = std::make_shared<ov::op::v1::Subtract>(range_hi, range_lo);  // hi - lo
+            set_friendly_name(range, "subtract_range");
+        } else {
+            auto abs_min = std::make_shared<ov::op::v0::Abs>(reduce_min);
+            auto abs_max = std::make_shared<ov::op::v0::Abs>(reduce_max);
+            set_friendly_name(abs_min, "abs_min");
+            set_friendly_name(abs_max, "abs_max");
+            range = std::make_shared<ov::op::v1::Maximum>(abs_min, abs_max);  // max(|min|, |max|)
+            set_friendly_name(range, "max_abs");
+        }
+        auto scale_raw = std::make_shared<ov::op::v1::Multiply>(range, cst_0);  // scale = range / quant_span
+        set_friendly_name(scale_raw, "scale_raw");
 
-        set_friendly_name(range, "subtract_range");
+        // An all-zero token has range 0: use scale 1 instead of dividing 0 by 0. Any scale restores it
+        // exactly, its codes are all equal to the zero-point.
+        auto cst_one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f});
+        auto zero_range = std::make_shared<ov::op::v1::Equal>(range, cst_zero);
+        set_friendly_name(zero_range, "zero_range");
+        auto scale = std::make_shared<ov::op::v1::Select>(zero_range, cst_one, scale_raw);
         set_friendly_name(scale, "scale");
 
         auto scale_converted = std::make_shared<ov::op::v0::Convert>(scale, ov::element::f32);
@@ -345,13 +371,13 @@ ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize() {
         std::shared_ptr<ov::Node> zp, zp_clamped;
         if (has_zp) {
             // --- Compute zero-point ---
-            // zp = round( (-min) / scale ),  then clamp to [quant_min, quant_max]
-            auto cst_neg_1 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {-1.0f});
-            auto neg_min = std::make_shared<ov::op::v1::Multiply>(clamped_min, cst_neg_1);  // negate min
-            set_friendly_name(neg_min, "Zp/NegMin");
+            // zp = round(quant_min - lo / scale), then clamp to [quant_min, quant_max]
+            auto lo_div_scale = std::make_shared<ov::op::v1::Divide>(range_lo, scale);  // lo / scale
+            set_friendly_name(lo_div_scale, "Zp/Divide");
 
-            auto zp_float = std::make_shared<ov::op::v1::Divide>(neg_min, scale);  // (-min) / scale
-            set_friendly_name(zp_float, "Zp/Divide");
+            auto cst_quant_min = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {quant_min});
+            auto zp_float = std::make_shared<ov::op::v1::Subtract>(cst_quant_min, lo_div_scale);
+            set_friendly_name(zp_float, "Zp/Subtract");
 
             auto zp_rounded = std::make_shared<ov::op::v5::Round>(zp_float, ov::op::v5::Round::RoundMode::HALF_TO_EVEN);
             set_friendly_name(zp_rounded, "Zp/Round");
@@ -399,7 +425,8 @@ ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize() {
 
 // inject DynamicQuantize/Dynamic dequantize ops on kv-cache passes before matmuls
 void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov::Model>& model,
-                                                        const KVCacheCompressionParams& params) {
+                                                        const KVCacheCompressionParams& params,
+                                                        bool v_tensors_transposed) {
     //  Validate SDPA patterns and extract key nodes
     auto pattern_nodes_list = ov::npuw::util::find_all_sdpa_pattern_nodes(model);
 
@@ -409,13 +436,11 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
                  << ". Will skip past-cache dequantization rewiring and keep present-cache quantization only.");
     }
 
-    // in per token quantization lets use 1 scale/zp per token, effectively means shape should be clear from embeddings
-    auto clear_embedding_index = [](auto shape_node, bool k_tensor) {
+    auto clear_embedding_index = [v_tensors_transposed](auto shape_node, bool k_tensor) {
         constexpr int64_t k_embedding_index = 3;
-        constexpr int64_t v_embedding_index = 2;
 
         auto kv_shape = shape_node->get_output_partial_shape(0);
-        auto embedding_index = k_tensor ? k_embedding_index : v_embedding_index;
+        auto embedding_index = k_tensor ? k_embedding_index : (v_tensors_transposed ? 2 : 3);
 
         std::vector<ov::Dimension> new_dims;
         for (int64_t i = 0; i < kv_shape.rank().get_length(); ++i) {
@@ -464,6 +489,12 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
 
         auto rank = dq_input.get_partial_shape().size();
         std::vector<uint64_t> shape_group_size(rank, 1);
+        constexpr auto wholeDim = std::numeric_limits<uint64_t>::max();
+        constexpr size_t keyReductionAxis = 3;
+        constexpr size_t valueReductionAxis = 2;
+        const auto reductionAxis = is_key ? keyReductionAxis : valueReductionAxis;
+        OPENVINO_ASSERT(reductionAxis < rank, "KV cache DynamicQuantize input rank must be at least 4, got {0}", rank);
+        shape_group_size[reductionAxis] = wholeDim;
 
         ov::op::internal::DynamicQuantize::Attributes dq_config;
         dq_config.quantization_dt = cfg.quantization_dt;
@@ -493,7 +524,7 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
 
     // helper to recreate dequantization nodes - TODO: probably better to insert Dequantize Node, than decompose it or
     // not.
-    auto create_dequant_nodes = [&model, &create_parameter_with_name, &clear_embedding_index, &make_name](
+    auto create_dequant_nodes = [&create_parameter_with_name, &clear_embedding_index, &make_name](
                                     std::shared_ptr<ov::Node> start_node,
                                     std::shared_ptr<ov::Node> concat_node,
                                     bool isKey,
@@ -629,8 +660,8 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
 
     // TODO: for now internal op DynamicQuantize not easily gets converted into IE so run decompose here
     ov::pass::Manager manager("insert_dq_internal_ops");
-    manager.register_pass<ov::npuw::DecomposeDynamicQuantize2>();  // asymmetric u8
-    manager.register_pass<ov::npuw::DecomposeDynamicQuantize>();   // symmetric i8/i4
+    manager.register_pass<ov::npuw::DecomposeDynamicQuantize2>(v_tensors_transposed);  // asymmetric u8
+    manager.register_pass<ov::npuw::DecomposeDynamicQuantize>(v_tensors_transposed);   // symmetric i8/i4
     manager.run_passes(model);
 
     model->validate_nodes_and_infer_types();

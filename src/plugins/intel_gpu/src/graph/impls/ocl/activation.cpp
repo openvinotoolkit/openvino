@@ -63,8 +63,27 @@ struct activation_impl : typed_primitive_impl_ocl<activation> {
 
             if (!impl_param.is_dynamic()) {
                 const auto params_num = kernel_selector::GetActivationAdditionalParamsNumber(params.activations[0].function);
-                OPENVINO_ASSERT(slope_layout.count() == 1 || slope_layout.count() >= static_cast<size_t>(output_layout.feature() * params_num),
-                                "[GPU] Invalid slope size in ", primitive->id);
+                const auto slope_shape = slope_layout.get_partial_shape();
+                const auto output_shape = output_layout.get_partial_shape();
+                // Only one-parameter activations index the slope with broadcasting; two-parameter ones read params[2 * f + i]
+                const auto is_broadcast_compatible = params_num == 1 && slope_shape.rank().is_static() && slope_shape.size() <= output_shape.size() && [&]() {
+                    const auto offset = output_shape.size() - slope_shape.size();
+                    for (size_t i = 0; i < slope_shape.size(); ++i) {
+                        const auto& slope_dim = slope_shape[i];
+                        const auto& output_dim = output_shape[i + offset];
+                        if (slope_dim == 1) {
+                            continue;
+                        }
+                        if (!slope_dim.is_static() || !output_dim.is_static() || slope_dim.get_length() != output_dim.get_length()) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }();
+                OPENVINO_ASSERT(
+                    slope_layout.count() == 1 || slope_layout.count() >= static_cast<size_t>(output_layout.feature() * params_num) || is_broadcast_compatible,
+                    "[GPU] Invalid slope size in ",
+                    primitive->id);
             }
             params.inputActivationParams.push_back(convert_data_tensor(slope_layout));
         }
@@ -89,6 +108,7 @@ attach_activation_impl::attach_activation_impl() {
      auto types = {
         data_types::f32,
         data_types::f16,
+        data_types::bf16,
         data_types::i8,
         data_types::u8,
         data_types::i32
@@ -96,6 +116,7 @@ attach_activation_impl::attach_activation_impl() {
 
     auto dyn_formats = {
         format::bfyx,
+        format::byxf,
         format::bfzyx,
         format::bfwzyx,
         format::bfuwzyx,
@@ -120,6 +141,7 @@ attach_activation_impl::attach_activation_impl() {
 
     auto keys = implementation_map<activation>::combine(types, static_formats);
     keys.emplace(data_types::f16, format::fs_b_yx_fsv32);
+    keys.emplace(data_types::bf16, format::fs_b_yx_fsv32);
 
     implementation_map<activation>::add(impl_types::ocl,
                                         shape_types::dynamic_shape,

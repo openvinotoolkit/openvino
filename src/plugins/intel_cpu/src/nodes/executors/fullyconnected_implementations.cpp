@@ -32,6 +32,7 @@
 #include "utils/arch_macros.h"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
+#include "utils/precision_support.h"
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include <common/memory_desc_wrapper.hpp>
@@ -84,10 +85,10 @@ static const TypeMapping dnnlFCTypeMapping {
     {{_u8 | _i8, _i8, _f16, _u8 | _i8 | _i32 | _bf16 | _f32}, {bypass(), bypass(), just<f32>(), bypass()}},
     {{_u8 | _i8, _i8, _any, _any}, {bypass(), bypass(), just<f32>(), just<f32>()}},
     // compresses int weights (@todo more strict requrements for output precision?)
-    {{_bf16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()},
+    {{_bf16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2 | _u3, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()},
      []() { return ov::with_cpu_x86_bfloat16(); }}, // Ticket 122347
-    {{_bf16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1, _any, _any},       {just<f32>(), bypass(), just<f32>(), just<f32>()}},
-    {{_f32,  _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()}},
+    {{_bf16, _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u3, _any, _any},       {just<f32>(), bypass(), just<f32>(), just<f32>()}},
+    {{_f32,  _u8 | _i8 | _nf4 | _u4 | _i4 | _f4e2m1 | _u2 | _u3, _any, _any},       {bypass(), bypass(), use<0>(), use<0>()}},
     // @todo should we fallback to FPXX instead of _f32?
     {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
     // @todo explicitly cover configuration limitations for oneDNN on ARM
@@ -105,6 +106,20 @@ static const TypeMapping aclLowpFCTypeMapping {
     {{_i8, _i8, _i32 | _dynamic, _i8},             {bypass(), bypass(), bypass(),  bypass()}},
     {{_u8 | _i8, _i8, _any, _f32},                 {bypass(), bypass(), use<3>(), bypass()}}
 };
+
+#if defined(OV_CPU_WITH_KLEIDIAI)
+static const TypeMapping kleidiaiFCTypeMapping {
+    // {src, wei, bia, dst}                        pt<src, wei, bias, dst>
+    // f32 weights are used as-is by the F32 NEON MLA kernel
+    {{_f32, _f32, _any, _any},                     {bypass(), bypass(), use<0>(), use<0>()}},
+    // Keep low-precision (compressed) weights intact so the dynamic-quant
+    // KleidiAI kernels (i8 / i4 / u4, incl. group asymmetric) receive the
+    // original weight precision instead of an upconverted f32 tensor.
+    {{_f32, _i8 | _i4 | _u4, _any, _any},          {bypass(), bypass(), use<0>(), use<0>()}},
+    // fallback
+    {{_any, _any, _any, _any},                     {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
+};
+#endif
 
 static const MappingNotation fcMappingNotation {
     {ARG_SRC,  0},
@@ -144,6 +159,11 @@ static const TypeMapping dnnlMatMulTypeMapping {
     {{_u8 | _i8, _i8, _any, _any},                            {bypass(), bypass(), just<f32>(), just<f32>()}},
     // compresses int weights
     {{_f32 | _bf16 | _f16, _u8 | _i8, _any, _any},            {bypass(), bypass(), use<0>(), use<0>()}},
+    // fp8 weights are decompressed inside the matmul kernel
+    {{_bf16, _f8e4m3 | _f8e5m2, _any, _any},                  {bypass(), bypass(), use<0>(), use<0>()},
+     []() { return hasFp8WeightsDecompressionSupport(ov::element::bf16); }},
+    {{_f16, _f8e4m3 | _f8e5m2, _any, _any},                   {bypass(), bypass(), use<0>(), use<0>()},
+     []() { return hasFp8WeightsDecompressionSupport(ov::element::f16); }},
     // @todo should we fallback to FPXX instead of _f32?
     {{_any, _any, _any, _any},                                {just<f32>(), just<f32>(), just<f32>(), just<f32>()}},
     // @todo explicitly cover configuration limitations for oneDNN on ARM
@@ -151,7 +171,11 @@ static const TypeMapping dnnlMatMulTypeMapping {
 // clang-format on
 
 [[maybe_unused]] static inline bool noWeightsDecompression(const FCConfig& config) {
-    return !DnnlFCPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType);
+    // fp8 weights are decompressed by dnnl::matmul rather than by the dnnl FC primitive
+    const bool fp8Decompression = any_of(weiType(config), f8e4m3, f8e5m2) &&
+                                  DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
+    return !fp8Decompression &&
+           !DnnlFCPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config), config.attrs.modelType);
 }
 
 [[maybe_unused]] static inline bool noSparseDecompression(const FCConfig& config) {
@@ -170,6 +194,10 @@ static const TypeMapping dnnlMatMulTypeMapping {
     // i32 can be up converted to f32
     if (any_of(srcType(config), i32) && any_of(weiType(config), i32)) {
         return true;
+    }
+    // bf16/f16 activations with fp8 weights decompression
+    if (any_of(weiType(config), f8e4m3, f8e5m2)) {
+        return DnnlMatMulPrimitive::useWeightsDecompressionImpl(srcType(config), weiType(config));
     }
     // support integer type quantization matmul
     return any_of(srcType(config), u8, i8) && any_of(weiType(config), u8, i8);
@@ -371,14 +399,20 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 VERIFY(noPostOps(config), UNSUPPORTED_POST_OPS);
                 VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
                 VERIFY(all_of(f32, srcType(config), dstType(config)), UNSUPPORTED_SRC_PRECISIONS);
-                VERIFY(any_of(weiType(config), f32, i8, i4), UNSUPPORTED_WEI_PRECISIONS);
+                VERIFY(any_of(weiType(config), f32, i8, i4, u4), UNSUPPORTED_WEI_PRECISIONS);
                 VERIFY(implication(hasBias(config), biaType(config) == f32), UNSUPPORTED_SRC_PRECISIONS);
                 VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
                 VERIFY(MatMulKleidiAIExecutor::supports(config), UNSUPPORTED_BY_EXECUTOR);
 
                 return true;
             },
-            HasNoOptimalConfig<FCAttrs>{},
+            // createOptimalConfig
+            [](const FCConfig& config) -> std::optional<executor::Config<FCAttrs>> {
+                return createOptimalConfigCommon(config,
+                                                 kleidiaiFCTypeMapping,
+                                                 dnnlFCLayoutConfig,
+                                                 fcMappingNotation);
+            },
             AcceptsAnyShape<FCAttrs>,
             CreateDefault<MatMulKleidiAIExecutor, FCAttrs>{}
             )
@@ -395,6 +429,11 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     })
                 VERIFY(dnnlMatMulSupportedPrecision(config), UNSUPPORTED_SRC_WEI_PRECISIONS);
                 VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
+                // fp8 decompression uses rank-2 [OC, IC] weights
+                if (any_of(weiType(config), f8e4m3, f8e5m2)) {
+                    VERIFY(weiRank(config) == 2U, UNSUPPORTED_WEI_RANK);
+                    return true;
+                }
                 VERIFY(weiRank(config) == 3U, UNSUPPORTED_WEI_RANK);
                 VERIFY(weiDims(config)[0] > 1, UNSUPPORTED_WEI_RANK);
                 return true;

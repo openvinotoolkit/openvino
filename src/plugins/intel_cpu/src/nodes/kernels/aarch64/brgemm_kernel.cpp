@@ -1,5 +1,4 @@
 // Copyright (C) 2018-2026 Intel Corporation
-// Copyright (C) 2024 FUJITSU LIMITED
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -172,7 +171,7 @@ size_t BrgemmKernel::get_scratch_b_size() const {
 }
 
 void BrgemmKernel::init_brgemm(brgemmCtx& ctx, std::unique_ptr<dnnl::impl::cpu::aarch64::brgemm_kernel_t>& brgKernel) {
-    brgemm_t brgDesc;
+    brgemm_desc_t brgDesc;
     const cpu_isa_t isa = getSupportedSveIsa();
     if (isa == cpu_isa_t::isa_undef) {
         THROW_ERROR("requires ARM SVE support");
@@ -214,7 +213,7 @@ void BrgemmKernel::init_brgemm_copy_a(
     dnnl_data_type_t dt_in0,
     bool transpose,
     size_t copy_A_src_stride) {
-    brgemm_matmul_conf_t brgCopyKernelConf;
+    brgemm_matmul_conf_t brgCopyKernelConf{};
     brgCopyKernelConf.src_tag = dnnl_abcd;
     brgCopyKernelConf.K = K;
     brgCopyKernelConf.K_tail = K_tail;
@@ -251,7 +250,7 @@ void BrgemmKernel::init_brgemm_copy_b(
     dnnl_data_type_t dt_in1,
     bool transpose,
     size_t copy_B_wei_stride) {
-    brgemm_matmul_conf_t brgCopyKernelConf;
+    brgemm_matmul_conf_t brgCopyKernelConf{};
     brgCopyKernelConf.src_dt = dt_in0;
     brgCopyKernelConf.wei_dt = dt_in1;
     brgCopyKernelConf.wei_n_blk = N_blk;

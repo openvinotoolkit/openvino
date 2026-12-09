@@ -8,6 +8,7 @@
 #include <optional>
 #include <regex>
 
+#include "../llm_compiled_model_utils.hpp"
 #include "../logging.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/openvino.hpp"
@@ -21,6 +22,7 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/validate.hpp"
+#include "openvino/util/pp.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace opp = ov::pass::pattern;
@@ -133,7 +135,8 @@ public:
         auto sdpa = opp::wrap_type<ov::op::v13::ScaledDotProductAttention>(
             {opp::any_input(), k_reshape, v_reshape, opp::any_input(), opp::any_input()});
 
-        ov::matcher_pass_callback callback = [=, &node_pair, &new_params, &new_results](ov::pass::pattern::Matcher& m) {
+        ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS, &node_pair, &new_params, &new_results](
+                                                 ov::pass::pattern::Matcher& m) {
             auto& pattern_to_output = m.get_pattern_value_map();
             auto sdpa_node = pattern_to_output.at(sdpa).get_node_shared_ptr();
             auto k_add_node = pattern_to_output.at(k_add).get_node_shared_ptr();
@@ -237,27 +240,6 @@ public:
 
     explicit ReConstructEmbeddingModel(uint32_t seq_len_dim) : m_seq_len_dim(seq_len_dim) {}
 
-    std::optional<std::shared_ptr<ov::Node>> check_kv_concat_nodes(std::shared_ptr<ov::Node> sdpa_node) {
-        // Key input is at index 1
-        // Concat->Broadcast->Reshape->SDPA
-        auto reshape_node = sdpa_node->input(1).get_source_output().get_node();
-        if (strstr(reshape_node->get_type_name(), "Reshape") == nullptr) {
-            return std::nullopt;
-        }
-
-        auto broadcast_node = reshape_node->input(0).get_source_output().get_node();
-        if (strstr(broadcast_node->get_type_name(), "Broadcast") == nullptr) {
-            return std::nullopt;
-        }
-
-        auto concat_node = broadcast_node->input(1).get_source_output().get_node();
-        if (strstr(concat_node->get_type_name(), "Concat") == nullptr) {
-            return std::nullopt;
-        }
-
-        return concat_node->shared_from_this();
-    }
-
     bool check_sdpa_nodes(const std::shared_ptr<ov::Model> model) {
         for (const auto& op : model->get_ops()) {
             if (ov::is_type<ov::op::v13::ScaledDotProductAttention>(op)) {
@@ -274,13 +256,13 @@ public:
                 }
 
                 // Check all SDPA nodes share the same kv concat node
-                auto concat_node = check_kv_concat_nodes(sdpa);
-                if (!concat_node.has_value()) {
+                auto concat_node = ov::npuw::util::find_kv_cache_concat(sdpa);
+                if (!concat_node) {
                     return false;
                 }
                 if (!m_kv_concat.has_value()) {
-                    m_kv_concat = concat_node.value();
-                } else if (m_kv_concat.value() != concat_node.value()) {
+                    m_kv_concat = concat_node;
+                } else if (m_kv_concat.value() != concat_node) {
                     return false;
                 }
             }

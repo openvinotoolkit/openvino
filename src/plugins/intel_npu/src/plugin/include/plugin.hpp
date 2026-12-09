@@ -4,19 +4,27 @@
 
 #pragma once
 
+#include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "backends_registry.hpp"
-#include "blob_format_importers.hpp"
+#include "blob_source.hpp"
+#include "compiler_option_support_helper.hpp"
+#include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/npu.hpp"
+#include "intel_npu/config/config.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/vcl/vcl_function_table_provider.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 #include "plugin_property_manager.hpp"
 
 namespace intel_npu {
+
+class VCLLoader;
 
 class Plugin : public ov::IPlugin {
 public:
@@ -62,17 +70,16 @@ public:
                                     const ov::AnyMap& properties) const override;
 
 private:
-    void update_log_level(const ov::AnyMap& properties) const;
+    void update_global_properties(const ov::AnyMap& properties) const;
+
+    std::shared_ptr<ov::ICompiledModel> import_model(BlobSource& blobSource, ov::AnyMap& properties) const;
 
     /**
-     * @brief Looks for "DISABLE_VERSION_CHECK" and "IMPORT_RAW_BLOB" to determine whether or not the blob to be
-     * imported should be treated as a "raw" one (i.e. the whole blob is a compiler main schedule).
+     * @brief Returns a provider of the VCL entry points for the components that need them.
+     *
+     * The provider calls back into this plugin. The factory that stores it must not outlive the plugin.
      */
-    bool should_import_raw_blob(const ov::AnyMap& properties) const;
-
-    std::shared_ptr<ov::ICompiledModel> import_model(const std::unique_ptr<IBlobFormatImporter>& blobFormatHandler,
-                                                     FilteredConfig& localConfig,
-                                                     ov::AnyMap& localProperties) const;
+    VCLFunctionTableProvider vcl_functions_provider() const;
 
     std::unique_ptr<BackendsRegistry> _backendsRegistry;
 
@@ -80,8 +87,17 @@ private:
     //  Appropriate checks are needed in plugin/metrics/properties when actions depend on a backend.
     ov::SoPtr<IEngineBackend> _backend;
 
+    // Loading is deferred until a provider is invoked. Cache both success and failure for this plugin.
+    mutable std::mutex _vclLoaderMutex;
+    mutable std::shared_ptr<const VCLLoader> _vclLoader;
+    mutable std::exception_ptr _vclLoadFailure;
+
+    // The only factory of the plugin, so that all requests share one compiler option support cache.
+    std::shared_ptr<const CompilerAdapterFactory> _compilerAdapterFactory;
+
     mutable Logger _logger;
     std::unique_ptr<PluginPropertyManager> _propertiesManager;
+    std::shared_ptr<CompilerOptionSupportHelper> _compilerOptionSupportHelper;
 
     static std::atomic<int> _compiledModelLoadCounter;
 };
