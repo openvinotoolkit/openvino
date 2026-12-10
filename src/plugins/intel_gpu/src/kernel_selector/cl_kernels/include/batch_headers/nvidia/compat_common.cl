@@ -35,8 +35,11 @@
 // are replaced before the PTX runs: %envreg0-8 by sycl_kernel_builder.cpp, and %envreg9, the work dimension, by 3 in
 // sycl_ptx_kernel.cpp, which runs a kernel calling get_work_dim() with three-dimensional NDRanges only. When a
 // work-group count above CUDA's 65535 along y or z makes sycl_ptx_kernel.cpp move that dimension to x, it renames
-// %ctaid / %nctaid in the PTX, which the built-ins follow. OpenVINO always launches with a zero global offset. NVVM forms
-// get_global_size() and get_global_linear_id() in 32 bits, so they are wrong for a dimension of 2^31 work-items or
-// more; sycl_ptx_kernel.cpp refuses such launches.
+// %ctaid / %nctaid in the PTX, which the built-ins follow. OpenVINO always launches with a zero global offset.
+// NVVM multiplies %envreg6-8 by %ntid in 32 bits to form the global size of a dimension, so get_global_size() and
+// get_global_linear_id(), which uses it, are wrong for a dimension of 2^31 work-items or more; sycl_ptx_kernel.cpp
+// refuses such launches. get_global_id() and the products get_global_linear_id() forms across dimensions are 64-bit, so
+// the total number of work-items is not limited. get_global_linear_id() also reads %envreg9 to pick the work dimension,
+// so a kernel calling it runs with three-dimensional NDRanges only, as one calling get_work_dim() does.
 
 #endif // __NV_CL_C_VERSION
