@@ -199,13 +199,18 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
                         "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
                         "ov::hint::enable_cpu_pinning(true) or set it to false.");
         if (!m_run_sync_in_caller_thread) {
-            // OPENVINO_WARN (not DEBUG_LOG) so this config downgrade is visible in standard builds too.
+            // OPENVINO_WARN (not DEBUG_LOG) so this is not tied to CPU debug caps; it is emitted in
+            // ENABLE_OPENVINO_DEBUG builds. Users can always check get_property() for the effective value.
             OPENVINO_WARN("[CPU] ov::intel_cpu::multi_app_thread_sync_execution(true) was requested but is not "
                           "supported for this compiled model configuration (exclusiveAsyncRequests=",
                           m_cfg.exclusiveAsyncRequests,
                           ", has_sub_compiled_models=",
                           m_has_sub_compiled_models,
                           "); falling back to the regular async pipeline.");
+        } else if (m_graphs.size() == 1) {
+            OPENVINO_WARN("[CPU] ov::intel_cpu::multi_app_thread_sync_execution(true) resolved to a single stream, "
+                          "so concurrent application threads will run inference one at a time. Set "
+                          "ov::num_streams to the number of application threads to run them in parallel.");
         }
     }
 }

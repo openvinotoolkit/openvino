@@ -122,11 +122,20 @@ static constexpr Property<float> sparse_weights_decompression_rate{"CPU_SPARSE_W
  * @ingroup ov_runtime_cpu_prop_cpp_api
  *
  * Intended for workloads where multiple application threads share one compiled model, each
- * driving its own synchronous request.
+ * driving its own synchronous request. Set ov::num_streams to the number of application threads that
+ * run inference concurrently; each stream provides one internal graph slot.
  *
  * @code
- * core.compile_model(model, "CPU", ov::AnyMap{{ov::intel_cpu::multi_app_thread_sync_execution.name(), true}});
+ * const int num_app_threads = 4;
+ * core.compile_model(model,
+ *                    "CPU",
+ *                    ov::AnyMap{{ov::intel_cpu::multi_app_thread_sync_execution.name(), true},
+ *                               {ov::num_streams.name(), num_app_threads}});
  * @endcode
+ *
+ * @note Without ov::num_streams, the default ov::hint::performance_mode(LATENCY) resolves to a single
+ * stream, so all application threads share one graph slot and run one at a time. Check
+ * get_property(ov::num_streams) on the compiled model for the effective stream count.
  *
  * @note Falls back to the regular async pipeline (with a warning log) when exclusive async
  * requests are enabled or the model uses sub-streams (e.g. tensor-parallel); check get_property()

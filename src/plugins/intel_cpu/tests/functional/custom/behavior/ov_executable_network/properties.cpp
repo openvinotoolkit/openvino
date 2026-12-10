@@ -301,6 +301,28 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutio
     ASSERT_TRUE(value);
 }
 
+// The documented usage sets num_streams to the number of application threads; omitting it falls back to
+// the default LATENCY hint, which resolves to a single stream (one graph slot).
+TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutionDocumentedUsageStreams) {
+    ov::Core ie;
+    const int32_t num_app_threads = std::min(4, ov::get_number_of_cpu_cores());
+
+    ov::CompiledModel documented;
+    OV_ASSERT_NO_THROW(documented = ie.compile_model(model,
+                                                     deviceName,
+                                                     {{ov::intel_cpu::multi_app_thread_sync_execution.name(), true},
+                                                      {ov::num_streams.name(), num_app_threads}}));
+    ASSERT_TRUE(documented.get_property(ov::intel_cpu::multi_app_thread_sync_execution));
+    ASSERT_EQ(documented.get_property(ov::num_streams), num_app_threads);
+
+    ov::CompiledModel without_streams;
+    OV_ASSERT_NO_THROW(
+        without_streams =
+            ie.compile_model(model, deviceName, {{ov::intel_cpu::multi_app_thread_sync_execution.name(), true}}));
+    ASSERT_TRUE(without_streams.get_property(ov::intel_cpu::multi_app_thread_sync_execution));
+    ASSERT_EQ(without_streams.get_property(ov::num_streams), 1);
+}
+
 TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckCpuReservation) {
     ov::Core ie;
     int32_t threads = 1;
