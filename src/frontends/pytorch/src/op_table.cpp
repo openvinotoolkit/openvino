@@ -75,6 +75,7 @@ OP_CONVERTER(translate_convolution);
 OP_CONVERTER(translate_convolution_mode);
 OP_CONVERTER(translate_constant_pad_nd);
 OP_CONVERTER(translate_copy_);
+OP_CONVERTER(translate_count_nonzero);
 OP_CONVERTER(translate_cross);
 OP_CONVERTER(translate_cumsum);
 OP_CONVERTER(translate_diff);
@@ -520,6 +521,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::cos", op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Cos>, 1>},
         {"aten::cos_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cos>>},
         {"aten::cosh", op::optional_out<op::translate_1to1_match_1_inputs_with_fp32_type_alignment<opset10::Cosh>, 1>},
+        {"aten::count_nonzero", op::translate_count_nonzero},
         {"aten::cosh_", op::inplace_op<op::translate_1to1_match_1_inputs<opset10::Cosh>>},
         {"aten::cross", op::translate_cross},
         {"aten::cumsum", op::translate_cumsum},
@@ -936,6 +938,8 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_fx() {
         {"aten.cat.default", op::translate_cat_fx},
         {"aten.chunk.default", op::translate_list_view_fx},
         {"aten.copy.default", op::translate_copy_fx},
+        {"aten.count_nonzero.default", op::translate_count_nonzero},
+        {"aten.count_nonzero.dim_IntList", op::translate_count_nonzero},
         {"aten.cumsum.default", op::translate_cumsum_fx},
         {"aten.detach_.default", op::skip_node},
         {"aten.div.Scalar", op::translate_div_fx},
