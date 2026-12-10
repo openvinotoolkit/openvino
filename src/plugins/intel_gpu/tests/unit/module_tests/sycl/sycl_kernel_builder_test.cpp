@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -408,6 +409,48 @@ TEST(sycl_kernel_builder_reqd_work_group_size_nvidia, refuses_other_local_size) 
         } catch (const std::exception& e) {
             EXPECT_NE(std::string(e.what()).find("reqd_work_group_size"), std::string::npos) << e.what();
         }
+    }
+}
+
+// The NVIDIA backend places the __local arguments of a launch one after another in the dynamic shared memory, each at
+// its alignment, in 64 bits. Sizes near 2^64, as a negative size converted to size_t gives, used to wrap that sum: with
+// 16-byte-aligned sizes of SIZE_MAX and 1, both arguments got offset 0 and the total came to 1 byte, so the launch
+// passed the device limit and ran with the two arguments on top of each other. Such a launch has to be refused.
+TEST(sycl_kernel_builder_local_memory_nvidia, refuses_local_sizes_that_wrap) {
+    auto ctx = create_sycl_test_context();
+    auto& engine = *ctx.sycl_test_engine;
+    auto& stream = *ctx.sycl_test_stream;
+    if (engine.get_device_info().vendor_id != NVIDIA_VENDOR_ID) {
+        GTEST_SKIP() << "Checks the error the NVIDIA backend gives";
+    }
+    const std::string source = R"__cl(
+        __kernel void two_locals(__global uint* out, __local uint4* a, __local uint4* b) {
+            out[get_global_id(0)] = 1;
+        }
+    )__cl";
+    kernel::ptr kern;
+    ASSERT_NO_THROW(kern = build_single_kernel(engine, source, false));
+
+    const layout out_layout = {{16}, data_types::i32, format::bfyx};
+    auto out = engine.allocate_memory(out_layout);
+    kernel_arguments_desc args_desc;
+    args_desc.workGroups.global = {16, 1, 1};
+    args_desc.workGroups.local = {16, 1, 1};
+    args_desc.arguments = {{argument_desc::Types::OUTPUT, 0},
+                           {argument_desc::Types::LOCAL_MEMORY_SIZE, 0},
+                           {argument_desc::Types::LOCAL_MEMORY_SIZE, 1}};
+    args_desc.local_memory_args = {std::numeric_limits<size_t>::max(), 1};
+    kernel_arguments_data args;
+    args.outputs = {out};
+    args.local_memory_args = &args_desc.local_memory_args;
+
+    try {
+        stream.set_arguments(*kern, args_desc, args);
+        stream.enqueue_kernel(*kern, args_desc, args, {}, true)->wait();
+        ADD_FAILURE() << "A launch whose __local argument sizes wrap the shared memory offsets succeeded";
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find("__local arguments need more than 2^64 bytes"), std::string::npos)
+            << e.what();
     }
 }
 

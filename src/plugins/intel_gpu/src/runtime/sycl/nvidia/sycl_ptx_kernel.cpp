@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -1105,9 +1106,24 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
                             "[GPU] Kernel '", _state->kernel_name, "' gets a __local buffer as argument ", i,
                             ", but its PTX does not declare that parameter as one. A PTX binary cached before the "
                             "parameter was marked has this form: clear the kernel cache directory");
+            // Both sums are checked before they are formed: a size near 2^64, as a negative size converted to size_t
+            // gives, would wrap them, place this argument on top of an earlier one and leave a total small enough to
+            // pass the device limit below. Without a wrap, a total beyond the device is refused there.
             const uint64_t align = _state->local_alignments[i];
+            const uint64_t size = static_cast<uint64_t>(args[i].local_size);
+            constexpr uint64_t max_bytes = std::numeric_limits<uint64_t>::max();
+            if (shared_mem_bytes > max_bytes - (align - 1)) {
+                OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: its __local arguments need "
+                               "more than 2^64 bytes of shared memory to align argument ", i, " to ", align,
+                               " bytes after ", shared_mem_bytes, " bytes");
+            }
             local_offsets[i] = (shared_mem_bytes + align - 1) / align * align;
-            shared_mem_bytes = local_offsets[i] + static_cast<uint64_t>(args[i].local_size);
+            if (size > max_bytes - local_offsets[i]) {
+                OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: its __local arguments need "
+                               "more than 2^64 bytes of shared memory, with argument ", i, " of ", size,
+                               " bytes at offset ", local_offsets[i]);
+            }
+            shared_mem_bytes = local_offsets[i] + size;
         }
         if (args[i].kind != arg_t::kind_t::BUFFER) {
             continue;
