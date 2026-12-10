@@ -20,6 +20,7 @@
 #include "cpu_types.h"
 #include "nodes/fullyconnected.h"
 #include "nodes/gathermatmul.h"
+#include "nodes/grouped_matmul.hpp"
 #include "nodes/llm_mlp.h"
 #include "nodes/qkv_proj.h"
 #include "nodes/rms_norm.h"
@@ -37,6 +38,7 @@
 #include "openvino/opsets/opset.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
+#include "ov_ops/grouped_matmul_compressed.hpp"
 #include "snippets/op/subgraph.hpp"
 #include "utils/cpu_capabilities.hpp"
 #include "utils/precision_support.h"
@@ -229,6 +231,11 @@ private:
         case Type::GatherMatmul:
             if (ov::is_type<ov::op::internal::GatherMatmulCompressed>(node)) {
                 add(node::GatherMatmul::requiredCompressedCapabilities(node, m_config));
+            }
+            break;
+        case Type::GroupedMatMul:
+            if (ov::is_type<ov::op::internal::GroupedMatMulCompressed>(node)) {
+                add(node::GroupedMatMul::requiredCompressedCapabilities(node, m_config));
             }
             break;
 #if defined(OPENVINO_ARCH_X86_64)
