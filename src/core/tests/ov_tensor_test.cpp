@@ -649,6 +649,13 @@ TEST_F(OVTensorTest, expandRankKeepsStridesRankOnRoiTensor) {
 
     ASSERT_EQ(roi.get_shape(), ov::Shape({1, 1, 2, 2, 2}));
     ASSERT_EQ(roi.get_strides(), ov::Strides({96, 96, 48, 16, 4}));
+
+    ov::Tensor nested_roi{roi, {0, 0, 1, 0, 1}, {1, 1, 2, 2, 2}};
+    ASSERT_EQ(nested_roi.get_shape(), ov::Shape({1, 1, 1, 2, 1}));
+    ASSERT_EQ(nested_roi.get_strides(), ov::Strides({96, 96, 48, 16, 4}));
+    EXPECT_EQ(
+        static_cast<const uint8_t*>(nested_roi.data()),
+        static_cast<const uint8_t*>(owner.data()) + ov::get_tensor_data_offset(*ov::get_tensor_impl(nested_roi)._ptr));
 }
 
 TEST_F(OVTensorTest, copyToRoiTensorWithExpandedRank) {
@@ -1343,6 +1350,13 @@ TEST_F(OVTensorTest, getTensorDataOffsetFromRoiTensor) {
     size_t tensor_data_offset = ov::get_tensor_data_offset(*ov::get_tensor_impl(roi_tensor)._ptr);
     EXPECT_EQ(static_cast<const uint8_t*>(roi_tensor.data()),
               static_cast<const uint8_t*>(tensor.data()) + tensor_data_offset);
+
+    ov::Tensor nested_roi;
+    OV_ASSERT_NO_THROW(nested_roi = ov::Tensor(roi_tensor, {0, 0, 2, 16}, {1, 1, 4, 48}));
+    size_t nested_offset = ov::get_tensor_data_offset(*ov::get_tensor_impl(nested_roi)._ptr);
+    EXPECT_EQ(static_cast<const uint8_t*>(nested_roi.data()),
+              static_cast<const uint8_t*>(tensor.data()) + nested_offset);
+    EXPECT_GT(nested_offset, tensor_data_offset);
 }
 
 TEST_F(OVTensorTest, getTensorDataOffsetFromGeneralTensor) {

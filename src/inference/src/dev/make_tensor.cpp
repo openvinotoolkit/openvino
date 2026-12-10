@@ -514,10 +514,7 @@ std::shared_ptr<ITensor> make_tensor(const element::Type element_type, const Sha
 class BaseRoiTensor {
 public:
     BaseRoiTensor(const std::shared_ptr<ITensor>& owner, const Coordinate& begin, const Coordinate& end)
-        : m_owner{owner},
-          m_shape{make_roi_shape(owner->get_shape(), begin, end)},
-          m_capacity{m_shape},
-          m_offset{compute_roi_offset(owner, begin, end)} {}
+        : BaseRoiTensor(owner, std::dynamic_pointer_cast<BaseRoiTensor>(owner), begin, end) {}
 
     void set_shape(ov::Shape new_shape) {
         OPENVINO_ASSERT(new_shape.size() >= m_shape.size());
@@ -567,6 +564,16 @@ protected:
     const size_t m_offset;
 
 private:
+    BaseRoiTensor(const std::shared_ptr<ITensor>& owner,
+                  const std::shared_ptr<BaseRoiTensor>& owner_roi,
+                  const Coordinate& begin,
+                  const Coordinate& end)
+        : m_owner{owner_roi ? owner_roi->m_owner : owner},
+          m_shape{make_roi_shape(owner->get_shape(), begin, end)},
+          m_capacity{m_shape},
+          m_offset{(owner_roi ? owner_roi->m_offset : 0) + compute_roi_offset(owner, begin, end)},
+          m_strides{owner_roi ? owner_roi->m_strides : Strides{}} {}
+
     void update_strides() {
         const auto& owner_strides = m_owner->get_strides();
         if (m_shape.size() > owner_strides.size()) {
