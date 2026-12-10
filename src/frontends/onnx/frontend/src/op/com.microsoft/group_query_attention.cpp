@@ -316,12 +316,13 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
         } else {
             // Without query_seqlens ORT sizes a non-windowed present as max(past_rows, total_sequence_length), where
             // total_sequence_length is either <= past_rows (static cache, written in place) or past_rows +
-            // kv_sequence_length (growing cache), a runtime choice. A symbolic declared length opts into that
-            // runtime-sized present; a static one fixes it to past (static cache) or past + new (growing). Without any
-            // declared shape, keep the fixed past capacity.
-            const bool runtime_rows = declared_rank && declared[2].is_dynamic();
+            // kv_sequence_length (growing cache), a runtime choice. A declared past or past + new length fixes it
+            // statically; any other declared length (symbolic, or one ORT cannot produce) gets ORT's runtime-sized
+            // present. Without any declared shape, keep the fixed past capacity.
+            const bool static_rows = declared_rank && declared[2].is_static() && declared[2].get_length() == past_rows;
             const bool growing_rows =
                 declared_rank && declared[2].is_static() && declared[2].get_length() == past_rows + kv_rows;
+            const bool runtime_rows = declared_rank && !static_rows && !growing_rows;
             if (runtime_rows || growing_rows) {
                 // Pre-size the past to past + new rows so the op keeps its static in-place write (every write lands
                 // below that). A runtime-sized present is then trimmed to max(past_rows, total_sequence_length).
