@@ -563,18 +563,19 @@ TEST(AsyncInferRequestRaceConditionTest, smoke_ObservesBusyStateWhileCallerThrea
     SetInput(ctx.infer_request, ctx.compiled_model.input(), 42.0F);
     ctx.state->arm_gate();
 
-    // Guarantees the blocked op is released even if an assertion below fails early --
-    // otherwise the in-flight future's destructor would block forever.
     struct ReleaseGuard {
         std::shared_ptr<ControllableOpState> state;
         ~ReleaseGuard() {
             state->release();
         }
-    } release_guard{ctx.state};
+    };
 
     auto in_flight = std::async(std::launch::async, [&] {
         ctx.infer_request.infer();
     });
+    // Declared after in_flight so it is destroyed first: if an assertion below returns early, the blocked op is
+    // released before the future's destructor waits for the in-flight infer(), instead of hanging.
+    ReleaseGuard release_guard{ctx.state};
 
     // Wait until the in-flight infer() has genuinely entered the (blocked) computation, so the
     // request is truly busy, not just "about to start".
