@@ -828,6 +828,16 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
         outer_parameters = GQACompiledModel::read_input_port_list(meta_stream);
         outer_results = GQACompiledModel::read_output_port_list(meta_stream);
         meta_stream & dynamic_kv_cache_axes;
+        for (const auto& param : outer_parameters) {
+            const auto& name = param->get_friendly_name();
+            if (const auto axis = dynamic_kv_cache_axes.find(name); axis != dynamic_kv_cache_axes.end()) {
+                const auto rank = param->get_partial_shape().rank();
+                OPENVINO_ASSERT(rank.is_static() && axis->second < static_cast<size_t>(rank.get_length()),
+                                "Invalid GQA cache axis for input '",
+                                name,
+                                "'");
+            }
+        }
         meta_stream & effective_max_context_len;
         meta_stream & effective_sliding_window_length;
         meta_stream & effective_sliding_window_headroom;
@@ -922,20 +932,21 @@ ov::npuw::GQAInferRequest::GQAInferRequest(std::shared_ptr<const GQACompiledMode
 
 void ov::npuw::GQAInferRequest::ensure_inner_request_locked() const {
     if (m_inner_request == nullptr) {
-        m_inner_request = m_compiled_model->m_inner_compiled_model->create_infer_request();
-        OPENVINO_ASSERT(m_inner_request != nullptr, "GQA infer request requires a valid inner request");
+        auto request = m_compiled_model->m_inner_compiled_model->create_infer_request();
+        OPENVINO_ASSERT(request != nullptr, "GQA infer request requires a valid inner request");
+        init_dynamic_ports_locked(*request->get_compiled_model());
+        m_inner_request = std::move(request);
         [[maybe_unused]] const auto& inner_model = m_compiled_model->m_inner_compiled_model;
         GQA_TRACE("ensure_inner_request_locked(): created inner infer request @ "
                   << m_inner_request.get() << ", inner model has " << inner_model->inputs().size() << " inputs, "
                   << inner_model->outputs().size() << " outputs");
-        init_dynamic_ports_locked();
     }
 }
 
 // Resolves every dynamic-axis port once: outer and inner ports correspond by index.
-void ov::npuw::GQAInferRequest::init_dynamic_ports_locked() const {
+void ov::npuw::GQAInferRequest::init_dynamic_ports_locked(const ov::ICompiledModel& inner_model) const {
     const auto& outer_inputs = m_compiled_model->inputs();
-    const auto& inner_inputs = m_inner_request->get_compiled_model()->inputs();
+    const auto& inner_inputs = inner_model.inputs();
     const auto& input_axes = m_compiled_model->m_dynamic_kv_cache_axes;
     const auto& total_seq_len_param_name = m_compiled_model->m_total_seq_len_param_name;
     for (size_t i = 0; i < outer_inputs.size(); ++i) {
@@ -951,15 +962,17 @@ void ov::npuw::GQAInferRequest::init_dynamic_ports_locked() const {
         }
         if (axis_it != input_axes.end()) {
             DynamicInput input;
+            input.outer_port = outer_inputs[i];
             input.inner_port = inner_inputs[i];
             input.axis = axis_it->second;
             input.static_shape = inner_inputs[i].get_shape();
+            OPENVINO_ASSERT(input.axis < input.static_shape.size(), "Invalid GQA cache axis for input '", name, "'");
             m_dynamic_inputs.emplace(name, std::move(input));
         }
     }
 
     const auto& outer_outputs = m_compiled_model->outputs();
-    const auto& inner_outputs = m_inner_request->get_compiled_model()->outputs();
+    const auto& inner_outputs = inner_model.outputs();
     const auto& output_axes = m_compiled_model->m_dynamic_kv_cache_output_axes;
     const auto& present_to_past = m_compiled_model->m_present_to_past_param_names;
     for (size_t i = 0; i < outer_outputs.size(); ++i) {
@@ -970,9 +983,11 @@ void ov::npuw::GQAInferRequest::init_dynamic_ports_locked() const {
         }
         OPENVINO_ASSERT(i < inner_outputs.size(), "Output port index is out of range in inner infer request");
         PresentOutput output;
+        output.outer_port = outer_outputs[i];
         output.inner_port = inner_outputs[i];
         output.axis = axis_it->second;
         output.static_shape = inner_outputs[i].get_shape();
+        OPENVINO_ASSERT(output.axis < output.static_shape.size(), "Invalid GQA cache axis for output '", name, "'");
         // Present->past mapping comes from the GQA op's own graph connections, not string
         // rewriting (breaks for dot-style naming).
         if (const auto past_name_it = present_to_past.find(name); past_name_it != present_to_past.end()) {
@@ -1247,7 +1262,8 @@ ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_tensor(const ov::Output<co
 
     const auto& name = port.get_node()->get_friendly_name();
     GQA_TRACE("GQAInferRequest::get_tensor(port='" << name << "')");
-    if (const auto input_it = m_dynamic_inputs.find(name); input_it != m_dynamic_inputs.end()) {
+    if (const auto input_it = m_dynamic_inputs.find(name);
+        input_it != m_dynamic_inputs.end() && input_it->second.outer_port == port) {
         // The inner tensor is the static-capacity buffer, not what the caller set; hand
         // back the caller-facing tensor instead.
         auto& tensor = input_it->second.tensor;
@@ -1262,7 +1278,8 @@ ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_tensor(const ov::Output<co
         return tensor;
     }
 
-    if (const auto output_it = m_present_outputs.find(name); output_it != m_present_outputs.end()) {
+    if (const auto output_it = m_present_outputs.find(name);
+        output_it != m_present_outputs.end() && output_it->second.outer_port == port) {
         const auto& output = output_it->second;
         if (const auto* caller = std::get_if<PresentOutput::CopyToCaller>(&output.storage)) {
             return caller->tensor;
@@ -1286,7 +1303,8 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     const auto& name = port.get_node()->get_friendly_name();
     GQA_TRACE("GQAInferRequest::set_tensor(port='" << name << "', shape=" << tensor->get_shape() << ")");
 
-    if (const auto output_it = m_present_outputs.find(name); output_it != m_present_outputs.end()) {
+    if (const auto output_it = m_present_outputs.find(name);
+        output_it != m_present_outputs.end() && output_it->second.outer_port == port) {
         // The caller binds its own present buffer.
         auto& output = output_it->second;
         if (fits_static_port(*tensor, name, output.inner_port, output.static_shape, output.axis, "present output")) {
@@ -1307,7 +1325,7 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     }
 
     const auto input_it = m_dynamic_inputs.find(name);
-    if (input_it == m_dynamic_inputs.end()) {
+    if (input_it == m_dynamic_inputs.end() || input_it->second.outer_port != port) {
         GQA_TRACE("    -> not a dynamic-axis port, forwarding to inner request as-is");
         m_inner_request->set_tensor(map_port_locked(port), tensor);
         return;

@@ -48,6 +48,7 @@ private:
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_inner_request;
     // A dynamic-axis input: where it lives on the inner request, and its tensors.
     struct DynamicInput {
+        ov::Output<const ov::Node> outer_port;
         ov::Output<const ov::Node> inner_port;
         size_t axis = 0;
         ov::Shape static_shape;
@@ -60,6 +61,7 @@ private:
     // A dynamic-axis present output: where it lives on the inner request, the past input
     // it continues (if known), and its tensor.
     struct PresentOutput {
+        ov::Output<const ov::Node> outer_port;
         ov::Output<const ov::Node> inner_port;
         size_t axis = 0;
         ov::Shape static_shape;
@@ -81,7 +83,7 @@ private:
     // Inner port of the GQA op's TOTAL_SEQUENCE_LENGTH Parameter, if resolved.
     mutable std::optional<ov::Output<const ov::Node>> m_total_seq_len_inner_port;
 
-    void init_dynamic_ports_locked() const;
+    void init_dynamic_ports_locked(const ov::ICompiledModel& inner_model) const;
     // Reads the live TOTAL_SEQUENCE_LENGTH Parameter value; see gqa_compiled_model.cpp.
     std::optional<size_t> read_total_sequence_length_locked() const;
     void refresh_present_tensors_locked() const;

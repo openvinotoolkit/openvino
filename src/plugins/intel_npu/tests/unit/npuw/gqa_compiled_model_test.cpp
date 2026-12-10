@@ -2075,11 +2075,12 @@ TEST_F(GQACompiledModelTest, PresentOutputLenReflectsTotalSeqLenEvenWhenPastInpu
     // the same "ambiguous full tensor" ambiguity already fixed for inputs.
     auto model = build_full_gqa_transformer_model(4, 2, /*do_rotary=*/true, PositionSignal::SeqLenPair);
     make_kv_cache_dynamic(model, /*axis=*/2);
+    auto state = std::make_shared<FakeInnerRequestState>();
     auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
         model,
         m_plugin,
         ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
-        fake_inner_factory());
+        fake_inner_factory(state));
     ASSERT_NE(compiled, nullptr);
 
     auto request = compiled->create_infer_request();
@@ -2118,8 +2119,33 @@ TEST_F(GQACompiledModelTest, PresentOutputLenReflectsTotalSeqLenEvenWhenPastInpu
     *static_cast<int32_t*>(total_seq_len_tensor->data()) = 16;
     ASSERT_NO_THROW(request->infer());
     const auto full_result = request->get_tensor(present_key_port);
-    EXPECT_NE(full_result._ptr, present_tensor._ptr);
+    EXPECT_EQ(full_result._ptr, state->tensors.at("present_keys_0")._ptr);
     EXPECT_EQ(full_result->get_shape().at(2), 16u);
+}
+
+TEST_F(GQACompiledModelTest, RejectsForeignDynamicPortsWithMatchingNames) {
+    const ov::AnyMap props{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}};
+    const auto compile = [&] {
+        return std::make_shared<ov::npuw::GQACompiledModel>(build_gqa_model_with_dynamic_kv_cache(2),
+                                                            m_plugin,
+                                                            props,
+                                                            fake_inner_factory());
+    };
+    const auto compiled = compile();
+    const auto foreign = compile();
+    ov::npuw::GQAInferRequest request(compiled);
+    for (const auto& name : {"past_keys_0", "present_keys_0"}) {
+        const auto& ports = std::string{name} == "past_keys_0" ? foreign->inputs() : foreign->outputs();
+        const auto port = std::find_if(ports.begin(), ports.end(), [&](const auto& p) {
+            return p.get_node()->get_friendly_name() == name;
+        });
+        ASSERT_NE(port, ports.end());
+        auto shape = port->get_partial_shape();
+        shape[2] = 1;
+        auto tensor = make_f16_kv_cache_tensor(shape.to_shape());
+        EXPECT_THROW(request.get_tensor(*port), ov::Exception);
+        EXPECT_THROW(request.set_tensor(*port, tensor), ov::Exception);
+    }
 }
 
 TEST(GQACompiledModelCopyKvCachePrefixTest, CopiesPrefixAlongAxis2LeftAligned) {
@@ -2711,6 +2737,26 @@ TEST_F(GQACompiledModelTest, ImportRejectsNewerORCGQAVersion) {
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
                                   "GQA blob was produced by a newer NPUW");
+}
+
+TEST_F(GQACompiledModelTest, ImportRejectsOutOfRangeGQACacheAxis) {
+    namespace orc = ov::npuw::orc;
+    using GQA = ov::npuw::GQACompiledModel;
+    std::stringstream stream;
+    orc::write_file_header(stream, orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+    orc::with_section(stream, GQA::kOrcType, GQA::kOrcVersion, 0u, [&] {
+        orc::with_leaf_section(stream, orc::META_SECTION_TYPE, 0u, [&] {
+            auto meta = orc::Stream::writer(stream);
+            meta& uint64_t{1} & std::string{"past_keys_0"} & std::string{"f16"} & std::string{"[1,2,?,4]"} &
+                std::unordered_set<std::string>{"past_keys_0"};
+            meta& uint64_t{0} & std::unordered_map<std::string, size_t>{{"past_keys_0", 4}};
+            meta& uint32_t{16} & uint32_t{0} & uint32_t{0} & std::optional<std::string>{} &
+                std::unordered_map<std::string, std::string>{};
+        });
+    });
+    OV_EXPECT_THROW_HAS_SUBSTRING(GQA::import_model(stream, m_plugin, {}),
+                                  ov::Exception,
+                                  "Invalid GQA cache axis for input 'past_keys_0'");
 }
 
 TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaMissingOrNonLeafSection) {
