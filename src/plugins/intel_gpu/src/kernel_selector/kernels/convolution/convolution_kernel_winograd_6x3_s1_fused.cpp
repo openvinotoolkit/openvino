@@ -141,6 +141,14 @@ bool ConvolutionKernel_Winograd_6x3_s1_fused::Validate(const Params& p) const {
         return {};
     }
 
+    // The kernel reads the input as a dense byxf buffer and would take physical padding for zero padding, but an
+    // in-place crop leaves data there. It derives the output size from padding_begin only.
+    const auto& input = params.inputs[0];
+    if (input.PitchesDifferFromLogicalDims() || input.GetFirstElementOffset() != 0 || params.padding_begin.x != params.padding_end.x ||
+        params.padding_begin.y != params.padding_end.y) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
     return true;
 }
 

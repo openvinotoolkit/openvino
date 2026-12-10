@@ -292,6 +292,9 @@ class ConvFusingForceKernelTest : public BaseFusingTest<bc_force_kernel_params> 
     std::string fused_conv_kernel_id;
 
     layout get_input_layout(bc_force_kernel_params& p) {
+        // The byxf cases force the winograd kernels, which reject physical input padding.
+        if (p.input_format == format::byxf)
+            return layout{p.in_shape, p.data_type, p.input_format};
         auto pad = p.pad;
         std::vector<ov::Dimension::value_type> pad_ = { 0, 0, pad[1], pad[0] };
         return layout{ p.in_shape, p.data_type, p.input_format, padding{ pad_ } };
