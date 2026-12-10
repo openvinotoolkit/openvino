@@ -185,7 +185,6 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/tile.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/topk.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/topk_boolean_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/unique.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/variadic_split.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/include/conv_with_zero_point_fuse.hpp
@@ -443,6 +442,7 @@ set(CPU_FUNC_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/ov_executable_network/properties.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/ov_executable_network/release_memory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/behavior/ov_plugin/properties.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/topk_boolean_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/compiled_model/core_integration.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/compiled_model/cpu_reservation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/compiled_model/import_export.cpp
