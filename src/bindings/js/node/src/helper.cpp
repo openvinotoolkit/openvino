@@ -4,6 +4,8 @@
 
 #include "node/include/helper.hpp"
 
+#include <cassert>
+#include <cstdint>
 #include <sstream>
 
 #include "node/include/compiled_model.hpp"
@@ -13,6 +15,16 @@
 #include "node/include/type_validation.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/util/common_util.hpp"
+
+void release_tsfn_after_blocking_call(const Napi::ThreadSafeFunction& tsfn, napi_status call_status) noexcept {
+    assert((call_status == napi_ok || call_status == napi_closing) &&
+           "Unexpected ThreadSafeFunction::BlockingCall status");
+
+    if (call_status == napi_ok) {
+        [[maybe_unused]] const auto release_status = tsfn.Release();
+        assert(release_status == napi_ok && "ThreadSafeFunction::Release failed");
+    }
+}
 
 const std::vector<std::string>& get_supported_types() {
     static const std::vector<std::string> supported_element_types =
@@ -162,6 +174,22 @@ std::filesystem::path js_to_cpp<std::filesystem::path>(const Napi::CallbackInfo&
     const auto& path = info[idx];
     OPENVINO_ASSERT(path.IsString(), "Passed argument must be of type String.");
     return std::filesystem::path(path.ToString().Utf8Value());
+}
+
+template <>
+size_t js_to_cpp<size_t>(const Napi::Env& env, const Napi::Value& value) {
+    OPENVINO_ASSERT(value.IsNumber() || value.IsBigInt(), "Passed argument must be of type Number or BigInt.");
+    if (value.IsNumber()) {
+        OPENVINO_ASSERT(is_napi_value_int(env, value), "Passed argument must be an integer.");
+        const auto int_value = value.As<Napi::Number>().Int64Value();
+        OPENVINO_ASSERT(int_value >= 0, "Passed argument must be non-negative for size_t.");
+        OPENVINO_ASSERT(static_cast<uint64_t>(int_value) <= SIZE_MAX, "Number value is too large for size_t.");
+        return static_cast<size_t>(int_value);
+    }
+    bool lossless = false;
+    const uint64_t uint_value = value.As<Napi::BigInt>().Uint64Value(&lossless);
+    OPENVINO_ASSERT(lossless && uint_value <= SIZE_MAX, "BigInt value is too large for size_t.");
+    return static_cast<size_t>(uint_value);
 }
 
 template <>
@@ -349,24 +377,26 @@ Napi::Object cpp_to_js(const Napi::Env& env, const ov::Version& version) {
     return version_obj;
 }
 
-ov::TensorVector parse_input_data(const Napi::Value& input) {
-    ov::TensorVector parsed_input;
+ParsedInputData parse_input_data(const Napi::Value& input) {
     if (input.IsArray()) {
+        ov::TensorVector parsed_input;
         auto inputs = input.As<Napi::Array>();
         for (uint32_t i = 0; i < inputs.Length(); ++i) {
             parsed_input.emplace_back(cast_to_tensor(static_cast<Napi::Value>(inputs[i])));
         }
+        return parsed_input;
     } else if (input.IsObject()) {
+        NamedInputData parsed_input;
         auto inputs = input.ToObject();
         const auto& keys = inputs.GetPropertyNames();
         for (uint32_t i = 0; i < keys.Length(); ++i) {
-            auto value = inputs.Get(static_cast<Napi::Value>(keys[i]).ToString().Utf8Value());
-            parsed_input.emplace_back(cast_to_tensor(static_cast<Napi::Value>(value)));
+            auto name = static_cast<Napi::Value>(keys[i]).ToString().Utf8Value();
+            parsed_input.emplace_back(name, cast_to_tensor(inputs.Get(name)));
         }
+        return parsed_input;
     } else {
         OPENVINO_THROW("parse_input_data(): wrong arg");
     }
-    return parsed_input;
 }
 
 ov::Tensor get_request_tensor(ov::InferRequest& infer_request, const std::string key) {

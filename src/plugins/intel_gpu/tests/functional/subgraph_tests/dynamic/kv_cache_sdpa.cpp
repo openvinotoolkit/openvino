@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
@@ -36,6 +38,7 @@ struct Params {
     size_t v_head_size;
     int32_t initial_batch;
     std::vector<int64_t> qkv_order;
+    size_t context_size = 7;
 };
 
 class SDPAWithKVCacheTest : public ::testing::Test, public ::testing::WithParamInterface<Params> {
@@ -45,21 +48,30 @@ public:
 #if defined(ANDROID)
         GTEST_SKIP();
 #endif
+        // SDPA_SKIP_REF_CHECK: skip the CPU reference compute + accuracy compare (expensive at large
+        // context_size). The GPU keeps its own KV state and never consumes the reference caches. Off by default.
+        const bool skip_ref_check = std::getenv("SDPA_SKIP_REF_CHECK") != nullptr;
         auto core = ov::test::utils::PluginCache::get().core();
 
-        ov::AnyMap properties = {ov::hint::inference_precision(ov::element::f16),
+        if (p.model_element_type == ov::element::bf16) {
+            const auto capabilities = core->get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+            if (std::find(capabilities.cbegin(), capabilities.cend(), ov::intel_gpu::capability::HW_MATMUL) == capabilities.cend())
+                GTEST_SKIP();
+        }
+
+        ov::AnyMap properties = {ov::hint::inference_precision(p.model_element_type),
                                  ov::intel_gpu::hint::enable_sdpa_optimization(true)};
 
         if (p.compressed) {
             properties.emplace(ov::hint::kv_cache_precision(ov::element::i8));
         } else {
-            properties.emplace(ov::hint::kv_cache_precision(ov::element::f16));
+            properties.emplace(ov::hint::kv_cache_precision(p.model_element_type));
         }
 
         const size_t n_heads = 16;
         const size_t k_features = p.k_head_size;
         const size_t v_features = p.v_head_size;
-        const size_t context_size = 7;
+        const size_t context_size = p.context_size;
 
         const std::vector<int64_t>& qkv_order = p.qkv_order;
 
@@ -229,19 +241,23 @@ public:
                 ref_k_cache = ov::Tensor(element_type, k_cache_size_initial);
                 ref_v_cache = ov::Tensor(element_type, v_cache_size_initial);
 
-                auto ref_results = get_ref_results(ref_k_cache,
-                                                   ref_v_cache,
-                                                   k_new_token_data,
-                                                   v_new_token_data,
-                                                   q_data,
-                                                   init_beam_idx_data_0,
-                                                   init_beam_idx_shape);
-                ref_k_cache = ref_results[1];
-                ref_v_cache = ref_results[2];
+                if (!skip_ref_check) {
+                    auto ref_results = get_ref_results(ref_k_cache,
+                                                       ref_v_cache,
+                                                       k_new_token_data,
+                                                       v_new_token_data,
+                                                       q_data,
+                                                       init_beam_idx_data_0,
+                                                       init_beam_idx_shape);
+                    ref_k_cache = ref_results[1];
+                    ref_v_cache = ref_results[2];
 
-                infer_request.infer();
+                    infer_request.infer();
 
-                compare_tensors({ref_results[0]}, {sdpa_out});
+                    compare_tensors({ref_results[0]}, {sdpa_out});
+                } else {
+                    infer_request.infer();
+                }
 
                 cache_size += context_size;
             }
@@ -280,16 +296,19 @@ public:
                     infer_request.set_tensor(in_beam_idx, beam_idx_data_array[beam_idx_array_idx]);
                 }
 
-                auto ref_results = get_ref_results(ref_k_cache,
-                                                   ref_v_cache,
-                                                   k_new_token_data,
-                                                   v_new_token_data,
-                                                   q_data,
-                                                   beam_idx_data_array[beam_idx_array_idx],
-                                                   beam_idx_shape);
+                ov::TensorVector ref_results;
+                if (!skip_ref_check) {
+                    ref_results = get_ref_results(ref_k_cache,
+                                                  ref_v_cache,
+                                                  k_new_token_data,
+                                                  v_new_token_data,
+                                                  q_data,
+                                                  beam_idx_data_array[beam_idx_array_idx],
+                                                  beam_idx_shape);
 
-                ref_k_cache = ref_results[1];
-                ref_v_cache = ref_results[2];
+                    ref_k_cache = ref_results[1];
+                    ref_v_cache = ref_results[2];
+                }
 
                 tensor_q.set_shape(q_data.get_shape());
                 tensor_k_new_token.set_shape(k_new_token_data.get_shape());
@@ -301,10 +320,12 @@ public:
 
                 infer_request.infer();
 
-                compare_tensors({ref_results[0]}, {sdpa_out});
+                if (!skip_ref_check) {
+                    compare_tensors({ref_results[0]}, {sdpa_out});
+                }
             }
 
-            if (!compressed) {
+            if (!compressed && !skip_ref_check) {
                 auto variables = infer_request.query_state();
                 for (auto& variable : variables) {
                     auto state = variable.get_state();
@@ -380,6 +401,9 @@ std::vector<Params> get_test_params() {
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {1, 2, 0, 3}});
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 10, 4, 128, 96, 1, {1, 2, 0, 3}});
 
+    // Large prefill (k/v_head_size=128, q=context_size=4096). SDPA_SKIP_REF_CHECK=1 skips the expensive CPU reference compare.
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 1, 1, 128, 128, 1, {0, 1, 2, 3}, 128});
+
     // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
     p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 2, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
 
@@ -408,6 +432,73 @@ std::vector<Params> get_test_params() {
 
     // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
     p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 2, ov::element::Type_t::f16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+
+    // BF16 mirrors of the f16 coverage above (exercises sdpa_ocl.cl on its lane and sdpa_opt.cl for bf16).
+    p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 1, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({!with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({!with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {1, 2, 0, 3}});
+
+    // Multi heads
+    p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 1, 128, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 128, 96, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 5, 1, 96, 128, 1, {0, 2, 1, 3}});
+    p.push_back({!with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 128, 96, 1, {0, 2, 1, 3}});
+    p.push_back({!with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::bf16, 19, 4, 192, 64, 1, {1, 2, 0, 3}});
+
+    // Beam search
+    p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 2, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 4, ov::element::Type_t::bf16, 5, 16, 64, 64, 1, {0, 2, 1, 3}});
+
+    p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 2, ov::element::Type_t::bf16, 10, 4, 128, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, !with_mask, !with_scale, !causal, !compressed, 4, ov::element::Type_t::bf16, 5, 16, 192, 96, 1, {0, 2, 1, 3}});
+
+    // Compressed
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::bf16, 10, 1, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {1, 2, 0, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 128, 96, 1, {1, 2, 0, 3}});
+
+    // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 2, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+
+    /* -- causal mask -- */
+
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::bf16, 10, 1, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({!with_rearrange, with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::bf16, 10, 4, 128, 64, 1, {0, 2, 1, 3}});
+    p.push_back({!with_rearrange, with_mask, !with_scale, causal, !compressed, 1, ov::element::Type_t::bf16, 5, 4, 64, 96, 1, {0, 1, 2, 3}});
+
+    // Beam search
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, !compressed, 2, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, !compressed, 4, ov::element::Type_t::bf16, 5, 16, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, !compressed, 2, ov::element::Type_t::bf16, 10, 4, 96, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, !with_mask, !with_scale, causal, !compressed, 4, ov::element::Type_t::bf16, 5, 16, 96, 64, 1, {0, 2, 1, 3}});
+
+    // Compressed
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::bf16, 10, 1, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 128, 96, 1, {1, 2, 0, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 128, 64, 1, {0, 1, 2, 3}});
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 1, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {1, 2, 0, 3}});
+
+    // Compressed beam search (batch > 1 exercises indirect sdpa_opt path on IMMAD)
+    p.push_back({with_rearrange, with_mask, !with_scale, causal, compressed, 2, ov::element::Type_t::bf16, 10, 4, 64, 64, 1, {0, 2, 1, 3}});
+
+    // Compressed KV-cache: the new token must be appended by the dynamic quantize kernel that supports append mode.
+    for (size_t hs : {32u, 80u, 96u, 128u, 192u, 256u, 512u}) {
+        // The test mask is not shifted by the past length, so at q=1 only the first key is visible and the appended token is not checked.
+        p.push_back({with_rearrange, with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 5, 4, hs, hs, 1, {0, 1, 2, 3}});
+        // Without a mask all keys are visible, so the appended token contributes to the result.
+        p.push_back({with_rearrange, !with_mask, !with_scale, !causal, compressed, 1, ov::element::Type_t::f16, 5, 4, hs, hs, 1, {0, 1, 2, 3}});
+    }
+    // Same head size without compression
+    p.push_back({with_rearrange, with_mask, !with_scale, !causal, !compressed, 1, ov::element::Type_t::f16, 5, 4, 512, 512, 1, {0, 1, 2, 3}});
 
     return p;
 }

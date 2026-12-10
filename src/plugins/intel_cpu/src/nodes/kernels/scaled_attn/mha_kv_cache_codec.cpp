@@ -17,10 +17,11 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "softmax_kernel.hpp"
+#include "visit_float_type.hpp"
 
 namespace ov::Extensions::Cpu::XARCH {
 
-using ov::Extensions::Cpu::CacheSpec;
+using ov::intel_cpu::CacheSpec;
 
 // Prefetch lookahead: number of records ahead to prefetch.
 // At ~50 cycles/record and ~200 cycle DRAM latency, 4-8 records ahead hides latency.
@@ -343,8 +344,8 @@ struct KVEntryContext {
 
 template <typename Q, typename RecordView>
 struct QKScorer {
-    Q q;
     RecordView record_view;
+    Q q;
     KVEntryContext ctx;
 
     float operator()(const uint8_t* k, int g, size_t t, size_t b_kv) const {
@@ -367,7 +368,7 @@ struct QKScorer {
 };
 
 template <typename Q, typename RecordView>
-QKScorer(Q, RecordView, KVEntryContext) -> QKScorer<Q, RecordView>;
+QKScorer(RecordView, Q, KVEntryContext) -> QKScorer<Q, RecordView>;
 
 // ---------------------------------------------------------------------------
 // VAccumulator — bound V accumulator for Phase 3.
@@ -470,13 +471,10 @@ static void dispatch_q_precision(const PlainTensor& q_input,
                                  Fn&& fn,
                                  size_t q_idx = 0) {
     const size_t q_stride = q_input.stride(1);
-    if (q_precision == ov::element::f16) {
-        fn(StridedData<const ov::float16>{q_input.ptr<ov::float16>(b, h_start, q_idx), q_stride});
-    } else if (q_precision == ov::element::bf16) {
-        fn(StridedData<const ov::bfloat16>{q_input.ptr<ov::bfloat16>(b, h_start, q_idx), q_stride});
-    } else {
-        fn(StridedData<const float>{q_input.ptr<float>(b, h_start, q_idx), q_stride});
-    }
+    visit_float_type(q_precision, [&](auto tag) {
+        using T = decltype(tag);
+        fn(StridedData<const T>{q_input.ptr<T>(b, h_start, q_idx), q_stride});
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -697,7 +695,7 @@ void mha_kv_cache(PlainTensor& q_input,
                             head_dim,
                             k_scale_zp,
                             [&](auto record_view) {
-                                auto scorer = QKScorer{q, record_view, entry_ctx};
+                                auto scorer = QKScorer{record_view, q, entry_ctx};
                                 score_tokens(kv_base,
                                              stride_batch,
                                              stride_pos,

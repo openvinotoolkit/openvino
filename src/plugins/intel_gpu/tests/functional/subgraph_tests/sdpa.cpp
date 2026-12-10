@@ -19,6 +19,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/split.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/opsets/opset13_decl.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
@@ -37,8 +38,9 @@ enum class GQAMode {
     DirectBroadcast = 2,
 };
 
-// validate the batch axis padding for sdpa_micro kernel.
-class SDPA : virtual public ov::test::SubgraphBaseStaticTest {
+// validate the batch axis padding of the DPAS SDPA kernel (sdpa_ocl on its lane).
+class SDPA : virtual public ov::test::SubgraphBaseStaticTest,
+             public testing::WithParamInterface<ov::element::Type> {
 protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
@@ -47,7 +49,13 @@ protected:
             if (std::find(capabilities.cbegin(), capabilities.cend(), ov::intel_gpu::capability::HW_MATMUL) == capabilities.cend())
                 GTEST_SKIP();
         }
-        auto inType = ov::element::f16;
+        auto inType = GetParam();  // Get data type from parameter
+        if (inType == ov::element::bf16) {
+            // Set GPU model input precision to BF16.
+            configuration.insert(ov::hint::inference_precision(ov::element::bf16));
+            // Convert bf16 to fp32 in the ref model for higher numerial precision.
+            convert_precisions[ov::element::bf16] = ov::element::f32;
+        }
         ov::Shape inputShape{3, 4, 8, 16};
         auto constant1 = ov::op::v0::Constant::create(ov::element::i32, {4}, {1, 4, 8, 16});
         auto constant2 = ov::op::v0::Constant::create(ov::element::i32, {4}, {1, 4, 8, 16});
@@ -73,63 +81,175 @@ protected:
         manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
         manager.run_passes(functionRefs);
 
+        // Set thresholds based on data type and sequence length
         bool has_long_seq = inputShape[2] >= 384 || inputShape[3] >= 128;
         if (inType == ov::element::f16) {
-            if (has_long_seq) {
-                abs_threshold = 0.025;
-                rel_threshold = 0.025;
-            } else {
-                abs_threshold = 0.005;
-                rel_threshold = 0.005;
-            }
+            abs_threshold = has_long_seq ? 0.025 : 0.005;
+            rel_threshold = has_long_seq ? 0.025 : 0.005;
+        } else if (inType == ov::element::bf16) {
+            abs_threshold = has_long_seq ? 0.050 : 0.025;
+            rel_threshold = has_long_seq ? 0.050 : 0.025;
         }
     }
 };
 
-// Validate that non-PA SDPA with f16 K/V inputs is not incorrectly blocked
-// from using micro kernel when KV_CACHE_PRECISION is globally set to u4.
+// Instantiate parameterized tests for SDPA with different data types
+INSTANTIATE_TEST_SUITE_P(
+    smoke_SDPA_DataTypes,
+    SDPA,
+    ::testing::Values(
+        ov::element::f16,
+        ov::element::bf16
+    ),
+    [](const testing::TestParamInfo<ov::element::Type>& info) {
+        return info.param.get_type_name();  // Test names: f16, bf16
+    }
+);
+
+// Q/K/V as crop views of one fused QKV tensor, split on the HEAD axis, with a head size that is
+// not a multiple of 64 and a full 2D [query x key] mask (16 heads x 72, mask [1,1,s,s]).
+//
+// Split on axis 2 of [b, s, 3H, D] makes each output an in-place view carrying padding on the head
+// axis, so the per-head row pitch becomes (H + pad) * D rather than D: the padded layouts of the
+// 2D-block-IO host gate (block2d_layout_fixup_ok in sdpa_ocl_utils.hpp). Nothing else in the suite
+// builds a padded Q/K/V view at head_size % 64 != 0, so without this case that gate has no coverage.
+//
+// The Transpose([0,2,1,3]) is folded into the SDPA's transpose orders by TransposeSDPAFusion, which
+// is what leaves the head axis INNER to the sequence axis in memory -- the arrangement that makes
+// the padding multiply into the row pitch. A static shape here takes the same host-gate branch as
+// dynamic (shape_info) padding.
+//
+// On the sdpa_ocl lane (paged_attention::sdpa_ocl_selected()) this covers sdpa_ocl; elsewhere the
+// opt kernels run the same case.
+class SDPASplitHeadsPaddedView : virtual public ov::test::SubgraphBaseStaticTest {
+protected:
+    static constexpr size_t batch = 1;
+    static constexpr size_t seq_len = 256;   // 2 key tiles of 128, 8 query tiles of 32
+    static constexpr size_t num_heads = 16;
+    static constexpr size_t head_size = 72;  // 144 B row: % 16 == 0 but % 64 != 0
+
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        {
+            auto capabilities = core->get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+            if (std::find(capabilities.cbegin(), capabilities.cend(), ov::intel_gpu::capability::HW_MATMUL) == capabilities.cend())
+                GTEST_SKIP();
+        }
+        inType = ov::element::f16;
+
+        const auto qkv = std::make_shared<ov::op::v0::Parameter>(inType, ov::Shape{batch, seq_len, 3 * num_heads, head_size});
+        const auto split_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{2});
+        const auto split = std::make_shared<ov::op::v1::Split>(qkv, split_axis, 3);
+
+        // [b, s, H, D] -> [b, H, s, D]. One order constant per Transpose: TransposeSDPAMatcher takes an order with a single
+        // consumer, and a shared one leaves three permutes that hand the SDPA dense Q/K/V.
+        const auto order = [] {
+            return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 2, 1, 3});
+        };
+        const auto q = std::make_shared<ov::op::v1::Transpose>(split->output(0), order());
+        const auto k = std::make_shared<ov::op::v1::Transpose>(split->output(1), order());
+        const auto v = std::make_shared<ov::op::v1::Transpose>(split->output(2), order());
+
+        // MSK_D2 > 1 && MSK_D3 > 1 -> the full 2D mask path (MASK_KIND 2).
+        const auto mask = std::make_shared<ov::op::v0::Parameter>(inType, ov::Shape{1, 1, seq_len, seq_len});
+
+        auto sdpa = std::make_shared<ov::opset13::ScaledDotProductAttention>(q, k, v, mask, false);
+        sdpa->set_friendly_name("sdpa");
+
+        auto output = std::make_shared<ov::op::v0::Result>(sdpa->output(0));
+        function = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{qkv, mask}, "sdpa_split_heads_padded_view");
+
+        functionRefs = function->clone();
+        ov::pass::Manager manager;
+        manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
+        manager.run_passes(functionRefs);
+
+        // Looser than the 8-token SDPA case above: this softmaxes over 256 keys in f16.
+        abs_threshold = 0.02;
+        rel_threshold = 0.02;
+    }
+
+    // Values in [-1, 1) keep the f16 softmax over 256 keys unsaturated, so the f16 reference has no near-ties to get wrong.
+    // The resolution is not a power of two: range * resolution = 256 repeats the data every 256 elements, and a token pitch
+    // that ignores the padding (16 * 72 instead of 48 * 72, 9 periods apart) would read the same values.
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& params = function->get_parameters();
+        for (size_t i = 0; i < params.size(); ++i) {
+            inputs.insert({params[i],
+                           ov::test::utils::create_and_fill_tensor(inType,
+                                                                  targetInputStaticShapes[i],
+                                                                  ov::test::utils::InputGenerateData(-1, 2, 31, 1))});
+        }
+    }
+};
+
+TEST_F(SDPASplitHeadsPaddedView, smoke_Inference) {
+    run();
+}
+
+// Validate that non-PA SDPA with f16/bf16 K/V inputs is not incorrectly blocked
+// from using the DPAS kernel (sdpa_ocl) when KV_CACHE_PRECISION is globally set to u4.
 // This simulates a Vision Encoder SDPA node running alongside a PA-based LLM
 // that uses INT4 KV cache. The global config should not affect the Vision Encoder path.
 class SDPAWithInt4KVCacheConfig : public SDPA {
 protected:
     void SetUp() override {
         SDPA::SetUp();
+        if (IsSkipped()) {
+            return;
+        }
+
+        // Set INT4 KV cache precision config
         configuration.insert(ov::hint::kv_cache_precision(ov::element::u4));
     }
 };
 
-TEST_F(SDPAWithInt4KVCacheConfig, smoke_Inference) {
-    run();
-}
+// Instantiate parameterized tests for SDPAWithInt4KVCacheConfig
+INSTANTIATE_TEST_SUITE_P(
+    smoke_SDPA_INT4Config_DataTypes,
+    SDPAWithInt4KVCacheConfig,
+    ::testing::Values(
+        ov::element::f16,
+        ov::element::bf16
+    ),
+    [](const testing::TestParamInfo<ov::element::Type>& info) {
+        return info.param.get_type_name();  // Test names: f16, bf16
+    }
+);
 
 class SDPAFusion : virtual public ov::test::SubgraphBaseStaticTest,
-                   public testing::WithParamInterface<std::tuple<ov::PartialShape,  // 0: query shape
-                                                                 ov::Shape,         // 1: query reshape shape
-                                                                 ov::PartialShape,  // 2: key shape
-                                                                 ov::Shape,         // 3: key reshape shape
-                                                                 ov::PartialShape,  // 4: value shape
-                                                                 ov::Shape,         // 5: value reshape shape
-                                                                 ov::PartialShape,  // 6: mask shape
-                                                                 float,             // 7: scale value
-                                                                 float,             // 8: abs_threshold
-                                                                 float,             // 9: rel_threshold
-                                                                 GQAMode>>          // 10: gqa_mode
+                   public testing::WithParamInterface<std::tuple<ov::element::Type,  // 0: data type
+                                                                 ov::PartialShape,   // 1: query shape
+                                                                 ov::Shape,          // 2: query reshape shape
+                                                                 ov::PartialShape,   // 3: key shape
+                                                                 ov::Shape,          // 4: key reshape shape
+                                                                 ov::PartialShape,   // 5: value shape
+                                                                 ov::Shape,          // 6: value reshape shape
+                                                                 ov::PartialShape,   // 7: mask shape
+                                                                 float,              // 8: scale value
+                                                                 float,              // 9: abs_threshold
+                                                                 float,              // 10 rel_threshold
+                                                                 GQAMode>>           // 11: gqa_mode
 {
 protected:
     void create_model() {
         auto params = GetParam();
         targetDevice = ov::test::utils::DEVICE_GPU;
-        inType = ov::element::f16;
+        inType = std::get<0>(params);
+        if (inType == ov::element::bf16) {
+            configuration.insert(ov::hint::inference_precision(ov::element::bf16));
+        }
         bool reshape = false;
 
-        const ov::PartialShape query_shape = std::get<0>(params);
-        const ov::Shape query_reshape_shape = std::get<1>(params);
-        const ov::PartialShape key_shape = std::get<2>(params);
-        const ov::Shape key_reshape_shape = std::get<3>(params);
-        const ov::PartialShape value_shape = std::get<4>(params);
-        const ov::Shape value_reshape_shape = std::get<5>(params);
-        const ov::PartialShape attention_mask_shape = std::get<6>(params);
-        GQAMode gqa_mode = std::get<10>(params);
+        const ov::PartialShape query_shape = std::get<1>(params);
+        const ov::Shape query_reshape_shape = std::get<2>(params);
+        const ov::PartialShape key_shape = std::get<3>(params);
+        const ov::Shape key_reshape_shape = std::get<4>(params);
+        const ov::PartialShape value_shape = std::get<5>(params);
+        const ov::Shape value_reshape_shape = std::get<6>(params);
+        const ov::PartialShape attention_mask_shape = std::get<7>(params);
+        GQAMode gqa_mode = std::get<11>(params);
 
         const auto query = std::make_shared<ov::op::v0::Parameter>(inType, query_shape);
         std::shared_ptr<ov::op::v1::Reshape> query_reshaped;
@@ -263,7 +383,7 @@ protected:
         const auto mask = std::make_shared<ov::op::v0::Parameter>(inType, attention_mask_shape);
         model_params.push_back(mask);
 
-        const auto scale_const = ov::op::v0::Constant::create(inType, {}, std::vector<float>{std::get<7>(params)});
+        const auto scale_const = ov::op::v0::Constant::create(inType, {}, std::vector<float>{std::get<8>(params)});
         std::shared_ptr<ov::op::v0::MatMul> qk;
         if (reshape) {
             qk = std::make_shared<ov::op::v0::MatMul>(query_reshaped, key_input, false, true);
@@ -292,8 +412,8 @@ protected:
 
         functionRefs = function->clone();
 
-        abs_threshold = std::get<8>(params);
-        rel_threshold = std::get<9>(params);
+        abs_threshold = std::get<9>(params);
+        rel_threshold = std::get<10>(params);
     }
 
     void check_results() {
@@ -332,7 +452,11 @@ protected:
     }
 };
 
-TEST_F(SDPA, smoke_Inference) {
+TEST_P(SDPA, smoke_Inference) {
+    run();
+}
+
+TEST_P(SDPAWithInt4KVCacheConfig, smoke_Inference) {
     run();
 }
 
@@ -345,82 +469,100 @@ TEST_P(SDPAFusion, Inference) {
 
 INSTANTIATE_TEST_SUITE_P(SDPAFusionTests,
                          SDPAFusion,
-                         ::testing::Values(std::make_tuple(ov::PartialShape{10, 1024, 64},
-                                                           ov::Shape{10, 1024, 64},
-                                                           ov::PartialShape{10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{1024, 77},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                           GQAMode::Default),
-                                           std::make_tuple(ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{10, 1024, 64},
-                                                           ov::PartialShape{1, 10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{1, 10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{10, 1024, 77},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                           GQAMode::Default),
-                                           std::make_tuple(ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{10, 1024, 64},
-                                                           ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{10, 1024, 64},
-                                                           ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{10, 1024, 64},
-                                                           ov::PartialShape{10, 1024, 1024},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                           GQAMode::Default),
-                                           std::make_tuple(ov::PartialShape{1, 10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{1, 10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{1, 10, 77, 64},
-                                                           ov::Shape{10, 77, 64},
-                                                           ov::PartialShape{77, 77},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                           GQAMode::Default),
-                                           std::make_tuple(ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{1, 10, 1024, 64},
-                                                           ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{1, 10, 1024, 64},
-                                                           ov::PartialShape{1, 10, 1024, 64},
-                                                           ov::Shape{1, 10, 1024, 64},
-                                                           ov::PartialShape{10, 1024, 1024},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                           GQAMode::Default),
-                                           std::make_tuple(ov::PartialShape{1, 8, 10, 256},
-                                                           ov::Shape{1, 8, 10, 256},
-                                                           ov::PartialShape{1, 1, 10, 256},
-                                                           ov::Shape{1, 1, 10, 256},
-                                                           ov::PartialShape{1, 1, 10, 256},
-                                                           ov::Shape{1, 1, 10, 256},
-                                                           ov::PartialShape{10, 842},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                           GQAMode::DirectBroadcast),
-                                           std::make_tuple(ov::PartialShape{1, 8, 60, 256},
-                                                           ov::Shape{1, 8, 60, 256},
-                                                           ov::PartialShape{1, 1, 60, 256},
-                                                           ov::Shape{1, 1, 60, 256},
-                                                           ov::PartialShape{1, 1, 60, 256},
-                                                           ov::Shape{1, 1, 60, 256},
-                                                           ov::PartialShape{60, 20},
-                                                           1.0f,
-                                                           0.025f,
-                                                           0.025f,
-                                                          GQAMode::ConcatBasedBroadcast)));
-
+                         ::testing::Values(std::make_tuple(ov::element::f16,
+                                                            ov::PartialShape{10, 1024, 64},
+                                                            ov::Shape{10, 1024, 64},
+                                                            ov::PartialShape{10, 77, 64},
+                                                            ov::Shape{10, 77, 64},
+                                                            ov::PartialShape{10, 77, 64},
+                                                            ov::Shape{10, 77, 64},
+                                                            ov::PartialShape{1024, 77},
+                                                            1.0f,
+                                                            0.025f,
+                                                            0.025f,
+                                                            GQAMode::Default),
+                                             std::make_tuple(ov::element::f16,
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 77, 64},
+                                                             ov::Shape{10, 77, 64},
+                                                             ov::PartialShape{1, 10, 77, 64},
+                                                             ov::Shape{10, 77, 64},
+                                                             ov::PartialShape{10, 1024, 77},
+                                                             1.0f,
+                                                             0.025f,
+                                                             0.025f,
+                                                             GQAMode::Default),
+                                             std::make_tuple(ov::element::f16,
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{10, 1024, 64},
+                                                             ov::PartialShape{10, 1024, 1024},
+                                                             1.0f,
+                                                             0.025f,
+                                                             0.025f,
+                                                             GQAMode::Default),
+                                             std::make_tuple(ov::element::f16,
+                                                             ov::PartialShape{1, 10, 77, 64},
+                                                             ov::Shape{10, 77, 64},
+                                                             ov::PartialShape{1, 10, 77, 64},
+                                                             ov::Shape{10, 77, 64},
+                                                             ov::PartialShape{1, 10, 77, 64},
+                                                             ov::Shape{10, 77, 64},
+                                                             ov::PartialShape{77, 77},
+                                                             1.0f,
+                                                             0.025f,
+                                                             0.025f,
+                                                             GQAMode::Default),
+                                             std::make_tuple(ov::element::f16,
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{1, 10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{1, 10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{1, 10, 1024, 64},
+                                                             ov::PartialShape{10, 1024, 1024},
+                                                             1.0f,
+                                                             0.025f,
+                                                             0.025f,
+                                                             GQAMode::Default),
+                                             std::make_tuple(ov::element::f16,
+                                                             ov::PartialShape{1, 8, 10, 256},
+                                                             ov::Shape{1, 8, 10, 256},
+                                                             ov::PartialShape{1, 1, 10, 256},
+                                                             ov::Shape{1, 1, 10, 256},
+                                                             ov::PartialShape{1, 1, 10, 256},
+                                                             ov::Shape{1, 1, 10, 256},
+                                                             ov::PartialShape{10, 842},
+                                                             1.0f,
+                                                             0.025f,
+                                                             0.025f,
+                                                             GQAMode::DirectBroadcast),
+                                             std::make_tuple(ov::element::bf16,
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{1, 10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{1, 10, 1024, 64},
+                                                             ov::PartialShape{1, 10, 1024, 64},
+                                                             ov::Shape{1, 10, 1024, 64},
+                                                             ov::PartialShape{10, 1024, 1024},
+                                                             1.0f,
+                                                             0.1f,
+                                                             0.1f,
+                                                             GQAMode::Default),
+                                             std::make_tuple(ov::element::bf16,
+                                                             ov::PartialShape{1, 8, 10, 256},
+                                                             ov::Shape{1, 8, 10, 256},
+                                                             ov::PartialShape{1, 1, 10, 256},
+                                                             ov::Shape{1, 1, 10, 256},
+                                                             ov::PartialShape{1, 1, 10, 256},
+                                                             ov::Shape{1, 1, 10, 256},
+                                                             ov::PartialShape{10, 842},
+                                                             1.0f,
+                                                             0.1f,
+                                                             0.1f,
+                                                             GQAMode::DirectBroadcast)));
 }  // namespace

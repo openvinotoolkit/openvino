@@ -6,9 +6,7 @@
 
 #include <variant>
 
-namespace ov {
-namespace frontend {
-namespace gguf {
+namespace ov::frontend::gguf {
 
 namespace {
 
@@ -45,7 +43,7 @@ ModelKind detect_model_kind(const std::unordered_map<std::string, GGUFMetaData>&
     if (meta_flag(metadata, "clip.has_vision_encoder")) {
         return ModelKind::VISION;
     }
-    if (meta_flag(metadata, "clip.has_audio_encoder")) {
+    if (meta_flag(metadata, "clip.has_audio_encoder") || meta_flag(metadata, "clip.has_gen_audio_encoder")) {
         return ModelKind::AUDIO;
     }
     return ModelKind::DECODER;
@@ -63,6 +61,4 @@ const char* model_kind_name(ModelKind kind) {
     }
 }
 
-}  // namespace gguf
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::gguf

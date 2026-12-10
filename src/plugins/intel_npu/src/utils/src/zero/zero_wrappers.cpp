@@ -12,36 +12,42 @@
 namespace intel_npu {
 
 CommandQueueDesc::CommandQueueDesc() {
-    update_key();
+    updateKey();
 }
 CommandQueueDesc::CommandQueueDesc(ze_command_queue_priority_t priority,
                                    std::optional<ze_command_queue_workload_type_t> workload,
+                                   std::optional<ze_command_queue_qos_ext_t> qos,
                                    uint32_t options,
                                    const void* owner_tag,
                                    bool shared_common_queue)
     : _priority(priority),
       _workload(workload),
+      _qos(qos),
       _options(options),
       _owner_tag(owner_tag),
       _shared_common_queue(shared_common_queue) {
-    update_key();
+    updateKey();
 }
-void CommandQueueDesc::set_priority(ze_command_queue_priority_t priority) {
+void CommandQueueDesc::setPriority(ze_command_queue_priority_t priority) {
     _priority = priority;
-    update_key();
+    updateKey();
 }
-void CommandQueueDesc::set_workload(std::optional<ze_command_queue_workload_type_t> workload) {
+void CommandQueueDesc::setWorkload(std::optional<ze_command_queue_workload_type_t> workload) {
     _workload = workload;
-    update_key();
+    updateKey();
+}
+void CommandQueueDesc::setQos(std::optional<ze_command_queue_qos_ext_t> qos) {
+    _qos = qos;
+    updateKey();
 }
 bool CommandQueueDesc::operator==(const CommandQueueDesc& other) const {
-    if (_priority != other._priority || _workload != other._workload || _options != other._options ||
-        _shared_common_queue != other._shared_common_queue) {
+    if (_priority != other._priority || _workload != other._workload || _qos != other._qos ||
+        _options != other._options || _shared_common_queue != other._shared_common_queue) {
         return false;
     }
 
-    const bool use_owner_tag = owner_tag_required();
-    const bool other_use_owner_tag = other.owner_tag_required();
+    const bool use_owner_tag = ownerTagRequired();
+    const bool other_use_owner_tag = other.ownerTagRequired();
     if (use_owner_tag || other_use_owner_tag) {
         if (_owner_tag == nullptr || other._owner_tag == nullptr || _owner_tag != other._owner_tag) {
             return false;
@@ -50,27 +56,31 @@ bool CommandQueueDesc::operator==(const CommandQueueDesc& other) const {
 
     return true;
 }
-bool CommandQueueDesc::owner_tag_required() const {
-    return (_options & ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC) != 0 || !_shared_common_queue;
+bool CommandQueueDesc::ownerTagRequired() const {
+    return !_shared_common_queue;
 }
-void CommandQueueDesc::update_key() {
+void CommandQueueDesc::updateKey() {
     uint64_t hash = zero_hashing::kFnvOffsetBasis64;
-    hash = zero_hashing::hash_combine64(hash, static_cast<uint64_t>(_priority));
+    hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_priority));
     if (_workload.has_value()) {
-        hash = zero_hashing::hash_combine64(hash, 1ULL);
-        hash = zero_hashing::hash_combine64(hash, static_cast<uint64_t>(_workload.value()));
+        hash = zero_hashing::hashCombine64(hash, 1ULL);
+        hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_workload.value()));
     } else {
-        hash = zero_hashing::hash_combine64(hash, 0ULL);
+        hash = zero_hashing::hashCombine64(hash, 0ULL);
     }
-    hash = zero_hashing::hash_combine64(hash, static_cast<uint64_t>(_options));
-    hash = zero_hashing::hash_combine64(hash, static_cast<uint64_t>(_shared_common_queue));
+    if (_qos.has_value()) {
+        hash = zero_hashing::hashCombine64(hash, 1ULL);
+        hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_qos.value()));
+    } else {
+        hash = zero_hashing::hashCombine64(hash, 0ULL);
+    }
+    hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_options));
+    hash = zero_hashing::hashCombine64(hash, static_cast<uint64_t>(_shared_common_queue));
 
-    const bool use_owner_tag = owner_tag_required();
+    const bool use_owner_tag = ownerTagRequired();
     if (use_owner_tag) {
-        OPENVINO_ASSERT(_owner_tag != nullptr,
-                        "owner_tag must not be null when ZE_NPU_COMMAND_QUEUE_OPTION_DEVICE_SYNC is set or "
-                        "shared_common_queue is disabled");
-        hash = zero_hashing::hash_combine64(hash, std::hash<const void*>{}(_owner_tag));
+        OPENVINO_ASSERT(_owner_tag != nullptr, "owner_tag must not be null when shared_common_queue is disabled");
+        hash = zero_hashing::hashCombine64(hash, std::hash<const void*>{}(_owner_tag));
     }
 
     _key = hash;
@@ -318,6 +328,17 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
         }
     }
 
+    ze_command_queue_qos_ext_desc_t qos_desc = {};
+    if (_desc.qos().has_value()) {
+        if (!_init_structs->isCommandQueueQosSupported()) {
+            OPENVINO_THROW("The QoS property is not supported by the current Driver Version!");
+        }
+        qos_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_QOS_EXT_DESC;
+        qos_desc.pNext = ze_queue_desc.pNext;
+        qos_desc.qos = _desc.qos().value();
+        ze_queue_desc.pNext = &qos_desc;
+    }
+
     THROW_ON_FAIL_FOR_LEVELZERO(
         "zeCommandQueueCreate",
         zeCommandQueueCreate(_init_structs->getContext(), _init_structs->getDevice(), &ze_queue_desc, &_handle));
@@ -337,14 +358,34 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     }
 }
 void CommandQueue::setWorkloadType(ze_command_queue_workload_type_t workloadType) const {
-    if (_init_structs->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 0)) {
-        THROW_ON_FAIL_FOR_LEVELZERO("zeSetWorkloadType",
-                                    _init_structs->getCommandQueueDdiTable().pfnSetWorkloadType(_handle, workloadType));
-    } else {
+    if (_init_structs->getCommandQueueDdiTable().version() < ZE_MAKE_VERSION(1, 0)) {
         OPENVINO_THROW("The WorkloadType property is not supported by the current Driver Version!");
     }
+    THROW_ON_FAIL_FOR_LEVELZERO("zeSetWorkloadType",
+                                _init_structs->getCommandQueueDdiTable().pfnSetWorkloadType(_handle, workloadType));
 }
-
+void CommandQueue::setPriority(ze_command_queue_priority_t priority) const {
+    if (!_init_structs->isCommandQueueSetPrioritySupported()) {
+        OPENVINO_THROW("The Priority property is not supported by the current Driver Version!");
+    }
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueSetPriorityExt", zeCommandQueueSetPriorityExt(_handle, priority));
+}
+void CommandQueue::setQos(ze_command_queue_qos_ext_t qos) const {
+    if (!_init_structs->isCommandQueueQosSupported()) {
+        OPENVINO_THROW("The QoS property is not supported by the current Driver Version!");
+    }
+    ze_command_queue_qos_ext_desc_t qos_desc = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_QOS_EXT_DESC, nullptr, qos};
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueSetQosExt", zeCommandQueueSetQosExt(_handle, &qos_desc));
+}
+ze_command_queue_qos_ext_properties_t CommandQueue::getQos() const {
+    if (!_init_structs->isCommandQueueQosSupported()) {
+        OPENVINO_THROW("The QoS property is not supported by the current Driver Version!");
+    }
+    ze_command_queue_qos_ext_properties_t qos_properties = {};
+    qos_properties.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_QOS_EXT_PROPERTIES;
+    THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueGetQosExt", zeCommandQueueGetQosExt(_handle, &qos_properties));
+    return qos_properties;
+}
 void CommandQueue::executeCommandList(CommandList& command_list) const {
     THROW_ON_FAIL_FOR_LEVELZERO("zeCommandQueueExecuteCommandLists",
                                 zeCommandQueueExecuteCommandLists(_handle, 1, &command_list._handle, nullptr));

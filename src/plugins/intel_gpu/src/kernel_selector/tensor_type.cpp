@@ -512,10 +512,12 @@ void DataTensor::SwapXY() {
     auto x = X();
     auto y = Y();
 
-    if (GetLayout() != DataLayout::bfyx)
+    if (GetLayout() != DataLayout::bfyx) {
         throw std::runtime_error("Unsupported - unsupported layout.");
-    if (x.pad.Total() != 0 || x.v != 1)
+    }
+    if (x.pad.Total() != 0 || x.v != 1) {
         throw std::runtime_error("Unsupported - unsupported shape.");
+    }
 
     // Swap XY axes.
     y.pitch = 1;
@@ -935,6 +937,11 @@ WeightsTensor WeightsTensor::TransformIgnorePadding(WeightsLayout l, WeightsType
         vec[Channelndex(l, WeightsChannelName::Z)] = 1;
         vec[Channelndex(l, WeightsChannelName::IFM)] = IFM().v;
         vec[Channelndex(l, WeightsChannelName::OFM)] = OFM().v;
+    } else if (g == 1 && src_channels == 5 && dst_channels == 4) {
+        vec[Channelndex(l, WeightsChannelName::X)] = src_x;
+        vec[Channelndex(l, WeightsChannelName::Y)] = src_y;
+        vec[Channelndex(l, WeightsChannelName::IFM)] = IFM().v * src_z;
+        vec[Channelndex(l, WeightsChannelName::OFM)] = OFM().v;
     } else if (g > 1 && src_channels == 5 && dst_channels == 4) {
         vec[Channelndex(l, WeightsChannelName::X)] = X().v;
         vec[Channelndex(l, WeightsChannelName::Y)] = Y().v;
@@ -951,8 +958,9 @@ WeightsTensor WeightsTensor::TransformIgnorePadding(WeightsLayout l, WeightsType
         vec[Channelndex(l, WeightsChannelName::OFM)] /= g;
     }
 
-    if (should_split && !DoesGroupDimExist(l))
+    if (should_split && !DoesGroupDimExist(l)) {
         vec[Channelndex(l, WeightsChannelName::OFM)] /= g;
+    }
 
     return {vec, t, l};
 }
@@ -960,8 +968,9 @@ WeightsTensor WeightsTensor::TransformIgnorePadding(WeightsLayout l, WeightsType
 void WeightsTensor::SwapXY() {
     auto x = X();
 
-    if (x.pad.Total() != 0 || x.v != 1)
+    if (x.pad.Total() != 0 || x.v != 1) {
         throw std::runtime_error("Unsupported - unsupported weight shape.");
+    }
 
     std::vector<size_t> vec;
     for (auto& d : dims) {

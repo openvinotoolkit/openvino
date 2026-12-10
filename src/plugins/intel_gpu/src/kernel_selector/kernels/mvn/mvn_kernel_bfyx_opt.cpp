@@ -10,14 +10,22 @@
 #include <string>
 
 namespace kernel_selector {
+namespace {
+// Cap on the per-work-item slice held in registers; a larger private array risks spilling
+// to scratch, which would cost more than the passes it saves.
+constexpr size_t kMaxCachedIters = 8;
+}  // namespace
+
 ParamsKey MVNKernelBfyxOpt::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
     k.EnableInputDataType(Datatype::F32);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableInputDataType(Datatype::INT8);
     k.EnableInputDataType(Datatype::UINT8);
     k.EnableOutputDataType(Datatype::F16);
     k.EnableOutputDataType(Datatype::F32);
+    k.EnableOutputDataType(Datatype::BF16);
     k.EnableOutputDataType(Datatype::INT8);
     k.EnableOutputDataType(Datatype::UINT8);
     k.EnableInputLayout(DataLayout::bfyx);
@@ -69,6 +77,20 @@ MVNKernelBfyxOpt::Parent::DispatchData MVNKernelBfyxOpt::SetDefault(const mvn_pa
             dispatchData.itemsNum /= 2;
         }
 
+        // One loop iteration of the kernel stores lws[0] contiguous output elements. When that spans less than a
+        // cache line the store is a partial write, which costs extra read-modify-write traffic. It shows up most
+        // clearly when a fused quantize narrows the output to 1 byte per element while the input stays at 2:
+        // a 256-element data set picks lws[0]=32 above, i.e. a 32-byte store into a 64-byte line.
+        // Keep doubling the work group until an iteration covers a full line. This can only raise lws[0], so
+        // data sets that already store a full line or more keep their previous dispatch.
+        const size_t bytes_per_cache_line = 64;
+        const size_t output_elem_size = BytesPerElement(params.outputs[0].GetDType());
+        while (dispatchData.lws[0] * output_elem_size < bytes_per_cache_line &&
+               2 * dispatchData.lws[0] <= std::min<uint64_t>(max_lws, dispatchData.dataSetSize)) {
+            dispatchData.lws[0] *= 2;
+            dispatchData.itemsNum /= 2;
+        }
+
         dispatchData.gws[0] = dispatchData.lws[0];
         dispatchData.leftovers = dispatchData.dataSetSize % dispatchData.lws[0];
     }
@@ -102,6 +124,12 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
             MakeJitConstant("DATA_SETS_COUNT", dispatchData.dataSetsCount),
             MakeJitConstant("DATA_SET_SIZE", dispatchData.dataSetSize),
         });
+        // Hold each work item's slice of the data set in registers so the mean, variance and
+        // normalize loops share one pass over global memory instead of taking three.
+        const size_t iters = CeilDiv(dispatchData.dataSetSize, dispatchData.lws[0]);
+        if (iters >= 1 && iters <= kMaxCachedIters) {
+            jit.AddConstant(MakeJitConstant("MVN_CACHE_ITERS", iters));
+        }
     }
     auto activation_dt = GetActivationType(params);
     jit.Merge(MakeTypeJitConstants(activation_dt, "ACTIVATION"));
@@ -141,7 +169,8 @@ JitConstants MVNKernelBfyxOpt::GetJitConstants(const mvn_params& params, MVNKern
             boundary_check = BoundaryCheck::ENABLED;
         } else {
             for (const auto& fused_op : params.fused_ops) {
-                if (!fused_op.output_tensor.SameDims(params.outputs[0])) {
+                OPENVINO_ASSERT(fused_op.output_tensors.size() == 1, "Design changed to allow multiple layouts, this path is not expected to be impacted.");
+                if (!fused_op.output_tensors[0].SameDims(params.outputs[0])) {
                     boundary_check = BoundaryCheck::ENABLED;
                     break;
                 }

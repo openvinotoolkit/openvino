@@ -2,25 +2,64 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-#include "random_generator.hpp"
-
-#include <intel_gpu/primitives/input_layout.hpp>
+#include <algorithm>
+#include <cmath>
 #include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/concatenation.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
-#include <intel_gpu/primitives/concatenation.hpp>
-#include <intel_gpu/primitives/permute.hpp>
+#include <intel_gpu/primitives/select.hpp>
+#include <limits>
+
 #include "activation_inst.h"
 #include "graph/impls/ocl/primitive_base.hpp"
-
-#include <cmath>
-#include <algorithm>
-#include <limits>
+#include "intel_gpu/op/swoosh.hpp"
+#include "random_generator.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
+
+class activation_relu_byxf_gpu_test : public ::testing::TestWithParam<bool> {};
+
+TEST_P(activation_relu_byxf_gpu_test, basic) {
+    const bool is_dynamic = GetParam();
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory({ov::PartialShape{2, 2, 2, 2}, data_types::f32, format::byxf});
+    set_values(input, {1.f, -3.f, -2.f, 4.f, -5.f, 6.f, 7.f, -8.f,
+                       9.f, -10.f, -11.f, 12.f, -13.f, 14.f, 15.f, -16.f});
+
+    auto in_layout = is_dynamic ? layout{ov::PartialShape::dynamic(4), data_types::f32, format::byxf}
+                                : input->get_layout();
+    topology topology(input_layout("input", in_layout),
+                      activation("activation", input_info("input"), activation_func::relu));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    if (is_dynamic)
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+
+    auto output = network.execute().at("activation").get_memory();
+    ASSERT_EQ(output->get_layout().format, format::byxf);
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    const std::vector<float> expected = {1.f, 0.f, 0.f, 4.f, 0.f, 6.f, 7.f, 0.f,
+                                         9.f, 0.f, 0.f, 12.f, 0.f, 14.f, 15.f, 0.f};
+    ASSERT_EQ(result.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        EXPECT_FLOAT_EQ(result[i], expected[i]);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         activation_relu_byxf_gpu_test,
+                         ::testing::Values(false, true),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                             return info.param ? "dynamic" : "static";
+                         });
 
 TEST(activation_f32_fw_gpu, dynamic) {
     auto& engine = get_test_engine();
@@ -649,6 +688,43 @@ TEST(activation_f32_fw_gpu, softplus_basic_yxfb) {
     }
 }
 
+template <data_types DataType, typename ValueType>
+void test_swoosh_activation(float offset, float bias, float tolerance) {
+    auto& engine = get_test_engine();
+    const std::vector<float> input_values = {-100.0f, -20.0f, -1.0f, 0.0f, 1.0f, 4.0f, 12.0f, 100.0f};
+    std::vector<ValueType> typed_input(input_values.begin(), input_values.end());
+
+    auto input = engine.allocate_memory({DataType, format::bfyx, {1, 1, static_cast<tensor::value_type>(input_values.size()), 1}});
+    set_values<ValueType>(input, typed_input);
+
+    topology topology(input_layout("input", input->get_layout()),
+                      activation("swoosh", input_info("input"), activation_func::swoosh, {offset, bias}));
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input);
+    auto output_memory = network.execute().at("swoosh").get_memory();
+    cldnn::mem_lock<ValueType, mem_lock_type::read> output_ptr(output_memory, get_test_stream());
+
+    for (size_t i = 0; i < input_values.size(); ++i) {
+        const float input_value = static_cast<float>(typed_input[i]);
+        const float shifted = input_value - offset;
+        const float softplus = std::max(shifted, 0.0f) + std::log1p(std::exp(-std::abs(shifted)));
+        const float expected = softplus - ov::intel_gpu::op::swoosh_constants::slope * input_value - bias;
+        ASSERT_NEAR(expected, static_cast<float>(output_ptr[i]), tolerance);
+    }
+}
+
+TEST(activation_f32_fw_gpu, swoosh_l_and_r) {
+    namespace constants = ov::intel_gpu::op::swoosh_constants;
+    test_swoosh_activation<data_types::f32, float>(constants::swoosh_l_offset, constants::swoosh_l_bias, 1e-5f);
+    test_swoosh_activation<data_types::f32, float>(constants::swoosh_r_offset, constants::swoosh_r_bias, 1e-5f);
+}
+
+TEST(activation_f16_fw_gpu, swoosh_l_and_r) {
+    namespace constants = ov::intel_gpu::op::swoosh_constants;
+    test_swoosh_activation<data_types::f16, ov::float16>(constants::swoosh_l_offset, constants::swoosh_l_bias, 4e-2f);
+    test_swoosh_activation<data_types::f16, ov::float16>(constants::swoosh_r_offset, constants::swoosh_r_bias, 4e-2f);
+}
+
 TEST(activation_f32_fw_gpu, softsign_basic_yxfb) {
     //  Input:
     //  1 0 -3  4  5
@@ -918,7 +994,7 @@ TEST(activation_bf16_fw_gpu, pow_basic_yxfb) {
     }
 }
 
-TEST(activation_f16_fw_gpu, softplus_do_not_fuse_for_f16_prevent_overflow) {
+TEST(activation_f16_fw_gpu, softplus_f16_fusion_test) {
     auto& engine = get_test_engine();
 
     tensor input_shape{2, 4, 2, 3};
@@ -1053,7 +1129,10 @@ TEST(activation_f16_fw_gpu, gws_b_fs_yx_fsv16_small_feature_batch) {
     cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(out_ref, get_test_stream());
     ASSERT_EQ(ref_ptr.size(), out_ptr.size());
     for (size_t i = 0; i < ref_ptr.size(); ++i) {
-        ASSERT_EQ(ref_ptr[i], out_ptr[i]) << "at i=" << i;
+        // CPU (fp32) vs GPU (fp16) softplus: mathematically identical but the
+        // fp16 rounding can differ by a ULP from the fp32 reference, so compare
+        // with a tolerance rather than bit-exactly (as the F16 fusion tests do).
+        ASSERT_NEAR(static_cast<float>(ref_ptr[i]), static_cast<float>(out_ptr[i]), 1e-2f) << "at i=" << i;
     }
 }
 
@@ -2184,6 +2263,144 @@ TEST(activation_i32_fw_gpu, basic_yxfb_i32_funcs) {
     }
 }
 
+namespace {
+
+static void set_prelu_values(const memory::ptr& mem, data_types precision, const std::vector<float>& values) {
+    if (precision == data_types::f16) {
+        std::vector<ov::float16> converted;
+        converted.reserve(values.size());
+        for (const auto value : values) {
+            converted.emplace_back(value);
+        }
+        set_values(mem, converted);
+    } else {
+        set_values(mem, values);
+    }
+}
+
+static std::vector<float> run_prelu_broadcast(const std::vector<float>& input_values,
+                                              const std::vector<float>& slope_values,
+                                              data_types precision,
+                                              bool runtime_slope) {
+    auto& engine = get_test_engine();
+    const layout data_layout{{1, 16, 2, 2}, precision, format::bfyx};
+    const layout params_layout{{1, 1, 2, 2}, precision, format::bfyx};
+    auto input = engine.allocate_memory(data_layout);
+    auto slope = engine.allocate_memory(params_layout);
+    set_prelu_values(input, precision, input_values);
+    set_prelu_values(slope, precision, slope_values);
+
+    topology topology;
+    topology.add(input_layout("input", data_layout));
+    if (runtime_slope) {
+        topology.add(input_layout("slope", params_layout));
+    } else {
+        topology.add(data("slope", slope));
+    }
+    topology.add(activation("prelu", input_info("input"), "slope", activation_func::relu_negative_slope));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input);
+    if (runtime_slope) {
+        network.set_input_data("slope", slope);
+    }
+
+    const auto output = network.execute().at("prelu").get_memory();
+    std::vector<float> result(output->count());
+    if (precision == data_types::f16) {
+        mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = static_cast<float>(output_ptr[i]);
+        }
+    } else {
+        mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = output_ptr[i];
+        }
+    }
+    return result;
+}
+
+static void verify_prelu_broadcast_and_special_values(data_types precision) {
+    constexpr size_t element_count = 1 * 16 * 2 * 2;
+    const std::vector<float> spatial_slope = {1.f / 16.f, 2.f / 16.f, 3.f / 16.f, 4.f / 16.f};
+
+    for (const auto runtime_slope : {false, true}) {
+        SCOPED_TRACE(runtime_slope ? "runtime slope" : "constant slope");
+        const std::vector<float> negative_input(element_count, -1.f);
+        const auto finite_result = run_prelu_broadcast(negative_input, spatial_slope, precision, runtime_slope);
+        ASSERT_EQ(finite_result.size(), element_count);
+        for (size_t i = 0; i < finite_result.size(); ++i) {
+            ASSERT_FLOAT_EQ(finite_result[i], -spatial_slope[i % spatial_slope.size()]) << "at index " << i;
+        }
+
+        const std::vector<float> special_input_pattern = {std::numeric_limits<float>::quiet_NaN(), -1.f, 1.f, -1.f};
+        const std::vector<float> special_slope = {
+            0.5f,
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+        };
+        std::vector<float> special_input;
+        std::vector<float> expected;
+        special_input.reserve(element_count);
+        expected.reserve(element_count);
+        for (size_t i = 0; i < element_count; ++i) {
+            const auto spatial_index = i % special_input_pattern.size();
+            special_input.push_back(special_input_pattern[spatial_index]);
+            switch (spatial_index) {
+            case 0:
+            case 2:
+                expected.push_back(special_input_pattern[spatial_index]);
+                break;
+            case 1:
+                expected.push_back(std::numeric_limits<float>::infinity());
+                break;
+            default:
+                expected.push_back(-std::numeric_limits<float>::infinity());
+                break;
+            }
+        }
+
+        const auto special_result = run_prelu_broadcast(special_input, special_slope, precision, runtime_slope);
+        ASSERT_EQ(special_result.size(), expected.size());
+        for (size_t i = 0; i < special_result.size(); ++i) {
+            if (std::isnan(expected[i])) {
+                ASSERT_TRUE(std::isnan(special_result[i])) << "at index " << i;
+            } else if (std::isinf(expected[i])) {
+                ASSERT_TRUE(std::isinf(special_result[i])) << "at index " << i;
+                ASSERT_EQ(std::signbit(special_result[i]), std::signbit(expected[i])) << "at index " << i;
+            } else {
+                ASSERT_FLOAT_EQ(special_result[i], expected[i]) << "at index " << i;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(activation_f32_fw_gpu, prelu_broadcast_and_special_values) {
+    verify_prelu_broadcast_and_special_values(data_types::f32);
+}
+
+TEST(activation_f16_fw_gpu, prelu_broadcast_and_special_values) {
+    verify_prelu_broadcast_and_special_values(data_types::f16);
+}
+
+TEST(activation_f32_fw_gpu, linear_rejects_broadcast_params) {
+    // linear needs two values per feature, so 16 values for 16 features must not pass as a broadcast slope
+    auto& engine = get_test_engine();
+    const layout data_layout{{1, 16, 2, 2}, data_types::f32, format::bfyx};
+    auto params = engine.allocate_memory({{1, 16, 1, 1}, data_types::f32, format::bfyx});
+
+    topology topology;
+    topology.add(input_layout("input", data_layout));
+    topology.add(data("params", params));
+    topology.add(activation("linear", input_info("input"), "params", activation_func::linear));
+
+    OV_EXPECT_THROW(network net(engine, topology, get_test_default_config(engine)), ov::Exception, ::testing::HasSubstr("Invalid slope size"));
+}
+
 TEST(activation_f32_fw_gpu, b_fs_yx_fsv16_prelu) {
     constexpr int b = 1;
     constexpr int f = 17;
@@ -2745,5 +2962,43 @@ TEST(activation_gpu, has_proper_synchronization) {
 
     for (size_t i = 0; i < res_ref->get_layout().get_linear_size(); ++i) {
         ASSERT_EQ(test_mem[i], ref_mem[i]);
+    }
+}
+
+// F16 Softplus enablement: the vectorised activation_opt
+// kernel (half4) must evaluate Softplus without overflowing float16.
+// exp(15) is already past the f16 max (~65504), so the naive log(exp(x) + 1)
+// in half precision returns +INF; the fp32 evaluation must yield a finite
+// value ~= x for large x.
+TEST(activation_f16_fw_gpu, softplus_fsv16_opt_large_input_finite) {
+    auto& engine = get_test_engine();
+
+    const size_t b = 2, f = 16, y = 8, x = 8;
+    auto in_layout = cldnn::layout(ov::PartialShape{b, f, y, x}, cldnn::data_types::f16, cldnn::format::bfyx);
+    auto in_mem = engine.allocate_memory(in_layout);
+    set_values<ov::float16>(in_mem, std::vector<ov::float16>(in_layout.get_linear_size(), ov::float16(15.0f)));
+
+    auto topology = cldnn::topology(
+        cldnn::input_layout("input", in_layout),
+        cldnn::reorder("to_fsv16", input_info("input"), cldnn::format::b_fs_yx_fsv16, cldnn::data_types::f16),
+        cldnn::activation("softplus", input_info("to_fsv16"), cldnn::activation_func::softplus));
+
+    auto config = get_test_default_config(engine);
+    auto impl_desc = ov::intel_gpu::ImplementationDesc{cldnn::format::b_fs_yx_fsv16, "activation_opt", cldnn::impl_types::ocl};
+    ov::intel_gpu::ImplForcingMap forcing_map{{"softplus", impl_desc}};
+    config.set_property(ov::intel_gpu::force_implementations(forcing_map));
+
+    cldnn::network net(engine, topology, config);
+    net.set_input_data("input", in_mem);
+    auto out_mem = net.execute().at("softplus").get_memory();
+
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_ptr.size(), in_layout.get_linear_size());
+    for (size_t i = 0; i < out_ptr.size(); ++i) {
+        float v = static_cast<float>(out_ptr[i]);
+        ASSERT_FALSE(std::isinf(v)) << "at i=" << i;
+        ASSERT_FALSE(std::isnan(v)) << "at i=" << i;
+        // softplus(15) ~= 15.0
+        ASSERT_NEAR(v, 15.0f, 0.02f) << "at i=" << i;
     }
 }

@@ -99,8 +99,9 @@ public:
         auto input_layout = instance.dependencies()[0].first->get_impl_params()->get_output_layout(instance.dependencies()[0].second);
         auto input_shape = input_layout.get_shape();
         size_t token_num = input_shape[0];
-        if (input_shape.size() >= 3)
+        if (input_shape.size() >= 3) {
             token_num = input_shape[0] * input_shape[1];
+        }
         size_t lws_size = config.num_expert;
 
         // Select routing stage and build inputs
@@ -122,6 +123,11 @@ public:
         // Build kernel arguments manually (same as execute_stage in moe_3gemm)
         cldnn::kernel_arguments_data args;
         cldnn::kernel_arguments_desc kargs_desc;
+
+        if (is_dynamic()) {
+            kargs_desc.arguments.push_back({ArgumentDescriptor::Types::SHAPE_INFO, 0});
+            args.shape_info = instance.shape_info_memory_ptr();
+        }
 
         for (uint32_t i = 0; i < inputs.size(); i++) {
             kargs_desc.arguments.push_back({ArgumentDescriptor::Types::INPUT, i});

@@ -15,18 +15,36 @@ concurrency:
   group: gh-aw-${{ github.workflow }}
 
 # Only allow a select few users to invoke /ci-doctor
-if: ${{ contains(fromJSON('["akashchi","mryzhov","akladiev","ababushk","dorloff","as-suvorov"]'), github.actor) }}
+if: ${{ contains(fromJSON('["akashchi","mryzhov","akladiev","ababushk","dorloff","as-suvorov","v-Golubev","yury-intel"]'), github.actor) }}
 
 permissions: read-all
 
-model: claude-sonnet-4.6
 engine:
   id: copilot
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
 network: defaults
 
 imports:
-  - shared/agentic-workflows/download-failure-logs.md
-  - shared/agentic-workflows/collect-pr-info.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ github.repository }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
+      run_attempt: ${{ github.event.workflow_run.run_attempt || github.event.inputs.run_attempt }}
+  - uses: shared/agentic-workflows/collect-pr-info.md
+    with:
+      repository: ${{ github.repository }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
 
 safe-outputs:
   add-comment:
@@ -173,9 +191,11 @@ Produce **one** consolidated comment summarizing every failed pipeline and post 
 
 **Report Formatting**: Use `###`/`####` headers. Prefer tilde fences (`~~~`) for log excerpts to avoid collisions with stray backticks in log output.
 
+Keep the title, analyzed-pipeline count, and overview table visible. Put each numbered per-pipeline section inside its own GitHub `<details>` block, collapsed by default (no `open` attribute). Use a short, plain-text `<summary>` containing the pipeline number and workflow name; HTML-escape dynamic summary text (`&`, `<`, `>`). Leave a blank line after `</summary>` and before `</details>` so GitHub renders the enclosed Markdown, including lists and log fences.
+
 Use this structure:
 
-~~~markdown
+~~~~markdown
 ## CI Doctor — Failure Summary for this PR
 
 Analyzed **<N>** failed pipeline(s) on commit `<short-sha>`.
@@ -187,6 +207,9 @@ Analyzed **<N>** failed pipeline(s) on commit `<short-sha>`.
 | [<workflow name>](<run_url>) | <category> | <High/Medium/Low> | <"known (seen N×)" or "new"> |
 
 ---
+
+<details>
+<summary>1. &lt;workflow name&gt;</summary>
 
 ### 1. <workflow name>
 
@@ -202,14 +225,16 @@ Analyzed **<N>** failed pipeline(s) on commit `<short-sha>`.
 
 **Key errors**
 
-```text
+~~~text
 <trimmed raw log excerpt, ≤ 30 lines, with file paths/line numbers verbatim>
-```
-
-**Root cause**: <2–6 sentences explaining why the failure occurred, referencing PR-changed files when relevant>
 ~~~
 
-Repeat the numbered per-pipeline section for every failed pipeline. Keep excerpts short and use separate fenced blocks for distinct errors. If a failure cannot be localized within the inspection limits, mark it **needs human triage** and include the log evidence collected so far.
+**Root cause**: <2–6 sentences explaining why the failure occurred, referencing PR-changed files when relevant>
+
+</details>
+~~~~
+
+Repeat the entire `<details>` block for every failed pipeline; do not put all pipelines in one collapsible block. Keep excerpts short and use separate fenced blocks for distinct errors. If a failure cannot be localized within the inspection limits, mark it **needs human triage** and include the log evidence collected so far inside that pipeline's block.
 
 ## Important Guidelines
 
