@@ -139,7 +139,7 @@ protected:
 
         // Exact comparison catches rounding errors in integer operations and at Convert boundaries.
         abs_threshold = rel_threshold = 0;
-        // Use the default CPU settings for the reported Convert followed by Floor case.
+        // Use the default CPU settings when Floor follows a Convert from i32 to i8 or u8.
         if (ops != floorOp || !is_byte(conversion)) {
             configuration.insert(ov::intel_cpu::snippets_mode(snippets ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
                                                                        : ov::intel_cpu::SnippetsMode::DISABLE));
