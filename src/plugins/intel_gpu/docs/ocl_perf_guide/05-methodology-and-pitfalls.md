@@ -38,7 +38,7 @@ from the embedded text down to the ISA, before any GPU run. The levels below nee
 | **L0** embedded text | Embedded text of the kernel source (comments and indentation stripped) | The bytes that go into the `.inc` / `.so` are identical | Only comment and indentation changes are L0. Line breaks inside code or whitespace around `* / ( ) ? :` are L1 |
 | **L1** preprocessed tokens | `clang -E` **token list** of each dumped config | Tokens identical after preprocessing (whitespace-insensitive) | clang runs without the OpenCL default headers, so driver-defined macros are not expanded. Not an oracle for what IGC sees |
 | **L1'** front-end IR | IGC front-end `.ll` | FE IR identical (added parentheses, etc.) | If the tool reuses compiles for token-identical text, L1' of such text is a copy of the base (tautology). The verdict comes from L1/L2 |
-| **L2** ISA | ISA metrics of the `ocloc -device bmg` output (`instCount`, `numGRF`, opcode histogram, zeinfo, call/ret) | **ISA grade A = identical** | B = heavy ops identical + no scratch increase + inst ±0.5% (needs a performance measurement), C = everything else |
+| **L2** ISA metrics | ISA metrics of the `ocloc -device bmg` output (`instCount`, `numGRF`, opcode histogram, zeinfo, call/ret) | **ISA grade A = matching ISA metrics, not identical ISA**: operands, immediates, predicates, addresses and instruction order are not compared | B = heavy ops identical + no scratch increase + inst ±0.5% (needs a performance measurement), C = everything else. "Identical ISA" needs an exact comparison of the disassembly, operands and control flow included |
 | Cross-dump ISA | ISA of two source dumps (e.g. before and after a host jit cleanup), compared after removing the retired jit names | Same kernel even after the host jit cleanup | The list of retired names must be extended at each step |
 | Jit set | **Multiset** of the host jit `(name, value)` pairs of two source dumps | A host-only change does not alter the jit set | Reordering is allowed (the prelude is only `#define`s; 0 duplicates is re-checked every time) |
 | Built binary | Is the base text present in the built `.inc` (raw-string chunks joined), the linked plugin `.so` and `ov_gpu_unit_tests` | The verified kernel went into the **actual binary** | False negative if run during linking |
@@ -65,6 +65,7 @@ ocloc compile time per config: 0.2-2 s.
 - **Store the base as a SHA**. A reference recorded as `HEAD` silently changes after the next commit (committing moves HEAD), so the reference is always an explicit SHA.
 - **dump == embed(base) minus the `#include batch_headers` line, byte-identical**: so the index proves which build a dump came from.
 - **L1 is a token list, not a string**: a whitespace-stripped comparison judged `const int` == `constint` and `a - -b` == `a--b` to be equal. The tool's self-test must contain a case that produces an L1 DIFF.
+- **Matching L2 metrics are not identical ISA**: changing only a load offset or an immediate keeps every L2 metric. Only an exact disassembly comparison may give an identity verdict; the tool's self-test needs a negative control that changes only an operand or an immediate and must not receive one.
 - **Token-key cache**: text with identical tokens reuses the compile, so a new snapshot compiles only the configs whose tokens changed (in one case 1462 of 8448).
 - **Skipping the work-side compile when L1 is identical** is valid because ocloc is deterministic in its input tokens, but wrong for an edit that adds an `#if` on a macro that only the driver predefines.
 - **`grep spill` is meaningless**: every .asm has `-abortOnSpill` in `//.full_options`. The real signals are zeinfo's `*scratch*/*spill*/*private*` and `numGRF`.
@@ -86,7 +87,7 @@ SLM/GRF/spill come from the `*.zeinfo` of `IGC_ShaderDumpEnable=1 IGC_DumpToCust
 
 | Change | Proof |
 |---|---|
-| Behaviour-preserving refactor of kernel `.cl` | L0 / L1 / L2 over all dumped configs; helper extraction requires `always_inline` (5.6 #17) |
+| Behaviour-preserving refactor of kernel `.cl` | L0 / L1 / L2 over all dumped configs; where L1 / L1' differ, grade A alone is no proof: add an exact ISA comparison or a bitwise output comparison; helper extraction requires `always_inline` (5.6 #17) |
 | Kernel bug fix | At L1 / L2, **only the target configs** may leave A. All others stay A |
 | Host-only change | New source dump -> jit-set comparison (+ L1) against the reference dump + a gtest result-set diff; only the intended state transitions are allowed (in one case: one jit flag 1->0 in exactly 105 configs) |
 | Adding a test | First check on the code **before** the fix that the negative control FAILs as predicted (in one case: of 8, f16 4 PASS / bf16 4 FAIL) |

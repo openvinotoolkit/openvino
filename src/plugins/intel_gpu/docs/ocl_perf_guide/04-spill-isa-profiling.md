@@ -238,7 +238,7 @@ An offline A/B harness (build your own; it is not part of the repository) compar
 | L0 | source text to be embedded (`embed()`: reproduces `kernels_db_gen.py`, §4.7) | comment/indentation changes are L0-identical (comments never reach the runtime) |
 | L1 | `clang -E` token list | same tokens apart from whitespace rearrangement. Compare token lists so that `const int` vs `constint` are distinguished |
 | L1' | IGC front-end IR (`*_beforeUnification.ll`) | adding parentheses is L1'-identical/L1-different |
-| L2 | ocloc ISA metrics: `//.instCount`, `numGRF`, opcode histogram (predicates stripped), `.zeinfo` execution_env (`slm_size`, `grf_count`, `barrier_count`, `eu_thread_count`, scratch/spill/private) | grade A=identical, B=heavy ops identical + no scratch increase + inst +-0.5% (needs measurement), C=everything else |
+| L2 | ocloc ISA metrics: `//.instCount`, `numGRF`, opcode histogram (predicates stripped), `.zeinfo` execution_env (`slm_size`, `grf_count`, `barrier_count`, `eu_thread_count`, scratch/spill/private) | grade A=matching metrics, not identical ISA (operands, immediates and instruction order are not compared; identity needs an exact disassembly comparison), B=heavy ops identical + no scratch increase + inst +-0.5% (needs measurement), C=everything else |
 | `pset` | host-only change: jit (name,value) multiset equality | proof that the kernel is unchanged |
 | `built` | after the build, whether the text is in the `.inc` (chunks joined), the linked `.so`, and `ov_gpu_unit_tests` | §4.7 |
 | other device | ocloc compile TSV for another device such as DG2 (`rc, sg, dpas, dpas_forms, simd, numGRF, spill, slm, inst`) | spill is **the ocloc compiler's reported value, not the device's runtime value** |
