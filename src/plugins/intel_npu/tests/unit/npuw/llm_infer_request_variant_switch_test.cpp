@@ -459,20 +459,28 @@ TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvSwitchMigratesQuantizedAuxT
 // i8 scale/zero-point inputs: the CPU zero-fill on request creation clears only the largest.
 TEST_F(LLMInferRequestVariantSwitchTest, ContinuousKvVariantsShareQuantizedAuxPastTensors) {
     VariantSwitchFactory factory;
-    auto compiled = create_compiled_model({{ov::hint::kv_cache_precision.name(), ov::element::i8}}, factory);
+    // Asymmetric K/V so both scale and zero-point past inputs exist.
+    auto compiled = create_compiled_model({{ov::hint::kv_cache_precision.name(), ov::element::i8},
+                                           {"NPUW_LLM_KV_CACHE_COMPRESSION", "KEY:ASYM:BY_TOKEN,VALUE:ASYM:BY_TOKEN"}},
+                                          factory);
     ASSERT_EQ(LLMVariantSwitchTestAccess::generate_variant_count(compiled), 2u);
 
     ov::npuw::LLMInferRequest req(compiled);
     LLMVariantSwitchTestAccess::select_smallest_generate_variant(req);
 
-    bool saw_aux = false;
+    bool saw_scale = false, saw_key_zp = false, saw_value_zp = false;
     for (const auto& name : LLMVariantSwitchTestAccess::kvcache_past_names(req)) {
-        saw_aux = saw_aux || name.find("scale") != std::string::npos || name.find("zp") != std::string::npos;
+        const bool is_zp = name.find("zp") != std::string::npos;
+        saw_scale = saw_scale || name.find("scale") != std::string::npos;
+        saw_key_zp = saw_key_zp || (is_zp && ov::npuw::util::isDQScaleOrZPKey(name));
+        saw_value_zp = saw_value_zp || (is_zp && ov::npuw::util::isDQScaleOrZPValue(name));
         auto small = LLMVariantSwitchTestAccess::kvcache_request(req)->get_tensor(
             LLMVariantSwitchTestAccess::kvcache_in_ports(req).at(name));
         EXPECT_EQ(small->data(), LLMVariantSwitchTestAccess::largest_variant_tensor(req, name)->data()) << name;
     }
-    ASSERT_TRUE(saw_aux) << "Quantized model must expose scale/zero-point past inputs";
+    ASSERT_TRUE(saw_scale) << "Quantized model must expose scale past inputs";
+    ASSERT_TRUE(saw_key_zp) << "Asymmetric key compression must expose a zero-point past input";
+    ASSERT_TRUE(saw_value_zp) << "Asymmetric value compression must expose a zero-point past input";
 }
 
 TEST_F(LLMInferRequestVariantSwitchTest, BlockKvVariantsExposeCompatibleBindingsAcrossSwitchBoundary) {
