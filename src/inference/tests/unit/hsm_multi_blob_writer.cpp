@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -72,6 +73,27 @@ MultiBlobWriter open_writer(std::span<std::byte> dst) {
     auto writer = MultiBlobWriter::open(dst);
     EXPECT_TRUE(writer.has_value());
     return std::move(writer).value();
+}
+
+// Writes part of its section, then throws.
+class ThrowingEncoder final : public hsm::ISectionEncoder {
+public:
+    void encode(const hsm::SectionSink& sink) const override {
+        sink(view_of("partial"));
+        OPENVINO_THROW("encoder blew up");
+    }
+};
+
+bool all_zero(const std::string& bytes) {
+    return std::ranges::all_of(bytes, [](char c) {
+        return c == '\0';
+    });
+}
+
+bool all_zero(std::span<const std::byte> bytes) {
+    return std::ranges::all_of(bytes, [](std::byte b) {
+        return b == std::byte{0};
+    });
 }
 
 }  // namespace
@@ -230,6 +252,93 @@ TEST(HsmMultiBlobWriterTest, shared_context_blob_in_a_buffer_is_followed_by_an_a
     EXPECT_EQ(context.header().magic, hsm::BlobMagic::multi);
     EXPECT_EQ(payload_of(context), payload);
     EXPECT_EQ(model.data(), buffer.data() + alignment);
+}
+
+// --- a failed or discarded blob is replaced by the next one ---
+
+TEST(HsmMultiBlobWriterTest, shared_context_blob_failing_with_an_exception_is_rolled_back) {
+    std::stringstream stream;
+    write(stream, "PREFIX");
+    auto writer = open_writer(stream);
+    ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, 100, std::make_shared<ThrowingEncoder>()));
+    EXPECT_THROW(writer.finalize(), ov::Exception);
+    EXPECT_TRUE(all_zero(stream.str().substr(alignment)));
+
+    write_model(writer.next_stream(), "model");
+    const auto bytes = stream.str();
+    EXPECT_EQ(bytes.substr(0, 6), "PREFIX");
+    const auto model = container_at(bytes, alignment);
+    ASSERT_TRUE(model.validate());
+    EXPECT_EQ(payload_of(model), "model");
+    EXPECT_TRUE(all_zero(bytes.substr(alignment + model.header().container_size)));
+}
+
+TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_stream_is_replaced_by_the_next_one) {
+    std::stringstream stream;
+    write(stream, "PREFIX");
+    auto writer = open_writer(stream);
+    write(writer.next_stream(), std::string(100, 'x'));  // a blob whose writer gave up halfway
+    writer.discard();
+    EXPECT_TRUE(all_zero(stream.str().substr(alignment)));
+
+    write_model(writer.next_stream(), "model");
+    const auto bytes = stream.str();
+    EXPECT_EQ(bytes.substr(0, 6), "PREFIX");
+    const auto model = container_at(bytes, alignment);
+    ASSERT_TRUE(model.validate());
+    EXPECT_EQ(payload_of(model), "model");
+    EXPECT_TRUE(all_zero(bytes.substr(alignment + model.header().container_size)));
+}
+
+TEST(HsmMultiBlobWriterTest, discard_recovers_a_failed_stream) {
+    std::stringstream stream;
+    auto writer = open_writer(stream);
+    write(writer.next_stream(), std::string(100, 'x'));
+    stream.setstate(std::ios::failbit);  // the blob's writer failed the stream halfway
+    writer.discard();
+    EXPECT_TRUE(stream.good());
+    EXPECT_TRUE(all_zero(stream.str()));
+
+    write_model(writer.next_stream(), "model");
+    const auto bytes = stream.str();
+    const auto model = container_at(bytes, 0);
+    ASSERT_TRUE(model.validate());
+    EXPECT_EQ(payload_of(model), "model");
+}
+
+TEST(HsmMultiBlobWriterTest, shared_context_blob_that_does_not_fit_the_buffer_is_rolled_back) {
+    std::vector<std::byte> buffer(alignment + 64, std::byte{0xAB});
+    auto writer = open_writer(buffer);
+    const std::string payload(buffer.size(), 'c');
+    ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
+    EXPECT_EQ(writer.finalize(), hsm::WriteErrc::write_failed);
+    EXPECT_TRUE(all_zero(buffer));
+
+    EXPECT_EQ(writer.next_buffer(4).data(), buffer.data());
+}
+
+TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_buffer_is_replaced_by_the_next_one) {
+    std::vector<std::byte> buffer(alignment, std::byte{0xAB});
+    auto writer = open_writer(buffer);
+    std::ranges::fill(writer.next_buffer(5), std::byte{'x'});
+    writer.discard();
+    EXPECT_TRUE(all_zero(buffer));
+
+    EXPECT_EQ(writer.next_buffer(6).data(), buffer.data());
+}
+
+TEST(HsmMultiBlobWriterTest, discard_does_not_touch_a_finished_shared_context_blob) {
+    std::stringstream stream;
+    auto writer = open_writer(stream);
+    const std::string payload = "context";
+    ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
+    ASSERT_EQ(writer.finalize(), std::error_code{});
+    writer.discard();
+
+    const auto bytes = stream.str();
+    const auto context = container_at(bytes, 0);
+    ASSERT_TRUE(context.validate());
+    EXPECT_EQ(payload_of(context), payload);
 }
 
 }  // namespace ov::test

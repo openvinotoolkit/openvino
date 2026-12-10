@@ -67,6 +67,9 @@ public:
 
     /**
      * @brief Writes and closes the open shared-context blob; does nothing if none is open.
+     * If writing fails (an error or an exception), the blob is rolled back: its bytes are zero-filled and the write
+     * position moves back to its start, so the next blob takes its place. A stream's error state is cleared first;
+     * if zero-filling fails too, the stream is left failed.
      * @return See DeferredWriter::finalize().
      */
     std::error_code finalize() override;
@@ -88,19 +91,29 @@ public:
      */
     std::span<std::byte> next_buffer(size_t size);
 
+    /**
+     * @brief Rolls back the model blob started by the last #next_stream() / #next_buffer() - call it when writing
+     * that blob failed. Its bytes are zero-filled and the next blob starts in its place. Does nothing if no such blob
+     * is pending (nothing handed out yet, already discarded, or a shared-context blob started since).
+     * @note A stream's error state is cleared first; if zero-filling fails too, the stream is left failed.
+     */
+    void discard();
+
 private:
     using Destination = std::variant<std::ostream*, std::span<std::byte>>;
 
     explicit MultiBlobWriter(Destination destination) noexcept;
 
     static bool is_shared_context_section(DeviceId device, SectionTagReserved tag) noexcept;
-    size_t start_blob();
+    std::optional<size_t> start_blob();
+    void rollback(size_t start) noexcept;
     DeferredWriter& writer();
 
     Destination m_destination;               // borrowed
     size_t m_buffer_used;                    // bytes of the buffer used so far
     std::optional<DeferredWriter> m_writer;  // writes the open shared-context blob; one per blob
     size_t m_writer_start;                   // where that blob starts: stream position or buffer offset
+    std::optional<size_t> m_blob_start;      // start of the last handed-out model blob, for discard()
 };
 
 }  // namespace v1
