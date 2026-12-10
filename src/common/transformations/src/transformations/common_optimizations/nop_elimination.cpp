@@ -1158,7 +1158,37 @@ EliminateSliceBeforeGatherElements::EliminateSliceBeforeGatherElements() {
         bool step_is_one = op_util::is_constant_and_all_values_equal_int(slice_node->input_value(3), 1);
         if (!start_from_zero || !step_is_one)
             return false;
-        const auto& gather_node = pattern_to_node.at(gather);
+        const auto gather_node = ov::as_type_ptr<ov::op::v6::GatherElements>(pattern_to_node.at(gather));
+        const auto& input_shape = slice_node->get_input_partial_shape(0);
+        const auto& sliced_shape = slice_node->get_output_partial_shape(0);
+        bool gather_axis_unchanged = false;
+        if (input_shape.rank().is_static()) {
+            const auto rank = input_shape.rank().get_length();
+            const auto gather_axis = ov::util::normalize_axis(gather_node->get_axis(), rank);
+            gather_axis_unchanged = input_shape[gather_axis].is_static() &&
+                                    input_shape[gather_axis] == sliced_shape[gather_axis];
+            if (!gather_axis_unchanged && slice_node->get_input_size() == 5) {
+                if (auto axes = ov::util::get_constant_from_source(slice_node->input_value(4))) {
+                    const auto values = axes->cast_vector<int64_t>();
+                    gather_axis_unchanged = std::none_of(values.begin(), values.end(), [&](int64_t axis) {
+                        return ov::util::normalize_axis(axis, rank) == gather_axis;
+                    });
+                }
+            }
+        }
+
+        // Negative indices are relative to the end of the sliced gather axis.
+        if (!gather_axis_unchanged) {
+            const auto indices = ov::util::get_constant_from_source(gather_node->input_value(1));
+            if (!indices)
+                return false;
+            const auto values = indices->cast_vector<int64_t>();
+            if (std::any_of(values.begin(), values.end(), [](int64_t index) {
+                    return index < 0;
+                }))
+                return false;
+        }
+
         gather_node->input(0).replace_source_output(slice_node->input_value(0));
         return true;
     };
