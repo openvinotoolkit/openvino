@@ -73,6 +73,12 @@ and exported XML/BIN files are unchanged.
 Q/K/V projections, short convolutions, output normalization and gating remain
 outside the fused recurrence.
 
+This GPU-local pass handles the single-output `ScatterNDUpdate` form in
+`[B,T,H,D]` layout. The common `FuseGDNLoop` handles a two-output
+`ScatterUpdate` form in `[B,H,T,D]` layout. Keeping this narrow stateless
+fast path separate reuses the optimized paged kernel without changing the
+common operator's state/output contract.
+
 The recurrent matcher accepts batch-one FP16/FP32 loops over the
 complete, positive static token count, with key/value head widths divisible
 by 16. It verifies the trip count, constant true entry/body conditions, exact
@@ -127,7 +133,9 @@ the complete action pipeline before deployment. Standalone kernel timing is
 not a full-model speedup guarantee. Focused tests are selected with
 `--gtest_filter=RecurrentGatedDeltaNetGPU.*`. Set `KAIROS_PREFILL_IR` to the
 prefill XML path to enable the optional real-model matcher test; synthetic
-tests do not require model checkpoints.
+tests do not require model checkpoints. Runtime tests remain in the functional
+suite; direct pattern/reference-model checks are in the GPU transformation unit
+suite (`--gtest_filter=*RecurrentGDNTransformationTest*:*RecurrentGatedDeltaNetTransformation*`).
 
 ## Troubleshooting / Debugging
 * [Debug utils](./docs/gpu_debug_utils.md)

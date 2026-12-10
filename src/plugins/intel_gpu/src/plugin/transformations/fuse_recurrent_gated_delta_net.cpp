@@ -42,6 +42,7 @@ namespace ov::intel_gpu {
 namespace {
 
 using Value = ov::Output<ov::Node>;
+namespace pattern = ov::pass::pattern;
 
 template <class T>
 std::shared_ptr<T> as(const Value& value) {
@@ -90,76 +91,34 @@ bool positive_scalar(const Value& value, float& result) {
     return std::isfinite(result) && result > 0;
 }
 
-bool nonpositive_gate(const Value& gate) {
-    auto product = as<ov::op::v1::Multiply>(gate);
-    if (!product || product->get_autob() != ov::op::AutoBroadcastType::NUMPY)
-        return false;
-    for (size_t i = 0; i < 2; ++i) {
-        if (!as<ov::op::v4::SoftPlus>(product->input_value(i)))
-            continue;
-        auto factor = constant(product->input_value(1 - i));
-        if (!factor)
-            continue;
-        const auto values = factor->cast_vector<float>();
-        return std::all_of(values.begin(), values.end(), [](float value) {
-            return std::isfinite(value) && value <= 0;
-        });
-    }
-    return false;
+std::shared_ptr<ov::Node> integer_pattern(const std::vector<int64_t>& expected) {
+    return pattern::any_input([expected](const Value& value) { return integers(value, expected); });
 }
 
 template <class T>
-bool binary(const Value& value, Value& left, Value& right) {
-    auto node = as<T>(value);
-    if (!node || node->get_autob() != ov::op::AutoBroadcastType::NUMPY)
-        return false;
-    left = node->input_value(0);
-    right = node->input_value(1);
-    return true;
+std::shared_ptr<ov::Node> binary_pattern(const Value& left, const Value& right) {
+    return pattern::wrap_type_strict_index<T>({left, right}, [](const Value& value) {
+        return as<T>(value)->get_autob() == ov::op::AutoBroadcastType::NUMPY;
+    });
 }
 
-bool unsqueeze(const Value& value, int64_t axis, Value& input) {
-    auto node = as<ov::op::v0::Unsqueeze>(value);
-    if (!node || value.get_partial_shape().rank().is_dynamic())
-        return false;
-    const auto rank = value.get_partial_shape().rank().get_length();
-    if (!integers(node->input_value(1), {axis}) && !integers(node->input_value(1), {axis - rank}))
-        return false;
-    input = node->input_value(0);
-    return true;
-}
-
-bool normalized(const Value& value, bool query, int64_t width, Value& raw, float& epsilon) {
-    Value input = value;
-    if (query) {
-        Value scale;
-        if (!binary<ov::op::v1::Multiply>(value, input, scale))
-            return false;
-        float expected = 1.f / std::sqrt(static_cast<float>(width));
-        if (scale.get_element_type() == ov::element::f16)
-            expected = static_cast<float>(ov::float16(expected));
-        if (!scalar(scale, expected))
-            return false;
-    }
-    Value inverse_norm;
-    if (!binary<ov::op::v1::Multiply>(input, raw, inverse_norm))
-        return false;
-    auto divide = as<ov::op::v1::Divide>(inverse_norm);
-    auto sqrt = divide ? as<ov::op::v0::Sqrt>(divide->input_value(1)) : nullptr;
-    if (!divide || !scalar(divide->input_value(0), 1) || !sqrt)
-        return false;
-    Value reduction, eps;
-    if (!binary<ov::op::v1::Add>(sqrt->input_value(0), reduction, eps) || !positive_scalar(eps, epsilon))
-        return false;
-    auto sum = as<ov::op::v1::ReduceSum>(reduction);
-    auto power = sum ? as<ov::op::v1::Power>(sum->input_value(0)) : nullptr;
-    return sum && sum->get_keep_dims() && integers(sum->input_value(1), {-1}) && power &&
-           power->input_value(0) == raw && scalar(power->input_value(1), 2);
+std::shared_ptr<ov::Node> normalized_pattern() {
+    auto raw = pattern::any_input();
+    auto exponent = pattern::any_input([](const Value& value) { return scalar(value, 2); });
+    auto power = binary_pattern<ov::op::v1::Power>(raw, exponent);
+    auto sum = pattern::wrap_type<ov::op::v1::ReduceSum>(
+        {power, integer_pattern({-1})}, {{"keep_dims", true}});
+    auto epsilon = pattern::any_input([](const Value& value) {
+        float result;
+        return positive_scalar(value, result);
+    });
+    auto sqrt = pattern::wrap_type<ov::op::v0::Sqrt>({binary_pattern<ov::op::v1::Add>(sum, epsilon)});
+    auto one = pattern::any_input([](const Value& value) { return scalar(value, 1); });
+    return binary_pattern<ov::op::v1::Multiply>(raw, binary_pattern<ov::op::v1::Divide>(one, sqrt));
 }
 
 struct RecurrentGDN {
     int64_t tokens = 0, heads = 0, key_width = 0, value_width = 0;
-    Value query, key, value, gate, beta;
 
     static bool zero(const Value& value) {
         if (auto broadcast = as<ov::op::v3::Broadcast>(value))
@@ -169,29 +128,6 @@ struct RecurrentGDN {
             return false;
         const auto values = data->cast_vector<float>();
         return std::all_of(values.begin(), values.end(), [](float v) { return v == 0; });
-    }
-
-    static bool reshaped(const Value& value, const std::vector<int64_t>& shape, Value& input) {
-        auto node = as<ov::op::v1::Reshape>(value);
-        if (!node || !integers(node->input_value(1), shape))
-            return false;
-        input = node->input_value(0);
-        return true;
-    }
-
-    static bool gathered(const Value& value, const Value& data, const Value& iteration) {
-        auto node = as<ov::op::v8::Gather>(value);
-        return node && node->get_batch_dims() == 0 && node->input_value(0) == data &&
-               node->input_value(1) == iteration && integers(node->input_value(2), {1});
-    }
-
-    static bool summed(const Value& value, Value& input) {
-        auto node = as<ov::op::v1::ReduceSum>(value);
-        if (!node || node->get_keep_dims() ||
-            (!integers(node->input_value(1), {-2}) && !integers(node->input_value(1), {2})))
-            return false;
-        input = node->input_value(0);
-        return true;
     }
 
     bool descriptors(const std::shared_ptr<ov::op::v5::Loop>& loop) const {
@@ -223,57 +159,54 @@ struct RecurrentGDN {
 
     bool body(const std::shared_ptr<ov::Model>& model) const {
         const auto& parameters = model->get_parameters();
-        const Value iteration = parameters[0], state = parameters[1], decay = parameters[2], k = parameters[3];
-        const Value v = parameters[4], b = parameters[5], q = parameters[6], buffer = parameters[7];
-        const auto& results = model->get_results();
-        Value scatter_value, buffer_flat, indices, values;
-        if (!reshaped(results[2]->input_value(0), {1, tokens, heads, value_width}, scatter_value))
-            return false;
-        auto scatter = as<ov::op::v3::ScatterNDUpdate>(scatter_value);
-        if (!scatter || !reshaped(scatter->input_value(0), {-1}, buffer_flat) || buffer_flat != buffer ||
-            !reshaped(scatter->input_value(1), {-1, 1}, indices) ||
-            !reshaped(scatter->input_value(2), {-1}, values))
-            return false;
-
-        auto index_gather = as<ov::op::v8::Gather>(indices);
-        Value range_value;
-        if (!index_gather || !gathered(indices, index_gather->input_value(0), iteration) ||
-            !reshaped(index_gather->input_value(0), {1, tokens, heads, value_width}, range_value))
-            return false;
-        auto range = as<ov::op::v4::Range>(range_value);
-        if (!range || range->get_output_type() != ov::element::i64 ||
-            !integers(range->input_value(0), {0}) || !integers(range->input_value(2), {1}))
-            return false;
-        auto product = as<ov::op::v1::ReduceProd>(range->input_value(1));
-        auto shape = product ? as<ov::op::v3::ShapeOf>(product->input_value(0)) : nullptr;
-        if (!product || product->get_keep_dims() || !integers(product->input_value(1), {0}) ||
-            !shape || shape->get_output_type() != ov::element::i64 || shape->input_value(0) != buffer)
-            return false;
-
-        const auto updated = results[1]->input_value(0);
-        Value output_product, output_state, q_column, q_token;
-        if (!summed(values, output_product) ||
-            !binary<ov::op::v1::Multiply>(output_product, output_state, q_column) || output_state != updated ||
-            !unsqueeze(q_column, 3, q_token) || !gathered(q_token, q, iteration))
-            return false;
-        Value decayed, update, carried_state, decay_columns, decay_column, decay_token;
-        if (!binary<ov::op::v1::Add>(updated, decayed, update) ||
-            !binary<ov::op::v1::Multiply>(decayed, carried_state, decay_columns) || carried_state != state ||
-            !unsqueeze(decay_columns, 3, decay_column) || !unsqueeze(decay_column, 2, decay_token) ||
-            !gathered(decay_token, decay, iteration))
-            return false;
-        Value k_column, delta_row, k_token, delta, residual, beta_column, beta_token;
-        if (!binary<ov::op::v1::Multiply>(update, k_column, delta_row) ||
-            !unsqueeze(k_column, 3, k_token) || !gathered(k_token, k, iteration) ||
-            !unsqueeze(delta_row, 2, delta) ||
-            !binary<ov::op::v1::Multiply>(delta, residual, beta_column) ||
-            !unsqueeze(beta_column, 2, beta_token) || !gathered(beta_token, b, iteration))
-            return false;
-        Value v_token, prediction, prediction_product, prediction_state, prediction_key;
-        return binary<ov::op::v1::Subtract>(residual, v_token, prediction) && gathered(v_token, v, iteration) &&
-               summed(prediction, prediction_product) &&
-               binary<ov::op::v1::Multiply>(prediction_product, prediction_state, prediction_key) &&
-               prediction_state == decayed && prediction_key == k_column;
+        auto parameter = [&](size_t index) {
+            return pattern::any_input([expected = parameters[index]->output(0)](const Value& value) {
+                return value == expected;
+            });
+        };
+        auto iteration = parameter(0), state = parameter(1), decay = parameter(2), k = parameter(3);
+        auto v = parameter(4), b = parameter(5), q = parameter(6), buffer = parameter(7);
+        auto at = [&](const Value& data) {
+            return pattern::wrap_type<ov::op::v8::Gather>(
+                {data, iteration, integer_pattern({1})}, {{"batch_dims", 0}});
+        };
+        auto unsqueeze = [](const Value& input, int64_t axis, int64_t rank) {
+            auto axes = pattern::any_input([axis, rank](const Value& value) {
+                return integers(value, {axis}) || integers(value, {axis - rank});
+            });
+            return pattern::wrap_type<ov::op::v0::Unsqueeze>({input, axes});
+        };
+        auto sum = [](const Value& input) {
+            auto axes = pattern::any_input([](const Value& value) {
+                return integers(value, {-2}) || integers(value, {2});
+            });
+            return pattern::wrap_type<ov::op::v1::ReduceSum>({input, axes}, {{"keep_dims", false}});
+        };
+        auto reshape = [](const Value& input, const std::vector<int64_t>& shape) {
+            return pattern::wrap_type<ov::op::v1::Reshape>({input, integer_pattern(shape)});
+        };
+        auto decayed = binary_pattern<ov::op::v1::Multiply>(state, unsqueeze(unsqueeze(at(decay), 2, 3), 3, 4));
+        auto key = unsqueeze(at(k), 3, 4);
+        auto prediction = sum(binary_pattern<ov::op::v1::Multiply>(decayed, key));
+        auto residual = binary_pattern<ov::op::v1::Subtract>(at(v), prediction);
+        auto delta = binary_pattern<ov::op::v1::Multiply>(residual, unsqueeze(at(b), 2, 3));
+        auto update = binary_pattern<ov::op::v1::Multiply>(key, unsqueeze(delta, 2, 4));
+        auto updated = binary_pattern<ov::op::v1::Add>(decayed, update);
+        auto output = sum(binary_pattern<ov::op::v1::Multiply>(updated, unsqueeze(at(q), 3, 4)));
+        auto shape = pattern::wrap_type<ov::op::v3::ShapeOf>(
+            {buffer}, [](const Value& value) { return value.get_element_type() == ov::element::i64; });
+        auto size = pattern::wrap_type<ov::op::v1::ReduceProd>(
+            {shape, integer_pattern({0})}, {{"keep_dims", false}});
+        auto range = pattern::wrap_type<ov::op::v4::Range>(
+            {integer_pattern({0}), size, integer_pattern({1})},
+            [](const Value& value) { return value.get_element_type() == ov::element::i64; });
+        const std::vector<int64_t> output_shape{1, tokens, heads, value_width};
+        auto indices = reshape(at(reshape(range, output_shape)), {-1, 1});
+        auto scatter = pattern::wrap_type<ov::op::v3::ScatterNDUpdate>(
+            {reshape(buffer, {-1}), indices, reshape(output, {-1})});
+        pattern::Matcher matcher(reshape(scatter, output_shape));
+        return matcher.match(model->get_results()[2]->input_value(0)) &&
+               matcher.get_pattern_value_map().at(updated) == model->get_results()[1]->input_value(0);
     }
 
     bool match(const std::shared_ptr<ov::op::v5::Loop>& loop) {
@@ -325,23 +258,7 @@ struct RecurrentGDN {
             !scalar(model->get_results()[0]->input_value(0), 1) ||
             !zero(loop->input_value(2)) || !zero(loop->input_value(8)))
             return false;
-        Value raw_q, raw_k;
-        float q_epsilon, k_epsilon;
-        if (!normalized(loop->input_value(7), true, key_width, raw_q, q_epsilon) ||
-            !normalized(loop->input_value(4), false, key_width, raw_k, k_epsilon))
-            return false;
-        auto scaled_query = as<ov::op::v1::Multiply>(loop->input_value(7));
-        auto decay = as<ov::op::v0::Exp>(loop->input_value(3));
-        if (!decay || !nonpositive_gate(decay->input_value(0)) ||
-            !as<ov::op::v0::Sigmoid>(loop->input_value(6)) || !body(model))
-            return false;
-        // Keep the original normalization; the paged kernel always supplies 1/sqrt(K).
-        query = scaled_query->input_value(0);
-        key = loop->input_value(4);
-        value = loop->input_value(5);
-        gate = decay->input_value(0);
-        beta = loop->input_value(6);
-        return true;
+        return body(model);
     }
 };
 
@@ -382,7 +299,9 @@ std::shared_ptr<ov::op::internal::PagedGatedDeltaNet> replace_stateless_gdn(
         normalize, query_epsilon, key_epsilon);
     auto output = reshape(fused, {1, tokens, heads, value_width});
     ov::copy_runtime_info(nodes, {q.get_node_shared_ptr(), k.get_node_shared_ptr(), v.get_node_shared_ptr(),
-                                 g.get_node_shared_ptr(), beta.get_node_shared_ptr(), fused, output.get_node_shared_ptr()});
+                                 g.get_node_shared_ptr(), beta.get_node_shared_ptr(), state,
+                                 state->get_input_node_shared_ptr(0), state->get_input_node_shared_ptr(1),
+                                 fused, output.get_node_shared_ptr()});
     fused->get_rt_info()[recurrent_gdn_stateless] = true;
     fused->set_friendly_name(root->get_friendly_name() + "/PagedGatedDeltaNet");
     output.get_node_shared_ptr()->set_friendly_name(root->get_friendly_name());
@@ -393,21 +312,46 @@ std::shared_ptr<ov::op::internal::PagedGatedDeltaNet> replace_stateless_gdn(
 }  // namespace
 
 FuseRecurrentGatedDeltaNet::FuseRecurrentGatedDeltaNet() {
-    auto pattern = ov::pass::pattern::wrap_type<ov::op::v5::Loop>();
-    ov::matcher_pass_callback callback = [this](ov::pass::pattern::Matcher& matcher) {
+    auto query = normalized_pattern(), key = normalized_pattern(), value = pattern::any_input();
+    auto scale = pattern::any_input();
+    auto scaled_query = binary_pattern<ov::op::v1::Multiply>(query, scale);
+    auto softplus = pattern::wrap_type<ov::op::v4::SoftPlus>({pattern::any_input()});
+    auto nonpositive = pattern::any_input([](const Value& value) {
+        auto data = constant(value);
+        if (!data)
+            return false;
+        const auto values = data->cast_vector<float>();
+        return std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v) && v <= 0; });
+    });
+    auto gate = binary_pattern<ov::op::v1::Multiply>(softplus, nonpositive);
+    auto decay = pattern::wrap_type<ov::op::v0::Exp>({gate});
+    auto beta = pattern::wrap_type<ov::op::v0::Sigmoid>({pattern::any_input()});
+    auto loop_pattern = pattern::wrap_type<ov::op::v5::Loop>(
+        {pattern::any_input(), pattern::any_input(), pattern::any_input(), decay, key, value, beta,
+         scaled_query, pattern::any_input()});
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& matcher) {
         const auto loop = ov::as_type_ptr<ov::op::v5::Loop>(matcher.get_match_root());
         if (transformation_callback(loop))
             return false;
         RecurrentGDN match;
         if (!match.match(loop))
             return false;
-        auto fused = replace_stateless_gdn(loop, {loop}, match.query, match.key, match.value, match.gate, match.beta,
+        const auto& values = matcher.get_pattern_value_map();
+        const auto& scale_value = values.at(scale);
+        float expected = 1.f / std::sqrt(static_cast<float>(match.key_width));
+        if (scale_value.get_element_type() == ov::element::f16)
+            expected = static_cast<float>(ov::float16(expected));
+        if (!scalar(scale_value, expected))
+            return false;
+        // Keep the original normalization; the paged kernel always supplies 1/sqrt(K).
+        auto fused = replace_stateless_gdn(loop, {loop}, values.at(query), values.at(key), values.at(value),
+                                           values.at(gate), values.at(beta),
                                            match.tokens, match.heads, match.key_width, match.value_width, false);
         if (fused->get_output_element_type(0) == ov::element::f32)
             ov::disable_conversion(fused, ov::element::f16);
         return true;
     };
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(pattern, "FuseRecurrentGatedDeltaNet"), callback);
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(loop_pattern, "FuseRecurrentGatedDeltaNet"), callback);
 }
 
 }  // namespace ov::intel_gpu

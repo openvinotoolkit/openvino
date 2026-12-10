@@ -4,6 +4,7 @@
 
 set(GPU_TESTS_COMMON_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/random_generator.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/recurrent_gated_delta_net.hpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraphs_builders.hpp
 )
 

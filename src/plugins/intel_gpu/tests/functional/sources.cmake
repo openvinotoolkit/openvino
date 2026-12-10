@@ -15,7 +15,6 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/concurrency/gpu_concurrency_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/concurrency/gpu_reservation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_op/custom_op.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/custom_op/recurrent_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom_op/custom_op_dynamic.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_batch_shape_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_huge_input_range.cpp
@@ -332,6 +331,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/single_layer_tests/tensor_iterator.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/batch_replicated_branches.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/condition.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/recurrent_gated_delta_net.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/convolution_backprop_data_runtime_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/convolution_in_place_crop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/convolution_sum_fusion.cpp
