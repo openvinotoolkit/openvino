@@ -180,6 +180,21 @@ elseif(OV_COMPILER_IS_INTEL_LLVM AND WIN32)
     # Specifies both the source character set and the execution character set as UTF-8.
     ov_add_compiler_flags(/utf-8)
 
+    #
+    # Warnings as errors
+    #
+
+    # CMake adds /WX automatically starting with 3.24; older versions need the manual flag.
+    # The developer-scripts config (OpenVINODeveloperScriptsConfig.cmake) supports CMake 3.13.
+    if(CMAKE_COMPILE_WARNING_AS_ERROR)
+        if(CMAKE_VERSION VERSION_LESS 3.24)
+            ov_add_compiler_flags(/WX)
+        endif()
+        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} /WX")
+        set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} /WX")
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} /WX")
+    endif()
+
 else()
     #
     # Common enabled warnings
