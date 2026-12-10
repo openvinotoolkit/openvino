@@ -11,6 +11,8 @@
 // - vloadN from __private memory, and vstoreN to __local or __private memory
 // - convert_ulong_sat and the vector _sat conversions of half, the _rtz and _rtn conversions of half, the half to float
 //   conversions with a rounding suffix, and the float to half conversions with a rounding suffix
+// - convert_float8 of a double8, which the native compiler converts: the convert_float8 workaround below takes over
+//   the name and has no double8 overload
 // - the half pown, fract, sign and ldexp, and the M_*_H constants
 // - select() on a half scalar with an unsigned mask (uchar, ushort, uint, ulong)
 // - the scalar isgreater and islessequal, and the relational built-ins other than isgreater, islessequal, isinf,
