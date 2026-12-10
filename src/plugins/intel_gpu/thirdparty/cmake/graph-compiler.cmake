@@ -10,16 +10,19 @@ find_package(GraphCompiler QUIET CONFIG)
 
 if (NOT GraphCompiler_FOUND)
   option(GRAPH_COMPILER_DYLINK "Use dynamic linking with GraphCompiler" OFF)
-  set(GRAPH_COMPILER_REPO "https://github.com/intel/graph-compiler" CACHE STRING "GraphCompiler repository URL")
-  set(GRAPH_COMPILER_TAG "4d5f6790b2bfeb98bfc2d3b142258b44bf8376a7" CACHE STRING "GraphCompiler git tag/branch")
+  set(GRAPH_COMPILER_REPO "https://github.com/aobolensk/graph-compiler" CACHE STRING "GraphCompiler repository URL")
+  set(GRAPH_COMPILER_TAG "e4103ef500f0e8bd7c8bdfbf741361a47ff1ad52" CACHE STRING "GraphCompiler git revision")
   message(STATUS "GraphCompiler not found, fetching from: ${GRAPH_COMPILER_REPO}")
   include(FetchContent)
   FetchContent_Declare(
       GraphCompiler
       GIT_REPOSITORY ${GRAPH_COMPILER_REPO}
       GIT_TAG ${GRAPH_COMPILER_TAG}
-      GIT_SHALLOW TRUE
   )
+  if(WIN32 OR APPLE OR NOT X86_64)
+    set(GC_ENABLE_IGC OFF CACHE BOOL "" FORCE)
+    set(GC_ENABLE_OCL ON CACHE BOOL "" FORCE)
+  endif()
   set(GC_ENABLE_TEST OFF CACHE BOOL "" FORCE)
   set(GC_ENABLE_TOOLS OFF CACHE BOOL "" FORCE)
   set(GC_ENABLE_ZE OFF CACHE BOOL "" FORCE)
@@ -28,6 +31,7 @@ if (NOT GraphCompiler_FOUND)
   set(BUILD_SHARED_LIBS ${GRAPH_COMPILER_DYLINK})
   FetchContent_MakeAvailable(GraphCompiler)
   set(BUILD_SHARED_LIBS ${_ov_build_shared_libs})
+  set(GraphCompiler_ENABLE_OCL ${GC_ENABLE_OCL})
 endif()
 
 check_linker_flag(CXX "LINKER:--icf=safe" OV_GPU_LINKER_HAS_ICF)

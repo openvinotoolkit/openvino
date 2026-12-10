@@ -186,6 +186,7 @@ function(ov_gpu_build_stack RT_TYPE SUFFIX MODULE_NAME)
         set(mlir_lib openvino_intel_gpu_mlir_obj${SUFFIX})
         add_library(${mlir_lib} OBJECT ${GPU_MLIR_SOURCES})
         target_link_libraries(${mlir_lib} PRIVATE openvino::runtime openvino_intel_gpu_graph${SUFFIX} GraphCompiler)
+        target_compile_definitions(${mlir_lib} PRIVATE GC_ENABLE_OCL=$<BOOL:${GraphCompiler_ENABLE_OCL}>)
         target_include_directories(${mlir_lib} PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/
                 ${OV_GPU_MLIR_DIR})
