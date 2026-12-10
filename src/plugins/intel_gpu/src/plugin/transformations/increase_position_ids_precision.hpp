@@ -8,19 +8,14 @@
 #include <unordered_set>
 
 #include "openvino/pass/graph_rewrite.hpp"
+#include "transformations/fp16_compression/increase_sincos_angle_precision.hpp"
 
 namespace ov::intel_gpu {
 
-class CollectSinCosConstantsForPrecisionPreservation : public ov::pass::ModelPass {
+class CollectSinCosConstantsForPrecisionPreservation : public ov::pass::CollectSinCosAngleConstants {
 public:
-    OPENVINO_MODEL_PASS_RTTI("CollectSinCosConstantsForPrecisionPreservation");
-    using ConstantSet = std::unordered_set<const ov::Node*>;
-
+    OPENVINO_RTTI("CollectSinCosConstantsForPrecisionPreservation", "0", ov::pass::CollectSinCosAngleConstants);
     explicit CollectSinCosConstantsForPrecisionPreservation(const std::shared_ptr<ConstantSet>& constants);
-    bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
-
-private:
-    std::shared_ptr<ConstantSet> m_constants;
 };
 
 class IncreasePositionIdsPrecisionForRoPE : public ov::pass::MatcherPass {
@@ -41,9 +36,9 @@ public:
     IncreasePositionIdsPrecisionForQwen3VL();
 };
 
-class IncreasePositionIdsPrecisionForLtxVideo : public ov::pass::MatcherPass {
+class IncreasePositionIdsPrecisionForLtxVideo : public ov::pass::IncreaseSinCosAnglePrecision {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("IncreasePositionIdsPrecisionForLtxVideo");
+    OPENVINO_RTTI("IncreasePositionIdsPrecisionForLtxVideo", "0", ov::pass::IncreaseSinCosAnglePrecision);
     IncreasePositionIdsPrecisionForLtxVideo();
 };
 

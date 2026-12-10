@@ -94,6 +94,7 @@
 #include "transformations/cpu_opset/common/pass/decompose_rms_norm.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/disable_bf16_comp_ltx_rope.hpp"
+#include "transformations/fp16_compression/increase_sincos_angle_precision.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/init_node_info.hpp"
@@ -574,6 +575,16 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 #else
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
 #endif
+        // angle constants keep f32 through ConvertPrecision, IncreaseSinCosAnglePrecision rebuilds the path from them
+        auto sincos_constants = std::make_shared<ov::pass::CollectSinCosAngleConstants::ConstantSet>();
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::CollectSinCosAngleConstants, sincos_constants);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::KeepConstantsPrecisionAndAddConverts);
+        CPU_SET_CALLBACK_COMMON(
+            manager,
+            [sincos_constants](const_node_ptr& node) -> bool {
+                return sincos_constants->count(node.get()) == 0;
+            },
+            ov::pass::KeepConstantsPrecisionAndAddConverts);
         const bool keep_precision_sensitive_in_fp32 = true;
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
@@ -581,6 +592,7 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
                                  fuse_map,
                                  keep_precision_sensitive_in_fp32,
                                  false);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::IncreaseSinCosAnglePrecision);
     }
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::KeepConstAndDecompression);
     CPU_SET_CALLBACK_COMMON(
