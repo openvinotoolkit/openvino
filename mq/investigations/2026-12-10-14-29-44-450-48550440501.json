@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-14-29-44-450-48550440501",
+  "timestamp": "2026-12-10T14:29:44Z",
+  "run_id": "48550440501",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48550440501",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40982",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40982",
+  "author": "michalzx",
+  "category": "Code Issue",
+  "title": "smoke_GatherND8OutOfRangeIndices tests fail - CPU plugin does not throw ov::Exception on out-of-range indices",
+  "signature": "gathernd8layercpuerrorconditiontest throwsonoutofrangeindices expected exception ov exception not thrown smoke_gathernd8outofrangeindices|Code Issue",
+  "signature_hash": "38c2977e6da0ab20",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Intel CPU plugin func tests (parallel) reported 4 failed out-of-range-index tests: smoke_GatherND8OutOfRangeIndices (i8, f32, bf16) and smoke_ScatterUpdate1DFastPathOutOfRangeIndices (i32); each failed with Expected exception ov::Exception"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job failed because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/gather_nd.cpp:192: Failure / Expected exception ov::Exception",
+    "[  FAILED  ] smoke_GatherND8OutOfRangeIndices/GatherND8LayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/IS=[4.4]_TS=(4.4)_IDXShape=(1.2)_SRCPrc=i8_IDXPrc=i32_BD=0_ (31 ms)",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/scatter_update.cpp:145: Failure / Expected exception ov::Exception",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Four CPU plugin functional cases fail deterministically: smoke_GatherND8OutOfRangeIndices (IDXPrc=i32 with indices {40, 0} on a {4, 4} input, for SRCPrc i8, f32 and bf16) and smoke_ScatterUpdate1DFastPathOutOfRangeIndices (index 100000 on an axis of size 8). Each failure is reported at the plugin-output assertion (gather_nd.cpp:192 and scatter_update.cpp:145, OV_EXPECT_THROW(get_plugin_outputs(), ov::Exception)), not at the reference-calculation line (193 or 146). The CPU plugin therefore returned without throwing for these out-of-range indices. The local checkout has bounds checks for both nodes (gather_nd.cpp OPENVINO_ASSERT on out_of_range_flags; scatter_update.cpp CPU_NODE_ASSERT checks), so the gap is probably a specific execution path, precision or fast path not covered by those checks, or a regression on the release branch. The exact path was not identified within the bounded inspection budget. The merge-group commit 2944ca55 is not in the local checkout, so local source may differ. PR 40982 changes only docs files and cannot affect these tests. The same out-of-range family has recurred on unrelated PRs (patterns e746e8e11c0fe156, count 6, and 994265a25f80a7b5, count 2), which points to a shared CPU plugin regression, not a flake.",
+  "reproduction_steps": "Build OpenVINO with CPU plugin functional tests at commit 2944ca5563640c30ab6767405b48602559fdd0bf (or the release/2026/5.1 head), then run: install/tests/ov_cpu_func_tests --gtest_filter='smoke_GatherND8OutOfRangeIndices/*:smoke_ScatterUpdate1DFastPathOutOfRangeIndices/*'. Expect 4 failures with 'Expected exception ov::Exception'. Not run in this session (no build available).",
+  "recommended_actions": [
+    "Confirm the regression on the release/2026/5.1 base by running the OutOfRangeIndices gtest filter on the merge-group commit 2944ca55 and on its parent.",
+    "Ask CPU plugin owners to check GatherND8 executor paths (gather_nd.cpp gatherBlocks and gatherElementwise, out_of_range_flags reduction) and the ScatterUpdate 1D fast path for out-of-range index validation across i8, f32 and bf16 data precisions.",
+    "Bisect against the commits that touched the CPU out-of-range checks, using the related patterns e746e8e11c0fe156 and 994265a25f80a7b5 as reference.",
+    "Do not rerun this failure: it is deterministic. Re-queuing PR 40982 will not help until the release branch base is fixed."
+  ],
+  "prevention_strategies": "For any change to CPU plugin index validation, run the OutOfRangeIndices gtest filter across all data precisions and fast paths before merging to a release branch.",
+  "historical_context": "Related patterns in the same test family: e746e8e11c0fe156 (smoke_ScatterUpdateGeneralPathOutOfRangeIndices, count 6, last seen 2026-12-05). Its earlier analysis blamed the shared reference ScatterUpdate assertion, but this run fails at the plugin-output line 145, so the attribution may differ across runs. 994265a25f80a7b5 (smoke_ScatterElementsUpdateOutOfRangeIndices, count 2, last seen 2026-12-04). This run's smoke_ScatterUpdate1DFastPathOutOfRangeIndices case is a sibling test not yet tracked as its own pattern. No existing signature hash matched this run's GatherND8 signature."
+}

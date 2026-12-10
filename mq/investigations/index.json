@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 560,
+  "total": 561,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6061,6 +6061,17 @@
       "category": "Flaky Test",
       "signature_hash": "eb870183266cd648",
       "pr_number": "37436"
+    },
+    {
+      "investigation_id": "2026-12-10-14-29-44-450-48550440501",
+      "run_id": "48550440501",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48550440501",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-10T14:29:44Z",
+      "title": "smoke_GatherND8OutOfRangeIndices tests fail - CPU plugin does not throw ov::Exception on out-of-range indices",
+      "category": "Code Issue",
+      "signature_hash": "38c2977e6da0ab20",
+      "pr_number": "40982"
     }
   ]
 }

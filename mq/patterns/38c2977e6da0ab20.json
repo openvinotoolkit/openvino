@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "gathernd8layercpuerrorconditiontest throwsonoutofrangeindices expected exception ov exception not thrown smoke_gathernd8outofrangeindices|Code Issue",
+  "signature_hash": "38c2977e6da0ab20",
+  "title": "smoke_GatherND8OutOfRangeIndices tests fail - CPU plugin does not throw ov::Exception on out-of-range indices",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-10T14:29:44Z",
+  "last_seen": "2026-12-10T14:29:44Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48550440501"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40982"
+  ],
+  "recent_timestamps": [
+    "2026-12-10T14:29:44Z"
+  ],
+  "rerun_search_string": null
+}
