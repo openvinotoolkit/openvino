@@ -9,6 +9,7 @@
 
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
+#include "custom_kernels.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
@@ -22,6 +23,7 @@
 #include "npuw/gqa_compiled_model.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/pass/manager.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
@@ -121,6 +123,7 @@ void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel
     REGISTER_OPTION(BYPASS_UMD_CACHING);
     REGISTER_OPTION(DEFER_WEIGHTS_LOAD);
     REGISTER_OPTION(WEIGHTS_PATH);
+    REGISTER_OPTION(CUSTOM_KERNEL_CONFIG_PATH);
     REGISTER_OPTION(RUN_INFERENCES_SEQUENTIALLY);
     REGISTER_OPTION(COMPILER_DYNAMIC_QUANTIZATION);
     REGISTER_OPTION(QDQ_OPTIMIZATION);
@@ -163,6 +166,20 @@ void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel
         using Opt = typename decltype(tag)::type;
         REGISTER_OPTION(Opt);
     });
+}
+
+// Replaces the user custom ops that have a custom kernel config entry with NPUCustomOp, so the compiler can deserialize
+// the model without loading the user's extension library.
+void convert_custom_kernels(const std::shared_ptr<ov::Model>& model,
+                            const intel_npu::Config& config,
+                            const std::string& platform) {
+    const auto path = config.get<intel_npu::CUSTOM_KERNEL_CONFIG_PATH>();
+    if (path.empty()) {
+        return;
+    }
+    ov::pass::Manager manager("NPU:ConvertToNPUCustomOp");
+    manager.register_pass<intel_npu::ConvertToNPUCustomOp>(intel_npu::CustomKernelConfig::load(path), platform);
+    manager.run_passes(model);
 }
 
 }  // namespace
@@ -456,6 +473,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 
         // Determine which model to use
         auto modelToCompile = successfullyDebatched ? std::move(batchedModel) : model->clone();
+        convert_custom_kernels(modelToCompile, localConfig, compilationPlatform);
 
         const bool performanceHintSetByUser = localConfig.has(ov::hint::performance_mode.name());
         const bool shouldForceThroughput = successfullyDebatched && !performanceHintSetByUser;
@@ -690,7 +708,9 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     ov::SupportedOpsMap supportedOpsMap;
     try {
-        supportedOpsMap = compiler->query(model->clone(), localConfig);
+        auto modelToQuery = model->clone();
+        convert_custom_kernels(modelToQuery, localConfig, compilationPlatform);
+        supportedOpsMap = compiler->query(modelToQuery, localConfig);
     } catch (const std::runtime_error& e) {
         OPENVINO_THROW(e.what());
     } catch (...) {

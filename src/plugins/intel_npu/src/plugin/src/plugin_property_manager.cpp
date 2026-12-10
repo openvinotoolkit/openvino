@@ -482,6 +482,7 @@ void PluginPropertyManager::registerProperties() {
 
     registerConfigProperty(COMPILED_BLOB{}, false);
     registerConfigProperty(CREATE_EXECUTOR{}, false);
+    registerConfigProperty(CUSTOM_KERNEL_CONFIG_PATH{}, false);
     registerConfigProperty(DISABLE_VERSION_CHECK{}, false);
     registerConfigProperty(EXPORT_RAW_BLOB{}, false);
     registerConfigProperty(IMPORT_RAW_BLOB{}, false);

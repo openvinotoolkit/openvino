@@ -457,6 +457,15 @@ static constexpr ov::Property<std::string> backend_compilation_params{"NPU_BACKE
 
 /**
  * @brief [Only for NPU Plugin]
+ * Type: std::string, default is empty.
+ * Path to the custom kernel config XML (<CustomLayerCollection target="NPU">). The plugin replaces the user custom ops
+ * that have an entry in the config with NPUCustomOp and stores the kernels in the model; the option itself is not
+ * passed to the compiler.
+ */
+static constexpr ov::Property<std::string> custom_kernel_config_path{"OV_CUSTOM_KERNEL_CONFIG_PATH"};
+
+/**
+ * @brief [Only for NPU Plugin]
  * Type: boolean, default is false.
  * This option allows to skip the blob version check
  * Will be dropped when blob compatibility with OV 25.4 will no longer be required
