@@ -26,7 +26,8 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
         OPENVINO_ASSERT(node.is_type<grouped_matmul>());
         const auto& config = node.get_program().get_config();
         const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
+        // Non-systolic devices are supported from Xe-HPG (e.g. MTL).
+        if ((!info.supports_immad && info.arch < gpu_arch::xe_hpg) || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
             return false;
         }
 
@@ -36,6 +37,7 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
 
         static const std::vector<ov::element::Type_t> supported_activation_types = {
             ov::element::f16,
+            ov::element::f32,
         };
 
         static const std::vector<ov::element::Type_t> supported_compressed_weight_types = {
@@ -77,10 +79,8 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
             return false;
         }
 
-        // oneDNN does not support mixed fp16 x bf16 configurations
-        return compressed ||
-            ((in0.data_type != data_types::f16 || in1.data_type != data_types::bf16) &&
-             (in0.data_type != data_types::bf16 || in1.data_type != data_types::f16));
+        // Mixed f16/f32 activations and uncompressed weights are not verified with oneDNN grouped_gemm.
+        return out.data_type == in0.data_type && (compressed || in1.data_type == in0.data_type);
     }
 
     in_out_fmts_t query_formats(const program_node& node) const override {
