@@ -8,6 +8,7 @@
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/reference/sparse_attention_indexer.hpp"
+#include "sparse_attention_indexer_shape_inference.hpp"
 using namespace ov;
 // Named (not anonymous) so the helpers of the two ops do not collide in unity builds.
 namespace ov::op::sparse_attention_indexer {
@@ -33,13 +34,16 @@ bool evaluate_node<ov::op::v17::SparseAttentionIndexer>(std::shared_ptr<ov::Node
     OPENVINO_ASSERT(op->get_num_selection_heads() == 1,
                     "SparseAttentionIndexer: the Template reference supports num_selection_heads = 1 only. Got: ",
                     op->get_num_selection_heads());
-    const auto& qs = inputs[0].get_shape();  // [N, Hi, L, Di]
-    const auto& ks = inputs[1].get_shape();  // [N, B, Di]
+    // Validates the actual input shapes and key_length values, which may be unknown when the op is created.
+    const auto input_shapes = ov::util::get_tensors_partial_shapes(inputs);
+    const auto output_shapes = ov::op::v17::shape_infer(op.get(), input_shapes, ov::make_tensor_accessor(inputs));
+    outputs[0].set_shape(output_shapes[0].to_shape());  // [N, 1, L, KB]
+    outputs[1].set_shape(output_shapes[1].to_shape());  // [N, 1, L]
+    const auto& qs = inputs[0].get_shape();             // [N, Hi, L, Di]
+    const auto& ks = inputs[1].get_shape();             // [N, B, Di]
     const size_t N = qs[0], Hi = qs[1], L = qs[2], Di = qs[3], B = ks[1];
     const size_t R = static_cast<size_t>(op->get_key_block_size());
-    const size_t KB = static_cast<size_t>(op->get_token_budget() / op->get_key_block_size());
-    outputs[0].set_shape({N, 1, L, KB});
-    outputs[1].set_shape({N, 1, L});
+    const size_t KB = outputs[0].get_shape()[3];
     const auto kl = ov::op::sparse_attention_indexer::key_lengths(inputs[2]);
     auto run = [&](auto tag) {
         using T = decltype(tag);

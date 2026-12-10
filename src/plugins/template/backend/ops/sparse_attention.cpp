@@ -8,6 +8,7 @@
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/reference/sparse_attention.hpp"
+#include "sparse_attention_shape_inference.hpp"
 using namespace ov;
 // Named (not anonymous) so the helpers of the two ops do not collide in unity builds.
 namespace ov::op::sparse_attention {
@@ -28,13 +29,16 @@ bool evaluate_node<ov::op::v17::SparseAttention>(std::shared_ptr<ov::Node> node,
     const auto data_type = inputs[0].get_element_type();
     if (data_type != ov::element::f32 && data_type != ov::element::f16 && data_type != ov::element::bf16)
         return false;
+    // Validates the actual input shapes and key_length values, which may be unknown when the op is created.
+    const auto input_shapes = ov::util::get_tensors_partial_shapes(inputs);
+    outputs[0].set_shape(
+        ov::op::v17::shape_infer(op.get(), input_shapes, ov::make_tensor_accessor(inputs)).front().to_shape());
     const auto& qs = inputs[0].get_shape();      // [N, H, L, E]
     const auto& kshape = inputs[1].get_shape();  // [N, Hkv, S, E]
     const auto& vs = inputs[2].get_shape();      // [N, Hkv, S, Ev]
     const auto& is = inputs[3].get_shape();      // [N, Hs, Lq, KB]
     const size_t N = qs[0], H = qs[1], L = qs[2], E = qs[3], Hkv = kshape[1], S = kshape[2], Ev = vs[3];
     const size_t Hs = is[1], Lq = is[2], KB = is[3];
-    outputs[0].set_shape({N, H, L, Ev});
     // Block ids stay i64: narrowing first could turn an out-of-range id into a valid one.
     std::vector<int64_t> idx(inputs[3].get_size());
     std::vector<int32_t> cnt(inputs[4].get_size());
