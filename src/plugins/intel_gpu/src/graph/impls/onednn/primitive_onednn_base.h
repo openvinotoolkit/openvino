@@ -134,20 +134,24 @@ private:
             const auto kind = post_ops.kind(static_cast<int>(i));
             switch (expected[i]) {
             case post_op_kind::eltwise:
-                if (kind != dnnl::primitive::kind::eltwise)
+                if (kind != dnnl::primitive::kind::eltwise) {
                     return false;
+                }
                 break;
             case post_op_kind::binary:
-                if (kind != dnnl::primitive::kind::binary)
+                if (kind != dnnl::primitive::kind::binary) {
                     return false;
+                }
                 break;
             case post_op_kind::prelu:
-                if (kind != dnnl::primitive::kind::prelu)
+                if (kind != dnnl::primitive::kind::prelu) {
                     return false;
+                }
                 break;
             case post_op_kind::sum:
-                if (kind != dnnl::primitive::kind::sum)
+                if (kind != dnnl::primitive::kind::sum) {
                     return false;
+                }
                 break;
             default:
                 return false;
