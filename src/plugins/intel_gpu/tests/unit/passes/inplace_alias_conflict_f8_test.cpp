@@ -14,6 +14,7 @@
 #include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/resample.hpp"
@@ -179,7 +180,9 @@ topology build_f8b() {
     t.add(resample("R", input_info("P"), tensor(1, 16, 8, 8), 1, ov::op::v4::Interpolate::InterpolateMode::NEAREST));
     t.add(activation("Q", input_info("in2"), activation_func::abs));
     t.add(concatenation("C", {input_info("R"), input_info("Q")}, 1));
-    t.add(activation("A", input_info("C"), activation_func::abs));
+    // An eltwise (not an activation) consumes the concat: without oneDNN an activation would be fused into the concat,
+    // which then is not in place and the scenario under test would disappear.
+    t.add(eltwise("A", {input_info("C"), input_info("C")}, eltwise_mode::sum));
     t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
     return t;
 }

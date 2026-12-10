@@ -22,12 +22,9 @@ using namespace cldnn;
 namespace {
 // True if some user of the node is a concatenation optimized to work in place (the node is then a slot of its buffer).
 bool has_in_place_concat_user(const program_node& n) {
-    for (const auto* u : n.get_users()) {
-        if (u->is_type<concatenation>() && u->can_be_optimized()) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(n.get_users(), [](const program_node* u) {
+        return u->is_type<concatenation>() && u->can_be_optimized();
+    });
 }
 
 void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
