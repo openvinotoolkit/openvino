@@ -17,12 +17,14 @@
 // Every batch carries this file, but ptxas allocates the 128 bytes of shared memory below (one 32-bit word per warp of
 // a 1024-wide work-group) only to the kernels that reach a collective defined here.
 //
-// The runtime declares the float, int and uint collectives itself, without static, so the definitions of those types
-// here are plain inline: static inline would clash with those declarations, and that non-inline declaration makes the
-// inline definition an external one, so the kernels always run these. The half overloads have no runtime declaration,
-// so they are static inline: a plain inline definition alone emits no function, which fails to link wherever a call
-// is not inlined (as with -cl-opt-disable). As OpenCL requires, every work-item of the work-group has to call a
-// collective; each call ends with a barrier, so consecutive calls can reuse the shared buffer.
+// The reduce_add / max / min defined here are named ov_nv_work_group_reduce_* and are static inline like the rest of
+// the prelude, and the end of this file points the built-in names at them with macros, as compat_half.cl does for
+// convert_float8. Reusing the names the runtime declares for float, int and uint would depend on how the driver's
+// headers declare them. The ov_nv_ overloads cover every type the runtime declares: the types without a definition
+// here forward to the runtime's, so every other call reaches the same implementation as without this file. The scan
+// and broadcast half overloads add a type the runtime lacks and keep the built-in names. As OpenCL requires, every
+// work-item of the work-group has to call a collective; each call ends with a barrier, so consecutive calls can reuse
+// the shared buffer.
 //
 // Depends on:
 //     nvidia/compat_common.cl   the cl_khr_fp16 pragma (the half overloads; they need no compat_half.cl built-in)
@@ -80,7 +82,7 @@ static inline uint ov_nv_wg_smem_base(void){
 // all-positive ints with 33 work-items (returns 0); remove the max / min overrides once the built-ins return the true
 // extremum on the supported drivers. No public NVIDIA bug report was found.
 #define OV_NV_WG_REDUCE(T, name, combine)                                                                             \
-inline T __attribute__((overloadable)) name(T x){                                                                     \
+static inline T __attribute__((overloadable)) ov_nv_##name(T x){                                                      \
     const uint total = ov_nv_get_total_threads();                                                                     \
     const uint wid = ov_nv_get_linear_tid() >> 5u;                                                                    \
     const uint laneid = ov_nv_laneid();                                                                               \
@@ -126,17 +128,37 @@ OV_NV_WG_REDUCE(uint, work_group_reduce_min, min)
 #undef OV_NV_WG_ADD
 #undef OV_NV_WG_REDUCE
 
+// The other types the runtime declares the reductions for forward to the runtime's: the int / uint reduce_add (see
+// above), and the long, ulong and double ones, which the kernels do not call. The built-in names are not yet macros
+// here, so `name` is the runtime's function.
+#define OV_NV_WG_FORWARD(T, name) \
+static inline T __attribute__((overloadable)) ov_nv_##name(T x){return name(x);}
+OV_NV_WG_FORWARD(int, work_group_reduce_add)
+OV_NV_WG_FORWARD(uint, work_group_reduce_add)
+OV_NV_WG_FORWARD(long, work_group_reduce_add)
+OV_NV_WG_FORWARD(ulong, work_group_reduce_add)
+OV_NV_WG_FORWARD(long, work_group_reduce_max)
+OV_NV_WG_FORWARD(ulong, work_group_reduce_max)
+OV_NV_WG_FORWARD(long, work_group_reduce_min)
+OV_NV_WG_FORWARD(ulong, work_group_reduce_min)
+#ifdef cl_khr_fp64
+OV_NV_WG_FORWARD(double, work_group_reduce_add)
+OV_NV_WG_FORWARD(double, work_group_reduce_max)
+OV_NV_WG_FORWARD(double, work_group_reduce_min)
+#endif
+#undef OV_NV_WG_FORWARD
+
 // The runtime declares the collectives for int, uint, long, ulong, float and double but not half, so a half argument
 // is ambiguous between float and double; these exact overloads resolve that and compute in float. reduce_add / max /
-// min forward to the definitions above, scan_inclusive_add, scan_exclusive_add and broadcast to the runtime's.
-static inline half __attribute__((overloadable)) work_group_reduce_add(half x){
-    return (half)work_group_reduce_add((float)x);
+// min go to the float definitions above, scan_inclusive_add, scan_exclusive_add and broadcast to the runtime's.
+static inline half __attribute__((overloadable)) ov_nv_work_group_reduce_add(half x){
+    return (half)ov_nv_work_group_reduce_add((float)x);
 }
-static inline half __attribute__((overloadable)) work_group_reduce_max(half x){
-    return (half)work_group_reduce_max((float)x);
+static inline half __attribute__((overloadable)) ov_nv_work_group_reduce_max(half x){
+    return (half)ov_nv_work_group_reduce_max((float)x);
 }
-static inline half __attribute__((overloadable)) work_group_reduce_min(half x){
-    return (half)work_group_reduce_min((float)x);
+static inline half __attribute__((overloadable)) ov_nv_work_group_reduce_min(half x){
+    return (half)ov_nv_work_group_reduce_min((float)x);
 }
 static inline half __attribute__((overloadable)) work_group_scan_inclusive_add(half x){
     return (half)work_group_scan_inclusive_add((float)x);
@@ -147,5 +169,14 @@ static inline half __attribute__((overloadable)) work_group_scan_exclusive_add(h
 static inline half __attribute__((overloadable)) work_group_broadcast(half x, size_t id){
     return (half)work_group_broadcast((float)x, id);
 }
+
+// Point the built-in names at the overloads above. The macros are object-like, so they also catch a name that a
+// kernel forms by token pasting.
+#undef work_group_reduce_add
+#define work_group_reduce_add ov_nv_work_group_reduce_add
+#undef work_group_reduce_max
+#define work_group_reduce_max ov_nv_work_group_reduce_max
+#undef work_group_reduce_min
+#define work_group_reduce_min ov_nv_work_group_reduce_min
 
 #endif // __NV_CL_C_VERSION
