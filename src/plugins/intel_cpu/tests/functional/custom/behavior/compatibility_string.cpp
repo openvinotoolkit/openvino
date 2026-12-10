@@ -267,6 +267,12 @@ std::string with_major(const std::string& version, size_t major) {
     return std::to_string(major) + version.substr(version.find('.'));
 }
 
+std::string with_tweak(const std::string& build_number, const std::string& tweak = ".1") {
+    auto result = build_number;
+    result.insert(result.find('-'), tweak);
+    return result;
+}
+
 std::string replace_blob_requirements(const std::string& blob, const std::string& requirements) {
     constexpr size_t size_offset = sizeof(uint64_t) + sizeof(uint32_t);
     uint64_t old_size = 0;
@@ -370,6 +376,10 @@ TEST_F(VersionCompatibilityCPU, CacheHeaderOfSameMajorVersionSupported) {
     EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR - 1)));
     EXPECT_FALSE(supported(with_major(build_number, OPENVINO_VERSION_MAJOR + 1)));
     EXPECT_FALSE(supported("x" + build_number));
+    EXPECT_TRUE(supported(with_tweak(build_number)));
+    EXPECT_TRUE(supported(with_tweak(with_other_minor(build_number))));
+    EXPECT_FALSE(supported(with_tweak(with_major(build_number, OPENVINO_VERSION_MAJOR + 1))));
+    EXPECT_FALSE(supported(with_tweak(build_number, ".1.2")));
 }
 
 TEST_F(VersionCompatibilityCPU, CacheOfSameMajorVersionIsReused) {
