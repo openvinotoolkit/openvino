@@ -31,7 +31,6 @@
 #include "utils/arm_isa_support.h"
 #include "utils/precision_support.h"
 
-
 using namespace ov::intel_cpu;
 using namespace ov::intel_cpu::kai_common;
 
@@ -59,7 +58,7 @@ struct MemoryFormat {
         result += srcPrc.to_string();
         result += "_";
         result += weiPrc.to_string();
-        result += grouped ?  "_GROUP" : "_CHANNEL";
+        result += grouped ? "_GROUP" : "_CHANNEL";
         result += asym ? "_ASYM" : "_SYM";
         result += transposed ? "_KxN" : "_NxK";
         return result;
@@ -103,9 +102,9 @@ struct ShapeInfo {
 };
 
 const std::vector<ShapeInfo> kShapes = {
-    {1, 64, 128, 32},  // GEMV
-    {4, 64, 128, 32},  // GEMM
-    {17, 72, 128, 64}, // GEMM
+    {1, 64, 128, 32},   // GEMV
+    {4, 64, 128, 32},   // GEMM
+    {17, 72, 128, 64},  // GEMM
 };
 
 // Odd K and N = 3 exercise the packing tails. 4-bit weights need an even K (FullyConnected keeps odd rows on the
@@ -136,11 +135,11 @@ static double absThreshold(const MemoryFormat& format, size_t K) {
     case ov::element::f16:
         return 0.1 * kScale;
     case ov::element::i8:
-        return (f16 ? 0.3 : 0.03) * kScale;
+        return (f16 ? 0.2 : 0.09) * kScale;
     case ov::element::i4:
-        return (f16 ? 0.2 : 0.01) * kScale;
+        return (f16 ? 0.01 : 0.006) * kScale;
     case ov::element::u4:
-        return (f16 ? 0.2 : 0.05) * kScale;
+        return 0.007 * kScale;
     default:
         OPENVINO_THROW("No threshold for ", format.getDescAsString());
     }
@@ -164,8 +163,9 @@ class KaiKernelTest : public ::testing::TestWithParam<KaiKernelTestParams> {
 public:
     static std::string getTestCaseName(const ::testing::TestParamInfo<KaiKernelTestParams>& obj) {
         const auto& [format, shape, hasBias] = obj.param;
-        return std::string(format.getDescAsString()) + "_M" + std::to_string(shape.M) + "_N" + std::to_string(shape.N) + "_K" +
-               std::to_string(shape.K) + "_G" + std::to_string(shape.groupSize) + (hasBias ? "_bias" : "_nobias");
+        return std::string(format.getDescAsString()) + "_M" + std::to_string(shape.M) + "_N" + std::to_string(shape.N) +
+               "_K" + std::to_string(shape.K) + "_G" + std::to_string(shape.groupSize) +
+               (hasBias ? "_bias" : "_nobias");
     }
 
 protected:
@@ -179,17 +179,17 @@ protected:
 
     MemoryPtr makeMemory(const ov::Tensor& tensor) {
         const VectorDims dims(tensor.get_shape().begin(), tensor.get_shape().end());
-        auto mem = std::make_shared<Memory>(eng,
-                                            std::make_shared<CpuBlockedMemoryDesc>(tensor.get_element_type(), Shape(dims)));
+        auto mem =
+            std::make_shared<Memory>(eng,
+                                     std::make_shared<CpuBlockedMemoryDesc>(tensor.get_element_type(), Shape(dims)));
         std::memcpy(mem->getData(), tensor.data(), tensor.get_byte_size());
         return mem;
     }
 
     MemoryPtr makeBuffer(size_t bytes) {
         auto memSize = std::max<size_t>(bytes, 1);
-        auto mem = std::make_shared<Memory>(eng,
-                                            std::make_shared<CpuBlockedMemoryDesc>(ov::element::i8,
-                                                                                   Shape({memSize})));
+        auto mem =
+            std::make_shared<Memory>(eng, std::make_shared<CpuBlockedMemoryDesc>(ov::element::i8, Shape({memSize})));
         std::memset(mem->getData(), 0, memSize);
         return mem;
     }
@@ -219,9 +219,8 @@ protected:
         const ov::Shape weiShape = transposed ? ov::Shape{K, N} : ov::Shape{N, K};
         weightsRef.assign(N * K, 0.0f);
 
-        // Quantized weights, zero points and scales are drawn as in initMatMulDecompressionSubgraph, which
-        // MatmulWeightsDecompression uses: integers in [1, 7] for i4 and [1, 15] otherwise, scales in [0.001, 0.01].
-        const uint32_t quantRange = format.weiPrc == ov::element::i4 ? 7 : 15;
+        // i8 and i4 weights cover their whole signed range, so the packers see negative values too. u4 weights and
+        // zero points are integers in [1, 15], as in initMatMulDecompressionSubgraph. Scales are in [0.001, 0.01].
 
         if (format.weiPrc.is_real()) {
             const auto weights = create_and_fill_tensor_real_distribution(format.weiPrc, weiShape, -1.0f, 1.0f, 1);
@@ -234,9 +233,8 @@ protected:
             memory[ARG_WEI] = makeMemory(weights);
 
         } else if (format.weiPrc == ov::element::i8) {
-            // INT8 symmetric
-            const auto weights =
-                create_and_fill_tensor(ov::element::i8, weiShape, InputGenerateData(1, quantRange, 1, 1));
+            // INT8 symmetric, [-127, 127]
+            const auto weights = create_and_fill_tensor(ov::element::i8, weiShape, InputGenerateData(-127, 255, 1, 1));
             const auto scales = create_and_fill_tensor_real_distribution(ov::element::f32, {N, 1}, 0.001f, 0.01f, 2);
             const auto w = toFloat(weights);
             const auto s = toFloat(scales);
@@ -249,9 +247,8 @@ protected:
             memory[ARG_WEI | ARG_ATTR_SCALES] = makeMemory(scales);
 
         } else if (!format.asym) {
-            // INT4 symmetric
-            const auto weights =
-                create_and_fill_tensor(ov::element::i4, weiShape, InputGenerateData(1, quantRange, 1, 1));
+            // INT4 symmetric, [-8, 7]
+            const auto weights = create_and_fill_tensor(ov::element::i4, weiShape, InputGenerateData(-8, 16, 1, 1));
             const auto scales =
                 create_and_fill_tensor_real_distribution(ov::element::f32, {N, numGroups}, 0.001f, 0.01f, 2);
             const auto w = toFloat(weights);
@@ -273,10 +270,9 @@ protected:
 
         } else {
             // INT4 asymmetric
-            const auto weights =
-                create_and_fill_tensor(ov::element::u4, {N, K}, InputGenerateData(1, quantRange, 1, 1));
+            const auto weights = create_and_fill_tensor(ov::element::u4, {N, K}, InputGenerateData(1, 15, 1, 1));
             const auto zeroPoints =
-                create_and_fill_tensor(ov::element::u4, {N, numGroups}, InputGenerateData(1, quantRange, 1, 3));
+                create_and_fill_tensor(ov::element::u4, {N, numGroups}, InputGenerateData(1, 15, 1, 3));
             const auto scales =
                 create_and_fill_tensor_real_distribution(ov::element::f32, {N, numGroups}, 0.001f, 0.01f, 2);
             const auto w = toFloat(weights);
@@ -305,9 +301,10 @@ protected:
 
     MemoryPtr createSource(const MemoryFormat& format, size_t M, size_t K, std::vector<float>& src) {
         const ov::Shape srcShape{M, K};
+        // Activations for quantized weights are drawn as in the GroupedMatMul tests: [-1, 1) in steps of 1/128.
         const auto tensor = format.weiPrc.is_real()
                                 ? create_and_fill_tensor_real_distribution(format.srcPrc, srcShape, -1.0f, 1.0f, 5)
-                                : create_and_fill_tensor(format.srcPrc, srcShape, InputGenerateData(0, 8, 32, 5));
+                                : create_and_fill_tensor(format.srcPrc, srcShape, InputGenerateData(-1, 2, 128, 5));
         src = toFloat(tensor);
         return makeMemory(tensor);
     }
@@ -331,7 +328,8 @@ protected:
             return nullptr;
         }
 
-        std::cout << "[ KERNEL   ] " << format.getDescAsString() << " -> " << static_cast<int>(ukernel->getKernelTag()) << std::endl;
+        std::cout << "[ KERNEL   ] " << format.getDescAsString() << " -> " << static_cast<int>(ukernel->getKernelTag())
+                  << std::endl;
 
         rhsPackedMem = makeBuffer(ukernel->get_RHSPackedSize());
         ukernel->packWeights(memory, format.transposed);
