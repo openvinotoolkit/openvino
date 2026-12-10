@@ -284,19 +284,19 @@ void Plugin::get_performance_streams(Config& config, const std::shared_ptr<ov::M
         streams = streams_set == 1 ? 0 : streams_set;
     }
 
-    if ((0 != streams_set) || !config.streamsChanged) {
+    // Caller-thread sync needs a real stream plan (graph slots, 1 thread per stream, eager graph init), so explicit
+    // num_streams(0) resolves to a single stream through the regular planner instead of the zero-stream config.
+    // The gate matches CompiledModel::m_run_sync_in_caller_thread (no sub-streams exist with num_streams(0)).
+    const bool zero_streams_in_caller_thread_mode = config.streamsChanged && 0 == streams_set &&
+                                                    config.multiAppThreadSyncExecution &&
+                                                    !config.exclusiveAsyncRequests;
+    if (zero_streams_in_caller_thread_mode) {
+        config.streams = 1;
+        get_num_streams(config.streams, model, config);
+    } else if ((0 != streams_set) || !config.streamsChanged) {
         get_num_streams(streams, model, config);
     } else {
-        // num_streams(0) skips generate_stream_info(), so apply the same caller-thread-sync pinning contract here.
-        // No sub-streams exist on this path; the gate otherwise matches CompiledModel::m_run_sync_in_caller_thread.
-        const bool run_sync_in_caller_thread = config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests;
-        resolve_caller_thread_sync_pinning(config, run_sync_in_caller_thread);
-        // Non-zero thread count so OpenMP Stream setup never calls omp_set_num_threads(0) on the caller thread.
-        config.streamExecutorConfig = run_sync_in_caller_thread
-                                          ? IStreamsExecutor::Config{CALLER_THREAD_STREAMS_EXECUTOR_NAME,
-                                                                     streams,
-                                                                     MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM}
-                                          : IStreamsExecutor::Config{"CPUStreamsExecutor", streams};
+        config.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor", streams};
     }
 }
 

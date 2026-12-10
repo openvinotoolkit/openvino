@@ -1439,7 +1439,9 @@ static void force_single_thread_per_stream(std::vector<std::vector<int>>& stream
     streams_info_table = std::move(result);
 }
 
-bool resolve_caller_thread_sync_pinning(Config& config, const bool run_sync_in_caller_thread) {
+// Rejects explicit ov::hint::enable_cpu_pinning(true) under caller-thread sync and defaults pinning to false.
+// Returns true if pinning was resolved here, false if the caller must resolve it as usual.
+static bool resolve_caller_thread_sync_pinning(Config& config, const bool run_sync_in_caller_thread) {
     OPENVINO_ASSERT(!run_sync_in_caller_thread || !config.changedCpuPinning || !config.enableCpuPinning,
                     "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
                     "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "

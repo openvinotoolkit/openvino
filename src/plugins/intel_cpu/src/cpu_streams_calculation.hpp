@@ -45,16 +45,6 @@ constexpr int MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM = 1;
 constexpr const char* CALLER_THREAD_STREAMS_EXECUTOR_NAME = "CPUCallerThreadStreamsExecutor";
 
 /**
- * @brief      Validates and resolves ov::hint::enable_cpu_pinning for multi_app_thread_sync_execution.
- * @param[in]  config is the plugin configuration; config.enableCpuPinning is set to false when caller-thread sync
- * is active and pinning was not set explicitly.
- * @param[in]  run_sync_in_caller_thread indicates whether sync inference will run on the caller thread.
- * @return     true if pinning was resolved here, false if the caller must resolve it as usual.
- * @throws     ov::Exception if caller-thread sync is active and ov::hint::enable_cpu_pinning(true) was set explicitly.
- */
-bool resolve_caller_thread_sync_pinning(Config& config, bool run_sync_in_caller_thread);
-
-/**
  * @brief      Generate streams information table according to processors type table.
  * @param[in]  input_streams is the targeted number of streams set by user via ov::num_streams or the default value.
  * @param[in]  input_streams_changed indicates if streams is set by user via ov::num_streams.

@@ -275,6 +275,44 @@ TEST(AsyncInferRequestTest, smoke_MultiAppThreadSyncForcesSingleThreadWhenThread
     RunFreshThreadForcedSingleThreadScenario(2, 7);  // would floor to 3 threads/stream (6 of 7 threads used)
 }
 
+// num_streams(0) must not bypass the caller-thread stream plan: it resolves to a real single-stream plan (one graph,
+// 1 thread per stream, eagerly initialized) and infer() runs on each calling thread, including a fresh one.
+TEST(AsyncInferRequestTest, smoke_UsesCallerThreadForMultiAppThreadSyncWithZeroStreams) {
+    auto ctx = CreateTestInferRequest({ov::num_streams(0), ov::intel_cpu::multi_app_thread_sync_execution(true)});
+    ASSERT_TRUE(ctx.compiled_model.get_property(ov::intel_cpu::multi_app_thread_sync_execution.name()).as<bool>());
+    ASSERT_EQ(ctx.compiled_model.get_property(ov::num_streams), 1);
+    ASSERT_EQ(ctx.compiled_model.get_property(ov::inference_num_threads), 1);
+
+    SetInput(ctx.infer_request, ctx.compiled_model.input(), 11.0F);
+    ASSERT_NO_THROW(ctx.infer_request.infer());
+    ASSERT_EQ(ctx.state->executing_thread_id.load(), std::this_thread::get_id());
+    ASSERT_FLOAT_EQ(GetOutput(ctx.infer_request, ctx.compiled_model.output()), 11.0F);
+
+    std::thread::id fresh_thread_id;
+    std::thread::id executing_thread_id;
+    int max_threads = -1;
+    float output = 0.0F;
+    std::string failure;
+    std::thread fresh_thread([&] {
+        fresh_thread_id = std::this_thread::get_id();
+        try {
+            SetInput(ctx.infer_request, ctx.compiled_model.input(), 12.0F);
+            ctx.infer_request.infer();
+            executing_thread_id = ctx.state->executing_thread_id.load();
+            max_threads = ctx.state->max_threads_during_evaluate.load();
+            output = GetOutput(ctx.infer_request, ctx.compiled_model.output());
+        } catch (const std::exception& ex) {
+            failure = ex.what();
+        }
+    });
+    fresh_thread.join();
+
+    ASSERT_TRUE(failure.empty()) << failure;
+    EXPECT_EQ(executing_thread_id, fresh_thread_id);
+    EXPECT_EQ(max_threads, 1);
+    EXPECT_FLOAT_EQ(output, 12.0F);
+}
+
 // The force must be scoped to multi_app_thread_sync_execution: the same streams/threads configuration without
 // it keeps its real, multi-threaded per-stream budget.
 TEST(AsyncInferRequestTest, smoke_RegularPathKeepsMultipleThreadsPerStream) {

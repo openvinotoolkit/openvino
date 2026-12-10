@@ -257,7 +257,7 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutio
     OV_ASSERT_NO_THROW(request.infer());
 }
 
-// num_streams(0) bypasses generate_stream_info(); the same pinning contract must still apply.
+// num_streams(0) resolves to a single caller-thread stream; the same pinning contract must still apply.
 TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutionZeroStreamsRejectsCpuPinning) {
     ov::Core ie;
     ov::AnyMap config = {{ov::intel_cpu::multi_app_thread_sync_execution.name(), true},

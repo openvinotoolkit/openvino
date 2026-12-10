@@ -134,8 +134,9 @@ static constexpr Property<float> sparse_weights_decompression_rate{"CPU_SPARSE_W
  * @endcode
  *
  * @note Without ov::num_streams, the default ov::hint::performance_mode(LATENCY) resolves to a single
- * stream, so all application threads share one graph slot and run one at a time. Check
- * get_property(ov::num_streams) on the compiled model for the effective stream count.
+ * stream, so all application threads share one graph slot and run one at a time. ov::num_streams(0)
+ * also resolves to a single stream with this property. Check get_property(ov::num_streams) on the
+ * compiled model for the effective stream count.
  *
  * @note Falls back to the regular async pipeline (with a warning log) when exclusive async
  * requests are enabled or the model uses sub-streams (e.g. tensor-parallel); check get_property()
