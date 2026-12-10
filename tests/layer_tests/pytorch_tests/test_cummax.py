@@ -1,0 +1,90 @@
+# Copyright (C) 2018-2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pytest
+import torch
+
+from pytorch_layer_test_class import PytorchLayerTest
+
+
+class aten_cum_extreme(torch.nn.Module):
+    def __init__(self, op, dim):
+        super().__init__()
+        self.op = torch.cummax if op == "cummax" else torch.cummin
+        self.dim = dim
+
+    def forward(self, x):
+        values, indices = self.op(x, self.dim)
+        return values, indices
+
+
+class TestCumMaxCumMin(PytorchLayerTest):
+    def _prepare_input(self, shape, dtype):
+        if dtype == "bool":
+            return (self.random.random_bool(*shape),)
+        # A small value range gives many ties, which checks that the latest index is returned.
+        low = 0 if dtype == "uint8" else -5
+        return (self.random.randint(low, low + 10, size=shape).astype(dtype),)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("shape,dim", [
+        ([7], 0),
+        ([7], -1),
+        ([3, 6], 0),
+        ([3, 6], 1),
+        ([2, 3, 5], 1),
+        ([2, 3, 5], -1),
+        ([2, 4, 3, 5], -3),
+    ])
+    @pytest.mark.parametrize("dtype", ["float32", "float64", "int32", "int64", "int8", "uint8", "bool"])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_cum_extreme(self, op, shape, dim, dtype, ie_device, precision, ir_version):
+        self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"shape": shape, "dtype": dtype}, use_convert_model=True)
+
+
+class TestCumMaxCumMinNaN(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array([[1.0, np.nan, 5.0, np.nan, 0.0, 7.0],
+                          [3.0, 2.0, 3.0, -1.0, np.nan, 4.0]], dtype=np.float32),)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("dim", [0, 1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_cum_extreme_nan(self, op, dim, ie_device, precision, ir_version):
+        # Once a NaN is seen the value stays NaN and the index points to the latest NaN, as in PyTorch.
+        self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version,
+                   use_convert_model=True)
+
+
+class TestCumMaxCumMinScalar(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.array(3.5, dtype=np.float32),)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("dim", [0, -1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cum_extreme_scalar(self, op, dim, ie_device, precision, ir_version):
+        self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version,
+                   use_convert_model=True)
+
+
+class TestCumMaxCumMinUnknownRank(PytorchLayerTest):
+    def _prepare_input(self):
+        return (self.random.randint(-5, 5, size=[2, 3, 4]).astype(np.float32),)
+
+    @pytest.mark.parametrize("op", ["cummax", "cummin"])
+    @pytest.mark.parametrize("dim", [0, 1, 2, -1])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    def test_cum_extreme_unknown_rank(self, op, dim, ie_device, precision, ir_version):
+        # Without convert_model the TorchScript input has no rank, which takes the shape-computed path for dim >= 0.
+        self._test(aten_cum_extreme(op, dim), f"aten::{op}", ie_device, precision, ir_version)
