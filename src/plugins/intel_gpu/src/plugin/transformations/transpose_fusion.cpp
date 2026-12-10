@@ -322,7 +322,8 @@ TransposeSDPAMatcher::TransposeSDPAMatcher() {
                     return std::vector<int64_t>{};
                 }
                 const auto order_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1));
-                if (!order_const || (!order.empty() && order_const->cast_vector<int64_t>() != order)) {
+                // An empty order reverses all axes, and an empty result here means "not fused"
+                if (!order_const || ov::shape_size(order_const->get_shape()) == 0 || (!order.empty() && order_const->cast_vector<int64_t>() != order)) {
                     return std::vector<int64_t>{};
                 }
                 order = order_const->cast_vector<int64_t>();

@@ -73,7 +73,8 @@ bool is_constant_subgraph(const ov::Output<ov::Node>& output) {
 }
 
 // Clones the constant weight subgraph keeping columns [start, start + len) of the last axis.
-// Returns an empty output if the subgraph has an op other than Constant, Convert, element-wise or Reshape.
+// Returns an empty output if the subgraph has an op other than Constant, Convert, element-wise (NumPy broadcast) or
+// Reshape that keeps the last axis, or if a sliced constant can't be folded (sub-byte types).
 ov::Output<ov::Node> slice_weight(const ov::Output<ov::Node>& weight, int64_t n_full, int64_t start, int64_t len) {
     std::unordered_set<ov::Node*> visited;
     ov::NodeVector nodes;
@@ -94,10 +95,17 @@ ov::Output<ov::Node> slice_weight(const ov::Output<ov::Node>& weight, int64_t n_
                 auto step = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
                 auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {-1});
                 result = ov::op::util::make_try_fold<ov::op::v8::Slice>(node, begin, end, step, axis);
+                // Slice doesn't fold sub-byte constants; an unfolded Slice would hide the compressed weight
+                if (!ov::is_type<ov::op::v0::Constant>(result)) {
+                    return {};
+                }
             }
         } else if (auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(node)) {
             auto target = ov::as_type_ptr<ov::op::v0::Constant>(sliced.at(reshape->get_input_node_ptr(1)));
-            if (!target) {
+            // The sliced axis must stay the last axis: otherwise the target can't be sliced consistently with the data
+            const auto& in_shape = reshape->get_input_partial_shape(0);
+            const bool in_has_n = in_shape.rank().is_static() && in_shape.size() > 0 && in_shape[in_shape.size() - 1] == n_full;
+            if (!target || in_has_n != has_n) {
                 return {};
             }
             auto dims = target->cast_vector<int64_t>();
@@ -106,6 +114,10 @@ ov::Output<ov::Node> slice_weight(const ov::Output<ov::Node>& weight, int64_t n_
             }
             result = reshape->clone_with_new_inputs(
                 {sliced.at(reshape->get_input_node_ptr(0)), ov::op::v0::Constant::create(target->get_element_type(), {dims.size()}, dims)});
+        } else if (const auto eltwise = ov::as_type_ptr<ov::op::util::BinaryElementwiseArithmetic>(node);
+                   eltwise && eltwise->get_autob().m_type == ov::op::AutoBroadcastType::PDPD) {
+            // PDPD broadcast can align a constant's last axis with another axis, so slicing it there is wrong
+            return {};
         } else if (ov::is_type_any_of<ov::op::v0::Convert, ov::op::util::BinaryElementwiseArithmetic>(node)) {
             ov::OutputVector inputs;
             for (const auto& input : node->input_values()) {

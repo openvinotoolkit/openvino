@@ -474,6 +474,25 @@ TEST_F(TransformationTestsF, TransposeSDPAFusion_ConcatOfTransposesSharedTranspo
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
+// An empty order reverses all axes, so it doesn't match the other Transpose and the Concat is kept
+TEST_F(TransformationTestsF, TransposeSDPAFusion_ConcatOfTransposesEmptyOrderNotFused) {
+    auto make = [](bool converted) {
+        auto q = make_param(), k = make_param(), a = make_param(), b = make_param();
+        auto v = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{make_transpose(a, {}), make_transpose(b, {0, 2, 1, 3})}, 2);
+        std::shared_ptr<ov::Node> sdpa;
+        if (converted) {
+            sdpa = make_gpu_sdpa({q, k, v}, {0, 1, 2, 3});
+        } else {
+            sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, false);
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{sdpa}, ov::ParameterVector{q, k, a, b});
+    };
+    model = make(false);
+    model_ref = make(true);
+    manager.register_pass<TransposeFusion>();
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
 }  // namespace intel_gpu
 }  // namespace test
 }  // namespace ov

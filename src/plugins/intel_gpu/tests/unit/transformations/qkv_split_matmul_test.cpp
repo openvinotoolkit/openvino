@@ -148,6 +148,29 @@ TEST_F(QKVSplitMatMulTests, DynamicInputNotSplit) {
     model = getModel({0, 1, 2}, dequantized_weight(0, N), {2, 0, 3, 1, 4}, {-1, -1, K});
 }
 
+// The Reshape adds the sliced axis, so the weight data and the Reshape target can't be sliced consistently
+TEST_F(QKVSplitMatMulTests, ReshapeAddingSlicedAxisNotSplit) {
+    auto grouped = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{K, P, NP}, weight_values(0, N));
+    auto weight = std::make_shared<ov::op::v1::Reshape>(std::make_shared<ov::op::v0::Convert>(grouped, ov::element::f32),
+                                                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{K, N}),
+                                                        false);
+    model = getModel({0, 1, 2}, weight);
+}
+
+// A sub-byte weight can't be sliced into a Constant
+TEST_F(QKVSplitMatMulTests, U4WeightNotSplit) {
+    auto weight = ov::op::v0::Constant::create(ov::element::u4, ov::Shape{K, N}, std::vector<uint8_t>(K * N, 1));
+    model = getModel({0, 1, 2}, std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32));
+}
+
+// PDPD broadcast aligns the scale with the first weight axis, which has the same size as the sliced one
+TEST_F(QKVSplitMatMulTests, PdpdBroadcastNotSplit) {
+    auto weight = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{N, N}, std::vector<float>(N * N, 1.f));
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{N}, scale_values(0, N));
+    auto scaled = std::make_shared<ov::op::v1::Multiply>(weight, scale, ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::PDPD, 0));
+    model = getModel({0, 1, 2}, scaled, {2, 0, 3, 1, 4}, {1, L, N});
+}
+
 TEST_F(QKVSplitMatMulTests, NonConstantWeightNotSplit) {
     model = getModel({0, 1, 2}, std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{K, N}));
 }
