@@ -174,8 +174,7 @@ TEST_F(CompatibilityStringCPU, ImportRejectsCorruptedDescriptorHeader) {
     const std::string original = good_blob.str();
 
     constexpr size_t magic_offset = 0;
-    constexpr size_t version_offset = magic_offset + sizeof(uint64_t);
-    ASSERT_GE(original.size(), version_offset + sizeof(uint32_t));
+    ASSERT_GE(original.size(), magic_offset + sizeof(uint64_t));
 
     std::stringstream blob(original);
     ov::CompiledModel imported;
@@ -185,12 +184,6 @@ TEST_F(CompatibilityStringCPU, ImportRejectsCorruptedDescriptorHeader) {
     magic_corrupted[magic_offset] ^= 0xFF;
     std::stringstream magic_corrupted_blob(magic_corrupted);
     EXPECT_THROW((void)core.import_model(magic_corrupted_blob, ov::test::utils::DEVICE_CPU), ov::Exception);
-
-    std::string version_corrupted = original;
-    const uint32_t bad_version = 0xFFFFFFFFu;
-    std::memcpy(&version_corrupted[version_offset], &bad_version, sizeof(bad_version));
-    std::stringstream version_corrupted_blob(version_corrupted);
-    EXPECT_THROW((void)core.import_model(version_corrupted_blob, ov::test::utils::DEVICE_CPU), ov::Exception);
 }
 
 TEST_F(CompatibilityStringCPU, ImportRejectsMismatchedRuntimeRequirements) {
@@ -205,7 +198,7 @@ TEST_F(CompatibilityStringCPU, ImportRejectsMismatchedRuntimeRequirements) {
     OV_ASSERT_NO_THROW(compiled_model.export_model(good_blob));
     std::string data = good_blob.str();
 
-    const size_t descriptor_offset = sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t);
+    const size_t descriptor_offset = sizeof(uint64_t) + sizeof(uint64_t);
     ASSERT_GT(data.size(), descriptor_offset);
 
     std::stringstream blob(data);
@@ -286,7 +279,7 @@ std::string replace_field(const std::string& requirements, const std::string& ke
 }
 
 std::string replace_blob_requirements(const std::string& blob, const std::string& requirements) {
-    constexpr size_t size_offset = sizeof(uint64_t) + sizeof(uint32_t);
+    constexpr size_t size_offset = sizeof(uint64_t);
     uint64_t old_size = 0;
     std::memcpy(&old_size, blob.data() + size_offset, sizeof(old_size));
     const uint64_t new_size = requirements.size();
@@ -867,7 +860,7 @@ std::vector<GoldenBlob> golden_blobs() {
 }
 
 std::string blob_requirements(const std::string& blob) {
-    constexpr size_t size_offset = sizeof(uint64_t) + sizeof(uint32_t);
+    constexpr size_t size_offset = sizeof(uint64_t);
     uint64_t size = 0;
     std::memcpy(&size, blob.data() + size_offset, sizeof(size));
     return blob.substr(size_offset + sizeof(uint64_t), size);

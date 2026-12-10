@@ -817,15 +817,6 @@ static std::string validate_runtime_requirements(const char* base_ptr, size_t to
     OPENVINO_ASSERT(requirements_magic == runtime_requirements_magic,
                     "[CPU] Cannot import compiled blob: incompatible runtime requirements magic.");
 
-    // requirements_version
-    OPENVINO_ASSERT(offset + sizeof(uint32_t) <= total_bytes,
-                    "[CPU] Cannot import compiled blob: buffer underflow reading version.");
-    uint32_t requirements_version = 0;
-    std::memcpy(&requirements_version, base_ptr + offset, sizeof(requirements_version));
-    offset += sizeof(requirements_version);
-    OPENVINO_ASSERT(requirements_version == runtime_requirements_version,
-                    "[CPU] Cannot import compiled blob: incompatible runtime requirements version.");
-
     // runtime_requirements
     OPENVINO_ASSERT(offset + sizeof(uint64_t) <= total_bytes,
                     "[CPU] Cannot import compiled blob: buffer underflow reading requirements size.");
@@ -848,14 +839,13 @@ static std::string validate_runtime_requirements(const char* base_ptr, size_t to
 }
 
 static std::string read_header(std::istream& model_stream) {
-    constexpr size_t max_header_footprint =
-        sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t) + runtime_requirements_max_size;
+    constexpr size_t max_header_footprint = sizeof(uint64_t) + sizeof(uint64_t) + runtime_requirements_max_size;
     std::vector<char> header_buffer(max_header_footprint);
 
     model_stream.read(header_buffer.data(), static_cast<std::streamsize>(max_header_footprint));
     size_t bytes_read = static_cast<size_t>(model_stream.gcount());
 
-    OPENVINO_ASSERT(bytes_read >= (sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint64_t)),
+    OPENVINO_ASSERT(bytes_read >= (sizeof(uint64_t) + sizeof(uint64_t)),
                     "[CPU] Cannot import compiled blob: failed to read minimal requirements header.");
 
     size_t offset = 0;
