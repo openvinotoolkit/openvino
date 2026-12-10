@@ -235,26 +235,38 @@ std::string build_runtime_requirements() {
 }
 
 bool is_openvino_version_compatible(std::string_view version) {
-    const auto numbers = version.substr(0, version.find('-'));
-    const auto first_dot = numbers.find('.');
-    const auto second_dot = numbers.find('.', first_dot == std::string_view::npos ? first_dot : first_dot + 1);
-    if (second_dot == std::string_view::npos || numbers.find('.', second_dot + 1) != std::string_view::npos) {
-        return false;
-    }
+    const auto build_info = version.find('-');
+    const auto numbers = version.substr(0, build_info);
     const auto is_number = [](std::string_view str) {
         return !str.empty() && std::all_of(str.begin(), str.end(), [](char c) {
             return c >= '0' && c <= '9';
         });
     };
-    if (!is_number(numbers.substr(0, first_dot)) ||
-        !is_number(numbers.substr(first_dot + 1, second_dot - first_dot - 1)) ||
-        !is_number(numbers.substr(second_dot + 1))) {
+    std::string_view major;
+    size_t count = 0;
+    for (size_t begin = 0;; ++count) {
+        const auto end = numbers.find('.', begin);
+        const auto number = numbers.substr(begin, end == std::string_view::npos ? end : end - begin);
+        if (!is_number(number)) {
+            return false;
+        }
+        if (count == 0) {
+            major = number;
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        begin = end + 1;
+    }
+    // A build number (CI_BUILD_NUMBER) may have a fourth, tweak version number: <major>.<minor>.<patch>.<tweak>-<build>
+    const size_t max_count = build_info == std::string_view::npos ? 2 : 3;
+    if (count < 2 || count > max_count) {
         return false;
     }
     // Internal operations stay compatible across minor and patch versions of the same major version. Developers must
     // not break the compatibility of internal operations within a major version: any incompatible change, including
     // adding new internal operations, may only be introduced together with a major version change.
-    return numbers.substr(0, first_dot) == std::to_string(OPENVINO_VERSION_MAJOR);
+    return major == std::to_string(OPENVINO_VERSION_MAJOR);
 }
 
 bool is_runtime_requirements_compatible(const std::string& requirements) {
