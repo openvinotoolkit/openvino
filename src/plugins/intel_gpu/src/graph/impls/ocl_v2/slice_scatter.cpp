@@ -339,7 +339,7 @@ public:
 
 private:
     bool canCompileOpt() const {
-        // Opt kernel requires a device that runs its sub-group size, and all steps to be compile-time 1
+        // Opt kernel requires a device with sub-groups, and all steps to be compile-time 1
         if (!m_config.opt_kernel_supported || m_config.compile_time_step.empty()) {
             return false;
         }

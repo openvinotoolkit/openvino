@@ -236,8 +236,8 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
 
         if (kd.need_dispatch_data_update) {
             kd.update_dispatch_data_func(*instance.get_impl_params(), kd, m_rt_params.get());
-            // Every ocl_v2 dispatch passes through here, so the work-group limits are checked once for all of them
-            // (kernel_selector checks them in KernelBase::CheckDispatchData()).
+            // Checked whenever the dispatch data is updated, as kernel_selector checks its own in
+            // KernelBase::CheckDispatchData().
             check_work_group_limits(stage.kernel->get_id(), params.workGroups.local, instance.get_impl_params()->get_device_info());
             kd.need_dispatch_data_update = false;
         }

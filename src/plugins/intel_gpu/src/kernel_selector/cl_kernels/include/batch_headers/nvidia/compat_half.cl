@@ -15,6 +15,7 @@
 // - select() on a half scalar with an unsigned mask (uchar, ushort, uint, ulong)
 // - the scalar isgreater and islessequal, and the relational built-ins other than isgreater, islessequal, isinf,
 //   isnan, isfinite, signbit and select
+// - clamp() on halfN with half scalar bounds, and mix() on halfN with a half scalar weight
 // - the half atomics of cl_ext_float_atomics
 // A kernel that calls one fails to build rather than running another overload: as an ambiguous call, a call with no
 // matching function or an undeclared identifier, or, for the float to half conversions (convert_half_rte and the
