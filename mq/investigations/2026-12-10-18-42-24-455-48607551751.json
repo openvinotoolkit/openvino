@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-18-42-24-455-48607551751",
+  "timestamp": "2026-12-10T18:42:24Z",
+  "run_id": "48607551751",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48607551751",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40860",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40860",
+  "author": "liubo-intel",
+  "category": "Network",
+  "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload OpenVINO tests package' fails: Failed to CreateArtifact: Unable to make request: ECONNREFUSED"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check fails because the upstream Build / Build job failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-10T18:33:51.5241392Z \"artifactName\": \"openvino_tests\", \"ifNoFilesFound\": \"error\"",
+    "2026-12-10T18:33:51.5283703Z [VERBOSE] Overwrite disabled, existing artifact with the same name may cause upload to fail",
+    "2026-12-10T18:33:51.5287225Z Root directory input is valid!",
+    "2026-12-10T18:33:51.5631133Z ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints"
+  ],
+  "root_cause": "The openvino_tests.tar.gz archive was created and matched by the glob (1 file) before the upload started. The ababushk/upload-artifact action then failed its first CreateArtifact request to the GitHub Actions artifact service with ECONNREFUSED, which means the self-hosted AKS runner could not open a connection to the artifact endpoint. The compile, install and packaging steps all succeeded, and the failure is in network connectivity between the runner and GitHub, not in the code under test. The PR change (src/common/low_precision_transformations gather.cpp and its tests) is not involved.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Check whether attempt 2 of run 48607551751 (in progress at analysis time) passes the Build / Build job and the Overall_Status check.",
+    "If it recurs on aks-linux self-hosted runners, escalate to infrastructure about runner egress to the GitHub Actions artifact service (ECONNREFUSED on CreateArtifact).",
+    "No code change is needed for PR 40860 based on this failure."
+  ],
+  "prevention_strategies": "Track ECONNREFUSED artifact-service failures per runner pool to see whether one pool or node is affected. Consider a retry around the openvino_tests upload in job_build_linux.yml, since no retry attempts are visible in the log for this CreateArtifact error.",
+  "historical_context": "Signature b6957c2b9e09de1c (Network) had count 3 before this run (last seen 2026-12-09T21:54:06Z, run 48396556748); this run makes count 4. Related ECONNREFUSED, ENOTFOUND and FinalizeArtifact signatures recur across Linux and Windows self-hosted runners since 2026-07 (for example 1808e665f1f70825 with count 7 and 0c33a04c2cbe783c with count 3). The rerunner list in errors_to_look_for.json already contains the entry 'Unable to make request' (ticket 135715, Network), which matches this error text."
+}

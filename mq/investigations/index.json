@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 564,
+  "total": 565,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6105,6 +6105,17 @@
       "category": "Flaky Test",
       "signature_hash": "16d4ac149e87a952",
       "pr_number": "40982"
+    },
+    {
+      "investigation_id": "2026-12-10-18-42-24-455-48607551751",
+      "run_id": "48607551751",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48607551751",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-10T18:42:24Z",
+      "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
+      "category": "Network",
+      "signature_hash": "b6957c2b9e09de1c",
+      "pr_number": "40860"
     }
   ]
 }

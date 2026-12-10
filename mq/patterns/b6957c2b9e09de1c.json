@@ -4,20 +4,23 @@
   "signature_hash": "b6957c2b9e09de1c",
   "title": "Artifact upload fails with ECONNREFUSED from GitHub artifact service on self-hosted runners",
   "category": "Network",
-  "count": 3,
+  "count": 4,
   "first_seen": "2026-09-29T14:11:01Z",
-  "last_seen": "2026-12-09T21:54:06Z",
+  "last_seen": "2026-12-10T18:42:24Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48607551751",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48396556748",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48396551002",
     "https://github.com/openvinotoolkit/openvino/actions/runs/36576906053"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40860",
     "https://github.com/openvinotoolkit/openvino/pull/40946",
     "https://github.com/openvinotoolkit/openvino/pull/40630",
     "https://github.com/openvinotoolkit/openvino/pull/38466"
   ],
   "recent_timestamps": [
+    "2026-12-10T18:42:24Z",
     "2026-12-09T21:54:06Z",
     "2026-12-09T21:08:49Z"
   ],
