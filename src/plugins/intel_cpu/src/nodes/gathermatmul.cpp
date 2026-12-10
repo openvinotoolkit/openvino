@@ -165,10 +165,10 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
 }
 
 ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
+    using ov::element::Type_t;
 #if defined(OPENVINO_ARCH_X86_64)
     return utils::supported_compressed_activations_types();
 #elif defined(OV_CPU_WITH_KLEIDIAI)
-    using ov::element::Type_t;
     return {Type_t::f32, Type_t::f16};
 #else
     return {Type_t::f32};
