@@ -153,7 +153,7 @@ OutputVector translate_movedim(const NodeContext& context) {
     // updates contains the new position it will shifted to after considering the user inputs.
     indices = context.mark_node(std::make_shared<v1::Reshape>(indices, dims_1d_shape, false));
     updates = context.mark_node(std::make_shared<v1::Reshape>(updates, dims_1d_shape, false));
-    auto scatter = std::make_shared<v3::ScatterElementsUpdate>(perm_dims, indices, updates, const_0);
+    auto scatter = context.mark_node(std::make_shared<v3::ScatterElementsUpdate>(perm_dims, indices, updates, const_0));
     return {context.mark_node(std::make_shared<v1::Transpose>(x, scatter))};
 };
 
