@@ -13,6 +13,7 @@
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/grouped_matmul.hpp"
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
@@ -23,7 +24,8 @@
 #include "transformations/pattern_blocks/compressed_weights_block.hpp"
 
 ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToGroupedMatMulCompressed(
-    const std::vector<ov::element::Type>& supported_weights_types) {
+    const std::vector<ov::element::Type>& supported_weights_types,
+    const SupportsPredicate& supports_config) {
     using namespace ov::pass::pattern;
     using ov::op::internal::GroupedMatMulCompressed;
 
@@ -41,7 +43,7 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
     auto gmm_m = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{gmm_no_offsets_m, gmm_with_offsets_m});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
-        const auto& pattern_map = m.get_pattern_value_map();
+        auto pattern_map = m.get_pattern_value_map();
         auto gmm = ov::as_type_ptr<ov::op::v17::GroupedMatMul>(m.get_match_root());
         if (!gmm || transformation_callback(gmm)) {
             return false;
@@ -54,7 +56,7 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
         const bool has_transpose = weights_block->get_anchor("transpose", pattern_map).has_value();
 
         // Which arm of the Or matched — 2D x 3D (with offsets) or 3D x 3D (no offsets).
-        const bool with_offsets = pattern_map.count(data_2d_m) > 0;
+        const bool with_offsets = pattern_map.contains(data_2d_m);
         const auto& data_value = with_offsets ? pattern_map.at(data_2d_m) : pattern_map.at(data_3d_m);
 
         const auto& weights_shape = gmm->get_input_shape(1);
@@ -63,10 +65,12 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
                         "GroupedMatMul mat_b must be rank 3, got rank ",
                         weights_shape.size());
 
-        // If the scale/zero-point has one extra dimension (rank 4), the K axis has been split
+        // If the weights constant has one extra dimension (rank 4), the K axis has been split
         // into sub-groups that each share a scale, e.g. shape [G, N, K/group_size, group_size].
-        const auto scale_shape = weights_block->get_anchor("mul_const", pattern_map).value().get_shape();
-        const bool grouped = scale_shape.size() == weights_shape.size() + 1;
+        // Derive this from the weights constant rather than from the scale: the scale may be a
+        // scalar (or otherwise broadcast) and then carries no information about grouping.
+        const auto weights_const_shape = weights_block->get_anchor("weights", pattern_map).value().get_shape();
+        const bool grouped = weights_const_shape.size() == weights_shape.size() + 1;
 
         ov::NodeVector result_nodes;
         // `batched_weights=true` selects a final weights rank of 3 in the shared helper, which
@@ -104,6 +108,17 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
                 new_gmm = GroupedMatMulCompressed::make_3d(data_value, gmm_input_b, gmm_input_scale, gmm_input_zp);
             } else {
                 new_gmm = GroupedMatMulCompressed::make_3d(data_value, gmm_input_b, gmm_input_scale);
+            }
+        }
+
+        if (supports_config) {
+            const size_t IC = *(weights_shape.rbegin());
+            const size_t OC = *(weights_shape.rbegin() + 1);
+            const size_t group_size = ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::get_ic_group_size(
+                IC,
+                gmm_input_scale->get_output_shape(0));
+            if (!supports_config(ov::as_type_ptr<GroupedMatMulCompressed>(new_gmm), IC, OC, group_size)) {
+                return false;
             }
         }
 
