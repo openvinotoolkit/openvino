@@ -259,4 +259,156 @@ INSTANTIATE_TEST_SUITE_P(sycl_kernel_builder,
                          ::testing::Combine(::testing::ValuesIn(grid_axes_cases), ::testing::Bool()),
                          grid_axes_param_name);
 
+namespace {
+
+// A kernel that declares reqd_work_group_size(`reqd`). Each work-item writes, to the record of its global ID, its
+// local sizes and its local IDs (8 bits per dimension). The record is located from the global ID and the global sizes
+// passed as scalars, so that a wrong global ID shows as a record left unwritten or holding another work-item's IDs.
+std::string reqd_size_source(const std::array<size_t, 3>& reqd) {
+    return "__kernel __attribute__((reqd_work_group_size(" + std::to_string(reqd[0]) + ", " + std::to_string(reqd[1]) +
+           ", " + std::to_string(reqd[2]) + R"__cl()))
+    void reqd_size(__global uint* out, uint size0, uint size1, uint size2) {
+        const size_t g0 = get_global_id(0);
+        const size_t g1 = get_global_id(1);
+        const size_t g2 = get_global_id(2);
+        if (g0 >= size0 || g1 >= size1 || g2 >= size2) {
+            return;
+        }
+        __global uint* record = out + ((g2 * size1 + g1) * size0 + g0) * 2;
+        record[0] = (uint)(get_local_size(0) | (get_local_size(1) << 8) | (get_local_size(2) << 16));
+        record[1] = (uint)(get_local_id(0) | (get_local_id(1) << 8) | (get_local_id(2) << 16));
+    }
+)__cl";
+}
+constexpr size_t reqd_size_record_words = 2;
+
+// Runs `kern` over `global` with the local size `local` (empty for none), passing the global sizes as scalars, and
+// returns the records it wrote; a record no work-item writes keeps unwritten_word.
+std::vector<uint32_t> run_reqd_size_kernel(cldnn::engine& engine,
+                                           cldnn::stream& stream,
+                                           kernel& kern,
+                                           const std::array<size_t, 3>& global,
+                                           const std::vector<size_t>& local) {
+    const size_t words = global[0] * global[1] * global[2] * reqd_size_record_words;
+    const layout out_layout = {{static_cast<int64_t>(words)}, data_types::i32, format::bfyx};
+    auto out = engine.allocate_memory(out_layout);
+    std::vector<uint32_t> records(words, unwritten_word);
+    out->copy_from(stream, records.data(), true);
+
+    kernel_arguments_desc args_desc;
+    args_desc.workGroups.global = {global[0], global[1], global[2]};
+    args_desc.workGroups.local = local;
+    args_desc.arguments = {{argument_desc::Types::OUTPUT, 0},
+                           {argument_desc::Types::SCALAR, 0},
+                           {argument_desc::Types::SCALAR, 1},
+                           {argument_desc::Types::SCALAR, 2}};
+    for (size_t d = 0; d < 3; ++d) {
+        scalar_desc size{};
+        size.t = scalar_desc::Types::UINT32;
+        size.v.u32 = static_cast<uint32_t>(global[d]);
+        args_desc.scalars.push_back(size);
+    }
+    kernel_arguments_data args;
+    args.outputs = {out};
+    args.scalars = &args_desc.scalars;
+
+    stream.set_arguments(kern, args_desc, args);
+    stream.enqueue_kernel(kern, args_desc, args, {}, true)->wait();
+    out->copy_to(stream, records.data(), true);
+    return records;
+}
+
+// A required work-group size and the NDRange to launch it over.
+struct reqd_size_case {
+    const char* name;
+    std::array<size_t, 3> reqd;
+    std::array<size_t, 3> global;
+};
+
+void PrintTo(const reqd_size_case& shape, std::ostream* os) {
+    *os << shape.name;
+}
+
+// OpenCL runs a kernel that declares reqd_work_group_size and is launched without a local size with the required one.
+// NVVM turns the attribute into a .reqntid directive, and CUDA refuses any other block, so the NVIDIA backend has to
+// read it from the PTX rather than choose a block of its own. The first shape is a 16-wide requirement over 1024
+// work-items, where that choice would take 256; the second requires a different size in every dimension.
+const reqd_size_case reqd_size_cases[] = {
+    {"x16", {16, 1, 1}, {1024, 1, 1}},
+    {"xyz_8_4_2", {8, 4, 2}, {64, 16, 8}},
+};
+
+using reqd_size_param = std::tuple<reqd_size_case, bool>;
+
+std::string reqd_size_param_name(const ::testing::TestParamInfo<reqd_size_param>& info) {
+    return std::string(std::get<0>(info.param).name) + (std::get<1>(info.param) ? "_cached_binary" : "_source");
+}
+
+}  // namespace
+
+class sycl_kernel_builder_reqd_work_group_size : public ::testing::TestWithParam<reqd_size_param> {};
+
+// Launches a kernel that declares reqd_work_group_size without a local size, and checks that every work-item runs in a
+// work-group of the required size, with the local ID its global ID gives.
+TEST_P(sycl_kernel_builder_reqd_work_group_size, runs_with_required_size_without_local_size) {
+    const reqd_size_case& shape = std::get<0>(GetParam());
+    const bool from_cached_binary = std::get<1>(GetParam());
+
+    auto ctx = create_sycl_test_context();
+    kernel::ptr kern;
+    ASSERT_NO_THROW(kern = build_single_kernel(*ctx.sycl_test_engine, reqd_size_source(shape.reqd), from_cached_binary));
+
+    std::vector<uint32_t> records;
+    ASSERT_NO_THROW(records = run_reqd_size_kernel(*ctx.sycl_test_engine, *ctx.sycl_test_stream, *kern, shape.global, {}));
+
+    const uint32_t expected_size = static_cast<uint32_t>(shape.reqd[0] | (shape.reqd[1] << 8) | (shape.reqd[2] << 16));
+    size_t mismatches = 0;
+    std::ostringstream first_mismatch;
+    for (size_t g2 = 0; g2 < shape.global[2]; ++g2) {
+        for (size_t g1 = 0; g1 < shape.global[1]; ++g1) {
+            for (size_t g0 = 0; g0 < shape.global[0]; ++g0) {
+                const uint32_t expected_id = static_cast<uint32_t>((g0 % shape.reqd[0]) | ((g1 % shape.reqd[1]) << 8) |
+                                                                   ((g2 % shape.reqd[2]) << 16));
+                const uint32_t* actual =
+                    &records[((g2 * shape.global[1] + g1) * shape.global[0] + g0) * reqd_size_record_words];
+                if (actual[0] == expected_size && actual[1] == expected_id) {
+                    continue;
+                }
+                if (mismatches++ == 0) {
+                    first_mismatch << "global ID (" << g0 << ", " << g1 << ", " << g2 << "): got [0x" << std::hex
+                                   << actual[0] << ", 0x" << actual[1] << "], expected [0x" << expected_size << ", 0x"
+                                   << expected_id << std::dec << "] (packed local size, packed local ID)";
+                }
+            }
+        }
+    }
+    EXPECT_EQ(mismatches, 0u) << "first mismatch at " << first_mismatch.str();
+}
+
+INSTANTIATE_TEST_SUITE_P(sycl_kernel_builder,
+                         sycl_kernel_builder_reqd_work_group_size,
+                         ::testing::Combine(::testing::ValuesIn(reqd_size_cases), ::testing::Bool()),
+                         reqd_size_param_name);
+
+// A local size other than the required one is an invalid launch (CL_INVALID_WORK_GROUP_SIZE on OpenCL). CUDA refuses
+// it too, but from inside the command, where the error reaches the caller without its cause, so the NVIDIA backend
+// refuses it when the launch is recorded, naming both sizes. Other backends report the error their own way.
+TEST(sycl_kernel_builder_reqd_work_group_size_nvidia, refuses_other_local_size) {
+    auto ctx = create_sycl_test_context();
+    if (ctx.sycl_test_engine->get_device_info().vendor_id != NVIDIA_VENDOR_ID) {
+        GTEST_SKIP() << "Checks the error the NVIDIA backend gives";
+    }
+    for (const bool from_cached_binary : {false, true}) {
+        SCOPED_TRACE(from_cached_binary ? "cached binary" : "source");
+        kernel::ptr kern;
+        ASSERT_NO_THROW(kern = build_single_kernel(*ctx.sycl_test_engine, reqd_size_source({16, 1, 1}), from_cached_binary));
+        try {
+            run_reqd_size_kernel(*ctx.sycl_test_engine, *ctx.sycl_test_stream, *kern, {1024, 1, 1}, {32, 1, 1});
+            ADD_FAILURE() << "A launch with a local size other than the required one succeeded";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("reqd_work_group_size"), std::string::npos) << e.what();
+        }
+    }
+}
+
 #endif  // OV_GPU_WITH_SYCL_RT

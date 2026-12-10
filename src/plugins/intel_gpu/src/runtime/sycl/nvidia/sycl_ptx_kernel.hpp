@@ -95,6 +95,10 @@ public:
     // Whether entry point `kernel_name` calls get_work_dim(), which reports 3 (see sycl_ptx_kernel.cpp).
     bool reads_work_dim(const std::string& kernel_name) const;
 
+    // The work-group size entry point `kernel_name` requires with reqd_work_group_size, which NVVM writes as a .reqntid
+    // directive and CUDA enforces on the block, in OpenCL dimension order; all 0 when it requires none.
+    std::array<size_t, 3> required_local_size(const std::string& kernel_name) const;
+
     // Module for the given grid layout, loaded on first use (with context() current): for the plain layout when the
     // batch is built (sycl_ptx_kernel::prepare()), for the others by the launch that first needs it. requested_by
     // names the kernel that asked for it in error messages.
@@ -113,12 +117,13 @@ private:
     // _ptx with the start of the dynamic shared memory added to every __local parameter (add_dynamic_shared_base):
     // the text the modules are loaded from. The cache keeps _ptx, so the rewrite is never applied twice.
     std::string _load_ptx;
-    // The entry points, the local_param_alignments and param_sizes of each and those that call get_work_dim(), read
-    // from the PTX once.
+    // The entry points, the local_param_alignments and param_sizes of each, those that call get_work_dim() and the
+    // work-group size each requires, if any, read from the PTX once.
     std::vector<std::string> _entry_points;
     std::map<std::string, std::vector<uint32_t>> _local_alignments;
     std::map<std::string, std::vector<uint32_t>> _param_sizes;
     std::set<std::string> _work_dim_entry_points;
+    std::map<std::string, std::array<size_t, 3>> _required_local_sizes;
 
     std::array<std::once_flag, layout_count> _module_once;
     std::array<std::shared_ptr<cuda_module>, layout_count> _modules;
@@ -152,6 +157,9 @@ struct ptx_kernel_state {
     // reads that many argument pointers, so launch() refuses a different number of arguments.
     const size_t param_count;
     const bool reads_work_dim;
+    // ptx_program::required_local_size for this entry point: the block a launch without a local size runs with, and
+    // the only local size launch() accepts. All 0 when the kernel requires none.
+    const std::array<size_t, 3> required_local_size;
 
 private:
     std::array<std::once_flag, ptx_program::layout_count> _function_once;

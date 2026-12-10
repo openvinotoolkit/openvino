@@ -401,10 +401,12 @@ std::string regex_escape(const std::string& text) {
     return std::regex_replace(text, special, R"(\$&)");
 }
 
-// A .entry definition of the PTX: its name, its parameter list and where its body is.
+// A .entry definition of the PTX: its name, its parameter list, the work-group size it requires and where its body is.
 struct ptx_entry {
     std::string name;
     std::vector<std::string> params;  // one declaration per parameter, in order
+    // The block its .reqntid directive requires (reqd_work_group_size), in OpenCL dimension order, or all 0 for none.
+    std::array<size_t, 3> required_local_size = {0, 0, 0};
     size_t body_open = 0;             // index of the '{' that opens the body
     size_t body_close = 0;            // index of the '}' that closes it
 };
@@ -466,6 +468,38 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
         const size_t definition_end = list_close + 1;
         entry.body_open = ptx.find('{', definition_end);
         OPENVINO_ASSERT(entry.body_open != std::string::npos, "[GPU] PTX entry point '", entry.name, "' has no body");
+        // The performance directives come between the parameter list and the body. NVVM writes reqd_work_group_size as
+        // .reqntid nx, ny, nz, and PTX lets a directive leave out the trailing dimensions, which are then 1.
+        static constexpr char reqntid[] = ".reqntid";
+        const size_t reqntid_pos = ptx.find(reqntid, definition_end);
+        if (reqntid_pos != std::string::npos && reqntid_pos < entry.body_open) {
+            size_t i = reqntid_pos + sizeof(reqntid) - 1;
+            entry.required_local_size = {1, 1, 1};
+            for (size_t d = 0; d < 3; ++d) {
+                while (i < entry.body_open && is_ptx_space(ptx[i])) {
+                    ++i;
+                }
+                if (d > 0) {
+                    if (i >= entry.body_open || ptx[i] != ',') {
+                        break;
+                    }
+                    ++i;
+                    while (i < entry.body_open && is_ptx_space(ptx[i])) {
+                        ++i;
+                    }
+                }
+                const size_t digits_begin = i;
+                size_t value = 0;
+                while (i < entry.body_open && std::isdigit(static_cast<unsigned char>(ptx[i])) &&
+                       value <= CUDA_MAX_BLOCK_THREADS) {
+                    value = value * 10 + static_cast<size_t>(ptx[i] - '0');
+                    ++i;
+                }
+                OPENVINO_ASSERT(i != digits_begin && value != 0 && value <= CUDA_MAX_BLOCK_THREADS,
+                                "[GPU] PTX entry point '", entry.name, "' has a malformed .reqntid directive");
+                entry.required_local_size[d] = value;
+            }
+        }
         int depth = 0;
         for (entry.body_close = entry.body_open; entry.body_close < ptx.size(); ++entry.body_close) {
             if (ptx[entry.body_close] == '{') {
@@ -604,6 +638,9 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)),
             alignments.push_back(local_param_alignment(param));
             sizes.push_back(param_size(param));
         }
+        if (entry.required_local_size[0] != 0) {
+            _required_local_sizes[entry.name] = entry.required_local_size;
+        }
     }
     _load_ptx = add_dynamic_shared_base(_ptx);
 
@@ -671,6 +708,11 @@ bool ptx_program::reads_work_dim(const std::string& kernel_name) const {
     return _work_dim_entry_points.count(kernel_name) != 0;
 }
 
+std::array<size_t, 3> ptx_program::required_local_size(const std::string& kernel_name) const {
+    const auto it = _required_local_sizes.find(kernel_name);
+    return it != _required_local_sizes.end() ? it->second : std::array<size_t, 3>{0, 0, 0};
+}
+
 std::shared_ptr<cuda_module> ptx_program::module(size_t layout_idx, const std::string& requested_by) {
     OPENVINO_ASSERT(layout_idx < layout_count,
                     "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", requested_by, "'");
@@ -705,7 +747,8 @@ ptx_kernel_state::ptx_kernel_state(std::shared_ptr<ptx_program> program, std::st
     , local_alignments(this->program->local_param_alignments(this->kernel_name))
     , param_sizes(this->program->param_sizes(this->kernel_name))
     , param_count(local_alignments.size())
-    , reads_work_dim(this->program->reads_work_dim(this->kernel_name)) {}
+    , reads_work_dim(this->program->reads_work_dim(this->kernel_name))
+    , required_local_size(this->program->required_local_size(this->kernel_name)) {}
 
 std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layout_idx, unsigned int block_threads) {
     OPENVINO_ASSERT(layout_idx < ptx_program::layout_count,
@@ -797,9 +840,11 @@ void default_local_size(const size_t global[3], size_t local[3]) {
     }
 }
 
-// Chooses how the NDRange of `gws` and `lws` runs on the CUDA axes. `kernel_name` names the kernel in errors.
+// Chooses how the NDRange of `gws` and `lws` runs on the CUDA axes. `required_local_size` is the work-group size the
+// kernel declares with reqd_work_group_size, or all 0 for none. `kernel_name` names the kernel in errors.
 cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
                                    const std::vector<size_t>& lws,
+                                   const std::array<size_t, 3>& required_local_size,
                                    const std::string& kernel_name) {
     // Work-group size and count per NDRange dimension, kept in size_t until they are checked against the CUDA limits
     // so that an extent of 2^32 + 1 cannot wrap to 1. Without a local size the block is chosen here, as the OpenCL
@@ -829,8 +874,22 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
                            " in dimension ", d, " exceeds the NVIDIA OpenCL work-item built-ins' supported range");
         }
     }
+    // A kernel that declares reqd_work_group_size runs with that local size: OpenCL takes it for a NULL local_work_size,
+    // and CUDA refuses any other block for the .reqntid NVVM turns it into, with an error that reaches the caller
+    // without its cause (UR_RESULT_ERROR_UNKNOWN). So the required size comes before the choice made here, and a stated
+    // local size other than it is refused when the launch is recorded, as clEnqueueNDRangeKernel refuses it with
+    // CL_INVALID_WORK_GROUP_SIZE.
+    const bool has_required_size = required_local_size[0] != 0;
     if (lws.empty()) {
-        default_local_size(global_extent, block_extent);
+        if (has_required_size) {
+            std::copy(required_local_size.begin(), required_local_size.end(), block_extent);
+        } else {
+            default_local_size(global_extent, block_extent);
+        }
+    } else if (has_required_size && !std::equal(required_local_size.begin(), required_local_size.end(), block_extent)) {
+        OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched with the local size (", block_extent[0], ", ",
+                       block_extent[1], ", ", block_extent[2], "): it declares reqd_work_group_size(",
+                       required_local_size[0], ", ", required_local_size[1], ", ", required_local_size[2], ")");
     }
     // A grid has no partial blocks, so a local size that does not divide the global size would launch work-items past
     // it that the kernel cannot tell apart. OpenCL 2.0 allows such a last work-group to be smaller; that is not
@@ -1023,8 +1082,10 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
                            " as ", declared_size, " bytes, but its argument is a ", arg_size, "-byte ", arg_kind);
         }
     }
-    const cuda_dispatch dispatch =
-        choose_cuda_dispatch(args_desc.workGroups.global, args_desc.workGroups.local, _state->kernel_name);
+    const cuda_dispatch dispatch = choose_cuda_dispatch(args_desc.workGroups.global,
+                                                        args_desc.workGroups.local,
+                                                        _state->required_local_size,
+                                                        _state->kernel_name);
 
     // The owning stream has already wired the dependency events onto this command group (handler) and will submit it
     // and create the resulting event. Here the buffer arguments get their accessors, the __local arguments their place
