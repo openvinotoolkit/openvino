@@ -23,12 +23,14 @@
 using namespace cldnn;
 using namespace ::tests;
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
 namespace {
 std::vector<float> read_f32_mem(const memory::ptr& mem) {
     cldnn::mem_lock<float, mem_lock_type::read> lock(mem, get_test_stream());
     return std::vector<float>(lock.begin(), lock.begin() + mem->get_layout().count());
 }
 }  // namespace
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 // ---------------------------------------------------------------------------------------------------------------------
 TEST(onednn_post_ops_cache_load, zero_slot_optimized_entries_do_not_shift_binary_slots) {
