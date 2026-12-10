@@ -1172,7 +1172,8 @@ void ov::npuw::validate_submodel_indices(const Subgraph::Gather& host_gather,
     check_input_idx(quant_unpack_gather.idx_idx, "quant_unpack_gather.idx_idx");
 
     // HFA with block or quantized KV has more function params than its tile model's inputs.
-    if (!skip_param_base_bound_check) {
+    // Closure entries are still bound to physical tile ports at param_base + cidx.
+    if (!skip_param_base_bound_check || closure_size != 0u) {
         OPENVINO_ASSERT(param_base <= n_model_inputs && closure_size <= n_model_inputs - param_base,
                         "NPUW routing: param_base (",
                         param_base,
@@ -1902,6 +1903,17 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             }
         };
 
+    // An HFA function that owns its params has no physical port count to bound its logical inputs, so cap them by
+    // the number of tensors that could feed a function parameter: the global inputs and the
+    // outputs of every submodel call. param_base sizes per-call IO vectors at infer-request time.
+    std::size_t max_function_inputs = compiled->inputs().size();
+    for (std::size_t idx = 0u; idx < num_submodels; ++idx) {
+        const auto real_idx = compiled->m_compiled_submodels[idx].replaced_by.value_or(idx);
+        if (real_idx < num_submodels && compiled->m_compiled_submodels[real_idx].compiled_model != nullptr) {
+            max_function_inputs += compiled->m_compiled_submodels[real_idx].compiled_model->outputs().size();
+        }
+    }
+
     for (std::size_t idx = 0u; idx < compiled->m_compiled_submodels.size(); ++idx) {
         const auto& submodel_desc = compiled->m_compiled_submodels[idx];
         if (submodel_desc.replaced_by.has_value() && submodel_desc.replaced_by.value() >= num_submodels) {
@@ -1920,6 +1932,48 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                            "].replaced_by target ",
                            submodel_desc.replaced_by.value(),
                            " has no compiled model");
+        }
+
+        // param_base and spatial->params[*].idx come straight off the wire. A function call is
+        // indexed against its body.
+        const auto real_idx = submodel_desc.replaced_by.value_or(idx);
+        const auto& real_desc = compiled->m_compiled_submodels[real_idx];
+        if (real_desc.compiled_model == nullptr) {
+            continue;
+        }
+        if (ov::npuw::attn::hfa_owns_function_params(real_desc.pipeline) &&
+            submodel_desc.param_base > max_function_inputs) {
+            OPENVINO_THROW("Invalid m_compiled_submodels[",
+                           idx,
+                           "].param_base ",
+                           submodel_desc.param_base,
+                           " (max function inputs: ",
+                           max_function_inputs,
+                           ")");
+        }
+
+        // Spatial indices address the body's input ports (and the spatial IO vectors sized by
+        // param_base) with unchecked operator[] at infer-request time.
+        if (!submodel_desc.spatial.has_value()) {
+            continue;
+        }
+        const auto num_inputs = real_desc.compiled_model->inputs().size();
+        const auto& spatial_params = submodel_desc.spatial->params;
+        for (std::size_t param_idx = 0u; param_idx < spatial_params.size(); ++param_idx) {
+            const auto port_idx = spatial_params[param_idx].idx;
+            if (port_idx >= submodel_desc.param_base || port_idx >= num_inputs) {
+                OPENVINO_THROW("Invalid m_compiled_submodels[",
+                               idx,
+                               "].spatial->params[",
+                               param_idx,
+                               "] input port index ",
+                               port_idx,
+                               " (param_base: ",
+                               submodel_desc.param_base,
+                               ", inputs: ",
+                               num_inputs,
+                               ")");
+            }
         }
     }
 
@@ -1969,6 +2023,68 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
         ensure_input_port_index("m_submodels_input_to_prev_output", routing_idx, kvp.first, false);
         ensure_output_port_index("m_submodels_input_to_prev_output", routing_idx, kvp.second, false);
         ++routing_idx;
+    }
+
+    // HFA reads its SDPA params by index from a per-call vector sized by the body's param_base, filled only
+    // through the routed links above. Each required slot must fit that arity and be routed for every call;
+    // otherwise inference finds an out-of-range index or dereferences an unbound (null) tensor.
+    std::set<ToSubmodel> routed_inputs;
+    for (const auto& link : compiled->m_inputs_to_submodels_inputs) {
+        if (link != CompiledModel::NO_LINK) {
+            routed_inputs.insert(link);
+        }
+    }
+    for (const auto& kvp : compiled->m_param_subscribers) {
+        routed_inputs.insert(kvp.second.begin(), kvp.second.end());
+    }
+    for (const auto& kvp : compiled->m_submodels_input_to_prev_output) {
+        routed_inputs.insert(kvp.first);
+    }
+    for (std::size_t idx = 0u; idx < num_submodels; ++idx) {
+        const auto real_idx = compiled->m_compiled_submodels[idx].replaced_by.value_or(idx);
+        const auto& real_desc = compiled->m_compiled_submodels[real_idx];
+        const auto* hfa = ov::npuw::attn::get_compiled_hfa(real_desc.pipeline.context);
+        if (real_desc.compiled_model == nullptr || hfa == nullptr) {
+            continue;
+        }
+        const auto ensure_hfa_param = [&](std::size_t param_idx, const char* what) {
+            if (param_idx >= real_desc.param_base) {
+                OPENVINO_THROW("Invalid m_compiled_submodels[",
+                               real_idx,
+                               "] HFA ",
+                               what,
+                               " parameter index ",
+                               param_idx,
+                               " (function params: ",
+                               real_desc.param_base,
+                               ")");
+            }
+            if (routed_inputs.count({idx, param_idx}) == 0u) {
+                OPENVINO_THROW("Invalid m_compiled_submodels[",
+                               idx,
+                               "]: HFA ",
+                               what,
+                               " parameter ",
+                               param_idx,
+                               " has no input routed to it");
+            }
+        };
+        const auto ensure_hfa_params = [&](const std::vector<std::size_t>& param_indices, const char* what) {
+            for (const auto param_idx : param_indices) {
+                ensure_hfa_param(param_idx, what);
+            }
+        };
+        const auto& sdpa = hfa->_sdpa_attention_info._sdpa_indices;
+        ensure_hfa_param(sdpa.query, "query");
+        ensure_hfa_param(sdpa.present_key, "present key");
+        ensure_hfa_param(sdpa.present_value, "present value");
+        ensure_hfa_param(sdpa.attention_mask, "attention mask");
+        ensure_hfa_params(sdpa.past_key_blocks, "past key");
+        ensure_hfa_params(sdpa.past_value_blocks, "past value");
+        ensure_hfa_params(sdpa.past_key_scale_blocks, "past key scale");
+        ensure_hfa_params(sdpa.past_key_zp_blocks, "past key zero-point");
+        ensure_hfa_params(sdpa.past_value_scale_blocks, "past value scale");
+        ensure_hfa_params(sdpa.past_value_zp_blocks, "past value zero-point");
     }
 }
 
