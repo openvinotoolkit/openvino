@@ -75,6 +75,8 @@
 #include "quant/gguf.hpp"
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -181,6 +183,8 @@ void check_gemma3n_magnitudes(bool gpu) {
         if (!gpu)
             continue;
         auto half_model = model->clone();
+        ov::pass::MarkSugraphsToKeepInMixedPrecision().run_on_model(half_model);
+        ov::pass::AlignMixedFP32FP16Types().run_on_model(half_model);
         ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true)
             .run_on_model(half_model);
         auto device = core.compile_model(half_model, "GPU", ov::hint::inference_precision(ov::element::f16))
@@ -254,6 +258,8 @@ TEST(GGUFGemma3nMagnitudes, SmallF16ValuesRemainFiniteOnGPU) {
     const auto model = make_model(ov::element::f32);
     auto cpu = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
     auto half_model = model->clone();
+    ov::pass::MarkSugraphsToKeepInMixedPrecision().run_on_model(half_model);
+    ov::pass::AlignMixedFP32FP16Types().run_on_model(half_model);
     ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, true, true).run_on_model(half_model);
     std::vector<std::pair<ov::InferRequest, bool>> gpu_requests;
     for (const auto& graph : {half_model, make_model(ov::element::f16)})

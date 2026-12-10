@@ -10,7 +10,9 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace testing;
@@ -39,6 +41,8 @@ TEST_F(TransformationTestsF, KeepConstantsPrecisionAndAddConvertsTestBase) {
         const precisions_map precisions = {{element::f32, element::f16}};
         const type_to_fuse_map empty_fuse_map = {};
         const bool keep_precision_sensitive_in_fp32_1 = true;
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions, empty_fuse_map, keep_precision_sensitive_in_fp32_1);
     }
     {
@@ -74,6 +78,8 @@ TEST_F(TransformationTestsF, KeepConstantsPrecisionAndAddConvertsTestWithCompres
         const precisions_map precisions = {{element::f32, element::f16}};
         const type_to_fuse_map empty_fuse_map = {};
         const bool keep_precision_sensitive_in_fp32_1 = true;
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+        manager.register_pass<pass::AlignMixedFP32FP16Types>();
         manager.register_pass<pass::ConvertPrecision>(precisions, empty_fuse_map, keep_precision_sensitive_in_fp32_1);
     }
     {

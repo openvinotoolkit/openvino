@@ -44,6 +44,8 @@
 #include "ov_ops/gather_matmul.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils.hpp"
 
@@ -4147,6 +4149,8 @@ TEST(GGUFOps, DivKeepsOnlyItselfInF32) {
     model->validate_nodes_and_infer_types();
 
     // The configuration the GPU plugin uses for f16 inference.
+    ov::pass::MarkSugraphsToKeepInMixedPrecision().run_on_model(model);
+    ov::pass::AlignMixedFP32FP16Types().run_on_model(model);
     ov::pass::ConvertPrecision({{ov::element::f32, ov::element::f16}}, {}, true, false, true).run_on_model(model);
 
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
