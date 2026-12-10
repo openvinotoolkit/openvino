@@ -420,7 +420,8 @@ bool sdpa_ocl_serves_prefill_mixed() {
 // The kernel select_gqa_multi_tokens_kernel() (paged_attention_opt.cpp) gives this op: "_gqa_multi_tokens_fallback",
 // "pa_small_q_opt" or, where sdpa_ocl serves MIXED on the op's page (`sdpa_ocl_mixed`), "sdpa_ocl_mixed"; "" outside its
 // window (no MIXED step, kv group 1, sink, scores, > OV_GPU_PA_GQA_MULTI_TOKENS_MAX new tokens). Mirrors
-// supports_gqa_multi_tokens_dpas_kernel(), prefer_gqa_multi_tokens_fallback_kernel(), token_major_gqa_* and the _KERNEL env.
+// supports_gqa_multi_tokens_dpas_kernel(), masked_rows_prefers_small_q(), prefer_gqa_multi_tokens_fallback_kernel(),
+// token_major_gqa_* and the _KERNEL env.
 std::string expected_gqa_multi_tokens_kernel(const paged_attention_test_params& p, bool sdpa_ocl_mixed) {
     size_t max_tokens = 0;
     size_t max_context_len = 0;
@@ -448,6 +449,16 @@ std::string expected_gqa_multi_tokens_kernel(const paged_attention_test_params& 
     const auto& info = tests::get_test_engine().get_device_info();
     const bool expect_dpas = info.supports_immad && info.arch >= cldnn::gpu_arch::xe_hpc && kv_group_size <= 8 && p.k_head_size == p.v_head_size &&
                              p.k_head_size % 32 == 0 && p.k_head_size <= 256;
+    if (expect_dpas && forced != 1 && 8 % kv_group_size != 0) {
+        // masked_rows_prefers_small_q(): small_q subgroups per EU, 1.25 with a compressed cache and 12 with f16
+        const size_t window = static_cast<size_t>(p.sliding_window_size);
+        const size_t context_len = window > 0 ? std::min(max_context_len, window + max_tokens) : max_context_len;
+        const size_t tokens_per_sg = 8 / kv_group_size;
+        const size_t subgroups = p.subsequences.size() * p.num_kv_heads * ((context_len + 255) / 256) * ((max_tokens + tokens_per_sg - 1) / tokens_per_sg);
+        if (static_cast<double>(subgroups) >= (p.kv_cache_compression ? 1.25 : 12.0) * info.execution_units_count)
+            return "pa_small_q_opt";
+        return (sdpa_ocl_mixed && !p.kv_cache_compression && max_tokens > 12) ? "sdpa_ocl_mixed" : "_gqa_multi_tokens_fallback";
+    }
     if (sdpa_ocl_mixed) {
         // Per cache kind, scaled down below head size 128
         const double head_factor = std::min(1.0, p.k_head_size / 128.0);
@@ -2132,20 +2143,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
 
     // sliding window over several partitions with KV group sizes 3, 5 and 6 (masked rows) on pa_small_q_opt.cl, every
     // quantized cache format per group size
-    with_sliding_window(make_gqa_multi_tokens_params({{8, 3256}}, 12, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1000),
-    with_sliding_window(make_gqa_multi_tokens_params({{16, 2500}}, 6, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 600),
-    with_sliding_window(make_gqa_multi_tokens_params({{5, 6000}}, 24, 8, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 2500),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 3256}}, 60, 20, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1000),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 2500}}, 42, 14, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 600),
+    with_sliding_window(make_gqa_multi_tokens_params({{5, 6000}}, 48, 16, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 2500),
     with_sliding_window(make_gqa_multi_tokens_params({{11, 1800}, {16, 700}, {9, 4000}}, 12, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
                         777),
-    with_sliding_window(make_gqa_multi_tokens_params({{8, 5124}}, 10, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1500),
-    with_sliding_window(make_gqa_multi_tokens_params({{16, 1000}}, 20, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 513),
-    with_sliding_window(make_gqa_multi_tokens_params({{6, 9352}}, 10, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 3000),
-    with_sliding_window(make_gqa_multi_tokens_params({{13, 2200}, {4, 300}}, 20, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 640),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 5124}}, 40, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1500),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 1000}}, 40, 8, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 513),
+    with_sliding_window(make_gqa_multi_tokens_params({{6, 9352}}, 30, 6, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 3000),
+    with_sliding_window(make_gqa_multi_tokens_params({{13, 2200}, {4, 300}}, 40, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 640),
     with_sliding_window(make_gqa_multi_tokens_params({{8, 9000}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 4096),
-    with_sliding_window(make_gqa_multi_tokens_params({{16, 3000}}, 12, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1000),
-    with_sliding_window(make_gqa_multi_tokens_params({{7, 2600}}, 24, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 800),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 3000}}, 36, 6, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), 1000),
+    with_sliding_window(make_gqa_multi_tokens_params({{7, 2600}}, 72, 12, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 800),
     with_sliding_window(make_gqa_multi_tokens_params({{10, 1500}, {16, 3500}}, 12, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1100),
-    with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{16, 2000}}, 24, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{16, 2000}}, 48, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
                                             dflash_token_types({{8, 8}})),
                         700),
 
@@ -2181,40 +2192,41 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     with_qq_bias(make_gqa_multi_tokens_params({{8, 34}}, 8, 2, 64), make_tree_qq_bias({8})),
     with_qq_bias(make_gqa_multi_tokens_params({{16, 40}, {1, 100}, {8, 300}}, 8, 2, 64), make_tree_qq_bias({16, 1, 8})),
 
-    // KV group size 3 with a short context: the fallback kernel
+    // KV group size 3 with few pa_small_q_opt.cl subgroups: the fallback kernel
     make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 64),
     make_gqa_multi_tokens_params({{8, 300}}, 12, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
     // Multiple subsequences with different query lengths
     make_gqa_multi_tokens_params({{4, 32}, {3, 256}, {2, 600}}, 6, 2, 64),
 
     // KV group sizes that do not divide 8 in pa_small_q_opt.cl: a subgroup takes the rows of 8 / group size whole
-    // tokens and masks the rest (group 3: 2 tokens, 6 of 8 rows; groups 5 to 7: 1 token)
+    // tokens and masks the rest (group 3: 2 tokens, 6 of 8 rows; groups 5 to 7: 1 token). With too few subgroups for the
+    // device (masked_rows_prefers_small_q()), like the f16 cases here, the fallback or sdpa_ocl runs instead.
     make_gqa_multi_tokens_params({{8, 5328}}, 24, 8, 128),
     make_gqa_multi_tokens_params({{8, 5328}}, 24, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{7, 4024}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),  // last subgroup has 1 token
     make_gqa_multi_tokens_params({{16, 856}}, 6, 2, 64),
     make_gqa_multi_tokens_params({{16, 1532}}, 24, 8, 128),  // query tokens straddle the 256-token partition boundary
     make_gqa_multi_tokens_params({{3, 600}, {8, 20}, {16, 1756}}, 24, 8, 128),
-    with_sliding_window(make_gqa_multi_tokens_params({{8, 5304}}, 24, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1024),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 5304}}, 48, 16, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1024),
     with_qq_bias(make_gqa_multi_tokens_params({{8, 2736}}, 6, 2, 64), make_tree_qq_bias({8})),
     with_token_type_ids(make_gqa_multi_tokens_params({{16, 1624}}, 24, 8, 128), dflash_token_types({{8, 8}})),
     make_gqa_multi_tokens_params({{8, 5340}}, 10, 2, 128),
-    make_gqa_multi_tokens_params({{16, 1624}}, 12, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{16, 1624}}, 24, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{8, 5340}}, 28, 4, 128),
-    make_gqa_multi_tokens_params({{5, 3980}}, 14, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{5, 3980}}, 28, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
 
     // Every KV group size that does not divide 8 with every cache format; each group size and each format see head
     // sizes 64, 128 and 256. Also covers odd token counts, partition crossings and partially filled last blocks.
     make_gqa_multi_tokens_params({{11, 2792}}, 12, 4, 256),
-    make_gqa_multi_tokens_params({{16, 762}}, 6, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{16, 762}}, 30, 10, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
     make_gqa_multi_tokens_params({{5, 7920}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{16, 1500}, {3, 4000}, {1, 33}}, 12, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
-    make_gqa_multi_tokens_params({{9, 2180}}, 6, 2, 64, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{9, 2180}}, 24, 8, 64, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{13, 1025}}, 10, 2, 64),
     make_gqa_multi_tokens_params({{16, 1768}, {2, 60}}, 20, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
     make_gqa_multi_tokens_params({{4, 12392}}, 10, 2, 256, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{8, 5196}}, 20, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
-    make_gqa_multi_tokens_params({{16, 1535}}, 10, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{16, 1535}}, 20, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{16, 1529}}, 12, 2, 128),
     make_gqa_multi_tokens_params({{7, 4204}}, 24, 4, 256, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
     make_gqa_multi_tokens_params({{12, 700}, {16, 20}, {1, 900}}, 12, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
@@ -2222,14 +2234,18 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     make_gqa_multi_tokens_params({{16, 3000}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{3, 36428}}, 12, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{16, 1613}}, 14, 2, 256),
-    make_gqa_multi_tokens_params({{6, 2924}}, 28, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{6, 2924}}, 56, 8, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
     make_gqa_multi_tokens_params({{2, 49256}}, 14, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
     make_gqa_multi_tokens_params({{10, 1724}, {4, 260}}, 28, 4, 64, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
-    make_gqa_multi_tokens_params({{15, 1624}}, 14, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{15, 1624}}, 28, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
     with_qq_bias(make_gqa_multi_tokens_params({{8, 5340}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), make_tree_qq_bias({8})),
     with_sliding_window(make_gqa_multi_tokens_params({{16, 1668}}, 28, 4, 128), 300),
     with_dynamic_paddings(make_gqa_multi_tokens_params({{12, 2336}}, 10, 2, 128)),
     with_token_type_ids(make_gqa_multi_tokens_params({{16, 1624}}, 24, 4, 256), dflash_token_types({{8, 8}})),
+    // f16 caches with enough pa_small_q_opt.cl subgroups (12 per EU) on up to 256 EUs; the first one at the threshold
+    make_gqa_multi_tokens_params({{16, 3000}}, 80, 16, 64),
+    make_gqa_multi_tokens_params({{16, 1000}, {12, 1785}, {16, 700}, {9, 1100}}, 48, 8, 128),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 2300}, {8, 1700}}, 96, 32, 64), 2000),
 
     // Last KV block partially filled (context % 16 != 0) in single and multiple partitions, per cache format
     make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128),
