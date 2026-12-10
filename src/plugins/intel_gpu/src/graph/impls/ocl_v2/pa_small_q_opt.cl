@@ -44,7 +44,7 @@
 #define BLOCK PAGED_ATTENTION_BLOCK_SIZE
 #define CHUNKS (HEAD_SIZE / SUBGROUP_SIZE)
 #define ROWS 8
-// Rows from USED_ROWS on hold no query and are masked
+// Rows from USED_ROWS on hold no query and are masked; the masking only compiles in when the group size does not divide 8
 #define USED_ROWS (TOKENS_PER_SG * KV_HEADS_GROUP_SIZE)
 #define QUERY_ROW_STRIDE (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM)
 
@@ -413,7 +413,11 @@ KERNEL(pa_small_q_opt)(
             vstore8(s, 0, scores);
             unroll_for (uint m = 0; m < ROWS; m++) {
                 const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+#if USED_ROWS < ROWS
                 bool valid = m < USED_ROWS && token_off < query_count && key_pos < key_end[m];
+#else
+                bool valid = token_off < query_count && key_pos < key_end[m];
+#endif
 #if SLIDING_WINDOW_SIZE != 0
                 valid = valid && key_pos >= key_begin[m];
 #endif
@@ -486,7 +490,11 @@ KERNEL(pa_small_q_opt)(
 
     unroll_for (uint m = 0; m < ROWS; m++) {
         const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+#if USED_ROWS < ROWS
         if (m >= USED_ROWS || token_off >= query_count)
+#else
+        if (token_off >= query_count)
+#endif
             continue;
 
         const uint token = query_begin + token_off;
