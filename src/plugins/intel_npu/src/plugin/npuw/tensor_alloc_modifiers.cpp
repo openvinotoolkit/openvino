@@ -1,3 +1,7 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
 #include "tensor_alloc_modifiers.hpp"
 
 #include <algorithm>
@@ -100,10 +104,8 @@ ov::AnyMap TensorAllocModifier::get_allowable_import_modifiers(const ov::element
                                                                const std::string& device) const {
     auto params = m_params.value_or(ov::AnyMap{});
     const auto tensor_type = ov::intel_npu::tensor_type.name();
-    if (wc_weights_requested() && ov::npuw::util::starts_with(device, "NPU") && !type.is_dynamic() &&
-        accepts_input_type(type)) {
-        params.insert_or_assign(tensor_type, ov::intel_npu::TensorType::INPUT);
-    } else {
+    if (!wc_weights_requested() || !ov::npuw::util::starts_with(device, "NPU") || type.is_dynamic() ||
+        !accepts_input_type(type)) {
         params.erase(tensor_type);
     }
     return params;

@@ -816,6 +816,19 @@ TEST(SerializationTest, CollectsSharedTensorRequirementsWithoutLazyTensors) {
     EXPECT_EQ(
         tensor_modifiers.by_uid.at(12).get_allocation_modifiers("NPU").count(ov::intel_npu::tensor_type.name()) > 0,
         wc_enabled);
+    EXPECT_FALSE(tensor_modifiers.by_uid.at(10)
+                     .get_allowable_import_modifiers(ov::element::f32, "NPU")
+                     .count(ov::intel_npu::tensor_type.name()));
+    EXPECT_FALSE(tensor_modifiers.by_uid.at(11)
+                     .get_allowable_import_modifiers(ov::element::f32, "NPU")
+                     .count(ov::intel_npu::tensor_type.name()));
+    EXPECT_EQ(tensor_modifiers.by_uid.at(12)
+                  .get_allowable_import_modifiers(ov::element::f32, "NPU")
+                  .count(ov::intel_npu::tensor_type.name()) > 0,
+              wc_enabled);
+    EXPECT_FALSE(tensor_modifiers.by_uid.at(12)
+                     .get_allowable_import_modifiers(ov::element::f16, "NPU")
+                     .count(ov::intel_npu::tensor_type.name()));
 }
 
 // FIXME: parametrize all the tests below

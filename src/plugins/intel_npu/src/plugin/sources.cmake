@@ -249,6 +249,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/serialization.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/spatial.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/spatial.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/tensor_alloc_modifiers.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/tensor_alloc_modifiers.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/unfold_sync_infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/unfold_sync_infer_request.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/util.cpp
