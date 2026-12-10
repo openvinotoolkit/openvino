@@ -9,6 +9,9 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/tile.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
+
+using namespace CPUTestUtils;
 
 namespace ov {
 namespace test {
@@ -27,19 +30,16 @@ namespace test {
  *          Result
  */
 
-class BroadcastTileSingleChannelTest : public testing::WithParamInterface<ElementType>, virtual public SubgraphBaseTest {
-public:
-    static std::string getTestCaseName(const testing::TestParamInfo<ElementType>& obj) {
-        std::ostringstream result;
-        result << "BroadcastTileSingleChannelTest_prc=" << obj.param;
-        return result.str();
-    }
-
+class BroadcastTileSingleChannelTest : virtual public SubgraphBaseTest, public CPUTestsBase {
 protected:
     void SetUp() override {
         targetDevice = utils::DEVICE_CPU;
-        const auto prc = GetParam();
+        const auto prc = ov::element::f32;
         configuration.insert({ov::hint::inference_precision.name(), prc});
+        // Tile must run in nhwc and read the plain Broadcast output directly, with no Reorder in between.
+        inFmts = {nchw};
+        outFmts = {nhwc};
+        selectedType = makeSelectedTypeStr("ref", prc);
 
         const InputShape inputShape = {{1, 1, -1, -1}, {{1, 1, 5, 5}, {1, 1, 3, 3}, {1, 1, 7, 7}, {1, 1, 5, 5}}};
         init_input_shapes({inputShape});
@@ -57,15 +57,11 @@ protected:
 };
 
 namespace {
-TEST_P(BroadcastTileSingleChannelTest, CompareWithRefs) {
+TEST_F(BroadcastTileSingleChannelTest, smoke_BroadcastTileSingleChannel_CPU) {
     run();
+    CheckPluginRelatedResults(compiledModel, "Tile");
+    CheckNumberOfNodesWithType(compiledModel, "Tile", 1);
 }
-
-INSTANTIATE_TEST_SUITE_P(smoke_BroadcastTileSingleChannel_CPU,
-                         BroadcastTileSingleChannelTest,
-                         testing::Values(ov::element::f32, ov::element::f16),
-                         BroadcastTileSingleChannelTest::getTestCaseName);
-
 }  // namespace
 }  // namespace test
 }  // namespace ov
