@@ -12,12 +12,8 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/hard_sigmoid.hpp"
-#include "openvino/op/less.hpp"
 #include "openvino/op/less_eq.hpp"
-#include "openvino/op/log.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/negative.hpp"
-#include "openvino/op/relu.hpp"
 #include "openvino/op/round.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/subtract.hpp"
@@ -48,30 +44,6 @@ OutputVector translate_in_f32(const NodeContext& context, Body body) {
 }
 
 }  // namespace
-
-// ggml softplus is log1p(exp(x)); v4::SoftPlus evaluates log(exp(x) + 1), which rounds to 0 below
-// x ~ -17 in f32. relu(x) + log1p(exp(-|x|)) keeps the tail, with a series for log1p of small y.
-OutputVector translate_unary_softplus(const NodeContext& context) {
-    num_inputs_check(context, 1, 1);
-    auto x = context.get_input(0);
-    const auto type = x.get_element_type();
-    auto y =
-        std::make_shared<ov::op::v0::Exp>(std::make_shared<ov::op::v0::Negative>(std::make_shared<ov::op::v0::Abs>(x)));
-    // y - y^2/2 + y^3/3 - y^4/4: relative error below 2e-9 for y < 0.01.
-    Output<Node> series = std::make_shared<ov::op::v1::Multiply>(y, scalar(type, 0.25f));
-    series = std::make_shared<ov::op::v1::Subtract>(scalar(type, 1.0f / 3), series);
-    series =
-        std::make_shared<ov::op::v1::Subtract>(scalar(type, 0.5f), std::make_shared<ov::op::v1::Multiply>(y, series));
-    series =
-        std::make_shared<ov::op::v1::Subtract>(scalar(type, 1.0f), std::make_shared<ov::op::v1::Multiply>(y, series));
-    series = std::make_shared<ov::op::v1::Multiply>(y, series);
-    auto direct = std::make_shared<ov::op::v0::Log>(std::make_shared<ov::op::v1::Add>(scalar(type, 1.0f), y));
-    auto log1p = std::make_shared<ov::op::v1::Select>(std::make_shared<ov::op::v1::Less>(y, scalar(type, 0.01f)),
-                                                      series,
-                                                      direct);
-    auto res = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v0::Relu>(x), log1p);
-    return rename_outputs_with_suffix({res}, context.get_name());
-}
 
 // ggml_vec_expm1_f32 uses expm1f; exp(x) - 1 loses a small x, so |x| <= 0.5 takes the Taylor series.
 OutputVector translate_unary_expm1(const NodeContext& context) {

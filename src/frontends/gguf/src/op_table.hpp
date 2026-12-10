@@ -75,7 +75,6 @@ GGUF_OP_CONVERTER(translate_unary_relu);
 GGUF_OP_CONVERTER(translate_unary_tanh);
 GGUF_OP_CONVERTER(translate_unary_sigmoid);
 GGUF_OP_CONVERTER(translate_unary_elu);
-GGUF_OP_CONVERTER(translate_unary_softplus);
 GGUF_OP_CONVERTER(translate_unary_expm1);
 GGUF_OP_CONVERTER(translate_unary_hardsigmoid);
 GGUF_OP_CONVERTER(translate_unary_round);

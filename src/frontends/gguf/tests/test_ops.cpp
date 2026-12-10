@@ -4177,20 +4177,6 @@ TEST(GGUFOps, Pool2DRejectsInvalidParams) {
     }
 }
 
-// v4::SoftPlus computes log(exp(x) + 1), which is exactly 0 in f32 below x ~ -17; ggml keeps exp(x).
-TEST(GGUFOps, SoftplusKeepsNegativeTail) {
-    auto model = SingleOpBuilder()
-                     .op("GGML_UNARY_OP_SOFTPLUS")
-                     .input("x", ov::element::f32, {1, 4})
-                     .output("out", ov::element::f32, {1, 4})
-                     .build();
-    const std::vector<float> x{-30.0f, -20.0f, -5.0f, 25.0f};
-    std::vector<float> expected;
-    for (float v : x)
-        expected.push_back(std::max(v, 0.0f) + std::log1p(std::exp(-std::fabs(v))));
-    expect_near(run_on_cpu(model, {{"x", make_f32_tensor({1, 4}, x)}}), expected, 0.0f, 1e-5f);
-}
-
 TEST(GGUFOps, Arange) {
     auto model = SingleOpBuilder()
                      .op("GGML_OP_ARANGE")

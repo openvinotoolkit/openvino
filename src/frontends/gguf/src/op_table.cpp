@@ -23,6 +23,7 @@
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/sign.hpp"
 #include "openvino/op/sin.hpp"
+#include "openvino/op/softplus.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
 #include "utils.hpp"
@@ -116,7 +117,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_UNARY_OP_SGN", op::translate_1to1_match_1_input<v0::Sign>},
         {"GGML_UNARY_OP_SIGMOID", op::translate_1to1_match_1_input<v0::Sigmoid>},
         {"GGML_UNARY_OP_SILU", op::translate_unary_silu},
-        {"GGML_UNARY_OP_SOFTPLUS", op::translate_unary_softplus},
+        {"GGML_UNARY_OP_SOFTPLUS", op::translate_1to1_match_1_input<v4::SoftPlus>},
         {"GGML_UNARY_OP_TANH", op::translate_1to1_match_1_input<v0::Tanh>},
     };
 }
