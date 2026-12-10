@@ -205,7 +205,7 @@ graph {
             dim_value: 1
           }
           dim {
-            dim_value: 8
+            dim_value: 6
           }
           dim {
             dim_value: 8
@@ -227,7 +227,7 @@ graph {
             dim_value: 1
           }
           dim {
-            dim_value: 8
+            dim_value: 6
           }
           dim {
             dim_value: 8

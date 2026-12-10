@@ -11207,7 +11207,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_mla_missing_scale_throws) {
 namespace {
 // Static past (4 rows) + 2 new tokens without query_seqlens: ORT sizes present as max(past_rows,
 // total_sequence_length), so it grows to past + new when total_sequence_length says so.
-void add_gqa_present_growth_inputs(ov::test::TestCase& test_case, int total, int total_sequence_length = 0) {
+void add_gqa_present_growth_inputs(ov::test::TestCase& test_case, int total) {
     test_case.add_input<float>(Shape{1, 2, 16},
                                {-0.90f, -0.53f, -0.16f, 0.21f, 0.58f, 0.95f,  -0.68f, -0.31f, 0.06f, 0.43f, 0.80f,
                                 -0.83f, -0.46f, -0.09f, 0.28f, 0.65f, -0.98f, -0.61f, -0.24f, 0.13f, 0.50f, 0.87f,
@@ -11255,30 +11255,30 @@ void add_gqa_present_growth_inputs(ov::test::TestCase& test_case, int total, int
                                 -0.23f, 0.14f, 0.51f, 0.88f, -0.75f, -0.38f, -0.01f, 0.36f, 0.73f, -0.90f, -0.53f,
                                 -0.16f, 0.21f, 0.58f, 0.95f, -0.68f, -0.31f, 0.06f,  0.43f, 0.80f, -0.83f});
     test_case.add_input<int>(Shape{1}, {total - 1});
-    test_case.add_input<int>(Shape{}, {total_sequence_length ? total_sequence_length : total});
+    test_case.add_input<int>(Shape{}, {total});
 }
 
-void add_gqa_present_grown_outputs(ov::test::TestCase& test_case, size_t capacity = 6) {
+void add_gqa_present_grown_outputs(ov::test::TestCase& test_case) {
     test_case.add_expected_output<float>(
         Shape{1, 2, 16},
         {-0.054015f, 0.068263f,  0.211721f,  0.097038f,  -0.574015f, -0.204015f, 0.165985f, 0.061721f,
          0.286976f,  0.195574f,  -0.227722f, -0.118086f, -0.233024f, 0.136976f,  0.506976f, -0.377722f,
          0.050536f,  -0.041005f, 0.143252f,  0.099338f,  -0.469464f, -0.099464f, 0.020068f, -0.006748f,
          0.352888f,  0.053095f,  -0.237371f, -0.093150f, -0.167112f, 0.202888f,  0.302305f, -0.387371f});
-    std::vector<float> present_key = {-0.70f, -0.33f, 0.04f,  0.41f,  0.78f,  -0.85f, -0.48f, -0.11f, 0.26f,  0.63f,
-                                      -1.00f, -0.63f, -0.26f, 0.11f,  0.48f,  0.85f,  -0.78f, -0.41f, -0.04f, 0.33f,
-                                      0.70f,  -0.93f, -0.56f, -0.19f, 0.18f,  0.55f,  0.92f,  -0.71f, -0.34f, 0.03f,
-                                      0.40f,  0.77f,  -0.50f, -0.13f, 0.24f,  0.61f,  0.98f,  -0.65f, -0.28f, 0.09f,
-                                      0.46f,  0.83f,  -0.80f, -0.43f, -0.06f, 0.31f,  0.68f,  -0.95f};
-    present_key.resize(capacity * 8, 0.0f);
-    test_case.add_expected_output<float>(Shape{1, 1, capacity, 8}, present_key);
-    std::vector<float> present_value = {-0.30f, 0.07f,  0.44f,  0.81f,  -0.82f, -0.45f, -0.08f, 0.29f,  0.66f, -0.97f,
-                                        -0.60f, -0.23f, 0.14f,  0.51f,  0.88f,  -0.75f, -0.38f, -0.01f, 0.36f, 0.73f,
-                                        -0.90f, -0.53f, -0.16f, 0.21f,  0.58f,  0.95f,  -0.68f, -0.31f, 0.06f, 0.43f,
-                                        0.80f,  -0.83f, -0.10f, 0.27f,  0.64f,  -0.99f, -0.62f, -0.25f, 0.12f, 0.49f,
-                                        0.86f,  -0.77f, -0.40f, -0.03f, 0.34f,  0.71f,  -0.92f, -0.55f};
-    present_value.resize(capacity * 8, 0.0f);
-    test_case.add_expected_output<float>(Shape{1, 1, capacity, 8}, present_value);
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 6, 8},
+        std::vector<float>{-0.70f, -0.33f, 0.04f,  0.41f,  0.78f,  -0.85f, -0.48f, -0.11f, 0.26f,  0.63f,
+                           -1.00f, -0.63f, -0.26f, 0.11f,  0.48f,  0.85f,  -0.78f, -0.41f, -0.04f, 0.33f,
+                           0.70f,  -0.93f, -0.56f, -0.19f, 0.18f,  0.55f,  0.92f,  -0.71f, -0.34f, 0.03f,
+                           0.40f,  0.77f,  -0.50f, -0.13f, 0.24f,  0.61f,  0.98f,  -0.65f, -0.28f, 0.09f,
+                           0.46f,  0.83f,  -0.80f, -0.43f, -0.06f, 0.31f,  0.68f,  -0.95f});
+    test_case.add_expected_output<float>(
+        Shape{1, 1, 6, 8},
+        std::vector<float>{-0.30f, 0.07f,  0.44f,  0.81f,  -0.82f, -0.45f, -0.08f, 0.29f,  0.66f, -0.97f,
+                           -0.60f, -0.23f, 0.14f,  0.51f,  0.88f,  -0.75f, -0.38f, -0.01f, 0.36f, 0.73f,
+                           -0.90f, -0.53f, -0.16f, 0.21f,  0.58f,  0.95f,  -0.68f, -0.31f, 0.06f, 0.43f,
+                           0.80f,  -0.83f, -0.10f, 0.27f,  0.64f,  -0.99f, -0.62f, -0.25f, 0.12f, 0.49f,
+                           0.86f,  -0.77f, -0.40f, -0.03f, 0.34f,  0.71f,  -0.92f, -0.55f});
 }
 }  // namespace
 
@@ -11325,14 +11325,24 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_runtime_capacity_static) {
     test_case.run_with_tolerance_as_fp();
 }
 
-// query_seqlens with a statically declared present capacity (8) above the static past (4 rows): present stays a
+// query_seqlens with a statically declared present capacity (6) above the static past (4 rows): present stays a
 // static buffer of that capacity instead of max(past_rows, total_sequence_length) sized at runtime.
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_query_seqlens_declared_capacity) {
     const auto model = convert_model("com.microsoft/gqa_query_seqlens_declared_capacity.onnx");
-    EXPECT_EQ(model->get_output_partial_shape(1), (PartialShape{1, 1, 8, 8}));
+    EXPECT_EQ(model->get_output_partial_shape(1), (PartialShape{1, 1, 6, 8}));
     auto test_case = ov::test::TestCase(model, s_device);
-    add_gqa_present_growth_inputs(test_case, 6, 8);
+    add_gqa_present_growth_inputs(test_case, 6);
     test_case.add_input<int>(Shape{1}, {2});
-    add_gqa_present_grown_outputs(test_case, 8);
+    add_gqa_present_grown_outputs(test_case);
+    test_case.run_with_tolerance_as_fp();
+}
+
+// A declared present_key length ORT can never produce (past + new + 1): ORT still returns its runtime-sized
+// max(past_rows, total_sequence_length) present, so OV does too.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gqa_present_declared_unreachable) {
+    const auto model = convert_model("com.microsoft/gqa_present_declared_unreachable.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    add_gqa_present_growth_inputs(test_case, 6);
+    add_gqa_present_grown_outputs(test_case);
     test_case.run_with_tolerance_as_fp();
 }
