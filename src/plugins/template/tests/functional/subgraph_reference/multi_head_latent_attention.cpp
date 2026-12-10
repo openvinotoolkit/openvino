@@ -12,13 +12,13 @@
 #include <string>
 #include <vector>
 
-#include "common_test_utils/mla_reference.hpp"
 #include "common_test_utils/ov_plugin_cache.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/reference/multi_head_latent_attention.hpp"
 #include "openvino/runtime/core.hpp"
 
 namespace {
@@ -155,8 +155,16 @@ TEST_P(MlaTemplateTest, MatchesOracle) {
 
     const size_t present_len = p.past_len ? std::max<size_t>(p.total, p.past_len) : p.seq;
     ASSERT_EQ(request.get_output_tensor(1).get_shape(), (ov::Shape{p.batch, 1, present_len, D}));
-    std::vector<float> ref_out, ref_present;
-    ov::test::utils::mla_reference(p, q_data, k_data, past_data, ref_out, ref_present, present_len);
+    std::vector<float> ref_out(p.batch * p.seq * N * p.v_head_size), ref_present(p.batch * present_len * D);
+    ov::reference::multi_head_latent_attention(
+        q_data.data(),
+        k_data.data(),
+        past_data.data(),
+        seqlens.data(),
+        p.total,
+        ref_out.data(),
+        ref_present.data(),
+        {p.batch, p.seq, p.past_len, present_len, N, D, p.v_head_size, p.v_offset, p.scale});
 
     const auto out = to_float(request.get_output_tensor(0));
     const auto present = to_float(request.get_output_tensor(1));
