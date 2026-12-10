@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <set>
@@ -462,7 +464,13 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
                              get_engine().is_the_same_buffer(*prev_mem, *new_mem) &&
                              compare_expanded_layout(prev_mem->get_layout(), new_mem->get_layout());
     if (!same_buffer) {
-        invalidate_recording();
+        // A dynamic replay needs no invalidation: users of the input see MEMORY_CHANGED, cannot skip prepare and so are
+        // not replayed
+        if (_record_replay_session) {
+            _record_replay_session->invalidate();
+        }
+        // Users that skip prepare_primitive() rebind their arguments only after a memory change of their inputs
+        input->set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
 
     if (was_unallocated) {
@@ -1147,6 +1155,131 @@ bool network::has_event(const primitive_id& id) const {
 }
 
 namespace {
+bool skip_prepare_disabled_by_env() {
+    static const bool disabled = [] {
+        const char* v = std::getenv("OV_GPU_DISABLE_SKIP_PREPARE");
+        return v != nullptr && std::string(v) != "0";
+    }();
+    return disabled;
+}
+}  // namespace
+
+void network::execute_dynamic_replay(const std::vector<event::ptr>& events) {
+    static const int stats = [] {
+        const char* v = std::getenv("OV_GPU_DYNAMIC_REPLAY_STATS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    auto& session = *_dynamic_replay_session;
+    _skip_prepare_enabled = !skip_prepare_disabled_by_env();
+    set_arguments();
+    _static_impls_ahead_predicted.clear();
+    _static_impls_ahead.clear();
+
+    // Replay the segments of the previous recording, or record new ones while executing as usual. After a fragmented
+    // recording the network executes without recording for a while.
+    const bool replaying = session.valid();
+    const bool recording = !replaying && _dynamic_replay_backoff == 0;
+    if (recording) {
+        session.start_recording();
+    } else if (!replaying) {
+        _dynamic_replay_backoff--;
+    }
+    const auto& segments = session.segments();
+    size_t next_segment = 0;
+    bool replay_broken = false;
+    size_t replayed_prims = 0;
+    size_t replayed_segments = 0;
+    // Primitives executed one by one although they could have been recorded
+    size_t missed_prims = 0;
+    size_t pos = 0;
+    auto it = _exec_order.begin();
+    try {
+        while (it != _exec_order.end()) {
+            if (replaying && !replay_broken && next_segment < segments.size() && segments[next_segment].begin == pos) {
+                const auto& seg = segments[next_segment];
+                // Primitives of a segment are not prepared, so their own flags stay clear; only primitives executed
+                // before them in this iteration can have changed their inputs
+                auto seg_end = it;
+                bool stable = true;
+                for (size_t p = seg.begin; p < seg.end; ++p, ++seg_end) {
+                    if (!(_skip_prepare_enabled && (*seg_end)->can_skip_prepare() && (*seg_end)->is_replayable())) {
+                        stable = false;
+                        break;
+                    }
+                }
+                if (stable) {
+                    for (auto p = it; p != seg_end; ++p) {
+                        (*p)->clear_events();
+                    }
+                    session.replay(seg);
+                    replayed_prims += seg.end - seg.begin;
+                    replayed_segments++;
+                    it = seg_end;
+                    pos = seg.end;
+                    next_segment++;
+                    continue;
+                }
+                // The rest of this iteration executes as usual, the next one records again
+                replay_broken = true;
+                session.invalidate();
+            }
+
+            auto& inst = **it;
+            NODE_DEBUG(inst);
+            inst.clear_events();
+            if (inst.is_input()) {
+                inst.add_dep_events(events);
+            }
+            const bool skip_prepare = _skip_prepare_enabled && inst.can_skip_prepare();
+            if (replaying && !replay_broken && skip_prepare && inst.is_replayable()) {
+                missed_prims++;
+            }
+            if (recording) {
+                const bool record = skip_prepare && inst.is_replayable();
+                if (record && !session.in_segment()) {
+                    session.begin_segment(pos);
+                } else if (!record && session.in_segment()) {
+                    session.end_segment(pos);
+                }
+            }
+            if (skip_prepare) {
+                inst.prepare_primitive_skipped();
+            } else {
+                inst.prepare_primitive();
+            }
+            inst.execute();
+            ++it;
+            ++pos;
+        }
+        if (recording) {
+            session.finish_recording(pos);
+            if (session.fragmented()) {
+                _dynamic_replay_backoff = dynamic_replay_backoff_iterations;
+            }
+        } else if (replaying && !replay_broken && missed_prims > replayed_prims) {
+            // A recording made while the shapes were still settling (e.g. the first decode step after a prefill) covers
+            // fewer primitives than are stable now: record again
+            session.invalidate();
+        }
+    } catch (...) {
+        if (session.in_segment()) {
+            session.end_segment(pos);
+        }
+        session.invalidate();
+        throw;
+    }
+
+    if (stats > 0 && (++_dynamic_replay_iter % 32 == 0 || stats > 1)) {
+        std::cerr << "[GPU] dynamic replay: iteration " << _dynamic_replay_iter << ", "
+                  << (replaying ? (replay_broken ? "replay broken" : "replayed")
+                                : (!recording ? "not recording" : (session.valid() ? "recorded" : (session.fragmented() ? "fragmented" : "recording failed"))))
+                  << ", "
+                  << (replaying ? replayed_segments : segments.size()) << " segments, " << replayed_prims << " of " << _exec_order.size()
+                  << " primitives replayed, " << missed_prims << " missed" << std::endl;
+    }
+}
+
+namespace {
 struct predicted_static_impl {
     const primitive_inst* inst;
     kernel_impl_params params;
@@ -1378,6 +1511,14 @@ std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const ke
 }
 
 void network::execute_impl(const std::vector<event::ptr>& events) {
+    if (_dynamic_replay_session) {
+        execute_dynamic_replay(events);
+        get_stream().flush();
+        for (auto& inst : _exec_order) {
+            inst->reset_flags();
+        }
+        return;
+    }
     bool is_recording = false;
     if (_record_replay_session) {
         if (_record_replay_session->replay(events, _exec_order)) {
@@ -1398,6 +1539,19 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         const size_t flush_frequency = needs_flushing ? 16 : 0;
         size_t executed_prims = 0;
 
+        // In a dynamic network most primitives keep the same shapes from one iteration to the next (e.g. everything but the
+        // attention / KV cache / mask cone of an LLM decode step). Those reuse the result of their previous prepare_primitive().
+        const bool skip_prepare_disabled = skip_prepare_disabled_by_env();
+        static const int skip_prepare_stats = [] {
+            const char* v = std::getenv("OV_GPU_SKIP_PREPARE_STATS");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        // Internal networks (loop bodies, unfused subgraphs) rebind their inputs and outputs on every execution
+        _skip_prepare_enabled = _is_dynamic && !_internal && !skip_prepare_disabled && !is_recording;
+        const bool print_stats = skip_prepare_stats > 0 && _skip_prepare_enabled && (++_skip_prepare_stats_iter % 32 == 0);
+        size_t skipped_prepares = 0;
+        std::map<std::string, size_t> prepared_types;
+
         for (auto& inst : _exec_order) {
             NODE_DEBUG(*inst);
             OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::intel_gpu_op, openvino::itt::handle(inst->id()));
@@ -1411,12 +1565,27 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                 inst->add_dep_events(events);
             }
 
-            inst->prepare_primitive();
+            if (_skip_prepare_enabled && inst->can_skip_prepare()) {
+                inst->prepare_primitive_skipped();
+                skipped_prepares++;
+            } else {
+                if (print_stats && skip_prepare_stats > 1) {
+                    prepared_types[inst->get_node().get_primitive()->type_string()]++;
+                }
+                inst->prepare_primitive();
+            }
             inst->execute();
 
             executed_prims++;
             if (needs_flushing && executed_prims % flush_frequency == 0) {
                 get_stream().flush();
+            }
+        }
+        if (print_stats) {
+            std::cerr << "[GPU] skip prepare: iteration " << _skip_prepare_stats_iter << ", " << skipped_prepares << " of " << executed_prims
+                      << " primitives reused their previous preparation" << std::endl;
+            for (const auto& [type, count] : prepared_types) {
+                std::cerr << "[GPU]   prepared " << type << ": " << count << std::endl;
             }
         }
     } catch (...) {
@@ -1445,9 +1614,23 @@ void network::invalidate_recording() {
     if (_record_replay_session) {
         _record_replay_session->invalidate();
     }
+    if (_dynamic_replay_session) {
+        _dynamic_replay_session->invalidate();
+    }
 }
 
 void network::prepare_record_replay() {
+    // Dynamic record & replay of the primitives that skip prepare, for dynamic networks on streams that can record
+    static const bool dynamic_replay_requested = [] {
+        const char* v = std::getenv("OV_GPU_DYNAMIC_REPLAY");
+        return v != nullptr && std::string(v) != "0";
+    }();
+    if (dynamic_replay_requested && !_internal && _is_dynamic && _stream->get_recorder() != nullptr &&
+        _stream->get_queue_type() == QueueTypes::in_order && _stream->get_sync_method() == cldnn::SyncMethods::none) {
+        _dynamic_replay_session = std::make_shared<dynamic_replay_session>(*_stream);
+        return;
+    }
+
     bool use_record_replay = get_config().get_record_replay();
     bool skip_model_check = GPU_DEBUG_VALUE_OR(get_config().get_record_replay_dynamic(), false);
     bool should_use_record_replay = !_internal && (use_record_replay || skip_model_check);

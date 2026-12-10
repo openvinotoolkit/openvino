@@ -53,4 +53,59 @@ private:
     bool _valid = false;
 };
 
+/// @brief Record and replay of the stable parts of a dynamic network execution.
+/// @details In a dynamic network that runs the same shapes again (e.g. an LLM decode step) most primitives reuse their
+/// previous preparation (primitive_inst::can_skip_prepare()) and enqueue exactly the same commands as before. Each
+/// maximal run of such primitives in the execution order is recorded into its own command list while it executes; the
+/// primitives in between run as usual. Later executions verify that every primitive of a run still skips prepare and
+/// submit its command list instead of executing the primitives one by one.
+class dynamic_replay_session {
+public:
+    using ptr = std::shared_ptr<dynamic_replay_session>;
+    /// @brief A run [begin, end) of execution order positions and the commands they enqueued
+    struct segment {
+        size_t begin = 0;
+        size_t end = 0;
+        std::shared_ptr<command_list> cmd_list;
+    };
+
+    explicit dynamic_replay_session(stream& s);
+
+    /// @brief Whether the segments of the last recording can be replayed
+    bool valid() const { return _valid; }
+    /// @brief Whether the last recording was rejected for consisting of many short segments
+    bool fragmented() const { return _fragmented; }
+    void invalidate() { _valid = false; }
+    const std::vector<segment>& segments() const { return _segments; }
+
+    /// @brief Starts a new recording of the next execution; the previous segments are dropped
+    void start_recording();
+    /// @brief Starts recording the commands of a run that begins at position pos
+    void begin_segment(size_t pos);
+    bool in_segment() const { return _in_segment; }
+    /// @brief Ends the current run before position pos and submits its commands
+    void end_segment(size_t pos);
+    /// @brief Ends the recording; the segments become valid if every run was recorded completely
+    void finish_recording(size_t exec_order_size);
+
+    /// @brief Submits the recorded commands of a segment
+    void replay(const segment& seg);
+
+private:
+    // A recording is replayed only if its segments hold this many primitives on average
+    static constexpr size_t min_prims_per_segment = 16;
+    // A recording with fewer segments that is rejected is not fragmented, just made before the shapes settled
+    static constexpr size_t min_fragmented_segments = 32;
+
+    stream& _stream;
+    command_recorder& _recorder;
+    std::vector<segment> _segments;
+    // Command lists of previous recordings, reused by the next one
+    std::vector<std::shared_ptr<command_list>> _cmd_lists;
+    bool _valid = false;
+    bool _fragmented = false;
+    bool _in_segment = false;
+    bool _recording_failed = false;
+};
+
 }  // namespace cldnn

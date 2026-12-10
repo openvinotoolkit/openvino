@@ -869,6 +869,8 @@ dnnl::algorithm convert_activation_func(cldnn::activation_func func) {
         return dnnl::algorithm::eltwise_square;
     case cldnn::activation_func::hard_sigmoid:
         return dnnl::algorithm::eltwise_hardsigmoid;
+    case cldnn::activation_func::softplus:
+        return dnnl::algorithm::eltwise_soft_relu;
     // Activations that are undef algorithms must be converted to other activations before pushing to post-op.
     case cldnn::activation_func::hsigmoid:
         return dnnl::algorithm::undef;

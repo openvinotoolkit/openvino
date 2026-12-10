@@ -28,6 +28,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
@@ -135,6 +136,25 @@ bool has_same_leading_dims(const ov::PartialShape& ps, const ov::PartialShape& r
         }
     }
     return true;
+}
+
+/// The [*, D] (or [*, C]) source the WRITE kernel reads for a broadcast view [*, 1, D] (or [*, C, 1]). The view's own source
+/// is used when it has the residual's rank. Otherwise the source has other leading dimensions, e.g. the [T, D] tokens of an
+/// MoE block whose reshape back to [B, L, D] was merged into the view once L became static (PA): the view without its
+/// singleton axis is then the same rows with the residual's leading dimensions.
+ov::Output<ov::Node> write_source(const ov::Output<ov::Node>& src,
+                                  const ov::Output<ov::Node>& view,
+                                  int64_t singleton_axis,
+                                  const ov::PartialShape& residual_ps) {
+    const auto& src_ps = src.get_partial_shape();
+    if (src_ps.rank().is_static() && residual_ps.rank().is_static() && src_ps.size() == residual_ps.size()) {
+        return src;
+    }
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {singleton_axis});
+    auto squeeze = std::make_shared<ov::op::v0::Squeeze>(view, axis);
+    squeeze->set_friendly_name(view.get_node()->get_friendly_name() + "/gr_write_source");
+    ov::copy_runtime_info(view.get_node_shared_ptr(), squeeze);
+    return squeeze;
 }
 
 /// The kernels are f16-only; fusing an f32 (or other) subgraph would produce a node with
@@ -776,8 +796,6 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
         }
 
         ov::Output<ov::Node> residual_out;
-        const ov::Output<ov::Node> y_out = pm.at(y_src);
-        const ov::Output<ov::Node> gate_out = pm.at(write_gate);
 
         if (pm.count(result_a) != 0) {
             // Case A: residual_3d's own split additionally proves the geometry matches
@@ -801,7 +819,9 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
         }
 
         // The kernel walks the residual's rows, so Y and the gate must share its leading dimensions.
-        if (!has_same_leading_dims(y_src_ps, residual_ps) || !has_same_leading_dims(gate_src_ps, residual_ps)) {
+        const auto y_out = write_source(pm.at(y_src), pm.at(y_3d), -2, residual_ps);
+        const auto gate_out = write_source(pm.at(write_gate), pm.at(gate_3d), -1, residual_ps);
+        if (!has_same_leading_dims(y_out.get_partial_shape(), residual_ps) || !has_same_leading_dims(gate_out.get_partial_shape(), residual_ps)) {
             return false;
         }
 

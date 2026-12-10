@@ -77,7 +77,12 @@ void ze_command_list::enqueue_impl() {
     ze_command_list_handle_t enqueued_cmd_list = _cmd_list.handle();
     auto event = std::static_pointer_cast<ze_base_event>(ze_stream.create_base_event());
     auto* event_handle = event->get_handle();
-    OV_ZE_EXPECT(zeCommandListImmediateAppendCommandListsWithParameters(imm_cmd_list, 1, &enqueued_cmd_list, nullptr, event_handle, 0, nullptr));
+    auto result = zeCommandListImmediateAppendCommandListsWithParameters(imm_cmd_list, 1, &enqueued_cmd_list, nullptr, event_handle, 0, nullptr);
+    if (result == ZE_RESULT_ERROR_UNSUPPORTED_FEATURE) {
+        // Loaders older than Level Zero 1.16 have only the deprecated experimental entry point
+        result = zeCommandListImmediateAppendCommandListsExp(imm_cmd_list, 1, &enqueued_cmd_list, event_handle, 0, nullptr);
+    }
+    OV_ZE_EXPECT(result);
     _event = event;
 }
 

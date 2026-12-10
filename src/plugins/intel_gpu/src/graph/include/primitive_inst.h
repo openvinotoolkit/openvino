@@ -329,6 +329,16 @@ public:
     void reset_out_event();
 
     void prepare_primitive();
+    // Skip-prepare path of the network execution loop: true if nothing this primitive depends on has changed since its
+    // previous, fully prepared execution (no shape or memory change of its inputs, no flags raised on it, outputs still
+    // bound). Its shapes, implementation, output memory and kernel arguments are then still valid and
+    // prepare_primitive_skipped() replaces prepare_primitive().
+    bool can_skip_prepare() const;
+    void prepare_primitive_skipped();
+    // Dynamic record & replay: whether an execution of this primitive that skips prepare (can_skip_prepare()) enqueues
+    // the same commands as its previous one and does nothing else, so that a recording of those commands can be
+    // submitted instead of calling execute()
+    bool is_replayable() const;
     void execute();
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);
@@ -470,6 +480,19 @@ protected:
 
     // Buffer to store actual shapes of dynamic tensor which is automatically asigned as 1st argument to shape agnostic kernels
     memory::ptr _shape_info_memory = nullptr;
+
+    // Skip-prepare state (see can_skip_prepare()). _skip_prepare_ready is set at the end of a full prepare_primitive()
+    // whose result may be reused by the next iterations. _skip_prepare_allowed caches the checks that do not change after
+    // the network is built (-1: not evaluated yet). _skip_prepare_shape_deps lists the inputs whose values (computed by
+    // a shape_of subgraph on host) feed the shape inference of this primitive.
+    bool _skip_prepare_ready = false;
+    int8_t _skip_prepare_allowed = -1;
+    std::vector<size_t> _skip_prepare_shape_deps;
+    mutable int8_t _skip_shape_of_subgraph_allowed = -1;
+    bool shape_of_subgraph_skip_allowed() const;
+    bool skip_prepare_allowed();
+    void update_skip_prepare_state();
+    static bool changed_for_users(const primitive_inst* inst);
 
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;

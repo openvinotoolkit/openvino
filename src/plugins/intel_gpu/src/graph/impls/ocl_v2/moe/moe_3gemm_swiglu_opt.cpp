@@ -704,9 +704,11 @@ class moe_3gemm_swiglu_opt_impl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::MoE3GemmSwigluImpl)
 
-    // Routing/expert selection is read back to the host (topk_ids, expert masks)
+    // Routing/expert selection is read back to the host (topk_ids, expert masks) on the prefill and offloaded paths. The
+    // batched GEMV paths with resident experts read the topk ids on the GPU only, so a recorded execution stays valid as
+    // long as the primitive is not prepared again (same token count, same buffers).
     bool supports_replay() const override {
-        return false;
+        return _last_exec_replay_safe;
     }
 
     Stage::Ptr gather = make_stage<MoE3GemmSwigluGather>();
@@ -1142,6 +1144,8 @@ public:
     ov::op::internal::MOE::Activation_type _activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
 
     bool _has_shared_expert = false;
+    // Whether the last execute() took a path without host-side routing logic (see supports_replay())
+    bool _last_exec_replay_safe = false;
     // Shared expert primitives
     std::shared_ptr<onednn_linear> _shared_gate_proj;
     std::shared_ptr<onednn_linear> _shared_up_proj;
@@ -3162,6 +3166,7 @@ public:
         // Batched GEMV: for small token counts (including single token, MTP/speculative decoding),
         // use optimized GEMV kernels with batch dimension. Avoids gather/scatter overhead.
         const MoeGemmImpl impl = select_impl(token_num);
+        _last_exec_replay_safe = (impl == MoeGemmImpl::batched_gemv || impl == MoeGemmImpl::int3_batched_gemv) && !_weight_provider->is_offloaded();
         if (impl == MoeGemmImpl::batched_gemv) {
             return exec_batched_gemv(events, instance, scratch, token_num);
         }
