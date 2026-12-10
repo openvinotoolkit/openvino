@@ -534,8 +534,6 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                 inferencePrecision = ov::element::f16;
             }
 #    if defined(OPENVINO_ARCH_ARM64)
-            // enforce fp32 inference precision for dynamic quantization
-            // to preserve fp32 matmul output precision
             if (fcDynamicQuantizationGroupSizeSetExplicitly &&
                 fcDynamicQuantizationGroupSize == std::numeric_limits<uint64_t>::max()) {
                 inferencePrecision = ov::element::f32;

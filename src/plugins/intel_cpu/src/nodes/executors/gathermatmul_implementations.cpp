@@ -1,4 +1,5 @@
 // Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2026 FUJITSU LIMITED
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -7,6 +8,7 @@
 #include "nodes/executors/executor_implementation.hpp"
 #include "nodes/executors/gathermatmul_config.hpp"
 #include "nodes/executors/implementations.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "utils/arch_macros.h"
 
 #if defined(OV_CPU_WITH_DNNL) && defined(OPENVINO_ARCH_X86_64)
@@ -118,9 +120,12 @@ const std::vector<ExecutorImplementation<GatherMatmulAttrs>>& getImplementations
             OperationType::GatherMatmul,
             // supports
             [](const GatherMatmulConfig& config) -> bool {
-                VERIFY(all_of(f32, srcType(config), dstType(config)), UNSUPPORTED_SRC_PRECISIONS);
-                VERIFY(any_of(weiType(config), i8, i4, f32), UNSUPPORTED_WEI_PRECISIONS);
-                VERIFY(implication(hasBias(config), biaType(config) == f32), UNSUPPORTED_SRC_PRECISIONS);
+                // f32 or f16 activations; float weights must have the activation precision
+                VERIFY(all_of(f32, srcType(config), dstType(config)) || all_of(f16, srcType(config), dstType(config)),
+                       UNSUPPORTED_SRC_PRECISIONS);
+                VERIFY(any_of(weiType(config), i8, i4, srcType(config)), UNSUPPORTED_WEI_PRECISIONS);
+                VERIFY(implication(hasBias(config), any_of(biaType(config), f32, srcType(config))),
+                       UNSUPPORTED_SRC_PRECISIONS);
                 VERIFY(weiRank(config) == 3U, UNSUPPORTED_WEI_RANK);
                 VERIFY(GatherMatMulKleidiAIExecutor::supports(config), UNSUPPORTED_BY_EXECUTOR);
                 return true;

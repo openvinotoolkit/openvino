@@ -115,10 +115,24 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         if (!isSupportedOperation(op, errorMessage)) {
             return false;
         }
-        if (!hasArmISASupport(ArmISA::DOTPROD) && !hasArmISASupport(ArmISA::I8MM)) {
+        // Every quantized kernel pair runs a DotProd GEMV, so I8MM CPUs need DotProd as well.
+        if (!hasArmISASupport(ArmISA::DOTPROD)) {
             return false;
         }
         if (config.fcDynamicQuantizationGroupSize != std::numeric_limits<uint64_t>::max()) {
+            return false;
+        }
+        // KleidiAI reads every [N, K] row of 4-bit weights from a byte boundary, while OpenVINO stores them back to
+        // back, so an odd IC keeps the weights on the floating-point path.
+        if (op->get_input_element_type(WEIGHTS).bitwidth() == 4 && IC % 2 != 0) {
+            return false;
+        }
+        // KleidiAI has per-channel kernels, and group-wise kernels only for i4 with groups that are multiples of 32.
+        // Other groupings keep the weights on the floating-point path.
+        const bool isChannelWise = group_size == IC;
+        const bool isGroupWise =
+            op->get_input_element_type(WEIGHTS) == ov::element::i4 && IC % group_size == 0 && group_size % 32 == 0;
+        if (!isChannelWise && !isGroupWise) {
             return false;
         }
         // supports only symmetric quantization, only scales should be present.
@@ -143,7 +157,7 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
     using ov::element::Type_t;
 #ifdef OPENVINO_ARCH_X86_64
     return utils::supported_compressed_weights_types();
-#elif defined(OPENVINO_ARCH_ARM64)
+#elif defined(OV_CPU_WITH_KLEIDIAI)
     return {Type_t::i8, Type_t::i4};
 #else
     return {};
@@ -151,10 +165,13 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedWeightsTypes() {
 }
 
 ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
-#ifdef OPENVINO_ARCH_X86_64
+    using ov::element::Type_t;
+#if defined(OPENVINO_ARCH_X86_64)
     return utils::supported_compressed_activations_types();
+#elif defined(OV_CPU_WITH_KLEIDIAI)
+    return {Type_t::f32, Type_t::f16};
 #else
-    return {ov::element::f32};
+    return {Type_t::f32};
 #endif
 }
 

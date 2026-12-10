@@ -40,6 +40,7 @@
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "openvino/runtime/threading/cpu_message.hpp"
 #include "ov_ops/fully_connected.hpp"
@@ -107,7 +108,7 @@ ov::element::TypeVector FullyConnected::getSupportedCompressedActivationsTypes()
     // f16 is accepted only for fp8 weights, see isSupportedCompressedOperation()
     return {Type_t::f32, Type_t::bf16, Type_t::f16};
 #elif defined(OV_CPU_WITH_KLEIDIAI)
-    return {Type_t::f32};
+    return {Type_t::f32, Type_t::f16};
 #else
     return {};
 #endif
@@ -253,6 +254,14 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         }
 
         const auto weightsType = op->input(WEIGHTS).get_element_type();
+        // KleidiAI reads every row of 4-bit weights from a byte boundary, while OpenVINO stores them back to back, so
+        // odd rows keep the weights on the decompression path. Rows are IC long for [OC, IC] weights, and OC long for
+        // [IC, OC] weights, which arrive here behind a Transpose. Those are also read as [OC, IC] when the Transpose
+        // is not fused into the node, so they need both dimensions even.
+        const bool transposedWeights = ov::is_type<ov::op::v1::Transpose>(op->get_input_node_shared_ptr(WEIGHTS));
+        if (weightsType.bitwidth() == 4 && (IC % 2 != 0 || (transposedWeights && OC % 2 != 0))) {
+            return false;
+        }
         const bool hasWeightZeroPoints = op->get_input_size() > WEIGHT_ZERO_POINTS &&
                                          op->input(WEIGHT_ZERO_POINTS).get_element_type() != ov::element::dynamic;
 
@@ -504,6 +513,14 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 }
 
 bool FullyConnected::canFuse(const NodePtr& node) const {
+#if defined(OV_CPU_WITH_KLEIDIAI)
+    // Only Kleidiai kernels supports dynamic quantization for ARM and
+    // it doesn't support postOps fusion currently.
+    if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
+        context->getConfig().fcDynamicQuantizationGroupSize == UINT64_MAX) {
+        return false;
+    }
+#endif
     if (node->getType() == Type::FakeQuantize) {
         auto* fq = dynamic_cast<FakeQuantize*>(node.get());
         if (!fq) {
