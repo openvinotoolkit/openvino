@@ -413,6 +413,28 @@ ov_core_import_model(const ov_core_t* core,
                      ov_compiled_model_t** compiled_model);
 
 /**
+ * @brief Imports a compiled model from the previously exported one using an array of ov_property_t pairs.
+ * Non-variadic alternative that accepts import-time properties, compatible with all FFI callers.
+ * @ingroup ov_core_c_api
+ * @param core            A pointer to the ov_core_t instance.
+ * @param content         A pointer to content of the exported model.
+ * @param content_size    Number of bytes in the exported network.
+ * @param device_name     Name of a device to import a compiled model for.
+ * @param num_properties  Number of entries in the properties array.
+ * @param properties      Array of ov_property_t key/value pairs (may be NULL when num_properties is 0).
+ * @param compiled_model  A pointer to the newly created compiled_model.
+ * @return Status code of the operation: OK(0) for success.
+ */
+OPENVINO_C_API(ov_status_e)
+ov_core_import_model_props(const ov_core_t* core,
+                           const char* content,
+                           const size_t content_size,
+                           const char* device_name,
+                           const size_t num_properties,
+                           const ov_property_t* properties,
+                           ov_compiled_model_t** compiled_model);
+
+/**
  * @brief Returns device plugins version information.
  * Device name can be complex and identify multiple devices at once like `HETERO:CPU,GPU`;
  * in this case, std::map contains multiple entries, each per device.

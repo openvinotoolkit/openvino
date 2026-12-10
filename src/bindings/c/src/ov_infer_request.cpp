@@ -261,6 +261,19 @@ ov_status_e ov_infer_request_cancel(ov_infer_request_t* infer_request) {
     return ov_status_e::OK;
 }
 
+ov_status_e ov_infer_request_reset_state(ov_infer_request_t* infer_request) {
+    if (!infer_request) {
+        return ov_status_e::INVALID_C_PARAM;
+    }
+
+    try {
+        infer_request->object->reset_state();
+    }
+    CATCH_OV_EXCEPTIONS
+
+    return ov_status_e::OK;
+}
+
 ov_status_e ov_infer_request_start_async(ov_infer_request_t* infer_request) {
     if (!infer_request) {
         return ov_status_e::INVALID_C_PARAM;

@@ -251,6 +251,15 @@ OPENVINO_C_API(ov_status_e)
 ov_infer_request_cancel(ov_infer_request_t* infer_request);
 
 /**
+ * @brief Resets the states of all variables of the infer request to their initial values.
+ * @ingroup ov_infer_request_c_api
+ * @param infer_request A pointer to the ov_infer_request_t.
+ * @return Status code of the operation: OK(0) for success.
+ */
+OPENVINO_C_API(ov_status_e)
+ov_infer_request_reset_state(ov_infer_request_t* infer_request);
+
+/**
  * @brief Start inference of specified input(s) in asynchronous mode.
  * @ingroup ov_infer_request_c_api
  * @param infer_request A pointer to the ov_infer_request_t.

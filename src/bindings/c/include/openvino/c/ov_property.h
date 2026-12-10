@@ -128,6 +128,14 @@ OPENVINO_C_VAR(const char*)
 ov_property_key_cache_encryption_callbacks;
 
 /**
+ * @brief Write-only property<ov_file_handle_provider_t*> that supplies the weights file handle of a weightless
+ * model blob to NPUW. Intended for ov_core_import_model_props().
+ * @ingroup ov_property_c_api
+ */
+OPENVINO_C_VAR(const char*)
+ov_property_key_npuw_weights_handle_provider;
+
+/**
  * @brief Write-only property<string> to request the Quality of Service level of the device queues.
  * Supported values: "DEFAULT", "HIGH", "MEDIUM", "LOW", "UTILITY", "ECO". Setting "DEFAULT" reverts to the
  * driver/OS-selected level. Use ov_property_key_qos_info on the compiled model to query the effective level.
@@ -276,7 +284,8 @@ ov_property_key_intel_gpu_config_file;
  * The @c value field is a @c const void* that holds any property value. The library
  * interprets the value based on the @c key — string-valued properties pass a @c const char*,
  * GPU/OCL handle properties pass the raw handle pointer, and cache-encryption callbacks pass
- * a pointer to an @c ov_encryption_callbacks struct. This mirrors the existing variadic API where
+ * a pointer to an @c ov_encryption_callbacks struct, and the NPUW weights handle provider passes a pointer to an
+ * @c ov_file_handle_provider_t struct. This mirrors the existing variadic API where
  * the key determines the expected argument type. The struct size is exactly two pointers (16 bytes
  * on 64-bit) and will never change, making it fully ABI-stable across library versions.
  *
@@ -300,5 +309,6 @@ ov_property_key_intel_gpu_config_file;
  */
 typedef struct {
     const char* key;   /*!< Property key string (see @c ov_property_key_xxx constants). */
-    const void* value; /*!< Property value: @c const char* string, GPU/OCL handle, or @c ov_encryption_callbacks*. */
+    const void* value; /*!< Property value: @c const char* string, GPU/OCL handle, @c ov_encryption_callbacks* or
+                          @c ov_file_handle_provider_t*. */
 } ov_property_t;

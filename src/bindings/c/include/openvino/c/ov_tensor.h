@@ -93,6 +93,16 @@ OPENVINO_C_API(ov_status_e)
 ov_tensor_get_element_type(const ov_tensor_t* tensor, ov_element_type_e* type);
 
 /**
+ * @brief Get the strides of the tensor.
+ * @ingroup ov_tensor_c_api
+ * @param tensor A point to ov_tensor_t
+ * @param strides Strides in bytes, one per dimension. Release it with ov_shape_free().
+ * @return Status code of the operation: OK(0) for success.
+ */
+OPENVINO_C_API(ov_status_e)
+ov_tensor_get_strides(const ov_tensor_t* tensor, ov_shape_t* strides);
+
+/**
  * @brief Set string data for tensor
  * @ingroup ov_tensor_c_api
  * @param string_array Array of strings

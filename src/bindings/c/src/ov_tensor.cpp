@@ -135,6 +135,22 @@ ov_status_e ov_tensor_get_shape(const ov_tensor_t* tensor, ov_shape_t* shape) {
     return status;
 }
 
+ov_status_e ov_tensor_get_strides(const ov_tensor_t* tensor, ov_shape_t* strides) {
+    if (!tensor || !strides) {
+        return ov_status_e::INVALID_C_PARAM;
+    }
+    ov_status_e status = ov_status_e::OK;
+    try {
+        const auto tmp_strides = tensor->object->get_strides();
+        status = ov_shape_create(static_cast<int64_t>(tmp_strides.size()), nullptr, strides);
+        if (status == ov_status_e::OK) {
+            std::copy(tmp_strides.begin(), tmp_strides.end(), strides->dims);
+        }
+    }
+    CATCH_OV_EXCEPTIONS
+    return status;
+}
+
 ov_status_e ov_tensor_set_string_data(ov_tensor_t* tensor, const char** string_array, const size_t array_size) {
     if (!tensor || !string_array || tensor->object->get_element_type() != ov::element::string ||
         tensor->object->get_size() != array_size) {
