@@ -409,16 +409,50 @@ struct ptx_entry {
     size_t body_close = 0;            // index of the '}' that closes it
 };
 
-// The .entry definitions of `ptx`, in order. A parameter list holds no ')', so it ends at the first one after
-// '.entry name('; parameters are separated by ',', which neither a declaration nor the comment patch_ptx_local leaves
-// contains. A body can hold nested blocks (call sequences), so it ends at the brace that balances its opening one.
+// \s and [\w.$] as std::regex has them, with the characters of the C locale, for parse_ptx_entries.
+bool is_ptx_space(char c) {
+    return std::isspace(static_cast<unsigned char>(c)) != 0;
+}
+bool is_ptx_name_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '.' || c == '$';
+}
+
+// The .entry definitions of `ptx`, in order: '.entry', white space, the name ([\w.$]+), optional white space and the
+// parameter list in parentheses. A parameter list holds no ')', so it ends at the first one after '.entry name(';
+// parameters are separated by ',', which neither a declaration nor the comment patch_ptx_local leaves contains. A body
+// can hold nested blocks (call sequences), so it ends at the brace that balances its opening one.
+//
+// The PTX is scanned by hand rather than with std::regex: libstdc++ matches a repetition such as [^)]* with one
+// recursive call per character, so a parameter list of a few hundred parameters overflowed the stack of a build thread
+// (from 388 parameters on the 4 MB of a oneTBB worker), and the NVIDIA OpenCL compiler accepts up to 4095.
 std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
-    static const std::regex entry_re(R"(\.entry\s+([\w.$]+)\s*\(([^)]*)\))");
+    static constexpr char keyword[] = ".entry";
+    static constexpr size_t keyword_len = sizeof(keyword) - 1;
     std::vector<ptx_entry> entries;
-    for (std::sregex_iterator it(ptx.begin(), ptx.end(), entry_re), end; it != end; ++it) {
+    for (size_t pos = ptx.find(keyword); pos != std::string::npos;) {
+        size_t i = pos + keyword_len;
+        const size_t space_begin = i;
+        while (i < ptx.size() && is_ptx_space(ptx[i])) {
+            ++i;
+        }
+        const size_t name_begin = i;
+        while (i < ptx.size() && is_ptx_name_char(ptx[i])) {
+            ++i;
+        }
+        const size_t name_end = i;
+        while (i < ptx.size() && is_ptx_space(ptx[i])) {
+            ++i;
+        }
+        const size_t list_close = i < ptx.size() && ptx[i] == '(' ? ptx.find(')', i + 1) : std::string::npos;
+        // A '.entry' that does not go on so is no definition; the scan resumes after its first character.
+        if (name_begin == space_begin || name_end == name_begin || list_close == std::string::npos) {
+            pos = ptx.find(keyword, pos + 1);
+            continue;
+        }
+
         ptx_entry entry;
-        entry.name = (*it)[1].str();
-        const std::string params = (*it)[2].str();
+        entry.name = ptx.substr(name_begin, name_end - name_begin);
+        const std::string params = ptx.substr(i + 1, list_close - i - 1);
         // An empty list ('.entry name()', possibly with white space) is no parameter, not one empty one.
         size_t start = 0;
         while (params.find_first_not_of(" \t\r\n") != std::string::npos) {
@@ -429,7 +463,8 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
             }
             start = comma + 1;
         }
-        entry.body_open = ptx.find('{', static_cast<size_t>(it->position() + it->length()));
+        const size_t definition_end = list_close + 1;
+        entry.body_open = ptx.find('{', definition_end);
         OPENVINO_ASSERT(entry.body_open != std::string::npos, "[GPU] PTX entry point '", entry.name, "' has no body");
         int depth = 0;
         for (entry.body_close = entry.body_open; entry.body_close < ptx.size(); ++entry.body_close) {
@@ -441,6 +476,7 @@ std::vector<ptx_entry> parse_ptx_entries(const std::string& ptx) {
         }
         OPENVINO_ASSERT(entry.body_close < ptx.size(), "[GPU] PTX entry point '", entry.name, "' has an unterminated body");
         entries.push_back(std::move(entry));
+        pos = ptx.find(keyword, definition_end);
     }
     return entries;
 }
