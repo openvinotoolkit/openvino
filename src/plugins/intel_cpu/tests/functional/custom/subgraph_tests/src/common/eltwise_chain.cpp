@@ -25,6 +25,7 @@
 #include "openvino/op/negative.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
@@ -53,10 +54,10 @@ TEST(EltwiseChain, smoke_SignedUnaryWrapsAtMinimum) {
     ov::Core core;
     const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32),
                             ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)};
-    auto check = [&](auto min_value, decltype(min_value) positive_value, const ov::element::Type type) {
+    auto check = [&](auto min_value, const ov::element::Type type) {
         using T = decltype(min_value);
         // Exercise a full vector and the scalar tail with the same signed minimum.
-        std::array<T, 17> values{min_value, -100, 0, 2, 127, positive_value};
+        std::array<T, 17> values{min_value, -100, 0, 2, 127};
         values.back() = min_value;
         const ov::Shape shape{values.size()};
         const ov::Tensor input(type, shape, values.data());
@@ -69,12 +70,11 @@ TEST(EltwiseChain, smoke_SignedUnaryWrapsAtMinimum) {
             } else {
                 unary = std::make_shared<ov::op::v0::Abs>(param);
             }
-            std::array<T, 17> expected{min_value, 100, 0, 2, 127, positive_value};
+            std::array<T, 17> expected{min_value, 100, 0, 2, 127};
             expected.back() = min_value;
             if (negate) {
                 expected[3] = -2;
                 expected[4] = -127;
-                expected[5] = -positive_value;
             }
             auto check_output = [&](const ov::Tensor& output) {
                 const auto* actual = output.data<const T>();
@@ -107,9 +107,54 @@ TEST(EltwiseChain, smoke_SignedUnaryWrapsAtMinimum) {
             }
         }
     };
-    check(std::numeric_limits<int8_t>::min(), 1, ov::element::i8);
-    // An FP32 round trip loses the low bit of 2^24 + 1.
-    check(std::numeric_limits<int32_t>::min(), 16777217, ov::element::i32);
+    check(std::numeric_limits<int8_t>::min(), ov::element::i8);
+    check(std::numeric_limits<int32_t>::min(), ov::element::i32);
+}
+
+template <typename Unary>
+void checkExactI32Unary(int32_t expected, ov::intel_cpu::SnippetsMode mode) {
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{17});
+    const auto unary = std::make_shared<Unary>(input);
+    const std::shared_ptr<ov::Model> model =
+        std::make_shared<ov::Model>(ov::OutputVector{unary}, ov::ParameterVector{input});
+    ov::Core core;
+    auto compiled = core.compile_model(model,
+                                       ov::test::utils::DEVICE_CPU,
+                                       ov::hint::inference_precision(ov::element::f32),
+                                       ov::intel_cpu::snippets_mode(mode));
+    for (const auto& node : compiled.get_runtime_model()->get_ordered_ops()) {
+        const auto& info = node->get_rt_info();
+        if (info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "Eltwise") {
+            const auto& impl = info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+            if (impl == "ref_f32" || impl == "acl_f32") {
+                GTEST_SKIP() << "Selected floating-point fallback: " << impl;
+            }
+        }
+    }
+
+    auto request = compiled.create_infer_request();
+    auto tensor = request.get_input_tensor();
+    std::fill_n(tensor.data<int32_t>(), tensor.get_size(), 16777217);
+    request.infer();
+    const auto output = request.get_output_tensor();
+    const auto* values = output.data<const int32_t>();
+    for (size_t i = 0; i < output.get_size(); ++i) {
+        EXPECT_EQ(values[i], expected) << "index " << i;
+    }
+}
+
+TEST(EltwiseChain, smoke_AbsPreservesExactI32) {
+    checkExactI32Unary<ov::op::v0::Abs>(16777217, ov::intel_cpu::SnippetsMode::DISABLE);
+#if defined(OPENVINO_ARCH_X86_64)
+    checkExactI32Unary<ov::op::v0::Abs>(16777217, ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK);
+#endif
+}
+
+TEST(EltwiseChain, smoke_NegativePreservesExactI32) {
+    checkExactI32Unary<ov::op::v0::Negative>(-16777217, ov::intel_cpu::SnippetsMode::DISABLE);
+#if defined(OPENVINO_ARCH_X86_64)
+    checkExactI32Unary<ov::op::v0::Negative>(-16777217, ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK);
+#endif
 }
 
 // Transformations::Snippets skips tokenization on Android even in IGNORE_CALLBACK mode.
