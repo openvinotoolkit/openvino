@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "title": "iGPU unit test smoke_paged_attention_feature_bidir fails GPU numeric tolerance check",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-10T10:13:15Z",
+  "last_seen": "2026-12-10T10:13:15Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48497220365"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/38866"
+  ],
+  "recent_timestamps": [
+    "2026-12-10T10:13:15Z"
+  ],
+  "rerun_search_string": null
+}

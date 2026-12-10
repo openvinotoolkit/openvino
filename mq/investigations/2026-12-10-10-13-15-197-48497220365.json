@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-10-13-15-197-48497220365",
+  "timestamp": "2026-12-10T10:13:15Z",
+  "run_id": "48497220365",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48497220365",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "38866",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38866",
+  "author": "axinging",
+  "category": "Code Issue",
+  "title": "iGPU unit test smoke_paged_attention_feature_bidir fails GPU numeric tolerance check",
+  "signature": "smoke_paged_attention_feature_bidir paged_attention_feature_test matches_reference exceeds tolerance at index|Code Issue",
+  "signature_hash": "a28c280606e71e28",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU unit Tests step: 1 failed of 32634 enabled tests (smoke_paged_attention_feature_bidir/...matches_reference/6), exit code 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because iGPU Tests (unit) / GPU failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_gpu/tests/unit/test_cases/paged_attention_gpu_test.h:2553: Failure. The difference between mem_ptr[i] and std::get<0>(ref_data)[i] is 0.003017425537109375, which exceeds tolerance, where mem_ptr[i] evaluates to -0.005413055419921875, std::get<0>(ref_data)[i] evaluates to -0.00843048095703125, and tolerance evaluates to 0.0020000000949949026. at index=147840",
+    "[  FAILED  ] smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 (3922 ms)",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Single GPU unit-test numeric mismatch. Case /6 of smoke_paged_attention_feature_bidir (instantiated in paged_attention_gpu_test.cpp line 1233) compares GPU paged-attention output with a reference using an absolute tolerance of 2e-3 (paged_attention_gpu_test.h line 1975, compare() at line 2553). The case has a 400-token prompt, 4 query heads with 2 KV heads (GQA), head size 256, sliding window 64, and a bidirectional image group at tokens 100-260 that is wider than the window. The GPU value differs by 3.0e-3 from the reference (about 36% relative at values near -0.008) at index 147840. Inputs are seeded per suite (rg.set_seed(GET_SUITE_NAME)), so the data is reproducible and this is not a sampling-noise explanation. The PR under investigation (#38866) changes only CPU streams-executor code and its test, not GPU kernels or GPU plugin code, so it is unlikely to be the direct cause. The logs do not show whether this case passed in earlier runs. Most likely explanation: a pre-existing GPU bidirectional-plus-sliding-window accuracy issue, or a mismatch between the kernel mask and PagedAttentionReference, exposed by this run.",
+  "reproduction_steps": "Build ov_gpu_unit_tests at commit 66ef70bb48d2e6982d5bb6890bf013e8012f8206 on a machine with an Intel iGPU, then run: ./ov_gpu_unit_tests --gtest_filter='smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6'",
+  "recommended_actions": [
+    "Check whether smoke_paged_attention_feature_bidir/paged_attention_feature_test.matches_reference/6 failed in recent master iGPU runs. If it fails consistently, treat it as a GPU regression and bisect GPU paged-attention changes.",
+    "Inspect the bidirectional image-group plus sliding-window path in the GPU paged-attention kernel (window 64, image group tokens 100-260) and confirm PagedAttentionReference applies the same mask semantics.",
+    "If the failure is intermittent or depends on the iGPU driver, open a ticket and disable only this test instance with a link to the ticket.",
+    "Do not revert PR #38866 for this failure; the PR changes only CPU streams-executor code."
+  ],
+  "prevention_strategies": "Keep small deterministic unit cases for paged-attention masks where the image group is wider than the sliding window, and run them on the GPU path in PR CI. Document the expected tolerance for float16 outputs of sharp-softmax cases.",
+  "historical_context": "No prior pattern or investigation for this exact test name. Related: pattern 7b64fedfacbfda60 (fusings_gpu pooling_f32_scale fp16_scale_out, GPU unit tolerance check, 7 occurrences 2026-11-13 to 2026-11-17, classified Flaky Test). That is a different test but the same failure class, so the category here should be revisited if this test also recurs across unrelated PRs. Earlier unrelated build failure in paged_attention_gpu_test.cpp: pattern 7c78b84090c942b6 (2026-06-30, PR #36399). A GitHub issue search for smoke_paged_attention_feature_bidir returned no results."
+}
