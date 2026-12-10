@@ -1,8 +1,6 @@
 ---
 name: code-review
-description: Review OpenVINO changes for correctness, compatibility, performance, security, testing, and maintainability. 
-Use when reviewing a pull request, branch, commit, or proposed diff, including self-review of local changes before opening 
-a PR. When preparing a PR, use this skill proactively without waiting for an explicit review request.
+description: Review OpenVINO changes for correctness, compatibility, performance, security, testing, and maintainability. Use when reviewing a pull request, branch, commit, or proposed diff, including self-review of local changes before opening a PR. When preparing a PR, use this skill proactively without waiting for an explicit review request.
 ---
 
 # OpenVINO Code Review
