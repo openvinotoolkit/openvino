@@ -4,32 +4,24 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "gtest/gtest.h"
 #include "openvino/core/except.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/intel_gpu/remote_properties.hpp"
 
 namespace {
 
 bool is_gpu_device(const std::string& device) {
     return device == "GPU" || device.rfind("GPU.", 0) == 0;
-}
-
-template <typename Operation>
-void expect_ov_exception(Operation operation, std::string_view message) {
-    try {
-        operation();
-    } catch (const ov::Exception& error) {
-        EXPECT_NE(std::string_view(error.what()).find(message), std::string_view::npos) << error.what();
-        return;
-    }
-    ADD_FAILURE() << "Expected an OpenVINO exception containing " << message;
 }
 
 class VulkanRuntimeSmoke : public testing::Test {
@@ -81,11 +73,9 @@ TEST_F(VulkanRuntimeSmoke, ReportsModelCompatibility) {
 TEST_F(VulkanRuntimeSmoke, RejectsUnavailablePciInfo) {
     const auto properties = m_core.get_property(m_device_name, ov::supported_properties);
     EXPECT_EQ(std::find(properties.begin(), properties.end(), ov::device::pci_info.name()), properties.end());
-    expect_ov_exception(
-        [&] {
-            m_core.get_property(m_device_name, ov::device::pci_info);
-        },
-        "[GPU] Property DEVICE_PCI_INFO is not in a list of supported properties");
+    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.get_property(m_device_name, ov::device::pci_info),
+                                  ov::Exception,
+                                  "[GPU] Property DEVICE_PCI_INFO is not in a list of supported properties");
 }
 
 TEST_F(VulkanRuntimeSmoke, RejectsLargeAllocationProperty) {
@@ -94,16 +84,8 @@ TEST_F(VulkanRuntimeSmoke, RejectsLargeAllocationProperty) {
     EXPECT_EQ(std::find(properties.begin(), properties.end(), property.name()), properties.end());
 
     constexpr std::string_view message = "[GPU] Property GPU_ENABLE_LARGE_ALLOCATIONS is not in a list of supported properties";
-    expect_ov_exception(
-        [&] {
-            m_core.get_property(m_device_name, property);
-        },
-        message);
-    expect_ov_exception(
-        [&] {
-            m_core.set_property(m_device_name, property(true));
-        },
-        message);
+    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.get_property(m_device_name, property), ov::Exception, message);
+    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.set_property(m_device_name, property(true)), ov::Exception, message);
 }
 
 TEST_F(VulkanRuntimeSmoke, CopiesRemoteTensorsAndReportsMemoryUsage) {
@@ -139,20 +121,31 @@ TEST_F(VulkanRuntimeSmoke, CopiesRemoteTensorsAndReportsMemoryUsage) {
 
 TEST_F(VulkanRuntimeSmoke, RejectsStringTensors) {
     auto context = m_core.get_default_context(m_device_name);
-    expect_ov_exception(
-        [&] {
-            context.create_tensor(ov::element::string, {1});
-        },
-        "String tensors are unsupported");
+    OV_EXPECT_THROW_HAS_SUBSTRING(context.create_tensor(ov::element::string, {1}), ov::Exception, "String tensors are unsupported");
 }
 
 TEST_F(VulkanRuntimeSmoke, RejectsDynamicElementType) {
     auto context = m_core.get_default_context(m_device_name);
-    expect_ov_exception(
-        [&] {
-            context.create_tensor(ov::element::dynamic, {1});
-        },
-        "Dynamic element types are unsupported");
+    OV_EXPECT_THROW_HAS_SUBSTRING(context.create_tensor(ov::element::dynamic, {1}), ov::Exception, "Dynamic element types are unsupported");
+}
+
+TEST_F(VulkanRuntimeSmoke, RejectsExternalContextAndTensorParametersBeforeInterop) {
+    auto context = m_core.get_default_context(m_device_name);
+    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_device_name, ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL)),
+                                  ov::Exception,
+                                  "External GPU contexts are unsupported");
+    OV_EXPECT_THROW_HAS_SUBSTRING(context.create_tensor(ov::element::u8, {1}, {ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::MMAPED_FILE)}),
+                                  ov::Exception,
+                                  "External GPU tensors are unsupported");
+}
+
+TEST_F(VulkanRuntimeSmoke, RejectsUnrepresentableTensorSizeAndStrides) {
+    auto context = m_core.get_default_context(m_device_name);
+    const auto large_dimension = (std::numeric_limits<size_t>::max)() / 4;
+    OV_EXPECT_THROW_HAS_SUBSTRING(context.create_tensor(ov::element::u8, {large_dimension, 8}), ov::Exception, "Tensor byte size exceeds the supported range");
+    OV_EXPECT_THROW_HAS_SUBSTRING(context.create_tensor(ov::element::u8, {0, large_dimension, 8}),
+                                  ov::Exception,
+                                  "Tensor byte strides exceed the supported range");
 }
 
 TEST_F(VulkanRuntimeSmoke, RejectsUnsupportedTensorRankBeforeChangingShape) {
@@ -183,11 +176,7 @@ TEST_F(VulkanRuntimeSmoke, PreservesTensorWhenGrowthFails) {
     remote.copy_from(input);
 
     const auto limit = m_core.get_property(m_device_name, ov::intel_gpu::device_max_alloc_mem_size);
-    expect_ov_exception(
-        [&] {
-            remote.set_shape({static_cast<size_t>(limit + 1)});
-        },
-        "Reduce the requested allocation size.");
+    OV_EXPECT_THROW_HAS_SUBSTRING(remote.set_shape({static_cast<size_t>(limit + 1)}), ov::Exception, "Reduce the requested allocation size.");
     ASSERT_EQ(remote.get_shape(), original_shape);
     ov::Tensor output(ov::element::u8, original_shape);
     remote.copy_to(output);
@@ -201,11 +190,7 @@ TEST_F(VulkanRuntimeSmoke, RejectsModelExecution) {
     auto add = std::make_shared<ov::op::v1::Add>(parameter, parameter);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{parameter});
     EXPECT_TRUE(m_core.query_model(model, m_device_name).empty());
-    expect_ov_exception(
-        [&] {
-            m_core.compile_model(model, m_device_name);
-        },
-        "Model compilation is unavailable");
+    OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(model, m_device_name), ov::Exception, "Model compilation is unavailable");
 }
 
 TEST(VulkanNoDriverSmoke, ReportsNoCompatibleDevices) {
@@ -213,11 +198,7 @@ TEST(VulkanNoDriverSmoke, ReportsNoCompatibleDevices) {
     EXPECT_TRUE(core.get_property("GPU", ov::available_devices).empty());
     const auto devices = core.get_available_devices();
     EXPECT_TRUE(std::none_of(devices.begin(), devices.end(), is_gpu_device));
-    expect_ov_exception(
-        [&] {
-            core.get_property("GPU", ov::device::full_name);
-        },
-        "no supported devices found");
+    OV_EXPECT_THROW_HAS_SUBSTRING(core.get_property("GPU", ov::device::full_name), ov::Exception, "no supported devices found");
 }
 
 }  // namespace

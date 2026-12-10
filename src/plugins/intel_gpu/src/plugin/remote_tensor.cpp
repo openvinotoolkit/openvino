@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/plugin/remote_tensor.hpp"
+
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/plugin.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/runtime/intel_gpu/remote_properties.hpp"
+#include "openvino/util/math_util.hpp"
 
 template <>
 struct std::hash<ov::intel_gpu::SharedBufferHandle> {
@@ -36,6 +40,30 @@ struct std::hash<ov::intel_gpu::VirtualAddressMemory> {
 namespace ov::intel_gpu {
 
 namespace {
+void validate_tensor_descriptor(const ov::element::Type& type, const ov::Shape& shape) {
+    OPENVINO_ASSERT(type.is_static(), "[GPU] Dynamic element types are unsupported");
+    OPENVINO_ASSERT(shape.size() <= cldnn::layout::max_rank(), "[GPU] Tensor rank exceeds the maximum supported rank of ", cldnn::layout::max_rank());
+    constexpr auto max_dimension = static_cast<uint64_t>((std::numeric_limits<ov::Dimension::value_type>::max)());
+    OPENVINO_ASSERT(std::all_of(shape.begin(),
+                                shape.end(),
+                                [](size_t dim) {
+                                    return dim < max_dimension;
+                                }),
+                    "[GPU] Tensor dimension is out of range");
+
+    const auto byte_size = ov::util::get_memory_size_safe(type, shape);
+    OPENVINO_ASSERT(byte_size.has_value(), "[GPU] Tensor byte size exceeds the supported range");
+    // A zero dimension can hide the size of the non-empty suffix used for strides.
+    if (*byte_size == 0 && shape.size() > 1 && ov::util::can_compute_byte_strides(type, shape)) {
+        const auto row_size = ov::util::get_memory_size_safe(type, shape.back());
+        OPENVINO_ASSERT(row_size.has_value(), "[GPU] Tensor byte strides exceed the supported range");
+        auto stride = *row_size;
+        for (auto axis = shape.size() - 2; axis > 0; --axis) {
+            OPENVINO_ASSERT(!ov::util::mul_overflow(stride, shape[axis], stride), "[GPU] Tensor byte strides exceed the supported range");
+        }
+    }
+}
+
 ov::Strides calculate_strides(const ov::Shape& shape, const ov::element::Type& element_type) {
     return ov::util::can_compute_byte_strides(element_type, shape) ? ov::util::get_dense_byte_strides(element_type, shape) : ov::Strides{};
 }
@@ -183,7 +211,6 @@ RemoteTensorImpl::RemoteTensorImpl(RemoteContextImpl::Ptr context,
     : m_context(context),
       m_element_type(element_type),
       m_shape(shape),
-      m_layout(cldnn::layout{make_partial_shape(shape, element_type), element_type, cldnn::format::get_default_format(shape.size())}),
       m_mem_type(mem_type),
       m_mem(mem),
       m_surf(surf),
@@ -195,6 +222,8 @@ RemoteTensorImpl::RemoteTensorImpl(RemoteContextImpl::Ptr context,
     // TODO: enable RemoteTensor for SYCL_RT once SYCL interop is wired up.
     OPENVINO_THROW("[GPU] RemoteTensor is not supported with SYCL runtime yet");
 #endif
+    validate_tensor_descriptor(element_type, shape);
+    m_layout = cldnn::layout{ov::PartialShape{shape}, element_type, cldnn::format::get_default_format(shape.size())};
     if (m_mem_type == TensorType::BT_CPU_VA && m_va_mem.size < 0) {
         // Resolve the "derive from tensor shape" size (-1) before the cache key is computed, so that the cache key,
         // the imported host buffer and the reported cpu_va_size always agree. Otherwise re-wrapping the memory with
@@ -340,7 +369,8 @@ const AnyMap& RemoteTensorImpl::get_properties() const {
 }
 
 void RemoteTensorImpl::set_shape(ov::Shape shape) {
-    const auto partial_shape = make_partial_shape(shape, m_element_type);
+    validate_tensor_descriptor(m_element_type, shape);
+    const ov::PartialShape partial_shape{shape};
     auto strides = calculate_strides(shape, m_element_type);
     if (ov::shape_size(shape) > m_memory_object->count()) {
         GPU_DEBUG_TRACE_DETAIL << "Remote realloc" << std::endl;
@@ -523,6 +553,101 @@ void RemoteTensorImpl::set_memory(cldnn::memory::ptr memory, size_t actual_size)
 
 std::shared_ptr<RemoteContextImpl> RemoteTensorImpl::get_context() const {
     return m_context;
+}
+
+AnyMap RemoteTensorImpl::get_memory_properties(const cldnn::memory& memory, TensorType mem_type) const {
+    const auto& ctx_props = m_context->get_property();
+    if (ctx_props.empty()) {
+        return {};
+    }
+    const auto it = ctx_props.find(ov::intel_gpu::context_type.name());
+    OPENVINO_ASSERT(it != ctx_props.end(), "[GPU] Could not find context type in RemoteContext properties");
+    const auto ctx_type = it->second.as<ContextType>();
+
+    cldnn::shared_mem_params params;
+    if (ctx_type == ContextType::OCL || ctx_type == ContextType::VA_SHARED) {
+        params = memory.get_internal_params(cldnn::runtime_types::ocl);
+    } else if (ctx_type == ContextType::ZE) {
+        params = memory.get_internal_params(cldnn::runtime_types::ze);
+    } else {
+        OPENVINO_THROW("[GPU] Can't update RemoteTensorImpl properties for unsupported context type (", ctx_type, ")");
+    }
+
+    switch (mem_type) {
+    case TensorType::BT_BUF_INTERNAL:
+    case TensorType::BT_BUF_SHARED:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::OCL_BUFFER),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+        };
+    case TensorType::BT_BUF_SHARED_FROM_HANDLE:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::BUFFER_FROM_HANDLE),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+        };
+    case TensorType::BT_USM_SHARED:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_USER_BUFFER),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+        };
+    case TensorType::BT_CPU_VA: {
+        // Report the size and access mode together with the pointer so that the properties returned by
+        // get_properties() are sufficient to re-wrap the same memory with create_tensor(), which requires
+        // cpu_va_size. This is the size the host buffer was imported with (resolved in the constructor for size -1),
+        // so it is also correct for tensors that were found in the memory cache.
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::CPU_VA),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+            ov::intel_gpu::cpu_va(m_va_mem.ptr),
+            ov::intel_gpu::cpu_va_size(m_va_mem.size),
+            ov::intel_gpu::cpu_va_access(m_va_mem.access),
+        };
+    }
+    case TensorType::BT_USM_HOST_INTERNAL:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_HOST_BUFFER),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+        };
+    case TensorType::BT_USM_DEVICE_INTERNAL:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+        };
+
+#ifdef _WIN32
+    case TensorType::BT_DX_BUF_SHARED:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::DX_BUFFER),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::va_device(params.user_device),
+            ov::intel_gpu::mem_handle(params.mem),
+            ov::intel_gpu::dev_object_handle(params.surface),
+        };
+#endif
+    case TensorType::BT_IMG_SHARED:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::OCL_IMAGE2D),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::mem_handle(params.mem),
+        };
+    case TensorType::BT_SURF_SHARED:
+        return {
+            ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::VA_SURFACE),
+            ov::intel_gpu::ocl_context(params.context),
+            ov::intel_gpu::va_device(params.user_device),
+            ov::intel_gpu::mem_handle(params.mem),
+            ov::intel_gpu::dev_object_handle(params.surface),
+            ov::intel_gpu::va_plane(params.plane),
+        };
+    default:
+        OPENVINO_THROW("[GPU] Unsupported shared object type ", static_cast<int>(mem_type));
+    }
 }
 
 void RemoteTensorImpl::update_properties() {

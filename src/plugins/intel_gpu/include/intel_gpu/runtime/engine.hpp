@@ -133,6 +133,14 @@ public:
     /// Returns L0 or OpenCL user context handle which was used to create the engine.
     virtual void* get_user_context(runtime_types rt_type) const = 0;
 
+    /// Returns whether the runtime implements the GPU remote handle interop API.
+    static bool supports_remote_context_interop(runtime_types rt_type);
+
+    /// Returns the public properties of a remote context, or an empty map without interop.
+    ov::AnyMap get_remote_context_properties(ov::intel_gpu::ContextType context_type,
+                                             ov::intel_gpu::gpu_handle_param external_queue,
+                                             ov::intel_gpu::gpu_handle_param va_device) const;
+
     /// Returns the total maximum amount of GPU memory allocated by engine in current process for all allocation types
     uint64_t get_max_used_device_memory() const;
 
@@ -201,11 +209,6 @@ public:
 protected:
     /// Create engine for given @p device
     engine(device::ptr device);
-
-    virtual bool supports_large_allocations() const {
-        return true;
-    }
-
     const device::ptr _device;
     bool enable_large_allocations = false;
     std::unique_ptr<stream> _service_stream;

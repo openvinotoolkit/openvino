@@ -9,11 +9,11 @@
 #include <memory>
 
 #include "openvino/core/except.hpp"
+#include "openvino/core/shape_util.hpp"
 #include "openvino/util/math_util.hpp"
 #include "vulkan_engine_factory.hpp"
 #include "vulkan_memory.hpp"
 #include "vulkan_stream.hpp"
-#include "vulkan_tensor_shape.hpp"
 
 namespace cldnn {
 namespace vulkan {
@@ -21,12 +21,14 @@ namespace {
 
 size_t checked_buffer_byte_size(const layout& layout) {
     OPENVINO_ASSERT(layout.data_type != ov::element::string, "[GPU][Vulkan] String tensors are unsupported");
+    const ov::element::Type type = layout.data_type;
+    OPENVINO_ASSERT(type.is_static(), "[GPU][Vulkan] Dynamic element types are unsupported");
     OPENVINO_ASSERT(!layout.is_dynamic() || layout.has_upper_bound(), "[GPU][Vulkan] Buffer layouts require bounded shapes");
     OPENVINO_ASSERT(format::is_simple_data_format(layout.format) && !layout.data_padding.is_dynamic(),
                     "[GPU][Vulkan] Buffer layouts require a plain format and static padding");
 
     auto shape = layout.get_partial_shape().get_max_shape();
-    validate_tensor_shape(shape, layout.data_type);
+    OPENVINO_ASSERT(shape.size() <= layout::max_rank(), "[GPU][Vulkan] Buffer layout rank exceeds ", layout::max_rank());
     if (layout.data_padding != padding{}) {
         // Check the padded extents before layout computes the storage size.
         shape.resize(std::max(shape.size(), layout.format.dimension()), 1);
@@ -39,8 +41,14 @@ size_t checked_buffer_byte_size(const layout& layout) {
             OPENVINO_ASSERT(static_cast<ov::Dimension::value_type>(padded_dimension) == dimension, "[GPU][Vulkan] Padded buffer dimension is out of range");
             shape[axis] = padded_dimension;
         }
-        validate_tensor_shape(shape, layout.data_type);
     }
+
+    // layout::bytes_count() computes the padded storage size in bits before rounding to bytes.
+    const auto element_count = ov::util::shape_size_safe(shape);
+    size_t bits = 0;
+    OPENVINO_ASSERT(
+        element_count.has_value() && !ov::util::mul_overflow(*element_count, type.bitwidth(), bits) && !ov::util::add_overflow(bits, size_t{7}, bits),
+        "[GPU][Vulkan] Buffer layout storage size exceeds the supported range");
     return layout.bytes_count();
 }
 

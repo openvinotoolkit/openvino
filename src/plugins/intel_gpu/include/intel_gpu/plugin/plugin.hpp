@@ -13,6 +13,10 @@
 
 namespace ov::intel_gpu {
 
+// CMake selects plugin/model_execution.cpp or plugin/vulkan/model_execution.cpp.
+// Each variant defines compile_model, import_model and query_model, primitive
+// registration, and the supports_model_execution, supports_runtime_property,
+// update_config and get_model_metric hooks.
 class Plugin : public ov::IPlugin {
 private:
     std::string m_default_device_id = "0";

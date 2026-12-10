@@ -73,6 +73,33 @@ namespace cldnn {
 engine::engine(const device::ptr device)
     : _device(device) {}
 
+bool engine::supports_remote_context_interop(runtime_types rt_type) {
+    return rt_type == runtime_types::ocl || rt_type == runtime_types::ze;
+}
+
+ov::AnyMap engine::get_remote_context_properties(ov::intel_gpu::ContextType context_type,
+                                                 ov::intel_gpu::gpu_handle_param external_queue,
+                                                 ov::intel_gpu::gpu_handle_param va_device) const {
+    if (!supports_remote_context_interop(runtime_type())) {
+        return {};
+    }
+
+    using ov::intel_gpu::ContextType;
+    switch (context_type) {
+    case ContextType::OCL:
+        return {ov::intel_gpu::context_type(context_type),
+                ov::intel_gpu::ocl_context(get_user_context(runtime_types::ocl)),
+                ov::intel_gpu::ocl_queue(external_queue)};
+    case ContextType::VA_SHARED:
+        return {ov::intel_gpu::context_type(context_type),
+                ov::intel_gpu::ocl_context(get_user_context(runtime_types::ocl)),
+                ov::intel_gpu::va_device(va_device)};
+    case ContextType::ZE:
+        return {ov::intel_gpu::context_type(context_type), ov::intel_gpu::ocl_context(get_user_context(runtime_types::ze))};
+    }
+    OPENVINO_THROW("[GPU] Unsupported shared context type ", context_type);
+}
+
 const device_info& engine::get_device_info() const {
     return _device->get_info();
 }
@@ -268,7 +295,7 @@ void engine::subtract_memory_used(uint64_t bytes, allocation_type type) {
 }
 
 void engine::set_enable_large_allocations(bool enable_large_allocations) {
-    this->enable_large_allocations = enable_large_allocations && supports_large_allocations();
+    this->enable_large_allocations = enable_large_allocations;
 }
 
 bool engine::get_enable_large_allocations() const {
@@ -344,9 +371,8 @@ bool engine::check_allocatable(const layout& layout, allocation_type type) const
                         "but max alloc size supported by device is ",
                         get_device_info().max_alloc_mem_size,
                         " bytes. ",
-                        supports_large_allocations() ? "Please try to reduce batch size, use lower precision, "
-                                                       "or set ov::intel_gpu::hint::enable_large_allocations config property to true."
-                                                     : "Reduce the requested allocation size.");
+                        "Please try to reduce batch size, use lower precision, "
+                        "or set ov::intel_gpu::hint::enable_large_allocations config property to true.");
     }
 
     auto used_mem = get_used_device_memory(allocation_type::usm_device) + get_used_device_memory(allocation_type::usm_host);

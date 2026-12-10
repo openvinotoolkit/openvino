@@ -9,11 +9,6 @@ set(GPU_PLUGIN_CONTEXT_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/usm_host_tensor.cpp
 )
 
-set(GPU_PLUGIN_VULKAN_CONTEXT_SOURCES
-    ${GPU_PLUGIN_CONTEXT_SOURCES}
-    ${CMAKE_CURRENT_LIST_DIR}/src/runtime/vulkan/vulkan_remote_context.cpp
-)
-
 set(GPU_PLUGIN_CORE_SOURCES
     ${GPU_PLUGIN_CONTEXT_SOURCES}
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/async_infer_request.cpp
@@ -26,7 +21,6 @@ set(GPU_PLUGIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/multi_tensor_variable_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/plugin.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/program_builder.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/remote_context_interop.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/simple_math.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/sync_infer_request.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations_pipeline.cpp

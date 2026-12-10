@@ -16,7 +16,6 @@
 #include "vulkan/vulkan_device.hpp"
 #include "vulkan/vulkan_engine.hpp"
 #include "vulkan/vulkan_memory.hpp"
-#include "vulkan/vulkan_tensor_shape.hpp"
 
 namespace cldnn::vulkan::test {
 
@@ -197,17 +196,6 @@ TEST(VulkanDeviceSmoke, RetriesEnumerationAndReturnsWrittenEntries) {
     EXPECT_EQ(entries, (std::vector<uint32_t>{11, 23}));
 }
 
-TEST(VulkanMemorySmoke, ValidatesTensorSizeArithmetic) {
-    using cldnn::vulkan::validate_tensor_shape;
-    EXPECT_NO_THROW(validate_tensor_shape({}, ov::element::u8));
-    EXPECT_NO_THROW(validate_tensor_shape({3, 0, 5}, ov::element::f16));
-    EXPECT_NO_THROW(validate_tensor_shape({3}, ov::element::u4));
-
-    const auto large_extent = (std::numeric_limits<size_t>::max)() / 4;
-    EXPECT_THROW(validate_tensor_shape({large_extent, 5}, ov::element::u8), ov::Exception);
-    EXPECT_THROW(validate_tensor_shape({large_extent}, ov::element::u8), ov::Exception);
-}
-
 TEST(VulkanMemorySmoke, ValidatesBufferAndViewLayouts) {
     using namespace cldnn;
     const auto devices = device_query(engine_types::vulkan, runtime_types::vulkan).get_available_devices();
@@ -228,6 +216,10 @@ TEST(VulkanMemorySmoke, ValidatesBufferAndViewLayouts) {
 
     const layout blocked{ov::PartialShape{1, 2, 1, 2}, ov::element::u8, format::b_fs_yx_fsv16};
     EXPECT_THROW(engine->allocate_memory(blocked, allocation_type::vk_buffer, false), ov::Exception);
+
+    const auto large_extent = (std::numeric_limits<size_t>::max)() / 4;
+    const auto oversized_storage = byte_layout(large_extent);
+    EXPECT_THROW(engine->allocate_memory(oversized_storage, allocation_type::vk_buffer, false), ov::Exception);
 }
 
 TEST(VulkanMemorySmoke, ReportsAllocationLimitWithinDeviceLimits) {
