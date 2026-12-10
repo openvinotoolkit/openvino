@@ -76,7 +76,7 @@ static void showUsage() {
     std::cout << std::endl;
 }
 
-bool parseCommandLine(int* argc, char*** argv) {
+static bool parseCommandLine(int* argc, char*** argv) {
     gflags::ParseCommandLineNonHelpFlags(argc, argv, true);
 
     if (FLAGS_h) {
