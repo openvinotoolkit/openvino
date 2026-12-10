@@ -1650,7 +1650,7 @@ std::shared_ptr<ov::op::v0::Parameter> ov::npuw::util::find_mask_parameter(const
 }
 
 bool ov::npuw::util::has_f16_subnormal(const std::shared_ptr<ov::op::v0::Constant>& constant) {
-    if (!constant) {
+    if (!constant || constant->get_element_type() != ov::element::f16) {
         return false;
     }
     // The smallest positive normal f16 value, 2^-14.

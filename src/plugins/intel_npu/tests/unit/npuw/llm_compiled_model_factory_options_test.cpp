@@ -1345,27 +1345,32 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, WhisperInt8DisablesWsStageOptions) {
 }
 
 // u8 asymmetric weights with a per-channel zero point and scale, as in an INT4 IR.
+// The dequantization runs in the scale precision and is converted to f32 if the scale is not f32.
 struct U8AsymWeights {
     std::shared_ptr<ov::op::v0::Constant> weight;
     std::shared_ptr<ov::op::v0::Constant> zero_point;
     std::shared_ptr<ov::op::v0::Constant> scale;
 
-    U8AsymWeights(const ov::Shape& shape, float scale_value) {
+    U8AsymWeights(const ov::Shape& shape, float scale_value, const ov::element::Type& scale_type = ov::element::f32) {
         const ov::Shape channel_shape{shape[0], 1};
         weight = ov::op::v0::Constant::create(ov::element::u8, shape, std::vector<uint8_t>(ov::shape_size(shape), 200));
         zero_point = ov::op::v0::Constant::create(ov::element::u8, channel_shape, std::vector<uint8_t>(shape[0], 128));
-        scale =
-            ov::op::v0::Constant::create(ov::element::f32, channel_shape, std::vector<float>(shape[0], scale_value));
+        scale = ov::op::v0::Constant::create(scale_type, channel_shape, std::vector<float>(shape[0], scale_value));
     }
 
     // A new dequantization of these constants, as each reader has in a real IR.
     ov::Output<ov::Node> dequantize() const {
-        auto weight_f32 = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
-        auto zero_point_f32 = std::make_shared<ov::op::v0::Convert>(zero_point, ov::element::f32);
-        ov::mark_as_decompression(weight_f32);
-        ov::mark_as_decompression(zero_point_f32);
-        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_f32, zero_point_f32);
-        return std::make_shared<ov::op::v1::Multiply>(shifted, scale);
+        const auto type = scale->get_element_type();
+        auto weight_converted = std::make_shared<ov::op::v0::Convert>(weight, type);
+        auto zero_point_converted = std::make_shared<ov::op::v0::Convert>(zero_point, type);
+        ov::mark_as_decompression(weight_converted);
+        ov::mark_as_decompression(zero_point_converted);
+        auto shifted = std::make_shared<ov::op::v1::Subtract>(weight_converted, zero_point_converted);
+        ov::Output<ov::Node> scaled = std::make_shared<ov::op::v1::Multiply>(shifted, scale);
+        if (type != ov::element::f32) {
+            scaled = std::make_shared<ov::op::v0::Convert>(scaled, ov::element::f32);
+        }
+        return scaled;
     }
 };
 
@@ -1404,10 +1409,13 @@ void share_u8_asym_vocabulary(const std::shared_ptr<ov::Model>& model,
 
 // Gives the LM head of a synthetic model its own u8 asymmetric weights, as in an INT4 model with untied
 // weights. The embedding is not changed.
-void make_untied_u8_asym_head(const std::shared_ptr<ov::Model>& model, const std::string& head_name, float scale) {
+void make_untied_u8_asym_head(const std::shared_ptr<ov::Model>& model,
+                              const std::string& head_name,
+                              float scale,
+                              const ov::element::Type& scale_type) {
     const auto head = find_lm_head_matmul(model, head_name);
     ASSERT_NE(head, nullptr);
-    head->input(1).replace_source_output(U8AsymWeights(head->get_input_shape(1), scale).dequantize());
+    head->input(1).replace_source_output(U8AsymWeights(head->get_input_shape(1), scale, scale_type).dequantize());
 }
 
 std::size_t count_sub128_shifts(const std::shared_ptr<ov::Model>& model) {
@@ -1737,9 +1745,11 @@ INSTANTIATE_TEST_SUITE_P(StagesAndOptions,
 
 class LLMCompiledModelUntiedHeadWaiTest : public LLMCompiledModelSharedVocabularyTest {
 protected:
-    Sub128Shifts compile_untied(const ov::AnyMap& extra_props, float scale = 0.01f) {
+    Sub128Shifts compile_untied(const ov::AnyMap& extra_props,
+                                float scale = 0.01f,
+                                const ov::element::Type& scale_type = ov::element::f16) {
         auto model = build_llm_model();
-        make_untied_u8_asym_head(model, "lm_head", scale);
+        make_untied_u8_asym_head(model, "lm_head", scale, scale_type);
         ov::AnyMap props = {{"NPUW_LLM_SHARED_HEAD", "YES"}};
         for (const auto& [key, value] : extra_props) {
             props[key] = value;
@@ -1758,6 +1768,11 @@ TEST_F(LLMCompiledModelUntiedHeadWaiTest, OnlyLmHeadIsShifted) {
 
 TEST_F(LLMCompiledModelUntiedHeadWaiTest, NotShiftedWithSubnormalScale) {
     EXPECT_EQ(compile_untied({}, 1e-6f).lm_head, 0u);
+}
+
+// Only an f16 scale is checked for subnormals: the same value in an f32 scale keeps the shift.
+TEST_F(LLMCompiledModelUntiedHeadWaiTest, F32ScaleIsNotCheckedForSubnormals) {
+    EXPECT_EQ(compile_untied({}, 1e-6f, ov::element::f32).lm_head, 2u);
 }
 
 // The smallest normal f16 scale (2^-14) keeps the shift, the next smaller value is a subnormal.
