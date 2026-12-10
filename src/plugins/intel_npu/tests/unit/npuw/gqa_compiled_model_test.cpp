@@ -1614,6 +1614,8 @@ namespace {
 struct FakeInnerRequestState {
     std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> tensors;
     std::unordered_set<std::string> allocated_ports;
+    std::map<ov::Output<const ov::Node>, ov::SoPtr<ov::ITensor>> tensors_by_port;
+    bool use_port_identity = false;
 };
 
 class FakeInnerSyncInferRequest final : public ov::ISyncInferRequest {
@@ -1624,7 +1626,7 @@ public:
           m_state(std::move(state)) {}
     ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override {
         const auto& name = port.get_node()->get_friendly_name();
-        auto& tensor = m_state->tensors[name];
+        auto& tensor = storage(port);
         if (!tensor) {
             tensor = ov::get_tensor_impl(ov::Tensor(port.get_element_type(), port.get_shape()));
             std::fill_n(static_cast<uint8_t*>(tensor->data()), tensor->get_byte_size(), uint8_t{0});
@@ -1633,7 +1635,7 @@ public:
         return tensor;
     }
     void set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) override {
-        m_state->tensors[port.get_node()->get_friendly_name()] = tensor;
+        storage(port) = tensor;
     }
     void check_tensors() const override {}
     void infer() override {}
@@ -1645,6 +1647,11 @@ public:
     }
 
 private:
+    ov::SoPtr<ov::ITensor>& storage(const ov::Output<const ov::Node>& port) const {
+        return m_state->use_port_identity ? m_state->tensors_by_port[port]
+                                          : m_state->tensors[port.get_node()->get_friendly_name()];
+    }
+
     std::shared_ptr<FakeInnerRequestState> m_state;
 };
 
@@ -2161,11 +2168,13 @@ TEST_F(GQACompiledModelTest, BindsDynamicAndStaticResultsWithTheSameFriendlyName
     static_result->set_friendly_name("present_keys_0");
     model->add_results({static_result});
 
+    auto state = std::make_shared<FakeInnerRequestState>();
+    state->use_port_identity = true;
     auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
         model,
         m_plugin,
         ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
-        fake_inner_factory());
+        fake_inner_factory(state));
     ov::npuw::GQAInferRequest request(compiled);
     ov::Output<const ov::Node> dynamic_port, static_port;
     for (const auto& port : compiled->outputs()) {
@@ -2178,12 +2187,46 @@ TEST_F(GQACompiledModelTest, BindsDynamicAndStaticResultsWithTheSameFriendlyName
 
     auto shape = dynamic_port.get_partial_shape();
     shape[2] = 4;
+    const auto inner_dynamic = request.get_tensor(dynamic_port);
+    std::fill_n(static_cast<ov::float16*>(inner_dynamic->data()), inner_dynamic->get_size(), ov::float16{42.f});
     auto dynamic_tensor = make_f16_kv_cache_tensor(shape.to_shape());
-    auto static_tensor = make_f16_kv_cache_tensor(static_port.get_shape());
+    auto static_tensor = make_f16_kv_cache_tensor(static_port.get_shape(), 77.f);
     ASSERT_NO_THROW(request.set_tensor(dynamic_port, dynamic_tensor));
     ASSERT_NO_THROW(request.set_tensor(static_port, static_tensor));
+    ASSERT_NO_THROW(request.infer());
     EXPECT_EQ(request.get_tensor(dynamic_port)._ptr, dynamic_tensor._ptr);
     EXPECT_EQ(request.get_tensor(static_port)._ptr, static_tensor._ptr);
+    EXPECT_TRUE(is_kv_cache_prefix_of(dynamic_tensor, inner_dynamic, 2));
+    EXPECT_EQ(static_cast<const ov::float16*>(static_tensor->data())[0], ov::float16{77.f});
+}
+
+TEST_F(GQACompiledModelTest, BindsDynamicAndStaticInputsWithTheSameFriendlyNameSeparately) {
+    auto model = build_gqa_model_with_dynamic_kv_cache(2);
+    auto static_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1});
+    static_param->set_friendly_name("past_keys_0");
+    model->add_parameters({static_param});
+    auto state = std::make_shared<FakeInnerRequestState>();
+    state->use_port_identity = true;
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        model,
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        fake_inner_factory(state));
+    ov::npuw::GQAInferRequest request(compiled);
+    const auto& static_port = compiled->inputs().back();
+    for (const auto& port : compiled->inputs()) {
+        if (port.get_node()->get_friendly_name() == "past_keys_0" && port.get_partial_shape().is_dynamic()) {
+            auto dynamic_tensor = make_f16_kv_cache_tensor({1, 2, 4, 16}, 11.f);
+            auto static_tensor = make_f16_kv_cache_tensor({1}, 77.f);
+            request.set_tensor(port, dynamic_tensor);
+            request.set_tensor(static_port, static_tensor);
+            ASSERT_NO_THROW(request.infer());
+            EXPECT_EQ(request.get_tensor(port)._ptr, dynamic_tensor._ptr);
+            EXPECT_EQ(request.get_tensor(static_port)._ptr, static_tensor._ptr);
+            return;
+        }
+    }
+    FAIL() << "Missing dynamic past input";
 }
 
 TEST(GQACompiledModelCopyKvCachePrefixTest, CopiesPrefixAlongAxis2LeftAligned) {
@@ -2301,7 +2344,7 @@ TEST(GQACompiledModelSerializationTest, RoundTripsTensorNamesSeparatelyFromFrien
 
 // Regression test: import_model()'s outer_model is a dummy carcass with no real
 // GroupQueryAttention ops, so find_total_sequence_length_param_name()/
-// find_present_to_past_param_names() can't be re-run on it after a cache hit -- they'd
+// find_present_to_past_indices() can't be re-run on it after a cache hit -- they'd
 // silently find nothing, and refresh_present_tensors_locked() would then fall back to
 // full capacity (returning uncopied/stale KV-cache content to the caller, which crashed
 // an ORT consumer expecting the real valid length). export_model() must therefore write
@@ -2309,10 +2352,7 @@ TEST(GQACompiledModelSerializationTest, RoundTripsTensorNamesSeparatelyFromFrien
 // recomputing.
 TEST(GQACompiledModelSerializationTest, RoundTripsTotalSeqLenParamNameAndPresentToPastMap) {
     const std::optional<std::string> total_seq_len_param_name{"total_seq_len"};
-    const std::unordered_map<std::string, std::string> present_to_past{
-        {"present_keys_0/sink_port_0", "past_keys_0"},
-        {"present_values_0/sink_port_0", "past_values_0"},
-    };
+    const std::unordered_map<size_t, size_t> present_to_past{{1, 3}, {2, 4}};
 
     std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
     {
@@ -2324,7 +2364,7 @@ TEST(GQACompiledModelSerializationTest, RoundTripsTotalSeqLenParamNameAndPresent
     }
 
     std::optional<std::string> read_name;
-    std::unordered_map<std::string, std::string> read_map;
+    std::unordered_map<size_t, size_t> read_map;
     {
         auto reader = ov::npuw::orc::Stream::reader(buffer);
         reader & read_name;
@@ -2701,43 +2741,44 @@ TEST(GQACompiledModelPresentAxisTest, MatchesDotStylePresentNamingScheme) {
     }
 }
 
-// find_present_to_past_param_names() derives the present->past mapping from the GQA
-// op's own graph connections, not string name-rewriting -- so it works regardless of
-// the model's actual naming convention.
-TEST(GQACompiledModelPresentToPastParamNamesTest, MapsUnderscoreStyleNames) {
-    auto model = build_gqa_model_with_dynamic_kv_cache(2);
-    auto map = ov::npuw::GQACompiledModel::find_present_to_past_param_names(model);
-    ASSERT_EQ(map.count("present_keys_0"), 1u);
-    ASSERT_EQ(map.count("present_values_0"), 1u);
-    EXPECT_EQ(map.at("present_keys_0"), "past_keys_0");
-    EXPECT_EQ(map.at("present_values_0"), "past_values_0");
-}
-
-// Regression test: onnxruntime-genai dot-style naming has present outputs
-// "present.0.key"/"present.0.value" but past inputs "past_key_values.0.key"/
-// "past_key_values.0.value" -- a naive substring swap would wrongly produce "past.0.key",
-// matching no real Parameter and silently defeating the present->past length lookup.
-TEST(GQACompiledModelPresentToPastParamNamesTest, MapsDotStyleNamesNotMatchingSubstringSwap) {
-    auto model = build_gqa_model_with_dynamic_kv_cache(2);
-    for (const auto& parameter : model->get_parameters()) {
-        if (parameter->get_friendly_name() == "past_keys_0") {
-            parameter->set_friendly_name("past_key_values.0.key");
-        } else if (parameter->get_friendly_name() == "past_values_0") {
-            parameter->set_friendly_name("past_key_values.0.value");
-        }
-    }
+TEST_F(GQACompiledModelTest, KeepsSeparatePastLengthsForSameNamedDynamicOutputs) {
+    auto model = build_full_gqa_transformer_model(4, 2, /*do_rotary=*/true, PositionSignal::SeqLenPair);
+    make_kv_cache_dynamic(model, 2);
     for (const auto& result : model->get_results()) {
-        if (result->get_friendly_name() == "present_keys_0") {
-            result->set_friendly_name("present.0.key");
-        } else if (result->get_friendly_name() == "present_values_0") {
-            result->set_friendly_name("present.0.value");
+        if (result->get_friendly_name() == "present_values_0") {
+            result->set_friendly_name("present_keys_0");
         }
     }
-    auto map = ov::npuw::GQACompiledModel::find_present_to_past_param_names(model);
-    ASSERT_EQ(map.count("present.0.key"), 1u);
-    ASSERT_EQ(map.count("present.0.value"), 1u);
-    EXPECT_EQ(map.at("present.0.key"), "past_key_values.0.key");
-    EXPECT_EQ(map.at("present.0.value"), "past_key_values.0.value");
+    auto state = std::make_shared<FakeInnerRequestState>();
+    state->use_port_identity = true;
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        model,
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        fake_inner_factory(state));
+    ov::npuw::GQAInferRequest request(compiled);
+    for (const auto& port : compiled->inputs()) {
+        const auto& name = port.get_node()->get_friendly_name();
+        if (name == "past_keys_0") {
+            request.set_tensor(port, make_f16_kv_cache_tensor({1, 2, 4, 16}));
+        } else if (name == "total_seq_len") {
+            auto total = ov::get_tensor_impl(ov::Tensor(ov::element::i32, ov::Shape{1}));
+            *static_cast<int32_t*>(total->data()) = 5;
+            request.set_tensor(port, total);
+        }
+    }
+    std::vector<ov::SoPtr<ov::ITensor>> results;
+    for (const auto& port : compiled->outputs()) {
+        if (port.get_node()->get_friendly_name() == "present_keys_0") {
+            auto tensor = make_f16_kv_cache_tensor({1, 2, 7, 16});
+            request.set_tensor(port, tensor);
+            results.push_back(tensor);
+        }
+    }
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_NO_THROW(request.infer());
+    EXPECT_EQ(results[0]->get_shape().at(2), 5u);
+    EXPECT_EQ(results[1]->get_shape().at(2), 7u);
 }
 
 TEST_F(GQACompiledModelTest, ImportRejectsNonORCGQACompiledModelWithPrettyMessage) {
@@ -2787,7 +2828,7 @@ TEST_F(GQACompiledModelTest, ImportRejectsOutOfRangeGQACacheAxis) {
     using GQA = ov::npuw::GQACompiledModel;
     std::stringstream stream;
     orc::write_file_header(stream, orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
-    orc::with_section(stream, GQA::kOrcType, GQA::kOrcVersion, 0u, [&] {
+    orc::with_section(stream, GQA::kOrcType, 0u, 0u, [&] {
         orc::with_leaf_section(stream, orc::META_SECTION_TYPE, 0u, [&] {
             auto meta = orc::Stream::writer(stream);
             meta& uint64_t{1} & std::string{"past_keys_0"} & std::string{"f16"} & std::string{"[1,2,?,4]"} &

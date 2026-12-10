@@ -49,7 +49,6 @@ private:
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_inner_request;
     // A dynamic-axis input: where it lives on the inner request, and its tensors.
     struct DynamicInput {
-        ov::Output<const ov::Node> outer_port;
         ov::Output<const ov::Node> inner_port;
         size_t axis = 0;
         ov::Shape static_shape;
@@ -78,7 +77,7 @@ private:
         std::variant<std::monostate, DenseResult, BoundDirectly, CopyToCaller> storage;
     };
     // Filled once, when the inner request is created.
-    mutable std::unordered_map<std::string, DynamicInput> m_dynamic_inputs;
+    mutable std::map<ov::Output<const ov::Node>, DynamicInput> m_dynamic_inputs;
     mutable std::map<ov::Output<const ov::Node>, PresentOutput> m_present_outputs;
     // Inner port of the GQA op's TOTAL_SEQUENCE_LENGTH Parameter, if resolved.
     mutable std::optional<ov::Output<const ov::Node>> m_total_seq_len_inner_port;
@@ -112,7 +111,7 @@ public:
 
     static constexpr ov::npuw::orc::TypeId kOrcType =
         static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::GQAModel::ID);
-    static constexpr ov::npuw::orc::Version kOrcVersion = 0u;
+    static constexpr ov::npuw::orc::Version kOrcVersion = 1u;
 
     static std::shared_ptr<ov::npuw::ICompiledModel> make_compiled_model(
         const std::shared_ptr<ov::Model>& model,
@@ -134,14 +133,11 @@ public:
     static std::map<ov::Output<const ov::Node>, size_t> find_dynamic_kv_cache_output_axes(
         const std::vector<ov::Output<const ov::Node>>& outer_outputs);
 
-    // Maps each present_key/present_value Result's name to its past_key/past_value
-    // Parameter's name, derived from each GQA op's own graph connections (not string
-    // rewriting, which breaks for dot-style naming). Exposed for testing.
-    static std::unordered_map<std::string, std::string> find_present_to_past_param_names(
+    // Maps present output indices to past input indices using the GQA graph connections.
+    static std::unordered_map<size_t, size_t> find_present_to_past_indices(
         const std::shared_ptr<const ov::Model>& model);
 
-    // Writes/reads outer-facing port metadata for export_model()/import_model(), keyed by
-    // friendly name (GQAInferRequest's dynamic-axis lookups key off it too).
+    // Writes/reads the ordered outer port list, including its friendly and tensor names.
     static void write_port_list(ov::npuw::orc::Stream& stream, const std::vector<ov::Output<const ov::Node>>& ports);
     static ov::ParameterVector read_input_port_list(ov::npuw::orc::Stream& stream);
     static ov::NodeVector read_output_port_list(ov::npuw::orc::Stream& stream);
@@ -166,8 +162,8 @@ private:
         std::shared_ptr<ov::Model> model;
         std::shared_ptr<ov::Model> compiled_model;
         ov::AnyMap properties;
-        // KV-cache/attention-bias Parameter name -> axis pinned to kMaxSeqLen.
-        std::unordered_map<std::string, size_t> dynamic_kv_cache_axes;
+        // KV-cache/attention-bias input index -> axis pinned to a static capacity.
+        std::unordered_map<size_t, size_t> dynamic_kv_cache_axes;
         // Static KV-cache capacity actually used to reshape the model; stripped from the
         // inner CompiledModel's properties, so this is the only way to read it back.
         uint32_t effective_max_context_len = 0;
@@ -186,19 +182,19 @@ private:
                      CompiledModelFactory factory);
 
     // Used by import_model() to reconstruct a GQACompiledModel from a deserialized inner
-    // compiled model. total_seq_len_param_name/present_to_past_param_names are passed in
+    // compiled model. The sequence-length input and present-to-past indices are passed in
     // (not re-derived from outer_model): on import, outer_model is a dummy carcass with
     // no actual GroupQueryAttention ops, so the graph-walking find_*() helpers would
     // silently find nothing.
     GQACompiledModel(const std::shared_ptr<ov::Model>& outer_model,
                      const std::shared_ptr<const ov::IPlugin>& plugin,
                      std::shared_ptr<ov::npuw::ICompiledModel> inner_compiled_model,
-                     std::unordered_map<std::string, size_t> dynamic_kv_cache_axes,
+                     std::unordered_map<size_t, size_t> dynamic_kv_cache_axes,
                      uint32_t effective_max_context_len,
                      uint32_t effective_sliding_window_length,
                      uint32_t effective_sliding_window_headroom,
                      std::optional<std::string> total_seq_len_param_name,
-                     std::unordered_map<std::string, std::string> present_to_past_param_names);
+                     std::unordered_map<size_t, size_t> present_to_past_indices);
 
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
@@ -208,8 +204,8 @@ private:
     // The outer-facing model (as seen by the caller, pre-reshape-to-static). Returned
     // as-is from get_runtime_model(); callers care about the outer contract.
     std::shared_ptr<const ov::Model> m_outer_model;
-    std::unordered_map<std::string, size_t> m_dynamic_kv_cache_axes;
-    // present_key/present_value outer output name -> axis. Not serialized: cheaply
+    std::unordered_map<size_t, size_t> m_dynamic_kv_cache_axes;
+    // Present outer port -> axis. Not serialized: cheaply
     // re-derivable from the outer output ports on both compile and import paths.
     std::map<ov::Output<const ov::Node>, size_t> m_dynamic_kv_cache_output_axes;
     // TOTAL_SEQUENCE_LENGTH Parameter name, if resolved. Used to compute an accurate
@@ -218,10 +214,8 @@ private:
     // export_model()/import_model() -- NOT re-derivable from m_outer_model on import,
     // since the import path's outer_model is a dummy carcass with no real GQA ops.
     std::optional<std::string> m_total_seq_len_param_name;
-    // present_key/present_value outer Result name -> its past_key/past_value Parameter
-    // name (see find_present_to_past_param_names()). Same as above: derived once from the
-    // real model, serialized, and passed through on import rather than re-derived.
-    std::unordered_map<std::string, std::string> m_present_to_past_param_names;
+    // Present output index -> past input index, serialized because import has no GQA graph.
+    std::unordered_map<size_t, size_t> m_present_to_past_indices;
     // Effective static KV-cache capacity; returned from get_property(NPUW_LLM_MAX_CONTEXT_LEN)
     // since the inner CompiledModel no longer carries this property. Serialized across
     // export_model()/import_model().
