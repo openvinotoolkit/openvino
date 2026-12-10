@@ -4,10 +4,11 @@
   "signature_hash": "a284d27dfee44614",
   "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
   "category": "Flaky Test",
-  "count": 17,
+  "count": 18,
   "first_seen": "2026-08-27T01:46:06Z",
-  "last_seen": "2026-12-10T20:13:26Z",
+  "last_seen": "2026-12-10T21:40:00Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48635505706",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48617814798",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48396607562",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48246736639",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/45397046760",
     "https://github.com/openvinotoolkit/openvino/actions/runs/45119446646",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44443009668",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/44305133956",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/43866326044"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/44305133956"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/39842",
     "https://github.com/openvinotoolkit/openvino/pull/40975",
     "https://github.com/openvinotoolkit/openvino/pull/40947",
     "https://github.com/openvinotoolkit/openvino/pull/40400",
@@ -28,10 +29,10 @@
     "https://github.com/openvinotoolkit/openvino/pull/39751",
     "https://github.com/openvinotoolkit/openvino/pull/40019",
     "https://github.com/openvinotoolkit/openvino/pull/39291",
-    "https://github.com/openvinotoolkit/openvino/pull/39559",
-    "https://github.com/openvinotoolkit/openvino/pull/39742"
+    "https://github.com/openvinotoolkit/openvino/pull/39559"
   ],
   "recent_timestamps": [
+    "2026-12-10T21:40:00Z",
     "2026-12-10T20:13:26Z",
     "2026-12-09T22:17:05Z"
   ],

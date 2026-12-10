@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-21-40-00-000-48635505706",
+  "timestamp": "2026-12-10T21:40:00Z",
+  "run_id": "48635505706",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48635505706",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "39842",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39842",
+  "author": "ThatKJ",
+  "category": "Flaky Test",
+  "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+  "signature": "test keras lstm flags numerical mismatch with dropout float32|Flaky Test",
+  "signature_hash": "a284d27dfee44614",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed: TestKerasLSTM::test_keras_lstm_flags_float32 (input [4,8,3], dropouts 0.1/0.3, relu, use_bias False, flags True) fails 'Comparing with Framework failed'"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "[gw2] [ 89%] FAILED .../tensorflow2_keras_tests/test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[... 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'flags': True]",
+    "E AssertionError: Comparing with Framework failed: ie_res first row [-1.0818628, -0., 7.690888] vs framework_res [-1.2457225, -0., 7.6906786]",
+    "layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2113 passed, 111 skipped, 7 xfailed, 26 xpassed in 561.16s ="
+  ],
+  "root_cause": "Known flaky Keras LSTM parameterization with dropout and unseeded random weights: one value differs by ~0.16 against FP32 tolerance 1e-4. PR #39842 changes only Col2Im shape inference (src/core/shape_inference, src/core/tests) and is unrelated to LSTM/TF frontend/CPU plugin.",
+  "reproduction_steps": "Run repeatedly: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 --ie_device=CPU. Intermittent.",
+  "recommended_actions": [
+    "Re-run failed jobs (remediation requested).",
+    "Seed Keras LSTM weights/dropout in test_tf2_keras_lstm.py so the parameterization is deterministic.",
+    "PR #39842 needs no change."
+  ],
+  "prevention_strategies": "Seed all random weights and dropout in Keras RNN layer tests.",
+  "historical_context": "Pattern a284d27dfee44614 now recorded 18 times since 2026-08-27 across unrelated PRs; older pattern 134f01149f41adcc covers the same test."
+}
