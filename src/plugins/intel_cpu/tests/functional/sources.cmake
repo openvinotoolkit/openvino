@@ -218,6 +218,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/align_matmul_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/any_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_eltwise.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_tile_single_channel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_const_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_conv_sum_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_multiple_query_sdp.cpp
@@ -788,6 +789,7 @@ set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/align_matmul_input_ranks.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/any_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_eltwise.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/broadcast_tile_single_channel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_const_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_conv_sum_inplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/concat_multiple_query_sdp.cpp
