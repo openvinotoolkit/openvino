@@ -440,12 +440,9 @@ size_t memory_pool::count_records_with_user(size_t uid, uint32_t net_id) const {
         if (rec._network_id != net_id) {
             return false;
         }
-        for (const auto& u : rec._users) {
-            if (u._unique_id == uid && u._network_id == net_id) {
-                return true;
-            }
-        }
-        return false;
+        return std::ranges::any_of(rec._users, [&](const auto& u) {
+            return u._unique_id == uid && u._network_id == net_id;
+        });
     };
     for (const auto& kv : _non_padded_pool) {
         cnt += has_user(kv.second) ? 1 : 0;
