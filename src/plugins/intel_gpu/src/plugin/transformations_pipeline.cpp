@@ -128,6 +128,7 @@
 #include "plugin/transformations/keep_gqa_kv_scale_precision.hpp"
 #include "plugin/transformations/keep_moe_3gemm_const_precision.hpp"
 #include "plugin/transformations/keep_xattention_threshold_precision.hpp"
+#include "plugin/transformations/paged_attention_bf16_fallback.hpp"
 #include "plugin/transformations/preserve_single_selective_ssm_output.hpp"
 #include "plugin/transformations/kv_cache_compression.hpp"
 #include "plugin/transformations/kv_cache_fusion.hpp"
@@ -1318,8 +1319,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         manager.register_pass<ov::pass::KeepDequantizationPrecision>(
             ov::element::TypeVector{ov::element::i32, ov::element::u32, ov::element::u16}, add_precision_sensitive_convert);
-        // Keep xattention threshold in fp32 to avoid boundary issues caused by fp16 quantization.
-        manager.register_pass<ov::intel_gpu::KeepXAttentionThresholdPrecision>();
+        manager.register_pass<ov::intel_gpu::KeepXAttentionThresholdPrecision>(infer_precision == ov::element::bf16);
         // Keep GroupQueryAttention quantized-KV scales fp32 through the ConvertPrecision below
         // (the intact op requires fp32 scales; it is decomposed later in CommonOptimizations).
         manager.register_pass<ov::intel_gpu::KeepGQAKVScalePrecision>();
@@ -1945,6 +1945,12 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<RemoveFakeQuantizeBeforeDepthwiseConv>();
         }
 
+        manager.run_passes(func);
+    }
+
+    if (infer_precision == ov::element::bf16 && config.get_kv_cache_precision() == ov::element::f16) {
+        ov::pass::Manager manager("GPU:PagedAttentionBF16Fallback");
+        manager.register_pass<ov::intel_gpu::PagedAttentionBF16Fallback>();
         manager.run_passes(func);
     }
 
