@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-08-25-19-471-48490467412",
+  "timestamp": "2026-12-10T08:25:19Z",
+  "run_id": "48490467412",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48490467412",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "766ba538464ac4820d3e781dd6b996968f8594ba",
+  "pr_number": "40884",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40884",
+  "author": "sungeunk",
+  "category": "Infrastructure",
+  "title": "TF Hub convert tests fail with Windows Access is denied when renaming tfhub_modules temp dir on NPU runner",
+  "signature": "TF Hub atomic_download rename of tfhub_modules tmp dir to final dir fails with Windows Access is denied (UnknownError Input/output error) in TF model hub convert tests|Infrastructure",
+  "signature_hash": "707b40097aaea564",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) step: 1 failed, 7 passed; hub.load() fails with UnknownError Failed to rename tfhub_modules .tmp dir, Access is denied"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exits 1 because NPU Models Tests / 3720 failed"
+    }
+  ],
+  "key_errors": [
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "File \"C:\\HostedTools\\Python\\3.11.9\\x64\\Lib\\site-packages\\tensorflow_hub\\resolver.py\", line 433, in atomic_download: tf.compat.v1.gfile.Rename(tmp_dir, module_dir)",
+    "UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\e47a9915fb5dcb706452428f29d3fc735fe0687c.644f49b574a64f7c99ef22c9f34f4350.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\e47a9915fb5dcb706452428f29d3fc735fe0687c : Access is denied.",
+    "; Input/output error",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\efficientnet_v2_imagenet1k_b0\\feature_vector-...] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 128.78s (0:02:08) ="
+  ],
+  "root_cause": "tensorflow_hub atomic_download writes the module into a .tmp directory under %TEMP%\\tfhub_modules and renames it to the final module directory. On this self-hosted Windows NPU runner the rename failed with Access is denied (Input/output error), which indicates another handle (a leftover child process from an earlier multiprocessing test run, a scanner or the indexer) still held the directory or a file in it. test_tf_convert_model.py load_model() calls hub.load() with no retry, so one transient OS-level lock fails the whole step. The triggering commit 766ba538 (PR #40884, Coverity null-check fix) only changes src/plugins/intel_gpu/src/graph/impls/onednn/convolution_onednn.cpp, which is not on this code path. The other TF Hub models in the same step downloaded and converted fine, so this points to a transient lock rather than a deterministic regression. Confidence is Medium because the lock holder is not visible in the logs. This is the second occurrence of this signature (first in run 48413155482), on a different model and commit.",
+  "reproduction_steps": "N/A - depends on file locking in the shared %TEMP%\\tfhub_modules cache on the self-hosted Windows NPU runner; not reproducible reliably outside CI.",
+  "recommended_actions": [
+    "Maintainer: re-run NPU Models Tests / 3720 to confirm the failure is transient (this doctor does not re-run pipelines).",
+    "Give each job its own TFHUB_CACHE_DIR under the job workspace so concurrent or leftover jobs do not share module directories; tests already honour the TFHUB_CACHE_DIR override.",
+    "Wrap hub.load() in tests/model_hub_tests/tensorflow/test_tf_convert_model.py load_model() with a bounded retry for UnknownError / Access is denied file-lock errors, cleaning the partial .tmp directory before each retry.",
+    "Check whether a leftover child process from the multiprocessing_run timeout path keeps handles open on tfhub_modules, and whether Defender or indexer exclusions cover the runner temp directory."
+  ],
+  "prevention_strategies": "Isolate TF Hub caches per job and per run, and add retry-with-cleanup for atomic download renames in the model hub test helpers so one Windows file lock does not fail a whole NPU shard.",
+  "historical_context": "Recurrence of 707b40097aaea564 (first seen run 48413155482 on commit b4cabb7b, 2026-12-09T23:24:30Z). Other TF Hub failures on Windows NPU runners were network-related (DNS getaddrinfo, patterns 8cb9f3fca1ccce19 and 30a2eda292a88eb7), so they are not the same root cause. Non-fatal hf-proxy Read timed out messages also appear in this job's log for other model downloads; they did not fail the convert_model step."
+}

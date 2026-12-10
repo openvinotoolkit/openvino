@@ -4,16 +4,19 @@
   "signature_hash": "707b40097aaea564",
   "title": "TF Hub convert tests fail with Windows Access is denied when renaming tfhub_modules temp dir on NPU runner",
   "category": "Infrastructure",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-09T23:24:30Z",
-  "last_seen": "2026-12-09T23:24:30Z",
+  "last_seen": "2026-12-10T08:25:19Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48490467412",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48413155482"
   ],
   "affected_commits": [
+    "766ba538464ac4820d3e781dd6b996968f8594ba",
     "b4cabb7bcf108cd5b97946c97ca2f84f982c4d94"
   ],
   "recent_timestamps": [
+    "2026-12-10T08:25:19Z",
     "2026-12-09T23:24:30Z"
   ]
 }

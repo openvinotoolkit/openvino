@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 210,
+  "total": 211,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2125,6 +2125,17 @@
       "category": "Infrastructure",
       "signature_hash": "707b40097aaea564",
       "commit_sha": "b4cabb7bcf108cd5b97946c97ca2f84f982c4d94"
+    },
+    {
+      "investigation_id": "2026-12-10-08-25-19-471-48490467412",
+      "run_id": "48490467412",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48490467412",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-10T08:25:19Z",
+      "title": "TF Hub convert tests fail with Windows Access is denied when renaming tfhub_modules temp dir on NPU runner",
+      "category": "Infrastructure",
+      "signature_hash": "707b40097aaea564",
+      "commit_sha": "766ba538464ac4820d3e781dd6b996968f8594ba"
     }
   ]
 }
