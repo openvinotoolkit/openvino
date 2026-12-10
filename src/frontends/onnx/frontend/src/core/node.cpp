@@ -501,6 +501,13 @@ std::size_t Node::get_outputs_size() const {
     FRONT_END_NOT_IMPLEMENTED(get_outputs_size);
 }
 
+ov::PartialShape Node::get_output_partial_shape(std::size_t index) const {
+    if (m_decoder != nullptr && index < m_decoder->get_output_size()) {
+        return m_decoder->get_output_tensor_info(index).m_partial_shape;
+    }
+    return ov::PartialShape::dynamic();
+}
+
 bool Node::has_attribute(const std::string& name) const {
     if (m_pimpl != nullptr) {
         return m_pimpl->has_attribute(name);
