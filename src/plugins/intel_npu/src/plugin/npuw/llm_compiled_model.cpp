@@ -782,10 +782,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     refine_dynamic_props(npuw_llm_props, npudesc);
     m_cfg.update(any_copy(npuw_llm_props));
 
-    const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>();
-    if (decompose_sdpa) {
-        resolve_hfa_fused_attention(m_cfg, other_props, npudesc);
-    }
+    resolve_hfa_fused_attention(m_cfg, other_props, npudesc);
 
     m_is_whisper = m_cfg.get<::intel_npu::NPUW_WHISPER>();
     if (m_is_whisper) {
@@ -1197,6 +1194,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         LOG_BLOCK();
         // Only optimize V tensors for static attention types
         if (!generate_attn_dyn) {
+            const bool decompose_sdpa = m_cfg.get<::intel_npu::NPUW_ATTN_DECOMPOSE_SDPA>();
             // Apply optimization to all variants and track results
             size_t optimized_count = 0;
             for (auto& model_variant : generate_model_variants) {
@@ -1223,8 +1221,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                 " variants were optimized, which is not allowed.");
             }
         }
-        if (!prefill_attn_dyn &&
-            ov::npuw::util::OptimizeValueTensors(true, m_is_whisper, decompose_sdpa).run_on_model(prefill_model)) {
+        if (!prefill_attn_dyn && ov::npuw::util::OptimizeValueTensors(true, m_is_whisper).run_on_model(prefill_model)) {
             LOG_DEBUG("V-tensors tranposed in prefill model");
             m_kvcache_desc.v_tensors_transposed_pre = true;
         }
@@ -1377,10 +1374,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     if (generate_attn_pyramid || generate_attn_hfa || generate_attn_dyn) {
         generate_config["NPUW_ATTN"] = ::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT::toString(generate_attn_hint);
         merge_config_with(generate_config, dyn_attn_opts);
-    }
-
-    if (!decompose_sdpa) {
-        merge_config_with(prefill_config, {{"NPUW_ONLINE_ISOLATE", "ATTN"}});
     }
 
     // Note: with dynamic attention in EITHER STAGE, we have to

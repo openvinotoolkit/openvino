@@ -511,11 +511,13 @@ bool ov::npuw::util::OptimizeValueTensors::run_on_model(const std::shared_ptr<ov
         }
     }
 
-    if (has_sdpa_with_sink) {
-        // TODO:  evaluate performance by older npu-drivers
-        rewr.add_matcher<ov::pass::ScaledDotProductAttentionDecomposition>();
-    } else if (m_decompose_sdpa) {
-        rewr.add_matcher<ScaledDotProductAttentionDecomposition>(m_is_prefill);
+    if (m_decompose_sdpa) {
+        if (has_sdpa_with_sink) {
+            // TODO:  evaluate performance by older npu-drivers
+            rewr.add_matcher<ov::pass::ScaledDotProductAttentionDecomposition>();
+        } else {
+            rewr.add_matcher<ScaledDotProductAttentionDecomposition>(m_is_prefill);
+        }
     }
 
     TransposeValueTensors::Context ctx;
