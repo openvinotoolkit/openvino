@@ -5,73 +5,102 @@
 #pragma once
 
 #include <cstddef>
-#include <filesystem>
-#include <fstream>
-#include <memory>
 #include <optional>
 #include <ostream>
 #include <span>
+#include <system_error>
+#include <variant>
 
 #include "openvino/runtime/common.hpp"
+#include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/hsm_format.hpp"
-#include "openvino/util/mmap_object.hpp"
+#include "openvino/runtime/hsm_writer.hpp"
 
 namespace ov::runtime::hsm {
 inline namespace v1 {
 
 /**
- * @brief Owns one multi-blob file and hands out places to write blobs to, each starting at an
- * `ov::util::min_page_alignment`
- * boundary. The caller (e.g. a DeferredWriter) does the writing.
- * @note It doesn't check what is written, doesn't write the shared-context blob, and takes no file lock.
- * One instance uses either #next_stream() or #next_buffer(), never both - create a new instance to switch.
+ * @brief Writes a multi-blob file into a borrowed stream or buffer: shared-context blobs (#BlobMagic::multi)
+ * through its own #IWriter interface, model blobs through the stream or buffer handed out by #next_stream() /
+ * #next_buffer(). Every blob starts at an `ov::util::min_page_alignment` boundary, the gap is zero-filled.
+ *
+ * The first #add_section() starts a new shared-context blob and #finalize() ends it; shared-context and model
+ * blobs may interleave, but no model blob can start while a shared-context blob is open.
+ * @note It doesn't check what is written into model blobs. A buffer must start at an
+ * `ov::util::min_page_alignment` boundary of the file it becomes.
  */
-class OPENVINO_RUNTIME_API MultiBlobWriter final {
+class OPENVINO_RUNTIME_API MultiBlobWriter final : public IWriter {
 public:
     /**
-     * @brief Opens @p path for adding blobs: an existing file is extended, a missing one (and its missing parent
-     * directories) is created.
-     * @return std::nullopt if the file can't be opened or created.
+     * @brief Opens a writer on @p stream; blobs start at its current position, aligned.
+     * @param stream Must stay valid while the writer is used, and be seekable.
+     * @return std::nullopt if @p stream is not good or can't report its position.
      */
-    static std::optional<MultiBlobWriter> open(const std::filesystem::path& path);
+    static std::optional<MultiBlobWriter> open(std::ostream& stream);
 
-    /// Removes the file if this writer created it and it is still empty.
-    ~MultiBlobWriter();
+    /**
+     * @brief Opens a writer on @p dst; blobs start at `dst[0]`.
+     * @param dst Must stay valid while the writer is used.
+     * @return std::nullopt if @p dst has no data.
+     */
+    static std::optional<MultiBlobWriter> open(std::span<std::byte> dst);
 
     MultiBlobWriter(const MultiBlobWriter&) = delete;
     MultiBlobWriter& operator=(const MultiBlobWriter&) = delete;
-    MultiBlobWriter(MultiBlobWriter&& other) noexcept;
-    MultiBlobWriter& operator=(MultiBlobWriter&& other) noexcept;
+    MultiBlobWriter(MultiBlobWriter&&) noexcept = default;
+    MultiBlobWriter& operator=(MultiBlobWriter&&) noexcept = default;
+
+    /// Adds a section to the open shared-context blob, starting a new one if none is open.
+    bool add_section(DeviceId device,
+                     SectionTagReserved tag,
+                     ov::util::MemoryView payload,
+                     SectionAlignment align = {}) override;
+    bool add_section(DeviceId device,
+                     SectionTagReserved tag,
+                     size_t size,
+                     SectionEncoderPtr encoder,
+                     SectionAlignment align = {}) override;
+    bool add_section(DeviceId device,
+                     SectionTagReserved tag,
+                     SectionEncoderPtr encoder,
+                     SectionAlignment align = {}) override;
 
     /**
-     * @brief Starts a new blob and returns the stream to write it to.
-     * Every call starts a new blob: the end of the file is zero-padded to the next page-alignment boundary and
-     * the stream is positioned there. Write exactly one blob per call; the last blob is not padded.
-     * @return A seekable stream owned by this writer; write errors are left in its state.
-     * @throw ov::Exception if #next_buffer() was already used on this writer.
+     * @brief Writes and closes the open shared-context blob; does nothing if none is open.
+     * @return See DeferredWriter::finalize().
+     */
+    std::error_code finalize() override;
+
+    /**
+     * @brief Starts a new model blob and returns the stream to write it to.
+     * Every call starts a new blob: the stream is zero-padded from its current position to the next
+     * `ov::util::min_page_alignment` boundary and left there. Write exactly one blob per call; the last blob is not
+     * padded.
+     * @throw ov::Exception if this writer was opened on a buffer, or a shared-context blob is open.
      */
     std::ostream& next_stream();
 
     /**
-     * @brief Starts a new blob of exactly @p size bytes and returns a writable mapping of it.
-     * Every call starts a new blob: the file grows to the next page-alignment boundary (zero-filled) plus
-     * @p size. The last blob is not padded.
-     * @return The mapped bytes; valid until the next call or the writer's destruction.
-     * @throw ov::Exception if #next_stream() was already used on this writer, or the file can't be grown.
-     * @throw std::runtime_error if the new part of the file can't be mapped.
+     * @brief Starts a new model blob of exactly @p size bytes and returns the part of the buffer to write it to.
+     * Every call starts a new blob at the next `ov::util::min_page_alignment` boundary; the gap is zero-filled.
+     * @throw ov::Exception if this writer was opened on a stream, a shared-context blob is open, or the blob
+     * doesn't fit the rest of the buffer.
      */
     std::span<std::byte> next_buffer(size_t size);
 
 private:
-    MultiBlobWriter(std::filesystem::path path, bool created);
+    using Destination = std::variant<std::ostream*, std::span<std::byte>>;
 
-    void close() noexcept;
+    explicit MultiBlobWriter(Destination destination) noexcept;
 
-    std::filesystem::path m_path;
-    bool m_created;                           // this writer created the file, so it may remove it
-    bool m_buffer_used;                       // next_buffer() was used
-    std::unique_ptr<std::fstream> m_stream;   // set once next_stream() is used; heap keeps its address on move
-    std::shared_ptr<ov::MappedMemory> m_map;  // the current next_buffer() mapping
+    static bool is_shared_context_section(DeviceId device, SectionTagReserved tag) noexcept;
+    size_t start_blob();
+    DeferredWriter& writer();
+
+    Destination m_destination;               // borrowed
+    size_t m_buffer_used;                    // bytes of the buffer used so far
+    std::optional<DeferredWriter> m_writer;  // writes the open shared-context blob; one per blob
+    size_t m_writer_start;                   // where that blob starts: stream position or buffer offset
 };
 
 }  // namespace v1
