@@ -63,7 +63,7 @@ JitConstants SDPAOptGeneratorBase::get_jit_constants_base(const kernel_impl_para
         size_t data_inputs_num = get_data_inputs_num(*desc);
         const bool has_attn_mask_input = sdpa_has_runtime_attn_mask_input(params);
         if (desc->attn_mask_val.has_value()) {
-            if (desc->attn_mask_val.value() != 0.0f) {
+            if (desc->attn_mask_val.value() != 0.0F) {
                 jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", desc->attn_mask_val.value());
             }
             jit.make("HAS_ATTN_MASK_INPUT", 0);

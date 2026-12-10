@@ -1444,8 +1444,7 @@ void add_prefill_pipeline_jit(JitConstants& jit, const jit_inputs& in) {
     // non-causal plain stage without a mask takes it where the tiling sets noncausal_kq_branch, for the KQ branch alone
     // (the kernel keeps the S*V skip causal): it skips only the subgroups past the last key ("Plain-SDPA causal tile skip"
     // in the docs).
-    const bool has_nonzero_const_attn_mask = in.config.has_const_attn_mask_val && in.config.attn_mask_val != 0.0f;
-    const bool noncausal_kq_branch = !in.config.is_causal && t.noncausal_kq_branch && !has_nonzero_const_attn_mask &&
+    const bool noncausal_kq_branch = !in.config.is_causal && t.noncausal_kq_branch && !in.config.has_const_attn_mask_val &&
                                      !sdpa_has_runtime_attn_mask_input(in.params) && !has_scalar_runtime_attn_mask_input(in.params);
     // Not taken by the plain decode tiling (one query: nothing to skip but the keys past the last one); the plain d_max 64
     // tiling takes the KQ branch but not the causal skip, the plain d_max 512 tilings neither (causal_skip_off).
@@ -1852,7 +1851,7 @@ void add_mask_jit(JitConstants& jit, const jit_inputs& in) {
         jit.make("WITH_ATTN_MASK", 0);
     } else if (config.has_const_attn_mask_val) {
         jit.make("WITH_ATTN_MASK", 0);
-        if (config.attn_mask_val != 0.0f) {
+        if (config.attn_mask_val != 0.0F) {
             jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
         }
     } else if (has_scalar_runtime_attn_mask_input(in.params)) {
