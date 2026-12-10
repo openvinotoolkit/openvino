@@ -49,6 +49,7 @@
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/sink.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
@@ -60,6 +61,7 @@
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "quant/weights.hpp"
+#include "transformations/common_optimizations/compress_float_constants.hpp"
 #include "utils.hpp"
 
 using namespace ov_gguf_test;
@@ -1113,68 +1115,41 @@ TEST(GGUFAdaptToGenAI, EmbdLeadingAxisSelfCorrectsUnderBothLayouts) {
     }
 }
 
-// Functional regression test: under the pre-PA layout ([1, tokens]), FixInpOutIdsRowSelect must
-// still select just the last token's row (the row-selection's whole point -- skip projecting
-// every other prompt position to vocab). Under the post-PA layout ([tokens, 1]) each row already
-// holds exactly one token, so "last row within a row" is the identity: all tokens pass through
-// unchanged, and genai's own PagedAttention machinery -- not this graph -- picks which ones matter.
-TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionCorrectUnderBothLayouts) {
+// llama.cpp's in-layer output-row selection (inp_out_ids) is dropped: every position reaches the
+// logits in both the pre-PA ([1, tokens]) and post-PA ([tokens, 1]) layouts, and GenAI selects the
+// last token before the LM head, as for Optimum IRs.
+TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionIsLeftToGenAI) {
     const int64_t hidden = 3;
     auto m = build_minimal_gguf_model(/*vocab=*/8, hidden, /*with_inp_out_ids=*/true);
-    // Add the probe Result before running the pass, same reasoning as the embd functional test.
+    m.row_select->get_rt_info()["gguf.test_row_select"] = true;
     auto row_result = std::make_shared<v0::Result>(m.row_select);
     m.model->add_results({row_result});
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     m.model->validate_nodes_and_infer_types();
+    for (const auto& parameter : m.model->get_parameters())
+        EXPECT_EQ(parameter->output(0).get_names().count("inp_out_ids"), 0);
+    const auto& row_rt_info = row_result->get_input_node_ptr(0)->get_rt_info();
+    EXPECT_EQ(row_rt_info.count("gguf.test_row_select"), 1);
+    EXPECT_EQ(row_rt_info.count("gguf.token_embedding"), 1);
 
     ov::Core core;
-    auto compiled = core.compile_model(m.model, "CPU");
-    auto req = compiled.create_infer_request();
-
+    auto req = core.compile_model(m.model, "CPU").create_infer_request();
     const std::vector<int64_t> tokens{2, 5, 7};
     const size_t T = tokens.size();
-
-    // Pre-PA layout: input_ids [1, tokens] -- only the last token's row survives.
-    {
-        ov::Tensor t(ov::element::i64, {1, T});
+    for (const auto& ids_shape : {ov::Shape{1, T}, ov::Shape{T, 1}}) {
+        ov::Tensor t(ov::element::i64, ids_shape);
         std::copy(tokens.begin(), tokens.end(), t.data<int64_t>());
         req.set_tensor("input_ids", t);
         req.infer();
         auto row_out = req.get_tensor(row_result->output(0));
         auto logits = req.get_tensor("logits");
-
-        EXPECT_EQ(row_out.get_shape(), (ov::Shape{1, 1, 1, static_cast<size_t>(hidden)}));
-        ASSERT_EQ(row_out.get_size(), (size_t)hidden);
-        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 1, 1}));
-        const float* data = row_out.data<float>();
-        float expected = 0.f;
-        for (int64_t h = 0; h < hidden; ++h) {
-            const auto value = static_cast<float>(tokens.back() * hidden + h);
-            EXPECT_FLOAT_EQ(data[h], value);
-            expected += value;
-        }
-        EXPECT_FLOAT_EQ(logits.data<float>()[0], expected);
-    }
-
-    // Post-PA layout: input_ids [tokens, 1] -- every row already holds one token, so all T rows
-    // pass through unchanged, in order.
-    {
-        ov::Tensor t(ov::element::i64, {T, 1});
-        std::copy(tokens.begin(), tokens.end(), t.data<int64_t>());
-        req.set_tensor("input_ids", t);
-        req.infer();
-        auto row_out = req.get_tensor(row_result->output(0));
-        auto logits = req.get_tensor("logits");
-
-        EXPECT_EQ(row_out.get_shape(), (ov::Shape{T, 1, 1, static_cast<size_t>(hidden)}));
-        ASSERT_EQ(row_out.get_size(), T * (size_t)hidden);
-        ASSERT_EQ(logits.get_shape(), (ov::Shape{T, 1, 1}));
-        const float* data = row_out.data<float>();
+        ASSERT_EQ(row_out.get_size(), T * static_cast<size_t>(hidden));
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{ids_shape[0], ids_shape[1], 1}));
         for (size_t i = 0; i < T; ++i) {
             float expected = 0.f;
             for (int64_t h = 0; h < hidden; ++h) {
                 const auto value = static_cast<float>(tokens[i] * hidden + h);
-                EXPECT_FLOAT_EQ(data[i * hidden + h], value);
+                EXPECT_FLOAT_EQ(row_out.data<float>()[i * hidden + h], value);
                 expected += value;
             }
             EXPECT_FLOAT_EQ(logits.data<float>()[i], expected);
@@ -1182,9 +1157,8 @@ TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionCorrectUnderBothLayouts) {
     }
 }
 
-// Functional/structural regression test for the whole bug class FixEmbdAxis and
-// FixInpOutIdsRowSelect fix: a genai-adapted model whose residual stream (embd) feeds a REAL
-// attention block (Q/K/V projections, a stateful KV cache, and an actual
+// Functional/structural regression test for the whole bug class FixEmbdAxis fixes: a genai-adapted model whose residual
+// stream (embd) feeds a REAL attention block (Q/K/V projections, a stateful KV cache, and an actual
 // v13::ScaledDotProductAttention) must survive ov::pass::SDPAToPagedAttention -- the exact
 // transformation that rewrites input_ids to rank-1 [tokens] and is what actually exposed this bug
 // (see the class comment on FixEmbdAxis in adapt_to_genai.cpp). Unlike the tests above, which probe
@@ -1203,7 +1177,9 @@ namespace {
 std::shared_ptr<ov::Model> build_attention_gguf_model(int64_t vocab,
                                                       int64_t hidden,
                                                       bool auxiliary_tokens = false,
-                                                      ov::element::Type type = ov::element::f32) {
+                                                      ov::element::Type type = ov::element::f32,
+                                                      float soft_cap = 0.0f,
+                                                      bool allow_soft_cap_removal = false) {
     auto inp_tokens = ov::test::utils::make_param(ov::element::i32, ov::PartialShape{1, 1, 1, -1}, "inp_tokens");
     auto inp_pos = ov::test::utils::make_param(ov::element::i32, ov::PartialShape{1, 1, 1, -1}, "inp_pos");
     auto self_kq_mask = ov::test::utils::make_param(ov::element::f32, ov::PartialShape{1, 1, -1, -1}, "self_kq_mask");
@@ -1279,17 +1255,31 @@ std::shared_ptr<ov::Model> build_attention_gguf_model(int64_t vocab,
     auto [k_concat, k_assign] = make_kv_cache(k, "attn_k_cache.0");
     auto [v_concat, v_assign] = make_kv_cache(v, "attn_v_cache.0");
 
-    auto scale = v0::Constant::create(type, {}, {1.0f});
-    auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q,
-                                                                 k_concat,
-                                                                 v_concat,
-                                                                 std::make_shared<v0::Convert>(self_kq_mask, type),
-                                                                 scale,
-                                                                 /*causal=*/false);
+    auto mask = std::make_shared<v0::Convert>(self_kq_mask, type);
+    ov::Output<ov::Node> sdpa;
+    if (soft_cap != 0.0f) {
+        // translate_flash_attn_ext's soft-cap chain: f32 cap(Q * K^T * scale) + mask -> Softmax -> * V.
+        auto to_f32 = [](const ov::Output<ov::Node>& x) {
+            return std::make_shared<v0::Convert>(x, ov::element::f32);
+        };
+        auto k_t = std::make_shared<v1::Transpose>(to_f32(k_concat),
+                                                   v0::Constant::create(ov::element::i64, {4}, {0, 1, 3, 2}));
+        auto qk = std::make_shared<v0::MatMul>(to_f32(q), k_t);
+        auto tanh = std::make_shared<v0::Tanh>(
+            std::make_shared<v1::Multiply>(qk, v0::Constant::create(ov::element::f32, {}, {0.125f / soft_cap})));
+        auto capped = std::make_shared<v1::Multiply>(tanh, v0::Constant::create(ov::element::f32, {}, {soft_cap}));
+        auto softmax = std::make_shared<v8::Softmax>(std::make_shared<v1::Add>(capped, to_f32(mask)), -1);
+        sdpa = std::make_shared<v0::MatMul>(softmax, to_f32(v_concat));
+    } else {
+        auto scale = v0::Constant::create(type, {}, {1.0f});
+        sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k_concat, v_concat, mask, scale, /*causal=*/false);
+    }
 
     // Merge heads back and flatten to [1, tokens, hidden] -- the "logits"-shaped output
     // AdaptToGenAI's final reshape expects.
     auto merged = std::make_shared<v1::Transpose>(sdpa, transpose_0213);
+    if (soft_cap != 0.0f && allow_soft_cap_removal)
+        merged->get_rt_info()[ov::frontend::gguf::genai_soft_cap_removal_rt_key] = std::string{"true"};
     auto merged_flat_shape = v0::Constant::create(ov::element::i64, {3}, {0, 0, -1});
     auto merged_flat = std::make_shared<v1::Reshape>(merged, merged_flat_shape, true);
     auto result = std::make_shared<v0::Result>(merged_flat);
@@ -1607,6 +1597,160 @@ TEST(GGUFAdaptToGenAI, SurvivesSDPAToPagedAttentionWithRealAttentionBlock) {
         EXPECT_EQ(q_shape[1].get_length(), hidden);
     }
 }
+
+class GGUFAdaptToGenAISoftCappedAttention : public ::testing::TestWithParam<ov::element::Type> {};
+
+// Gemma2 attention soft cap: the decomposed attention becomes SDPA, as in Optimum IRs, so
+// SDPAToPagedAttention can convert it.
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
+    const auto type = GetParam();
+    auto model = build_attention_gguf_model(8, 4, false, type, 50.0f, true);
+    std::shared_ptr<ov::Node> softmax, tanh;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::as_type_ptr<v8::Softmax>(op))
+            softmax = op;
+        if (ov::as_type_ptr<v0::Tanh>(op))
+            tanh = op;
+    }
+    ASSERT_NE(softmax, nullptr);
+    ASSERT_NE(tanh, nullptr);
+    softmax->get_rt_info()["test.attention"] = true;
+    const auto qk = tanh->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+    qk->get_input_node_shared_ptr(0)->get_rt_info()["test.q_convert"] = true;
+    const auto q = qk->get_input_node_shared_ptr(0)->input_value(0);
+    const auto k = qk->get_input_node_shared_ptr(1)->get_input_node_shared_ptr(0)->input_value(0);
+    const auto v =
+        softmax->output(0).get_target_inputs().begin()->get_node()->get_input_node_shared_ptr(1)->input_value(0);
+
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    std::shared_ptr<v13::ScaledDotProductAttention> sdpa;
+    for (const auto& op : model->get_ordered_ops()) {
+        EXPECT_FALSE(op->get_rt_info().count(ov::frontend::gguf::genai_soft_cap_removal_rt_key));
+        EXPECT_EQ(ov::as_type_ptr<v0::Tanh>(op), nullptr);
+        EXPECT_EQ(ov::as_type_ptr<v8::Softmax>(op), nullptr);
+        if (const auto node = ov::as_type_ptr<v13::ScaledDotProductAttention>(op))
+            sdpa = node;
+    }
+    ASSERT_NE(sdpa, nullptr);
+    EXPECT_EQ(sdpa->get_output_element_type(0), type);
+    EXPECT_EQ(sdpa->input_value(0), q);
+    EXPECT_EQ(sdpa->input_value(1), k);
+    EXPECT_EQ(sdpa->input_value(2), v);
+    EXPECT_EQ(sdpa->get_input_element_type(3), type);
+    EXPECT_FALSE(sdpa->get_causal());
+    const auto scale = ov::util::get_constant_from_source(sdpa->input_value(4));
+    ASSERT_NE(scale, nullptr);
+    EXPECT_FLOAT_EQ(scale->cast_vector<float>()[0], 0.125f);
+
+    // SDPA -> Transpose(0,2,1,3) [-> Convert(f32)] replaces the chain and inherits its rt_info.
+    std::vector<std::shared_ptr<ov::Node>> replacement{sdpa};
+    ASSERT_EQ(sdpa->output(0).get_target_inputs().size(), 1);
+    auto node = sdpa->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+    const auto transpose = ov::as_type_ptr<v1::Transpose>(node);
+    ASSERT_NE(transpose, nullptr);
+    const auto order = ov::util::get_constant_from_source(transpose->input_value(1));
+    ASSERT_NE(order, nullptr);
+    EXPECT_EQ(order->cast_vector<int64_t>(), (std::vector<int64_t>{0, 2, 1, 3}));
+    replacement.push_back(transpose);
+    if (type != ov::element::f32) {
+        node = transpose->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+        ASSERT_NE(ov::as_type_ptr<v0::Convert>(node), nullptr);
+        EXPECT_EQ(node->get_output_element_type(0), ov::element::f32);
+        replacement.push_back(node);
+    }
+    for (const auto& item : replacement) {
+        EXPECT_TRUE(item->get_rt_info().count("test.attention")) << item;
+        EXPECT_TRUE(item->get_rt_info().count("test.q_convert")) << item;
+    }
+    EXPECT_EQ(model->get_results()[0]->get_output_element_type(0), ov::element::f32);
+
+    ov::pass::Manager pass_manager;
+    pass_manager.register_pass<ov::pass::SDPAToPagedAttention>();
+    ASSERT_NO_THROW(pass_manager.run_passes(model));
+    size_t pa_count = 0;
+    for (const auto& op : model->get_ordered_ops())
+        pa_count += ov::as_type_ptr<PagedAttentionExtension>(op) != nullptr;
+    EXPECT_EQ(pa_count, 1);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, KeepsExactSoftCapOnRequest) {
+    auto model = build_attention_gguf_model(8, 4, false, GetParam(), 50.0f, true);
+    ASSERT_TRUE(AdaptToGenAI(AdaptToGenAI::InputMode::IDS_TO_LOGITS, true).run_on_model(model));
+    size_t tanh_count = 0, sdpa_count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+        sdpa_count += ov::as_type_ptr<v13::ScaledDotProductAttention>(op) != nullptr;
+    }
+    EXPECT_EQ(tanh_count, 1);
+    EXPECT_EQ(sdpa_count, 0);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, KeepsUnmarkedSoftCap) {
+    auto model = build_attention_gguf_model(8, 4, false, GetParam(), 50.0f);
+    ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
+    size_t tanh_count = 0, sdpa_count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+        sdpa_count += ov::as_type_ptr<v13::ScaledDotProductAttention>(op) != nullptr;
+    }
+    EXPECT_EQ(tanh_count, 1);
+    EXPECT_EQ(sdpa_count, 0);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, RemovesMarkedSoftCapAfterIRReload) {
+    for (const auto cap : {50.0f, 4.0f}) {
+        SCOPED_TRACE(cap);
+        for (const bool compressed : {false, true}) {
+            SCOPED_TRACE(compressed);
+            auto model = build_attention_gguf_model(8, 4, false, GetParam(), cap, true);
+            if (compressed)
+                ov::pass::compress_model_to_f16(model, true);
+            auto restored = ov_gguf_test::reload_ir_model(model);
+            if (compressed) {
+                std::shared_ptr<v0::Tanh> tanh;
+                for (const auto& op : restored->get_ordered_ops()) {
+                    if (auto node = ov::as_type_ptr<v0::Tanh>(op))
+                        tanh = node;
+                }
+                ASSERT_NE(tanh, nullptr);
+                const auto& consumers = tanh->output(0).get_target_inputs();
+                ASSERT_EQ(consumers.size(), 1);
+                auto post_scale =
+                    ov::as_type_ptr<v0::Convert>(consumers.begin()->get_node()->get_input_node_shared_ptr(1));
+                ASSERT_NE(post_scale, nullptr);
+                EXPECT_EQ(post_scale->get_input_element_type(0), ov::element::f16);
+                EXPECT_EQ(post_scale->get_output_element_type(0), ov::element::f32);
+                if (cap == 4.0f) {
+                    auto pre_scale =
+                        ov::as_type_ptr<v0::Convert>(tanh->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1));
+                    ASSERT_NE(pre_scale, nullptr);
+                    EXPECT_EQ(pre_scale->get_input_element_type(0), ov::element::f16);
+                    EXPECT_EQ(pre_scale->get_output_element_type(0), ov::element::f32);
+                }
+            }
+            ASSERT_TRUE(AdaptToGenAI().run_on_model(restored));
+            size_t tanh_count = 0, sdpa_count = 0;
+            std::shared_ptr<v13::ScaledDotProductAttention> sdpa;
+            for (const auto& op : restored->get_ordered_ops()) {
+                tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+                if (auto node = ov::as_type_ptr<v13::ScaledDotProductAttention>(op)) {
+                    sdpa = node;
+                    ++sdpa_count;
+                }
+            }
+            EXPECT_EQ(tanh_count, 0);
+            ASSERT_EQ(sdpa_count, 1);
+            const auto scale = ov::util::get_constant_from_source(sdpa->input_value(4));
+            ASSERT_NE(scale, nullptr);
+            EXPECT_FLOAT_EQ(scale->cast_vector<float>()[0], 0.125f);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(GGUFAdaptToGenAI,
+                         GGUFAdaptToGenAISoftCappedAttention,
+                         ::testing::Values(ov::element::f32, ov::element::f16));
 
 class GGUFAdaptToGenAILmHead : public ::testing::TestWithParam<LmHeadTail> {};
 
