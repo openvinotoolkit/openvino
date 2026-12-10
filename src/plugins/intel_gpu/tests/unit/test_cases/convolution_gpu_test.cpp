@@ -14311,6 +14311,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
 // only for an input without physical padding and with symmetric convolution padding. In a graph, physical padding
 // reaches a byxf convolution input through an in-place crop and holds data, so the test takes it from an in-place crop
 // of a larger input. The conv format is forced to byxf without naming a kernel, so that the kernel selector chooses.
+// The kernels take the output row count and pitch from the wrong byxf dims: no winograd for X/Y output padding either.
 struct conv_winograd_input_padding_params {
     const char* name;
     data_types data_type;
@@ -14318,7 +14319,9 @@ struct conv_winograd_input_padding_params {
     std::vector<ov::Dimension::value_type> input_pad_upper;
     ov::CoordinateDiff pad_begin;
     ov::CoordinateDiff pad_end;
-    const char* expected_kernel;  // nullptr: no winograd kernel may be selected
+    const char* expected_kernel;                                   // nullptr: no winograd kernel may be selected
+    std::vector<ov::Dimension::value_type> output_pad_lower = {};  // output padding of the conv, bfyx order
+    std::vector<ov::Dimension::value_type> output_pad_upper = {};
 };
 
 class convolution_gpu_winograd_input_padding : public ::testing::TestWithParam<conv_winograd_input_padding_params> {};
@@ -14338,6 +14341,7 @@ void test_convolution_winograd_input_padding(const conv_winograd_input_padding_p
     const size_t size = 32;
     const ov::Shape conv_input_shape = {1, features, size, size};
     const padding conv_input_padding(p.input_pad_lower, p.input_pad_upper);
+    const padding conv_output_padding(p.output_pad_lower, p.output_pad_upper);
     const auto& pad_lower = conv_input_padding._lower_size;
     const auto& pad_upper = conv_input_padding._upper_size;
     // The crop takes the conv input from the middle of a larger input, so that the padding holds data.
@@ -14398,8 +14402,9 @@ void test_convolution_winograd_input_padding(const conv_winograd_input_padding_p
         const tensor crop_offsets(batch(b0), feature(f0), spatial(x0, y0));
         topology.add(crop("crop", input_info("input"), crop_size, crop_offsets));
     }
-    topology.add(convolution("conv", input_info(has_input_padding ? "crop" : "input"), "weights", no_bias, 1, {1, 1}, {1, 1}, p.pad_begin, p.pad_end, false),
-                 reorder("output", input_info("conv"), format::bfyx, data_types::f32));
+    auto conv = convolution("conv", input_info(has_input_padding ? "crop" : "input"), "weights", no_bias, 1, {1, 1}, {1, 1}, p.pad_begin, p.pad_end, false);
+    conv.output_paddings = {conv_output_padding};
+    topology.add(conv, reorder("output", input_info("conv"), format::bfyx, data_types::f32));
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
@@ -14417,6 +14422,9 @@ void test_convolution_winograd_input_padding(const conv_winograd_input_padding_p
     const auto conv_input_layout = net.get_primitive("conv")->get_input_layout(0);
     ASSERT_EQ(conv_input_layout.format, format::byxf) << conv_input_layout.to_short_string();
     ASSERT_EQ(conv_input_layout.data_padding, conv_input_padding) << conv_input_layout.to_short_string();
+    const auto conv_output_layout = net.get_primitive("conv")->get_output_layout();
+    ASSERT_EQ(conv_output_layout.format, format::byxf) << conv_output_layout.to_short_string();
+    ASSERT_EQ(conv_output_layout.data_padding, conv_output_padding) << conv_output_layout.to_short_string();
 
     const auto primitives_info = net.get_primitives_info();
     const auto conv_info = std::find_if(primitives_info.begin(), primitives_info.end(), [](const primitive_info& info) {
@@ -14476,6 +14484,11 @@ INSTANTIATE_TEST_SUITE_P(
         // Feature and batch padding: dense feature and batch pitches.
         conv_winograd_input_padding_params{"f16_crop_pad_f_conv_pad_1", data_types::f16, {0, 16, 0, 0}, {0, 16, 0, 0}, {1, 1}, {1, 1}, nullptr},
         conv_winograd_input_padding_params{"f16_crop_pad_b_conv_pad_1", data_types::f16, {1, 0, 0, 0}, {1, 0, 0, 0}, {1, 1}, {1, 1}, nullptr},
+        // Y and X output padding: the winograd kernels would not write the last rows (Y) or misplace all rows (X).
+        conv_winograd_input_padding_params{"f16_out_pad_y_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 1, 0}, {0, 0, 1, 0}},
+        conv_winograd_input_padding_params{"f16_out_pad_x_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 0, 1}, {0, 0, 0, 1}},
+        conv_winograd_input_padding_params{"f32_out_pad_y_conv_pad_1", data_types::f32, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 1, 0}, {0, 0, 1, 0}},
+        conv_winograd_input_padding_params{"f32_out_pad_x_conv_pad_1", data_types::f32, {}, {}, {1, 1}, {1, 1}, nullptr, {0, 0, 0, 1}, {0, 0, 0, 1}},
         // Asymmetric convolution padding: the output size is derived from padding_begin only.
         conv_winograd_input_padding_params{"f16_no_pad_conv_pad_0_1", data_types::f16, {}, {}, {0, 0}, {1, 1}, nullptr},
         conv_winograd_input_padding_params{"f16_no_pad_conv_pad_1", data_types::f16, {}, {}, {1, 1}, {1, 1}, "convolution_gpu_winograd_6x3_s1_fused"}),

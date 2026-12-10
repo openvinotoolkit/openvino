@@ -132,10 +132,13 @@ bool ConvolutionKernel_Winograd_2x3_s1_fused::Validate(const Params& p) const {
     }
 
     // The kernel reads the input as a dense byxf buffer and would take physical padding for zero padding, but an
-    // in-place crop leaves data there. It derives the output size from padding_begin only.
+    // in-place crop leaves data there. It derives the output size from padding_begin only. Spatial output padding is
+    // not supported: GetJitConstants takes GetDims()[0] and [1] for X and Y, but in byxf they are F and X.
     const auto& input = params.inputs[0];
+    const auto& output = params.outputs[0];
     if (input.PitchesDifferFromLogicalDims() || input.GetFirstElementOffset() != 0 || params.padding_begin.x != params.padding_end.x ||
-        params.padding_begin.y != params.padding_end.y) {
+        params.padding_begin.y != params.padding_end.y || output.X().pad.before != 0 || output.X().pad.after != 0 || output.Y().pad.before != 0 ||
+        output.Y().pad.after != 0) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
