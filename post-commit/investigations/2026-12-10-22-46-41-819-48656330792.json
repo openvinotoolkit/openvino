@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-22-46-41-819-48656330792",
+  "timestamp": "2026-12-10T22:46:41Z",
+  "run_id": "48656330792",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48656330792",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "7f2a7b7df940092445710f40092082f6bba2383c",
+  "pr_number": "40975",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40975",
+  "author": "Asahi-Prv",
+  "category": "Network",
+  "title": "Upload Test Results fails with CreateArtifact ECONNREFUSED on self-hosted ARM64 runner after tests pass",
+  "signature": "Failed to CreateArtifact: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "b6957c2b9e09de1c",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Models tests / TensorFlow Models tests",
+      "conclusion": "failure",
+      "symptom": "Upload Test Results step fails with CreateArtifact ECONNREFUSED after all three pytest suites pass"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate Check status of all jobs step exits 1 because a required upstream job failed"
+    }
+  ],
+  "key_errors": [
+    "[VERBOSE] Files to upload: [\"/__w/openvino/openvino/install/tests/TEST-tf_fe_models_convert_model_precommit.html\",\"/__w/openvino/openvino/install/tests/TEST-tf_fe_models_notebooks_precommit.html\",\"/__w/openvino/openvino/install/tests/TEST-tf_fe_models_read_model_precommit.html\"]\nArtifact name is valid!\nRoot directory input is valid!\n##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED\nIf you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints",
+    "job-149567189999.log:12287 ##[error]Failed to CreateArtifact: Unable to make request: ECONNREFUSED",
+    "job-149575408575.log:54 ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "All TensorFlow model test suites passed (11 passed, 4 passed, 2 passed; 0 failed, 0 errors). The failure is in the ababushk/upload-artifact step that publishes the three TEST-tf_fe_models_*.html reports. The action located all three files and validated its inputs, then the TCP connection to the GitHub Actions artifact service (CreateArtifact) was refused (ECONNREFUSED) and the step failed. The refusal happens at the network layer on the self-hosted runner aks-linux-16-cores-32gb-arm, not in test code. The changed file in this push (intel_gpu ze_device.cpp include fix) is not involved in the failing step. The overall-status job fails only because it aggregates this failure. The same ECONNREFUSED signature already has two prior occurrences in pattern b6957c2b9e09de1c, which points to recurring connectivity from self-hosted ARM runners to the artifact service.",
+  "reproduction_steps": "N/A (not reproducible outside CI). It depends on the self-hosted runner network path to the GitHub Actions artifact service. Locally, the upload step only globs install/tests/TEST*.html and calls the artifact service.",
+  "recommended_actions": [
+    "Confirm the rerun of this run (attempt 2 reported in progress by the GitHub API at investigation time) uploads the artifacts successfully. Do not treat attempt 1 as the authoritative result.",
+    "Check egress, DNS and proxy configuration on self-hosted runner aks-linux-16-cores-32gb-arm for the GitHub Actions results and artifact service endpoints, and check for runner-pool-wide ECONNREFUSED events in the same time window.",
+    "Consider a bounded retry around the upload-artifact step for transient ECONNREFUSED, or mark the report upload continue-on-error if the artifact is not a gating signal. Keep test gating unchanged.",
+    "Escalate to the infrastructure owners of the aks-linux-16-cores-32gb-arm runner pool. The signature now has three recorded occurrences across different jobs and dates (pattern b6957c2b9e09de1c)."
+  ],
+  "prevention_strategies": "Add connectivity preflight checks to self-hosted runner provisioning (artifact service and pip/HF proxy endpoints). Alert on repeated ECONNREFUSED from upload-artifact across jobs. Use a retry wrapper for artifact upload and download steps that talk to the GitHub artifact service.",
+  "historical_context": "Pattern b6957c2b9e09de1c (CreateArtifact ECONNREFUSED on the Windows Build job) was first seen 2026-10-20 and last seen 2026-12-07; this run is its third occurrence. Related artifact-service network signatures: 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED after PyTorch Layer Tests passed, 2026-11-05 and 2026-11-06), 1808e665f1f70825 (ListArtifacts ECONNREFUSED on a self-hosted runner, 2026-11-20 and 2026-12-03), and 4e9cf236bf92d555 (CreateArtifact ENOTFOUND on a Windows runner, 2026-09-23 and 2026-10-21). All share the artifact-service connectivity root cause family and are classified Network."
+}

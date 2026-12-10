@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 212,
+  "total": 213,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2147,6 +2147,17 @@
       "category": "External Service",
       "signature_hash": "4dd69b5f0be10a15",
       "commit_sha": "561e6a0b8273e30459214563f63d127ed1770181"
+    },
+    {
+      "investigation_id": "2026-12-10-22-46-41-819-48656330792",
+      "run_id": "48656330792",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48656330792",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-10T22:46:41Z",
+      "title": "Upload Test Results fails with CreateArtifact ECONNREFUSED on self-hosted ARM64 runner after tests pass",
+      "category": "Network",
+      "signature_hash": "b6957c2b9e09de1c",
+      "commit_sha": "7f2a7b7df940092445710f40092082f6bba2383c"
     }
   ]
 }
