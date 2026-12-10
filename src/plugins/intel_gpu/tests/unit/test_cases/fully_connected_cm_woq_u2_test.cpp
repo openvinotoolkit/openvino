@@ -1456,7 +1456,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          ::testing::Values(GnkChain{"gs32", 160, 5120, 32},
                                            GnkChain{"n_not_multiple_of_32", 80, 5104, 64},
                                            GnkChain{"no_zp", 80, 5120, 64, false},
-                                           GnkChain{"device_without_cm", 80, 5120, 64, true, true}),
+                                           GnkChain{"no_cm_device", 80, 5120, 64, true, true}),  // cm_ token: GNK is still emitted in a no-CM build
                          [](const testing::TestParamInfo<GnkChain>& info) {
                              return info.param.name;
                          });
@@ -1701,7 +1701,8 @@ TEST(smoke_fully_connected_woq_u2_regression, gnk_conversion_rejects_unsupported
 // prepare_primitive_fusing must not fuse a [1, N] bias (when M != 1) or an unsupported activation / eltwise / quantize
 // post-op into a GNK FC: since OCL and oneDNN reject GNK, any fusion rejected by woq_u2_epilogue or
 // woq_u2_check_epi_operand leaves the GNK FC with zero supported implementations.
-TEST(smoke_fully_connected_woq_u2_regression, gnk_prepare_primitive_fusing_guards_unsupported_epilogues) {
+// The guard under test is compiled only with OV_GPU_WITH_CM, so this needs a CM build.
+TEST(smoke_fully_connected_cm_woq_u2_regression, gnk_prepare_primitive_fusing_guards_unsupported_epilogues) {
     auto& engine = get_test_engine();
     const int64_t G = 2, N = 64, gs = 64, K = G * gs;
 
