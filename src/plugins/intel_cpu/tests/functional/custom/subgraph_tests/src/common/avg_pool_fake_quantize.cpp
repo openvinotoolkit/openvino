@@ -16,6 +16,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/util/attr_types.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
@@ -37,19 +38,21 @@ namespace test {
  *
  * The input and output ranges of the FakeQuantize differ, so applying it twice gives wrong values.
  * Snippets are disabled, so that they do not take the FakeQuantize before it can be fused into the AvgPool.
+ * On ARM the test also checks that the FakeQuantize is fused only when the AvgPool runs on ACL.
  */
-using AvgPoolFakeQuantizeParams = std::tuple<ov::Shape,              // input shape
-                                             ov::Strides,            // dilations
-                                             ov::op::RoundingType>;  // rounding type
+using AvgPoolFakeQuantizeParams = std::tuple<ov::Shape,             // input shape
+                                             ov::Strides,           // dilations
+                                             ov::op::RoundingType,  // rounding type
+                                             bool>;                 // FakeQuantize fused into acl_I8 on ARM
 
 class AvgPoolFakeQuantizeTest : public testing::WithParamInterface<AvgPoolFakeQuantizeParams>,
                                 virtual public SubgraphBaseStaticTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<AvgPoolFakeQuantizeParams>& obj) {
-        const auto& [input_shape, dilations, rounding] = obj.param;
+        const auto& [input_shape, dilations, rounding, fused_on_arm] = obj.param;
         std::ostringstream result;
         result << "IS=" << input_shape << "_dilations=" << ov::test::utils::vec2str(dilations)
-               << "_rounding=" << rounding;
+               << "_rounding=" << rounding << "_fusedOnARM=" << fused_on_arm;
         return result.str();
     }
 
@@ -57,7 +60,7 @@ protected:
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_CPU;
         configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
-        const auto& [input_shape, dilations, rounding] = GetParam();
+        const auto& [input_shape, dilations, rounding, fused_on_arm] = GetParam();
         const size_t spatial_dims = input_shape.size() - 2;
 
         auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::u8, input_shape);
@@ -95,6 +98,19 @@ protected:
 
 TEST_P(AvgPoolFakeQuantizeTest, CompareWithRefs) {
     run();
+#if defined(OPENVINO_ARCH_ARM64)
+    const bool fused_on_arm = std::get<3>(GetParam());
+    const auto pools = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Pooling"});
+    ASSERT_EQ(pools.size(), 1U);
+    const auto impl_type = pools.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+    if (fused_on_arm) {
+        EXPECT_EQ(impl_type, "acl_I8");
+        CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 0);
+    } else {
+        EXPECT_NE(impl_type, "acl_I8");
+        CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 1);
+    }
+#endif
 }
 
 namespace {
@@ -103,12 +119,13 @@ INSTANTIATE_TEST_SUITE_P(smoke_AvgPoolFakeQuantize,
                          AvgPoolFakeQuantizeTest,
                          ::testing::Values(
                              // An odd input size gives the same output shape with and without dilation
-                             AvgPoolFakeQuantizeParams{{1, 3, 9, 9}, {2, 2}, ov::op::RoundingType::FLOOR},
-                             AvgPoolFakeQuantizeParams{{1, 3, 9, 9}, {1, 1}, ov::op::RoundingType::FLOOR},
+                             AvgPoolFakeQuantizeParams{{1, 3, 9, 9}, {2, 2}, ov::op::RoundingType::FLOOR, false},
+                             // Runs on ACL on ARM, so the FakeQuantize stays fused
+                             AvgPoolFakeQuantizeParams{{1, 3, 9, 9}, {1, 1}, ov::op::RoundingType::FLOOR, true},
                              // ACL does not run an AvgPool with CEIL rounding in NCHW
-                             AvgPoolFakeQuantizeParams{{1, 1, 8, 8}, {1, 1}, ov::op::RoundingType::CEIL},
-                             AvgPoolFakeQuantizeParams{{1, 3, 4, 8, 8}, {1, 1, 1}, ov::op::RoundingType::FLOOR},
-                             AvgPoolFakeQuantizeParams{{1, 3, 5, 9, 9}, {2, 2, 2}, ov::op::RoundingType::FLOOR}),
+                             AvgPoolFakeQuantizeParams{{1, 1, 8, 8}, {1, 1}, ov::op::RoundingType::CEIL, false},
+                             AvgPoolFakeQuantizeParams{{1, 3, 4, 8, 8}, {1, 1, 1}, ov::op::RoundingType::FLOOR, false},
+                             AvgPoolFakeQuantizeParams{{1, 3, 5, 9, 9}, {2, 2, 2}, ov::op::RoundingType::FLOOR, false}),
                          AvgPoolFakeQuantizeTest::getTestCaseName);
 
 }  // namespace
