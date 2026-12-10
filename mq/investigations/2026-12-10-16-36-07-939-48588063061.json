@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-16-36-07-939-48588063061",
+  "timestamp": "2026-12-10T16:36:07Z",
+  "run_id": "48588063061",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48588063061",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "39662",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39662",
+  "author": "bumbosiepsak",
+  "category": "Code Issue",
+  "title": "ARM CPU functional test conv_fq.cpp fails to compile: no match for operator<< on pair<PartialShape, vector<Shape>>",
+  "signature": "no match for operator<< operand types are std::basic_ostream<char> and const std::pair<ov::PartialShape, std::vector<ov::Shape>>|Code Issue",
+  "signature_hash": "c421f352d6e444cb",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Cmake build - OpenVINO: ninja fails compiling ov_cpu_func_tests conv_fq.cpp.o with 'no match for operator<<' at lines 401 and 505"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED: [code=1] src/plugins/intel_cpu/tests/functional/CMakeFiles/ov_cpu_func_tests.dir/custom/subgraph_tests/src/arm/conv_fq.cpp.o",
+    "conv_fq.cpp: In static member function 'static std::string ov::test::{anonymous}::ConvZeroPointAndNonFoldableFQ::getTestCaseName(...)': conv_fq.cpp:401:26: error: no match for 'operator<<' (operand types are 'std::basic_ostream<char>' and 'const std::pair<ov::PartialShape, std::vector<ov::Shape> >')  401 |         results << \"IS=\" << obj.param;",
+    "conv_fq.cpp: In static member function 'static std::string ov::test::{anonymous}::ConvInt8AndNonFoldableFQ::getTestCaseName(...)': conv_fq.cpp:505:26: error: no match for 'operator<<' ...  505 |         results << \"IS=\" << inputShape << \"_perChannelOutput=\" << perChannelOutput;",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Deterministic C++ compile error in an ARM-only CPU plugin functional test, src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/arm/conv_fq.cpp. The two new test fixtures ConvZeroPointAndNonFoldableFQ (line 401) and ConvInt8AndNonFoldableFQ (line 505) stream a std::pair<ov::PartialShape, std::vector<ov::Shape>> (ov::test::InputShape) into std::ostream, but no matching operator<< is visible at that point. This is not caused by PR 39662, which only changes ONNX frontend files (src/frontends/onnx/*) and does not touch the CPU plugin or this test. The checked-out copy of conv_fq.cpp (master d607c13d) does not contain these two fixtures, so they were introduced by another change that landed on master or in the queue ahead of this merge group (not verified: the merge-group file content was not readable). Likely cause is operator<< name hiding: ov::test::operator<<(std::ostream&, const InputShape&) is declared in shared_test_classes/base/ov_subgraph.hpp, and the existing ConvAndFQ fixture (directly in namespace ov::test) streams InputShape fine. The error text places the new fixtures inside the anonymous namespace (ov::test::{anonymous}), where the file declares its own operator<<(std::ostream&, ConvType); unqualified lookup stops at that scope and never reaches ov::test::operator<<, and ADL does not help because ov::test is not an associated namespace of std::pair<ov::PartialShape, std::vector<ov::Shape>> (not verified: merge-group file content was not readable). ARM64 is the only affected job because the file lives under tests/.../arm and is compiled only for ARM builds.",
+  "reproduction_steps": "On an ARM64 Linux host (GCC 11, Ubuntu 22.04) configure OpenVINO with the Linux ARM64 CI options and ENABLE_TESTS=ON, then build the ov_cpu_func_tests target (ninja ov_cpu_func_tests) on the merge-group commit. The failing translation unit is conv_fq.cpp.o.",
+  "recommended_actions": [
+    "Fix src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/arm/conv_fq.cpp lines 401 and 505: make ov::test::operator<<(std::ostream&, const InputShape&) visible inside the anonymous namespace (for example add 'using ov::test::operator<<;' there), or move the two fixtures out of the anonymous namespace like ConvAndFQ, or qualify the call as ov::test::operator<<(results << \"IS=\", inputShape).",
+    "Identify the change that added ConvZeroPointAndNonFoldableFQ and ConvInt8AndNonFoldableFQ and check whether master already fails to build the ARM64 CPU functional tests.",
+    "PR 39662 author: no change needed in the ONNX frontend. Re-queue once the ARM build is fixed on master (or rebase onto the fix)."
+  ],
+  "prevention_strategies": "Build ARM-only CPU functional tests in pre-merge CI for PRs that touch src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/arm, so compile errors in such files are caught before the merge queue. Do not declare an operator<< overload in an anonymous namespace that also encloses fixtures streaming ov::test types; it hides ov::test::operator<< (name hiding).",
+  "historical_context": "New signature, first seen in this run. No earlier pattern or investigation in the merge-queue knowledge base mentions conv_fq.cpp or operator<< compile errors. Related earlier ARM change: conv_fq.cpp tests were last touched by #40820 and #37351 (both on master)."
+}

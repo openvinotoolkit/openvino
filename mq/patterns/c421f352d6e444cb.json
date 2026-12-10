@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "no match for operator<< operand types are std::basic_ostream<char> and const std::pair<ov::PartialShape, std::vector<ov::Shape>>|Code Issue",
+  "signature_hash": "c421f352d6e444cb",
+  "title": "ARM CPU functional test conv_fq.cpp fails to compile: no match for operator<< on pair<PartialShape, vector<Shape>>",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-10T16:36:07Z",
+  "last_seen": "2026-12-10T16:36:07Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48588063061"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/39662"
+  ],
+  "recent_timestamps": [
+    "2026-12-10T16:36:07Z"
+  ],
+  "rerun_search_string": null
+}
