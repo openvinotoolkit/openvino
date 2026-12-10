@@ -8,6 +8,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/blob_source.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/compiler_adapter_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/compiler_impl_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/model_serializer_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/fake_vcl.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/fake_vcl_compiler.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/compiler_adapter/plugin_compiler_adapter_test.cpp

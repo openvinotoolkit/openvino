@@ -20,6 +20,9 @@
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "model_serializer.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/util/codec_xor.hpp"
 #include "plugin_compiler_adapter.hpp"
@@ -33,6 +36,25 @@ using CompilationParamsAndExtensionVersion = std::tuple<std::string,  // Device 
 namespace {
 size_t calculate_size_with_alignment_padding(size_t size, size_t alignment) {
     return size + alignment - (size % alignment);
+}
+
+void expectSameDescriptors(const std::vector<IODescriptor>& actual, const std::vector<IODescriptor>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE("descriptor " + std::to_string(i) + " " + expected[i].nameFromCompiler);
+        EXPECT_EQ(actual[i].nameFromCompiler, expected[i].nameFromCompiler);
+        EXPECT_EQ(actual[i].precision, expected[i].precision);
+        EXPECT_EQ(actual[i].shapeFromCompiler, expected[i].shapeFromCompiler);
+        EXPECT_EQ(actual[i].isStateInput, expected[i].isStateInput);
+        EXPECT_EQ(actual[i].isStateOutput, expected[i].isStateOutput);
+        EXPECT_EQ(actual[i].isShapeTensor, expected[i].isShapeTensor);
+        EXPECT_EQ(actual[i].relatedDescriptorIndex, expected[i].relatedDescriptorIndex);
+        EXPECT_EQ(actual[i].nodeFriendlyName, expected[i].nodeFriendlyName);
+        EXPECT_EQ(actual[i].outputTensorNames, expected[i].outputTensorNames);
+        EXPECT_EQ(actual[i].shapeFromIRModel, expected[i].shapeFromIRModel);
+        EXPECT_EQ(actual[i].indexUsedByDriver, expected[i].indexUsedByDriver);
+        EXPECT_EQ(actual[i].supportsStridedLayout, expected[i].supportsStridedLayout);
+    }
 }
 }  // namespace
 
@@ -192,6 +214,53 @@ TEST_P(ZeroGraphTest, GetNetworkMeta) {
     OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
 
     OV_ASSERT_NO_THROW(NetworkMetadata meta = zeGraphExt->getNetworkMeta(graphDescriptor));
+}
+
+using ZeroGraphMetadataTests = ZeroGraphTest;
+
+// A stateful model: the states are added by the compiler, so their exact rank comes from graph ext 1.22.
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_22MatchesGraphExt1_19) {
+    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+    model = createModelWithStates(ov::element::f32, ov::Shape{1, 3, 24, 24});
+    serializeIR();
+
+    const auto getNetworkMeta = [&](const std::shared_ptr<ZeroInitStructsHolder>& initStruct) {
+        ZeGraphExtWrappers wrappers(initStruct);
+        auto descriptor = wrappers.getGraphDescriptor(serializedIR, "", bypassUmdCache());
+        auto metadata = wrappers.getNetworkMeta(descriptor);
+        wrappers.destroyGraph(descriptor);
+        return metadata;
+    };
+
+    ZeroTargetVersions graphExt1_19Targets;
+    graphExt1_19Targets.graphNpuExtVersion = ZE_GRAPH_EXT_VERSION_1_19;
+    const auto graphExt1_19 = std::make_shared<ZeroInitStructsHolder>(graphExt1_19Targets);
+    const auto expected = getNetworkMeta(graphExt1_19);
+    const auto actual = getNetworkMeta(zeroInitStruct);
+
+    expectSameDescriptors(actual.inputs, expected.inputs);
+    expectSameDescriptors(actual.outputs, expected.outputs);
+}
+
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaPreservesScalarIrShape) {
+    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{});
+    auto result = std::make_shared<ov::op::v0::Result>(parameter);
+    model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "scalar_model");
+    serializeIR();
+
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    NetworkMetadata metadata;
+    OV_ASSERT_NO_THROW(metadata = zeGraphExt->getNetworkMeta(graphDescriptor));
+
+    ASSERT_EQ(metadata.inputs.size(), 1);
+    ASSERT_EQ(metadata.outputs.size(), 1);
+    EXPECT_EQ(metadata.inputs.front().shapeFromCompiler, ov::PartialShape{});
+    EXPECT_EQ(metadata.outputs.front().shapeFromCompiler, ov::PartialShape{});
+    ASSERT_TRUE(metadata.inputs.front().shapeFromIRModel.has_value());
+    ASSERT_TRUE(metadata.outputs.front().shapeFromIRModel.has_value());
+    EXPECT_EQ(*metadata.inputs.front().shapeFromIRModel, ov::PartialShape{});
+    EXPECT_EQ(*metadata.outputs.front().shapeFromIRModel, ov::PartialShape{});
 }
 
 TEST_P(ZeroGraphTest, QueryGraph) {
@@ -631,8 +700,9 @@ const std::vector<ov::AnyMap> configsGraphCompilationTests = {{},
                                                               {ov::cache_dir("test")},
                                                               {ov::intel_npu::bypass_umd_caching(true)}};
 
-// tested versions interval is [1.5, CURRENT + 1)
-auto graphExtVersions = ::testing::Range(ZE_MAKE_VERSION(1, 5), ZE_GRAPH_EXT_VERSION_CURRENT + 1);
+// tested versions interval is [1.5, TARGET]: the header may be newer than what the plugin asks the driver for
+auto graphExtVersions =
+    ::testing::Range(ZE_MAKE_VERSION(1, 5), static_cast<int>(::intel_npu::ZeroTargetVersions{}.graphNpuExtVersion) + 1);
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          ZeroGraphCompilationTests,
@@ -648,6 +718,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(emptyConfigsTests),
                                             graphExtVersions),
+                         ZeroGraphTest::getTestCaseName);
+
+// Graph ext 1.19 is the reference, so only 1.22 is tested
+INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
+                         ZeroGraphMetadataTests,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
+                                            ::testing::ValuesIn(emptyConfigsTests),
+                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_22)),
                          ZeroGraphTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,

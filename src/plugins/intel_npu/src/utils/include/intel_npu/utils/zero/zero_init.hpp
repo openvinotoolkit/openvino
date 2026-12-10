@@ -34,7 +34,7 @@ class ZeroMemPoolManager;
 struct ZeroTargetVersions {
     ze_api_version_t zeApiVersion = ZE_API_VERSION_1_18;
     uint32_t driverNpuExtVersion = ZE_DRIVER_NPU_EXT_VERSION_1_0;
-    uint32_t graphNpuExtVersion = ZE_GRAPH_EXT_VERSION_1_19;
+    uint32_t graphNpuExtVersion = ZE_GRAPH_EXT_VERSION_1_22;
     uint32_t commandQueueNpuExtVersion = ZE_COMMAND_QUEUE_NPU_EXT_VERSION_1_1;
     uint32_t profilingNpuExtVersion = ZE_PROFILING_DATA_EXT_VERSION_1_0;
     uint32_t contextNpuExtVersion = ZE_CONTEXT_NPU_EXT_VERSION_1_0;
