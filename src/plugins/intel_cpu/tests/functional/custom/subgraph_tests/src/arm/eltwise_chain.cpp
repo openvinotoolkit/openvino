@@ -105,6 +105,16 @@ const std::vector<EltwiseChainTuple> eltwiseOnlyCases = {
     chain_case({tail, tail}, twoI32Inputs, {EltwiseTypes::ADD}, ElementType::f32),
 };
 
+const auto narrowingCases = [] {
+    std::vector<EltwiseChainTuple> cases;
+    for (const auto type : {ElementType::i8, ElementType::u8}) {
+        cases.push_back(chain_case({dynamicScalar}, {ElementType::i32}, floorOp, type));
+        cases.push_back(chain_case({tail, tail}, {ElementType::i32, type}, {EltwiseTypes::ADD}, type));
+        cases.push_back(chain_case({tail, tail}, {ElementType::i32, type}, multiply, type));
+    }
+    return cases;
+}();
+
 template <bool snippets>
 class EltwiseChainI32Test : public EltwiseChainTest, public CPUTestsBase {
 protected:
@@ -129,7 +139,8 @@ protected:
 
         // Exact comparison catches rounding errors in integer operations and at Convert boundaries.
         abs_threshold = rel_threshold = 0;
-        if (conversion != ElementType::u8) {
+        // Use the default CPU settings for the reported Convert followed by Floor case.
+        if (ops != floorOp || !is_byte(conversion)) {
             configuration.insert(ov::intel_cpu::snippets_mode(snippets ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
                                                                        : ov::intel_cpu::SnippetsMode::DISABLE));
         }
@@ -144,7 +155,7 @@ protected:
     void validate() override {
         EltwiseChainTest::validate();
         const auto& [shapes, inputType, precisions, ops, post, conversion, device] = GetParam();
-        if (conversion == ElementType::u8) {
+        if (is_byte(conversion)) {
             CheckNumberOfNodesWithType(compiledModel, "Convert", 1);
             return;
         }
@@ -199,6 +210,10 @@ private:
     InputGenerateData input_data(const ov::element::Type& type, int32_t seed) const {
         const auto& [shapes, inputType, precisions, ops, post, conversion, device] = GetParam();
         const bool firstInput = seed == 1;
+        if (is_byte(conversion)) {
+            // The i32 value narrows to 1, and the byte operand keeps the exact result in range.
+            return {type == ElementType::i32 ? (1 << 24) + 1.0 : 2.0, 0, 1, seed};
+        }
         if (type == ElementType::i8) {
             return {-128, 256, 1, seed};
         }
@@ -216,7 +231,7 @@ private:
         if (conversion == ElementType::i32) {
             return {(1 << 23) + 1, 0, 1, seed};
         }
-        if (conversion == ElementType::u8 || inputType == InputLayerType::CONSTANT) {
+        if (inputType == InputLayerType::CONSTANT) {
             return {(1 << 24) + 1.0, 0, 1, seed};
         }
         if (firstInput || ops == equalOp) {
@@ -258,7 +273,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32Fallback,
 
 INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32NarrowConvert,
                          EltwiseChainI32EltwiseTest,
-                         ::testing::Values(chain_case({dynamicScalar}, {ElementType::i32}, floorOp, ElementType::u8)),
+                         ::testing::ValuesIn(narrowingCases),
                          EltwiseChainTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(

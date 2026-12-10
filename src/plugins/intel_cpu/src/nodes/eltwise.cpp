@@ -1165,8 +1165,7 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
 
     const auto src = input_precisions.front();
     const auto dst = parentNode->getOriginalOutputPrecisionAtPort(0);
-    const bool converts_to_u8_before_floor = dst == ov::element::u8 && getAlgorithm() == Algorithm::EltwiseFloor;
-    if ((src == ov::element::i32 && (dst.is_real() || converts_to_u8_before_floor)) ||
+    if ((src == ov::element::i32 && (dst.is_real() || any_of(dst, ov::element::i8, ov::element::u8))) ||
         (src.is_real() && dst == ov::element::i32)) {
         // Keep rounding and narrowing at the Convert boundary before eltwise execution.
         return false;

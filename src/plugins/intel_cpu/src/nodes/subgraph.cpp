@@ -816,14 +816,11 @@ Subgraph::getControlFlowPasses() {  // NOLINT(readability-convert-member-functio
 }
 
 uint32_t Subgraph::getBroadcastingMask(const std::vector<VectorDims>& input_shapes) {
-#if defined(OPENVINO_ARCH_ARM64)
-    if (is_dynamic && input_shapes.size() == 1 && subgraph_attrs->inMemPrecs.front() == ov::element::i32 &&
-        !has_domain_sensitive_ops()) {
+    if (is_dynamic && input_shapes.size() == 1 && !has_domain_sensitive_ops()) {
         // Single-input pointwise kernels specialize scalar loads and stores using the innermost dimension.
         const auto& shape = input_shapes.front();
         return !shape.empty() && shape.back() == 1 ? 1U : 0U;
     }
-#endif
 
     uint32_t mask = 0;
     CPU_NODE_ASSERT(broadcastable_inputs.size() < sizeof(mask) * CHAR_BIT,
