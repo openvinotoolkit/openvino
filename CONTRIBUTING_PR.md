@@ -23,12 +23,14 @@
   developing the right content. 
 * Complete the AI section in the [PR template](./.github/pull_request_template.md)
   for every PR and follow the [AI Usage Policy](./AI_USAGE_POLICY.md).
-* If you use AI to generate code or prepare a PR, we recommend using the relevant
+* If you use AI to generate code or prepare a PR, we strongly recommend using the relevant
   [OpenVINO skills](./.claude/skills) for repository-specific guidance.
   Please review and validate the generated content yourself.
-* We recommend keeping your PR in draft while implementation or validation is
+* Keep your PR in draft while implementation or validation is
   still in progress. Please mark it as ready for review once the work is
   finalized and the relevant checks are complete.
+* Use an AI-assisted review using the [OpenVINO code review skill](.claude/skills/code-review/SKILL.md)
+  and consider AI review remarks.  
 
 
 ## Ensure Change Quality
@@ -43,17 +45,17 @@ Regardless of the automated tests, you should ensure the quality of your changes
 
 * Test your changes locally:
    * Please double-check your code and validate the affected behavior.
-   * Before requesting review, please run the affected unit and functional tests
+   * Before requesting a review, please run the affected unit and functional tests
      locally on at least one platform available to you. (execute test binaries 
-     from the artifacts directory, e.g. ``<source dir>/bin/intel64/Release/ieFuncTests``)
+     from the artifacts directory: ``<source dir>/bin/intel64/Release/``)
    * Include the platform, relevant build configuration, test commands or filters,
      and results in the PR description.
    * If a test is not applicable or cannot be run on your available platform,
      please explain why and identify any remaining validation needs.
 * Before opening a PR, we recommend running an AI-assisted review of your local
   changes using the [OpenVINO code review skill](./.claude/skills/code-review/SKILL.md).
-  Please consider the findings, address relevant remarks, and explain any
-  remaining concerns or why a suggested change was not adopted.
+  Please address the relevant findings, and explain any remaining concerns
+  or why a suggested change was not adopted.
   AI review complements, rather than replaces, human validation.
 * For performance or accuracy fixes, please provide before-and-after
   performance and accuracy data for the affected workloads, using a
