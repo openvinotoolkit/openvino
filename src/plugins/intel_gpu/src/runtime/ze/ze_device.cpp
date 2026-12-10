@@ -5,9 +5,9 @@
 #include "ze_device.hpp"
 #include "ze_common.hpp"
 #include "ze_ocl_interop.hpp"
-#include "compute_runtime/zex_common.h"
+#include "level_zero/zex_common.h"
 
-#include "compute_runtime/ze_intel_gpu.h"
+#include "level_zero/ze_intel_gpu.h"
 #include <vector>
 #include <algorithm>
 #include <cassert>

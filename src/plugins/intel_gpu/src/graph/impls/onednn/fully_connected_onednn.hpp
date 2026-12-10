@@ -88,12 +88,15 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 // u2 zero-point excluded: oneDNN's u2 kernel cannot unpack a packed-u2 zero-point tensor
                 const bool is_zp_compressed = one_of(decompression_zp_dt, {ov::element::Type_t::i4, ov::element::Type_t::u4,
                                                     ov::element::Type_t::u8, ov::element::Type_t::i8});
-                if (!is_wei_compressed || !is_zp_compressed) {
+                // A floating-point zero point that prepare_quantization replaced by zp * scale for the static_sbzp mode
+                const bool is_zp_after_scale = fc_prim->decompression_zero_point_after_scale && decompression_zp_dt == in0_dt;
+                if (!is_wei_compressed || (!is_zp_compressed && !is_zp_after_scale)) {
                     LOG_AND_RETURN_FALSE(node);
                 }
                 const auto& zero_point_layout = fc_node.get_input_layout(decompression_zp_idx);
-                const auto groups = get_scale_groups(fc_node.weights().get_output_layout(false), zero_point_layout, fc_prim->weights_transposed);
-                if (!is_supported_scale_group(groups.first, groups.second)) {
+                const auto params = get_fc_decompression_params(*fc_prim, fc_node.weights().get_output_layout(false), zero_point_layout,
+                                                                fc_prim->transpose_b_zp, node.get_program().is_new_shape_infer());
+                if (!is_supported_scale_group(params.group_count, params.group_size)) {
                     LOG_AND_RETURN_FALSE(node);
                 }
             }
@@ -108,7 +111,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 const auto wei_layout = fc_node.weights().get_output_layout(false);
                 if (wei_layout.is_static()) {
                     const auto elems_per_byte = std::lcm<size_t>(wei_bits, 8) / wei_bits;
-                    const auto last = static_cast<size_t>(get_compressed_weights_rank(wei_layout) - 1);
+                    const auto last = fc_prim->weights_rank - 1;
                     const auto& padding = wei_layout.data_padding;
                     const size_t innermost = wei_layout.get_dim(last) + padding._lower_size[last] + padding._upper_size[last];
                     if (innermost > 1 && innermost % elems_per_byte != 0) {
@@ -120,8 +123,9 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             // Reject scale grouping oneDNN can't handle here, so another FC impl is selected instead.
             if (fc_prim->decompression_scale.is_valid()) {
                 const auto& scale_layout = fc_node.get_input_layout(fc_prim->bias.is_valid() ? 3 : 2);
-                const auto groups = get_scale_groups(fc_node.weights().get_output_layout(false), scale_layout, fc_prim->weights_transposed);
-                if (!is_supported_scale_group(groups.first, groups.second)) {
+                const auto params = get_fc_decompression_params(*fc_prim, fc_node.weights().get_output_layout(false), scale_layout,
+                                                                fc_prim->transpose_b_scale, node.get_program().is_new_shape_infer());
+                if (!is_supported_scale_group(params.group_count, params.group_size)) {
                     LOG_AND_RETURN_FALSE(node);
                 }
             }
