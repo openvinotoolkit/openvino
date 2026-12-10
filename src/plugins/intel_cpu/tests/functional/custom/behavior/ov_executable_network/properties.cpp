@@ -224,6 +224,25 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckTensorParallelDisablesMult
     OV_ASSERT_NO_THROW(request.infer());
 }
 
+// The TENSOR_PARALLEL policy alone (no enable_tensor_parallel, so no sub-streams on one socket) must disable
+// caller-thread mode too, instead of being planned as LATENCY and then split into 1-thread caller-thread streams.
+TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckTensorParallelPolicyOnlyDisablesMultiAppThreadSyncExecution) {
+    ov::Core ie;
+    std::set<ov::hint::ModelDistributionPolicy> modelDistributionPolicy = {
+        ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL};
+    ov::AnyMap config = {{ov::hint::model_distribution_policy.name(), modelDistributionPolicy},
+                         {ov::intel_cpu::multi_app_thread_sync_execution.name(), true}};
+
+    ov::CompiledModel compiledModel;
+    bool value = true;
+    OV_ASSERT_NO_THROW(compiledModel = ie.compile_model(model, deviceName, config));
+    OV_ASSERT_NO_THROW(value = compiledModel.get_property(ov::intel_cpu::multi_app_thread_sync_execution));
+    ASSERT_FALSE(value);
+
+    auto request = compiledModel.create_infer_request();
+    OV_ASSERT_NO_THROW(request.infer());
+}
+
 // Explicitly requested CPU pinning + multi_app_thread_sync_execution=true must be rejected: running
 // inference on the caller thread while pinned would silently alter that thread's own CPU affinity.
 TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutionRejectsCpuPinning) {

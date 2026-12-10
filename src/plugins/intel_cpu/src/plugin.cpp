@@ -286,10 +286,8 @@ void Plugin::get_performance_streams(Config& config, const std::shared_ptr<ov::M
 
     // Caller-thread sync needs a real stream plan (graph slots, 1 thread per stream, eager graph init), so explicit
     // num_streams(0) resolves to a single stream through the regular planner instead of the zero-stream config.
-    // The gate matches CompiledModel::m_run_sync_in_caller_thread (no sub-streams exist with num_streams(0)).
-    const bool zero_streams_in_caller_thread_mode = config.streamsChanged && 0 == streams_set &&
-                                                    config.multiAppThreadSyncExecution &&
-                                                    !config.exclusiveAsyncRequests;
+    const bool zero_streams_in_caller_thread_mode =
+        config.streamsChanged && 0 == streams_set && is_caller_thread_sync_candidate(config);
     if (zero_streams_in_caller_thread_mode) {
         config.streams = 1;
         get_num_streams(config.streams, model, config);

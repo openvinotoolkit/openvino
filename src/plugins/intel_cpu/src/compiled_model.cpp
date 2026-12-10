@@ -18,6 +18,7 @@
 #include "async_infer_request.h"
 #include "config.h"
 #include "cpu_parallel.hpp"
+#include "cpu_streams_calculation.hpp"
 #include "graph.h"
 #include "graph_context.h"
 #include "infer_request.h"
@@ -34,7 +35,6 @@
 #include "openvino/runtime/isync_infer_request.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/threading/cpu_message.hpp"
-#include "openvino/runtime/threading/cpu_streams_executor.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 #include "openvino/runtime/threading/istreams_executor.hpp"
 #include "openvino/runtime/threading/itask_executor.hpp"
@@ -183,31 +183,22 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
         }
     }
 
-    // Caller-thread-sync requires a real CPUStreamsExecutor and no sub-compiled-models orchestration;
-    // m_has_sub_compiled_models is only known for certain here, after the sub-stream block above.
+    // The streams planner already made the caller-thread decision (is_caller_thread_sync_candidate()) and encoded it
+    // in the executor name; exclusive requests and sub-streams use other executors, so it is not recomputed here.
     if (m_cfg.multiAppThreadSyncExecution) {
-        auto streams_executor = std::dynamic_pointer_cast<ov::threading::CPUStreamsExecutor>(m_task_executor);
-        m_run_sync_in_caller_thread = streams_executor && !m_has_sub_compiled_models && !m_cfg.exclusiveAsyncRequests;
-        // Reject explicit pinning: running on the caller thread while pinned would silently change that
-        // thread's own CPU affinity. resolve_caller_thread_sync_pinning() already rejects explicit pinning and
-        // resolves the default to false on every streams path; this is a backstop for any other path that builds
-        // the executor config or config.
-        OPENVINO_ASSERT(!m_run_sync_in_caller_thread || (!executor_config.get_cpu_pinning() &&
-                                                         (!m_cfg.changedCpuPinning || !m_cfg.enableCpuPinning)),
-                        "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
-                        "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "
-                        "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
-                        "ov::hint::enable_cpu_pinning(true) or set it to false.");
+        m_run_sync_in_caller_thread =
+            !m_cfg.exclusiveAsyncRequests && executor_config.get_name() == CALLER_THREAD_STREAMS_EXECUTOR_NAME;
+        OPENVINO_ASSERT(!m_run_sync_in_caller_thread ||
+                            (!executor_config.get_cpu_pinning() && m_task_executor && !m_has_sub_compiled_models),
+                        "Caller-thread sync executor must be unpinned and without sub-compiled models");
         if (!m_run_sync_in_caller_thread) {
-            // OPENVINO_WARN (not DEBUG_LOG) so this is not tied to CPU debug caps; it is emitted in
-            // ENABLE_OPENVINO_DEBUG builds. Users can always check get_property() for the effective value.
+            // OPENVINO_WARN is emitted in ENABLE_OPENVINO_DEBUG builds; get_property() always reports the effective
+            // value.
             OPENVINO_WARN("[CPU] ov::intel_cpu::multi_app_thread_sync_execution(true) was requested but is not "
-                          "supported for this compiled model configuration (exclusiveAsyncRequests=",
-                          m_cfg.exclusiveAsyncRequests,
-                          ", has_sub_compiled_models=",
-                          m_has_sub_compiled_models,
-                          "); falling back to the regular async pipeline.");
-        } else if (m_graphs.size() == 1) {
+                          "supported for this compiled model configuration (exclusive_async_requests or "
+                          "TENSOR_PARALLEL model distribution policy); falling back to the regular async pipeline.");
+        }
+        if (m_run_sync_in_caller_thread && m_graphs.size() == 1) {
             OPENVINO_WARN("[CPU] ov::intel_cpu::multi_app_thread_sync_execution(true) resolved to a single stream, "
                           "so concurrent application threads will run inference one at a time. Set "
                           "ov::num_streams to the number of application threads to run them in parallel.");

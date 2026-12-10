@@ -45,6 +45,15 @@ constexpr int MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM = 1;
 constexpr const char* CALLER_THREAD_STREAMS_EXECUTOR_NAME = "CPUCallerThreadStreamsExecutor";
 
 /**
+ * @brief Single gate for planning and running sync inference on the calling application thread.
+ * @param[in] config plugin configuration
+ * @return true if ov::intel_cpu::multi_app_thread_sync_execution(true) is requested and the configuration supports
+ * it: no exclusive async requests and no TENSOR_PARALLEL model distribution policy (tensor parallel keeps the
+ * regular pipeline, with or without ov::intel_cpu::enable_tensor_parallel).
+ */
+bool is_caller_thread_sync_candidate(const Config& config);
+
+/**
  * @brief      Generate streams information table according to processors type table.
  * @param[in]  input_streams is the targeted number of streams set by user via ov::num_streams or the default value.
  * @param[in]  input_streams_changed indicates if streams is set by user via ov::num_streams.

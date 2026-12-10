@@ -1386,6 +1386,12 @@ int get_model_prefer_threads(const int num_streams,
     return config.modelPreferThreads;
 }
 
+bool is_caller_thread_sync_candidate(const Config& config) {
+    return config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests &&
+           config.modelDistributionPolicy.find(ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL) ==
+               config.modelDistributionPolicy.end();
+}
+
 // Planner thread budget for caller-thread sync, so get_streams_info_table() natively emits 1-thread streams with
 // accurate PROC_TYPE / NUMA / socket ids and the full stream count (no post-hoc rewriting of multi-thread rows).
 static int get_caller_thread_sync_planner_threads(const Config& config) {
@@ -1482,13 +1488,11 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
     }
     OPENVINO_ASSERT(!proc_type_table.empty() && proc_type_table[0][ALL_PROC] != 0,
                     "proc_type_table is empty. No valid CPU resources available!");
-    // Caller-thread sync needs 1-thread streams; tensor parallel keeps its sub-stream layout and the regular path.
-    const bool plan_caller_thread_sync =
-        config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests &&
-        config.modelDistributionPolicy.find(ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL) ==
-            config.modelDistributionPolicy.end();
+    // One decision for planning and execution. Sub-streams only exist with the TENSOR_PARALLEL policy, which the
+    // candidate gate excludes, so the plan below never needs a sub-stream fallback.
+    const bool run_sync_in_caller_thread = is_caller_thread_sync_candidate(config);
     int planner_threads = config.threads;
-    if (plan_caller_thread_sync) {
+    if (run_sync_in_caller_thread) {
         planner_threads = get_caller_thread_sync_planner_threads(config);
         model_prefer_threads = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
     }
@@ -1510,14 +1514,12 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
             get_streams_rank_table(streams_info_table, config.streamsRankLevel, config.numSubStreams);
     }
 
-    // Same gating as CompiledModel::m_run_sync_in_caller_thread: runs unpinned on app threads, so intra-op
-    // threads would only add contention.
-    const bool has_sub_streams = config.numSubStreams > 0 ||
-                                 std::any_of(streams_info_table.begin(), streams_info_table.end(), [](const auto& row) {
-                                     return row[NUMBER_OF_STREAMS] < 0;
-                                 });
-    const bool run_sync_in_caller_thread =
-        config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests && !has_sub_streams;
+    OPENVINO_ASSERT(!run_sync_in_caller_thread || std::none_of(streams_info_table.begin(),
+                                                               streams_info_table.end(),
+                                                               [](const auto& row) {
+                                                                   return row[NUMBER_OF_STREAMS] < 0;
+                                                               }),
+                    "Caller-thread sync stream plan must not contain sub-streams");
 
     // Resolved before check_cpu_pinning() can override pinning per platform (e.g. forced off on macOS), so the
     // contract is the same everywhere.

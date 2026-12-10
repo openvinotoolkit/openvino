@@ -288,4 +288,41 @@ INSTANTIATE_TEST_SUITE_P(smoke_CallerThreadStreams,
                              return info.param.name;
                          });
 
+// TENSOR_PARALLEL policy without enable_tensor_parallel on one socket creates no sub-streams. Planning and execution
+// must agree that caller-thread mode is off, so the regular LATENCY layout is kept instead of being split into
+// 1-thread streams.
+TEST(CallerThreadStreamsGateTests, TensorParallelPolicyWithoutEnableTensorParallel) {
+    ov::intel_cpu::Config config;
+    config.multiAppThreadSyncExecution = true;
+    config.modelDistributionPolicy = {ov::hint::ModelDistributionPolicy::TENSOR_PARALLEL};
+    config.enableTensorParallel = false;
+    config.hintPerfMode = ov::hint::PerformanceMode::LATENCY;
+    EXPECT_FALSE(ov::intel_cpu::is_caller_thread_sync_candidate(config));
+
+    const std::vector<std::vector<int>> input_proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
+    CPU& cpu = cpu_info();
+    cpu._cpu_mapping_table = make_cpu_mapping_table(input_proc_type_table);
+    cpu._proc_type_table = input_proc_type_table;
+    cpu._org_proc_type_table = input_proc_type_table;
+    cpu._numa_nodes = 1;
+    cpu._sockets = 1;
+    auto proc_type_table = input_proc_type_table;
+
+    ov::intel_cpu::generate_stream_info(1, 0, nullptr, config, proc_type_table, 0);
+
+    const auto& executor_config = config.streamExecutorConfig;
+    EXPECT_NE(executor_config.get_name(), std::string(ov::intel_cpu::CALLER_THREAD_STREAMS_EXECUTOR_NAME));
+    EXPECT_EQ(executor_config.get_streams(), 1);
+    EXPECT_EQ(executor_config.get_streams_info_table(), (std::vector<std::vector<int>>{{1, MAIN_CORE_PROC, 16, 0, 0}}));
+}
+
+TEST(CallerThreadStreamsGateTests, Candidate) {
+    ov::intel_cpu::Config config;
+    EXPECT_FALSE(ov::intel_cpu::is_caller_thread_sync_candidate(config));
+    config.multiAppThreadSyncExecution = true;
+    EXPECT_TRUE(ov::intel_cpu::is_caller_thread_sync_candidate(config));
+    config.exclusiveAsyncRequests = true;
+    EXPECT_FALSE(ov::intel_cpu::is_caller_thread_sync_candidate(config));
+}
+
 }  // namespace
