@@ -30,6 +30,16 @@ static const CoordinateTransformBasic get_target_shape(const Shape& data_shape,
     return target_shape;
 }
 
+static void check_scatter_update_index(const int64_t slice_index, const size_t axis_pos, const size_t axis_size) {
+    OPENVINO_ASSERT(slice_index >= 0 && static_cast<uint64_t>(slice_index) < axis_size,
+                    "ScatterUpdate indices value ",
+                    slice_index,
+                    " is out of bounds for axis ",
+                    axis_pos,
+                    " of size ",
+                    axis_size);
+}
+
 // Scatter for updates of exactly data_shape[:axis] + indices_shape + data_shape[axis + 1:]. The tensors are viewed as
 //     data:    [outer, axis_size, inner]
 //     updates: [outer, indices_count, inner]
@@ -43,23 +53,21 @@ static void scatter_update_exact(const char* input_data,
                                  const size_t elem_size,
                                  const Shape& data_shape,
                                  const Shape& indices_shape) {
-    std::memcpy(out_buf, input_data, elem_size * shape_size(data_shape));
+    const size_t data_count = shape_size(data_shape);
+    if (data_count == 0) {
+        return;
+    }
+    std::memcpy(out_buf, input_data, elem_size * data_count);
 
-    const size_t outer = shape_size(Shape(data_shape.begin(), data_shape.begin() + axis_pos));
-    const size_t inner = shape_size(Shape(data_shape.begin() + axis_pos + 1, data_shape.end()));
     const size_t axis_size = data_shape[axis_pos];
+    const size_t inner = shape_size(Shape(data_shape.begin() + axis_pos + 1, data_shape.end()));
+    const size_t outer = data_count / (axis_size * inner);
     const size_t indices_count = shape_size(indices_shape);
     const size_t run_bytes = inner * elem_size;
     for (size_t o = 0; o < outer; ++o) {
         for (size_t k = 0; k < indices_count; ++k) {
             const int64_t slice_index = indices[k];
-            OPENVINO_ASSERT(slice_index >= 0 && static_cast<uint64_t>(slice_index) < axis_size,
-                            "ScatterUpdate indices value ",
-                            slice_index,
-                            " is out of bounds for axis ",
-                            axis_pos,
-                            " of size ",
-                            axis_size);
+            check_scatter_update_index(slice_index, axis_pos, axis_size);
             std::memcpy(out_buf + (o * axis_size + static_cast<size_t>(slice_index)) * run_bytes,
                         updates + (o * indices_count + k) * run_bytes,
                         run_bytes);
@@ -151,13 +159,7 @@ static void scatter_update(const char* input_data,
             std::inner_product(indices_cord.begin(), indices_cord.end(), indices_in_strides.begin(), uint64_t(0));
         int64_t slice_index = indices[indices_idx];
         const auto axis_size = data_shape[axis];
-        OPENVINO_ASSERT(slice_index >= 0 && static_cast<uint64_t>(slice_index) < axis_size,
-                        "ScatterUpdate indices value ",
-                        slice_index,
-                        " is out of bounds for axis ",
-                        axis,
-                        " of size ",
-                        axis_size);
+        check_scatter_update_index(slice_index, axis_pos, axis_size);
 
         Coordinate out_start_corner(data_shape.size(), 0);
         Coordinate out_end_corner(data_shape);
