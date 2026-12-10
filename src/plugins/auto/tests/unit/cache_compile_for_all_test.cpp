@@ -168,7 +168,7 @@ TEST_P(AutoCacheCompileForAllTest, compileForAllCompilesOtherDevicesWhenEnabled)
     config.insert(ov::intel_auto::compile_for_all(compile_for_all));
     const auto baseline = precompile_compiled_model.use_count();
 
-    if (compile_for_all && (cache_kind == CacheKind::NONE || cache_kind == CacheKind::CACHE_PATH_FILE)) {
+    if (compile_for_all && cache_kind == CacheKind::NONE) {
         EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
         return;
     }
@@ -1063,6 +1063,8 @@ TEST_F(AutoCachePrecompileTest, dropsAnAutoSelectedDeviceWithoutModelCachingSupp
     ON_CALL(*core, device_supports_model_caching(StrEq("NPU"))).WillByDefault(Return(false));
     set_devices({cpu_device, "GPU.0", "NPU", actual_device});
     // no device list from the user, AUTO picks the candidates itself
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", "NPU", actual_device}));
     config.erase(ov::device::priorities.name());
     use_default_startup_compilation();
     std::atomic<int> gpu_count{0};
@@ -1086,6 +1088,92 @@ TEST_F(AutoCachePrecompileTest, dropsAnAutoSelectedDeviceWithoutModelCachingSupp
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     // it is not a candidate, so it is neither pre-compiled nor selected
     EXPECT_EQ(npu_count.load(), 0);
+}
+
+// A positive token names its devices; a device excluded or only discovered by AUTO is dropped, not rejected.
+TEST_F(AutoCachePrecompileTest, namedAndExcludedPrioritiesDropOnlyTheUnnamedNonReloadableDevice) {
+    set_global_cache("test_cache_dir");
+    ON_CALL(*core, device_supports_model_caching(StrEq("NPU"))).WillByDefault(Return(false));
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", "NPU", actual_device}));
+    set_devices({cpu_device, "GPU.0", "NPU", actual_device});
+    config[ov::device::priorities.name()] = std::string("GPU,-NPU");
+    use_default_startup_compilation();
+    std::atomic<int> gpu_count{0};
+    std::atomic<int> npu_count{0};
+    auto precompile_compiled_model = make_compiled_model();
+    on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        gpu_count++;
+        return {precompile_compiled_model, {}};
+    });
+    on_compile("NPU", [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        npu_count++;
+        return {precompile_compiled_model, {}};
+    });
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    EXPECT_TRUE(wait_until([&] {
+        return gpu_count.load() == 1;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(npu_count.load(), 0);
+}
+
+TEST_F(AutoCachePrecompileTest, throwsForANamedDeviceEvenWhenAnotherOneIsExcluded) {
+    set_global_cache("test_cache_dir");
+    ON_CALL(*core, device_supports_model_caching(StrEq("GPU.0"))).WillByDefault(Return(false));
+    set_devices({cpu_device, "GPU.0", "NPU", actual_device});
+    config[ov::device::priorities.name()] = std::string("GPU,-NPU");
+    use_default_startup_compilation();
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    try {
+        plugin->compile_model(model, config);
+        FAIL() << "compile_for_all must reject a named device that cannot cache";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("GPU.0"), std::string::npos) << ex.what();
+    }
+}
+
+// No auto-selected device can cache, so there is nothing to pre-compile: AUTO compiles as usual.
+TEST_F(AutoCachePrecompileTest, degradesWhenNoAutoSelectedDeviceSupportsModelCaching) {
+    set_global_cache("test_cache_dir");
+    ON_CALL(*core, device_supports_model_caching(_)).WillByDefault(Return(false));
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", actual_device}));
+    set_devices({cpu_device, "GPU.0", actual_device});
+    config.erase(ov::device::priorities.name());
+    use_default_startup_compilation();
+    std::atomic<int> gpu_count{0};
+    auto precompile_compiled_model = make_compiled_model();
+    on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        gpu_count++;
+        return {precompile_compiled_model, {}};
+    });
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(gpu_count.load(), 0);
+}
+
+TEST_F(AutoCachePrecompileTest, throwsForAutoSelectedDevicesWhenNoCacheLocationIsSet) {
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", actual_device}));
+    set_devices({cpu_device, "GPU.0", actual_device});
+    config.erase(ov::device::priorities.name());
+    use_default_startup_compilation();
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    try {
+        plugin->compile_model(model, config);
+        FAIL() << "compile_for_all must require a cache location";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("cache"), std::string::npos) << ex.what();
+    }
 }
 
 TEST_F(AutoCachePrecompileTest, throwsForExplicitDeviceWithCachingDisabledInCore) {
@@ -1123,6 +1211,8 @@ TEST_F(AutoCachePrecompileTest, dropsAnAutoSelectedDeviceWithCachingDisabled) {
     set_device_cache("NPU", "");
     set_devices({cpu_device, "GPU.0", "NPU", actual_device});
     // no device list from the user, AUTO picks the candidates itself
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", "NPU", actual_device}));
     config.erase(ov::device::priorities.name());
     use_default_startup_compilation();
     std::atomic<int> gpu_count{0};

@@ -14,37 +14,6 @@
 namespace ov {
 namespace auto_plugin {
 
-// What the eviction policy knows about one inactive instance that is ready.
-struct InstanceUsage {
-    ModelInstanceKey instance;
-    Time last_used{};
-};
-
-struct EvictionDecision {
-    std::vector<ModelInstanceKey> release;
-};
-
-/**
- * @brief Decides which inactive instances of the dynamic device selection are released: every idle one, beyond
- * the most recently used ones.
- *
- * Called on the dispatch thread right after an inference was started on the active instance, with every other
- * instance that is ready and not kept alive yet.
- *
- * With ov::intel_auto::compile_for_all every candidate device reloads its model from the cache, so no instance is
- * exempt: the live compiled models stay within the limit the policy is configured with.
- */
-class InstanceEvictionPolicy {
-public:
-    // max_inactive: how many inactive instances may stay; min_idle: how long one stays after its last use
-    explicit InstanceEvictionPolicy(size_t max_inactive = 0, std::chrono::milliseconds min_idle = {});
-    EvictionDecision decide(const std::vector<InstanceUsage>& inactive, Time now) const;
-
-private:
-    size_t m_max_inactive;
-    std::chrono::milliseconds m_min_idle;
-};
-
 /**
  * @brief Keeps a device that failed to compile out of the selection for a while, longer after each failure, and for
  * good after too many of them.

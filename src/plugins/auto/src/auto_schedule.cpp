@@ -119,11 +119,6 @@ void AutoSchedule::init() {
     if (m_context->m_dynamic_device_selection) {
         // snapshot of the graph for on-demand compilation
         m_dynamic_model = m_context->m_model->clone();
-        // compile_for_all leaves a cache blob for every candidate, so the inactive ones can be released; without it
-        // every compiled model is kept
-        if (m_context->m_compile_for_all) {
-            m_eviction_policy.emplace();
-        }
         m_dynamic_executor = m_plugin->get_executor_manager()->get_idle_cpu_streams_executor(
             ov::threading::IStreamsExecutor::Config{"AutoDynamicSchedule", 1, 0});
         LOG_INFO_TAG("[dynamic] device is re-selected for every inference, inference is serialized per compiled model");
@@ -685,7 +680,6 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
             }
         }
         m_dynamic_infer_count++;
-        get_device_context(device_name).mark_used(std::chrono::steady_clock::now());
         const bool dispatched =
             run_pipeline_task(pipeline_task, get_device_context(device_name).pool());
         OPENVINO_ASSERT(dispatched, get_log_tag(), ": no idle infer request available on device ", device_name);
@@ -846,7 +840,9 @@ bool AutoSchedule::ensure_device_ready(DeviceInformation& device) {
 }
 
 void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
-    if (!m_eviction_policy || active_device.empty()) {
+    // compile_for_all leaves a cache blob for every candidate, so the inactive ones can be released; without it
+    // every compiled model is kept
+    if (!m_context->m_compile_for_all || active_device.empty()) {
         return;
     }
     const auto* active = find_device_context(active_device);
@@ -854,25 +850,18 @@ void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
     if (!active || !active->is_ready()) {
         return;
     }
-    std::vector<InstanceUsage> inactive;
+    std::vector<ModelInstanceKey> inactive;
     m_instances.for_each([&](DeviceExecutionContext& context) {
         // the startup helper is released by its own recycle task
         if (context.key() == active_device || context.key().is_startup_helper() || !context.is_ready() ||
             context.is_kept_alive()) {
             return;
         }
-        InstanceUsage usage;
-        usage.instance = context.key();
-        usage.last_used = context.last_used();
-        inactive.push_back(std::move(usage));
+        inactive.push_back(context.key());
     });
-    if (inactive.empty()) {
-        return;
-    }
-    const auto decision = m_eviction_policy->decide(inactive, std::chrono::steady_clock::now());
     // the two-model bound is hard: every inactive device releases its model, one without a cache blob pays a
     // full recompilation when it is selected again
-    for (const auto& instance : decision.release) {
+    for (const auto& instance : inactive) {
         if (get_device_context(instance).try_release()) {
             LOG_INFO_TAG("[dynamic] device:%s is inactive, its compiled model is released",
                          instance.to_string().c_str());

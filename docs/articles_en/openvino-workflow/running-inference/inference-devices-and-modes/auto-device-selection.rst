@@ -221,10 +221,11 @@ the following setup options:
 |                                              |                                                                    |
 |                                              | Every candidate device must be reloadable from the cache: it must  |
 |                                              | support model caching, and ``ov::cache_dir`` or ``ov::cache_path`` |
-|                                              | must name a directory, not a single-file (``*.bin``) cache. If a   |
-|                                              | device listed in ``ov::device::priorities`` or in the device       |
-|                                              | string is not, compiling the model throws. If AUTO selects the     |
-|                                              | candidates itself, such a device is dropped from the candidates.   |
+|                                              | must be set for it. If a device listed in                          |
+|                                              | ``ov::device::priorities`` or in the device string is not,         |
+|                                              | compiling the model throws. If AUTO selects the candidates itself, |
+|                                              | such a device is dropped from the candidates, and the option has   |
+|                                              | no effect when none is left.                                       |
 |                                              |                                                                    |
 |                                              | Ignored in cumulative throughput mode, when there is no            |
 |                                              | other candidate device to compile, and when ``ov::cache_blob_id``  |

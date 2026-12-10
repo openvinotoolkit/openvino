@@ -9,27 +9,6 @@
 namespace ov {
 namespace auto_plugin {
 
-InstanceEvictionPolicy::InstanceEvictionPolicy(size_t max_inactive, std::chrono::milliseconds min_idle)
-    : m_max_inactive(max_inactive),
-      m_min_idle(min_idle) {}
-
-EvictionDecision InstanceEvictionPolicy::decide(const std::vector<InstanceUsage>& inactive, Time now) const {
-    EvictionDecision decision;
-    std::vector<const InstanceUsage*> evictable;
-    for (const auto& usage : inactive) {
-        evictable.push_back(&usage);
-    }
-    std::sort(evictable.begin(), evictable.end(), [](const InstanceUsage* lhs, const InstanceUsage* rhs) {
-        return lhs->last_used > rhs->last_used;
-    });
-    for (size_t i = m_max_inactive; i < evictable.size(); i++) {
-        if (now - evictable[i]->last_used >= m_min_idle) {
-            decision.release.push_back(evictable[i]->instance);
-        }
-    }
-    return decision;
-}
-
 FailurePolicy::FailurePolicy(std::chrono::milliseconds initial_backoff, size_t max_failures)
     : m_initial_backoff(initial_backoff),
       m_max_failures(max_failures) {}

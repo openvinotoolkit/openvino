@@ -226,6 +226,8 @@ TEST_P(SelectDeviceTest, SelectDevice) {
     } else {
         auto result = plugin->select_device(devices, netPrecision, 0, {}, {});
         compare(result, expect);
+        // m_priority_map is process-wide static state; clean up to avoid leaking into other suites.
+        plugin->unregister_priority(0, result.unique_name);
     }
 }
 

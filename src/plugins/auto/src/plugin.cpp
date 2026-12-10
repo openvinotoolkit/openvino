@@ -470,31 +470,47 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
     // compile_for_all compiles every candidate for its cache, so each one must be able to reload its model from it
     if (load_config.get_property(ov::intel_auto::compile_for_all) && !is_cumulative &&
         !has_user_blob_id(support_devices)) {
-        // an exclusion-only list such as "AUTO:-NPU" lets AUTO discover the candidates, so those are dropped
-        // instead of throwing; only devices the user explicitly named must all reload from the cache
+        // Devices the user named (a positive priority token such as "GPU" names GPU.0 and GPU.1) must all reload from
+        // the cache, otherwise the request throws. Devices that only AUTO discovered (default list, "AUTO:-NPU") are
+        // dropped from the candidates instead.
         const auto listed_devices = m_plugin_config.parse_priorities_devices(priorities);
-        const bool devices_named = std::any_of(listed_devices.begin(), listed_devices.end(),
-                                               [](const std::string& token) {
-                                                   return !token.empty() && token.front() != '-';
-                                               });
+        const auto is_named = [&listed_devices](const std::string& device_name) {
+            return std::any_of(listed_devices.begin(), listed_devices.end(), [&](const std::string& token) {
+                return !token.empty() && token.front() != '-' &&
+                       (device_name == token || device_name.rfind(token + ".", 0) == 0);
+            });
+        };
         std::vector<DeviceInformation> reloadable_devices;
+        bool cache_location_missing = false;
         for (const auto& device : support_devices) {
             if (CacheManager::is_reloadable(*get_core(), device.device_name, device.config)) {
                 reloadable_devices.push_back(device);
-            } else if (devices_named) {
+                continue;
+            }
+            const bool no_cache_location =
+                CacheManager::get_cache_location(*get_core(), device.config, device.device_name).empty();
+            cache_location_missing = cache_location_missing || no_cache_location;
+            if (is_named(device.device_name)) {
                 OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
                                " requires every candidate device to be reloadable from the cache, but ",
                                device.device_name,
-                               " is not");
-            } else {
-                LOG_INFO_TAG("compile_for_all: device %s is not reloadable from the cache, it is not a candidate",
-                             device.device_name.c_str());
+                               no_cache_location ? " has no ov::cache_dir or ov::cache_path"
+                                                 : " does not support model caching");
             }
+            LOG_INFO_TAG("compile_for_all: device %s is not reloadable from the cache, it is not a candidate",
+                         device.device_name.c_str());
         }
-        OPENVINO_ASSERT(!reloadable_devices.empty(),
-                        ov::intel_auto::compile_for_all.name(),
-                        " found no candidate device that can be reloaded from the cache");
-        support_devices = std::move(reloadable_devices);
+        if (reloadable_devices.empty()) {
+            if (cache_location_missing) {
+                OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
+                               " requires ov::cache_dir or ov::cache_path to be set");
+            }
+            // none of the discovered devices supports model caching: there is nothing to pre-compile
+            LOG_INFO_TAG("compile_for_all is disabled: no discovered device supports model caching");
+            load_config.set_property(ov::intel_auto::compile_for_all(false));
+        } else {
+            support_devices = std::move(reloadable_devices);
+        }
     }
     if (!is_cumulative) {
         devices_with_priority = get_valid_device(support_devices, model_precision);
