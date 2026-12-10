@@ -23,16 +23,16 @@ struct HyperConnectionPostRef : public ImplementationManager {
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         assert(node.is_type<hyper_connection_post>());
         static constexpr std::array supported_types = {ov::element::f16, ov::element::f32};
+        // The kernel indexes the inputs and the output densely: it ignores offsets and pitches, so padding is rejected.
         for (size_t i = 0; i < node.get_dependencies().size(); i++) {
             const auto& l = node.get_input_layout(i);
-            // the kernel indexes rows densely
             if (!one_of(l.data_type, supported_types) || !format::is_default_format(l.format) || l.data_padding) {
                 return false;
             }
         }
         for (size_t i = 0; i < node.get_outputs_count(); i++) {
             const auto& l = node.get_output_layout(i);
-            if (!one_of(l.data_type, supported_types) || !format::is_default_format(l.format)) {
+            if (!one_of(l.data_type, supported_types) || !format::is_default_format(l.format) || l.data_padding) {
                 return false;
             }
         }

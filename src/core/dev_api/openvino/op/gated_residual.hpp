@@ -109,6 +109,8 @@ public:
     std::shared_ptr<Node> clone_with_new_inputs(const ov::OutputVector& new_args) const override;
 
     const Config& get_config() const;
+    /// \brief Sets the attributes, for example on a default-constructed op used only for shape inference.
+    void set_config(const Config& config);
 
 private:
     void validate_manifold();
