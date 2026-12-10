@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-08-18-04-083-48485850279",
+  "timestamp": "2026-12-10T08:18:04Z",
+  "run_id": "48485850279",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48485850279",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39624",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39624",
+  "author": "dchigarev",
+  "category": "Infrastructure",
+  "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow Models Tests - NPU compile-only (convert_model)' fails: TF Hub cannot rename its temp module directory (Access is denied) during hub.load of esrgan-tf2"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because NPU Models Tests / 3720 failed"
+    }
+  ],
+  "key_errors": [
+    "UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\12de7e3cd035dd43395b7eecf6ac6703b32db998.3e92dbf273c0479dae1a487f94ac681b.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\12de7e3cd035dd43395b7eecf6ac6703b32db998 : Access is denied.",
+    "; Input/output error",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-esrgan-tf2-...] - multiprocessing.context.ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 121.55s (0:02:01) ="
+  ],
+  "root_cause": "In the NPU Models Tests / 3720 job, step 'TensorFlow Models Tests - NPU compile-only (convert_model)' (log lines 4563-4975, ended with exit code 1) failed while TestTFHubConvertModel.test_convert_model_precommit[NPU-esrgan-tf2] called hub.load. TensorFlow Hub 0.16.1 resolver.py:433 atomic_download calls tf.compat.v1.gfile.Rename to publish the extracted temporary directory to its final path under the per-user Temp tfhub_modules folder. Windows returned Access is denied, surfaced as UnknownError / Input/output error. This happens before any OpenVINO conversion or NPU compilation. The read_model step in the same job passed (1 passed, 4 skipped). The logs cannot distinguish a transient open handle or concurrent access on the shared runner temp cache from a persistent permission problem on the destination. The PR touches only GPU MLIR/transformation sources, a GPU CMake file and Dockerfile tags, so it is not a plausible cause. Hugging Face proxy read timeouts appear in the same job but are not the failing error.",
+  "reproduction_steps": "N/A (requires the Windows NPU runner with a shared per-user TF Hub cache; not reproducible outside CI)",
+  "recommended_actions": [
+    "Attempt 2 of run 48485850279 is already in progress, so no remediation was requested in this investigation (a re-run of a second attempt would be refused).",
+    "Make the TF Hub cache job-private on the Windows NPU model-hub step, for example by pointing TFHUB_CACHE_DIR to a per-job writable directory. The default is tempfile.gettempdir()/tfhub_modules (tests/model_hub_tests/models_hub_common/constants.py).",
+    "On the aks-win-4-cores-8gb-test runner pool, check whether jobs share C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp and whether antivirus or indexing holds handles on tfhub_modules.",
+    "Consider a bounded retry around the TF Hub load in models_hub_common for UnknownError rename failures.",
+    "Review the open rerun-pattern proposal PR #40839 for 'UnknownError: Failed to rename' before it is merged into .github/scripts/workflow_rerun/errors_to_look_for.json."
+  ],
+  "prevention_strategies": "Keep Windows TF Hub caches job-private so no two jobs publish to the same tfhub_modules path. Log model resolution and cache promotion separately from OpenVINO conversion and NPU compilation so cache failures are distinguishable from conversion failures.",
+  "historical_context": "Pattern 6045e62488e3bf4e (same signature) was previously seen on 2026-12-01 (run 46734932069, PR 40519), 2026-12-07 (run 47790631306, PR 40663), 2026-12-08 00:39Z (run 47940480721, PR 38530) and 2026-12-08 02:24Z (run 47957339753). This is the fifth occurrence. Open proposal PR #40839 already targets this exact rerun string. Related but distinct pattern 2abe56c58c994e45 (Flaky Test) also involves the NPU TensorFlow compile-only convert_model step."
+}
