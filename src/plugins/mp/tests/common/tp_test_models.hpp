@@ -1433,6 +1433,13 @@ inline std::shared_ptr<ov::Model> make_qwen35_hybrid_block(const Qwen35HybridCon
                 in_qkv,
                 ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{0, 2, 1}));
             auto conv_in = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{conv_rv, qkv_t}, 2);
+            auto conv_next = std::make_shared<ov::op::v8::Slice>(
+                conv_in,
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-3}),
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{std::numeric_limits<int64_t>::max()}),
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}),
+                ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{2}));
+            sinks.push_back(std::make_shared<ov::op::v6::Assign>(conv_next, conv_var));
             auto conv_w = ov::op::v0::Constant::create(act_et, ov::Shape{qkv_dim, 1, 1, 4}, {0.02f});
             auto gconv = std::make_shared<ov::op::v1::GroupConvolution>(
                 conv_in, conv_w, ov::Strides{1}, ov::CoordinateDiff{0}, ov::CoordinateDiff{0}, ov::Strides{1});
@@ -1467,12 +1474,17 @@ inline std::shared_ptr<ov::Model> make_qwen35_hybrid_block(const Qwen35HybridCon
                                            pfx + "gdn_state"});
             auto gdn_init = ov::op::v0::Constant::create(act_et, ov::Shape{1, config.la_heads, config.la_k_dim, config.la_v_dim}, {0.0f});
             auto gdn_rv = std::make_shared<ov::op::v6::ReadValue>(gdn_init, gdn_var);
+            auto dt_bias = ov::op::v0::Constant::create(act_et, ov::Shape{config.la_heads}, std::vector<float>(config.la_heads, 0.1f));
+            auto a_scale = ov::op::v0::Constant::create(act_et, ov::Shape{config.la_heads}, std::vector<float>(config.la_heads, -0.5f));
+            auto gate_la = std::make_shared<ov::op::v1::Multiply>(
+                std::make_shared<ov::op::v4::SoftPlus>(std::make_shared<ov::op::v1::Add>(in_a, dt_bias)),
+                a_scale);
             auto gdn = std::make_shared<ov::op::internal::GatedDeltaNet>(
                 ov::OutputVector{to_4d(qkv_split->output(0), config.la_k_dim),
                                  to_4d(qkv_split->output(1), config.la_k_dim),
                                  to_4d(qkv_split->output(2), config.la_v_dim),
                                  gdn_rv,
-                                 std::make_shared<ov::op::v4::SoftPlus>(in_a),
+                                 gate_la,
                                  std::make_shared<ov::op::v0::Sigmoid>(in_b)});
             sinks.push_back(std::make_shared<ov::op::v6::Assign>(gdn->output(1), gdn_var));
             auto gdn_flat = std::make_shared<ov::op::v1::Reshape>(

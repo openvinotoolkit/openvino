@@ -223,12 +223,13 @@ public:
     }
 };
 
-// Process-wide cache keyed by constructor args; same-shape callers across TUs reuse one instance.
+// Process-wide cache keyed by (engine, constructor args) so multi-GPU ranks never share
+// primitives compiled for a different oneDNN engine.
 template <class T, typename... CArgs>
 std::shared_ptr<const T> make_cacheable(dnnl::engine eng, CArgs... cargs) {
     std::shared_ptr<const T> sptr;
-    auto key = std::make_tuple(cargs...);
-    static std::unordered_map<decltype(key), std::weak_ptr<const T>, tuple_hasher<CArgs...>> cache;
+    auto key = std::make_tuple(eng.get(), cargs...);
+    static std::unordered_map<decltype(key), std::weak_ptr<const T>, tuple_hasher<dnnl_engine_t, CArgs...>> cache;
     static std::mutex mutex;
     std::lock_guard<std::mutex> guard(mutex);
     auto it = cache.find(key);

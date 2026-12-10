@@ -14,8 +14,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <memory>
+#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -24,6 +27,9 @@
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/mp/collective_contract.hpp"
+#include "openvino/runtime/plugin_managed_cache.hpp"
+#include "openvino/util/container_util.hpp"
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
@@ -360,6 +366,254 @@ TEST_F(MPSerializationTest, WeightlessCacheRestoresTheRankWeights) {
         EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), pass == 1) << "pass " << pass;
         expect_identical(reference, infer_to_host(compiled, input));
     }
+}
+
+namespace {
+
+Qwen35HybridConfig hybrid_serialization_config() {
+    Qwen35HybridConfig cfg;
+    cfg.num_linear_layers = 3;
+    cfg.hidden = 256;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.la_heads = 4;
+    cfg.la_k_dim = 8;
+    cfg.la_v_dim = 16;
+    cfg.num_experts = 8;
+    cfg.top_k = 2;
+    cfg.moe_intermediate = 1024;
+    cfg.group_size = 128;
+    cfg.vocab_size = 256;
+    cfg.weights_precision = ov::element::u4;
+    cfg.activation_precision = ov::element::f32;
+    cfg.paged = true;
+    cfg.gather_before_lm_head = true;
+    return cfg;
+}
+
+ov::AnyMap hybrid_tp_config() {
+    return {
+        tensor_parallel(),
+        ov::device::properties(rank_device_type(),
+                               ov::hint::inference_precision(ov::element::f16),
+                               ov::hint::kv_cache_precision(ov::element::f16)),
+    };
+}
+
+ov::AnyMap hybrid_ref_config() {
+    return {
+        ov::hint::inference_precision(ov::element::f16),
+        ov::hint::kv_cache_precision(ov::element::f16),
+    };
+}
+
+void expect_cache_groups_equal(const std::vector<ov::CacheGroupInfo>& lhs,
+                               const std::vector<ov::CacheGroupInfo>& rhs) {
+    ASSERT_EQ(lhs.size(), rhs.size());
+    for (size_t g = 0; g < lhs.size(); ++g) {
+        EXPECT_EQ(lhs[g].kind, rhs[g].kind) << "group " << g;
+        EXPECT_EQ(lhs[g].block_size, rhs[g].block_size) << "group " << g;
+        EXPECT_EQ(lhs[g].block_size_in_bytes, rhs[g].block_size_in_bytes) << "group " << g;
+        ASSERT_EQ(lhs[g].tensors.size(), rhs[g].tensors.size()) << "group " << g;
+        for (size_t i = 0; i < lhs[g].tensors.size(); ++i) {
+            EXPECT_EQ(lhs[g].tensors[i].name, rhs[g].tensors[i].name);
+            EXPECT_EQ(lhs[g].tensors[i].layer, rhs[g].tensors[i].layer);
+            EXPECT_EQ(lhs[g].tensors[i].element_type, rhs[g].tensors[i].element_type);
+            EXPECT_EQ(lhs[g].tensors[i].shape, rhs[g].tensors[i].shape);
+        }
+    }
+}
+
+std::pair<ov::Tensor, ov::Tensor> run_hybrid_prefill_and_decode(ov::InferRequest& req,
+                                                                const Qwen35HybridConfig& cfg,
+                                                                size_t kv_block_size) {
+    auto set_i32 = [&](const std::string& name, const std::vector<int32_t>& values) {
+        ov::Tensor t(ov::element::i32, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int32_t>());
+        req.set_tensor(name, t);
+    };
+    auto set_i64 = [&](const std::string& name, const std::vector<int64_t>& values) {
+        ov::Tensor t(ov::element::i64, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int64_t>());
+        req.set_tensor(name, t);
+    };
+    auto set_scalar_i32 = [&](const std::string& name, int32_t value) {
+        ov::Tensor t(ov::element::i32, ov::Shape{});
+        *t.data<int32_t>() = value;
+        req.set_tensor(name, t);
+    };
+    auto to_host = [](const ov::Tensor& t) {
+        ov::Tensor host(t.get_element_type(), t.get_shape());
+        t.copy_to(host);
+        return host;
+    };
+
+    constexpr int32_t prefill_tokens = 12;
+    const size_t kv_blocks = (static_cast<size_t>(prefill_tokens) + 1 + kv_block_size - 1) / kv_block_size;
+    std::vector<int32_t> kv_ids(kv_blocks);
+    std::iota(kv_ids.begin(), kv_ids.end(), 0);
+
+    // Prefill
+    req.set_tensor("input", make_block_input(ov::Shape{static_cast<size_t>(prefill_tokens), 1, cfg.hidden}, 41));
+    set_i32("past_lens", {0});
+    set_i32("subsequence_begins", {0, prefill_tokens});
+    set_i32("block_indices", kv_ids);
+    set_i32("block_indices_begins", {0, static_cast<int32_t>(kv_ids.size())});
+    set_scalar_i32("max_context_len", prefill_tokens);
+    set_i32("la.block_indices", {0, 0});
+    set_i32("la.block_indices_begins", {0, 2});
+    set_i32("la.past_lens", {0});
+    set_i32("la.cache_interval", {0});
+    set_i64("sampled_tokens_indices", {prefill_tokens - 1});
+    req.infer();
+    auto prefill_out = to_host(req.get_output_tensor(0));
+
+    // Decode
+    req.set_tensor("input", make_block_input(ov::Shape{1, 1, cfg.hidden}, 42));
+    set_i32("past_lens", {prefill_tokens});
+    set_i32("subsequence_begins", {0, 1});
+    set_i32("block_indices", kv_ids);
+    set_i32("block_indices_begins", {0, static_cast<int32_t>(kv_ids.size())});
+    set_scalar_i32("max_context_len", prefill_tokens + 1);
+    set_i32("la.block_indices", {0, 0});
+    set_i32("la.block_indices_begins", {0, 2});
+    set_i32("la.past_lens", {prefill_tokens});
+    set_i32("la.cache_interval", {0});
+    set_i64("sampled_tokens_indices", {0});
+    req.infer();
+    auto decode_out = to_host(req.get_output_tensor(0));
+
+    return {std::move(prefill_out), std::move(decode_out)};
+}
+
+std::pair<ov::Tensor, ov::Tensor> allocate_and_run_hybrid_mp(ov::CompiledModel& compiled,
+                                                             const Qwen35HybridConfig& cfg) {
+    auto cache = compiled.get_property(ov::plugin_managed_cache);
+    const auto groups = cache.get_groups();
+    size_t kv_idx = groups.size();
+    size_t la_idx = groups.size();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].kind == ov::CacheKind::KEY_VALUE)
+            kv_idx = i;
+        else if (groups[i].kind == ov::CacheKind::LINEAR_ATTENTION_STATE)
+            la_idx = i;
+    }
+    OPENVINO_ASSERT(kv_idx < groups.size() && la_idx < groups.size());
+    const size_t kv_block_size = groups[kv_idx].block_size;
+    const size_t kv_blocks = (13 + kv_block_size - 1) / kv_block_size;
+    cache.allocate(kv_idx, kv_blocks, true);
+    cache.allocate(la_idx, 2, true);
+    auto req = compiled.create_infer_request();
+    return run_hybrid_prefill_and_decode(req, cfg, kv_block_size);
+}
+
+}  // namespace
+
+// Export/import round-trip for a 4-layer Qwen3.5 hybrid MoE + Gated Output Attention +
+// linear-attention model at world_size = 2 (and 4 when 4 GPUs are present): both KEY_VALUE
+// and LINEAR_ATTENTION_STATE cache groups are restored on import and produce outputs matching
+// both the freshly compiled MP model and the single-GPU reference.
+TEST_F(MPSerializationTest, ImportedHybridMoEModelRestoresBothCacheGroupsAndMatchesReference) {
+    const auto cfg = hybrid_serialization_config();
+    auto model = make_qwen35_hybrid_block(cfg);
+
+    // Single-GPU reference
+    auto ref_compiled = core.compile_model(model, rank_device(0), hybrid_ref_config());
+    const auto ref_groups =
+        ref_compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+    ASSERT_EQ(ref_groups.size(), 2u);
+
+    size_t ref_kv_block_size = 0;
+    for (const auto& g : ref_groups) {
+        if (g.kind == ov::CacheKind::KEY_VALUE)
+            ref_kv_block_size = g.block_size;
+    }
+    ASSERT_GT(ref_kv_block_size, 0u);
+    const size_t ref_kv_blocks = (13 + ref_kv_block_size - 1) / ref_kv_block_size;
+
+    auto ref_req = ref_compiled.create_infer_request();
+    auto ref_ctx = ref_compiled.get_context();
+    std::vector<ov::Tensor> ref_cache_tensors;
+    for (const auto& group : ref_groups) {
+        const size_t nblocks = group.kind == ov::CacheKind::KEY_VALUE ? ref_kv_blocks : 2u;
+        for (const auto& info : group.tensors) {
+            auto shape = info.shape.get_max_shape();
+            shape[0] = nblocks;
+            auto remote = ref_ctx.create_tensor(info.element_type, shape);
+            ov::Tensor zeros(info.element_type, shape);
+            std::memset(zeros.data(), 0, zeros.get_byte_size());
+            zeros.copy_to(remote);
+            ref_req.set_tensor(info.name, remote);
+            ref_cache_tensors.push_back(std::move(remote));
+        }
+    }
+    const auto [ref_prefill, ref_decode] = run_hybrid_prefill_and_decode(ref_req, cfg, ref_kv_block_size);
+
+    for (const uint32_t ws : {uint32_t{2}, uint32_t{4}}) {
+        if (!missing_rank_devices(ws).empty())
+            continue;
+        SCOPED_TRACE("world_size=" + std::to_string(ws));
+
+        std::stringstream blob;
+        std::vector<ov::CacheGroupInfo> compiled_groups;
+        ov::Tensor exported_prefill;
+        ov::Tensor exported_decode;
+        {
+            auto compiled = core.compile_model(model, mp_device(ws), hybrid_tp_config());
+            ASSERT_TRUE(ov::util::contains(compiled.get_property(ov::supported_properties),
+                                           ov::plugin_managed_cache.name()));
+            compiled_groups = compiled.get_property(ov::plugin_managed_cache).get_groups();
+            expect_cache_groups_equal(compiled_groups, ref_groups);
+            std::tie(exported_prefill, exported_decode) = allocate_and_run_hybrid_mp(compiled, cfg);
+            compiled.export_model(blob);
+        }
+        ASSERT_GT(blob.str().size(), 0u);
+
+        auto imported = core.import_model(blob, mp_device(ws), hybrid_tp_config());
+        EXPECT_TRUE(imported.get_property(ov::loaded_from_cache));
+        ASSERT_TRUE(
+            ov::util::contains(imported.get_property(ov::supported_properties), ov::plugin_managed_cache.name()));
+        const auto imported_groups = imported.get_property(ov::plugin_managed_cache).get_groups();
+        expect_cache_groups_equal(imported_groups, compiled_groups);
+
+        const auto [imported_prefill, imported_decode] = allocate_and_run_hybrid_mp(imported, cfg);
+        expect_identical(exported_prefill, imported_prefill);
+        expect_identical(exported_decode, imported_decode);
+        ov::test::utils::compare(ref_prefill, imported_prefill, 1e-1, 5e-2);
+        ov::test::utils::compare(ref_decode, imported_decode, 1e-1, 5e-2);
+    }
+}
+
+// ov::cache_dir cache hit restores both KEY_VALUE and LINEAR_ATTENTION_STATE groups and
+// reproduces the freshly compiled hybrid MoE model bit-for-bit.
+TEST_F(MPSerializationTest, CacheDirRestoresHybridMoEModelWithBothCacheGroups) {
+    const auto cfg = hybrid_serialization_config();
+    auto model = make_qwen35_hybrid_block(cfg);
+
+    core.set_property(ov::cache_dir(cache_dir()));
+
+    std::vector<ov::CacheGroupInfo> first_groups;
+    ov::Tensor first_prefill;
+    ov::Tensor first_decode;
+    {
+        auto first = core.compile_model(model, mp_device(world_size), hybrid_tp_config());
+        EXPECT_FALSE(first.get_property(ov::loaded_from_cache));
+        first_groups = first.get_property(ov::plugin_managed_cache).get_groups();
+        ASSERT_EQ(first_groups.size(), 2u);
+        std::tie(first_prefill, first_decode) = allocate_and_run_hybrid_mp(first, cfg);
+    }
+
+    auto second = core.compile_model(model, mp_device(world_size), hybrid_tp_config());
+    EXPECT_TRUE(second.get_property(ov::loaded_from_cache));
+    const auto second_groups = second.get_property(ov::plugin_managed_cache).get_groups();
+    expect_cache_groups_equal(second_groups, first_groups);
+
+    const auto [second_prefill, second_decode] = allocate_and_run_hybrid_mp(second, cfg);
+    expect_identical(first_prefill, second_prefill);
+    expect_identical(first_decode, second_decode);
+
+    core.set_property(ov::cache_dir(""));
 }
 
 }  // namespace

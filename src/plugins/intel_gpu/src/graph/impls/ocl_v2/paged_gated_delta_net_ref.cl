@@ -87,6 +87,8 @@ KERNEL(paged_gated_delta_net_ref)
             const int k_idx = lid + ks * SUBGROUP_SIZE;
             if (k_idx < K_HEAD_DIM) {
                 state[v_idx][ks] = convert_float(recurrent_state_table[base + k_idx]);
+            } else {
+                state[v_idx][ks] = 0.0f;
             }
         }
     }

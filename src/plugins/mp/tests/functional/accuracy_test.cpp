@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -116,6 +118,70 @@ protected:
         auto config = precision_config();
         config.insert(tensor_parallel());
         return config;
+    }
+
+    static ov::Tensor make_typed_input(ov::element::Type et, const ov::Shape& shape, int32_t seed = 7) {
+        ov::test::utils::InputGenerateData data(-1, 2, 32, seed);
+        return ov::test::utils::create_and_fill_tensor(et, shape, data);
+    }
+
+    bool device_supports_systolic_moe() {
+        if (rank_device_type() != "GPU")
+            return false;
+        try {
+            const auto caps = core.get_property(rank_device(0), ov::device::capabilities);
+            return std::find(caps.begin(), caps.end(), "HW_MATMUL") != caps.end();
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    static void expect_fused_moe_in_runtime_model(const ov::CompiledModel& compiled,
+                                                  size_t expected_moe_layers,
+                                                  bool expect_shared_expert_fused) {
+        auto runtime = compiled.get_runtime_model();
+        ASSERT_NE(runtime, nullptr);
+
+        size_t fused_moe_count = 0;
+        size_t fused_moe_with_shared_count = 0;
+        size_t fused_router_count = 0;
+        std::vector<std::string> unfused_shared_layers;
+
+        for (const auto& op : runtime->get_ops()) {
+            const auto& rt = op->get_rt_info();
+            const auto lt_it = rt.find("layerType");
+            if (lt_it == rt.end())
+                continue;
+            const auto layer_type = lt_it->second.as<std::string>();
+            const auto orig_it = rt.find("originalLayersNames");
+            const std::string orig_names = orig_it != rt.end() ? orig_it->second.as<std::string>() : "";
+
+            if (layer_type == "moe_3gemm_fused_compressed") {
+                ++fused_moe_count;
+                if (orig_names.find("moe_combine_add") != std::string::npos) {
+                    ++fused_moe_with_shared_count;
+                }
+            } else if (layer_type == "moe_router_fused") {
+                ++fused_router_count;
+            } else if (expect_shared_expert_fused &&
+                       (layer_type == "FullyConnected" || layer_type == "FullyConnectedCompressed")) {
+                if (orig_names.find("shared_gate") != std::string::npos ||
+                    orig_names.find("shared_up") != std::string::npos ||
+                    orig_names.find("shared_down") != std::string::npos ||
+                    orig_names.find("shared_expert_gate") != std::string::npos) {
+                    unfused_shared_layers.push_back(layer_type + "(" + orig_names + ")");
+                }
+            }
+        }
+
+        EXPECT_EQ(fused_moe_count, expected_moe_layers);
+        EXPECT_EQ(fused_router_count, expected_moe_layers);
+        if (expect_shared_expert_fused) {
+            EXPECT_EQ(fused_moe_with_shared_count, expected_moe_layers);
+            EXPECT_TRUE(unfused_shared_layers.empty())
+                << "Expected shared expert fused into moe_3gemm_fused_compressed, but found unfused FC: "
+                << unfused_shared_layers.front();
+        }
     }
 
     ov::Core core;
@@ -354,6 +420,214 @@ TEST_P(TPAccuracyTest, MatchesSingleDeviceOnAnIndivisibleVocabulary) {
 
     auto [reference, parallel] = run_both(model, make_block_input(config, sequence_length));
     expect_close(reference, parallel);
+}
+
+// Gated Output Attention (Qwen3.5): q_proj packs (Q, gate) per head, splits via dynamic
+// VariadicSplit, applies q_norm/k_norm, and multiplies attention output by Sigmoid(gate).
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnGatedOutputAttention) {
+    BlockConfig config;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+    auto model = make_transformer_block(config);
+
+    auto [reference, parallel] = run_both(model, make_block_input(config, sequence_length));
+    expect_close(reference, parallel);
+}
+
+// Qwen3.5 Gated Output Attention geometry (Q=32, KV=2): at world_size=4, kv_replicas=2 so
+// ranks 0-1 share KV head 0 and ranks 2-3 share KV head 1 while Q and output gates split 8/rank.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnQwen35GatedOutputAttentionWithKvReplicas) {
+    if (32 % world_size() != 0)
+        GTEST_SKIP() << "32 query heads do not divide " << world_size() << " ranks";
+
+    BlockConfig config;
+    config.num_heads = 32;
+    config.num_kv_heads = 2;
+    config.head_dim = 32;
+    config.intermediate = 256;
+    config.group_size = 32;
+    config.attn_output_gate = true;
+    config.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    config.q_branch_reshape = true;
+    config.qk_norm = true;
+    config.stateful = true;
+    auto model = make_transformer_block(config);
+
+    auto [reference, parallel] = compile_both(model);
+
+    for (size_t step = 0; step < 2; ++step) {
+        SCOPED_TRACE("step " + std::to_string(step));
+        auto input = make_block_input(config, step == 0 ? sequence_length : 1, static_cast<int32_t>(step) + 1);
+        reference.set_input_tensor(input);
+        parallel.set_input_tensor(input);
+        reference.infer();
+        parallel.infer();
+        expect_close(reference.get_output_tensor(0), parallel.get_output_tensor(0));
+    }
+}
+
+// Tiled 3-GEMM MoE (Expert-Intermediate TP) without shared expert in uncompressed f32/f16.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnTiled3GemmMoEWithoutSharedExpert) {
+    MoEConfig config;
+    config.hidden = 256;
+    config.num_heads = 24;
+    config.num_kv_heads = 12;  // GQA 2:1; divides 2, 3, and 4
+    config.head_dim = 8;
+    config.num_experts = 8;
+    config.top_k = 2;
+    config.moe_intermediate = 96;  // divides 2, 3, and 4
+    config.group_size = -1;
+    config.weights_precision = inference_precision();
+    config.activation_precision = inference_precision();
+    config.shared_expert = false;
+    auto model = make_tiled_3gemm_moe_block(config);
+
+    auto input = make_typed_input(config.activation_precision, ov::Shape{1, sequence_length, config.hidden});
+    auto [reference, parallel] = run_both(model, input);
+    expect_close(reference, parallel);
+}
+
+// Tiled 3-GEMM MoE with co-sharded gated shared expert and Combined MoE AllReduce (ADR 0001).
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnTiled3GemmMoEWithGatedSharedExpert) {
+    MoEConfig config;
+    config.hidden = 256;
+    config.num_heads = 24;
+    config.num_kv_heads = 12;  // GQA 2:1; divides 2, 3, and 4
+    config.head_dim = 8;
+    config.num_experts = 8;
+    config.top_k = 2;
+    config.moe_intermediate = 96;  // divides 2, 3, and 4
+    config.group_size = -1;
+    config.weights_precision = inference_precision();
+    config.activation_precision = inference_precision();
+    config.shared_expert = true;
+    config.shared_expert_gated = true;
+    auto model = make_tiled_3gemm_moe_block(config);
+
+    auto input = make_typed_input(config.activation_precision, ov::Shape{1, sequence_length, config.hidden});
+    auto [reference, parallel] = run_both(model, input);
+    expect_close(reference, parallel);
+}
+
+// Compressed u4 (group_size=128) tiled 3-GEMM MoE (with and without gated shared expert) at
+// world_size in {2, 4} (local_inter=512 and 256 -> >=2 quantization groups per rank).
+// On systolic GPUs (e.g. Arc Pro B70) in f16 mode, explicitly asserts that
+// moe_3gemm_fused_compressed (and shared expert fusion when enabled) executes on hardware
+// for both prefill (seq=16) and decode (seq=1).
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnCompressedU4Tiled3GemmMoEAndFusesKernel) {
+    if (world_size() != 2 && world_size() != 4)
+        GTEST_SKIP() << "u4 group_size=128 with inter=1024 requires world_size in {2, 4}";
+
+    const bool check_fusion = (inference_precision() == ov::element::f16) && device_supports_systolic_moe();
+
+    for (const bool with_shared : {false, true}) {
+        SCOPED_TRACE(with_shared ? "with_gated_shared_expert" : "routed_only");
+        MoEConfig config;
+        config.hidden = 256;
+        config.num_heads = 16;
+        config.num_kv_heads = 4;
+        config.head_dim = 16;
+        config.num_experts = 8;
+        config.top_k = 2;
+        config.moe_intermediate = 1024;  // local_inter = 512 (N=2) or 256 (N=4) -> >=2 groups/rank
+        config.group_size = 128;
+        config.weights_precision = ov::element::u4;
+        config.activation_precision = inference_precision();
+        config.shared_expert = with_shared;
+        config.shared_expert_gated = with_shared;
+        auto model = make_tiled_3gemm_moe_block(config);
+
+        auto reference_compiled = core.compile_model(model, rank_device(0), precision_config());
+        auto parallel_compiled = core.compile_model(model, mp_device(world_size()), tp_config());
+
+        if (check_fusion) {
+            expect_fused_moe_in_runtime_model(reference_compiled, /*expected_moe_layers=*/1, with_shared);
+            expect_fused_moe_in_runtime_model(parallel_compiled, /*expected_moe_layers=*/1, with_shared);
+        }
+
+        auto reference = reference_compiled.create_infer_request();
+        auto parallel = parallel_compiled.create_infer_request();
+
+        // Exercise both prefill (16 tokens -> oneDNN grouped GEMM path) and decode (1 token -> OCL GEMV path).
+        for (const size_t tokens : {sequence_length, size_t{1}}) {
+            SCOPED_TRACE("tokens=" + std::to_string(tokens));
+            auto input = make_typed_input(config.activation_precision, ov::Shape{1, tokens, config.hidden},
+                                          static_cast<int32_t>(tokens) + (with_shared ? 20 : 10));
+            reference.set_input_tensor(input);
+            parallel.set_input_tensor(input);
+            reference.infer();
+            parallel.infer();
+
+            // u4 group-quantized 1024-wide SwiGLU MoE without pre-norm reaches ~50 magnitude in f16,
+            // where splitting the 1024-dim reduction across ranks yields ~0.5% relative f16 rounding diff.
+            const double abs_tol = inference_precision() == ov::element::f16 ? 0.25 : 1e-4;
+            const double rel_tol = inference_precision() == ov::element::f16 ? 3e-2 : 1e-4;
+            ov::test::utils::compare(to_host(reference.get_output_tensor(0)),
+                                     to_host(parallel.get_output_tensor(0)),
+                                     abs_tol,
+                                     rel_tol);
+        }
+    }
+}
+
+// 4-layer Qwen3.5-topology hybrid block: 3 replicated linear-attention layers + 1 Gated Output
+// Attention layer (Q=32, KV=2) + 4 compressed u4 tiled 3-GEMM MoE + gated shared expert layers + lm_head.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnQwen35FourLayerHybridMoE) {
+    if (world_size() != 2 && world_size() != 4)
+        GTEST_SKIP() << "Qwen3.5 4-layer hybrid topology requires world_size in {2, 4}";
+
+    Qwen35HybridConfig cfg;
+    cfg.num_linear_layers = 3;
+    cfg.hidden = 256;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.la_heads = 4;
+    cfg.la_k_dim = 8;
+    cfg.la_v_dim = 16;
+    cfg.num_experts = 8;
+    cfg.top_k = 2;
+    cfg.moe_intermediate = 1024;
+    cfg.group_size = 128;
+    cfg.vocab_size = 256;
+    cfg.weights_precision = ov::element::u4;
+    cfg.activation_precision = inference_precision();
+    cfg.paged = false;
+    cfg.gather_before_lm_head = false;
+
+    auto model = make_qwen35_hybrid_block(cfg);
+    auto reference_compiled = core.compile_model(model, rank_device(0), precision_config());
+    auto parallel_compiled = core.compile_model(model, mp_device(world_size()), tp_config());
+
+    if (inference_precision() == ov::element::f16 && device_supports_systolic_moe()) {
+        expect_fused_moe_in_runtime_model(reference_compiled, /*expected_moe_layers=*/4, /*expect_shared_expert_fused=*/true);
+        expect_fused_moe_in_runtime_model(parallel_compiled, /*expected_moe_layers=*/4, /*expect_shared_expert_fused=*/true);
+    }
+
+    auto reference = reference_compiled.create_infer_request();
+    auto parallel = parallel_compiled.create_infer_request();
+
+    for (size_t step = 0; step < 2; ++step) {
+        SCOPED_TRACE("step " + std::to_string(step));
+        // Step 1 uses 2 tokens so stateful GroupConvolution stays out of single-GPU
+        // b_fs_yx_fsv16 1xCx1->1x1xC runtime-skip-permute; 1-token decode is covered in TPHybridCacheTest.
+        const size_t tokens = step == 0 ? 8 : 2;
+        auto input = make_typed_input(cfg.activation_precision, ov::Shape{1, tokens, cfg.hidden},
+                                      static_cast<int32_t>(step) + 31);
+        reference.set_input_tensor(input);
+        parallel.set_input_tensor(input);
+        reference.infer();
+        parallel.infer();
+
+        const double abs_tol = inference_precision() == ov::element::f16 ? 1e-1 : 5e-4;
+        const double rel_tol = inference_precision() == ov::element::f16 ? 5e-2 : 5e-4;
+        ov::test::utils::compare(to_host(reference.get_output_tensor(0)),
+                                 to_host(parallel.get_output_tensor(0)),
+                                 abs_tol,
+                                 rel_tol);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(TP,

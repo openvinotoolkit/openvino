@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <list>
 #include <map>
 #include <memory>
@@ -484,6 +485,426 @@ TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
 
     EXPECT_THROW(cache.zero_blocks(kv_group, {blocks}), ov::Exception);
 }
+
+class TPHybridCacheTest : public ::testing::TestWithParam<uint32_t> {
+protected:
+    static uint32_t world_size() {
+        return GetParam();
+    }
+
+    void SetUp() override {
+        if (const auto missing = missing_rank_devices(world_size()); !missing.empty())
+            GTEST_SKIP() << missing;
+    }
+
+    static Qwen35HybridConfig hybrid_config() {
+        Qwen35HybridConfig cfg;
+        cfg.num_linear_layers = 3;
+        cfg.hidden = 256;
+        cfg.num_heads = 32;
+        cfg.num_kv_heads = 2;
+        cfg.head_dim = 32;
+        cfg.la_heads = 4;
+        cfg.la_k_dim = 8;
+        cfg.la_v_dim = 16;
+        cfg.num_experts = 8;
+        cfg.top_k = 2;
+        cfg.moe_intermediate = 1024;
+        cfg.group_size = 128;
+        cfg.vocab_size = 256;
+        cfg.weights_precision = ov::element::u4;
+        cfg.activation_precision = ov::element::f32;
+        cfg.paged = true;
+        cfg.gather_before_lm_head = true;
+        return cfg;
+    }
+
+    static ov::AnyMap reference_config() {
+        return {
+            ov::hint::inference_precision(ov::element::f16),
+            ov::hint::kv_cache_precision(ov::element::f16),
+        };
+    }
+
+    static ov::AnyMap tp_config() {
+        return {
+            tensor_parallel(),
+            ov::device::properties(rank_device_type(),
+                                   ov::hint::inference_precision(ov::element::f16),
+                                   ov::hint::kv_cache_precision(ov::element::f16)),
+        };
+    }
+
+    ov::CompiledModel compile_reference(const std::shared_ptr<ov::Model>& model) {
+        return core.compile_model(model, rank_device(0), reference_config());
+    }
+
+    ov::CompiledModel compile_parallel(const std::shared_ptr<ov::Model>& model) {
+        return core.compile_model(model, mp_device(world_size()), tp_config());
+    }
+
+    static ov::PluginManagedCache cache_of(const ov::CompiledModel& compiled) {
+        return compiled.get_property(ov::plugin_managed_cache);
+    }
+
+    static std::vector<ov::CacheGroupInfo> device_cache_groups(const ov::CompiledModel& compiled) {
+        return compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+    }
+
+    static std::pair<size_t, size_t> find_hybrid_groups(const std::vector<ov::CacheGroupInfo>& groups) {
+        size_t kv_idx = groups.size();
+        size_t la_idx = groups.size();
+        for (size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].kind == ov::CacheKind::KEY_VALUE)
+                kv_idx = i;
+            else if (groups[i].kind == ov::CacheKind::LINEAR_ATTENTION_STATE)
+                la_idx = i;
+        }
+        return {kv_idx, la_idx};
+    }
+
+    /// Allocates and zero-initializes both KEY_VALUE and LINEAR_ATTENTION_STATE caches on the single-GPU reference.
+    static std::vector<ov::Tensor> allocate_reference_hybrid_cache(ov::CompiledModel& compiled,
+                                                                   ov::InferRequest& request,
+                                                                   size_t kv_blocks,
+                                                                   size_t la_blocks) {
+        auto context = compiled.get_context();
+        std::vector<ov::Tensor> tensors;
+        for (const auto& group : device_cache_groups(compiled)) {
+            const size_t num_blocks = group.kind == ov::CacheKind::KEY_VALUE ? kv_blocks : la_blocks;
+            for (const auto& info : group.tensors) {
+                auto shape = info.shape.get_max_shape();
+                shape[0] = num_blocks;
+                auto remote = context.create_tensor(info.element_type, shape);
+                ov::Tensor zeros(info.element_type, shape);
+                std::memset(zeros.data(), 0, zeros.get_byte_size());
+                zeros.copy_to(remote);
+                request.set_tensor(info.name, remote);
+                tensors.push_back(std::move(remote));
+            }
+        }
+        return tensors;
+    }
+
+    static void set_i32(ov::InferRequest& req, const std::string& name, const std::vector<int32_t>& values) {
+        ov::Tensor t(ov::element::i32, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int32_t>());
+        req.set_tensor(name, t);
+    }
+
+    static void set_i64(ov::InferRequest& req, const std::string& name, const std::vector<int64_t>& values) {
+        ov::Tensor t(ov::element::i64, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int64_t>());
+        req.set_tensor(name, t);
+    }
+
+    static void set_scalar_i32(ov::InferRequest& req, const std::string& name, int32_t value) {
+        ov::Tensor t(ov::element::i32, ov::Shape{});
+        *t.data<int32_t>() = value;
+        req.set_tensor(name, t);
+    }
+
+    static ov::Tensor to_host(const ov::Tensor& tensor) {
+        ov::Tensor host(tensor.get_element_type(), tensor.get_shape());
+        tensor.copy_to(host);
+        return host;
+    }
+
+    static float max_abs_diff(const ov::Tensor& a, const ov::Tensor& b) {
+        const auto host_a = to_host(a);
+        const auto host_b = to_host(b);
+        OPENVINO_ASSERT(host_a.get_element_type() == ov::element::f32 && host_a.get_shape() == host_b.get_shape());
+        float diff = 0.0f;
+        for (size_t i = 0; i < host_a.get_size(); ++i)
+            diff = std::max(diff, std::abs(host_a.data<float>()[i] - host_b.data<float>()[i]));
+        return diff;
+    }
+
+    static ov::Tensor run_hybrid_step(ov::InferRequest& req,
+                                      const Qwen35HybridConfig& cfg,
+                                      int32_t past_len,
+                                      int32_t tokens,
+                                      const std::vector<int32_t>& kv_block_ids,
+                                      int32_t la_block_id,
+                                      int32_t seed) {
+        req.set_tensor("input", make_block_input(ov::Shape{static_cast<size_t>(tokens), 1, cfg.hidden}, seed));
+        set_i32(req, "past_lens", {past_len});
+        set_i32(req, "subsequence_begins", {0, tokens});
+        set_i32(req, "block_indices", kv_block_ids);
+        set_i32(req, "block_indices_begins", {0, static_cast<int32_t>(kv_block_ids.size())});
+        set_scalar_i32(req, "max_context_len", past_len + tokens);
+        set_i32(req, "la.block_indices", {la_block_id, la_block_id});
+        set_i32(req, "la.block_indices_begins", {0, 2});
+        set_i32(req, "la.past_lens", {past_len});
+        set_i32(req, "la.cache_interval", {0});
+        set_i64(req, "sampled_tokens_indices", {tokens - 1});
+        req.infer();
+        return to_host(req.get_output_tensor(0));
+    }
+
+    bool device_supports_systolic_moe() {
+        if (rank_device_type() != "GPU")
+            return false;
+        try {
+            const auto caps = core.get_property(rank_device(0), ov::device::capabilities);
+            return std::find(caps.begin(), caps.end(), "HW_MATMUL") != caps.end();
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    ov::Core core;
+};
+
+TEST_P(TPHybridCacheTest, ReportsBothGroupsMatchingSingleDevice) {
+    const auto cfg = hybrid_config();
+    auto model = make_qwen35_hybrid_block(cfg);
+    auto reference = compile_reference(model);
+    auto parallel = compile_parallel(model);
+
+    ASSERT_TRUE(ov::util::contains(parallel.get_property(ov::supported_properties), ov::plugin_managed_cache.name()));
+
+    const auto expected_groups = device_cache_groups(reference);
+    auto cache = cache_of(parallel);
+    const auto actual_groups = cache.get_groups();
+    ASSERT_EQ(expected_groups.size(), 2u);
+    ASSERT_EQ(actual_groups.size(), 2u);
+
+    const auto [exp_kv, exp_la] = find_hybrid_groups(expected_groups);
+    const auto [act_kv, act_la] = find_hybrid_groups(actual_groups);
+    ASSERT_LT(exp_kv, expected_groups.size());
+    ASSERT_LT(exp_la, expected_groups.size());
+    ASSERT_LT(act_kv, actual_groups.size());
+    ASSERT_LT(act_la, actual_groups.size());
+
+    auto check_group = [&](const ov::CacheGroupInfo& actual, const ov::CacheGroupInfo& expected, size_t group_idx) {
+        EXPECT_EQ(actual.kind, expected.kind);
+        EXPECT_EQ(actual.block_size, expected.block_size);
+        EXPECT_EQ(actual.block_size_in_bytes, expected.block_size_in_bytes);
+        ASSERT_EQ(actual.tensors.size(), expected.tensors.size());
+        for (size_t i = 0; i < expected.tensors.size(); ++i) {
+            SCOPED_TRACE(expected.tensors[i].name);
+            EXPECT_EQ(actual.tensors[i].name, expected.tensors[i].name);
+            EXPECT_EQ(actual.tensors[i].layer, expected.tensors[i].layer);
+            EXPECT_EQ(actual.tensors[i].element_type, expected.tensors[i].element_type);
+            EXPECT_EQ(actual.tensors[i].shape, expected.tensors[i].shape);
+        }
+        EXPECT_EQ(cache.get_num_allocated_blocks(group_idx), 0u);
+    };
+
+    check_group(actual_groups[act_kv], expected_groups[exp_kv], act_kv);
+    check_group(actual_groups[act_la], expected_groups[exp_la], act_la);
+    EXPECT_EQ(actual_groups[act_kv].tensors.size(), 2u);
+    EXPECT_EQ(actual_groups[act_la].tensors.size(), 6u);
+    EXPECT_EQ(actual_groups[act_la].block_size, 1u);
+}
+
+TEST_P(TPHybridCacheTest, AvailableMemoryTracksBothGroupsPerADR0003) {
+    const auto cfg = hybrid_config();
+    auto model = make_qwen35_hybrid_block(cfg);
+    auto parallel = compile_parallel(model);
+    auto request = parallel.create_infer_request();
+    auto cache = cache_of(parallel);
+
+    const auto groups = cache.get_groups();
+    const auto [kv_idx, la_idx] = find_hybrid_groups(groups);
+    ASSERT_LT(kv_idx, groups.size());
+    ASSERT_LT(la_idx, groups.size());
+
+    // ADR 0003: hybrid get_available_memory() is bounded by min_r(free_r) per rank, not cluster-multiplied.
+    size_t min_rank_total = std::numeric_limits<size_t>::max();
+    for (uint32_t r = 0; r < world_size(); ++r) {
+        const auto mem = core.get_property(rank_device(r), ov::mp::internal::device_memory.name())
+                             .as<ov::mp::internal::DeviceMemory>();
+        min_rank_total = std::min<size_t>(min_rank_total, mem.total);
+    }
+
+    const size_t before = cache.get_available_memory();
+    EXPECT_GT(before, 0u);
+    EXPECT_LE(before, min_rank_total);
+
+    constexpr size_t kv_blocks = 2048;
+    constexpr size_t la_blocks = 2048;
+    const size_t la_block_bytes = groups[la_idx].block_size_in_bytes;
+
+    cache.allocate(kv_idx, kv_blocks, false);
+    const size_t after_kv = cache.get_available_memory();
+    EXPECT_LT(after_kv, before);
+
+    cache.allocate(la_idx, la_blocks, false);
+    const size_t after_both = cache.get_available_memory();
+    EXPECT_LE(after_both + la_blocks * la_block_bytes, after_kv);
+
+    cache.deallocate(la_idx);
+    EXPECT_EQ(cache.get_available_memory(), after_kv);
+
+    cache.deallocate(kv_idx);
+    EXPECT_EQ(cache.get_available_memory(), before);
+}
+
+TEST_P(TPHybridCacheTest, IndependentGroupOperationsAndPortGuards) {
+    const auto cfg = hybrid_config();
+    auto model = make_qwen35_hybrid_block(cfg);
+    auto reference_model = compile_reference(model);
+    auto reference = reference_model.create_infer_request();
+    auto parallel_model = compile_parallel(model);
+    auto parallel = parallel_model.create_infer_request();
+    auto cache = cache_of(parallel_model);
+
+    const auto groups = cache.get_groups();
+    const auto [kv_idx, la_idx] = find_hybrid_groups(groups);
+    ASSERT_LT(kv_idx, groups.size());
+    ASSERT_LT(la_idx, groups.size());
+
+    // set_tensor / get_tensor rejected on EVERY cache port of BOTH groups.
+    for (const auto& group : groups) {
+        for (const auto& t : group.tensors) {
+            ov::Tensor host(t.element_type, t.shape.get_min_shape());
+            EXPECT_THROW(parallel.set_tensor(t.name, host), ov::Exception) << t.name;
+            EXPECT_THROW(parallel.get_tensor(t.name), ov::Exception) << t.name;
+        }
+    }
+
+    constexpr int32_t prefill_tokens = 20;
+    const size_t kv_block_size = groups[kv_idx].block_size;
+    const size_t needed_kv_blocks = (static_cast<size_t>(prefill_tokens) + kv_block_size) / kv_block_size;
+    const auto kv_src_blocks = block_range(0, needed_kv_blocks);
+    const auto kv_dst_blocks = block_range(needed_kv_blocks, needed_kv_blocks);
+
+    // infer() must throw when 0/2 or 1/2 groups are allocated.
+    EXPECT_THROW(run_hybrid_step(parallel, cfg, 0, prefill_tokens, kv_src_blocks, 0, 11), ov::Exception);
+
+    cache.allocate(kv_idx, 2 * needed_kv_blocks, true);
+    EXPECT_EQ(cache.get_num_allocated_blocks(kv_idx), 2 * needed_kv_blocks);
+    EXPECT_EQ(cache.get_num_allocated_blocks(la_idx), 0u);
+    EXPECT_THROW(run_hybrid_step(parallel, cfg, 0, prefill_tokens, kv_src_blocks, 0, 11), ov::Exception);
+
+    cache.deallocate(kv_idx);
+    cache.allocate(la_idx, 3, true);
+    EXPECT_EQ(cache.get_num_allocated_blocks(kv_idx), 0u);
+    EXPECT_EQ(cache.get_num_allocated_blocks(la_idx), 3u);
+    EXPECT_THROW(run_hybrid_step(parallel, cfg, 0, prefill_tokens, kv_src_blocks, 0, 11), ov::Exception);
+
+    // Allocate KV group independently and verify independent reallocate does not alter LA count.
+    cache.allocate(kv_idx, 2 * needed_kv_blocks, true);
+    cache.reallocate(kv_idx, 2 * needed_kv_blocks + 2, true);
+    EXPECT_EQ(cache.get_num_allocated_blocks(kv_idx), 2 * needed_kv_blocks + 2);
+    EXPECT_EQ(cache.get_num_allocated_blocks(la_idx), 3u);
+
+    auto ref_cache = allocate_reference_hybrid_cache(reference_model, reference, needed_kv_blocks, 2);
+
+    // Prefill both reference and MP into KV blocks [0..needed_kv_blocks) and LA block 0.
+    const auto ref_prefill = run_hybrid_step(reference, cfg, 0, prefill_tokens, kv_src_blocks, 0, 11);
+    const auto mp_prefill = run_hybrid_step(parallel, cfg, 0, prefill_tokens, kv_src_blocks, 0, 11);
+    ov::test::utils::compare(ref_prefill, mp_prefill, 1e-1, 5e-2);
+
+    // Copy both KV and LA blocks into disjoint destination slots and decode from copied slots.
+    std::map<size_t, std::list<size_t>> kv_copies;
+    for (size_t i = 0; i < needed_kv_blocks; ++i)
+        kv_copies[i] = {needed_kv_blocks + i};
+    cache.copy_blocks(kv_idx, kv_copies);
+    cache.copy_blocks(la_idx, {{0, {1}}});
+
+    const auto ref_decode = run_hybrid_step(reference, cfg, prefill_tokens, 1, kv_src_blocks, 0, 12);
+    const auto mp_decode_copied = run_hybrid_step(parallel, cfg, prefill_tokens, 1, kv_dst_blocks, 1, 12);
+    ov::test::utils::compare(ref_decode, mp_decode_copied, 1e-1, 5e-2);
+
+    // Zero copied blocks on both groups: decode over zeroed slots must match decode over never-written zero slot 2.
+    const auto mp_decode_fresh_zeros = run_hybrid_step(parallel, cfg, prefill_tokens, 1,
+                                                       block_range(2 * needed_kv_blocks, needed_kv_blocks), 2, 12);
+    EXPECT_GT(max_abs_diff(mp_decode_copied, mp_decode_fresh_zeros), 1e-3f);
+
+    cache.zero_blocks(kv_idx, {kv_dst_blocks.begin(), kv_dst_blocks.end()});
+    cache.zero_blocks(la_idx, {1});
+    const auto mp_decode_after_zero = run_hybrid_step(parallel, cfg, prefill_tokens, 1, kv_dst_blocks, 1, 12);
+    EXPECT_EQ(max_abs_diff(mp_decode_fresh_zeros, mp_decode_after_zero), 0.0f);
+
+    // Out-of-bounds group/block operations throw cleanly.
+    EXPECT_THROW(cache.allocate(groups.size(), 1, false), ov::Exception);
+    EXPECT_THROW(cache.copy_blocks(la_idx, {{3, {0}}}), ov::Exception);
+    EXPECT_THROW(cache.zero_blocks(la_idx, {3}), ov::Exception);
+
+    // Deallocate both groups -> infer() refused again.
+    cache.deallocate(kv_idx);
+    cache.deallocate(la_idx);
+    EXPECT_EQ(cache.get_num_allocated_blocks(kv_idx), 0u);
+    EXPECT_EQ(cache.get_num_allocated_blocks(la_idx), 0u);
+    EXPECT_THROW(run_hybrid_step(parallel, cfg, 0, prefill_tokens, kv_src_blocks, 0, 11), ov::Exception);
+}
+
+TEST_P(TPHybridCacheTest, MatchesSingleDeviceAcrossPrefillAndMultiStepDecode) {
+    const auto cfg = hybrid_config();
+    auto model = make_qwen35_hybrid_block(cfg);
+    auto reference_model = compile_reference(model);
+    auto reference = reference_model.create_infer_request();
+    auto parallel_model = compile_parallel(model);
+    auto parallel = parallel_model.create_infer_request();
+
+    if (device_supports_systolic_moe()) {
+        auto runtime = parallel_model.get_runtime_model();
+        ASSERT_NE(runtime, nullptr);
+        size_t fused_moe_count = 0;
+        size_t fused_moe_with_shared_count = 0;
+        for (const auto& op : runtime->get_ops()) {
+            const auto& rt = op->get_rt_info();
+            const auto it = rt.find("layerType");
+            if (it != rt.end() && it->second.as<std::string>() == "moe_3gemm_fused_compressed") {
+                ++fused_moe_count;
+                const auto orig_it = rt.find("originalLayersNames");
+                if (orig_it != rt.end() &&
+                    orig_it->second.as<std::string>().find("moe_combine_add") != std::string::npos) {
+                    ++fused_moe_with_shared_count;
+                }
+            }
+        }
+        EXPECT_EQ(fused_moe_count, 4u);
+        EXPECT_EQ(fused_moe_with_shared_count, 4u);
+    }
+
+    auto cache = cache_of(parallel_model);
+    const auto groups = cache.get_groups();
+    const auto [kv_idx, la_idx] = find_hybrid_groups(groups);
+    ASSERT_LT(kv_idx, groups.size());
+    ASSERT_LT(la_idx, groups.size());
+
+    constexpr int32_t prefill_tokens = 20;
+    const size_t kv_block_size = groups[kv_idx].block_size;
+    const size_t kv_blocks = (static_cast<size_t>(prefill_tokens) + 2 + kv_block_size - 1) / kv_block_size;
+    const auto kv_ids = block_range(0, kv_blocks);
+
+    auto ref_cache = allocate_reference_hybrid_cache(reference_model, reference, kv_blocks, 2);
+    cache.allocate(kv_idx, kv_blocks, true);
+    cache.allocate(la_idx, 2, true);
+
+    // Step 0: Prefill
+    {
+        SCOPED_TRACE("prefill");
+        const auto ref_out = run_hybrid_step(reference, cfg, 0, prefill_tokens, kv_ids, 0, 21);
+        const auto mp_out = run_hybrid_step(parallel, cfg, 0, prefill_tokens, kv_ids, 0, 21);
+        ov::test::utils::compare(ref_out, mp_out, 1e-1, 5e-2);
+    }
+
+    // Grow both cache groups with copy_existing=true between prefill and decode.
+    cache.reallocate(kv_idx, kv_blocks + 2, true);
+    cache.reallocate(la_idx, 4, true);
+
+    // Steps 1 & 2: Multi-step autoregressive decode.
+    // 4 stacked u4-compressed SwiGLU MoE layers in f16 (1024-dim split across up to 4 ranks)
+    // accumulate ~0.22 max logit rounding on 1-token GEMV decode (consistent with 0.25 abs_tol in accuracy_test.cpp).
+    for (int32_t step = 0; step < 2; ++step) {
+        SCOPED_TRACE("decode_step_" + std::to_string(step));
+        const auto ref_out = run_hybrid_step(reference, cfg, prefill_tokens + step, 1, kv_ids, 0, 22 + step);
+        const auto mp_out = run_hybrid_step(parallel, cfg, prefill_tokens + step, 1, kv_ids, 0, 22 + step);
+        ov::test::utils::compare(ref_out, mp_out, 2.5e-1, 5e-2);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(TP,
+                         TPHybridCacheTest,
+                         ::testing::Values(uint32_t{2}, uint32_t{4}),
+                         [](const ::testing::TestParamInfo<uint32_t>& info) {
+                             return "world" + std::to_string(info.param);
+                         });
 
 #ifdef ENABLE_MP_DEBUG_CAPS
 
