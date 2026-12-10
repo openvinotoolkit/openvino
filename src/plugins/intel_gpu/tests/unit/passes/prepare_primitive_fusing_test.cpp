@@ -990,20 +990,20 @@ TEST(prepare_primitive_fusing, fuse_constant_transposes_thin_matmul_non_transpos
     test_thin_matmul_non_transposed_weights_accuracy(3, false);
 }
 
-// N1 regression: a thin f16 MatMul on the non-transposed (KN) FC path followed by a u8-output quantize.
-// oneDNN FC executes KN but cannot produce u8 output for uncompressed f16 weights; the OCL FCs can
+// Regression: a thin f16/bf16 MatMul on the non-transposed (KN) FC path followed by a u8-output quantize.
+// oneDNN FC executes KN but cannot produce u8 output for uncompressed f16/bf16 weights; the OCL FCs can
 // produce u8 output but reject KN. So if prepare_primitive_fusing() fused Convert(FakeQuantize(mm)) into
 // the FC, the resulting u8-output FC would have no implementation and program build would fail
 // ("No layout format available for fullyconnected ... data_type: u8"). The fusion must be declined,
 // keeping a float FC + a separate u8 quantize primitive. Values are chosen so the u8 result is exact and
-// device-independent: K=64 taps of 0.25*0.25 => 4.0, then FQ [-8,8]->[0,255] => round(191.25) = 191.
-TEST(prepare_primitive_fusing, thin_matmul_kn_fc_with_u8_output_quantize_is_executable) {
+// device-independent: the dot product is `expected_sum`, FQ [-r,r]->[0,255] gives round(191.25) = 191.
+static void test_kn_fc_with_u8_output_quantize(size_t K, float x_val, float fq_range, ov::element::Type infer_prec) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "Non-transposed FC weight path requires XMX (supports_immad)";
     }
 
-    constexpr size_t M = 4, K = 64, N = 16;
+    constexpr size_t M = 4, N = 16;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{M, K});
     std::vector<ov::float16> w_data(N * K, ov::float16(0.25f));
     // [N, K] weights + transpose_b=true => MatMul takes the [K, N] non-transposed path after conversion.
@@ -1012,7 +1012,7 @@ TEST(prepare_primitive_fusing, thin_matmul_kn_fc_with_u8_output_quantize_is_exec
     auto scalar = [](float v) {
         return ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{v});
     };
-    auto fq = std::make_shared<ov::op::v0::FakeQuantize>(mm, scalar(-8.f), scalar(8.f), scalar(0.f), scalar(255.f), 256);
+    auto fq = std::make_shared<ov::op::v0::FakeQuantize>(mm, scalar(-fq_range), scalar(fq_range), scalar(0.f), scalar(255.f), 256);
     auto convert = std::make_shared<ov::op::v0::Convert>(fq, ov::element::u8);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{convert}, ov::ParameterVector{x});
 
@@ -1020,13 +1020,12 @@ TEST(prepare_primitive_fusing, thin_matmul_kn_fc_with_u8_output_quantize_is_exec
     const auto device_name = get_engine_gpu_device_name();
     std::shared_ptr<ov::CompiledModel> compiled;
     ASSERT_NO_THROW(compiled = std::make_shared<ov::CompiledModel>(
-        core.compile_model(model, device_name, ov::hint::inference_precision(ov::element::f16))))
+        core.compile_model(model, device_name, ov::hint::inference_precision(infer_prec))))
         << "u8-output FC must not be left without an implementation";
 
     // Structural pin: the u8 quantize must remain a separate primitive on the FC output (the FC itself
-    // must not carry the u8 output type), otherwise the graph above is the one that fails to build.
-    // Also require that the FC was actually present and executed on the non-transposed (KN) path
-    // (oneDNN jit gemm), so the assertion above cannot pass vacuously on a model without an FC.
+    // must not carry the u8 output type). Also require that the FC was actually present and executed on the
+    // non-transposed (KN) path (oneDNN jit gemm), so the assertions cannot pass vacuously.
     bool fc_seen = false;
     bool fc_outputs_u8 = false;
     bool fc_is_kn_onednn = false;
@@ -1037,24 +1036,35 @@ TEST(prepare_primitive_fusing, thin_matmul_kn_fc_with_u8_output_quantize_is_exec
             fc_seen = true;
             fc_outputs_u8 = node->get_output_element_type(0) == ov::element::u8;
             auto pt = rt.find("primitiveType");
-            fc_is_kn_onednn = pt != rt.end() &&
-                              pt->second.as<std::string>().find("gemm") != std::string::npos;
+            fc_is_kn_onednn = pt != rt.end() && pt->second.as<std::string>().find("gemm") != std::string::npos;
         }
     }
     ASSERT_TRUE(fc_seen) << "Expected a FullyConnected in the compiled graph";
     ASSERT_FALSE(fc_outputs_u8) << "Fused u8 quantize must not be absorbed into the FullyConnected";
-    // The thin f16 MatMul with [N,K] weights and transpose_b must select the oneDNN non-transposed (KN)
-    // form, which is exactly the configuration that cannot emit u8 directly.
     ASSERT_TRUE(fc_is_kn_onednn) << "Expected the KN (oneDNN gemm) FullyConnected path";
 
     auto req = compiled->create_infer_request();
-    std::vector<ov::float16> x_data(M * K, ov::float16(0.25f));
+    std::vector<ov::float16> x_data(M * K, ov::float16(x_val));
     req.set_input_tensor(ov::Tensor(ov::element::f16, ov::Shape{M, K}, x_data.data()));
     req.infer();
     const auto* actual = req.get_output_tensor().data<const uint8_t>();
     for (size_t i = 0; i < M * N; ++i) {
-        ASSERT_EQ(actual[i], 191) << "u8 quantized output mismatch at index " << i;
+        ASSERT_EQ(static_cast<int>(actual[i]), 191) << "u8 quantized output mismatch at index " << i;
     }
+}
+
+// K=64: 64 taps of 0.25*0.25 => 4.0, FQ [-8,8].
+TEST(prepare_primitive_fusing, thin_matmul_kn_fc_with_u8_output_quantize_is_executable) {
+    test_kn_fc_with_u8_output_quantize(64, 0.25f, 8.f, ov::element::f16);
+}
+
+// K=8192 takes the large-K KN rule that predates the thin-M region: 8192 taps of 0.25/64 => 32.0, FQ [-64,64].
+TEST(prepare_primitive_fusing, large_k_matmul_kn_fc_with_u8_output_quantize_is_executable) {
+    test_kn_fc_with_u8_output_quantize(8192, 1.f / 64.f, 64.f, ov::element::f16);
+}
+
+TEST(prepare_primitive_fusing, thin_matmul_kn_fc_bf16_with_u8_output_quantize_is_executable) {
+    test_kn_fc_with_u8_output_quantize(64, 0.25f, 8.f, ov::element::bf16);
 }
 
 TEST(prepare_primitive_fusing, can_profiling_data_when_fuse_illegal) {
