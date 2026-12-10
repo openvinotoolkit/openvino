@@ -18,8 +18,7 @@ struct program_node;
 namespace ov::intel_gpu::ocl {
 
 // Check for ImplementationManager::validate_impl() of implementations whose kernels use sub-group built-ins: the device
-// can run sub-group built-ins at all (cldnn::device_info::supports_sub_groups()). Every such implementation checks it, so
-// that devices without sub-groups (NVIDIA) never select one.
+// can run sub-group built-ins at all (cldnn::device_info::supports_sub_groups()).
 bool supports_sub_groups(const cldnn::program_node& node);
 
 class KernelGenerator : public KernelGeneratorBase {
