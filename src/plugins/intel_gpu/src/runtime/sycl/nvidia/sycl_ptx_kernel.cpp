@@ -625,7 +625,17 @@ cuda_dispatch choose_cuda_dispatch(const std::vector<size_t>& gws,
     size_t grid_extent[3];
     for (size_t d = 0; d < 3; ++d) {
         global_extent[d] = d < gws.size() ? gws[d] : 1;
-        block_extent[d] = (d < lws.size() && lws[d] > 0) ? lws[d] : 1;
+        block_extent[d] = d < lws.size() ? lws[d] : 1;
+        // A local size of 0 is invalid on every backend, and kernel_selector's CheckDispatchData() refuses it, so it is
+        // refused here too rather than run as one work-item per block. Only an empty dimension may carry it: the launch
+        // then has no work-items and runs nothing (see launch()), whatever its local size.
+        if (block_extent[d] == 0) {
+            if (global_extent[d] != 0) {
+                OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched: its local size is 0 in dimension ",
+                               d, ", whose global size is ", global_extent[d]);
+            }
+            block_extent[d] = 1;
+        }
         // NVVM forms get_global_size() and get_global_linear_id() in 32 bits (see nvidia/compat_common.cl), so a kernel
         // using them would see a wrapped value for a dimension of 2^31 work-items or more. Which kernels use them cannot
         // be told from the patched PTX, so every such launch is refused rather than left to compute wrong results.
