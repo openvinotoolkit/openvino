@@ -483,6 +483,39 @@ def test_module_extension_multiple_outputs():
         np.testing.assert_array_equal(result[index], reference.numpy())
 
 
+@pytest.mark.parametrize("rank", [1, 2])
+def test_module_extension_existing_sequence(rank):
+    import openvino as ov
+    from openvino.frontend.pytorch import ModuleExtension
+
+    class WhereModule(torch.nn.Module):
+        def forward(self, x):
+            return torch.where(x)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.where_module = WhereModule()
+
+        def forward(self, x):
+            return tuple(indices + 1 for indices in self.where_module(x))
+
+    model = Model().eval()
+    example = torch.tensor([0.0, 1.0, 0.0, 2.0, 3.0, 0.0])
+    if rank == 2:
+        example = example.reshape(2, 3)
+    expected = model(example)
+    converted = ov.convert_model(
+        model, example_input=(example,), dynamo=False,
+        extension=[ModuleExtension(WhereModule, "aten::where")])
+
+    assert len(converted.outputs) == rank
+    compiled = ov.compile_model(converted, "CPU", default_cfg)
+    result = compiled((example.numpy(),))
+    for index, reference in enumerate(expected):
+        np.testing.assert_array_equal(result[index], reference.numpy())
+
+
 def test_module_extension_singleton_tuple():
     import openvino as ov
     from openvino.frontend.pytorch import ModuleExtension, ConversionExtension

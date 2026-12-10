@@ -567,6 +567,11 @@ OutputVector TranslateSession::convert_node(const NodeContext& context) {
             } else {
                 const auto tuple_size = context.get_decoder()->output_list_size();
                 if (tuple_size > 0) {
+                    if (outputs.size() == 1) {
+                        if (const auto sequence = ov::as_type_ptr<SequenceMark>(outputs[0].get_node_shared_ptr())) {
+                            outputs = sequence->get_sequence();
+                        }
+                    }
                     FRONT_END_OP_CONVERSION_CHECK(context.get_output_size() == 1 && outputs.size() == tuple_size,
                                                   "ModuleExtension tuple result expects ",
                                                   tuple_size,
