@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <climits>
 #include <intel_npu/config/config.hpp>
 #include <iomanip>
 #include <openvino/core/parallel.hpp>
@@ -21,6 +22,7 @@
 
 #include "llm_lora_states.hpp"
 #include "logging.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -62,7 +64,7 @@ bool ov::npuw::util::is_set(const std::size_t sub_idx,
     }
 
     std::vector<std::size_t> sub_inds{};
-    sub_inds = ::intel_npu ::OptionParser<std::vector<std::size_t>>::parse(str);
+    sub_inds = ::intel_npu::OptionParser<std::vector<std::size_t>>::parse(str);
     if (std::find(sub_inds.begin(), sub_inds.end(), sub_idx) != sub_inds.end()) {
         return true;
     }
@@ -454,6 +456,40 @@ void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
     }
 }
 
+namespace {
+
+// Weights [rows, groups, group_size] (u2), zero points and scales [rows, groups, 1] (u2, f16), LSB-first packing
+void unpack_u2f16_group_zp(const ov::SoPtr<ov::ITensor>& from,
+                           const ov::SoPtr<ov::ITensor>& zerop,
+                           const ov::SoPtr<ov::ITensor>& scale,
+                           const ov::SoPtr<ov::ITensor>& to) {
+    NPUW_ASSERT(from->is_continuous() && zerop->is_continuous() && scale->is_continuous() && to->is_continuous());
+    NPUW_ASSERT(to->get_size() == from->get_size());
+
+    const auto& shape = from->get_shape();
+    const std::size_t groups = shape[1];
+    const std::size_t group_size = shape[2];
+
+    const auto* weights = static_cast<const uint8_t*>(from->data());
+    const auto* zero_points = static_cast<const uint8_t*>(zerop->data());
+    const auto* scales = static_cast<const ov::float16*>(scale->data());
+    auto* result = static_cast<ov::float16*>(to->data());
+
+    const auto get_u2 = [](const uint8_t* packed, const std::size_t idx) {
+        return static_cast<float>((packed[idx / 4] >> (2 * (idx % 4))) & 0x3);
+    };
+    ov::parallel_for(shape[0] * groups, [&](const std::size_t group_idx) {
+        const float zero_point = get_u2(zero_points, group_idx);
+        const float group_scale = static_cast<float>(scales[group_idx]);
+        for (std::size_t k = 0; k < group_size; ++k) {
+            const std::size_t idx = group_idx * group_size + k;
+            result[idx] = ov::float16((get_u2(weights, idx) - zero_point) * group_scale);
+        }
+    });
+}
+
+}  // namespace
+
 void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
                             const ov::SoPtr<ov::ITensor>& zerop,
                             const ov::SoPtr<ov::ITensor>& scale,
@@ -467,6 +503,10 @@ void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
     if (type_from == ov::element::u4) {
         NPUW_ASSERT(type_zerop == ov::element::u4 || type_zerop == ov::element::f16 || type_zerop == ov::element::f32);
         NPUW_ASSERT(type_scale == ov::element::f16 || type_scale == ov::element::f32);
+        NPUW_ASSERT(type_to == ov::element::f16);
+    } else if (type_from == ov::element::u2) {
+        NPUW_ASSERT(type_zerop == type_from);
+        NPUW_ASSERT(type_scale == ov::element::f16);
         NPUW_ASSERT(type_to == ov::element::f16);
     } else if (type_from == ov::element::u8) {
         NPUW_ASSERT(type_zerop == type_from);
@@ -519,6 +559,10 @@ void ov::npuw::util::unpack(const ov::SoPtr<ov::ITensor>& from,
         } else {
             NPUW_ASSERT(false);
         }
+    } else if (type_from == ov::element::u2) {
+        NPUW_ASSERT(from_shape.size() == 3 && scale_shape.size() == 3 && scale_shape == zerop_shape &&
+                    scale_shape[0] == from_shape[0] && scale_shape[1] == from_shape[1] && scale_shape[2] == 1);
+        unpack_u2f16_group_zp(from, zerop, scale, to);
     } else if (type_from == ov::element::u8 || type_from == ov::element::i8) {
         if (scale_shape.size() == 3 && scale_shape[1] == 1 && scale_shape[2] == 1) {
             // Special case for broadcasting vocab by 2 dimensions
@@ -685,9 +729,6 @@ ov::SoPtr<ov::ITensor> ov::npuw::util::view(const ov::SoPtr<ov::ITensor>& src,
     const auto type = src->get_element_type();
     NPUW_ASSERT(from.size() == to.size());
 
-    // Sub-byte views are not supported here
-    NPUW_ASSERT(type != ov::element::u4 && type != ov::element::i4);
-
     // Bounds guard: from[d] <= to[d] <= shape[d] (prevents OOB views and unsigned wrap below).
     const auto& shape = src->get_shape();
     NPUW_ASSERT(from.size() == shape.size());
@@ -704,9 +745,22 @@ ov::SoPtr<ov::ITensor> ov::npuw::util::view(const ov::SoPtr<ov::ITensor>& src,
     const auto& strides = src->get_strides();
     uint8_t* ptr = static_cast<uint8_t*>(src->data());
 
+    // Sub-byte innermost dim is packed: its offset/extent must be byte aligned and its stride is not a byte step.
+    const bool is_sub_byte = type.bitwidth() < CHAR_BIT;
+    if (is_sub_byte && num_dims > 0) {
+        NPUW_ASSERT(ov::util::can_compute_byte_strides(type, view_shape) &&
+                    "Sub-byte view must span whole bytes in the innermost dimension");
+        NPUW_ASSERT(ov::util::can_compute_byte_strides(type, ov::Shape{from.back()}) &&
+                    "Sub-byte view must start at a byte boundary in the innermost dimension");
+    }
+
     // Shift PTR according to the strides
     for (auto d = 0u; d < num_dims; d++) {
-        ptr += strides[d] * from[d];
+        if (is_sub_byte && d + 1 == num_dims) {
+            ptr += ov::util::get_memory_size(type, from[d]);
+        } else {
+            ptr += strides[d] * from[d];
+        }
     }
 
     ov::Tensor viewt(type, view_shape, ptr, strides);
@@ -1070,9 +1124,11 @@ void ov::npuw::util::permute_i4d(const ov::SoPtr<ov::ITensor>& src,
     NPUW_ASSERT(src_shape.size() == 4);
     NPUW_ASSERT(dst_shape.size() == 4);
 
+    NPUW_ASSERT(src->get_element_type().bitwidth() >= CHAR_BIT && "Sub-byte permute is not supported");
+
     const auto& src_s = src->get_strides();
     const auto& dst_s = dst->get_strides();
-    const auto elem_size = src->get_byte_size() / src->get_size();
+    const auto elem_size = src->get_element_type().size();
 
     const auto* src_p = static_cast<uint8_t*>(src->data());
     auto* dst_p = static_cast<uint8_t*>(dst->data());
@@ -1187,17 +1243,56 @@ bool ov::npuw::util::matchLoRAMatMulAlphaString(const std::string& input) {
 }
 
 bool ov::npuw::util::matchLinCacheString(const std::string& input, const std::string& past_or_present) {
+    // conv/ssm: the linear-attention states of hybrid models
     static const std::regex past_regex_pattern("^cache_params\\.past\\.(conv|ssm)\\.(\\d+)$");
     static const std::regex present_regex_pattern("^cache_params\\.present\\.(conv|ssm)\\.(\\d+)$");
     const std::regex& regex_pattern = (past_or_present == "past") ? past_regex_pattern : present_regex_pattern;
     return std::regex_match(input, regex_pattern);
 }
 
+const std::vector<std::string>& ov::npuw::util::get_qsa_state_kinds() {
+    static const std::vector<std::string> kinds = {"block_index_key", "incomplete_index_key", "incomplete_index_rope"};
+    return kinds;
+}
+
+const std::string& ov::npuw::util::qsa_state_kinds_alternation() {
+    static const std::string alternation = [] {
+        std::string result;
+        for (const auto& kind : get_qsa_state_kinds()) {
+            result += (result.empty() ? "" : "|") + kind;
+        }
+        return result;
+    }();
+    return alternation;
+}
+
+bool ov::npuw::util::matchQSAStateString(const std::string& input, const std::string& past_or_present) {
+    // the QSA states renamed by ConvertSparseAttentionToDense (see get_qsa_state_kinds)
+    static const std::regex past_regex_pattern("^cache_params\\.past\\.(" + qsa_state_kinds_alternation() +
+                                               ")\\.(\\d+)$");
+    static const std::regex present_regex_pattern("^cache_params\\.present\\.(" + qsa_state_kinds_alternation() +
+                                                  ")\\.(\\d+)$");
+    const std::regex& regex_pattern = (past_or_present == "past") ? past_regex_pattern : present_regex_pattern;
+    return std::regex_match(input, regex_pattern);
+}
+
 bool ov::npuw::util::starts_with_past_lincache(const std::string& input_name) {
-    static constexpr const char* past_lin_conv_cache = "cache_params.past.conv";
-    static constexpr const char* past_lin_ssm_cache = "cache_params.past.ssm";
-    return ov::npuw::util::starts_with(input_name, past_lin_conv_cache) ||
-           ov::npuw::util::starts_with(input_name, past_lin_ssm_cache);
+    static constexpr const char* past_lin_caches[] = {"cache_params.past.conv", "cache_params.past.ssm"};
+    for (const auto* prefix : past_lin_caches) {
+        if (ov::npuw::util::starts_with(input_name, prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ov::npuw::util::starts_with_past_qsa_state(const std::string& input_name) {
+    for (const auto& kind : get_qsa_state_kinds()) {
+        if (ov::npuw::util::starts_with(input_name, "cache_params.past." + kind)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ov::npuw::util::is_swa_kv_cache_name(const std::string& input_name) {
