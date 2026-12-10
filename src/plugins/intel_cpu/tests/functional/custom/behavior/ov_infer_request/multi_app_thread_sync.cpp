@@ -19,6 +19,14 @@
 #    include <sched.h>
 #endif
 
+// Same guard as the plugin's caller-thread MXCSR handling (async_infer_request.cpp).
+#if defined(OPENVINO_ARCH_X86_64) || defined(__SSE__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 1)
+#    define TEST_HAS_MXCSR_INTRINSICS 1
+#    include <immintrin.h>
+#else
+#    define TEST_HAS_MXCSR_INTRINSICS 0
+#endif
+
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/parallel.hpp"
@@ -53,6 +61,8 @@ struct ControllableOpState {
     std::atomic<int> max_threads_during_evaluate{-1};
     // Number of CPUs in the executing thread's affinity mask inside evaluate() (Linux only, -1 elsewhere).
     std::atomic<int> affinity_cpus_during_evaluate{-1};
+    // MXCSR (FTZ/DAZ) of the executing thread inside evaluate() (x86 only).
+    std::atomic<unsigned int> mxcsr_during_evaluate{0};
 
     // Blocks the calling (test) thread until some evaluate() call has started.
     void wait_until_entered() {
@@ -124,6 +134,9 @@ public:
         m_state->executing_thread_id = std::this_thread::get_id();
         m_state->max_threads_during_evaluate = parallel_get_max_threads();
         m_state->affinity_cpus_during_evaluate = CurrentThreadAffinityCpuCount();
+#if TEST_HAS_MXCSR_INTRINSICS
+        m_state->mxcsr_during_evaluate = _mm_getcsr();
+#endif
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
             m_state->entered = true;
@@ -386,6 +399,84 @@ TEST(AsyncInferRequestOpenMPStateTest, smoke_RestoresCallerOmpThreadsAfterCaller
     EXPECT_EQ(omp_after_first, kAppThreadOmpThreads);
     EXPECT_EQ(omp_after_second, kAppThreadOmpThreads);
 }
+#endif
+
+#if TEST_HAS_MXCSR_INTRINSICS
+namespace {
+
+constexpr unsigned int kFtzBit = 0x8000;
+constexpr unsigned int kDazBit = 0x0040;
+constexpr unsigned int kDenormalBits = kFtzBit | kDazBit;
+
+struct MxcsrTestCase {
+    std::string name;
+    ov::AnyMap denormals_property;           // empty: property not set (keep the thread's own bits)
+    unsigned int caller_bits;                // FTZ/DAZ set on the application thread before infer()
+    unsigned int expected_bits_in_evaluate;  // FTZ/DAZ observed inside node execution
+};
+
+class AsyncInferRequestMxcsrTest : public testing::TestWithParam<MxcsrTestCase> {};
+
+}  // namespace
+
+// Caller-thread mode applies denormals_optimization to the application thread only for the duration of infer() and
+// restores the thread's own MXCSR afterwards, after successful and throwing calls alike.
+TEST_P(AsyncInferRequestMxcsrTest, smoke_AppliesAndRestoresCallerThreadMxcsr) {
+    const auto& param = GetParam();
+    auto properties = ExplicitMultiAppThreadSyncProperties();
+    properties.insert(param.denormals_property.begin(), param.denormals_property.end());
+    auto ctx = CreateTestInferRequest(properties);
+    ASSERT_TRUE(ctx.compiled_model.get_property(ov::intel_cpu::multi_app_thread_sync_execution));
+
+    std::string failure;
+    std::vector<unsigned int> in_evaluate;
+    std::vector<unsigned int> after_infer;
+    unsigned int caller_mxcsr = 0;
+    std::thread fresh_thread([&] {
+        try {
+            caller_mxcsr = (_mm_getcsr() & ~kDenormalBits) | param.caller_bits;
+            _mm_setcsr(caller_mxcsr);
+            auto run = [&](const bool should_throw) {
+                ctx.state->should_throw = should_throw;
+                ctx.state->mxcsr_during_evaluate = 0;
+                SetInput(ctx.infer_request, ctx.compiled_model.input(), 5.0F);
+                if (should_throw) {
+                    EXPECT_THROW(ctx.infer_request.infer(), ov::Exception);
+                } else {
+                    ctx.infer_request.infer();
+                    EXPECT_FLOAT_EQ(GetOutput(ctx.infer_request, ctx.compiled_model.output()), 5.0F);
+                }
+                in_evaluate.push_back(ctx.state->mxcsr_during_evaluate.load() & kDenormalBits);
+                after_infer.push_back(_mm_getcsr());
+            };
+            run(false);
+            run(true);
+            run(false);
+        } catch (const std::exception& ex) {
+            failure = ex.what();
+        }
+        ctx.state->should_throw = false;
+    });
+    fresh_thread.join();
+
+    ASSERT_TRUE(failure.empty()) << failure;
+    ASSERT_EQ(in_evaluate.size(), 3U);
+    for (size_t i = 0; i < in_evaluate.size(); ++i) {
+        EXPECT_EQ(in_evaluate[i], param.expected_bits_in_evaluate) << "call " << i;
+        EXPECT_EQ(after_infer[i], caller_mxcsr) << "call " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_MultiAppThreadSync,
+    AsyncInferRequestMxcsrTest,
+    ::testing::Values(
+        MxcsrTestCase{"DenormalsOptimizationOn", {ov::intel_cpu::denormals_optimization(true)}, 0U, kDenormalBits},
+        MxcsrTestCase{"DenormalsOptimizationOff", {ov::intel_cpu::denormals_optimization(false)}, kDenormalBits, 0U},
+        MxcsrTestCase{"DenormalsOptimizationDefaultKeepsCallerBits", {}, kFtzBit, kFtzBit}),
+    [](const testing::TestParamInfo<MxcsrTestCase>& info) {
+        return info.param.name;
+    });
 #endif
 
 TEST(AsyncInferRequestTest, smoke_KeepsExecutorDispatchForSyncInferWhenCallerThreadModeIsDisabled) {
