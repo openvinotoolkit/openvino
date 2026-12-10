@@ -41,7 +41,7 @@ namespace intel_npu {
 void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
     auto setNpuDriver = [&](uint32_t drivers_count, std::vector<ze_driver_handle_t> all_drivers) {
         _driver_properties.stype = ZE_STRUCTURE_TYPE_DRIVER_PROPERTIES;
-        _log.debug("ZeroDriver::initNpuDriver - get NPU driver");
+        _log.debug("initNpuDriver - get NPU driver");
         for (uint32_t i = 0; i < drivers_count; ++i) {
             zeDriverGetProperties(all_drivers[i], &_driver_properties);
             if (memcmp(&_driver_properties.uuid, &uuid, sizeof(uuid)) == 0) {
@@ -57,11 +57,11 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
     bool get_loader_version = false;
 
     auto fallbackToZeDriverGet = [&]() {
-        _log.debug("ZeroDriver::initNpuDriver - zeInitDrivers not supported, fallback to zeDriverGet");
+        _log.debug("initNpuDriver - zeInitDrivers not supported, fallback to zeDriverGet");
 
         if (get_loader_version) {
             // With a newer Loader but an older Driver where zeInitDriver is not supported, we still need to call zeInit
-            _log.debug("ZeroDriver::initNpuDriver - performing zeInit on NPU only");
+            _log.debug("initNpuDriver - performing zeInit on NPU only");
             THROW_ON_FAIL_FOR_LEVELZERO("zeInit", zeInit(ZE_INIT_FLAG_VPU_ONLY));
         }
 
@@ -77,7 +77,7 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
 
     zel_version_t loader_version = {};
     try {
-        _log.debug("ZeroDriver::initNpuDriver - performing zelGetLoaderVersion");
+        _log.debug("initNpuDriver - performing zelGetLoaderVersion");
         zel_component_version_t version;
         auto result = zelGetLoaderVersion(&version);
         if (result == ZE_RESULT_SUCCESS) {
@@ -89,7 +89,7 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
     }
 
     if (!get_loader_version) {
-        _log.debug("ZeroDriver::initNpuDriver - performing zeInit on NPU only");
+        _log.debug("initNpuDriver - performing zeInit on NPU only");
         THROW_ON_FAIL_FOR_LEVELZERO("zeInit", zeInit(ZE_INIT_FLAG_VPU_ONLY));
         size_t num_components;
         auto result = zelLoaderGetVersions(&num_components, nullptr);
@@ -107,7 +107,7 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
         }
     }
 
-    _log.debug("ZeroDriver::initNpuDriver - ze_loader.dll version: %d.%d.%d",
+    _log.debug("initNpuDriver - ze_loader.dll version: %d.%d.%d",
                loader_version.major,
                loader_version.minor,
                loader_version.patch);
@@ -146,7 +146,7 @@ void ZeroDriver::initNpuDriver(const ze_api_version_t zeApiVersion) {
 ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
     : _zero_api(ZeroApi::get_instance()),
       _log("NPUZeroDriver", Logger::global().level()) {
-    _log.debug("ZeroDriver - initialize NPU Driver");
+    _log.debug("Initialize NPU Driver");
     initNpuDriver(targets.zeApiVersion);
 
     // Check L0 API version
@@ -408,6 +408,8 @@ ZeroDriver::ZeroDriver(const ZeroTargetVersions& targets)
     _log.debug("Command queue QoS extension version %d.%d",
                ZE_MAJOR_VERSION(command_queue_qos_ext_version),
                ZE_MINOR_VERSION(command_queue_qos_ext_version));
+
+    _log.debug("Initialize complete");
 }
 
 void ZeroDriver::getExtensionFunctionAddress(const std::string& name, const uint32_t version, void** function_address) {

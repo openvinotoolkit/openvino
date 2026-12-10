@@ -7,6 +7,7 @@ set(TARGET_NAME openvino_npu_zero_utils)
 set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_cmd_queue_pool.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_host_tensor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/zero_init.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_context.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_driver.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/zero_mem.cpp
