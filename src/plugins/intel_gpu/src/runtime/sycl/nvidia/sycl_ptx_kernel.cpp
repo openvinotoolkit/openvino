@@ -359,6 +359,28 @@ uint32_t local_param_alignment(const std::string& param) {
     return std::regex_search(param, m, local_align_re) ? static_cast<uint32_t>(std::stoul(m[1].str())) : 0U;
 }
 
+// Size in bytes of the parameter a declaration declares, which is what cuLaunchKernel copies for it, or 0 if the
+// declaration has a form this does not read. NVVM declares a scalar or a pointer with its type ('.param .u32 name',
+// '.param .u64 .ptr .global .align 4 name') and a by-value vector or struct as a byte array
+// ('.param .align 16 .b8 name[16]'). The comment patch_ptx_local leaves holds '.align N', so comments are dropped
+// first; the first type in what is left is the element type, and a trailing '[N]' makes it N elements.
+uint32_t param_size(const std::string& param) {
+    static const std::regex comment_re(R"(/\*[\s\S]*?\*/)");
+    static const std::regex type_re(R"(\.(?:b|u|s|f|bf)(8|16|32|64|128)(x2)?(?![\w$]))");
+    static const std::regex array_re(R"(\[\s*(\d{1,9})\s*\]\s*$)");
+    const std::string decl = std::regex_replace(param, comment_re, " ");
+    std::smatch type;
+    if (!std::regex_search(decl, type, type_re)) {
+        return 0;
+    }
+    uint64_t size = std::stoul(type[1].str()) / 8 * (type[2].matched ? 2 : 1);
+    std::smatch array;
+    if (std::regex_search(decl, array, array_re)) {
+        size *= std::stoull(array[1].str());
+    }
+    return size <= UINT32_MAX ? static_cast<uint32_t>(size) : 0U;
+}
+
 // Name of the dynamic shared memory that add_dynamic_shared_base declares, and of the registers that hold its address.
 constexpr char dynamic_shared_symbol[] = "ov_nv_dyn_smem";
 constexpr char dynamic_shared_reg64[] = "%ov_nv_dsm";
@@ -448,8 +470,10 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)),
     for (const auto& entry : parse_ptx_entries(_ptx)) {
         _entry_points.push_back(entry.name);
         auto& alignments = _local_alignments[entry.name];
+        auto& sizes = _param_sizes[entry.name];
         for (const auto& param : entry.params) {
             alignments.push_back(local_param_alignment(param));
+            sizes.push_back(param_size(param));
         }
     }
     _load_ptx = add_dynamic_shared_base(_ptx);
@@ -503,6 +527,12 @@ const std::vector<uint32_t>& ptx_program::local_param_alignments(const std::stri
     return it != _local_alignments.end() ? it->second : none;
 }
 
+const std::vector<uint32_t>& ptx_program::param_sizes(const std::string& kernel_name) const {
+    static const std::vector<uint32_t> none;
+    const auto it = _param_sizes.find(kernel_name);
+    return it != _param_sizes.end() ? it->second : none;
+}
+
 bool ptx_program::reads_work_dim(const std::string& kernel_name) const {
     return _work_dim_entry_points.count(kernel_name) != 0;
 }
@@ -534,6 +564,7 @@ ptx_kernel_state::ptx_kernel_state(std::shared_ptr<ptx_program> program, std::st
     : program(std::move(program))
     , kernel_name(std::move(kernel_name))
     , local_alignments(this->program->local_param_alignments(this->kernel_name))
+    , param_sizes(this->program->param_sizes(this->kernel_name))
     , param_count(local_alignments.size())
     , reads_work_dim(this->program->reads_work_dim(this->kernel_name)) {}
 
@@ -744,8 +775,9 @@ size_t scalar_size(scalar_desc::Types type) {
 }
 
 // The parameters of one cuLaunchKernel call: one pointer per kernel parameter, each to an 8-byte slot that holds its
-// value (every OpenCL kernel argument value fits in one). The pointers point into `values`, so the struct is moved
-// but never copied.
+// value. cuLaunchKernel copies as many bytes from a slot as the PTX declares the parameter to take, which launch()
+// checks is the argument's own size, at most 8. The pointers point into `values`, so the struct is moved but never
+// copied.
 struct kernel_params {
     std::vector<uint64_t> values;
     std::vector<void*> pointers;
@@ -812,6 +844,31 @@ void sycl_ptx_kernel::launch(::sycl::handler& cgh, const kernel_arguments_desc& 
     OPENVINO_ASSERT(args.size() == _state->param_count,
                     "[GPU] Kernel '", _state->kernel_name, "' has ", _state->param_count,
                     " parameters in its PTX, but ", args.size(), " arguments were set");
+    // cuLaunchKernel copies as many bytes for each argument as the PTX declares its parameter to take, from the 8-byte
+    // slot build_kernel_params() fills for it. A by-value vector or struct parameter would make it read past the slots,
+    // and a narrower parameter would take only part of an address or value. As clSetKernelArg does with
+    // CL_INVALID_ARG_SIZE, refuse an argument whose size is not that of its parameter.
+    for (size_t i = 0; i < args.size(); ++i) {
+        size_t arg_size = sizeof(CUdeviceptr);
+        const char* arg_kind = "buffer address";
+        if (args[i].kind == arg_t::kind_t::SCALAR) {
+            arg_size = scalar_size(args[i].scalar.t);
+            arg_kind = "scalar";
+        } else if (args[i].kind == arg_t::kind_t::LOCAL_MEM) {
+            arg_size = sizeof(uint64_t);
+            arg_kind = "__local buffer offset";
+        }
+        const uint32_t declared_size = _state->param_sizes[i];
+        if (declared_size == 0) {
+            OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: the size of its parameter ", i,
+                           " cannot be read from its PTX, so a ", arg_size, "-byte ", arg_kind,
+                           " argument cannot be checked against it");
+        }
+        if (declared_size != arg_size) {
+            OPENVINO_THROW("[GPU] Kernel '", _state->kernel_name, "' cannot be launched: its PTX declares parameter ", i,
+                           " as ", declared_size, " bytes, but its argument is a ", arg_size, "-byte ", arg_kind);
+        }
+    }
     const cuda_dispatch dispatch =
         choose_cuda_dispatch(args_desc.workGroups.global, args_desc.workGroups.local, _state->kernel_name);
 

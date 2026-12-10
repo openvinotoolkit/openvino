@@ -87,6 +87,11 @@ public:
     // add_dynamic_shared_base in sycl_ptx_kernel.cpp), so the offset only has to be a multiple of this alignment.
     const std::vector<uint32_t>& local_param_alignments(const std::string& kernel_name) const;
 
+    // Size in bytes, by parameter index, of each parameter entry point `kernel_name` declares: what cuLaunchKernel
+    // copies for it. 0 for a declaration whose size cannot be read from the PTX. Like local_param_alignments, it has
+    // one entry per parameter and is empty for an entry point the PTX does not have.
+    const std::vector<uint32_t>& param_sizes(const std::string& kernel_name) const;
+
     // Whether entry point `kernel_name` calls get_work_dim(), which reports 3 (see sycl_ptx_kernel.cpp).
     bool reads_work_dim(const std::string& kernel_name) const;
 
@@ -106,10 +111,11 @@ private:
     // _ptx with the start of the dynamic shared memory added to every __local parameter (add_dynamic_shared_base):
     // the text the modules are loaded from. The cache keeps _ptx, so the rewrite is never applied twice.
     std::string _load_ptx;
-    // The entry points, the local_param_alignments of each and those that call get_work_dim(), read from the PTX
-    // once.
+    // The entry points, the local_param_alignments and param_sizes of each and those that call get_work_dim(), read
+    // from the PTX once.
     std::vector<std::string> _entry_points;
     std::map<std::string, std::vector<uint32_t>> _local_alignments;
+    std::map<std::string, std::vector<uint32_t>> _param_sizes;
     std::set<std::string> _work_dim_entry_points;
 
     std::array<std::once_flag, layout_count> _module_once;
@@ -133,9 +139,11 @@ struct ptx_kernel_state {
 
     const std::shared_ptr<ptx_program> program;
     const std::string kernel_name;
-    // ptx_program::local_param_alignments and ptx_program::reads_work_dim for this entry point, looked up once rather
-    // than at every launch.
+    // ptx_program::local_param_alignments, ptx_program::param_sizes and ptx_program::reads_work_dim for this entry
+    // point, looked up once rather than at every launch.
     const std::vector<uint32_t> local_alignments;
+    // cuLaunchKernel copies this many bytes for each argument, so launch() refuses an argument of any other size.
+    const std::vector<uint32_t> param_sizes;
     // The number of parameters the entry point declares (local_alignments has one entry per parameter): cuLaunchKernel
     // reads that many argument pointers, so launch() refuses a different number of arguments.
     const size_t param_count;
