@@ -96,6 +96,22 @@ bool all_zero(std::span<const std::byte> bytes) {
     });
 }
 
+// Fails writes past `capacity` bytes, like a full disk; overwriting bytes already written still works.
+class FullDiskStreamBuf final : public std::stringbuf {
+public:
+    explicit FullDiskStreamBuf(size_t capacity) : m_capacity{capacity} {}
+
+protected:
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        const auto position = static_cast<size_t>(pubseekoff(0, std::ios::cur, std::ios::out));
+        const auto room = position < m_capacity ? static_cast<std::streamsize>(m_capacity - position) : 0;
+        return std::stringbuf::xsputn(s, std::min(n, room));
+    }
+
+private:
+    size_t m_capacity;
+};
+
 }  // namespace
 
 static_assert(std::is_move_constructible_v<MultiBlobWriter>);
@@ -288,6 +304,25 @@ TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_stream_is_replaced_by_the
     ASSERT_TRUE(model.validate());
     EXPECT_EQ(payload_of(model), "model");
     EXPECT_TRUE(all_zero(bytes.substr(alignment + model.header().container_size)));
+}
+
+TEST(HsmMultiBlobWriterTest, shared_context_blob_failing_with_a_full_stream_is_rolled_back) {
+    FullDiskStreamBuf buf{alignment + 80};  // room for the blob's header, not for its whole payload
+    std::ostream stream(&buf);
+    write(stream, "PREFIX");
+    auto writer = open_writer(stream);
+    const std::string payload(100, 'c');
+    ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
+    EXPECT_EQ(writer.finalize(), hsm::WriteErrc::write_failed);
+    EXPECT_TRUE(stream.good());
+    EXPECT_EQ(buf.str().substr(0, 6), "PREFIX");
+    EXPECT_TRUE(all_zero(buf.str().substr(alignment)));
+
+    write_model(writer.next_stream(), "m");
+    const auto bytes = buf.str();
+    const auto model = container_at(bytes, alignment);
+    ASSERT_TRUE(model.validate());
+    EXPECT_EQ(payload_of(model), "m");
 }
 
 TEST(HsmMultiBlobWriterTest, discard_recovers_a_failed_stream) {
