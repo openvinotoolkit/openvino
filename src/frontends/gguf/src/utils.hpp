@@ -98,7 +98,7 @@ ov::Output<ov::Node> make_topk_indices(const ov::Output<ov::Node>& input,
 
 // How multi-axis RoPE assigns position axes to rotary pairs: interleaved (qwen3-vl) or contiguous
 // sections (qwen2-vl).
-enum class RopeSections { none, interleaved, contiguous };
+enum class RopeSections { NONE, INTERLEAVED, CONTIGUOUS };
 
 // Tensor-map key prefix ("/cos", "/sin") of the shared RoPE table for this configuration. A ROPE op reuses the
 // shared table only when it was built from inp_pos with the same configuration and frequency factors.
@@ -116,7 +116,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> rope_yarn_sin_cos(const RopeConfig
 std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rope_config,
                                                            std::shared_ptr<ov::Node> inp_pos,
                                                            std::shared_ptr<ov::Node> rope_freqs_weight = nullptr,
-                                                           RopeSections sections = RopeSections::none,
+                                                           RopeSections sections = RopeSections::NONE,
                                                            bool stateful = false);
 
 ov::Output<ov::Node> process_view_input(const NodeContext& context, int input_index, int slice_len = 0);

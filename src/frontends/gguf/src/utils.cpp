@@ -647,7 +647,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
                                                            std::shared_ptr<ov::Node> rope_freqs_weight,
                                                            RopeSections sections_mode,
                                                            bool stateful) {
-    const bool multi_axis = sections_mode != RopeSections::none;
+    const bool multi_axis = sections_mode != RopeSections::NONE;
     if (stateful) {
         inp_pos =
             std::make_shared<ov::op::v0::Squeeze>(inp_pos, ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
@@ -702,7 +702,7 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
         const int64_t s01 = int64_t{sections[0]} + sections[1];
         const int64_t s012 = s01 + sections[2];
         for (size_t j = 0; j < n_dims_half; j++) {
-            if (sections_mode == RopeSections::contiguous) {
+            if (sections_mode == RopeSections::CONTIGUOUS) {
                 const int64_t sector = static_cast<int64_t>(j) % (total > 0 ? total : int64_t(n_dims_half));
                 gather_indices[j] = sector < sections[0] ? 0 : sector < s01 ? 1 : sector < s012 ? 2 : 3;
             } else {
@@ -849,7 +849,7 @@ std::string shared_rope_table_name(const RopeConfig& rope_config, RopeSections s
         << rope_config.freq_base << ',' << rope_config.freq_scale << ',' << rope_config.ext_factor << ','
         << rope_config.attn_factor << ',' << rope_config.beta_fast << ',' << rope_config.beta_slow << ','
         << rope_config.truncate << ',' << static_cast<int>(sections) << ',' << has_freq_factors;
-    if (sections != RopeSections::none) {
+    if (sections != RopeSections::NONE) {
         for (const auto section : rope_config.sections) {
             key << ',' << section;
         }

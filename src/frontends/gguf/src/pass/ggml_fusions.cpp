@@ -183,14 +183,14 @@ FuseIm2colMatMulToConvolution::FuseIm2colMatMulToConvolution() {
         }
         if (input.get_element_type() != kernel.get_element_type())
             input = register_new_node<ov::op::v0::Convert>(input, kernel.get_element_type());
-        const auto conv =
-            register_new_node<ov::op::v1::Convolution>(input,
-                                                       weights,
-                                                       eip->get_strides(),
-                                                       ov::CoordinateDiff{pads_begin[2], pads_begin[3]},
-                                                       ov::CoordinateDiff{pads_end[2], pads_end[3]},
-                                                       ov::Strides{eip->get_rates()[0], eip->get_rates()[1]},
-                                                       ov::op::PadType::EXPLICIT);
+        const auto conv = register_new_node<ov::op::v1::Convolution>(
+            input,
+            weights,
+            eip->get_strides(),
+            ov::CoordinateDiff{static_cast<std::ptrdiff_t>(pads_begin[2]), static_cast<std::ptrdiff_t>(pads_begin[3])},
+            ov::CoordinateDiff{static_cast<std::ptrdiff_t>(pads_end[2]), static_cast<std::ptrdiff_t>(pads_end[3])},
+            ov::Strides{eip->get_rates()[0], eip->get_rates()[1]},
+            ov::op::PadType::EXPLICIT);
         // [N, OC, OH, OW] -> [OC, N, OH, OW] or [N, OH, OW, OC], then the MatMul's flat layout.
         const auto transposed = register_new_node<ov::op::v1::Transpose>(
             conv,

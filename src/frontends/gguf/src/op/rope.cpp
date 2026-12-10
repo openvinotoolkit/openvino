@@ -58,9 +58,9 @@ OutputVector translate_rope(const NodeContext& context) {
     constexpr int TYPE_VISION = 3;
     constexpr int TYPE_MROPE = 4;
     FRONT_END_OP_CONVERSION_CHECK(mode >= TYPE_NORMAL && mode <= TYPE_MROPE, "Unsupported ROPE mode ", mode);
-    const auto sections_mode = mode == TYPE_IMROPE  ? RopeSections::interleaved
-                               : mode == TYPE_MROPE ? RopeSections::contiguous
-                                                    : RopeSections::none;
+    const auto sections_mode = mode == TYPE_IMROPE  ? RopeSections::INTERLEAVED
+                               : mode == TYPE_MROPE ? RopeSections::CONTIGUOUS
+                                                    : RopeSections::NONE;
 
     if (mode == TYPE_VISION) {
         // ggml vision RoPE rotates the full head in two halves; n_dims is half the
@@ -248,7 +248,7 @@ OutputVector translate_rope(const NodeContext& context) {
         ov::Output<ov::Node> rotated = std::make_shared<ov::op::v1::Add>(y1, y2);
         res = n_rot < head_size ? std::make_shared<ov::op::v0::Concat>(ov::OutputVector{rotated, pass_through}, -1)
                                 : rotated;
-    } else if (mode == TYPE_NEOX || sections_mode != RopeSections::none) {
+    } else if (mode == TYPE_NEOX || sections_mode != RopeSections::NONE) {
         // Partial rotary (ggml n_dims < head_dim): only the first n_dims of every head are
         // rotated; the remaining tail is passed through unchanged. cos/sin have width n_dims/2,
         // so the rotated block must be exactly n_dims wide.
@@ -291,7 +291,7 @@ OutputVector translate_rope(const NodeContext& context) {
         };
         // Normalize angles to [B, 1, L, head/2].
         auto cossin_to_bhls = [&](ov::Output<ov::Node> x) -> ov::Output<ov::Node> {
-            if (sections_mode != RopeSections::none) {
+            if (sections_mode != RopeSections::NONE) {
                 x = std::make_shared<ov::op::v1::Reshape>(
                     x,
                     ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{0, -1, 1, n_rot / 2}),
@@ -311,7 +311,7 @@ OutputVector translate_rope(const NodeContext& context) {
         split_rotary(x_bhls, rotary_in, pass_through);
         ov::pass::NodeRegistry reg;
         ov::Output<ov::Node> roped;
-        if (sections_mode != RopeSections::none) {
+        if (sections_mode != RopeSections::NONE) {
             auto halves = std::make_shared<ov::op::v1::VariadicSplit>(
                 rotary_in,
                 ov::op::v0::Constant::create(ov::element::i64, {}, {3}),

@@ -102,7 +102,7 @@ void add_rope_sin_cos(TensorMap& tensor_map, GgufDecoder& gguf_model_decoder) {
     if (tensor_map.find("rope_freqs.weight") != tensor_map.end()) {
         rope_freqs_weight = tensor_map.at("rope_freqs.weight").get_node_shared_ptr();
     }
-    const auto sections = rope_config.is_imrope ? RopeSections::interleaved : RopeSections::none;
+    const auto sections = rope_config.is_imrope ? RopeSections::INTERLEAVED : RopeSections::NONE;
     const auto key = shared_rope_table_name(rope_config, sections, rope_freqs_weight != nullptr);
     if (tensor_map.count(key + "/cos")) {
         return;

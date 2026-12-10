@@ -2448,7 +2448,7 @@ TEST(GGUFOps, RopeUsesSharedTableOnlyForItsConfig) {
     }
 
     for (const auto& [table_cfg, expected] : {std::pair{other, own}, std::pair{cfg, std::vector<float>(4, 0.f)}}) {
-        const auto table = shared_rope_table_name(table_cfg, RopeSections::none, false);
+        const auto table = shared_rope_table_name(table_cfg, RopeSections::NONE, false);
         auto model = SingleOpBuilder()
                          .op("GGML_OP_ROPE")
                          .input("data", ov::element::f32, {1, 1, 1, 4})
