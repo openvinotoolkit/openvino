@@ -8,16 +8,26 @@ with `ov::mp::parallelism`; today it is **tensor parallelism**
 (`ov::mp::Parallelism::TENSOR`), Megatron style:
 
 - Q/K/V/gate/up MatMul weights are sharded column-wise across ranks —
-  each rank computes a subset of attention heads / FFN channels.
+  each rank computes a subset of attention heads / FFN channels (including
+  **Gated Output Attention**, where `q_proj` packs queries and a per-head
+  sigmoid output gate).
 - O/down MatMul weights are sharded row-wise; the partial sums are
   reduced across ranks via in-graph AllReduce.
+- Tiled 3-GEMM MoE layers use **Expert-Intermediate TP**: every rank keeps all
+  experts and a replicated router, shards each expert's intermediate dimension
+  (and any co-sharded shared expert) evenly across ranks, and sums routed and
+  shared partial outputs with a single **Combined MoE AllReduce**.
+- Linear-attention layers in hybrid models (`PagedGatedDeltaNet`,
+  `PagedCausalConv1D`, `PagedSelectiveSSM`) run as **Replicated Layer**s on
+  every rank with no extra collectives.
 - The vocabulary projection is split along the vocabulary axis and the
   slices are gathered into rank 0, whose outputs the caller reads. A
   vocabulary the number of ranks does not divide stays whole on every rank.
 - LayerNorm, RoPE, attention softmax, residual add, and embedding lookup
   are replicated on every rank.
 - KV-cache shapes and head counts are adjusted so each rank only stores the
-  KV heads its query heads use.
+  KV heads its query heads use; hybrid models expose both sharded `KEY_VALUE`
+  and replicated `LINEAR_ATTENTION_STATE` groups via a **Hybrid Cache**.
 
 The cross-device sum is performed directly on device USM via a shared
 Level Zero context — no host round-trip and no copy through CPU memory.
@@ -45,15 +55,18 @@ Level Zero context — no host round-trip and no copy through CPU memory.
 
 **Model**
 
-- A decoder whose attention is `PagedAttentionExtension` or
-  `ScaledDotProductAttention`, with the Q/K/V/O and MLP projections being
-  MatMuls over constant-derived weights. Fused projections (one `qkv_proj`,
-  one `gate_up_proj`) are supported.
-- Every split even over the ranks: the number of ranks divides the KV heads
-  and the MLP's quantization groups (8 KV heads: 2, 4 or 8 GPUs). More ranks
-  than KV heads only when the ranks divide by the KV heads and the query heads
-  by the ranks (e.g. 2 KV heads and 32 query heads on 4 GPUs: two ranks share
-  each KV head).
+- A decoder whose full attention is `PagedAttentionExtension` or
+  `ScaledDotProductAttention` (standard or **Gated Output Attention**), with
+  dense MLP or tiled 3-GEMM MoE (with optional gated shared expert) projections
+  being MatMuls over constant-derived weights. Fused projections (one
+  `qkv_proj`, one `gate_up_proj`) and hybrid linear-attention layers
+  (`PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`) are supported.
+- **Even-Split Invariant**: the number of ranks divides the KV heads and every
+  dense/MoE MLP intermediate dimension in whole quantization groups (e.g. 8 KV
+  heads: 2, 4 or 8 GPUs; `moe_intermediate_size=1024`, `group_size=128`: 2, 4
+  or 8 GPUs). More ranks than KV heads are supported when the rank count is a
+  multiple of the KV head count and divides the query head count (e.g. 2 KV
+  heads and 32 query heads on 4 GPUs: two ranks share each KV head).
 
 ## Is It Worth It
 
@@ -108,6 +121,12 @@ pipe = openvino_genai.LLMPipeline(model_dir, "MP:GPU.0,GPU.1", MP_PARALLELISM="T
 print(pipe.generate("What is OpenVINO?", max_new_tokens=32))
 ```
 
+For multimodal models (`VLMPipeline`), pass the same `MP:<devices>` string and
+`MP_PARALLELISM="TENSOR"`: GenAI automatically routes the `InputsEmbedder`
+sub-models (text embeddings and vision encoder/merger/positional models) to rank
+0's device with `MP_*` properties stripped, and compiles the language model on
+`MP:<devices>`.
+
 The same goes for the benchmarking tools: `llm_bench ... -d MP:GPU.0,GPU.1 --ov-config '{"MP_PARALLELISM":"TENSOR"}'`.
 
 ## Configuration Properties
@@ -131,7 +150,6 @@ What `compile_model` checks, in this order, before any rank model is compiled:
 | two device types (`MP:GPU.0,CPU`), another virtual device (`MP:HETERO:GPU.0,GPU.1`) | `[MP] all rank devices must have one device type, got <list>` |
 | no `MP_PARALLELISM` | `[MP] compile_model needs the kind of parallelism: set MP_PARALLELISM, ...` |
 | `MP_PARALLELISM` `PIPELINE` or `DATA` | `[MP] MP_PARALLELISM PIPELINE is not supported yet; supported: TENSOR` |
-| a model with linear-attention state | `[MP] does not support models with linear-attention state yet.` |
 | a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `[MP] the CPU plugin does not support model-parallel collectives` |
 | a device type nobody registered (`MP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
 | intel_gpu built on the OpenCL runtime (the default `GPU_RT_TYPE`) | the device plugin's reason: `communication backend L0_P2P needs the Level Zero runtime (GPU_RT_TYPE=ZE), this GPU plugin runs on OpenCL` |
@@ -250,25 +268,34 @@ Things to know:
 
 ## Paged Attention and Continuous Batching
 
-The KV cache of a paged-attention model is split across the GPUs, so the
-application does not allocate it. The compiled model offers
-`ov::plugin_managed_cache` instead; OpenVINO GenAI's continuous-batching
-pipeline uses it on its own. Everything it reports is about the model as if it
-were not split:
+The paged caches of an MP model live on the rank GPUs, so the application does
+not allocate them directly. The compiled model offers `ov::plugin_managed_cache`
+instead; OpenVINO GenAI's continuous-batching pipeline uses it automatically.
+Every group reports model-level shapes and `block_size_in_bytes`:
+
+- Full-attention models expose one sharded `KEY_VALUE` group
+  (`key_cache.N` / `value_cache.N`).
+- Hybrid attention models expose a **Hybrid Cache** with both a sharded
+  `KEY_VALUE` group and a replicated `LINEAR_ATTENTION_STATE` group
+  (`*_state_table.N`). Each group is allocated and managed independently by
+  group index, and `get_available_memory()` reports the minimum per-rank free
+  memory across ranks (capped by `max_allocation`) so mixed KV + linear-attention
+  budgets cannot oversubscribe any rank.
 
 ```cpp
 auto cache = compiled.get_property(ov::plugin_managed_cache);
-auto group = cache.get_groups()[0];                   // KEY_VALUE: key_cache.N / value_cache.N
-size_t blocks = cache.get_available_memory() / group.block_size_in_bytes;
-cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer request
+for (size_t g = 0; g < cache.get_groups().size(); ++g) {
+    // KEY_VALUE (sharded) and/or LINEAR_ATTENTION_STATE (replicated)
+    cache.allocate(g, blocks_for_group[g], /*zero_initialize=*/false);
+}
 // ... reallocate(), copy_blocks(), zero_blocks(), deallocate()
 ```
 
 In Python, `compiled.get_property(openvino.properties.plugin_managed_cache())`
 returns the same object.
 
-- The cache inputs cannot be set or read through the infer request.
-- Inference before `allocate()` (or after `deallocate()`) fails.
+- The cache inputs of every group cannot be set or read through the infer request.
+- Inference before every group is allocated (or after any group is deallocated) fails.
 - A failed `reallocate()` keeps the previous cache and its contents.
 
 ## Limitations
@@ -288,9 +315,10 @@ returns the same object.
   threads. Multi-process / multi-host configurations are out of scope.
 - **One MP request at a time per device.** MP requests of every MP model in
   the process that shares a device with another run one after another.
-- **No linear-attention models.** Models with linear-attention state (hybrid
-  models: `PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`, or
-  `*_state_table.*` inputs) are rejected at compile time.
+- **Linear-attention layers are replicated.** In hybrid models, linear-attention
+  layers (`PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`) run as
+  **Replicated Layer**s rather than head-sharded: every rank keeps a full copy of
+  their weights and per-sequence `LINEAR_ATTENTION_STATE` blocks.
 - **No KV-cache eviction.** A paged-attention model compiled for cache
   eviction (GenAI `SchedulerConfig::use_cache_eviction`) fails the compilation
   (`The block around it is not fully recognized by any TP block pass`).

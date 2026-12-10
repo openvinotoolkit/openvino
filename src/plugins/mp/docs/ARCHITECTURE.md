@@ -27,14 +27,14 @@ collective contract (`openvino/runtime/mp/collective_contract.hpp`).
 │  compile_model():                                            │
 │    1. Parse config (device list from "MP:<devices>"); reject │
 │       ov::num_streams other than 1; require MP_PARALLELISM   │
-│       (TENSOR only); reject models with linear-attention     │
-│       state; ask the device plugin (MP_COMMUNICATION_SUPPORT)│
-│       whether it can serve the group -- a refusal lists the  │
-│       backends it has (MP_COMMUNICATION_BACKENDS).           │
+│       (TENSOR only); ask the device plugin                   │
+│       (MP_COMMUNICATION_SUPPORT) whether it can serve the    │
+│       group -- a refusal lists the backends it has           │
+│       (MP_COMMUNICATION_BACKENDS).                           │
 │    2. Analyze a clone of the model once (TPLayerAnalyzer):   │
 │       block passes annotate the projections, shape constants │
-│       and KV-cache variables of every attention and MLP      │
-│       block; TPShardingVerifier proves the annotations or    │
+│       and KV-cache variables of every attention, MLP, MoE    │
+│       and linear-attention block; TPShardingVerifier proves  │
 │       fails the compilation naming the node. Each rank's     │
 │       weights, read off the annotations, are compared with   │
 │       its device's free memory (MP_DEVICE_MEMORY)            │
@@ -134,6 +134,26 @@ and up): the weight is cut per part, so every rank holds its share of every part
 and the `VariadicSplit` lengths or `Slice` bounds after it are the rank's; equal chunks (`Split`)
 stay equal.
 
+**Gated Output Attention** (`attn_output_gate`): when `q_proj` packs queries and a per-head
+sigmoid output gate, both are column-sharded together by query head (`2 * local_q_heads * head_dim`)
+so each rank gates its own local attention output before row-parallel `o_proj`.
+
+**Tiled 3-GEMM MoE (Expert-Intermediate TP + Combined MoE AllReduce)**: `gate_proj` and `up_proj`
+use 3D batched weights `[E, I, H]` sharded along each expert's intermediate axis (`I/N`, in whole
+quantization groups), while `down_proj` `[E, H, I]` is row-sharded along `I/N`. Every rank keeps
+all `E` experts and a replicated router, selecting the same `top_k` experts per token and computing
+partial sums over its intermediate slice. When a gated shared expert is present, it is co-sharded
+along the same intermediate dimension and a single **Combined MoE AllReduce** is placed after the
+`Add` combining routed and shared outputs. Keeping the `Add` ahead of `TPAllReduce` preserves
+partial-sum linearity, halves MLP collectives, and keeps `intel_gpu`'s `FuseMOESharedExpert` /
+`moe_3gemm_fused_compressed` (`num_shared_expert=1`) fusion intact.
+
+**Hybrid linear-attention layers (Replicated Layer)**: linear-attention layers
+(`PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`) are explicitly tagged
+`ShardStrategy::REPLICATED` and executed whole on every rank with identical weights and replicated
+per-rank state tables. Replicating them avoids an AllReduce per linear-attention layer while keeping
+unclaimed-layer diagnostics accurate.
+
 Operations that remain replicated on every rank (cheap relative to MatMul):
 LayerNorm/RMSNorm, RoPE, attention softmax, residual add, SiLU, embedding lookup.
 SDPA and the KV-cache are **not** explicitly parallelized —
@@ -151,8 +171,10 @@ the chain to cut: the split costs `table / N` more device memory per rank, and i
 rank computes only its share of the vocabulary projection, one of the largest MatMuls of a decode
 step.
 
-**Collectives per inference**: `2 × num_layers` AllReduce calls — one after
-attention `o_proj`, one after MLP `down_proj` — plus one Gather for the
+**Collectives per inference**: one `TPAllReduce` per full-attention block (`o_proj`) and one per
+dense MLP (`down_proj`) or MoE block (**Combined MoE AllReduce** after routed + shared `Add`) —
+`2 × num_layers` for pure full-attention models, or `num_full_attn + num_mlp_or_moe` for hybrid
+models (e.g. `12 + 48 = 60` on a 48-layer 3:1 hybrid model) — plus one `TPGather` for the
 vocabulary projection when it is sharded. The device plugin counts the collectives of each rank
 model itself when it binds the model.
 The AllReduce count is the lower bound for Megatron-style TP and cannot be reduced without changing the parallelism scheme.
@@ -197,10 +219,15 @@ The AllReduce count is the lower bound for Megatron-style TP and cannot be reduc
 The graph work is a static library, `src/transformations/` (`openvino_mp_transformations`),
 that depends on OpenVINO core and the collective ops only. It runs in three stages:
 
-1. **`TPLayerAnalyzer`**, once per model, on a clone of it. Block passes, one per block type,
-   recognize a block structurally and annotate it in `rt_info`:
-   `TPPagedAttentionBlock`, `TPStatefulSDPABlock` (both also for a fused `qkv_proj`),
-   `TPGatedMLPBlock`, `TPFusedGateUpMLPBlock`, `TPDenseMLPBlock`, `TPVocabParallelBlock`.
+1. **`TPLayerAnalyzer`**, once per model, on a clone of it (preceded by non-mutating symbolic
+   shape propagation so downstream shape inference retains static unit axes through tiled MoE
+   blocks). Block passes, one per block type, recognize a block structurally and annotate it in
+   `rt_info`:
+   `TPPagedAttentionBlock`, `TPStatefulSDPABlock` (both also for fused `qkv_proj` and **Gated Output
+   Attention**), `TPTiled3GemmMoEBlock` (routed 3D batched `[E, I, H]` / `[E, H, I]` weights plus
+   optional co-sharded shared expert), `TPReplicatedLinearAttentionBlock` (tagging linear-attention
+   projections `ShardStrategy::REPLICATED`), `TPGatedMLPBlock`, `TPFusedGateUpMLPBlock`,
+   `TPDenseMLPBlock`, and `TPVocabParallelBlock`.
    They look at the top-level graph only, as do the verifier and the rank passes: a block inside
    a `Loop` or `If` body runs whole on every rank.
    A projection gets a `tp_role` (column- or row-parallel, the collective after it, and that
@@ -225,9 +252,13 @@ that depends on OpenVINO core and the collective ops only. It runs in three stag
 2. **`TPShardingVerifier`**, the last pass of the analysis, propagates a state through every
    tensor: Replicated, Split (per-rank ranges along one or more axes), Partial (the sum over
    ranks is the value) or rank-dependent sizes (a shape vector from `ShapeOf` of a split tensor
-   or an annotated shape constant, tracked per element). Each op type has a rule; a row-parallel
-   role must produce a Partial sum, which becomes Replicated at its `TPAllReduce`; a model output
-   must be Replicated. A Split, VariadicSplit or Slice along a split axis is proven by simulating
+   or an annotated shape constant, tracked per element). Each op type has a rule: a row-parallel
+   role produces a `Partial` sum; linear ops (`Reshape`, `Multiply` by a `Replicated` tensor,
+   `ReduceSum` over experts, `Add(Partial, Partial)`) preserve `Partial` linearity so a
+   **Combined MoE AllReduce** can sit on a non-MatMul `Add` node and reduce the sum back to
+   `Replicated`; linear-attention ops (`PagedGatedDeltaNet`, `PagedCausalConv1D`,
+   `PagedSelectiveSSM`) require all inputs to be `Replicated`; and every model output must be
+   `Replicated`. A `Split`, `VariadicSplit` or `Slice` along a split axis is proven by simulating
    every rank with its own lengths or bounds. Anything it cannot prove fails the compilation with
    the node, its type, the input shapes and states, and where each state came from.
 3. **Per rank**, on a clone of the analyzed model: `TPWeightShardingPass(rank, N)` cuts the
@@ -671,41 +702,57 @@ without reading GPU properties.
 
 ### Cache groups
 
-`MP_CACHE_GROUPS` (RO, on a compiled model) answers the paged-attention cache
-of the rank model as the GPU lays it out: the inputs its `paged_attention`
-primitives read as key and value cache, in port order, with their names,
-layers, precisions and shapes, the tokens per block its kernels use (16, or 256
-with XAttention) and the bytes of one block. A model without paged attention
-answers an empty list. The MP plugin builds the model-level cache from it
-without knowing the GPU's layout.
+`MP_CACHE_GROUPS` (RO, on a compiled model) answers the paged caches of the rank
+model as the GPU lays them out:
+
+- a `KEY_VALUE` group for the inputs its `paged_attention` primitives read as
+  key and value cache (in port order, with names, layers, precisions, shapes,
+  tokens per block — 16, or 256 with XAttention — and per-rank bytes per block),
+- a `LINEAR_ATTENTION_STATE` group for the state-table inputs read by
+  `paged_gated_delta_net`, `paged_causal_conv1d`, and `paged_selective_ssm`
+  primitives (`block_size = 1`, full per-rank state block bytes).
+
+A model without paged caches answers an empty list. The MP plugin builds the
+model-level cache from these groups without knowing the GPU's layout.
 
 ## Plugin-managed Cache
 
-The paged-attention cache of an MP model is split by KV head across the rank
-devices, so the application cannot allocate it through one remote context.
-The compiled model offers `ov::plugin_managed_cache` instead (absent when the
-rank models report no cache groups), an
-`ov::PluginManagedCache` facade over the `CacheController`:
+The paged caches of an MP model live across the rank devices, so the application
+cannot allocate them through one remote context. The compiled model offers
+`ov::plugin_managed_cache` instead (absent when the rank models report no cache
+groups), an `ov::PluginManagedCache` facade over the multi-group
+`CacheController`:
 
-- **One KEY_VALUE group, model-level.** The tensors, layers, precisions and
-  tokens per block the rank devices report through `MP_CACHE_GROUPS`, with the
-  KV heads (dimension 1, by the contract) summed over the ranks, a KV head kept by
-  several ranks (fewer KV heads than ranks) counted once, and `block_size_in_bytes` is the block
-  of the whole model. A block index means the same tokens on every rank; every
-  operation is the same request repeated per rank and layer. A shared KV head needs no
-  mapping: each rank allocates from its own ports.
-- **Available memory**: the minimum over the ranks of
-  `(total - 1.1 * used) / rank block bytes`, capped by
-  `max_allocation / largest rank tensor block`, times the model block bytes.
-- **allocate / reallocate** build the complete new cache on every rank (kept
-  blocks copied device-to-device), then bind it; a failure rebinds the old
-  cache (or nothing) and leaves the size unchanged. **deallocate** binds
-  zero-block host placeholders so the rank requests let go of the memory.
-  **copy_blocks** and **zero_blocks** run on every rank tensor.
+- **Model-level groups (pure KV or Hybrid Cache).** Every group preserves
+  model-level `CacheGroupInfo::block_size_in_bytes` and tensor shapes:
+  - For a `KEY_VALUE` group, KV heads (dimension 1, by the contract) are summed
+    across ranks (a KV head replicated across ranks when `N > num_kv_heads` is
+    counted once), and `block_size_in_bytes` is the whole-model KV block size.
+  - For a `LINEAR_ATTENTION_STATE` group, tensors and `block_size_in_bytes` are
+    already whole-model (every rank holds a replicated copy).
+  A block index means the same tokens/sequence slot on every rank; every
+  operation is repeated per rank and layer for the targeted group.
+- **Available memory**:
+  - For a single `KEY_VALUE` group: the minimum over ranks of
+    `(total - 1.1 * used) / rank_block_bytes`, capped by
+    `max_allocation / largest_rank_tensor_block`, times `model_block_bytes`.
+  - For a **Hybrid Cache** containing a replicated `LINEAR_ATTENTION_STATE`
+    group: the minimum over ranks of `max(0, total - 1.1 * used)` (capped by
+    `max_allocation` bounds). Because `rank_kv_bytes <= model_kv_bytes` and
+    `rank_la_bytes == model_la_bytes`, any caller budget satisfying
+    `num_kv * model_kv_bytes + num_la * model_la_bytes <= get_available_memory()`
+    is guaranteed safe on every rank while keeping `block_size_in_bytes`
+    strictly model-level.
+- **allocate / reallocate** operate per `group_id`: they build the complete new
+  cache for that group on every rank (kept blocks copied device-to-device), then
+  bind it; a failure rebinds the old cache (or nothing) and leaves the size
+  unchanged. **deallocate** binds zero-block host placeholders for that group so
+  the rank requests release its memory. **copy_blocks** and **zero_blocks** run
+  on every rank tensor of the specified group.
 - **Binding is eager.** Every infer request registers with the controller on
   creation (unregisters on destruction) and is bound when it registers and on
-  every allocation change; `infer()` only checks that a cache is allocated.
-  `set_tensor` / `get_tensor` on a cache input are refused.
+  every allocation change; `infer()` checks that every cache group is allocated.
+  `set_tensor` / `get_tensor` on any cache input of any group are refused.
 - **Lifetime.** The facade holds the MP library (`ov::CompiledModel` attaches
   it, as it does to a context or a tensor it hands out), and the controller
   holds every rank context with its device plugin's library and the core. The

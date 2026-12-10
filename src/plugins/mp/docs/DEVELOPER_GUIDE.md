@@ -70,7 +70,8 @@ src/plugins/mp/
 │       ├── include/mp_transformations/  ← analyzer (TPLayerAnalyzer, the block passes), annotations,
 │       │                                  verifier, rank passes, rank weights
 │       └── src/
-│           ├── attention_blocks.cpp, mlp_blocks.cpp  ← the block passes
+│           ├── attention_blocks.cpp, mlp_blocks.cpp,
+│           │   moe_blocks.cpp, linear_attention_blocks.cpp  ← the block passes
 │           ├── block_utils.{hpp,cpp}  ← projection, weight-chain and shape-constant helpers
 │           ├── annotations.cpp        ← tp_shard / tp_role, rank ranges
 │           ├── analyzer.cpp           ← TPLayerAnalyzer
@@ -300,12 +301,13 @@ own suites in intel_gpu.
 | Suite                                     | What it covers                                                                                                                          | Needs GPUs |
 |-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|------------|
 | `TPAnnotationsTest`                       | `tp_shard` / `tp_role`: set twice, serialization, rank ranges (even, fused segments, refused when not whole or not even)              | no         |
-| `TPAnalyzerTest`                          | The analysis of the synthetic blocks: roles, geometry, bias, LM head, KV-cache variables, refusals, tied embeddings                     | no         |
-| `TPShardingVerifierTest`                  | The verifier's rules on hand-annotated graphs and its refusals, each with the error text                                               | no         |
-| `TPRankPasses/*`                          | Rank models on 2/3/4 ranks: weights, collectives, KV-cache variables, PagedAttention head counts, fewer KV heads than ranks, fused projections | no |
+| `TPAnalyzerTest`                          | The analysis of synthetic blocks: attention (incl. gated output), dense MLP, tiled 3-GEMM MoE (routed + shared), replicated linear attention, LM head, KV-cache variables, symbolic shape propagation, refusals, tied embeddings | no         |
+| `TPShardingVerifierTest`                  | The verifier's rules (incl. `Partial` linearity, non-MatMul `TPAllReduce`, linear-attention `Replicated` checks) and refusals, each with error text | no         |
+| `TPRankPasses/*`                          | Rank models on 2/3/4 ranks: weights (2D & 3D batched), collectives, gated attention, tiled MoE + GPU fusion, 4-layer Qwen3.5 hybrid, KV-cache variables, fewer KV heads than ranks, fused projections | no         |
 | `TPRankPassesNibbleTest`                  | A packed 4-bit weight cut where a rank's range starts or ends inside a byte                                                              | no         |
-| `TPRankWeightsTest`                       | The rank weights read off the analyzed model against the built rank models, the fewest devices that fit                                 | no         |
-| `TPAnalyzerModels`                        | Real IRs listed in `OV_MP_TEST_MODELS` (paths separated by `:`): every rank model on 2 and 4 ranks; skipped without the variable      | no         |
+| `TPRankWeightsTest`                       | The rank weights read off the analyzed model against the built rank models (incl. 3D batched MoE weights), fewest devices that fit      | no         |
+| `CacheControllerTest`                     | Mock-based multi-group `CacheController` lifecycle, ADR 0003 hybrid memory budget, independent group operations, and port/infer guards  | no         |
+| `TPAnalyzerModels`                        | Real IRs listed in `OV_MP_TEST_MODELS` (colon-separated; optional `OV_MP_TEST_MODELS_PAGED=1`, `OV_MP_TEST_MODELS_WORLD_SIZES=2,4,8`): skipped without the variable | no         |
 
 ### `ov_mp_func_tests`
 
@@ -317,14 +319,15 @@ support reasons come from the device plugin's own queries
 | Suite                     | What it covers                                                                                                                           |
 |---------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
 | `TP/TPAccuracyTest`       | Compiles the same synthetic block on one rank device and on MP, feeds both the same input and compares outputs.                          |
-|                           | Parametrized over world size {2, 3, 4} and precision {f16, f32};                                                                         |
-|                           | Precision is pinned on both sides, because left alone the GPU picks f16 and one ULP there is the same magnitude as a real sharding error |
+|                           | Covers standard & gated-output attention, dense MLP, tiled 3-GEMM MoE (routed-only, gated shared expert, compressed u4 `moe_3gemm_fused_compressed` fusion), and 4-layer Qwen3.5 hybrid MoE across world size {2, 3, 4} and precision {f16, f32} |
 | `TPPagedAttentionTest`    | PagedAttention path at world size 2 through `ov::plugin_managed_cache`: offered only for PA models, the model-level group,                |
 |                           | allocate/reallocate/deallocate, available memory following the allocation, a failed reallocation keeping the cache, cache ports          |
 |                           | refused, no inference without a cache; prefill and two-step accuracy against a single device (requests created before and after the    |
 |                           | allocation, a reallocation in between), copy_blocks and zero_blocks checked through decode numerics                                    |
-| `MPSerializationTest`     | export/import round-trip, cache entries per topology and per rank property, foreign and truncated blobs, an import asking for another parallelism, weightless caching, a name too long for the blob refused on export |
-| `MPDeviceNameTest`        | The device name and the config, refused before any device is touched: too few devices, mixed types, empty entries, several streams, linear attention, the parallelism missing, not supported or unknown |
+| `TP/TPHybridCacheTest`    | Multi-GPU (`world_size` 2 and 4) **Hybrid Cache** (`KEY_VALUE` + `LINEAR_ATTENTION_STATE`) lifecycle, per-rank memory accounting, independent group ops, port guards, runtime `moe_3gemm_fused_compressed` check, and prefill/decode accuracy |
+| `MPHybridCacheShardOnlyTest` | Single-GPU `OV_MP_TP_SHARD_ONLY=1` smoke tests for hybrid cache lifecycle and the 4-layer Qwen3.5 hybrid MoE block                    |
+| `MPSerializationTest`     | export/import round-trip (incl. hybrid MoE models restoring both cache groups), cache entries per topology and per rank property, foreign and truncated blobs, an import asking for another parallelism, weightless caching, a name too long for the blob refused on export |
+| `MPDeviceNameTest`        | The device name and the config, refused before any device is touched: too few devices, mixed types, empty entries, several streams, the parallelism missing, not supported or unknown (plus verifying linear-attention models are accepted) |
 | `MPDevicePropertiesTest`  | Properties reaching the ranks, the device plugin's refusals with its reasons and the backends it has, weights that do not fit a nearly full device, the named backend, host tensors of the MP context, two MP models over the same devices |
 | `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the parallelism as a caching property and set on the plugin, the timeout validation, a fixed staging and input staging end to end, an output tensor the caller sets, `reset_state`; with MP debug caps the unsharded LM head and the sharding-state dump |
 
@@ -366,6 +369,7 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 |                                           | allocation churn; wider worlds; ring and halving agreeing on the same payload and the ceiling where one flips to the other;             |            |
 |                                           | the spliced path matching the blocking one; timeout, abort and watchdog behaviour                                                       |            |
 | `ov_gpu_func_tests` `GPUMPContextTest`    | What the GPU adds to the contract: the `L0_P2P` backend, `GPU_MP_*` options as context parameters, its limits (one channel, one model per channel, SUM only, group 0 only), ranks disagreeing on the staging size, `memory_statistics`, and its messages (a refused context lists the backends the devices have) | yes, >=2 |
+| `ov_gpu_func_tests` `GPUCacheGroupsTest`  | `MP_CACHE_GROUPS` reporting on single-GPU compiled models: `KEY_VALUE` only, `LINEAR_ATTENTION_STATE` only, hybrid `KEY_VALUE` + `LINEAR_ATTENTION_STATE`, and models without paged caches | yes, >=1 |
 
 `ov_mp_unit_tests` needs no device at all; the other suites skip when the machine has
 fewer devices than the world size they ask for.
@@ -550,7 +554,7 @@ verifier rules.
 
 To support a new pattern:
 
-1. Add a block pass next to the existing ones (`attention_blocks.cpp`, `mlp_blocks.cpp`) and
+1. Add a block pass next to the existing ones (`attention_blocks.cpp`, `mlp_blocks.cpp`, `moe_blocks.cpp`, `linear_attention_blocks.cpp`) and
    register it in `TPLayerAnalyzer`. A block pass derives from `TPBlockPass`, a `ModelPass`,
    because its annotations reach well past the node it finds the block by; it opens
    `run_on_model` with `RUN_ON_MODEL_SCOPE(<pass>)`, visits the top-level graph in graph order
