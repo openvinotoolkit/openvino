@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 563,
+  "total": 564,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6094,6 +6094,17 @@
       "category": "Code Issue",
       "signature_hash": "c421f352d6e444cb",
       "pr_number": "39662"
+    },
+    {
+      "investigation_id": "2026-12-10-17-31-42-298-48573782686",
+      "run_id": "48573782686",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48573782686",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-10T17:31:42Z",
+      "title": "CPU functional tests worker crash - suite count mismatch in parallel runner",
+      "category": "Flaky Test",
+      "signature_hash": "16d4ac149e87a952",
+      "pr_number": "40982"
     }
   ]
 }

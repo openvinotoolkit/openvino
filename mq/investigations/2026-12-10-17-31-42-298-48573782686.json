@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-17-31-42-298-48573782686",
+  "timestamp": "2026-12-10T17:31:42Z",
+  "run_id": "48573782686",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48573782686",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40982",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40982",
+  "author": "michalzx",
+  "category": "Flaky Test",
+  "title": "CPU functional tests worker crash - suite count mismatch in parallel runner",
+  "signature": "number of suites in expected suite|Flaky Test",
+  "signature_hash": "16d4ac149e87a952",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Intel CPU plugin func tests (parallel): worker process PID 7 exited with code 3221225477 (0xC0000005), log_7.log has 97 suites instead of 143, 1 test interrupted"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Overall status gate failed because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "WARNING:test_parallel_runner:Process PID 7 called with arguments ...ov_cpu_func_tests.exe --gtest_filter=*smoke* ... was finished with non-zero return code 3221225477",
+    "ERROR:test_parallel_runner:Number of suites in ...\\install\\tests\\temp\\log_7.log: 97. Expected is 143 suite",
+    "INFO:test_parallel_runner:interapted test counter is: 1",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "During the parallel smoke run of ov_cpu_func_tests.exe on the Windows runner, one of the 8 worker processes (PID 7) terminated abnormally with return code 3221225477 (0xC0000005, STATUS_ACCESS_VIOLATION) partway through its suite list. The log analysis then found only 97 of the 143 expected suites in temp/log_7.log, counted 1 interrupted test and failed the run. The crashing test is not named in the job log (it is in the uploaded test-results-functional-cpu artifact). The PR under test only changes docs (docs/dev, docs/sphinx_setup), so it cannot influence the CPU plugin binary; the crash is an intermittent native crash/flaky test. The same suite-count-mismatch signature was previously seen once on Linux ARM64 against an unrelated GPU-only PR. The line ERROR:conformance_utilities ... pattern: bin is a non-fatal preamble message present in every run.",
+  "reproduction_steps": "N/A - intermittent native crash in one worker of the parallel runner; run run_parallel.py with ov_cpu_func_tests.exe --gtest_filter=*smoke* and inspect temp/log_7.log for the last [ RUN ] line if it recurs.",
+  "recommended_actions": [
+    "Re-run the failed jobs / re-queue the PR; the change is docs-only and unrelated to the crash.",
+    "If it recurs, download artifact test-results-functional-cpu and read the tail of temp/log_7.log to identify the test that died with 0xC0000005, then open a ticket for that test.",
+    "Consider making run_parallel.py log the name of the test running when a worker exits with a non-zero code (the 'Process of log exited with code during test' line was absent)."
+  ],
+  "prevention_strategies": "Surface the crashing test name in the job log, add repeat_failed or an automatic retry for crashed workers in run_parallel.py, and quarantine tests that repeatedly crash.",
+  "historical_context": "Same signature seen once before (Linux ARM64 CPU functional tests, run 31349537487, unrelated GPU-only PR). Other Windows access-violation crashes (benchmark_app, PyTorch layer tests) are tracked as separate Flaky Test patterns."
+}

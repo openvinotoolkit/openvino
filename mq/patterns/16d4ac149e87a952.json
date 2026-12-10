@@ -2,19 +2,21 @@
   "schema_version": "1.0",
   "signature": "number of suites in expected suite|Flaky Test",
   "signature_hash": "16d4ac149e87a952",
-  "title": "CPU functional tests on ARM64 interrupted - suite count mismatch in parallel runner",
+  "title": "CPU functional tests worker crash - suite count mismatch in parallel runner",
   "category": "Flaky Test",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-08-10T03:04:06Z",
-  "last_seen": "2026-08-10T03:04:06Z",
+  "last_seen": "2026-12-10T17:31:42Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48573782686",
     "https://github.com/openvinotoolkit/openvino/actions/runs/31349537487"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40982",
     "https://github.com/openvinotoolkit/openvino/pull/37064"
   ],
   "recent_timestamps": [
-    "2026-08-10T03:04:06Z"
+    "2026-12-10T17:31:42Z"
   ],
-  "rerun_search_string": "Number of suites in Expected is suite"
+  "rerun_search_string": "ERROR:test_parallel_runner:Number of suites in"
 }
