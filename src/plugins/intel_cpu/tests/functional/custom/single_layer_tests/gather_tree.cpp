@@ -120,6 +120,8 @@ TEST_P(GatherTreeLayerCPUTest, CompareWithRefs) {
 
 class GatherTreeZeroSeqLenLayerCPUTest : public GatherTreeLayerCPUTest {
 protected:
+    size_t zeroBatchIdx = 0;
+
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         GatherTreeLayerCPUTest::generate_inputs(targetInputStaticShapes);
         const auto& funcInputs = function->inputs();
@@ -131,16 +133,27 @@ protected:
         auto& maxSeqLenTensor = inputs[funcInputs[2].get_node_shared_ptr()];
         auto& endTokenTensor = inputs[funcInputs[3].get_node_shared_ptr()];
         if (prc == ov::element::f32) {
-            maxSeqLenTensor.data<float>()[0] = 0.0f;
+            if (zeroBatchIdx > 0) {
+                maxSeqLenTensor.data<float>()[0] = 3.0f;
+            }
+            maxSeqLenTensor.data<float>()[zeroBatchIdx] = 0.0f;
             endTokenTensor.data<float>()[0] = 7.0f;
         } else if (prc == ov::element::i32) {
-            maxSeqLenTensor.data<int32_t>()[0] = 0;
+            if (zeroBatchIdx > 0) {
+                maxSeqLenTensor.data<int32_t>()[0] = 3;
+            }
+            maxSeqLenTensor.data<int32_t>()[zeroBatchIdx] = 0;
             endTokenTensor.data<int32_t>()[0] = 7;
         }
     }
 };
 
 TEST_P(GatherTreeZeroSeqLenLayerCPUTest, CompareWithRefs) {
+    run();
+}
+
+TEST_P(GatherTreeZeroSeqLenLayerCPUTest, NonZeroBatchCompareWithRefs) {
+    zeroBatchIdx = 1;
     run();
 }
 
