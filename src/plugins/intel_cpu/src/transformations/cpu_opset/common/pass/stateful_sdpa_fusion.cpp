@@ -217,9 +217,17 @@ StatefulSDPAFusion::StatefulSDPAFusion() {
                 return true;
             });
         };
-        if (!is_optional_one_child({convert_past_k,
-                                    convert_past_v,
-                                    transpose_q,
+        auto is_optional_one_data_child = [&pattern_map](const std::shared_ptr<Node>& node) {
+            if (!pattern_map.count(node)) {
+                return true;
+            }
+            const auto children = pattern_map.at(node).get_target_inputs();
+            return std::count_if(children.begin(), children.end(), [](const ov::Input<Node>& child) {
+                       return !ov::is_type<ov::op::util::ShapeOfBase>(child.get_node());
+                   }) == 1;
+        };
+        if (!is_optional_one_data_child(convert_past_k) || !is_optional_one_data_child(convert_past_v) ||
+            !is_optional_one_child({transpose_q,
                                     transpose_k,
                                     transpose_v,
                                     reshape_k,
