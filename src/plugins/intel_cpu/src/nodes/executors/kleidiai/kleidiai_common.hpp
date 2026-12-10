@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <oneapi/dnnl/dnnl.hpp>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -213,10 +214,6 @@ private:
         }
     }
 
-    std::mutex m_mutex;
-    std::condition_variable m_taskCondition;
-    std::condition_variable m_doneCondition;
-    std::thread m_thread;
     Callback m_callback = nullptr;
     void* m_context = nullptr;
     std::exception_ptr m_exception;
@@ -227,6 +224,10 @@ private:
     bool m_taskDone = false;
     bool m_taskSuccess = false;
     bool m_stop = false;
+    std::mutex m_mutex;
+    std::condition_variable m_taskCondition;
+    std::condition_variable m_doneCondition;
+    std::thread m_thread;
 };
 
 class SmeSvlWorkerPool {
@@ -293,7 +294,12 @@ bool runWithSmeSvL(size_t expectedSvl, Fn&& fn) {
         std::invoke(*static_cast<std::remove_reference_t<Fn>*>(context));
     };
     static SmeSvlWorkerPool workerPool;
-    auto* worker = workerPool.acquire();
+    SmeSvlWorker* worker = nullptr;
+    try {
+        worker = workerPool.acquire();
+    } catch (const std::system_error&) {
+        return false;
+    }
     struct WorkerLease {
         SmeSvlWorkerPool& pool;
         SmeSvlWorker* worker;
