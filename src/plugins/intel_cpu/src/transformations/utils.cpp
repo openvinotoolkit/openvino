@@ -60,13 +60,14 @@ bool is_per_tensor_input(const ov::Output<ov::Node>& input) {
     return constant != nullptr && shape_size(constant->get_shape()) == 1;
 }
 
-// Verify that Add applies a scalar or per-output-channel constant bias (NUMPY or directional PDPD broadcast).
-// Required for Conv->Add->{FakeQuantize,PRelu} admission because LPT treats Add as convolution bias and would
-// mis-pair per-channel dequantization scales with a spatially broadcast constant.
+// Verify that Add applies a scalar or per-output-channel constant bias with NUMPY broadcasting.
+// Required for Conv->Add->{FakeQuantize,PRelu} admission because LPT treats Add as convolution bias (mis-pairing
+// per-channel dequantization scales with a spatially broadcast constant), and ConvertConvolutionBias moves bias
+// before the scale using NUMPY broadcasting.
 bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& conv,
                          const std::shared_ptr<const ov::op::v1::Add>& add) {
     const auto& out_pshape = conv->get_output_partial_shape(0);
-    if (!out_pshape.rank().is_static()) {
+    if (!out_pshape.rank().is_static() || add->get_autob().m_type != ov::op::AutoBroadcastType::NUMPY) {
         return false;
     }
     const size_t conv_input = add->get_input_node_ptr(0) == conv.get() ? 0 : 1;
@@ -81,19 +82,7 @@ bool is_channel_bias_add(const std::shared_ptr<const ov::op::v1::Convolution>& c
     if (shape.size() > out_rank) {
         return false;
     }
-    const size_t max_offset = out_rank - shape.size();
-    size_t offset = max_offset;
-    const auto& broadcast = add->get_autob();
-    if (broadcast.m_type == ov::op::AutoBroadcastType::PDPD) {
-        if (conv_input != 0 || broadcast.m_axis < -1 || broadcast.m_axis > static_cast<int64_t>(max_offset)) {
-            return false;
-        }
-        if (broadcast.m_axis != -1) {
-            offset = static_cast<size_t>(broadcast.m_axis);
-        }
-    } else if (broadcast.m_type != ov::op::AutoBroadcastType::NUMPY) {
-        return false;
-    }
+    const size_t offset = out_rank - shape.size();
     for (size_t axis = 0; axis < shape.size(); ++axis) {
         if (shape[axis] != 1 &&
             (offset + axis != 1 ||
@@ -276,8 +265,7 @@ bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node
     }
 
     if (ov::is_type<ov::op::v0::FakeQuantize>(second_consumer)) {
-        // The requantization pass moves bias before the scale using NUMPY broadcasting.
-        return add->get_autob().m_type == ov::op::AutoBroadcastType::NUMPY && is_channel_bias_add(conv, add);
+        return is_channel_bias_add(conv, add);
     }
 
     if (ov::is_type<ov::op::v0::PRelu>(second_consumer)) {

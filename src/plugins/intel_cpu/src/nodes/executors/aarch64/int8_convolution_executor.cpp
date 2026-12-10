@@ -10,7 +10,6 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <vector>
 
 #include "cpu_parallel.hpp"
@@ -110,10 +109,26 @@ public:
           m_kernel(hasArmISASupport(ArmISA::I8MM), m_inputLayout),
           m_withBias(attrs.withBias),
           m_dqScales(attrs.dqScales) {
+        const auto outChannels = memory.at(ARG_DST)->getStaticDims()[1];
+        const auto width = memory.at(ARG_SRC)->getStaticDims()[3];
+        const size_t ocBlocks = outChannels / oc16Channels;
         if (m_dqScales.size() == 1) {
             const float scale = m_dqScales.front();
-            m_dqScales.assign(memory.at(ARG_DST)->getStaticDims()[1], scale);
+            m_dqScales.assign(outChannels, scale);
         }
+
+        const auto* wei = memory.at(ARG_WEI)->getDataAs<const int8_t>();
+        m_packedWeights.resize(ocBlocks);
+        m_corrections.resize(ocBlocks);
+        for (size_t ob = 0; ob < ocBlocks; ++ob) {
+            U8Oc16DotKernel::packWeights(wei + ob * oc16Channels * U8Oc16DotKernel::filterElements,
+                                         m_inputLayout,
+                                         m_packedWeights[ob],
+                                         m_corrections[ob]);
+        }
+        const bool isNspc = m_inputLayout == U8Oc16DotKernel::InputLayout::Nspc;
+        const size_t zeroRowBytes = isNspc ? (width * ic3Channels + 16) : (width + 16);
+        m_zeroRow.assign(zeroRowBytes, 0);
     }
 
     void execute(const MemoryArgs& memory) override {
@@ -130,21 +145,6 @@ public:
         const size_t dstPixelStrideBytes = outChannels * sizeof(float);
         const size_t totalRows = batch * height;
         const bool isNspc = m_inputLayout == U8Oc16DotKernel::InputLayout::Nspc;
-
-        std::call_once(m_packWeights, [&] {
-            const auto* wei = memory.at(ARG_WEI)->getDataAs<const int8_t>();
-            m_packedWeights.resize(ocBlocks);
-            m_corrections.resize(ocBlocks);
-            for (size_t ob = 0; ob < ocBlocks; ++ob) {
-                U8Oc16DotKernel::packWeights(wei + ob * oc16Channels * U8Oc16DotKernel::filterElements,
-                                             m_inputLayout,
-                                             m_packedWeights[ob],
-                                             m_corrections[ob]);
-            }
-            const size_t zeroRowBytes = isNspc ? (width * ic3Channels + 16) : (width + 16);
-            m_zeroRow.assign(zeroRowBytes, 0);
-        });
-
         const auto* zeroRow = m_zeroRow.data();
         // supportsU8Oc16Geometry guarantees width >= 16.
         // NSPC Mr=4 reads 18 bytes from row + (x - 1) * 3 -> 4 * count4 + 2 <= width.
@@ -291,7 +291,6 @@ private:
     U8Oc16DotKernel m_kernel;
     bool m_withBias;
     std::vector<float> m_dqScales;
-    std::once_flag m_packWeights;
     std::vector<std::array<int8_t, U8Oc16DotKernel::packedWeightBytes>> m_packedWeights;
     std::vector<std::array<int32_t, U8Oc16DotKernel::outputChannels>> m_corrections;
     std::vector<uint8_t> m_zeroRow;

@@ -506,7 +506,7 @@ TEST_P(ConvAndFQSdotU8Oc16Prelu, CompareWithRefs) {
 const std::vector<SdotU8Oc16PreluParams> sdotU8Oc16PreluCases{
     {.oc = 16U, .inputLow = 0.F},
     {.oc = 16U, .inputLow = 0.F, .biasFirst = true},
-    {.oc = 16U, .inputLow = 0.F, .pdpdBias = true},
+    {.oc = 16U, .inputLow = 0.F, .pdpdBias = true, .expectJit = false},
     {.oc = 16U, .inputLow = -0.32F, .expectJit = false},
     {.oc = 16U, .inputLow = 0.F, .disableSnippets = true},
     {.oc = 16U, .inputLow = 0.F, .weightFakeQuantize = true},
