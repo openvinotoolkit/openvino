@@ -11231,6 +11231,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_causal_conv_with_state_silu_dilation) 
     test_case.run_with_tolerance_as_fp(1e-5f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_causal_conv_with_state_empty_state_update) {
+    const auto model = convert_model("com.microsoft/causal_conv_with_state_empty_state_update.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 2, 4}, {1.f, 2.f, 3.f, 4.f, -1.f, 0.f, 1.f, 2.f});
+    test_case.add_input<float>(Shape{2, 1, 2}, {1.f, 1.f, 2.f, -1.f});
+    test_case.add_expected_output<float>(
+        Shape{1, 2, 4},
+        {0.7310586f, 1.761594f, 3.928055f, 5.9851646f, 0.7310586f, 0.f, -0.1422776f, -0.2384058f});
+    test_case.add_expected_output<float>(Shape{1, 2, 2}, {3.f, 4.f, 1.f, 2.f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_causal_conv_with_state_channels_last_unsupported) {
     try {
         convert_model("com.microsoft/causal_conv_with_state_channels_last.onnx");

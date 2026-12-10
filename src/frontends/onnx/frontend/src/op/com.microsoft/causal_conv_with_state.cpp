@@ -44,7 +44,10 @@ ov::OutputVector causal_conv_with_state(const ov::frontend::onnx::Node& node) {
                          node.get_attribute_value<int64_t>("state_update_capacity", 0) == 0 &&
                          (state_channels_last == -1 || state_channels_last == 0),
                      "CausalConvWithState: CUDA-only extended attributes are not supported");
-    CHECK_VALID_NODE(node, node.get_outputs_size() <= 2, "CausalConvWithState: state_update output is not supported");
+    const auto num_outputs = node.get_outputs_size();
+    CHECK_VALID_NODE(node,
+                     num_outputs <= 2 || (num_outputs == 3 && node.get_output_names()[2].get().empty()),
+                     "CausalConvWithState: state_update output is not supported");
 
     const auto dilation = node.get_attribute_value<int64_t>("dilation", 1);
     CHECK_VALID_NODE(node, dilation >= 1, "CausalConvWithState: dilation must be >= 1");
@@ -118,6 +121,9 @@ ov::OutputVector causal_conv_with_state(const ov::frontend::onnx::Node& node) {
         v0::Constant::create(element::i64, Shape{1}, {1}),
         axis_2);
 
+    if (num_outputs == 3) {
+        return {y, present, std::make_shared<NullNode>()->output(0)};
+    }
     return {y, present};
 }
 
