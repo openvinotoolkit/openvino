@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <span>
 #include <thread>
 
@@ -46,12 +47,17 @@ struct PageToucher {
  * @param ptr          Page-aligned base address of the range.
  * @param size         Multiple of the system page size.
  * @param num_threads  Number of population jobs to split the range into; must be non-zero.
+ * @param keep_alive   Optional object kept alive until every chunk has been touched and released
+ *                     before the handle becomes ready (e.g. hints scoped to the population).
  *
  * Returns a handle that becomes ready once every chunk has been touched, or an invalid handle if
  * the work could not be scheduled (e.g. an allocation failure). The handle does not keep the
  * populated memory alive: the caller must keep it valid until the handle becomes ready.
  */
-PrefetchToken submit_page_toucher_tasks(void* ptr, size_t size, size_t num_threads) noexcept;
+PrefetchToken submit_page_toucher_tasks(void* ptr,
+                                        size_t size,
+                                        size_t num_threads,
+                                        std::shared_ptr<void> keep_alive = {}) noexcept;
 
 /**
  * @brief Clamps [offset, offset + size) to [0, mapping_size) and page-aligns the result, rounding
