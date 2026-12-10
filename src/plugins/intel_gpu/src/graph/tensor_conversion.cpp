@@ -107,6 +107,7 @@ std::shared_ptr<kernel_string> make_source(tensor_conversion_key key) {
 
 }  // namespace
 
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static): modifies members with OpenCL enabled
 void tensor_conversion::set_kernels(const std::vector<tensor_conversion_key>& keys,
                                     const std::vector<kernel::ptr>& kernels, const engine& engine) {
     OPENVINO_ASSERT(keys.size() == kernels.size(), "[GPU] State conversion kernel count mismatch");
