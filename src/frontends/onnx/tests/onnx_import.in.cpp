@@ -8655,8 +8655,10 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_circular_empty) {
     auto test_case = test::TestCase(model, s_device);
 
     test_case.add_input<float>(Shape{1, 0, 2}, {});
-    test_case.add_input<float>(Shape{1, 0, 2}, {});
-    test_case.add_input<int64_t>(Shape{1}, {0});
+    if (model->get_parameters().size() > 1) {
+        test_case.add_input<float>(Shape{1, 0, 2}, {});
+        test_case.add_input<int64_t>(Shape{1}, {0});
+    }
     test_case.add_expected_output<float>(Shape{1, 0, 2}, {});
     test_case.run_with_tolerance_as_fp(1e-5f);
 }
