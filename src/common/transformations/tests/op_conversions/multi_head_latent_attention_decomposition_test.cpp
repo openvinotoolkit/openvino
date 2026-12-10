@@ -14,6 +14,7 @@
 #include <random>
 #include <vector>
 
+#include "common_test_utils/mla_reference.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
@@ -45,7 +46,6 @@ struct MlaCase {
     float scale = 0.25f;
 };
 
-// float64 reference of ORT's MultiHeadLatentAttention CPU kernel (rows past total_rows are never read).
 void reference(const MlaCase& c,
                const std::vector<float>& q,
                const std::vector<float>& k,
@@ -53,41 +53,22 @@ void reference(const MlaCase& c,
                std::vector<float>& out,
                std::vector<float>& present,
                size_t present_len) {
-    const size_t N = c.num_heads, D = c.head_size, DV = c.v_head_size;
-    present.assign(c.batch * present_len * D, 0.0f);
-    out.assign(c.batch * c.seq * N * DV, 0.0f);
-    for (size_t b = 0; b < c.batch; ++b) {
-        const int64_t total_rows = c.seqlens_k[b] + 1;
-        const int64_t past_rows = (static_cast<int64_t>(c.seq) == c.total) ? 0 : total_rows - c.seq;
-        for (int64_t r = 0; r < std::min<int64_t>(past_rows, c.past_len); ++r)
-            std::copy_n(&past[(b * c.past_len + r) * D], D, &present[(b * present_len + r) * D]);
-        for (size_t s = 0; s < c.seq; ++s)
-            std::copy_n(&k[(b * c.seq + s) * D], D, &present[(b * present_len + past_rows + s) * D]);
-        for (size_t s = 0; s < c.seq; ++s) {
-            const int64_t limit = std::min<int64_t>(past_rows + s + 1, total_rows);
-            for (size_t h = 0; h < N; ++h) {
-                const float* qr = &q[((b * c.seq + s) * N + h) * D];
-                std::vector<double> scores(limit);
-                double mx = -1e300;
-                for (int64_t j = 0; j < limit; ++j) {
-                    double acc = 0;
-                    for (size_t d = 0; d < D; ++d)
-                        acc += double(qr[d]) * present[(b * present_len + j) * D + d];
-                    scores[j] = acc * c.scale;
-                    mx = std::max(mx, scores[j]);
-                }
-                double sum = 0;
-                for (auto& sc : scores)
-                    sum += (sc = std::exp(sc - mx));
-                for (size_t d = 0; d < DV; ++d) {
-                    double acc = 0;
-                    for (int64_t j = 0; j < limit; ++j)
-                        acc += scores[j] * present[(b * present_len + j) * D + c.v_offset + d];
-                    out[((b * c.seq + s) * N + h) * DV + d] = static_cast<float>(acc / sum);
-                }
-            }
-        }
-    }
+    ov::test::utils::mla_reference({c.batch,
+                                    c.seq,
+                                    c.past_len,
+                                    c.seqlens_k,
+                                    c.total,
+                                    c.num_heads,
+                                    c.head_size,
+                                    c.v_head_size,
+                                    c.v_offset,
+                                    c.scale},
+                                   q,
+                                   k,
+                                   past,
+                                   out,
+                                   present,
+                                   present_len);
 }
 
 struct MlaBuild {

@@ -11,6 +11,7 @@ set(COMMON_TEST_UTILS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/float_util.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/graph_comparator.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/matcher.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/mla_reference.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/ndarray.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/node_builders/activation.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/common_test_utils/node_builders/augru_cell.hpp
