@@ -44,8 +44,9 @@ void registerNPUWOptions(OptionsDesc& desc);
 void registerNPUWLLMOptions(OptionsDesc& desc);
 void registerNPUWKokoroOptions(OptionsDesc& desc);
 
-// Keeps only the entries whose keys are CACHED NPUW options (plus NPUW_WHISPER_EOS_TOKEN, see the TODO in npuw.cpp).
-Config::ConfigMap filterCachedNPUWOptions(const Config::ConfigMap& options);
+// Removes the NPUW options that make the plugin read or write files (NPUW_DUMP_*, NPUW_ONLINE_DUMP_PLAN,
+// NPUW_CACHE_DIR, NPUW_PLAN), so that a config read from an untrusted blob cannot point the plugin at a path.
+Config::ConfigMap dropFileAccessNPUWOptions(const Config::ConfigMap& options);
 
 #define DEFINE_NPUW_SIMPLE_OPT(Name, Type, DefaultValue, KeyLiteral) \
     struct Name final : OptionBase<Name, Type> {                     \

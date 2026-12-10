@@ -35,23 +35,23 @@ void intel_npu::registerNPUWKokoroOptions(OptionsDesc& desc) {
     });
 }
 
-intel_npu::Config::ConfigMap intel_npu::filterCachedNPUWOptions(const Config::ConfigMap& options) {
-    static const std::unordered_set<std::string> cached = [] {
-        std::unordered_set<std::string> keys;
-        for_each_cached_npuw_option([&](auto tag) {
-            using Opt = typename decltype(tag)::type;
-            keys.insert(std::string(Opt::key()));
-        });
-        // TODO: Mark NPUW_WHISPER_EOS_TOKEN as CACHED and drop this exception. It is baked into the compiled model
-        // (serialized as m_eos_token_id), but is UNCACHED today. Changing that alters the model cache key and
-        // invalidates existing NPUW caches once.
-        keys.insert(std::string(NPUW_WHISPER_EOS_TOKEN::key()));
-        return keys;
-    }();
+intel_npu::Config::ConfigMap intel_npu::dropFileAccessNPUWOptions(const Config::ConfigMap& options) {
+    // Keep in sync with the option definitions: any new option that reads or writes files must be listed here
+    static const std::unordered_set<std::string> file_access = {
+        std::string(NPUW_DUMP_FULL::key()),
+        std::string(NPUW_DUMP_SUBS::key()),
+        std::string(NPUW_DUMP_SUBS_DIR::key()),
+        std::string(NPUW_DUMP_SUBS_ON_FAIL::key()),
+        std::string(NPUW_DUMP_IO::key()),
+        std::string(NPUW_DUMP_IO_ITERS::key()),
+        std::string(NPUW_ONLINE_DUMP_PLAN::key()),
+        std::string(NPUW_CACHE_DIR::key()),
+        std::string(NPUW_PLAN::key()),
+    };
 
     Config::ConfigMap out;
     for (const auto& p : options) {
-        if (cached.count(p.first) != 0) {
+        if (file_access.count(p.first) == 0) {
             out.emplace(p);
         }
     }

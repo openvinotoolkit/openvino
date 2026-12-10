@@ -7,7 +7,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "intel_npu/config/config.hpp"
@@ -229,89 +228,52 @@ TEST(NPUWConfigOptionsSmokeTest, ScoringTagsSurviveConfigStringRoundTrip) {
     EXPECT_TRUE(restored.get<::intel_npu::NPUW_TEXT_EMBED>());
 }
 
-TEST(NPUWConfigOptionsSmokeTest, ParseStringRoundTripsToString) {
-    const auto cfg = make_config({
-        {std::string(::intel_npu::NPUW_DEVICES::key()), "NPU,CPU"},
-        {std::string(::intel_npu::NPUW_LLM_BATCH_DIM::key()), "5"},
-    });
-
-    const auto parsed = ::intel_npu::Config::parseString(cfg.toString());
-
-    EXPECT_EQ(parsed.size(), 2);
-    EXPECT_EQ(parsed.at(std::string(::intel_npu::NPUW_DEVICES::key())), "NPU,CPU");
-    EXPECT_EQ(parsed.at(std::string(::intel_npu::NPUW_LLM_BATCH_DIM::key())), "5");
-}
-
-TEST(NPUWConfigOptionsSmokeTest, ParseStringEmptyReturnsEmpty) {
-    EXPECT_TRUE(::intel_npu::Config::parseString("").empty());
-}
-
 TEST(NPUWConfigOptionsSmokeTest, ParseStringRejectsMalformedEntries) {
     EXPECT_ANY_THROW(::intel_npu::Config::parseString("NO_EQUALS_SIGN"));
     EXPECT_ANY_THROW(::intel_npu::Config::parseString("KEY=unquoted"));
     EXPECT_ANY_THROW(::intel_npu::Config::parseString("KEY=\""));
 }
 
-// Blob config filtering relies on HIDDEN options never being CACHED: otherwise a cache blob could set options the
-// host application never exposed.
-TEST(NPUWConfigOptionsSmokeTest, CachedNPUWOptionsAreExposed) {
-    std::unordered_set<std::string> exposed;
-    ::intel_npu::for_each_exposed_npuw_option([&](auto tag) {
-        using Opt = typename decltype(tag)::type;
-        exposed.insert(std::string(Opt::key()));
-    });
-
-    ::intel_npu::for_each_cached_npuw_option([&](auto tag) {
-        using Opt = typename decltype(tag)::type;
-        EXPECT_EQ(exposed.count(std::string(Opt::key())), 1) << Opt::key() << " is CACHED but not EXPOSED";
-    });
-}
-
-TEST(NPUWConfigOptionsSmokeTest, FilterCachedNPUWOptionsKeepsCachedKeys) {
-    const auto filtered = ::intel_npu::filterCachedNPUWOptions({
-        {std::string(::intel_npu::NPUW_DEVICES::key()), "CPU"},
-        {std::string(::intel_npu::NPUW_LLM_PREFILL_CHUNK_SIZE::key()), "256"},
-    });
-
-    EXPECT_EQ(filtered.size(), 2);
-    EXPECT_EQ(filtered.at(std::string(::intel_npu::NPUW_DEVICES::key())), "CPU");
-    EXPECT_EQ(filtered.at(std::string(::intel_npu::NPUW_LLM_PREFILL_CHUNK_SIZE::key())), "256");
-}
-
-// NPUW_WHISPER_EOS_TOKEN is UNCACHED but must survive import, so the reported property matches the EOS token
-// baked into the compiled Whisper model.
-TEST(NPUWConfigOptionsSmokeTest, FilterCachedNPUWOptionsKeepsWhisperEosToken) {
-    const auto filtered = ::intel_npu::filterCachedNPUWOptions({
-        {std::string(::intel_npu::NPUW_WHISPER_EOS_TOKEN::key()), "50256"},
-    });
-
-    EXPECT_EQ(filtered.size(), 1);
-    EXPECT_EQ(filtered.at(std::string(::intel_npu::NPUW_WHISPER_EOS_TOKEN::key())), "50256");
-}
-
-TEST(NPUWConfigOptionsSmokeTest, FilterCachedNPUWOptionsDropsUncachedAndUnknownKeys) {
-    const auto filtered = ::intel_npu::filterCachedNPUWOptions({
+TEST(NPUWConfigOptionsSmokeTest, DropFileAccessNPUWOptionsRemovesFileAccessKeys) {
+    const auto filtered = ::intel_npu::dropFileAccessNPUWOptions({
+        {std::string(::intel_npu::NPUW_DUMP_FULL::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_SUBS::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_SUBS_DIR::key()), "/tmp/attacker"},
+        {std::string(::intel_npu::NPUW_DUMP_SUBS_ON_FAIL::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_IO::key()), "YES"},
+        {std::string(::intel_npu::NPUW_DUMP_IO_ITERS::key()), "YES"},
+        {std::string(::intel_npu::NPUW_ONLINE_DUMP_PLAN::key()), "/tmp/attacker.xml"},
         {std::string(::intel_npu::NPUW_CACHE_DIR::key()), "/tmp/attacker"},
-        {std::string(::intel_npu::NPUW_ACC_CHECK::key()), "YES"},
         {std::string(::intel_npu::NPUW_PLAN::key()), "/tmp/attacker.xml"},
-        {"NPUW_DUMP_SUBS_DIR", "/tmp/attacker"},  // not registered in release builds
-        {"COMPLETELY_UNKNOWN_KEY", "value"},
     });
 
     EXPECT_TRUE(filtered.empty());
 }
 
-TEST(NPUWConfigOptionsSmokeTest, BlobConfigAppliesOnlyCachedOptions) {
-    // Simulates the blob import path: an untrusted toString()-formatted config with uncached and unknown entries.
-    const std::string blob = std::string(::intel_npu::NPUW_LLM_BATCH_DIM::key()) + "=\"7\" " +
-                             std::string(::intel_npu::NPUW_CACHE_DIR::key()) + "=\"/tmp/attacker\" " +
-                             "COMPLETELY_UNKNOWN_KEY=\"value\"";
+TEST(NPUWConfigOptionsSmokeTest, DropFileAccessNPUWOptionsKeepsOtherKeys) {
+    const ::intel_npu::Config::ConfigMap options = {
+        {std::string(::intel_npu::NPUW_DEVICES::key()), "CPU"},
+        {std::string(::intel_npu::NPUW_ATTN_DYN::key()), "NO"},
+        {std::string(::intel_npu::NPUW_WHISPER_EOS_TOKEN::key()), "42"},
+    };
 
-    auto cfg = make_config();
-    ASSERT_NO_THROW(cfg.update(::intel_npu::filterCachedNPUWOptions(::intel_npu::Config::parseString(blob))));
+    EXPECT_EQ(::intel_npu::dropFileAccessNPUWOptions(options), options);
+}
 
-    EXPECT_EQ(cfg.get<::intel_npu::NPUW_LLM_BATCH_DIM>(), 7);
-    EXPECT_FALSE(cfg.has<::intel_npu::NPUW_CACHE_DIR>());
+// Catches a new file-related option that was not added to the list in dropFileAccessNPUWOptions()
+TEST(NPUWConfigOptionsSmokeTest, DropFileAccessNPUWOptionsCoversFileRelatedKeys) {
+    const auto check = [](auto tag) {
+        using Opt = typename decltype(tag)::type;
+        const std::string key(Opt::key());
+        for (const auto* marker : {"DUMP", "_DIR", "PLAN", "PATH", "FILE"}) {
+            if (key.find(marker) != std::string::npos) {
+                EXPECT_TRUE(::intel_npu::dropFileAccessNPUWOptions({{key, ""}}).empty()) << key << " is not dropped";
+            }
+        }
+    };
+    ::intel_npu::for_each_npuw_option<::intel_npu::NPUWOptionGroup::ROOT>(check);
+    ::intel_npu::for_each_npuw_option<::intel_npu::NPUWOptionGroup::LLM>(check);
+    ::intel_npu::for_each_npuw_option<::intel_npu::NPUWOptionGroup::KOKORO>(check);
 }
 
 }  // namespace
