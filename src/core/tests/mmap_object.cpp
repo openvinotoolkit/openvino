@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -750,5 +751,38 @@ TEST_F(HintPrefetchAsyncTest, backward_access_after_async_is_correct) {
         ASSERT_EQ(base[i], data[i]) << "mismatch at offset " << i;
     }
 }
+
+#ifdef __linux__
+TEST_F(HintPrefetchAsyncTest, prefetch_drops_huge_page_advice_when_done) {
+    // The large-I/O hints must not outlive the prefetch: cold faults of later sparse readers of the mapping would
+    // otherwise read 4 MiB each. Expect no VMA of the file with the huge page flag ("hg") once the prefetch is done.
+    m_file_path = std::filesystem::path(utils::generateTestFilePrefix() + "_prefetch_async_vma.bin");
+    constexpr size_t file_size = 16 * 1024 * 1024;
+    const auto data = make_pattern(file_size);
+    write_file(data);
+    const auto file_name = std::filesystem::canonical(m_file_path).string();
+
+    auto mapped = load_mmap_object(m_file_path);
+    ASSERT_NE(mapped, nullptr);
+
+    if (const auto token = mapped->hint_prefetch(5 * 1024 * 1024 + 123, 6 * 1024 * 1024); token.valid()) {
+        token.wait();
+    }
+
+    std::ifstream smaps("/proc/self/smaps");
+    size_t file_vmas = 0;
+    bool in_file_vma = false;
+    for (std::string line; std::getline(smaps, line);) {
+        if (line.find('-') < line.find(' ') && line.find(':') > line.find(' ')) {  // VMA header line
+            in_file_vma = line.ends_with(file_name);
+            file_vmas += in_file_vma;
+        } else if (in_file_vma && line.starts_with("VmFlags:")) {
+            EXPECT_EQ(line.find(" hg"), std::string::npos) << line;
+        }
+    }
+    EXPECT_GT(file_vmas, 0u);
+    EXPECT_THAT(data, ElementsAreArray(mapped->data_as<uint8_t>(), mapped->size()));
+}
+#endif
 
 }  // namespace ov::test

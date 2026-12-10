@@ -120,10 +120,13 @@ private:
 // worker on a join.
 class CompletionLatch {
 public:
-    explicit CompletionLatch(size_t chunk_count) : m_remaining(chunk_count) {}
+    CompletionLatch(size_t chunk_count, std::shared_ptr<void> keep_alive)
+        : m_remaining(chunk_count),
+          m_keep_alive(std::move(keep_alive)) {}
 
     void count_down() noexcept {
         if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            m_keep_alive.reset();
             m_promise.set_value();
         }
     }
@@ -134,12 +137,16 @@ public:
 
 private:
     std::atomic<size_t> m_remaining;
+    std::shared_ptr<void> m_keep_alive;
     std::promise<void> m_promise;
 };
 
 }  // namespace
 
-PrefetchToken submit_page_toucher_tasks(void* ptr, size_t size, size_t num_threads) noexcept {
+PrefetchToken submit_page_toucher_tasks(void* ptr,
+                                        size_t size,
+                                        size_t num_threads,
+                                        std::shared_ptr<void> keep_alive) noexcept {
     try {
         const auto page_size = static_cast<size_t>(get_system_page_size());
         const auto chunk_size =
@@ -149,7 +156,7 @@ PrefetchToken submit_page_toucher_tasks(void* ptr, size_t size, size_t num_threa
             return {};
         }
 
-        auto latch = std::make_shared<CompletionLatch>(chunk_count);
+        auto latch = std::make_shared<CompletionLatch>(chunk_count, std::move(keep_alive));
         std::list<std::function<void()>> jobs;
         for (auto first = static_cast<const std::byte*>(ptr), last = first + size; first < last; first += chunk_size) {
             const auto chunk = MemoryView{first, std::min(chunk_size, static_cast<size_t>(last - first))};
