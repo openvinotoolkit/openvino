@@ -574,9 +574,8 @@ export interface InferRequest {
   };
   /**
    * It infers specified input(s) in the asynchronous mode.
-   * @param inputData An object with the key-value pairs where the key is the
-   * input name and value is a tensor or an array with tensors. If the model has
-   * multiple inputs, the Tensors must be passed in the correct order.
+   * @param inputData Either an object mapping input names to tensors, or an array
+   * of tensors in model input order.
    */
   inferAsync(
     inputData: { [inputName: string]: Tensor } | Tensor[],
@@ -737,8 +736,9 @@ export interface AsyncInferQueue {
    * Creates AsyncInferQueue.
    * @param compiledModel The compiledModel that will be used
    * to create InferRequests in the pool.
-   * @param jobs Number of InferRequest objects in the pool. If not provided,
-   * jobs number will be set automatically to the optimal number.
+   * @param jobs Number of InferRequest objects in the pool. Must be
+   * a non-negative integer. If not provided or set to 0, jobs number
+   * will be set automatically to the optimal number.
    */
   new (compiledModel: CompiledModel, jobs?: number): AsyncInferQueue;
   /**

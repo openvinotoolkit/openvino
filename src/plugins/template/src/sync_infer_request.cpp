@@ -199,6 +199,8 @@ void ov::template_plugin::InferRequest::infer_preprocess() {
                                                                                       tensor->get_shape());
             auto backend_tensor_impl = ov::get_tensor_impl(m_backend_input_tensors[i]);
             OPENVINO_ASSERT(backend_tensor_impl, "Failed to create backend tensor");
+            // `OPENVINO_ASSERT' above guarantees `backend_tensor_impl._ptr' is non-null
+            // coverity[null_field:FALSE]
             tensor->copy_to(backend_tensor_impl._ptr);
         }
     }
@@ -284,7 +286,7 @@ std::vector<ov::ProfilingInfo> ov::template_plugin::InferRequest::get_profiling_
     std::vector<ov::ProfilingInfo> info;
     const auto fill_profiling_info = [](const std::string& name,
                                         const std::chrono::duration<float, std::micro>& time) -> ov::ProfilingInfo {
-        ov::ProfilingInfo p_info;
+        ov::ProfilingInfo p_info{};
         p_info.status = ov::ProfilingInfo::Status::EXECUTED;
         p_info.node_name = name;
         p_info.cpu_time = p_info.real_time = std::chrono::duration_cast<std::chrono::milliseconds>(time);

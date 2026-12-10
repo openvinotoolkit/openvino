@@ -74,6 +74,35 @@ macro(ov_install_pdb target)
     endif()
 endmacro()
 
+#
+# ov_keep_debug_info_in_pdb(<target>...)
+#
+# When ENABLE_STATIC_LIBS_PDB is ON and embedded debug information (/Z7) is requested via
+# CMAKE_MSVC_DEBUG_INFORMATION_FORMAT, keeps the given targets and the object libraries archived
+# into them on a separate PDB (/Zi). Otherwise, the debug information format is left unchanged.
+#
+function(ov_keep_debug_info_in_pdb)
+    if(NOT ENABLE_STATIC_LIBS_PDB OR NOT MSVC OR NOT CMAKE_MSVC_DEBUG_INFORMATION_FORMAT MATCHES "Embedded")
+        return()
+    endif()
+
+    string(REPLACE "Embedded" "ProgramDatabase" debug_info_format "${CMAKE_MSVC_DEBUG_INFORMATION_FORMAT}")
+
+    foreach(target IN LISTS ARGN)
+        set(targets ${target})
+        get_target_property(sources ${target} SOURCES)
+        foreach(source IN LISTS sources)
+            if(source MATCHES "\\$<TARGET_OBJECTS:([^>]+)>")
+                if(TARGET "${CMAKE_MATCH_1}")
+                    list(APPEND targets "${CMAKE_MATCH_1}")
+                endif()
+            endif()
+        endforeach()
+
+        set_target_properties(${targets} PROPERTIES MSVC_DEBUG_INFORMATION_FORMAT "${debug_info_format}")
+    endforeach()
+endfunction()
+
 # Increments the global visited-epoch used by _ov_collect_static_deps_impl so
 # that per-target _OV_SDEP_SEEN_EPOCH flags from previous traversals are
 # implicitly invalidated without having to clear them.
@@ -164,46 +193,6 @@ macro(ov_install_static_deps _ov_isd_targets_var _ov_isd_comp)
     unset(_ov_isd_root)
     unset(_ov_isd_dep)
     unset(_ov_isd_all)
-endmacro()
-
-#
-# ov_register_static_deps_in_export(<targets-list-variable> <export-set-name>)
-#
-# Registers every target in <targets-list-variable> and all of their
-# non-imported transitive link dependencies into a NAMED export set without
-# the BUILD_SHARED_LIBS guard that ov_install_static_deps has.
-#
-macro(ov_register_static_deps_in_export _ov_rsde_targets_var _ov_rsde_export)
-    _ov_static_deps_new_epoch()
-    set_property(GLOBAL PROPERTY _OV_STATIC_DEP_RESULT "")
-    foreach(_ov_rsde_root IN LISTS ${_ov_rsde_targets_var})
-        if(TARGET "${_ov_rsde_root}")
-            _ov_collect_static_deps_impl("${_ov_rsde_root}")
-        endif()
-    endforeach()
-    get_property(_ov_rsde_all GLOBAL PROPERTY _OV_STATIC_DEP_RESULT)
-    foreach(_ov_rsde_dep IN LISTS _ov_rsde_all)
-        get_target_property(_ov_rsde_alias "${_ov_rsde_dep}" ALIASED_TARGET)
-        if(_ov_rsde_alias)
-            set(_ov_rsde_real "${_ov_rsde_alias}")
-        else()
-            set(_ov_rsde_real "${_ov_rsde_dep}")
-        endif()
-        get_target_property(_ov_rsde_imp "${_ov_rsde_real}" IMPORTED)
-        if(NOT _ov_rsde_imp)
-            install(TARGETS "${_ov_rsde_real}"
-                    EXPORT "${_ov_rsde_export}"
-                    ARCHIVE DESTINATION ${OV_CPACK_ARCHIVEDIR}
-                    COMPONENT ${OV_CPACK_COMP_CORE}
-                    ${OV_CPACK_COMP_CORE_EXCLUDE_ALL})
-        endif()
-    endforeach()
-    unset(_ov_rsde_root)
-    unset(_ov_rsde_dep)
-    unset(_ov_rsde_real)
-    unset(_ov_rsde_alias)
-    unset(_ov_rsde_imp)
-    unset(_ov_rsde_all)
 endmacro()
 
 #

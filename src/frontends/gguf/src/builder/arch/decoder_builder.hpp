@@ -9,38 +9,26 @@
 #include <string>
 #include <unordered_map>
 
+#include "builder/arch_registry.hpp"
 #include "builder/blocks/attention.hpp"
 #include "builder/decoder_config.hpp"
 #include "builder/graph_emitter.hpp"
-#include "builder/model_builder.hpp"
+#include "openvino/frontend/gguf/builder/model_builder.hpp"
 #include "quant/gguf.hpp"
 
-namespace ov {
-namespace frontend {
-namespace gguf {
+namespace ov::frontend::gguf {
 
-// Whole-model builder for the causal decoder family: the "llama family" of dense and MoE
-// decoder-only transformers (llama-3, qwen2/2.5/3, phi-3, minicpm, gemma 1-4, gpt-oss, OLMoE,
-// qwen3moe, the qwen35 hybrid Gated-DeltaNet stack, ...).
-//
-// ONE builder covers all of them. Per-architecture differences are resolved into DecoderConfig by
-// structural detection on the GGUF tensor table, so enabling a same-family architecture is a name
-// in arch_registry.cpp and no code here. This is a deliberate departure from llama.cpp's
-// one-file-per-architecture layout, which exists there because each architecture must enumerate
-// its tensors by hand; the GGUF frontend derives them instead.
-//
-// Emits the STATELESS graph: KV caches are plain model Parameters written by GGML_OP_SET_ROWS and
-// read back as Results, and every activation keeps ggml's rank-4 shape. A caller that wants an
-// OpenVINO KV cache registers ov::frontend::gguf::pass::MakeStateful as a transformation extension.
+// Whole-model topology for configured dense, expert and hybrid decoder layers.
 class DecoderBuilder : public ModelBuilder {
 public:
-    DecoderBuilder(const std::map<std::string, GGUFMetaData>& config,
-                   std::unordered_map<std::string, ov::Tensor>& weights,
-                   std::unordered_map<std::string, GgufTensorType>& qtypes);
+    DecoderBuilder(const BuildContext& context, const DecoderParameters& parameters);
 
     std::shared_ptr<GgufGraph> build() override;
 
 private:
+    // Draft builder for the NextN block, reusing the weight leaves `target` has emitted.
+    DecoderBuilder(const BuildContext& context, const DecoderParameters& parameters, const GraphEmitter* target);
+
     // Model inputs shared by every layer (tokens, positions, masks, KV update index).
     void build_inputs();
 
@@ -58,18 +46,23 @@ private:
 
     // Final norm, lm_head, and the optional logit scale / soft-cap.
     std::string build_head(const std::string& cur);
+    std::string build_gemma3n(const std::string& embeddings);
+    std::string build_eagle3(const std::string& embeddings);
+    std::string build_dflash(const std::string& embeddings);
+    bool selects_output_rows(int il) const {
+        return il == m_cfg.n_layer - 1 && !m_cfg.embedding_model && !m_cfg.classifier_head && !m_export_hidden;
+    }
+    std::string nextn_weight(const std::string& name) const;
+    std::string lm_head_weight() const;
 
+    BuildContext m_context;
+    DecoderParameters m_parameters;
     DecoderConfig m_cfg;
     GraphEmitter m_emit;
     blocks::KvCachePlan m_kv;
-
-    // Per-node output shapes are STATIC, like the cgraph decoder (which builds the graph for a
-    // concrete token length). We use a representative token length T; the translators emit dynamic
-    // reshapes (-1 / 0) where needed, and MakeStateful + the dynamic input Parameters carry the
-    // real dynamic-ness. T affects only the per-node shape metadata.
-    static constexpr int64_t T = 1;
+    bool m_draft = false;
+    int m_nextn_layer = -1;
+    bool m_export_hidden = false;
 };
 
-}  // namespace gguf
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::gguf

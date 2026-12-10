@@ -248,6 +248,9 @@ inline JitTerm ternary(const JitTerm& condition, const JitTerm& true_expr, const
 inline JitTerm isinf(const JitTerm& arg) {
     return JitTerm{"isinf(" + arg.str() + ")"};
 }
+inline JitTerm isnan(const JitTerm& arg) {
+    return JitTerm{"isnan(" + arg.str() + ")"};
+}
 inline JitTerm exp(const JitTerm& arg) {
     return JitTerm{"exp(" + arg.str() + ")"};
 }
@@ -339,7 +342,7 @@ inline JitTerm for_loop(const JitTerm& init, const JitTerm& condition, const Jit
     const JitTerm _for("for");
     return _for(JitTerm::concat("; ", init, condition, expression));
 }
-inline JitTerm operator"" _jit(const char* str, size_t /*unused*/) {
+inline JitTerm operator""_jit(const char* str, size_t /*unused*/) {
     return JitTerm{str};
 }
 

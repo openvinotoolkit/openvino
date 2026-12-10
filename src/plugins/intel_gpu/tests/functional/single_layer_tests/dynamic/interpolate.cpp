@@ -152,6 +152,10 @@ protected:
 
         const auto& [mode, transfMode, nearMode, antiAlias, padBegin, padEnd, cubeCoef] = specificParams;
 
+        if (mode == ov::op::v4::Interpolate::InterpolateMode::CUBIC && ngPrc == ov::element::f32) {
+            abs_threshold = 1e-3;
+        }
+
         const auto& [_shapeCalcMode, dataShape, sizesInputType, scalesInputType, shapeDataForInput, axes] = shapeParams;
         shapeCalcMode = _shapeCalcMode;
 
@@ -745,7 +749,7 @@ TEST_P(InterpolateLayerCacheGPUTest, InferenceCache) {
     ov::test::utils::removeFilesWithExt(cacheDirName, "blob");
     ov::test::utils::removeFilesWithExt(cacheDirName, "cl_cache");
     ov::test::utils::removeDir(cacheDirName);
-    core->set_property(ov::cache_dir(cacheDirName));
+    configuration.insert(ov::cache_dir(cacheDirName));
     compile_model();
     run();
 

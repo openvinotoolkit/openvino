@@ -69,6 +69,8 @@ struct custom_gpu_primitive_impl : typed_primitive_impl<custom_gpu_primitive> {
     using parent = typed_primitive_impl<custom_gpu_primitive>;
     using parent::parent;
 
+    bool is_cpu() const override { return false; }
+
     DECLARE_OBJECT_TYPE_SERIALIZATION(cldnn::ocl::custom_gpu_primitive_impl)
 
     std::shared_ptr<kernel_selector::cl_kernel_data> cl_kernel;
@@ -167,7 +169,7 @@ struct custom_gpu_primitive_impl : typed_primitive_impl<custom_gpu_primitive> {
         for (const auto& buf : instance.get_intermediates_memories()) {
             args.intermediates.push_back(buf);
         }
-        stream.set_arguments(*_kernels.front(), cl_kernel.get()->params, args);
+        stream.set_arguments(*_kernels.front(), cl_kernel->params, args);
     }
 
     event::ptr execute_impl(const std::vector<event::ptr>& events,
@@ -183,7 +185,7 @@ struct custom_gpu_primitive_impl : typed_primitive_impl<custom_gpu_primitive> {
         for (const auto& buf : instance.get_intermediates_memories()) {
             args.intermediates.push_back(buf);
         }
-        return stream.enqueue_kernel(*_kernels.front(), cl_kernel.get()->params, args, events, instance.is_output());
+        return stream.enqueue_kernel(*_kernels.front(), cl_kernel->params, args, events, instance.needs_completion_event());
     }
 
     std::vector<kernel::ptr> get_kernels() const override {
@@ -306,7 +308,7 @@ static void add_layout_to_jit(kernel_selector::jit_constants& mem_consts, const 
     // #define INPUT0_OFFSET 0
     auto offset =
         (pitches[0] * l.data_padding._lower_size[0]) + (pitches[1] * l.data_padding._lower_size[1]) +
-        (pitches[2] * l.data_padding._lower_size[3]) + (pitches[3] * l.data_padding._lower_size[2]);
+        (pitches[2] * l.data_padding._lower_size[2]) + (pitches[3] * l.data_padding._lower_size[3]);
     mem_consts.AddConstant(kernel_selector::MakeJitConstant(name + "_OFFSET", std::to_string(offset)));
 }
 
@@ -346,14 +348,18 @@ static std::unique_ptr<primitive_impl> create(const custom_gpu_primitive_node& a
     OPENVINO_ASSERT(orig_output_layout.is_static(), "out layouts should be static for create primitive_impl!");
 
     std::vector<size_t> gws, lws;
-    custom_gpu_primitive::update_work_group_size(orig_output_layout.get_partial_shape(),
-                                                 primitive->calcWgDimInputIdx,
-                                                 orig_output_layout.get_partial_shape(),
-                                                 primitive->globalSizeRules,
-                                                 primitive->localSizeRules,
-                                                 gws,
-                                                 lws);
+    if (primitive->calcWgDimInputIdx < 0) {
+        custom_gpu_primitive::update_work_group_size(orig_output_layout.get_partial_shape(),
+                                                     -1,
+                                                     {},
+                                                     primitive->globalSizeRules,
+                                                     primitive->localSizeRules,
+                                                     gws,
+                                                     lws);
+    }
 
+    // Input rules are resolved from the static logical shape in CreateCustomOp.
+    // A legacy BFYX layout can pad or move those axes before we get here.
     if (gws.empty()) {
         gws = primitive->gws;
     }

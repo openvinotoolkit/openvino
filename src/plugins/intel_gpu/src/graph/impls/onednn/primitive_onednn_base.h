@@ -10,6 +10,7 @@
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 #include "intel_gpu/runtime/file_util.hpp"
+#include "intel_gpu/runtime/engine_configuration.hpp"
 #include "to_string_utils.h"
 #include "utils.hpp"
 
@@ -51,7 +52,7 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
 
             _scratchpad_md = _pd.scratchpad_desc();
 
-            GPU_DEBUG_IF(config.get_verbose() >= 4) {
+            GPU_DEBUG_IF(ov::intel_gpu::ExecutionConfig::get_verbose() >= 4) {
                 if (_scratchpad_md.get_size() > 0) {
                     static std::atomic_llong total{0};
                     int64_t size = _scratchpad_md.get_size() / 1048576;
@@ -344,6 +345,9 @@ private:
         }
 
         std::string key_str(key.begin(), key.end());
+        // Partition the oneDNN cache per runtime so a blob built by one runtime is never
+        // loaded by the other (the driver-string difference alone is not a safe guard).
+        key_str += get_runtime_cache_tag();
         size_t hash = std::hash<std::string>()(key_str);
         return path + std::to_string(hash) + ".onednn.cl_cache";
     }
@@ -359,6 +363,10 @@ private:
             _prim = PrimType(_pd);
         } else {
             std::vector<uint8_t> key = _pd.get_cache_blob_id();
+            if (key.empty()) {  // runtime does not support cache blobs (e.g. SYCL)
+                _prim = PrimType(_pd);
+                return;
+            }
             assert(!key.empty());
 
             std::vector<uint8_t> cache;
@@ -382,7 +390,30 @@ private:
     }
 
 protected:
-    virtual bool optimized_out(typed_primitive_inst<PType>&) const { return false; }
+    // Returns an empty blob if the primitive does not support cache blob serialization.
+    std::vector<uint8_t> get_cache_blob() const {
+        std::vector<uint8_t> cache;
+        try {
+            cache = _prim.get_cache_blob();
+        } catch (const dnnl::error& e) {
+            if (e.status != dnnl_unimplemented) {
+                throw;
+            }
+        }
+        return cache;
+    }
+
+    // Falls back to constructing the primitive from _pd alone when the blob is empty.
+    PrimType make_primitive_from_blob(const std::vector<uint8_t>& cache_blob) const {
+        if (cache_blob.empty()) {
+            return PrimType(_pd);
+        }
+        return PrimType(_pd, cache_blob);
+    }
+
+    virtual bool optimized_out(typed_primitive_inst<PType>& /*unused*/) const {
+        return false;
+    }
 
     void configure_post_ops_arguments(typed_primitive_inst<PType>& instance, std::unordered_map<int, dnnl::memory>& args) const {
         auto& engine = instance.get_network().get_engine();
@@ -414,6 +445,7 @@ protected:
                 case onednn_post_op_type::binary_add:
                 case onednn_post_op_type::binary_sub:
                 case onednn_post_op_type::binary_mul:
+                case onednn_post_op_type::binary_mul_inplace:
                 case onednn_post_op_type::binary_max:
                 case onednn_post_op_type::binary_min:
                 case onednn_post_op_type::binary_div:
@@ -521,7 +553,7 @@ protected:
         return args;
     }
 
-    void init_kernels(const kernels_cache&, const kernel_impl_params&) override { }
+    void init_kernels(const kernels_cache& /*unused*/, const kernel_impl_params& /*unused*/) override {}
 
     void set_arguments_impl(typed_primitive_inst<PType>& instance) override {
         if (instance.can_be_optimized()) {
@@ -566,7 +598,18 @@ protected:
 #endif
                 _prim.execute(stream.get_onednn_stream(), _args[net_id]);
             } catch (dnnl::error& err) {
-                OPENVINO_THROW(err.what());
+                OPENVINO_THROW("[", instance.id(), "] ", err.what());
+            }
+
+            // Diagnostic: onednn primitives execute directly on the onednn stream and never pass through
+            // ocl_stream::enqueue_kernel, so force completion here too to surface async errors
+            // (e.g. CL_OUT_OF_RESOURCES) at this exact onednn primitive/layer.
+            GPU_DEBUG_IF(network.get_config().get_finish_after_enqueue()) {
+                try {
+                    stream.finish();
+                } catch (std::exception& err) {
+                    OPENVINO_THROW("[FINISH_AFTER_ENQUEUE][onednn] [", instance.id(), "] ", err.what());
+                }
             }
 
             if (_enable_profiling) {
@@ -590,12 +633,14 @@ protected:
                     event = stream.enqueue_marker({});
                 }
             }
+        } else if (instance.needs_completion_event()) {
+            event = stream.enqueue_marker({});
         }
 
         return event;
     }
 
-    std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params&) const override {
+    std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& /*unused*/) const override {
         if (_scratchpad_md.get_size() == 0) {
             return {};
         }

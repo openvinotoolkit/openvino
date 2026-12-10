@@ -5,6 +5,7 @@
 #ifdef OV_GPU_WITH_OCL_RT
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 
@@ -18,7 +19,9 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
@@ -72,6 +75,124 @@ std::ostream& operator<<(std::ostream& stream, RemoteTensorSharingType sharing_t
     return stream;
 }
 }  // namespace
+
+class OVRemotePermuteOutput_Test : public ov::test::TestsCommon, public testing::WithParamInterface<bool> {
+protected:
+    void* memory_handle(ov::Tensor tensor) {
+        if (GetParam()) {
+            auto usm_tensor = tensor.as<ov::intel_gpu::ocl::USMTensor>();
+            return usm_tensor.get();
+        }
+        auto buffer_tensor = tensor.as<ov::intel_gpu::ocl::ClBufferTensor>();
+        return buffer_tensor.get();
+    }
+
+    ov::CompiledModel compile_model(ov::Core& core, const ov::RemoteContext& context) {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, -1});
+        auto producer = std::make_shared<ov::op::v0::Relu>(input);
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 2, 1});
+        auto permute = std::make_shared<ov::op::v1::Transpose>(producer, order);
+        permute->set_friendly_name("permute");
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{permute}, ov::ParameterVector{input});
+        return core.compile_model(model, context, {ov::hint::inference_precision(ov::element::f32)});
+    }
+
+    void infer_and_check(ov::InferRequest& request,
+                         const ov::Shape& input_shape,
+                         const std::vector<float>& input_values,
+                         const std::vector<float>& expected) {
+        SCOPED_TRACE(testing::PrintToString(input_shape));
+        ov::Tensor input(ov::element::f32, input_shape);
+        ASSERT_EQ(input.get_size(), input_values.size());
+        std::copy(input_values.begin(), input_values.end(), input.data<float>());
+        request.set_input_tensor(input);
+        request.infer();
+        auto output = request.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), (ov::Shape{input_shape[0], input_shape[2], input_shape[1]}));
+        expect_values(output, expected);
+        for (size_t index = 0; index < input_values.size(); ++index) {
+            EXPECT_FLOAT_EQ(input.data<float>()[index], input_values[index]) << "Input index " << index;
+        }
+    }
+
+    void expect_values(const ov::Tensor& tensor, const std::vector<float>& expected) {
+        ov::Tensor actual(ov::element::f32, tensor.get_shape());
+        tensor.copy_to(actual);
+        ASSERT_EQ(actual.get_size(), expected.size());
+        for (size_t index = 0; index < expected.size(); ++index) {
+            EXPECT_FLOAT_EQ(actual.data<float>()[index], expected[index]) << "Output index " << index;
+        }
+    }
+};
+
+TEST_P(OVRemotePermuteOutput_Test, plugin_owned_output_grows_while_bound) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    OpenCL opencl(context);
+    if (GetParam() && !opencl.supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    auto compiled_model = compile_model(core, context);
+    auto request = compiled_model.create_infer_request();
+    auto output = GetParam() ? context.create_usm_host_tensor(ov::element::f32, {1, 3, 1})
+                             : context.create_tensor(ov::element::f32, {1, 3, 1});
+    request.set_output_tensor(output);
+    infer_and_check(request, {1, 1, 3}, {1, 2, 3}, {1, 2, 3});
+
+    const auto original_handle = memory_handle(output);
+    output.set_shape({1, 3, 2});
+    EXPECT_NE(memory_handle(output), original_handle);
+    infer_and_check(request, {1, 2, 3}, {4, 5, 6, 7, 8, 9}, {4, 7, 5, 8, 6, 9});
+    EXPECT_EQ(memory_handle(request.get_output_tensor()), memory_handle(output));
+
+    output.set_shape({1, 6, 1});
+    infer_and_check(request, {1, 1, 6}, {10, 11, 12, 13, 14, 15}, {10, 11, 12, 13, 14, 15});
+    EXPECT_EQ(memory_handle(request.get_output_tensor()), memory_handle(output));
+}
+
+TEST_P(OVRemotePermuteOutput_Test, imported_output_reshapes_without_reallocation) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    OpenCL opencl(context);
+    if (GetParam() && !opencl.supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    const size_t bytes = 6 * sizeof(float);
+    auto free_usm = [&opencl](void* memory) { opencl.free_mem(memory); };
+    std::unique_ptr<void, decltype(free_usm)> usm(GetParam() ? opencl.allocate_usm_host_buffer(bytes) : nullptr, free_usm);
+    cl::Buffer buffer;
+    if (!GetParam()) {
+        buffer = cl::Buffer(opencl._context, CL_MEM_READ_WRITE, bytes);
+    }
+    auto compiled_model = compile_model(core, context);
+    auto request = compiled_model.create_infer_request();
+    ov::RemoteTensor output;
+    if (GetParam()) {
+        output = context.create_tensor(ov::element::f32, {1, 6, 1}, usm.get());
+    } else {
+        output = context.create_tensor(ov::element::f32, {1, 6, 1}, buffer);
+    }
+    const auto original_handle = memory_handle(output);
+    request.set_output_tensor(output);
+    infer_and_check(request, {1, 1, 6}, {1, 2, 3, 4, 5, 6}, {1, 2, 3, 4, 5, 6});
+
+    output.set_shape({1, 3, 2});
+    infer_and_check(request, {1, 2, 3}, {7, 8, 9, 10, 11, 12}, {7, 10, 8, 11, 9, 12});
+    EXPECT_EQ(memory_handle(output), original_handle);
+    EXPECT_EQ(memory_handle(request.get_output_tensor()), original_handle);
+
+    output.set_shape({1, 6, 1});
+    const std::vector<float> retained_values{13, 14, 15, 16, 17, 18};
+    infer_and_check(request, {1, 1, 6}, retained_values, retained_values);
+    EXPECT_EQ(memory_handle(output), original_handle);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         OVRemotePermuteOutput_Test,
+                         testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "USMHost" : "OpenCLBuffer";
+                         });
 
 using RemoteTensorSharingTestOptionsParams = std::tuple<RemoteTensorSharingType, bool /*auto-batching*/, bool /*dynamic*/>;
 
@@ -625,6 +746,119 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::ValuesIn(ov_with_auto_batching),
         ::testing::ValuesIn(ov_dynamic)),
         OVRemoteTensorInputBlob_Test::getTestCaseName);
+
+TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+
+    // CPU_VA memory has to be cacheline aligned and its size a multiple of the cacheline, page alignment satisfies both
+    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    ASSERT_GT(page_size, 0u);
+    const ov::Shape shape{page_size / sizeof(float)};
+    const size_t element_count = ov::shape_size(shape);
+    const size_t byte_size = element_count * sizeof(float);
+
+    void* ptr = ov::util::aligned_alloc(byte_size, page_size);
+    ASSERT_NE(ptr, nullptr);
+    auto* data = static_cast<float*>(ptr);
+    for (size_t i = 0; i < element_count; ++i) {
+        data[i] = static_cast<float>(i);
+    }
+
+    {
+        const ov::AnyMap params{{ov::intel_gpu::shared_mem_type.name(), ov::intel_gpu::SharedMemType::CPU_VA},
+                                {ov::intel_gpu::cpu_va.name(), static_cast<ov::intel_gpu::gpu_handle_param>(ptr)},
+                                {ov::intel_gpu::cpu_va_size.name(), static_cast<int64_t>(byte_size)},
+                                {ov::intel_gpu::cpu_va_access.name(), ov::intel_gpu::AccessMode::READ}};
+        auto tensor = context.create_tensor(ov::element::f32, shape, params);
+
+        // get_params() must expose everything create_tensor() needs to wrap the same memory again:
+        // not only the address, but also the buffer size (mandatory for create_tensor) and the access mode.
+        const auto reported = tensor.get_params();
+        ASSERT_EQ(reported.count(ov::intel_gpu::cpu_va.name()), 1u);
+        ASSERT_EQ(reported.count(ov::intel_gpu::cpu_va_size.name()), 1u);
+        ASSERT_EQ(reported.count(ov::intel_gpu::cpu_va_access.name()), 1u);
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va.name()).as<ov::intel_gpu::gpu_handle_param>(), ptr);
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(byte_size));
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_access.name()).as<ov::intel_gpu::AccessMode>(),
+                  ov::intel_gpu::AccessMode::READ);
+
+        auto alias = context.create_tensor(ov::element::f32, shape, reported);
+        ov::Tensor host(ov::element::f32, shape);
+        alias.copy_to(host);
+        const auto* host_data = host.data<float>();
+        for (size_t i = 0; i < element_count; ++i) {
+            ASSERT_FLOAT_EQ(host_data[i], static_cast<float>(i)) << "Mismatch at index " << i;
+        }
+    }
+
+    ov::util::aligned_free(ptr);
+}
+
+TEST(OVRemoteTensorTests, smoke_cpuVaTensorDerivedSizeRoundTripReusesBuffer) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+
+    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    ASSERT_GT(page_size, 0u);
+    const ov::Shape shape{page_size / sizeof(float)};
+
+    void* ptr = ov::util::aligned_alloc(page_size, page_size);
+    ASSERT_NE(ptr, nullptr);
+
+    {
+        // Size -1 means "derive from the tensor shape"; the access mode is left at its READ_WRITE default
+        const ov::AnyMap params{{ov::intel_gpu::shared_mem_type.name(), ov::intel_gpu::SharedMemType::CPU_VA},
+                                {ov::intel_gpu::cpu_va.name(), static_cast<ov::intel_gpu::gpu_handle_param>(ptr)},
+                                {ov::intel_gpu::cpu_va_size.name(), static_cast<int64_t>(-1)}};
+        auto tensor = context.create_tensor(ov::element::f32, shape, params);
+
+        const auto reported = tensor.get_params();
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(page_size));
+        EXPECT_EQ(reported.at(ov::intel_gpu::cpu_va_access.name()).as<ov::intel_gpu::AccessMode>(), ov::intel_gpu::AccessMode::READ_WRITE);
+
+        // Wrapping the same memory again with the reported (explicit) size must reuse the already imported buffer
+        // instead of importing the same host memory into a second buffer.
+        auto alias = context.create_tensor(ov::element::f32, shape, reported);
+        EXPECT_EQ(alias.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>(),
+                  reported.at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>());
+    }
+
+    ov::util::aligned_free(ptr);
+}
+
+TEST(OVRemoteTensorTests, smoke_cpuVaTensorEmptyShapeReportsImportedSize) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+
+    const auto page_size = static_cast<size_t>(ov::util::get_system_page_size());
+    ASSERT_GT(page_size, 0u);
+    // An empty tensor imports its memory as if the zero dimension were 1, i.e. page_size bytes here
+    const ov::Shape shape{0, page_size / sizeof(float)};
+
+    void* ptr = ov::util::aligned_alloc(page_size, page_size);
+    ASSERT_NE(ptr, nullptr);
+
+    {
+        const ov::AnyMap params{{ov::intel_gpu::shared_mem_type.name(), ov::intel_gpu::SharedMemType::CPU_VA},
+                                {ov::intel_gpu::cpu_va.name(), static_cast<ov::intel_gpu::gpu_handle_param>(ptr)},
+                                {ov::intel_gpu::cpu_va_size.name(), static_cast<int64_t>(-1)}};
+        auto first = context.create_tensor(ov::element::f32, shape, params);
+        // The second tensor is served from the memory cache and must report the same imported size
+        auto second = context.create_tensor(ov::element::f32, shape, params);
+        for (const auto& tensor : {first, second}) {
+            EXPECT_EQ(tensor.get_params().at(ov::intel_gpu::cpu_va_size.name()).as<int64_t>(), static_cast<int64_t>(page_size));
+        }
+
+        // The reported parameters must be usable to wrap the memory again
+        ov::RemoteTensor alias;
+        OV_ASSERT_NO_THROW(alias = context.create_tensor(ov::element::f32, shape, second.get_params()));
+        EXPECT_EQ(alias.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>(),
+                  first.get_params().at(ov::intel_gpu::mem_handle.name()).as<ov::intel_gpu::gpu_handle_param>());
+    }
+
+    ov::util::aligned_free(ptr);
+}
 
 TEST(OVRemoteTensorTests, smoke_MixedTensorTypes) {
 #if defined(ANDROID)
@@ -2517,6 +2751,84 @@ TEST(RemoteTensor, smoke_CopyToEmptyTensor) {
                                   ov::Exception,
                                   "Check '_impl != nullptr' failed");
 }
+
+TEST(RemoteTensor, smoke_CopyScalar) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const ov::Shape scalar_shape{};
+    constexpr float expected = 3.25f;
+
+    ov::Tensor input(ov::element::f32, scalar_shape);
+    *input.data<float>() = expected;
+    ov::Tensor output(ov::element::f32, scalar_shape);
+    *output.data<float>() = 0.0f;
+
+    auto remote = context.create_tensor(ov::element::f32, scalar_shape);
+    auto peer = context.create_tensor(ov::element::f32, scalar_shape);
+    remote.copy_from(input);
+    remote.copy_to(peer);
+    peer.copy_to(output);
+
+    ASSERT_EQ(output.get_shape(), scalar_shape);
+    EXPECT_FLOAT_EQ(*output.data<float>(), expected);
+}
+
+using SubByteTensorParams = std::tuple<ov::element::Type, ov::Shape>;
+
+struct RemoteTensorSubByteStrides : ::testing::TestWithParam<SubByteTensorParams> {
+    static std::string getTestCaseName(const ::testing::TestParamInfo<SubByteTensorParams>& obj) {
+        const auto& [et, shape] = obj.param;
+        std::ostringstream name;
+        name << et;
+        for (const auto dim : shape)
+            name << "_" << dim;
+        return name.str();
+    }
+};
+
+TEST_P(RemoteTensorSubByteStrides, smoke_StridesAndCopy) {
+#if defined(ANDROID)
+    GTEST_SKIP();
+#endif
+    const auto& [et, shape] = GetParam();
+    auto core = ov::Core();
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto is_byte_aligned = (shape.back() * et.bitwidth()) % 8 == 0;
+
+    auto remote_tensor = context.create_tensor(et, shape);
+    auto host_tensor = context.create_host_tensor(et, shape);
+    EXPECT_TRUE(remote_tensor.is_continuous());
+    EXPECT_TRUE(host_tensor.is_continuous());
+
+    if (is_byte_aligned) {
+        const auto expected_strides = ov::Tensor(et, shape).get_strides();
+        EXPECT_EQ(remote_tensor.get_strides(), expected_strides);
+        EXPECT_EQ(host_tensor.get_strides(), expected_strides);
+    } else {
+        EXPECT_TRUE(remote_tensor.get_strides().empty());
+        EXPECT_TRUE(host_tensor.get_strides().empty());
+    }
+
+    auto* src = static_cast<uint8_t*>(host_tensor.data());
+    for (size_t i = 0; i < host_tensor.get_byte_size(); ++i)
+        src[i] = static_cast<uint8_t>(i * 7 + 3);
+
+    ov::Tensor dst(et, shape);
+    OV_ASSERT_NO_THROW(host_tensor.copy_to(dst));
+    ASSERT_EQ(dst.get_byte_size(), host_tensor.get_byte_size());
+    EXPECT_EQ(0, std::memcmp(dst.data(), host_tensor.data(), dst.get_byte_size()));
+
+    ov::Tensor result(et, shape);
+    OV_ASSERT_NO_THROW(host_tensor.copy_to(remote_tensor));
+    OV_ASSERT_NO_THROW(remote_tensor.copy_to(result));
+    EXPECT_EQ(0, std::memcmp(result.data(), host_tensor.data(), result.get_byte_size()));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_RemoteTensorSubByteStrides,
+                         RemoteTensorSubByteStrides,
+                         ::testing::Combine(::testing::Values(ov::element::u1, ov::element::u2, ov::element::u4, ov::element::i4),
+                                            ::testing::Values(ov::Shape{16}, ov::Shape{2, 3, 8}, ov::Shape{1, 4, 32}, ov::Shape{3, 5})),
+                         RemoteTensorSubByteStrides::getTestCaseName);
 
 TEST(RemoteTensor, smoke_EmptyRoiTensor) {
 #if defined(ANDROID)

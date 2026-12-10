@@ -55,7 +55,7 @@ jobs:
           component_pattern: "category: (.*)"
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           skip_when_only_listed_labels_set: 'docs'
-          skip_when_only_listed_files_changed: '*.md,*.rst,*.png,*.jpg,*.svg,.github/workflows/ci-doctor.lock.yml,.github/workflows/ci-doctor-mq.lock.yml'
+          skip_when_only_listed_files_changed: '*.md,*.rst,*.png,*.jpg,*.svg'
 
       - name: Show affected components
         run: |
@@ -96,10 +96,11 @@ jobs:
 
   Build:
     needs: [Docker, Smart_CI]
-    if: "!needs.smart_ci.outputs.skip_workflow"
+    if: ${{ !needs.smart_ci.outputs.skip_workflow }}
     uses: ./.github/workflows/job_build_linux.yml
     with:
       runner: 'aks-linux-16-cores-32gb'
+      cmake-build-parallel-level: '15'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       event-name: ${{ github.event_name }}
@@ -176,7 +177,7 @@ jobs:
 
   LLM_Accuracy_CPU:
     name: LLM accuracy CPU tests
-    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers, Openvino_genai ]
     if: |
       github.event_name != 'schedule' && (
         fromJSON(needs.smart_ci.outputs.affected_components).CPU ||
@@ -190,11 +191,12 @@ jobs:
       device: 'CPU'
       test-suffix: 'CPU'
       use-pip-proxy: true
+      use-hf-proxy: true
       timeout-minutes: 30
 
   LLM_Accuracy_iGPU:
     name: LLM accuracy iGPU tests
-    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers, Openvino_genai ]
     if: |
       github.event_name != 'schedule' && (
         fromJSON(needs.smart_ci.outputs.affected_components).GPU ||
@@ -213,7 +215,7 @@ jobs:
 
   LLM_Accuracy_dGPU:
     name: LLM accuracy dGPU tests
-    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers ]
+    needs: [ Docker, Build, Smart_CI, Openvino_tokenizers, Openvino_genai ]
     if: |
       github.event_name == 'push' && (
         fromJSON(needs.smart_ci.outputs.affected_components).GPU ||
@@ -222,7 +224,7 @@ jobs:
       )
     uses: ./.github/workflows/job_llm_accuracy_tests.yml
     with:
-      runner: '{"group": "Intel-GPU", "labels": ["self-hosted", "dgpu", "Arc-B50", "Battlemage", "Linux"]}'
+      runner: '{"group": "Intel-GPU", "labels": ["self-hosted", "dgpu", "BMG-precommit", "Linux"]}'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64_dgpu }}
       container-options: '--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129'
       device: 'GPU'
@@ -248,6 +250,19 @@ jobs:
     uses: ./.github/workflows/job_pytorch_fx_layer_tests.yml
     with:
       runner: 'aks-linux-4-cores-16gb'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
+      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
+      python-version: '3.12'
+
+  vLLM_Tests:
+    name: vLLM tests
+    needs: [ Docker, Build, Smart_CI ]
+    # Installs vllm-cpu and downloads a model, so keep it out of the nightly
+    # scope.
+    if: ${{ github.event_name != 'schedule' && fromJSON(needs.smart_ci.outputs.affected_components).PyTorch_FE.test }}
+    uses: ./.github/workflows/job_vllm_tests.yml
+    with:
+      runner: 'aks-linux-16-cores-32gb'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64 }}
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
       python-version: '3.12'
@@ -294,8 +309,27 @@ jobs:
         fromJSON(needs.smart_ci.outputs.affected_components).Core
       )
 
-  dGPU_B50_Nightly:
-    name: dGPU Arc-B50 Tests Nightly
+  Openvino_genai:
+    name: OpenVINO GenAI
+    needs: [ Build, Smart_CI, Docker, Openvino_tokenizers ]
+    uses: ./.github/workflows/job_genai.yml
+    with:
+      runner: 'aks-linux-4-cores-16gb'
+      shell: bash
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
+      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
+      python-version: '3.12'
+      target-branch: ${{ inputs.target-branch }}
+    if: |
+      github.event_name != 'schedule' && (
+        fromJSON(needs.smart_ci.outputs.affected_components).CPU ||
+        fromJSON(needs.smart_ci.outputs.affected_components).GPU ||
+        fromJSON(needs.smart_ci.outputs.affected_components).transformations ||
+        fromJSON(needs.smart_ci.outputs.affected_components).Core
+      )
+
+  dGPU_BMG_Nightly:
+    name: dGPU Arc-BMG Tests Nightly
     needs: [ Build, Smart_CI, Docker ]
     uses: ./.github/workflows/job_gpu_tests.yml
     strategy:
@@ -306,33 +340,15 @@ jobs:
     with:
       device: 'dgpu'
       test_type: ${{ matrix.TEST_TYPE }}
-      runner: "[ 'self-hosted', 'dgpu', 'Arc-B50', 'Battlemage', 'Linux' ]"
+      runner: "[ 'self-hosted', 'dgpu', 'BMG-precommit', 'Linux' ]"
       runner-group: 'Intel-GPU'
       image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64_dgpu }}
       options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129"
     if: ${{ github.event_name == 'schedule' }}
 
-  dGPU_B580_Nightly:
-      name: dGPU Arc-B580 Tests Nightly
-      needs: [ Build, Smart_CI, Docker ]
-      uses: ./.github/workflows/job_gpu_tests.yml
-      strategy:
-        max-parallel: 2
-        fail-fast: false
-        matrix:
-          TEST_TYPE: ['unit', 'func']
-      with:
-        device: 'dgpu'
-        test_type: ${{ matrix.TEST_TYPE }}
-        runner: "[ 'self-hosted', 'dgpu', 'Arc-B580', 'Battlemage', 'Linux' ]"
-        runner-group: 'Intel-GPU'
-        image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_24_04_x64_dgpu }}
-        options: "--group-add 44 --group-add 993 --device /dev/dri/renderD129:/dev/dri/renderD129"
-      if: ${{ github.event_name == 'schedule' }}
-
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_24
-    needs: [Smart_CI, Build, Debian_Packages, Samples, Python_Unit_Tests, Pytorch_Layer_Tests, TensorFlow_Layer_Tests, Openvino_tokenizers, LLM_Accuracy_CPU, LLM_Accuracy_iGPU]
+    needs: [Smart_CI, Build, Debian_Packages, Samples, Python_Unit_Tests, Pytorch_Layer_Tests, TensorFlow_Layer_Tests, Openvino_tokenizers, Openvino_genai, LLM_Accuracy_CPU, LLM_Accuracy_iGPU]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:

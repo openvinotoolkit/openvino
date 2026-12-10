@@ -5,6 +5,7 @@
 #include "intel_gpu/graph/network.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -12,9 +13,11 @@
 #include <set>
 #include <stack>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "assign_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
 #include "debug_helper.hpp"
@@ -30,7 +33,11 @@
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/lora.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
+#include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
+#include "intel_gpu/primitives/scatter_nd_update.hpp"
+#include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/engine.hpp"
@@ -40,6 +47,7 @@
 #include "intel_gpu/runtime/memory.hpp"
 #include "intel_gpu/runtime/stream.hpp"
 #include "kv_cache_inst.h"
+#include "loop_inst.h"
 #include "mutable_data_inst.h"
 #include "openvino/util/env_util.hpp"
 #include "paged_attention_inst.h"
@@ -48,18 +56,54 @@
 #include "program_helpers.h"
 #include "read_value_inst.h"
 #include "reshape_inst.h"
+#include "stateless_kv_inst.h"
 #include "to_string_utils.h"
+#ifdef ENABLE_MLIR_FOR_GPU
+#    include "plugin/transformations/mlir/interface/gpu_runtime.hpp"
+#endif
 #ifdef GPU_DEBUG_CONFIG
 #    include <sys/stat.h>
 
 #    include <chrono>
 #    include <filesystem>
-#    include <fstream>
 #    include <thread>
 #endif
 
 namespace cldnn {
 namespace {
+
+// A runtime-skippable permute or scatter update may still execute once its concrete shape is known (a scatter update does
+// whenever it has updates). It then reads its input while writing its output, so a remote output is bound to the node,
+// not through it to its input producer.
+bool stops_remote_output_chain(const program_node& node) {
+    return node.is_runtime_skippable() && (node.is_type<permute>() || node.is_type<scatter_update>() ||
+                                           node.is_type<scatter_elements_update>() || node.is_type<scatter_nd_update>());
+}
+
+// Check if layouts are the same after expanding the lower-rank shape with ones
+bool compare_expanded_layout(layout left, layout right) {
+    auto left_shape = left.get_partial_shape();
+    auto right_shape = right.get_partial_shape();
+
+    // Fall back to strict equality for dynamic shapes
+    if (left_shape.rank().is_dynamic() || right_shape.rank().is_dynamic()) {
+        return left == right;
+    }
+
+    const size_t max_rank = std::max(left_shape.size(), right_shape.size());
+    auto expand_with_trailing_ones = [max_rank](ov::PartialShape& shape) {
+        while (shape.size() < max_rank) {
+            shape.push_back(ov::Dimension(1));
+        }
+    };
+    expand_with_trailing_ones(left_shape);
+    expand_with_trailing_ones(right_shape);
+
+    left.set_partial_shape(left_shape);
+    right.set_partial_shape(right_shape);
+
+    return left == right;
+}
 
 #ifdef GPU_DEBUG_CONFIG
 void dump_perf_data_raw(std::string dump_path, bool per_iter_mode, const std::list<std::shared_ptr<primitive_inst>>& exec_order) {
@@ -104,13 +148,14 @@ void dump_perf_data_raw(std::string dump_path, bool per_iter_mode, const std::li
                     return a_info.memalloc_info.length() < b_info.memalloc_info.length();
                 }
 
+                // count() throws for dynamic layouts, which the entries of dynamic loop bodies can have
                 size_t total_out_size_a = 0;
                 size_t total_out_size_b = 0;
                 for (const auto& ol : a_info.output_layouts) {
-                    total_out_size_a += ol.count();
+                    total_out_size_a += ol.is_static() ? ol.count() : 0;
                 }
                 for (const auto& ol : b_info.output_layouts) {
-                    total_out_size_b += ol.count();
+                    total_out_size_b += ol.is_static() ? ol.count() : 0;
                 }
                 return total_out_size_a < total_out_size_b;
             });
@@ -244,9 +289,21 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     configure_primitives_second_output();
     build_insts_deps();
     build_exec_order();
+    // Impls are created ahead only when at least two are created at once, which needs two streams in the task executor
+    _create_static_impls_ahead = _is_dynamic && get_config().get_runtime_impl_creation_threads() >= 2 && _program->get_task_executor() != nullptr &&
+                                 _program->get_task_executor()->get_streams_num() >= 2 &&
+                                 std::any_of(_exec_order.begin(), _exec_order.end(), [](const std::shared_ptr<primitive_inst>& inst) {
+                                     return inst->can_create_static_impl_ahead();
+                                 });
     validate_primitives();
     preallocate_shape_info_buffers();
     add_default_output_chains();
+    prepare_record_replay();
+#ifdef ENABLE_MLIR_FOR_GPU
+    if (ov::intel_gpu::mlir::MLIRGpuRuntime::create) {
+        _gc_runtime = ov::intel_gpu::mlir::MLIRGpuRuntime::create(*_stream, _engine);
+    }
+#endif
 }
 
 network::network(program::ptr program, bool is_internal, bool is_primary_stream)
@@ -258,13 +315,6 @@ network::network(engine& engine,
                  bool is_internal,
                  std::shared_ptr<ov::threading::IStreamsExecutor> task_executor)
     : network(program::build_program(engine, topo, config, task_executor, is_internal), is_internal, true) {}
-
-network::network(engine& engine,
-                 const std::set<std::shared_ptr<program_node>>& nodes,
-                 const ExecutionConfig& config,
-                 std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                 bool is_internal)
-    : network(program::build_program(engine, nodes, config, task_executor, is_internal), is_internal, true) {}
 
 network::network(program::ptr program, uint16_t stream_id)
     : network(program, program->get_engine().create_stream(program->get_config()), false, stream_id == 0) {}
@@ -308,14 +358,6 @@ network::ptr network::build_network(engine& engine,
                                     std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
                                     bool is_internal) {
     return std::make_shared<network>(engine, topology, config, is_internal, task_executor);
-}
-
-network::ptr network::build_network(engine& engine,
-                                    const std::set<std::shared_ptr<program_node>>& nodes,
-                                    const ExecutionConfig& config,
-                                    std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                                    bool is_internal) {
-    return std::make_shared<network>(engine, nodes, config, task_executor, is_internal);
 }
 
 void network::validate_primitives() {
@@ -369,6 +411,10 @@ void network::set_arguments() {
         if (!prim->is_dynamic()) {
             bool can_set_args = true;
             for (const auto& dep : prim->dependencies()) {
+                if (prim->is_output() && prim->type() == reorder::type_id() && dep.first->type() == stateless_kv::type_id()) {
+                    can_set_args = false;
+                    break;
+                }
                 // Skip set args for nodes with dynamic & optimized_out dependency
                 // This is needed to handle dynamic -> static cases like
                 // (dynamic) -> reshape -> (static) -> some_op
@@ -393,7 +439,7 @@ void network::set_arguments() {
     _reset_arguments = false;
 }
 
-void network::reset_execution(bool wait) {
+void network::reset_execution(bool wait) const {
     if (wait) {
         get_stream().finish();
     }
@@ -407,8 +453,17 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
         CLDNN_ERROR_MESSAGE(id, "primitive " + id + " is not an input");
     }
     auto input = std::static_pointer_cast<input_layout_inst>(primitive_inst);
-    const bool was_unallocated = !input->output_memory_ptr();
+    const auto prev_mem = input->output_memory_ptr();
+    const bool was_unallocated = !prev_mem;
     auto ev = input->set_data(data, need_to_check_memory_to_set);
+
+    const auto new_mem = input->output_memory_ptr();
+    const bool same_buffer = prev_mem && new_mem &&
+                             get_engine().is_the_same_buffer(*prev_mem, *new_mem) &&
+                             compare_expanded_layout(prev_mem->get_layout(), new_mem->get_layout());
+    if (!same_buffer) {
+        invalidate_recording();
+    }
 
     if (was_unallocated) {
         // The initial set_arguments() skipped nodes whose dep buffer was null —
@@ -435,7 +490,7 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
 void network::add_default_output_chains() {
     GPU_DEBUG_DEFINE_MEM_LOGGER("add_default_output_chains");
     for (auto& output : _outputs) {
-        add_output_chain(output);
+        _output_chains.emplace(output->id(), build_output_chain(output, false));
     }
 }
 
@@ -488,7 +543,7 @@ void network::calculate_weights_cache_capacity() {
     }
 }
 
-network::output_chains_map::iterator network::add_output_chain(std::shared_ptr<primitive_inst>& p_inst) {
+std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote) {
     std::vector<primitive_inst*> chain;
     std::stack<const primitive_inst*> candidates;
     auto& eng = get_engine();
@@ -543,6 +598,10 @@ network::output_chains_map::iterator network::add_output_chain(std::shared_ptr<p
             add_mdata_chain(nc_cand);
         }
 
+        if (is_remote && stops_remote_output_chain(cand->get_node())) {
+            continue;
+        }
+
         for (const auto& dep : cand->dependencies()) {
             if (dep.first->can_be_optimized()) {
                 candidates.push(dep.first);
@@ -562,43 +621,84 @@ network::output_chains_map::iterator network::add_output_chain(std::shared_ptr<p
 
     std::sort(chain.begin(), chain.end());
     chain.erase(std::unique(chain.begin(), chain.end()), chain.end());
-    return _output_chains.insert({p_inst->id(), chain}).first;
+    return chain;
 }
 
 std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memory::ptr mem_new, bool is_remote) {
+    OPENVINO_ASSERT(mem_new != nullptr, "[GPU] Cannot set null output memory for ", id);
     GPU_DEBUG_TRACE_DETAIL << "Set output " << id << " " << mem_new->get_layout().to_short_string() << std::endl;
     std::vector<event::ptr> ret_ev;
     std::shared_ptr<primitive_inst> p_inst = find_primitive(id);
+
+    const auto prev_out = p_inst->output_memory_ptr();
+    const bool same_buffer =
+        prev_out && get_engine().is_the_same_buffer(*prev_out, *mem_new) && compare_expanded_layout(prev_out->get_layout(), mem_new->get_layout());
+    if (!same_buffer) {
+        invalidate_recording();
+    }
 
     auto iter = std::find(_outputs.begin(), _outputs.end(), p_inst);
     if (iter == _outputs.end()) {
         throw std::runtime_error("primitive: " + id + " is not a network output");
     }
 
-    if (is_remote) {
-        _output_remote_mem_ptrs[id] = mem_new;
+    auto& eng = get_engine();
+    // Remote outputs need a conservative chain because a runtime-skippable
+    // permute or scatter update may become executable after shape inference.
+    // Build before invalidation: the chain is filtered by the output's current buffer.
+    auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
+    auto o_iter = output_chains.find(id);
+    if (o_iter == output_chains.end()) {
+        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote)).first;
     }
 
-    auto& eng = get_engine();
-    // locate primitive chain for this output
-    // if no chain found - add it
-    auto o_iter = _output_chains.find(id);
-    if (o_iter == _output_chains.end()) {
-        o_iter = add_output_chain(p_inst);
+    if (is_remote && p_inst->is_dynamic()) {
+        const auto bound_it = _bound_user_output_memory.find(id);
+        if (bound_it == _bound_user_output_memory.end() || !bound_it->second) {
+            invalidate_ext_block_compute_nodes(id);
+        } else if (!eng.is_the_same_buffer(*bound_it->second, *mem_new) || bound_it->second->size() != mem_new->size()) {
+            release_user_output_memory(id);
+        }
+    }
+    if (is_remote) {
+        _output_remote_mem_ptrs[id] = mem_new;
+        _bound_user_output_memory[id] = mem_new;
+    } else {
+        _output_remote_mem_ptrs.erase(id);
+        _bound_user_output_memory.erase(id);
     }
 
     for (auto& prim : o_iter->second) {
         auto mem = mem_new;
-        if (!prim->is_dynamic() && mem_new && prim->output_memory_ptr()) {
+        if (!prim->is_dynamic() && prim->output_memory_ptr()) {
             mem = eng.reinterpret_buffer(*mem_new, prim->output_memory().get_layout());
         }
 
         ret_ev.push_back(prim->set_output_memory(mem, (!prim->is_dynamic() || !is_remote)));
-        if (!_reset_arguments &&
+        // Dynamic output changes are marked by set_output_memory; bind arguments once input memory is ready.
+        if (!_reset_arguments && !prim->is_dynamic() &&
             (prim->type() != cldnn::data::type_id() && (prim->type() != cldnn::mutable_data::type_id() || !prim->dependencies().empty()))) {
             prim->set_arguments();
         }
     }
+
+    if (is_remote) {
+        for (auto* prim : o_iter->second) {
+            if (!prim->get_node().is_type<permute>() || !prim->get_node().is_runtime_skippable() || prim->dependencies().empty()) {
+                continue;
+            }
+
+            // A remote-bound permute may later execute instead of skip after concrete shape inference.
+            // Invalidate its producer's current output lazily so realloc_outputs() can either borrow
+            // the new remote destination or allocate separate producer memory with the final layout.
+            auto producer = find_primitive(prim->dependencies().front().first->id());
+            if (producer->is_dynamic() && !producer->can_be_optimized() && !producer->has_inner_networks() &&
+                (!producer->output_memory_ptr() || !eng.is_the_same_buffer(*producer->output_memory_ptr(), *mem_new))) {
+                producer->request_output_reallocation();
+            }
+        }
+    }
+
     return ret_ev;
 }
 
@@ -618,16 +718,83 @@ bool network::does_node_need_lockable_output(const primitive_id& id) const {
 
     const auto& node = prim_inst->get_node();
     if (node.is_type<input_layout>()) {
-        for (const auto& user : node.get_users()) {
+        const auto& users = node.get_users();
+        return std::any_of(users.begin(), users.end(), [&node](const auto& user) {
             const auto& lockable_input_ids = user->get_lockable_input_ids();
-            if (lockable_input_ids.count(user->get_dependency_index(node)) != 0u) {
-                return true;
-            }
-        }
-
-        return false;
+            return lockable_input_ids.count(user->get_dependency_index(node)) != 0U;
+        });
     }
     return prim_inst->get_impl() ? prim_inst->get_impl()->is_cpu() : true;
+}
+
+bool network::may_alias(const primitive_id& output_id, const primitive_id& input_id) const {
+    const auto output = find_primitive(output_id);
+    const auto input = find_primitive(input_id);
+    if (!output->is_output() || !input->is_input()) {
+        return false;
+    }
+
+    // Processing order doesn't serialize independent readers of the input with the writer on an out-of-order queue.
+    if (get_stream().get_queue_type() == QueueTypes::out_of_order) {
+        return false;
+    }
+
+    const auto input_pos_it = _exec_positions.find(input.get());
+    if (input_pos_it == _exec_positions.end()) {
+        return false;
+    }
+
+    // Walk back from the output to the primitives that actually write its buffer; none of them
+    // may be restricted from sharing a buffer with the input.
+    const auto input_uid = static_cast<uint32_t>(input->get_node().get_unique_id());
+    std::unordered_set<const primitive_inst*> visited;
+    std::stack<const primitive_inst*> pending;
+    pending.push(output.get());
+    while (!pending.empty()) {
+        const auto* inst = pending.top();
+        pending.pop();
+        if (!visited.insert(inst).second) {
+            continue;
+        }
+        // A pure pass-through of the input is conservatively rejected.
+        if (inst == input.get()) {
+            return false;
+        }
+        // Relies on oooq_memory_dependencies to mark primitives that must not share memory with the input.
+        // Known gap: that pass skips the first non-constant node in processing order (usually an input). Will be fixed later.
+        if (inst->get_runtime_memory_dependencies().contains(input_uid)) {
+            return false;
+        }
+        // The input holds data from the start of execution, so anything running before it would
+        // overwrite data that its readers still need; restrictions only cover the range after it.
+        const auto pos_it = _exec_positions.find(inst);
+        if (pos_it == _exec_positions.end() || pos_it->second < input_pos_it->second) {
+            return false;
+        }
+        const auto& node = inst->get_node();
+        if (!node.can_be_optimized() && !node.is_runtime_skippable()) {
+            continue;
+        }
+        // May borrow its buffer from a producer; if it still executes, it was already checked as a writer above.
+        const auto shape_deps = node.get_shape_infer_dependencies();
+        const auto& deps = inst->dependencies();
+        bool has_data_dep = false;
+        for (size_t i = 0; i < deps.size(); ++i) {
+            if (std::find(shape_deps.begin(), shape_deps.end(), i) != shape_deps.end()) {
+                continue;
+            }
+            // Restrictions are per node, so a buffer coming from a non-primary output can't be proven.
+            if (deps[i].second != 0) {
+                return false;
+            }
+            pending.push(deps[i].first);
+            has_data_dep = true;
+        }
+        if (!has_data_dep) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string network::get_implementation_info(const primitive_id& id) const {
@@ -793,23 +960,15 @@ bool network::has_output_remote_memory_ptr(const primitive_id& id) const {
     return it != _output_remote_mem_ptrs.end();
 }
 
+bool network::is_output_remote_memory(const memory& mem) const {
+    return std::any_of(_output_remote_mem_ptrs.begin(), _output_remote_mem_ptrs.end(), [&](const auto& output) {
+        return output.second && get_engine().is_the_same_buffer(mem, *output.second);
+    });
+}
+
 void network::reset_output_remote_memory_ptrs() {
     if (!_output_remote_mem_ptrs.empty()) {
         _output_remote_mem_ptrs.clear();
-    }
-}
-
-void network::invalidate_output_memory_chain(const primitive_id& id) {
-    auto p_inst = find_primitive(id);
-    p_inst->clear_output_memory();
-
-    auto o_iter = _output_chains.find(id);
-    if (o_iter != _output_chains.end()) {
-        for (auto* prim : o_iter->second) {
-            if (prim != p_inst.get()) {
-                prim->clear_output_memory();
-            }
-        }
     }
 }
 
@@ -836,8 +995,8 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
         cursor = dep;
     }
     // cursor is now the compute node — clear its output so it re-acquires from ext_block
-    if (!cursor->has_inner_networks() && !cursor->can_be_optimized()) {
-        cursor->clear_output_memory();
+    if (!cursor->is_input() && !cursor->has_inner_networks() && !cursor->can_be_optimized()) {
+        cursor->release_and_clear_output_memory();
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on compute node " << cursor->id() << std::endl;
     }
 }
@@ -852,14 +1011,43 @@ void network::register_output_memory_block(const primitive_id& id, ov::intel_gpu
         }
         it->second = block;
     }
+    // Writers may still hold another request's memory; with unchanged shapes nothing else reallocates them.
+    invalidate_ext_block_compute_nodes(id);
+	
+    invalidate_recording();
 }
 
 void network::unregister_output_memory_block(const primitive_id& id) {
     auto it = _output_memory_blocks.find(id);
     if (it != _output_memory_blocks.end()) {
+        invalidate_recording();
         _output_memory_blocks.erase(it);
         invalidate_ext_block_compute_nodes(id);
     }
+}
+
+void network::release_user_output_memory(const primitive_id& id) {
+    auto bound_it = _bound_user_output_memory.find(id);
+    if (bound_it == _bound_user_output_memory.end()) {
+        return;
+    }
+    const auto bound = std::move(bound_it->second);
+    _bound_user_output_memory.erase(bound_it);
+
+    auto chain_it = _remote_output_chains.find(id);
+    if (chain_it != _remote_output_chains.end()) {
+        for (auto* prim : chain_it->second) {
+            // Only dynamic primitives re-acquire a cleared output; inputs keep their own binding.
+            if (!prim->is_dynamic() || prim->is_input() || prim->has_inner_networks()) {
+                continue;
+            }
+            if (prim->output_memory_ptr() && get_engine().is_the_same_buffer(*prim->output_memory_ptr(), *bound)) {
+                prim->clear_output_memory();
+            }
+        }
+    }
+    // Also covers a producer that borrowed the bound memory in realloc_outputs().
+    invalidate_ext_block_compute_nodes(id);
 }
 
 ov::intel_gpu::OutputMemoryBlock* network::get_output_memory_block(const primitive_id& id) const {
@@ -868,6 +1056,9 @@ ov::intel_gpu::OutputMemoryBlock* network::get_output_memory_block(const primiti
 }
 
 void network::clear_output_memory_blocks() {
+    if (!_output_memory_blocks.empty()) {
+        invalidate_recording();
+    }
     // Move map out first so _output_memory_blocks is empty even if invalidation throws.
     auto blocks = std::move(_output_memory_blocks);
     for (auto& [prim_id, block_ptr] : blocks) {
@@ -877,6 +1068,7 @@ void network::clear_output_memory_blocks() {
 
 void network::add_to_exec_order(const primitive_id& id) {
     auto inst = get_primitive(id);
+    _exec_positions.emplace(inst.get(), _exec_order.size());
     _exec_order.push_back(inst);
 }
 
@@ -954,33 +1146,288 @@ bool network::has_event(const primitive_id& id) const {
     return it->second->get_impl_params()->out_event != nullptr;
 }
 
+namespace {
+struct predicted_static_impl {
+    const primitive_inst* inst;
+    kernel_impl_params params;
+};
+
+// Shape data is read through a lock, as in update_shape(). The host reads usm_host, usm_shared and attached host memory in
+// place; locking cl_mem or usm_device memory maps or copies it on the in-order queue, which waits for the commands before it.
+bool is_on_host(const memory::ptr& mem) {
+    if (mem == nullptr) {
+        return false;
+    }
+    const auto type = mem->get_allocation_type();
+    return type == allocation_type::usm_host || type == allocation_type::usm_shared || type == allocation_type::unknown;
+}
+
+// Static impl lookup params as in get_primitive_impl_for_params(): no fake alignment for convolution/deconvolution, weights with the
+// layout of their memory, no dynamic padding masks
+void set_static_lookup_params(const primitive_inst& inst, kernel_impl_params& params) {
+    params.weights_layout = optional_layout(inst.dep_memory_ptr(inst.get_node().get_primitive()->input.size())->get_layout());
+    for (auto& l : params.input_layouts) {
+        l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+    }
+    for (auto& l : params.output_layouts) {
+        l.data_padding._dynamic_dims_mask = padding::EMPTY_MASK;
+    }
+}
+
+// Walks the nodes after `from` in `exec_order` and computes their output layouts as primitive_inst::update_shape() would, from the
+// current layouts of the nodes up to `from`. Returns the static impl lookup params of the nodes that can_create_static_impl_ahead(),
+// and adds every node whose layouts it computed to `predicted_nodes`. A node is skipped, and so are its users, when its shape needs
+// data that is not final or not in host memory, or update_shape() handles it specially.
+std::vector<predicted_static_impl> predict_static_impls(const std::list<std::shared_ptr<primitive_inst>>& exec_order,
+                                                        const primitive_inst& from,
+                                                        std::set<const primitive_inst*>& predicted_nodes) {
+    std::vector<predicted_static_impl> predicted;
+    auto it = std::find_if(exec_order.begin(), exec_order.end(), [&from](const std::shared_ptr<primitive_inst>& inst) {
+        return inst.get() == &from;
+    });
+    if (it == exec_order.end()) {
+        return predicted;
+    }
+
+    std::unordered_map<const primitive_inst*, std::vector<layout>> output_layouts;
+    std::unordered_set<const primitive_inst*> unknown;
+    for (++it; it != exec_order.end(); ++it) {
+        const auto* inst = it->get();
+        const auto& node = inst->get_node();
+        const auto& deps = inst->dependencies();
+        const bool special = node.is_type<loop>() || node.is_type<condition>() || node.is_type<read_value>() || node.is_type<assign>() ||
+                             node.is_type<kv_cache>() || node.is_type<stateless_kv>() || node.is_type<paged_attention>();
+        if (special || std::any_of(deps.begin(), deps.end(), [&unknown](const std::pair<const primitive_inst*, int32_t>& dep) {
+                return unknown.count(dep.first) > 0;
+            })) {
+            unknown.insert(inst);
+            continue;
+        }
+
+        auto params = *inst->get_impl_params();
+        for (size_t i = 0; i < deps.size() && i < params.input_layouts.size(); ++i) {
+            const auto* dep = deps[i].first;
+            const auto port = static_cast<size_t>(deps[i].second);
+            auto dep_layouts = output_layouts.find(dep);
+            params.input_layouts[i] = dep_layouts != output_layouts.end() ? dep_layouts->second.at(port) : dep->get_impl_params()->get_output_layout(port);
+        }
+        if (params.weights_layout.has_value() && (node.is_type<convolution>() || node.is_type<deconvolution>())) {
+            const auto& weights_pshape = params.get_input_layout(node.get_primitive()->input.size()).get_partial_shape();
+            if (params.weights_layout->get_partial_shape() != weights_pshape) {
+                params.weights_layout = params.weights_layout->clone_with_other_shape(weights_pshape);
+            }
+        }
+
+        bool known = true;
+        auto memory_deps = node.get_const_memory_deps();
+        for (auto i : node.get_shape_infer_dependencies()) {
+            if (memory_deps.count(i) > 0 || i >= deps.size()) {
+                continue;
+            }
+            if (node.is_fused_dep(i)) {
+                break;
+            }
+            // Only the outputs of CPU impls that already ran are on the host: `from` has not run yet, and reading the output of
+            // a GPU impl would need a sync
+            const auto* dep = deps[i].first;
+            if (dep == &from || output_layouts.count(dep) > 0 || dep->get_impl() == nullptr || !dep->get_impl()->is_cpu()) {
+                known = false;
+                break;
+            }
+            memory_deps.insert({i, dep->output_memory_ptr(static_cast<size_t>(deps[i].second))});
+        }
+        // A constant or a CPU output can still be in device memory, e.g. cl_mem without USM
+        known = known && std::all_of(memory_deps.begin(), memory_deps.end(), [](const std::pair<const size_t, memory::ptr>& dep) {
+                    return is_on_host(dep.second);
+                });
+        params.memory_deps = memory_deps;
+
+        try {
+            if (known) {
+                auto new_layouts = node.type()->calc_output_layouts(node, params);
+                for (size_t idx = 0; idx < new_layouts.size() && idx < params.output_layouts.size(); ++idx) {
+                    auto& new_layout = new_layouts[idx];
+                    if (!node.is_type<reshape>() || (!node.get_input_layout(0).data_padding.is_dynamic() && !node.can_be_optimized())) {
+                        auto data_padding = padding::max(params.output_layouts[idx].data_padding, new_layout.data_padding);
+                        new_layout.data_padding = padding::max(node.get_primitive()->get_output_padding(idx), data_padding);
+                    }
+                    params.output_layouts[idx].data_padding = new_layout.data_padding;
+                    params.output_layouts[idx].set_partial_shape(new_layout.get_partial_shape());
+                    params.output_layouts[idx].data_type = new_layout.data_type;
+                }
+            }
+        } catch (const std::exception&) {
+            known = false;
+        }
+        if (!known || std::any_of(params.output_layouts.begin(), params.output_layouts.end(), [](const layout& l) {
+                return l.is_dynamic();
+            })) {
+            unknown.insert(inst);
+            continue;
+        }
+        for (auto& fused_prim : params.fused_desc) {
+            for (size_t i = 0; i < fused_prim.output_layouts.size(); ++i) {
+                fused_prim.output_layouts[i].set_partial_shape(params.get_output_layout(i).get_partial_shape());
+            }
+        }
+        output_layouts[inst] = params.output_layouts;
+        predicted_nodes.insert(inst);
+
+        if (!inst->can_create_static_impl_ahead()) {
+            continue;
+        }
+        set_static_lookup_params(*inst, params);
+        // As long as its params, the key of its live static impl, do not change, a primitive keeps that impl without looking for
+        // another one (primitive_inst::prepare_primitive()), even if the implementations cache has evicted it. An impl created
+        // ahead for it would not be used.
+        if (inst->get_impl() != nullptr && !inst->get_impl()->is_dynamic()) {
+            auto live_params = *inst->get_impl_params();
+            set_static_lookup_params(*inst, live_params);
+            if (live_params == params) {
+                GPU_DEBUG_TRACE_DETAIL << inst->id() << ": keeps its static impl, none is created ahead" << std::endl;
+                continue;
+            }
+        }
+        predicted.push_back({inst, std::move(params)});
+    }
+    return predicted;
+}
+}  // namespace
+
+void network::create_static_impls_ahead(const primitive_inst& trigger) {
+    if (!_create_static_impls_ahead || _static_impls_ahead_predicted.count(&trigger) > 0) {
+        return;
+    }
+
+    auto& cache = _program->get_implementations_cache();
+    std::vector<predicted_static_impl> to_create;
+    for (auto& p : predict_static_impls(_exec_order, trigger, _static_impls_ahead_predicted)) {
+        // Nodes with equal params share one impl through the cache, as in get_primitive_impl_for_params()
+        if (cache.has(p.params) || _static_impls_ahead.count(p.params) > 0 ||
+            std::any_of(to_create.begin(), to_create.end(), [&p](const predicted_static_impl& c) {
+                return c.params == p.params;
+            })) {
+            continue;
+        }
+        to_create.push_back(std::move(p));
+    }
+    // A single impl would be created alone while the inference thread waits, so it is left to its primitive: creating it here
+    // only delays the trigger
+    if (to_create.size() < 2) {
+        return;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    for (auto& item : to_create) {
+        // create() modifies attrs_onednn, so every creation gets its own, built as in primitive_inst::update_impl()
+        auto attrs = std::make_shared<dnnl::primitive_attr>();
+        std::vector<fused_primitive_desc_onednn> fused_desc_onednn;
+        item.inst->get_node().create_onednn_primitive_attributes(item.params.fused_desc, attrs, fused_desc_onednn, &item.params);
+        item.params.attrs_onednn = attrs;
+        item.params.fused_desc_onednn = fused_desc_onednn;
+    }
+#endif
+
+    // The inference thread waits until all are done, so nothing runs behind it and nothing outlives this call. Each task
+    // writes only the slots of the items it took.
+    std::vector<std::unique_ptr<primitive_impl>> impls(to_create.size());
+    std::atomic<size_t> next{0};
+    auto create = [&]() {
+        for (size_t i = next++; i < to_create.size(); i = next++) {
+            const auto& item = to_create[i];
+            const auto& node = item.inst->get_node();
+            try {
+                auto impl = item.inst->get_impls_factory().find_impl(&node, item.params, shape_types::static_shape);
+                // A oneDNN impl has no OCL kernels to compile; any other impl is left to the inference thread
+                if (impl != nullptr && impl->is_onednn()) {
+                    impls[i] = std::move(impl);
+                }
+            } catch (const std::exception& e) {
+                // The inference thread creates this impl itself and reports a real error there
+                GPU_DEBUG_TRACE_DETAIL << node.id() << ": static impl creation ahead failed: " << e.what() << std::endl;
+            } catch (...) {
+                GPU_DEBUG_TRACE_DETAIL << node.id() << ": static impl creation ahead failed" << std::endl;
+            }
+        }
+    };
+    const size_t num_threads = std::min(get_config().get_runtime_impl_creation_threads(), to_create.size());
+    _program->get_task_executor()->run_and_wait(std::vector<ov::threading::Task>(num_threads, create));
+
+    size_t created = 0;
+    for (size_t i = 0; i < to_create.size(); ++i) {
+        if (impls[i] != nullptr) {
+            _static_impls_ahead.emplace(to_create[i].params, std::move(impls[i]));
+            ++created;
+        }
+    }
+    _static_impls_created_ahead += created;
+    GPU_DEBUG_TRACE_DETAIL << trigger.id() << ": created " << created << " of " << to_create.size() << " predicted static impls ahead" << std::endl;
+}
+
+std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const kernel_impl_params& params) {
+    if (_static_impls_ahead.empty()) {
+        return nullptr;
+    }
+    auto it = _static_impls_ahead.find(params);
+    if (it == _static_impls_ahead.end()) {
+        return nullptr;
+    }
+    auto impl = std::move(it->second);
+    _static_impls_ahead.erase(it);
+    ++_static_impls_used_ahead;
+    return impl;
+}
+
 void network::execute_impl(const std::vector<event::ptr>& events) {
-    set_arguments();
-
-    // This extra flush command is needed for dynamic models in both cases of out_of_order / in_order operating mode
-    // since it reduces `bubbles` number in pipeline and GPU's idle time by timely flushing new kernels to device.
-    // The freqency of flushing (16) is selected empirically, see details in tickets 116365, 116287, 139931.
-    const bool needs_flushing = _is_dynamic;
-    const size_t flush_frequency = needs_flushing ? 16 : 0;
-    size_t executed_prims = 0;
-
-    for (auto& inst : _exec_order) {
-        NODE_DEBUG(*inst);
-        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::intel_gpu_op, openvino::itt::handle(inst->id()));
-
-        inst->reset_events();
-
-        if (inst->is_input()) {
-            inst->add_dep_events(events);
+    bool is_recording = false;
+    if (_record_replay_session) {
+        if (_record_replay_session->replay(events, _exec_order)) {
+            return;
         }
+        _record_replay_session->begin_recording(events);
+        is_recording = true;
+    }
+    try {
+        set_arguments();
+        _static_impls_ahead_predicted.clear();
+        _static_impls_ahead.clear();
 
-        inst->prepare_primitive();
-        inst->execute();
+        // This extra flush command is needed for dynamic models in both cases of out_of_order / in_order operating mode
+        // since it reduces `bubbles` number in pipeline and GPU's idle time by timely flushing new kernels to device.
+        // The freqency of flushing (16) is selected empirically, see details in tickets 116365, 116287, 139931.
+        const bool needs_flushing = _is_dynamic;
+        const size_t flush_frequency = needs_flushing ? 16 : 0;
+        size_t executed_prims = 0;
 
-        executed_prims++;
-        if (needs_flushing && executed_prims % flush_frequency == 0) {
-            get_stream().flush();
+        for (auto& inst : _exec_order) {
+            NODE_DEBUG(*inst);
+            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::intel_gpu_op, openvino::itt::handle(inst->id()));
+
+            inst->clear_events();
+
+            // Dependency events should not be recorded to the command list
+            // As they could propagate to the subsequent replay iteration
+            // Instead events were passed to begin_recording()
+            if (!is_recording && inst->is_input()) {
+                inst->add_dep_events(events);
+            }
+
+            inst->prepare_primitive();
+            inst->execute();
+
+            executed_prims++;
+            if (needs_flushing && executed_prims % flush_frequency == 0) {
+                get_stream().flush();
+            }
         }
+    } catch (...) {
+        if (is_recording) {
+            _record_replay_session->end_recording();
+            _record_replay_session->invalidate();
+        }
+        throw;
+    }
+    if (is_recording) {
+        _record_replay_session->end_recording();
     }
 
     // Using output of previous network as input to another one may cause hazard (in OOOQ mode) if user would not
@@ -994,11 +1441,59 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     }
 }
 
+void network::invalidate_recording() {
+    if (_record_replay_session) {
+        _record_replay_session->invalidate();
+    }
+}
+
+void network::prepare_record_replay() {
+    bool use_record_replay = get_config().get_record_replay();
+    bool skip_model_check = GPU_DEBUG_VALUE_OR(get_config().get_record_replay_dynamic(), false);
+    bool should_use_record_replay = !_internal && (use_record_replay || skip_model_check);
+    if (!should_use_record_replay) {
+        return;
+    }
+    OPENVINO_ASSERT(_stream->get_recorder() != nullptr, "[GPU] Stream recording is not supported by the current stream implementation");
+    auto check_model_support = [this]() {
+        // Record & replay re-submits a fixed sequence of GPU commands.
+        // Only safe when recording iteration produces self-contained GPU command stream that remains valid across iterations.
+
+        // Event/barrier based synchronization can cause hangs during replay
+        if (_stream->get_queue_type() != QueueTypes::in_order || _stream->get_sync_method() != cldnn::SyncMethods::none) {
+            return false;
+        }
+
+        // When model is dynamic it is not safe to fully skip prepare_primitive and execute logic on replay iterations
+        if (_is_dynamic) {
+            return false;
+        }
+        // Variable state might invalidate recording when updated
+        if (!_variables_state_info.empty()) {
+            return false;
+        }
+        return std::all_of(_exec_order.begin(), _exec_order.end(), [](const auto& inst) {
+            // Inner network execution (loop/condition primitives) is based on host-side logic
+            if (inst->has_inner_networks()) {
+                return false;
+            }
+            // Check for any implementations that are not replay safe
+            const auto* impl = inst->get_impl();
+            return impl != nullptr && impl->supports_replay();
+        });
+    };
+    if (!skip_model_check) {
+        OPENVINO_ASSERT(check_model_support(), "[GPU] Record and replay is not supported on the provided model");
+    }
+    _record_replay_session = std::make_shared<record_replay_session>(*_stream);
+}
+
 std::vector<primitive_id> network::get_input_ids() const {
     std::vector<primitive_id> ret;
     ret.reserve(_inputs.size());
-    for (const auto& input : _inputs)
+    for (const auto& input : _inputs) {
         ret.push_back(input->id());
+    }
     return ret;
 }
 
@@ -1014,8 +1509,9 @@ std::vector<layout> network::get_input_layouts() const {
 std::vector<primitive_id> network::get_output_ids() const {
     std::vector<primitive_id> ret;
     ret.reserve(_outputs.size());
-    for (const auto& output : _outputs)
+    for (const auto& output : _outputs) {
         ret.push_back(output->id());
+    }
     return ret;
 }
 
@@ -1044,8 +1540,9 @@ std::vector<primitive_id> network::get_all_primitive_ids() const {
 std::vector<primitive_id> network::get_all_primitive_org_ids() const {
     std::vector<primitive_id> ret;
     ret.reserve(_primitives.size());
-    for (const auto& primitive : _primitives)
+    for (const auto& primitive : _primitives) {
         ret.push_back(primitive.second->org_id());
+    }
     return ret;
 }
 
@@ -1101,6 +1598,36 @@ std::vector<std::pair<primitive_inst*, int>> network::get_primitives(const std::
     return result;
 }
 
+std::shared_ptr<primitive_inst> network::add_detached_instance(const program_node& node) {
+    // Not allocate_primitive_instance: the instance is temporary, so it is neither an input or output of the network nor
+    // transferred to the device
+    auto inst = node.type()->create_instance(*this, node);
+    if (!node.is_type<data>()) {
+        inst->set_flag(ExecutionFlags::IMPL_CHANGED);
+        inst->set_flag(ExecutionFlags::SHAPE_CHANGED);
+        inst->set_flag(ExecutionFlags::MEMORY_CHANGED);
+    }
+    OPENVINO_ASSERT(_primitives.emplace(node.id(), inst).second, "[GPU] Primitive instance ", node.id(), " already exists");
+    inst->build_deps();
+    inst->configure_shape_of_dependencies();
+    return inst;
+}
+
+void network::remove_detached_instance(const primitive_id& id) {
+    auto it = _primitives.find(id);
+    OPENVINO_ASSERT(it != _primitives.end(), "[GPU] No primitive instance ", id, " to remove");
+    // The memory pool holds every internal buffer until its record is released, which a network does for all of its
+    // instances only when it is destroyed (clear_pool_for_network). Release those of a detached instance with it, so
+    // they do not accumulate over the batches of propagate_constants.
+    const auto& inst = it->second;
+    for (const auto& memory : inst->get_intermediates_memories()) {
+        if (memory) {
+            get_memory_pool().release_memory(memory.get(), inst->get_node().get_unique_id(), id, get_id());
+        }
+    }
+    _primitives.erase(it);
+}
+
 void network::allocate_primitive_instance(const program_node& node) {
     if (_primitives.count(node.id())) {
         return;
@@ -1111,9 +1638,11 @@ void network::allocate_primitive_instance(const program_node& node) {
     auto inst = node.type()->create_instance(*this, node);
 
     std::function<bool(const program_node&)> is_mutable_input = [&is_mutable_input](const program_node& node) {
-        for (const auto& dep : node.get_dependencies()) {
+        const auto& dependencies = node.get_dependencies();
+        return std::any_of(dependencies.begin(), dependencies.end(), [&is_mutable_input](const auto& dep) {
             auto* const dep_node = dep.first;
-            if (dep_node->is_type<input_layout>() || dep_node->is_type<mutable_data>() || (dep_node->is_type<read_value>() && !dep_node->can_be_optimized())) {
+            if (dep_node->template is_type<input_layout>() || dep_node->template is_type<mutable_data>() ||
+                (dep_node->template is_type<read_value>() && !dep_node->can_be_optimized())) {
                 return true;
             }
             if (dep_node->can_be_optimized()) {
@@ -1121,8 +1650,8 @@ void network::allocate_primitive_instance(const program_node& node) {
                     return true;
                 }
             }
-        }
-        return false;
+            return false;
+        });
     };
 
     if (is_mutable_input(node)) {
@@ -1215,11 +1744,7 @@ void network::transfer_memory_to_device(std::shared_ptr<primitive_inst> instance
         return;
     }
 
-    if (!get_engine().supports_allocation(allocation_type::usm_device)) {
-        return;
-    }
-
-    if (!get_engine().get_device_info().has_separate_cache) {
+    if (!get_engine().keeps_constants_in_device_memory()) {
         return;
     }
 
@@ -1232,11 +1757,6 @@ void network::transfer_memory_to_device(std::shared_ptr<primitive_inst> instance
     }
 
     if (alloc_type == allocation_type::usm_host || alloc_type == allocation_type::usm_shared) {
-        // usm_device memory does not provide performance benefits on the integrated Xe2+ platforms
-        if (get_engine().get_device_info().arch >= gpu_arch::xe2 && get_engine().get_device_info().dev_type == device_type::integrated_gpu) {
-            return;
-        }
-
         // Allocate and transfer memory
         auto device_mem = inst_mem.get_engine()->allocate_memory(inst_mem.get_layout(), allocation_type::usm_device, false);
         device_mem->copy_from(get_stream(), inst_mem);

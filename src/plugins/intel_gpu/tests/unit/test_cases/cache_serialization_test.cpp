@@ -12,6 +12,7 @@
 #include "test_utils.h"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/graph/serialization/utils.hpp"
+#include "intel_gpu/primitives/data.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -164,40 +165,35 @@ TEST(cache_serialization, kv_cache_stages_scatter_only_round_trip) {
 // --------------------------------------------------------------------------
 // MoE prefill execution flags round-trip tests
 // --------------------------------------------------------------------------
-// Mirrors the save/load logic for the three boolean flags in
-// moe_3gemm_swiglu_opt_impl: use_micro_gemm_prefill,
-// use_gpu_mask_gen_prefill, use_grouped_gemm_prefill.
+// Mirrors the save/load logic for the two boolean flags in
+// moe_3gemm_swiglu_opt_impl: use_gpu_mask_gen_prefill, use_grouped_gemm_prefill.
 // Before the fix, these flags were not serialized, causing mismatched
 // execution paths and buffer counts after cache load.
 
 namespace {
 struct moe_prefill_flags_test {
-    bool use_micro_gemm_prefill = false;
     bool use_gpu_mask_gen_prefill = false;
     bool use_grouped_gemm_prefill = false;
 
     void save(BinaryOutputBuffer& ob) const {
-        ob << use_micro_gemm_prefill;
         ob << use_gpu_mask_gen_prefill;
         ob << use_grouped_gemm_prefill;
     }
 
     void load(BinaryInputBuffer& ib) {
-        ib >> use_micro_gemm_prefill;
         ib >> use_gpu_mask_gen_prefill;
         ib >> use_grouped_gemm_prefill;
     }
 };
 }  // namespace
 
-// Test: micro_gemm path — only micro_gemm flag set
-TEST(cache_serialization, moe_prefill_flags_micro_gemm_round_trip) {
+// Test: grouped_gemm path with GPU mask gen
+TEST(cache_serialization, moe_prefill_flags_grouped_gemm_gpu_mask_gen_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = true;
     original.use_gpu_mask_gen_prefill = true;
-    original.use_grouped_gemm_prefill = false;
+    original.use_grouped_gemm_prefill = true;
 
     membuf mem_buf;
     {
@@ -213,9 +209,8 @@ TEST(cache_serialization, moe_prefill_flags_micro_gemm_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, true);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, true);
-    ASSERT_EQ(loaded.use_grouped_gemm_prefill, false);
+    ASSERT_EQ(loaded.use_grouped_gemm_prefill, true);
 }
 
 // Test: grouped_gemm path — only grouped_gemm flag set
@@ -223,7 +218,6 @@ TEST(cache_serialization, moe_prefill_flags_grouped_gemm_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = false;
     original.use_gpu_mask_gen_prefill = false;
     original.use_grouped_gemm_prefill = true;
 
@@ -241,7 +235,6 @@ TEST(cache_serialization, moe_prefill_flags_grouped_gemm_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, false);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, false);
     ASSERT_EQ(loaded.use_grouped_gemm_prefill, true);
 }
@@ -251,7 +244,6 @@ TEST(cache_serialization, moe_prefill_flags_fallback_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = false;
     original.use_gpu_mask_gen_prefill = false;
     original.use_grouped_gemm_prefill = false;
 
@@ -269,7 +261,6 @@ TEST(cache_serialization, moe_prefill_flags_fallback_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, false);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, false);
     ASSERT_EQ(loaded.use_grouped_gemm_prefill, false);
 }
@@ -280,7 +271,6 @@ TEST(cache_serialization, moe_prefill_flags_all_true_round_trip) {
     auto& engine = get_test_engine();
 
     moe_prefill_flags_test original;
-    original.use_micro_gemm_prefill = true;
     original.use_gpu_mask_gen_prefill = true;
     original.use_grouped_gemm_prefill = true;
 
@@ -298,7 +288,6 @@ TEST(cache_serialization, moe_prefill_flags_all_true_round_trip) {
         loaded.load(ib);
     }
 
-    ASSERT_EQ(loaded.use_micro_gemm_prefill, true);
     ASSERT_EQ(loaded.use_gpu_mask_gen_prefill, true);
     ASSERT_EQ(loaded.use_grouped_gemm_prefill, true);
 }
@@ -376,4 +365,35 @@ TEST(cache_serialization, load_weights_rejects_data_size_exceeding_layout) {
     // path, so mem is allocated from output_layout and the oversized read would
     // overflow it. The cross-check must reject the blob first.
     ASSERT_THROW(data_prim.load_weights(ib, /*weights_memory=*/nullptr, /*model_tensor_base=*/nullptr), ov::AssertFailure);
+}
+
+TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
+    auto& engine = get_test_engine();
+    const layout full_layout({1, 1, 1, 64}, data_types::u8, format::bfyx);
+    const layout resident_layout({1, 1, 1, 16}, data_types::u8, format::bfyx);
+    auto resident_memory = engine.allocate_memory(resident_layout, true);
+    auto partial_memory = engine.reinterpret_buffer(*resident_memory, full_layout);
+
+    data partial_data("partial", partial_memory, true);
+    partial_data.cache_info->set_constant_info(0,
+                                                full_layout.bytes_count(),
+                                                ov::element::u8,
+                                                ov::element::u8,
+                                                full_layout.get_shape());
+
+    auto full_memory = engine.allocate_memory(full_layout, true);
+    data plain_data("plain", full_memory);
+
+    const auto serialized_size = [](const data& data_prim) {
+        membuf mem_buf;
+        std::ostream out_mem(&mem_buf);
+        BinaryOutputBuffer ob(out_mem);
+        ob.set_stream(get_test_stream_ptr().get());
+        data_prim.save(ob);
+        return static_cast<size_t>(std::distance(mem_buf.begin(), mem_buf.end()));
+    };
+
+    // OTD exposes the full Constant layout while allocating only resident slots.
+    // Weightless caching must serialize metadata instead of reading that full layout.
+    EXPECT_LT(serialized_size(partial_data), serialized_size(plain_data));
 }
