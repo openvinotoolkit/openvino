@@ -223,6 +223,23 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
     auto& cursor = pool.cursor;
     std::exception_ptr error;
     auto* perf = get_perf_counters();
+#ifdef OV_GPU_WITH_OCL_RT
+    const auto* direct_read_env = std::getenv("MOE_LES_IGPU_DIRECT_READ");
+    const bool direct_read = copy_queue && !defer_completion && direct_read_env && std::strcmp(direct_read_env, "1") == 0;
+#endif
+    const auto read = [&](char* destination, size_t bytes, size_t source) {
+        const auto read_start = les_trace_enabled() ? les_device_time(transfer_stream) : 0;
+        const auto host_read_start = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        weight_reader.read(destination, bytes, source);
+        if (perf) {
+            perf->les_upload_read_ns.fetch_add(
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - host_read_start).count()),
+                std::memory_order_relaxed);
+        }
+        if (les_trace_enabled()) {
+            les_trace_interval("read", read_start, les_device_time(transfer_stream));
+        }
+    };
     const auto flush = [&] {
 #ifdef OV_GPU_WITH_OCL_RT
         if (copy_queue) {
@@ -283,6 +300,19 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 flush();
                 continue;
             }
+#ifdef OV_GPU_WITH_OCL_RT
+            if (direct_read && plan.memory->get_allocation_type() == cldnn::allocation_type::usm_host &&
+                plan.memory->get_engine()->get_device_info().dev_type == cldnn::device_type::integrated_gpu) {
+                read(static_cast<char*>(plan.memory->buffer_ptr()) + plan.destination, plan.bytes, plan.source);
+                if (uploaded_bytes) {
+                    *uploaded_bytes += plan.bytes;
+                }
+                if (perf) {
+                    perf->les_upload_bytes.fetch_add(plan.bytes, std::memory_order_relaxed);
+                }
+                continue;
+            }
+#endif
             for (size_t offset = 0; offset < plan.bytes;) {
                 auto& buffer = staging[cursor++ % staging.size()];
                 if (buffer.upload) {
@@ -297,17 +327,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                         false);
                 }
                 cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> payload(buffer.memory, transfer_stream);
-                const auto read_start = les_trace_enabled() ? les_device_time(transfer_stream) : 0;
-                const auto host_read_start = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                weight_reader.read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);
-                if (perf) {
-                    perf->les_upload_read_ns.fetch_add(
-                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - host_read_start).count()),
-                        std::memory_order_relaxed);
-                }
-                if (les_trace_enabled()) {
-                    les_trace_interval("read", read_start, les_device_time(transfer_stream));
-                }
+                read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);
                 buffer.upload = copy(plan, payload.data(), 0, plan.destination + offset, bytes);
                 OPENVINO_ASSERT(buffer.upload, "LES upload did not return a completion event");
                 events.push_back(buffer.upload);
