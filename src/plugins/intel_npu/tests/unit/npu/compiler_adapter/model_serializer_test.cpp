@@ -28,11 +28,11 @@ std::string serializeIOInfoOfRank(const size_t rank) {
 
 }  // namespace
 
-TEST(ModelSerializerTest, SerializeIOInfoUsesNtdchwForSixDimensionalTensors) {
+TEST(ModelSerializerTest, SerializeIOInfoUsesBlockedForSixDimensionalTensors) {
     const std::string ioInfo = serializeIOInfoOfRank(6);
 
-    EXPECT_NE(ioInfo.find("--inputs_layouts=\"0:NTDCHW\""), std::string::npos);
-    EXPECT_NE(ioInfo.find("--outputs_layouts=\"0:NTDCHW\""), std::string::npos);
+    EXPECT_NE(ioInfo.find("--inputs_layouts=\"0:BLOCKED\""), std::string::npos);
+    EXPECT_NE(ioInfo.find("--outputs_layouts=\"0:BLOCKED\""), std::string::npos);
 }
 
 TEST(ModelSerializerTest, SerializeIOInfoUsesBlockedAboveSixDimensions) {

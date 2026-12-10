@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <common_test_utils/test_assertions.hpp>
 #include <gtest/gtest.h>
 #include <stdlib.h>
+
+#include <common_test_utils/test_assertions.hpp>
 
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
@@ -16,6 +17,9 @@
 #include "intel_npu/utils/zero/zero_mem_pool.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "model_serializer.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/util/codec_xor.hpp"
 #include "plugin_compiler_adapter.hpp"
@@ -212,9 +216,9 @@ TEST_P(ZeroGraphTest, GetNetworkMeta) {
 
 using ZeroGraphMetadataTests = ZeroGraphTest;
 
-// A stateful model: the states are added by the compiler, so they have no IR metadata and take the older query of 1.20
-TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_20MatchesGraphExt1_19) {
-    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 20);
+// A stateful model: the states are added by the compiler, so their exact rank comes from graph ext 1.22.
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_22MatchesGraphExt1_19) {
+    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
     model = createModelWithStates(ov::element::f32, ov::Shape{1, 3, 24, 24});
     serializeIR();
 
@@ -234,6 +238,27 @@ TEST_P(ZeroGraphMetadataTests, GetNetworkMetaOfGraphExt1_20MatchesGraphExt1_19) 
 
     expectSameDescriptors(actual.inputs, expected.inputs);
     expectSameDescriptors(actual.outputs, expected.outputs);
+}
+
+TEST_P(ZeroGraphMetadataTests, GetNetworkMetaPreservesScalarIrShape) {
+    NPU_SKIP_IF_GRAPH_EXT_LOWER_THAN(1, 22);
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{});
+    auto result = std::make_shared<ov::op::v0::Result>(parameter);
+    model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter}, "scalar_model");
+    serializeIR();
+
+    OV_ASSERT_NO_THROW(graphDescriptor = zeGraphExt->getGraphDescriptor(serializedIR, "", bypassUmdCache()));
+    NetworkMetadata metadata;
+    OV_ASSERT_NO_THROW(metadata = zeGraphExt->getNetworkMeta(graphDescriptor));
+
+    ASSERT_EQ(metadata.inputs.size(), 1);
+    ASSERT_EQ(metadata.outputs.size(), 1);
+    EXPECT_EQ(metadata.inputs.front().shapeFromCompiler, ov::PartialShape{});
+    EXPECT_EQ(metadata.outputs.front().shapeFromCompiler, ov::PartialShape{});
+    ASSERT_TRUE(metadata.inputs.front().shapeFromIRModel.has_value());
+    ASSERT_TRUE(metadata.outputs.front().shapeFromIRModel.has_value());
+    EXPECT_EQ(*metadata.inputs.front().shapeFromIRModel, ov::PartialShape{});
+    EXPECT_EQ(*metadata.outputs.front().shapeFromIRModel, ov::PartialShape{});
 }
 
 TEST_P(ZeroGraphTest, QueryGraph) {
@@ -497,12 +522,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                                             graphExtVersions),
                          ZeroGraphTest::getTestCaseName);
 
-// Graph ext 1.19 is the reference, so only 1.20 is tested
+// Graph ext 1.19 is the reference, so only 1.22 is tested
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
                          ZeroGraphMetadataTests,
                          ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(emptyConfigsTests),
-                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_20)),
+                                            ::testing::Values(ZE_GRAPH_EXT_VERSION_1_22)),
                          ZeroGraphTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest,
