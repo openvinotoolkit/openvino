@@ -95,11 +95,13 @@ public:
     // Whether entry point `kernel_name` calls get_work_dim(), which reports 3 (see sycl_ptx_kernel.cpp).
     bool reads_work_dim(const std::string& kernel_name) const;
 
-    // Module for the given grid layout, loaded on first use (by the launch that first needs it, with context()
-    // current). requested_by names the kernel that asked for it in error messages.
+    // Module for the given grid layout, loaded on first use (with context() current): for the plain layout when the
+    // batch is built (sycl_ptx_kernel::prepare()), for the others by the launch that first needs it. requested_by
+    // names the kernel that asked for it in error messages.
     std::shared_ptr<cuda_module> module(size_t layout_idx, const std::string& requested_by);
 
-    // The same module compiled with CU_JIT_THREADS_PER_BLOCK = block_threads (with context() current).
+    // The same module compiled with CU_JIT_THREADS_PER_BLOCK = block_threads (with context() current). The caller
+    // rounds block_threads up to a power of two, which bounds how many of these a program loads.
     std::shared_ptr<cuda_module> capped_module(size_t layout_idx,
                                                unsigned int block_threads,
                                                const std::string& requested_by);
@@ -132,9 +134,11 @@ struct ptx_kernel_state {
     ptx_kernel_state(std::shared_ptr<ptx_program> program, std::string kernel_name);
 
     // Function to launch a block of `block_threads` work-items through the given grid layout, looked up (and its
-    // module loaded) on first use by launch(), on the submitting thread, so that a failure reaches the caller.
+    // module loaded) on first use, on the calling thread, so that a failure reaches the caller: by
+    // sycl_ptx_kernel::prepare() for the plain layout when the kernel is built, and by launch() for the others.
     // The JIT sizes registers without knowing the block size, so a register-heavy kernel may not launch with a large
-    // block; such a block gets the function from a module compiled with CU_JIT_THREADS_PER_BLOCK.
+    // block; such a block gets the function from a module compiled with CU_JIT_THREADS_PER_BLOCK set to the block size
+    // rounded up to a power of two.
     std::shared_ptr<cuda_function> function_for_launch(size_t layout_idx, unsigned int block_threads);
 
     const std::shared_ptr<ptx_program> program;
@@ -159,7 +163,8 @@ private:
 };
 
 // A compiled PTX kernel with stored argument state.
-// CUmodule/CUfunction are loaded lazily, by the first launch that needs them.
+// The CUmodule of the plain grid layout and the CUfunction in it are loaded by prepare() when the kernel is built; the
+// other grid layouts and the register-capped modules are loaded by the first launch that needs them.
 class sycl_ptx_kernel : public sycl_base_kernel {
 public:
     // A kernel for the entry point `kernel_name` of `program`.
@@ -178,6 +183,12 @@ public:
     std::string get_id() const override { return _kernel_id; }
     std::vector<uint8_t> get_binary() const override;
     std::string get_build_log() const override { return {}; }
+
+    // Loads the module of the plain grid layout (which JIT-compiles the batch's PTX, once per ptx_program) and looks up
+    // this entry point in it. sycl_kernel_builder calls it when the batch is built, so that a PTX the JIT rejects
+    // fails the build with the JIT's error log, as a failed clBuildProgram does, and the first launch does not pay for
+    // the JIT. Calling it again does nothing.
+    void prepare();
 
     // --- sycl_base_kernel interface ---
     void launch(::sycl::handler& cgh,

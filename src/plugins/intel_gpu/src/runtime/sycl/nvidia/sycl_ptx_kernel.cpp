@@ -36,6 +36,17 @@ constexpr unsigned int CUDA_MAX_BLOCK_THREADS = 1024;
 constexpr unsigned int CUDA_MAX_GRID_X = 2147483647U;
 constexpr unsigned int CUDA_MAX_GRID_YZ = 65535;
 
+// The block size a register-capped module is compiled for (CU_JIT_THREADS_PER_BLOCK) to run `block_threads` work-items:
+// the next power of two, within CUDA_MAX_BLOCK_THREADS. A larger block than that is passed through unchanged, so that
+// the launch still fails with its own size in the message.
+unsigned int capped_block_threads(unsigned int block_threads) {
+    unsigned int threads = 1;
+    while (threads < block_threads && threads < CUDA_MAX_BLOCK_THREADS) {
+        threads <<= 1;
+    }
+    return std::max(threads, block_threads);
+}
+
 // How a launch places the work-groups on the CUDA grid axes, which cap y and z at 65535. OpenCL has no query for the
 // number of work-groups, so kernel selection cannot avoid such counts, and the launch moves them to x by renaming the
 // special registers in the PTX (see apply_grid_layout). The block is not remapped: dimension d of a work-group always
@@ -249,25 +260,38 @@ std::vector<uint8_t> sycl_ptx_kernel::get_binary() const {
 
 namespace {
 
+// Size of the buffer the JIT writes its error log (the ptxas messages) into when a module fails to load.
+constexpr size_t jit_error_log_size = 64 * 1024;
+
 // Loads `ptx` as a module. A non-zero `min_threads` tells the JIT the block size the kernels launch with
 // (CU_JIT_THREADS_PER_BLOCK), so that ptxas keeps their registers within what that many work-items can share.
-// `requested_by` names the kernel that asked for the module in error messages.
+// `requested_by` names the kernel that asked for the module in error messages. A failure to load includes the JIT's
+// error log, as a failed clBuildProgram includes its build log: the CUDA error code alone (CUDA_ERROR_INVALID_PTX, say)
+// does not say which kernel or instruction ptxas rejected.
 std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
                                               unsigned int min_threads,
                                               const std::string& requested_by) {
-    CUmodule mod = nullptr;
-    CUresult load_res;
-    if (min_threads == 0) {
-        load_res = cuModuleLoadData(&mod, ptx.c_str());
-    } else {
-        CUjit_option option = CU_JIT_THREADS_PER_BLOCK;
-        void* value = reinterpret_cast<void*>(static_cast<uintptr_t>(min_threads));
-        load_res = cuModuleLoadDataEx(&mod, ptx.c_str(), 1, &option, &value);
+    // CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES takes the buffer size as its value and is overwritten with the bytes written.
+    std::vector<char> error_log(jit_error_log_size, '\0');
+    std::vector<CUjit_option> options = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
+    std::vector<void*> values = {error_log.data(), reinterpret_cast<void*>(static_cast<uintptr_t>(error_log.size()))};
+    if (min_threads != 0) {
+        options.push_back(CU_JIT_THREADS_PER_BLOCK);
+        values.push_back(reinterpret_cast<void*>(static_cast<uintptr_t>(min_threads)));
     }
+    CUmodule mod = nullptr;
+    const CUresult load_res = cuModuleLoadDataEx(&mod, ptx.c_str(), static_cast<unsigned int>(options.size()),
+                                                 options.data(), values.data());
     if (load_res != CUDA_SUCCESS) {
-        throw_cuda_error(load_res,
-                         std::string(min_threads == 0 ? "cuModuleLoadData" : "cuModuleLoadDataEx") + " for kernel '" +
-                             requested_by + "'");
+        error_log.back() = '\0';
+        std::string what = "cuModuleLoadDataEx for kernel '" + requested_by + "'";
+        if (min_threads != 0) {
+            what += " with CU_JIT_THREADS_PER_BLOCK " + std::to_string(min_threads);
+        }
+        if (error_log[0] != '\0') {
+            what += " (JIT error log: " + std::string(error_log.data()) + ")";
+        }
+        throw_cuda_error(load_res, what);
     }
     auto module = std::make_shared<cuda_module>();
     module->cu_module = mod;
@@ -627,6 +651,11 @@ std::shared_ptr<cuda_module> ptx_program::capped_module(size_t layout_idx,
     std::lock_guard<std::mutex> lock(_capped_mutex);
     auto& capped = _capped_modules[{layout_idx, block_threads}];
     if (!capped) {
+        // Unlike the plain module, which kernel_builder loads when the batch is built, this one JIT-compiles the whole
+        // batch again at launch time, so it is logged.
+        GPU_DEBUG_LOG << "[GPU] JIT-compiling the PTX module of kernel '" << requested_by << "' for "
+                      << block_threads << " work-items per work-group, grid layout "
+                      << layout_name(static_cast<grid_layout>(layout_idx)) << std::endl;
         capped = load_cuda_module(apply_grid_layout(_load_ptx, static_cast<grid_layout>(layout_idx)),
                                   block_threads,
                                   requested_by);
@@ -659,20 +688,33 @@ std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layo
     }
 
     // Lock order is always this state, then the program: the program never calls back into a kernel's state.
+    // The capped module is compiled for the block size rounded up to a power of two: a module whose registers fit that
+    // many work-items fits every smaller block, and the whole batch is JIT-compiled again per capped module, so this
+    // bounds how many a program can load. The plain function already runs 256 work-items (see default_block_threads),
+    // so in practice only 512 and 1024 occur, at the cost of a tighter register limit for the block sizes in between.
+    const unsigned int capped_threads = capped_block_threads(block_threads);
     std::lock_guard<std::mutex> lock(_capped_mutex);
-    auto& capped = _capped_functions[{layout_idx, block_threads}];
+    auto& capped = _capped_functions[{layout_idx, capped_threads}];
     if (!capped) {
         scoped_cuda_context guard(program->context(), "kernel '" + kernel_name + "'");
-        capped = get_cuda_function(program->capped_module(layout_idx, block_threads, kernel_name), kernel_name);
+        capped = get_cuda_function(program->capped_module(layout_idx, capped_threads, kernel_name), kernel_name);
     }
 
     if (block_threads > static_cast<unsigned int>(capped->max_threads_per_block)) {
         OPENVINO_THROW("[GPU] Kernel '", kernel_name, "' cannot be launched with ", block_threads,
                        " work-items per work-group: the CUDA function allows at most ",
                        plain->max_threads_per_block, ", and ", capped->max_threads_per_block,
-                       " when compiled for that block size");
+                       " when compiled for ", capped_threads, " work-items per work-group");
     }
     return capped;
+}
+
+void sycl_ptx_kernel::prepare() {
+    // The plain grid layout is the one every launch uses unless its work-group count exceeds 65535 along dimension 1 or
+    // 2, and a block within default_block_threads always fits its function, so a block size of 0 asks for that function
+    // only. The swapped layouts and the register-capped modules stay on demand: which a model needs depends on the
+    // shapes it runs.
+    _state->function_for_launch(static_cast<size_t>(grid_layout::plain), 0);
 }
 
 namespace {

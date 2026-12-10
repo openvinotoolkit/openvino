@@ -79,6 +79,10 @@ void patch_ptx_envreg(std::string& ptx) {
 // %envreg0-5, which patch_ptx_envreg() replaces with 0. Cached binaries are this same PTX, so the same holds when they
 // are loaded. The kernels share one ptx_program, so the PTX is parsed once and JIT-compiled into a module once for the
 // whole batch, into the primary context of `device`, the context the SYCL CUDA backend runs the device's queues in.
+//
+// The module is loaded here, not at the first launch (sycl_ptx_kernel::prepare()): a PTX the JIT rejects then fails
+// the build with the JIT's error log, before kernels_cache stores it in the kernel cache, and the JIT time is spent
+// while the model compiles rather than in its first inference. `out` is left unchanged if that fails.
 void create_ptx_kernels(std::string ptx, const ::sycl::device& device, std::vector<kernel::ptr>& out) {
     const auto cu_device = ::sycl::get_native<::sycl::backend::ext_oneapi_cuda>(device);
     const auto program = std::make_shared<ptx_program>(std::move(ptx), static_cast<int>(cu_device));
@@ -86,9 +90,15 @@ void create_ptx_kernels(std::string ptx, const ::sycl::device& device, std::vect
         OPENVINO_THROW("[GPU] No entry points found in PTX");
     }
 
+    std::vector<kernel::ptr> kernels;
+    kernels.reserve(program->entry_points().size());
     for (const auto& ep : program->entry_points()) {
-        out.push_back(std::make_shared<sycl_ptx_kernel>(program, ep, ep));
+        auto kern = std::make_shared<sycl_ptx_kernel>(program, ep, ep);
+        // The first call loads the module for the whole batch; the others only look their entry point up in it.
+        kern->prepare();
+        kernels.push_back(std::move(kern));
     }
+    out.insert(out.end(), kernels.begin(), kernels.end());
 }
 
 }  // namespace
