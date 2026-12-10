@@ -1761,9 +1761,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             child.expect_end();
             compiled->finalize_weights_bank();
         } else {
-            weights::Bank::ReadRequirementsByUid requirements;
-            compiled->collect_weights_read_requirements(requirements);
-            compiled->m_weights_bank->set_read_requirements(std::move(requirements));
+            weights::TensorAllocModifiers tensor_modifiers;
+            compiled->collect_subgraph_tensor_modifiers(tensor_modifiers);
+            compiled->m_weights_bank->set_tensor_import_modifiers(std::move(tensor_modifiers));
             child_stream& * compiled->m_weights_bank;
             child.expect_end();
             compiled->reconstruct_closure();
@@ -2055,29 +2055,8 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
     m_weights_bank = std::move(bank);
 }
 
-void ov::npuw::CompiledModel::collect_weights_read_requirements(weights::Bank::ReadRequirementsByUid& requirements) const {
-    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
-        const auto& desc = m_compiled_submodels[idx];
-        if (!desc.compiled_model && !desc.replaced_by) {
-            continue;
-        }
-        const auto& body = m_compiled_submodels.at(desc.replaced_by.value_or(idx));
-        const auto& closure = desc.closure.get();
-        for (std::size_t cidx = 0; cidx < closure.closure_uid.size(); ++cidx) {
-            const auto uid = closure.closure_uid[cidx];
-            if (uid == -1) {
-                continue;
-            }
-            auto& requirement = requirements[uid];
-            if (!body.compiled_model || desc.get_closure_param_id(cidx) >= body.compiled_model->inputs().size()) {
-                requirement.host_access = true;
-                continue;
-            }
-            const auto type = body.compiled_model->inputs()[desc.get_closure_param_id(cidx)].get_element_type();
-            requirement.host_access = requirement.host_access || is_read_by_host(idx, cidx, type);
-            requirement.input_types.push_back(type);
-        }
-    }
+void ov::npuw::CompiledModel::collect_subgraph_tensor_modifiers(weights::TensorAllocModifiers& tensor_modifiers) const {
+    tensor_modifiers.collect_weights_read_requirements(*this);
 }
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
@@ -3128,19 +3107,31 @@ bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx,
     const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
-    // Source routing may be attached to either the call descriptor or the reusable function body.
-    // The destination predicate is different: it checks the function body's compiled input.
-    // That's why we check both the call descriptor and the reusable function body for host reads.
-    for (const auto* d : {&comp_model_desc, &func_desc}) {
-        if (d->is_host_read_gather_closure(cidx) || d->is_host_read_quantized_gather_closure(cidx)) {
-            return true;
-        }
+    if (is_read_by_host_routing(idx, cidx)) {
+        return true;
     }
+
     // Check if the closure needs to be unpacked on host due to type mismatch with the function's input port.
     if (func_desc.compiled_model) {
         const auto& iport = func_desc.compiled_model->inputs()[comp_model_desc.get_closure_param_id(cidx)];
         const auto closure_type = tensor_type ? *tensor_type : comp_model_desc.lazy_closure[cidx].eval_meta().type;
         if (closure_type != iport.get_element_type()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ov::npuw::CompiledModel::is_read_by_host_routing(const std::size_t idx, const std::size_t cidx) const {
+    const auto& comp_model_desc = m_compiled_submodels.at(idx);
+    const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
+    const auto& func_desc = m_compiled_submodels.at(real_idx);
+
+    // Source routing may be attached to either the call descriptor or the reusable function body.
+    // The destination predicate is different: it checks the function body's compiled input.
+    // That's why we check both the call descriptor and the reusable function body for host reads.
+    for (const auto* d : {&comp_model_desc, &func_desc}) {
+        if (d->is_host_read_gather_closure(cidx) || d->is_host_read_quantized_gather_closure(cidx)) {
             return true;
         }
     }

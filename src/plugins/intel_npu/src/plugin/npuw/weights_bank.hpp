@@ -17,6 +17,7 @@
 #include "openvino/runtime/tensor.hpp"
 #include "orc.hpp"
 #include "orc/schema_npuw.hpp"
+#include "tensor_alloc_modifiers.hpp"
 #include "weight_sharing_context_adapter.hpp"
 
 namespace ov {
@@ -63,12 +64,7 @@ public:
 
     std::string get_name() const;
 
-    struct ReadRequirements {
-        bool host_access = false;
-        std::vector<ov::element::Type> input_types;
-    };
-    using ReadRequirementsByUid = std::unordered_map<int64_t, ReadRequirements>;
-    void set_read_requirements(ReadRequirementsByUid requirements);
+    void set_tensor_import_modifiers(TensorAllocModifiers params);
 
     struct Statistics {
         std::string to_string() const;
@@ -83,7 +79,7 @@ private:
     struct StoredTensor {
         LazyTensor lt;
         ov::Tensor tensor;
-        std::optional<ov::AnyMap> params;
+        TensorAllocModifier params;
         bool is_evaluated() const;
     };
     // Bank for specified device and their allocated memory
@@ -112,7 +108,7 @@ private:
     std::string m_alloc_device;
     int64_t uid_count = 0;
     std::string m_bank_name;
-    ReadRequirementsByUid m_read_requirements;
+    TensorAllocModifiers m_tensor_params;
     std::unordered_map<std::string, Statistics> m_statistics;
 };
 

@@ -1920,24 +1920,24 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                                                 compiled->get_plugin()->get_core(),
                                                 "",
                                                 shared_weight_ctx_per_bank[bank_name]);
-            weights::Bank::ReadRequirementsByUid requirements;
+            weights::TensorAllocModifiers tensor_modifiers;
             bool complete = true;
-            auto collect_requirements = [&](const std::shared_ptr<ICompiledModel_v0>& model) {
+            auto collect_tensor_modifiers = [&](const std::shared_ptr<ICompiledModel_v0>& model) {
                 if (!model) {
                     return;
                 }
                 if (auto partitioned = std::dynamic_pointer_cast<CompiledModel>(model)) {
-                    partitioned->collect_weights_read_requirements(requirements);
+                    partitioned->collect_subgraph_tensor_modifiers(tensor_modifiers);
                 } else {
                     complete = false;
                 }
             };
             for (const auto& variant : compiled->m_generate_compiled_variants) {
-                collect_requirements(variant);
+                collect_tensor_modifiers(variant);
             }
-            collect_requirements(compiled->m_prefill_compiled);
-            collect_requirements(compiled->m_lm_head_compiled);
-            bank->set_read_requirements(complete ? std::move(requirements) : weights::Bank::ReadRequirementsByUid{});
+            collect_tensor_modifiers(compiled->m_prefill_compiled);
+            collect_tensor_modifiers(compiled->m_lm_head_compiled);
+            bank->set_tensor_import_modifiers(complete ? std::move(tensor_modifiers) : weights::TensorAllocModifiers{});
             stream&* bank;
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.
