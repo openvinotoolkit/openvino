@@ -1673,13 +1673,13 @@ program_node::onednn_binary_post_op program_node::make_onednn_binary_post_op(lay
         size_t rank = cldnn::format::dimension(in.format);
         auto in_pshape = in.get_partial_shape();
         auto out_pshape = out.get_partial_shape();
-        size_t ones_to_add = std::max(out_pshape.size(), static_cast<size_t>(rank)) - in_pshape.size();
+        size_t ones_to_add = std::max(out_pshape.size(), rank) - in_pshape.size();
         if (ones_to_add > 0) {
             layout new_layout = in;
             ov::PartialShape new_input_pshape;
             std::vector<ov::Dimension> dims(in_pshape.begin(), in_pshape.begin() + in_pshape.size());
             new_input_pshape = ov::PartialShape(dims);
-            new_input_pshape.insert(new_input_pshape.begin(), ones_to_add, 1ul);
+            new_input_pshape.insert(new_input_pshape.begin(), ones_to_add, 1UL);
             new_layout.set_partial_shape(new_input_pshape);
             in = new_layout;
         }

@@ -53,7 +53,7 @@ std::shared_ptr<dnnl::memory::desc> expected_weights_md(const primitive_impl& im
 void rebuild_onednn_impl(program& p, program_node& node) {
     const auto* old_impl = node.get_selected_impl();
     OPENVINO_ASSERT(old_impl != nullptr && old_impl->is_onednn());
-    const auto old_manager = old_impl->m_manager;
+    const auto* const old_manager = old_impl->m_manager;
     const auto old_weights_md = expected_weights_md(*old_impl);
 
     auto params = node.get_kernel_impl_params();
@@ -105,7 +105,7 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
             }
         }
         bool downgraded = false;
-        const bool is_onednn_impl = node.get_selected_impl() && node.get_selected_impl()->is_onednn();
+        const bool is_onednn_impl = node.get_selected_impl() != nullptr && node.get_selected_impl()->is_onednn();
         for (const auto mem_dep : frozen_sum_deps) {
             const auto reason = onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(node, static_cast<int32_t>(mem_dep));
             if (reason == onednn_eltwise_fusing_helpers::sum_downgrade_reason::none) {
