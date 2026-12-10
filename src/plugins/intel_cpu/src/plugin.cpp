@@ -693,8 +693,12 @@ ov::Any Plugin::get_ro_property(const std::string& name, [[maybe_unused]] const 
     if (name == ov::internal::caching_properties) {
         // One cache entry per CPU model, so that CPUs sharing a cache directory do not overwrite each other's blob and
         // a blob of a less capable CPU is not reused silently. The blob itself is not bound to the CPU model: on
-        // import, only the runtime requirements stored in it decide whether it can run on the current CPU
-        std::vector<ov::PropertyName> cachingProperties = {ov::device::full_name};
+        // import, only the runtime requirements stored in it decide whether it can run on the current CPU.
+        // The precision hints are part of the key as well: an imported blob keeps the inference precision it was
+        // compiled with, so a compilation with other hints must not reuse it
+        std::vector<ov::PropertyName> cachingProperties = {ov::device::full_name,
+                                                           ov::hint::inference_precision,
+                                                           ov::hint::execution_mode};
         return decltype(ov::internal::caching_properties)::value_type(std::move(cachingProperties));
     }
     if (name == ov::intel_cpu::denormals_optimization) {
