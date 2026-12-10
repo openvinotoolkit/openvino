@@ -14,7 +14,6 @@
 #include <random>
 #include <vector>
 
-#include "common_test_utils/mla_reference.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
@@ -23,6 +22,7 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/reference/multi_head_latent_attention.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
 
@@ -53,22 +53,17 @@ void reference(const MlaCase& c,
                std::vector<float>& out,
                std::vector<float>& present,
                size_t present_len) {
-    ov::test::utils::mla_reference({c.batch,
-                                    c.seq,
-                                    c.past_len,
-                                    c.seqlens_k,
-                                    c.total,
-                                    c.num_heads,
-                                    c.head_size,
-                                    c.v_head_size,
-                                    c.v_offset,
-                                    c.scale},
-                                   q,
-                                   k,
-                                   past,
-                                   out,
-                                   present,
-                                   present_len);
+    out.assign(c.batch * c.seq * c.num_heads * c.v_head_size, 0.0f);
+    present.assign(c.batch * present_len * c.head_size, 0.0f);
+    ov::reference::multi_head_latent_attention(
+        q.data(),
+        k.data(),
+        past.data(),
+        c.seqlens_k.data(),
+        c.total,
+        out.data(),
+        present.data(),
+        {c.batch, c.seq, c.past_len, present_len, c.num_heads, c.head_size, c.v_head_size, c.v_offset, c.scale});
 }
 
 struct MlaBuild {
