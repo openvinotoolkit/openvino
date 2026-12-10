@@ -619,6 +619,7 @@ public:
         if (desc->has_sink_input) {
             const auto& sink_layout = params.input_layouts[PagedAttentionInputIdx::SINKS];
             jit.make("SINK_DATA_T", to_ocl_type(sink_layout.data_type));
+            jit.make("SINK_IS_BF16", sink_layout.data_type == ov::element::bf16 ? 1 : 0);
             jit.make("HAS_SINK_INPUT", 1);
         }
         if (desc->has_scores_output()) {
@@ -1225,6 +1226,7 @@ protected:
         jit.make("KEY_CACHE_QUANT_MODE", key_cache_quant_mode);
 
         jit.add(make_type_jit_constants("ACCUMULATOR", softmax_accumulator_type));
+        jit.add(make_type_jit_constants("UNCOMPRESSED", params.get_input_layout(PagedAttentionInputIdx::KEY).data_type));
         return jit;
     }
 

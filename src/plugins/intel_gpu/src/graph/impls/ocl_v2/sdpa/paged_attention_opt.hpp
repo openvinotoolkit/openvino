@@ -57,10 +57,12 @@ struct PagedAttentionOpt : public ImplementationManager {
         static constexpr std::array supported_q_types = {
             ov::element::f32,
             ov::element::f16,
+            ov::element::bf16,
         };
         static constexpr std::array supported_kv_types = {
             ov::element::f32,
             ov::element::f16,
+            ov::element::bf16,
             ov::element::i8,
         };
 
@@ -81,6 +83,8 @@ struct PagedAttentionOpt : public ImplementationManager {
         const auto& q_layout = node.get_input_layout(0);
         const auto& k_layout = node.get_input_layout(1);
         const auto& v_layout = node.get_input_layout(2);
+        const auto& kc_layout = node.get_input_layout(3);
+        const auto& vc_layout = node.get_input_layout(4);
         const auto& out_layout = node.get_output_layout(0);
         if (!everyone_is(format::bfyx, q_layout.format, k_layout.format, v_layout.format, out_layout.format)) {
             return false;
@@ -95,6 +99,15 @@ struct PagedAttentionOpt : public ImplementationManager {
         // swallowed by add_stage and leaves a stage without a kernel.
         if (data_type_traits::is_i4_u4(node.get_program().get_config().get_kv_cache_precision()) && !desc->is_key_by_channel) {
             GPU_DEBUG_TRACE_DETAIL << "validate_impl() - false because a 4-bit K cache is BY_CHANNEL only." << std::endl;
+            return false;
+        }
+
+        // A bf16 uncompressed KV cache needs bf16 K/V and vice versa (mixed bf16 K/V + f16 cache is unsupported).
+        auto bf16_mismatch = [](ov::element::Type cache, ov::element::Type data) {
+            return data_type_traits::is_floating_point(cache) && cache != data &&
+                   (cache == ov::element::bf16 || data == ov::element::bf16);
+        };
+        if (bf16_mismatch(kc_layout.data_type, k_layout.data_type) || bf16_mismatch(vc_layout.data_type, v_layout.data_type)) {
             return false;
         }
 

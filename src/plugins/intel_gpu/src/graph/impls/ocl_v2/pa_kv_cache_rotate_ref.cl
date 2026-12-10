@@ -4,6 +4,7 @@
 
 #include "include/batch_headers/common.cl"
 #include "include/batch_headers/int4_utils.cl"
+#include "include/batch_headers/bf16_utils.cl"
 
 #if IS_KV_COMPRESSED
 #define SUBGROUPS_PER_WG 1
@@ -98,19 +99,19 @@ KERNEL(pa_kv_cache_rotate)(
 
 #if IS_KV_COMPRESSED
     #if IS_KEY_BY_CHANNEL
-        UNCOMPRESSED_TYPE min_value[HEAD_SIZE];
-        UNCOMPRESSED_TYPE max_value[HEAD_SIZE];
+        UNCOMPRESSED_COMPUTE_TYPE min_value[HEAD_SIZE];
+        UNCOMPRESSED_COMPUTE_TYPE max_value[HEAD_SIZE];
         for (uint i = 0; i < HEAD_SIZE; i++) {
             min_value[i] = UNCOMPRESSED_VAL_MAX;
             max_value[i] = UNCOMPRESSED_VAL_MIN;
         }
     #else
-        UNCOMPRESSED_TYPE min_value = UNCOMPRESSED_VAL_MAX;
-        UNCOMPRESSED_TYPE max_value = UNCOMPRESSED_VAL_MIN;
+        UNCOMPRESSED_COMPUTE_TYPE min_value = UNCOMPRESSED_VAL_MAX;
+        UNCOMPRESSED_COMPUTE_TYPE max_value = UNCOMPRESSED_VAL_MIN;
         const uint comp_offset = block_base_offset + HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
         UNCOMPRESSED_TYPE* comp_ptr = key_cache + comp_offset;
-        UNCOMPRESSED_TYPE comp_scale = comp_ptr[0 + sglid];
-        UNCOMPRESSED_TYPE comp_zp = comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
+        UNCOMPRESSED_COMPUTE_TYPE comp_scale = DECODE_UNCOMPRESSED_COMPUTE_TYPE(comp_ptr[0 + sglid]);
+        UNCOMPRESSED_COMPUTE_TYPE comp_zp = DECODE_UNCOMPRESSED_COMPUTE_TYPE(comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid]);
     #endif
 
     // Reuse SLM to store dequantized rotated values
@@ -127,13 +128,13 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
 
         __global UNCOMPRESSED_TYPE* comp_ptr_first =
             (__global UNCOMPRESSED_TYPE*)(key_cache + BC_COMP_OFFSET(block_base_offset, hidden_first));
-        UNCOMPRESSED_TYPE comp_scale_first = comp_ptr_first[0];
-        UNCOMPRESSED_TYPE comp_zp_first = comp_ptr_first[1];
+        UNCOMPRESSED_COMPUTE_TYPE comp_scale_first = DECODE_UNCOMPRESSED_COMPUTE_TYPE(comp_ptr_first[0]);
+        UNCOMPRESSED_COMPUTE_TYPE comp_zp_first = DECODE_UNCOMPRESSED_COMPUTE_TYPE(comp_ptr_first[1]);
 
         __global UNCOMPRESSED_TYPE* comp_ptr_second =
             (__global UNCOMPRESSED_TYPE*)(key_cache + BC_COMP_OFFSET(block_base_offset, hidden_second));
-        UNCOMPRESSED_TYPE comp_scale_second = comp_ptr_second[0];
-        UNCOMPRESSED_TYPE comp_zp_second = comp_ptr_second[1];
+        UNCOMPRESSED_COMPUTE_TYPE comp_scale_second = DECODE_UNCOMPRESSED_COMPUTE_TYPE(comp_ptr_second[0]);
+        UNCOMPRESSED_COMPUTE_TYPE comp_zp_second = DECODE_UNCOMPRESSED_COMPUTE_TYPE(comp_ptr_second[1]);
 
         #if IS_INT4_COMPRESSED
             const uchar packed_first = (uchar)key_cache[cache_offset_first];
@@ -142,33 +143,33 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
             const uint nibble_second = BC_NIBBLE_INDEX(sglid, hidden_second);
             const uchar quantized_first = (packed_first >> (4 * nibble_first)) & 0x0F;
             const uchar quantized_second = (packed_second >> (4 * nibble_second)) & 0x0F;
-            UNCOMPRESSED_TYPE cache_value_first =
-                (TO_UNCOMPRESSED_TYPE(quantized_first) - comp_zp_first) * comp_scale_first;
-            UNCOMPRESSED_TYPE cache_value_second =
-                (TO_UNCOMPRESSED_TYPE(quantized_second) - comp_zp_second) * comp_scale_second;
+            UNCOMPRESSED_COMPUTE_TYPE cache_value_first =
+                (TO_UNCOMPRESSED_COMPUTE_TYPE(quantized_first) - comp_zp_first) * comp_scale_first;
+            UNCOMPRESSED_COMPUTE_TYPE cache_value_second =
+                (TO_UNCOMPRESSED_COMPUTE_TYPE(quantized_second) - comp_zp_second) * comp_scale_second;
         #else
-            UNCOMPRESSED_TYPE cache_value_first =
-                (TO_UNCOMPRESSED_TYPE(key_cache[cache_offset_first]) - comp_zp_first) * comp_scale_first;
-            UNCOMPRESSED_TYPE cache_value_second =
-                (TO_UNCOMPRESSED_TYPE(key_cache[cache_offset_second]) - comp_zp_second) * comp_scale_second;
+            UNCOMPRESSED_COMPUTE_TYPE cache_value_first =
+                (TO_UNCOMPRESSED_COMPUTE_TYPE(key_cache[cache_offset_first]) - comp_zp_first) * comp_scale_first;
+            UNCOMPRESSED_COMPUTE_TYPE cache_value_second =
+                (TO_UNCOMPRESSED_COMPUTE_TYPE(key_cache[cache_offset_second]) - comp_zp_second) * comp_scale_second;
         #endif
     #elif IS_KV_COMPRESSED
         const uint cache_offset = token_offset + i * KEY_HIDDEN_STRIDE;
-        UNCOMPRESSED_TYPE cache_value_first =
-            (TO_UNCOMPRESSED_TYPE(key_cache[cache_offset]) - comp_zp) * comp_scale;
-        UNCOMPRESSED_TYPE cache_value_second =
-            (TO_UNCOMPRESSED_TYPE(key_cache[cache_offset + (HEAD_SIZE / 2) * KEY_HIDDEN_STRIDE]) - comp_zp) * comp_scale;
+        UNCOMPRESSED_COMPUTE_TYPE cache_value_first =
+            (TO_UNCOMPRESSED_COMPUTE_TYPE(key_cache[cache_offset]) - comp_zp) * comp_scale;
+        UNCOMPRESSED_COMPUTE_TYPE cache_value_second =
+            (TO_UNCOMPRESSED_COMPUTE_TYPE(key_cache[cache_offset + (HEAD_SIZE / 2) * KEY_HIDDEN_STRIDE]) - comp_zp) * comp_scale;
     #else
         const uint cache_offset = token_offset + i * KEY_HIDDEN_STRIDE;
-        UNCOMPRESSED_TYPE cache_value_first = key_cache[cache_offset];
-        UNCOMPRESSED_TYPE cache_value_second = key_cache[cache_offset + (HEAD_SIZE / 2) * KEY_HIDDEN_STRIDE];
+        UNCOMPRESSED_COMPUTE_TYPE cache_value_first = DECODE_UNCOMPRESSED_COMPUTE_TYPE(key_cache[cache_offset]);
+        UNCOMPRESSED_COMPUTE_TYPE cache_value_second = DECODE_UNCOMPRESSED_COMPUTE_TYPE(key_cache[cache_offset + (HEAD_SIZE / 2) * KEY_HIDDEN_STRIDE]);
     #endif
 
-    INPUT2_TYPE rotation_value_cos = rotation_coefficients[i][token_coefficient_idx];
-    INPUT2_TYPE rotation_value_sin = rotation_coefficients[i + (HEAD_SIZE / 2)][token_coefficient_idx];
+    UNCOMPRESSED_COMPUTE_TYPE rotation_value_cos = TO_UNCOMPRESSED_COMPUTE_TYPE(DECODE_INPUT2_COMPUTE_TYPE(rotation_coefficients[i][token_coefficient_idx]));
+    UNCOMPRESSED_COMPUTE_TYPE rotation_value_sin = TO_UNCOMPRESSED_COMPUTE_TYPE(DECODE_INPUT2_COMPUTE_TYPE(rotation_coefficients[i + (HEAD_SIZE / 2)][token_coefficient_idx]));
 
-    UNCOMPRESSED_TYPE new_cache_value_first = cache_value_first * rotation_value_cos - cache_value_second * rotation_value_sin;
-    UNCOMPRESSED_TYPE new_cache_value_second = cache_value_first * rotation_value_sin + cache_value_second * rotation_value_cos;
+    UNCOMPRESSED_COMPUTE_TYPE new_cache_value_first = cache_value_first * rotation_value_cos - cache_value_second * rotation_value_sin;
+    UNCOMPRESSED_COMPUTE_TYPE new_cache_value_second = cache_value_first * rotation_value_sin + cache_value_second * rotation_value_cos;
     
     #if IS_KV_COMPRESSED
         #if !IS_KEY_BY_CHANNEL
@@ -176,17 +177,17 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
             min_value = fmin(fmin(min_value, new_cache_value_first), new_cache_value_second);
         #endif
 
-        rotated_data[(i + 0) * PAGED_ATTENTION_BLOCK_SIZE + sglid] = new_cache_value_first;
-        rotated_data[(i + (HEAD_SIZE / 2)) * PAGED_ATTENTION_BLOCK_SIZE + sglid] = new_cache_value_second;
+        rotated_data[(i + 0) * PAGED_ATTENTION_BLOCK_SIZE + sglid] = TO_UNCOMPRESSED_TYPE(new_cache_value_first);
+        rotated_data[(i + (HEAD_SIZE / 2)) * PAGED_ATTENTION_BLOCK_SIZE + sglid] = TO_UNCOMPRESSED_TYPE(new_cache_value_second);
     #else
-        key_cache[cache_offset] = new_cache_value_first;
-        key_cache[cache_offset + (HEAD_SIZE / 2) * KEY_HIDDEN_STRIDE] = new_cache_value_second;
+        key_cache[cache_offset] = TO_UNCOMPRESSED_TYPE(new_cache_value_first);
+        key_cache[cache_offset + (HEAD_SIZE / 2) * KEY_HIDDEN_STRIDE] = TO_UNCOMPRESSED_TYPE(new_cache_value_second);
     #endif
 }
 
 #if IS_KV_COMPRESSED
-    UNCOMPRESSED_TYPE scale;
-    UNCOMPRESSED_TYPE zp;
+    UNCOMPRESSED_COMPUTE_TYPE scale;
+    UNCOMPRESSED_COMPUTE_TYPE zp;
     ACCUMULATOR_TYPE diff_value;
     ACCUMULATOR_TYPE scale_tmp;
     ACCUMULATOR_TYPE zp_tmp;
@@ -196,7 +197,7 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
     for (uint i = 0; i < HEAD_SIZE; i++) {
         // Re-quantize cache data
         ACCUMULATOR_TYPE grp_max = 0.001;
-        UNCOMPRESSED_TYPE rotated_res = rotated_data[i * PAGED_ATTENTION_BLOCK_SIZE + sglid];
+        UNCOMPRESSED_COMPUTE_TYPE rotated_res = DECODE_UNCOMPRESSED_COMPUTE_TYPE(rotated_data[i * PAGED_ATTENTION_BLOCK_SIZE + sglid]);
         #if IS_KEY_BY_CHANNEL
             max_value[i] = fmax(max_value[i], rotated_res);
             min_value[i] = fmin(min_value[i], rotated_res);
@@ -222,8 +223,8 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
             scale_tmp = (ACCUMULATOR_TYPE)((CHAR_MAX - CHAR_MIN) / diff_value);
             zp_tmp = (ACCUMULATOR_TYPE)(-min_value * scale_tmp) + CHAR_MIN;
         #endif
-        scale = (UNCOMPRESSED_TYPE)(scale_tmp);
-        zp = (UNCOMPRESSED_TYPE)(zp_tmp);
+        scale = TO_UNCOMPRESSED_COMPUTE_TYPE(scale_tmp);
+        zp = TO_UNCOMPRESSED_COMPUTE_TYPE(zp_tmp);
 
         #if IS_INT4_COMPRESSED && IS_KEY_BY_CHANNEL
             const char quantized_res =
@@ -241,8 +242,8 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
             if (sglid == 0) {
                 __global UNCOMPRESSED_TYPE* comp_ptr =
                     (__global UNCOMPRESSED_TYPE*)(key_cache + BC_COMP_OFFSET(block_base_offset, i));
-                comp_ptr[0] = (UNCOMPRESSED_TYPE)(1.0f / scale_tmp);
-                comp_ptr[1] = (UNCOMPRESSED_TYPE)zp_tmp;
+                comp_ptr[0] = TO_UNCOMPRESSED_TYPE(1.0f / scale_tmp);
+                comp_ptr[1] = TO_UNCOMPRESSED_TYPE(zp_tmp);
             }
         #else
             OUTPUT_TYPE quantized_res = convert_char_rte(rotated_res * scale + zp);
@@ -251,8 +252,8 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
                 if (sglid == 0) {
                     __global UNCOMPRESSED_TYPE* comp_ptr =
                         (__global UNCOMPRESSED_TYPE*)(key_cache + BC_COMP_OFFSET(block_base_offset, i));
-                    comp_ptr[0] = 1.0 / scale;
-                    comp_ptr[1] = zp;
+                    comp_ptr[0] = TO_UNCOMPRESSED_TYPE(1.0f / scale);
+                    comp_ptr[1] = TO_UNCOMPRESSED_TYPE(zp);
                 }
             #else
                 const uint cache_offset = token_offset + i * KEY_HIDDEN_STRIDE;
@@ -261,8 +262,8 @@ for (uint i = 0; i < HEAD_SIZE / 2; i++) {
         #endif
     }
     #if !IS_KEY_BY_CHANNEL
-        comp_ptr[0 + sglid] = 1.0 / scale;
-        comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid] = zp;
+        comp_ptr[0 + sglid] = TO_UNCOMPRESSED_TYPE(1.0f / scale);
+        comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid] = TO_UNCOMPRESSED_TYPE(zp);
     #endif
 #endif
 }
