@@ -183,6 +183,12 @@ class _GroupQueryAttentionExtension(openvino._pyopenvino.Extension):
     """
     def __init__(self) -> None:
         ...
+class _MultiHeadLatentAttentionExtension(openvino._pyopenvino.Extension):
+    """
+    Extension that registers MultiHeadLatentAttention for IR deserialization. Pass an instance to core.add_extension() before reading an IR that contains this op.
+    """
+    def __init__(self) -> None:
+        ...
 class _PagedAttentionExtension(openvino._pyopenvino.Node):
     """
     Experimental extention for PagedAttention operation. Use with care: no backward compatibility is guaranteed in future releases.
