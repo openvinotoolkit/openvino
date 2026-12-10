@@ -148,11 +148,17 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
                               const LazyTensor& tensor,
                               const std::string& device,
                               const ov::AnyMap& params) {
+    const auto remember = [&](int64_t uid) {
+        if (tensor && device != "CPU") {
+            device_bank.registered_instances.insert_or_assign(tensor.identity(), uid);
+        }
+        return uid;
+    };
     if (device != "CPU") {
         const auto reshape_source = tensor.reshape_source();
         if (reshape_source) {
             const auto owner_uid = register_tensor(device_bank, reshape_source, device, params);
-            return register_view(device_bank, tensor, owner_uid, device, params);
+            return remember(register_view(device_bank, tensor, owner_uid, device, params));
         }
     }
 
@@ -160,40 +166,61 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
     const auto& key = source ? source : tensor;
 
     std::optional<int64_t> copy_from_uid;
-    const auto range = device_bank.registered_tensors.equal_range(key);
-    for (auto iter = range.first; iter != range.second; ++iter) {
-        auto& stored = device_bank.storage.at(iter->second);
-        const auto* data = tensor.const_data_ptr();
-        if (data && stored.tensor) {
-            const auto meta = tensor.eval_meta();
-            if (stored.tensor.get_element_type() != meta.type ||
-                stored.tensor.get_size() != ov::shape_size(meta.shape) ||
-                stored.tensor.get_shape() != stored.lt.eval_meta().shape) {
-                continue;
-            }
-            // A detached source address may later be reused for different weights.
-            if (data != stored.tensor.data() &&
-                std::memcmp(data, stored.tensor.data(), stored.tensor.get_byte_size())) {
-                continue;
-            }
-        }
+    if (source && !tensor.const_data_ptr()) {
+        const auto instance = device_bank.registered_instances.find(tensor.identity());
+        OPENVINO_ASSERT(instance != device_bank.registered_instances.end(),
+                        "Cannot identify a detached LazyTensor in weights bank ",
+                        m_bank_name);
+        auto& stored = device_bank.storage.at(instance->second);
+        const auto meta = tensor.eval_meta();
+        const auto stored_meta = stored.lt.eval_meta();
+        OPENVINO_ASSERT(stored_meta.type == meta.type && stored_meta.shape == meta.shape &&
+                            (!stored.tensor || (stored.tensor.get_element_type() == meta.type &&
+                                                stored.tensor.get_shape() == meta.shape)),
+                        "Detached LazyTensor allocation does not match its original shape and type");
         if (stored.is_evaluated() && !compatible_with_consumer(stored.params, params, device)) {
-            copy_from_uid = iter->second;
-            continue;
+            copy_from_uid = instance->second;
+        } else {
+            merge_tensor_params(stored.params, params, device);
+            device_bank.duplicates.push_back(tensor);
+            return remember(instance->second);
         }
-        merge_tensor_params(stored.params, params, device);
-        device_bank.duplicates.push_back(tensor);
-        if (source) {
-            device_bank.duplicates.push_back(source);
-            if (tensor.eval_meta().shape != stored.lt.eval_meta().shape) {
-                return register_view(device_bank,
-                                     source.reshape(tensor.eval_meta().shape),
-                                     iter->second,
-                                     device,
-                                     params);
+    } else {
+        const auto range = device_bank.registered_tensors.equal_range(key);
+        for (auto iter = range.first; iter != range.second; ++iter) {
+            auto& stored = device_bank.storage.at(iter->second);
+            const auto* data = tensor.const_data_ptr();
+            if (data && stored.tensor) {
+                const auto meta = tensor.eval_meta();
+                if (stored.tensor.get_element_type() != meta.type ||
+                    stored.tensor.get_size() != ov::shape_size(meta.shape) ||
+                    stored.tensor.get_shape() != stored.lt.eval_meta().shape) {
+                    continue;
+                }
+                // A detached source address may later be reused for different weights.
+                if (data != stored.tensor.data() &&
+                    std::memcmp(data, stored.tensor.data(), stored.tensor.get_byte_size())) {
+                    continue;
+                }
             }
+            if (stored.is_evaluated() && !compatible_with_consumer(stored.params, params, device)) {
+                copy_from_uid = iter->second;
+                continue;
+            }
+            merge_tensor_params(stored.params, params, device);
+            device_bank.duplicates.push_back(tensor);
+            if (source) {
+                device_bank.duplicates.push_back(source);
+                if (tensor.eval_meta().shape != stored.lt.eval_meta().shape) {
+                    return remember(register_view(device_bank,
+                                                  source.reshape(tensor.eval_meta().shape),
+                                                  iter->second,
+                                                  device,
+                                                  params));
+                }
+            }
+            return remember(iter->second);
         }
-        return iter->second;
     }
 
     NPUW_ASSERT(uid_count < std::numeric_limits<int64_t>::max() && "Weights bank uid space exhausted");
@@ -206,7 +233,7 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
     if (source) {
         device_bank.duplicates.push_back(source);
     }
-    return uid;
+    return remember(uid);
 }
 
 int64_t Bank::register_view(DeviceBank& device_bank,
@@ -361,6 +388,13 @@ void Bank::evaluate_and_allocate() {
             duplicate.detach();
         }
         bank.second.duplicates.clear();
+        for (auto it = bank.second.registered_instances.begin(); it != bank.second.registered_instances.end();) {
+            if (it->first.expired()) {
+                it = bank.second.registered_instances.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 }
 

@@ -817,6 +817,8 @@ LazyTensor LazyTensorImpl::canonical_source() const {
     // Normalize the bank key without changing the model's original LazyTensor.
     auto source = *constant;
     source.m_cached_shape = {*size};
+    // Export-only data belongs to the original closure, not the runtime key.
+    source.m_copied_if_not_in_model = ov::Tensor();
     if (source.m_node) {
         source.m_node = std::make_shared<ov::op::v0::Constant>(*source.m_node, source.m_cached_shape);
     }
@@ -982,6 +984,10 @@ std::size_t LazyTensor::get_hash() const {
         return 0;
     }
     return m_impl->get_hash();
+}
+
+LazyTensor::Identity LazyTensor::identity() const {
+    return m_impl;
 }
 
 const void* LazyTensor::const_data_ptr() const {

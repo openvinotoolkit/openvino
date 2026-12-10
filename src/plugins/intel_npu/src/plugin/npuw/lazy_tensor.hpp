@@ -19,6 +19,7 @@ namespace weights {
 // Forward declaration
 class LazyTensor;
 struct LazyTensorImpl;
+struct LazyTensorTestAccess;
 
 namespace op {
 class Const;
@@ -33,6 +34,8 @@ class Reshape;
 
 class LazyTensor {
 public:
+    using Identity = std::weak_ptr<const LazyTensorImpl>;
+
     class Hash {
     public:
         std::size_t operator()(const LazyTensor& lt) const;
@@ -74,6 +77,7 @@ public:
 
     ov::Tensor eval() const;
     std::size_t get_hash() const;
+    Identity identity() const;
     std::vector<Transform> get_transformations() const;
     void detach();
 
@@ -101,6 +105,7 @@ namespace op {
 // instead of changing the existing v0 layout.
 class Const {
     friend struct ov::npuw::weights::LazyTensorImpl;
+    friend struct ov::npuw::weights::LazyTensorTestAccess;
 
 public:
     static constexpr std::uint16_t kVersion = 0u;

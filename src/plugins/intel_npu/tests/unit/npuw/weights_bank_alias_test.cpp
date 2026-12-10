@@ -29,6 +29,16 @@
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weights_bank.hpp"
 
+namespace ov::npuw::weights {
+struct LazyTensorTestAccess {
+    static std::weak_ptr<ov::ITensor> export_buffer(const LazyTensor& tensor) {
+        const auto transforms = tensor.get_transformations();
+        const auto& constant = std::get<op::Const>(transforms.at(0));
+        return ov::get_tensor_impl(constant.m_copied_if_not_in_model)._ptr;
+    }
+};
+}  // namespace ov::npuw::weights
+
 namespace {
 
 using ov::npuw::weights::Bank;
@@ -322,6 +332,31 @@ TEST_F(WeightsBankAliasTest, ReshapeSharingReleasesOriginalWeightBuffer) {
     EXPECT_EQ(m_bank->get(owner, "NPU").data(), m_bank->get(view, "NPU").data());
 }
 
+TEST_F(WeightsBankAliasTest, ExportReleasesGeneratedWeightBackupWhileBankLives) {
+    for (const bool with_reshape : {false, true}) {
+        SCOPED_TRACE(with_reshape);
+        Bank bank(m_core, "", "generated-weight");
+        const auto base = make_u8_const({4, 8});
+        const LazyTensor original(base);
+        const auto backup = ov::npuw::weights::LazyTensorTestAccess::export_buffer(original);
+        ASSERT_FALSE(backup.expired());
+        const auto owner = bank.registerLT(original, "NPU");
+        if (with_reshape) {
+            std::ignore = bank.registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+        }
+        bank.evaluate_and_allocate();
+        ASSERT_FALSE(backup.expired());
+
+        std::stringstream serialized;
+        ov::npuw::s11n::write(serialized, original);
+        EXPECT_TRUE(backup.expired());
+        LazyTensor restored;
+        ov::npuw::s11n::read(serialized, restored);
+        EXPECT_EQ(static_cast<const uint8_t*>(restored.eval().data())[0], 1);
+        EXPECT_EQ(static_cast<const uint8_t*>(bank.get(owner, "NPU").data())[0], 1);
+    }
+}
+
 TEST_F(WeightsBankAliasTest, StaleEarlierOwnerIsNotReusedWhenTheSourceAddressHoldsOtherData) {
     const auto base = make_u8_const(ov::Shape{4, 8});
     const auto base_uid = m_bank->registerLT(LazyTensor(base), "NPU");
@@ -410,6 +445,46 @@ TEST_F(WeightsBankAliasTest, SameShapeWithReusedSourceAddressDoesNotReuseOldWeig
     EXPECT_EQ(m_context->host_allocations(), 2u);
     EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(first, "NPU").data())[0], 1);
     EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second, "NPU").data())[0], 0xAB);
+}
+
+TEST_F(WeightsBankAliasTest, DetachedHandlesKeepTheirOwnersAfterSourceAddressReuse) {
+    const auto base = make_u8_const({4, 8});
+    const LazyTensor first(base);
+    const auto first_uid = m_bank->registerLT(first, "NPU");
+    m_bank->evaluate_and_allocate();
+
+    auto* raw = static_cast<uint8_t*>(const_cast<void*>(base->get_data_ptr()));
+    std::fill(raw, raw + 32, uint8_t{0xAB});
+    const LazyTensor second(reshape_const(base, {2, 16}));
+    const LazyTensor duplicate(reshape_const(base, {2, 16}));
+    const LazyTensor view(reshape_const(base, {8, 4}));
+    const auto second_uid = m_bank->registerLT(second, "NPU");
+    EXPECT_EQ(m_bank->registerLT(duplicate, "NPU"), second_uid);
+    const auto view_uid = m_bank->registerLT(view, "NPU");
+    m_bank->evaluate_and_allocate();
+    ASSERT_NE(first_uid, second_uid);
+    ASSERT_NE(second_uid, view_uid);
+
+    const auto first_again = m_bank->registerLT(first, "NPU");
+    const auto second_again = m_bank->registerLT(second, "NPU");
+    const auto duplicate_again = m_bank->registerLT(duplicate, "NPU");
+    const auto view_again = m_bank->registerLT(view, "NPU");
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(first_again, first_uid);
+    EXPECT_EQ(second_again, second_uid);
+    EXPECT_EQ(duplicate_again, second_uid);
+    EXPECT_EQ(view_again, view_uid);
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(first_again, "NPU").data())[0], 1);
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(second_again, "NPU").data())[0], 0xAB);
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(duplicate_again, "NPU").data())[0], 0xAB);
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(view_again, "NPU").data())[0], 0xAB);
+    EXPECT_EQ(m_context->host_allocations(), 2u);
+}
+
+TEST_F(WeightsBankAliasTest, UnregisteredDetachedSourceIsRejected) {
+    LazyTensor detached(make_u8_const({4, 8}));
+    detached.detach();
+    EXPECT_THROW(m_bank->registerLT(detached, "NPU"), ov::Exception);
 }
 
 TEST_F(WeightsBankAliasTest, PendingViewsMergeHostReadRequirements) {

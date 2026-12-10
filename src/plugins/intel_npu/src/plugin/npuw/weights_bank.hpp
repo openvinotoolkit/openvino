@@ -87,6 +87,8 @@ private:
     struct DeviceBank {
         std::unordered_map<int64_t, StoredTensor> storage;
         std::unordered_multimap<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
+        // A detached source cannot be identified safely by its former data address.
+        std::map<LazyTensor::Identity, int64_t, std::owner_less<LazyTensor::Identity>> registered_instances;
         std::vector<LazyTensor> duplicates;
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
