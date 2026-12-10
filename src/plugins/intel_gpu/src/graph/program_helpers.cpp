@@ -242,12 +242,9 @@ bool program_helpers::is_or_becomes_output(const program_node& n) {
     if (n.is_output()) {
         return true;
     }
-    for (const auto* u : n.get_users()) {
-        if (u->is_type<mutable_data>() && is_or_becomes_output(*u)) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(n.get_users(), [](const program_node* u) {
+        return u->is_type<mutable_data>() && is_or_becomes_output(*u);
+    });
 }
 
 bool program_helpers::is_external_buffer_root(const program_node& n) {
@@ -355,15 +352,17 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         const auto outer_dep_start_idx = static_cast<size_t>(desc.outer_dep_start_idx);
         for (size_t i = 0; i < outer_dep_start_idx; i++) {
             const auto& in = p_node.get_dependency(i);
-            if (&in == &dep_node)
+            if (&in == &dep_node) {
                 return true;
+            }
             // F11: p_node must not read dep_node's buffer through a view on its own inputs either. Views that only
             // appear after the freeze (static no-op resample/strided_slice, reorders) are included, so the freeze
             // and the post-freeze callers resolve identically.
             if (q == add_fusing_query::exact) {
                 if (program_helpers::resolve_buffer_owner(
-                        in, program_helpers::view_resolution::include_post_freeze_candidates).owner == dep_owner().owner)
+                        in, program_helpers::view_resolution::include_post_freeze_candidates).owner == dep_owner().owner) {
                     return true;
+                }
             }
         }
         return false;
@@ -443,23 +442,21 @@ bool onednn_eltwise_fusing_helpers::forward_view_chain_is_visible_or_concat_slot
 // outer dependency is `outer_dep_idx`. Keyed by mem_dep, not by position (the list is reordered/pruned by post-op optimization).
 bool onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(const program_node& node, int32_t outer_dep_idx, eltwise_mode mode) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    for (const auto& e : node.get_fused_primitives_onednn()) {
+    return std::ranges::any_of(node.get_fused_primitives_onednn(), [&](const auto& e) {
         if (e.mem_dep != static_cast<size_t>(outer_dep_idx)) {
-            continue;
+            return false;
         }
         if (mode == eltwise_mode::sum) {
-            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum)
-                return true;
-        } else if (e.op_type == onednn_post_op_type::binary_mul_inplace) {
-            return true;
+            return e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum;
         }
-    }
+        return e.op_type == onednn_post_op_type::binary_mul_inplace;
+    });
 #else
     (void)node;
     (void)outer_dep_idx;
     (void)mode;
-#endif
     return false;
+#endif
 }
 
 onednn_eltwise_fusing_helpers::sum_downgrade_reason onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(const program_node& n,
@@ -574,11 +571,9 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
     // M7: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are a Phase 0.5 gap)
-    if (dep_node.is_in_shape_of_subgraph() ||
-        (dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu() : dep_node.get_preferred_impl_type() == impl_types::cpu)) {
-        return false;
-    }
-    return true;
+    const bool may_be_cpu = dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu()
+                                                          : dep_node.get_preferred_impl_type() == impl_types::cpu;
+    return !dep_node.is_in_shape_of_subgraph() && !may_be_cpu;
 }
 
 int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node& node) {
