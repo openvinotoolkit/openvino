@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
+#ifdef OV_GPU_WITH_ZE_RT
 
 #    include "tp_allreduce_recorder.hpp"
 
@@ -760,4 +760,4 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
 
 }  // namespace ov::intel_gpu::ocl
 
-#endif  // ENABLE_MP
+#endif  // OV_GPU_WITH_ZE_RT

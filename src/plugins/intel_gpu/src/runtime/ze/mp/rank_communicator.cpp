@@ -5,6 +5,7 @@
 #include "rank_communicator.hpp"
 
 #include "intel_gpu/runtime/itt.hpp"
+#include "ze/ze_device.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -117,6 +118,11 @@ RankCommunicator::RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
     OPENVINO_ASSERT(m_backend == l0_p2p_backend,
                     "[GPU][MP] the communicator runs communication backend ", l0_p2p_backend, ", got \"", m_backend,
                     "\"");
+    // Every rank sits on the group's one Level Zero context, which is what lets it copy into a peer's memory.
+    m_device = std::make_shared<ze_device>(ze_driver_resource(m_shared->driver, /*is_borrowed=*/true),
+                                           ze_device_resource(m_shared->devices[m_rank], /*is_borrowed=*/true),
+                                           ze_context_resource(m_shared->context, /*is_borrowed=*/true),
+                                           /*initialize_device=*/false);
     OPENVINO_ASSERT(communication_buffer_size == 0 || m_staging_bytes != 0,
                     "[GPU][MP] ", ov::mp::internal::communication_buffer_size.name(), " of ", communication_buffer_size,
                     " bytes is too small");
@@ -176,7 +182,7 @@ void RankCommunicator::connect(std::size_t num_collectives) {
     m_group = std::move(group);
 }
 
-std::shared_ptr<Channel> RankCommunicator::bind(const std::vector<CollectiveUse>& collectives, uint32_t channel) {
+std::shared_ptr<cldnn::mp::Channel> RankCommunicator::bind(const std::vector<cldnn::mp::CollectiveUse>& collectives, uint32_t channel) {
     if (collectives.empty()) {
         return nullptr;
     }

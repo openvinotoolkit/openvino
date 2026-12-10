@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
+#ifdef OV_GPU_WITH_ZE_RT
 
 #    include "tp_recording.hpp"
 
@@ -81,4 +81,4 @@ void TPRecording::splice_into(ze_command_list_handle_t model_queue, uint32_t par
 
 }  // namespace ov::intel_gpu::ocl
 
-#endif  // ENABLE_MP
+#endif  // OV_GPU_WITH_ZE_RT

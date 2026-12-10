@@ -33,12 +33,9 @@
 #include "fully_connected_inst.h"
 #include "paged_attention_inst.h"
 
-#ifdef ENABLE_MP
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 #include "intel_gpu/primitives/tp_gather.hpp"
-#include "intel_gpu/primitives/paged_attention.hpp"
-#include "ze/mp/rank_communicator.hpp"
-#endif
+#include "mp/communicator.hpp"
 
 #include <list>
 #include <set>
@@ -254,9 +251,7 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
     } else {
         m_network = std::make_shared<cldnn::network>(program, m_stream_id);
     }
-#ifdef ENABLE_MP
     bind_collectives();
-#endif
 
     std::vector<cldnn::tensor_conversion_key> conversion_keys;
     for (const auto& variable : m_network->get_variables_info()) {
@@ -301,9 +296,8 @@ bool Graph::use_external_queue() const {
     return m_context->get_external_queue() != nullptr;
 }
 
-#ifdef ENABLE_MP
 void Graph::bind_collectives() {
-    std::vector<cldnn::ze::mp::CollectiveUse> collectives;
+    std::vector<cldnn::mp::CollectiveUse> collectives;
     for (const auto& id : m_network->get_executed_primitive_ids()) {
         const auto inst = m_network->get_primitive(id);
         if (const auto prim = std::dynamic_pointer_cast<const cldnn::tp_allreduce>(inst->desc())) {
@@ -331,7 +325,7 @@ void Graph::throw_if_collectives_failed() const {
 
 void Graph::abort_collectives(const std::string& reason) const {
     if (const auto& channel = m_network->get_mp_channel()) {
-        channel->group()->abort_all("[GPU][MP] rank " + std::to_string(channel->rank()) + " failed: " + reason);
+        channel->abort("[GPU][MP] rank " + std::to_string(channel->rank()) + " failed: " + reason);
     }
 }
 
@@ -398,7 +392,6 @@ std::vector<ov::CacheGroupInfo> Graph::get_cache_groups(const std::vector<ov::Ou
     }
     return {group};
 }
-#endif
 
 std::shared_ptr<ov::Model> Graph::get_runtime_model(std::vector<cldnn::primitive_info>& primitives_info, bool filter_const_primitives) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Graph::get_runtime_model");

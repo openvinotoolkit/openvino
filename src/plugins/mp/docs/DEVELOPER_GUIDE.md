@@ -17,12 +17,12 @@ GPU plugin reports no communication backend, and compiling for `MP` fails with
 its reason (`communication backend L0_P2P needs the Level Zero runtime
 (GPU_RT_TYPE=ZE), this GPU plugin runs on OpenCL; communication backends
 available for GPU.0,GPU.1: none`). `L0` is an alias for `ZE`; both work and are
-normalized to `ZE`. `COMBINED` works too: the MP code is built into its Level
+normalized to `ZE`. `COMBINED` works too: the collectives run in its Level
 Zero twin only, and the OpenCL twin refuses the same way.
 
-intel_gpu compiles its MP code only with `ENABLE_MP`: the collective primitives and
-the group infrastructure under `src/runtime/ze/mp/` (`ENABLE_MP` is defined for every
-target of the Level Zero stack, in `ov_gpu_set_runtime_interface_for`). Without
+intel_gpu builds its collectives independently of `ENABLE_MP`: the ops, the primitives
+and their options on every runtime; the impls, the group infrastructure under
+`src/runtime/ze/mp/` and the MP context only on Level Zero (`OV_GPU_WITH_ZE_RT`). Without
 `ENABLE_INTEL_GPU` the MP plugin still builds, but no device plugin runs its collectives.
 
 The build produces `bin/intel64/Release/libopenvino_mp_plugin.so`, registered as the
@@ -87,7 +87,7 @@ src/plugins/mp/
 
 src/tests/functional/plugin/shared/{include,src}/behavior/mp/collective_contract.*  ← the contract suite
 
-src/plugins/intel_gpu/                 (the MP parts are compiled only with ENABLE_MP)
+src/plugins/intel_gpu/                 (the collectives run on Level Zero only: OV_GPU_WITH_ZE_RT)
 ├── include/intel_gpu/primitives/tp_{allreduce,gather}.hpp  ← primitive descriptors
 ├── src/plugin/
 │   ├── plugin.cpp                     ← create_mp_context, the MP_* queries of the contract
@@ -106,11 +106,14 @@ src/plugins/intel_gpu/                 (the MP parts are compiled only with ENAB
 │           ├── tp_recording.{hpp,cpp}           ← an instance's command lists, completion events, splice
 │           └── tp_common.hpp                    ← overflow-checked sizes, timestamps, the abort guard,
 │                                                  the MP channel and the model queue of a network
+├── src/runtime/mp/                    ← what the plugin and the graph see of a backend (every runtime)
+│   ├── communicator.hpp               ← Communicator, Channel, CollectiveUse
+│   └── collective_backend.{hpp,cpp}   ← DeviceGroup, Backend, the registry: support queries, resolving AUTO
 ├── src/runtime/ze/mp/
-│   ├── rank_communicator.{hpp,cpp}    ← RankCommunicator, Channel: publish, connect, bind, group registry
+│   ├── rank_communicator.{hpp,cpp}    ← RankCommunicator, Channel (L0_P2P): publish, connect, bind, group registry
 │   ├── group_state.{hpp,cpp}          ← GroupState: rendezvous, staging, peer events, fallback queues,
 │   │                                    watchdog, profiling report
-│   ├── collective_backend.{hpp,cpp}   ← backend names, the L0_P2P support check, resolving AUTO
+│   ├── l0_p2p_backend.{hpp,cpp}       ← the L0_P2P backend: its support check, communicator and options
 │   ├── mp_l0_shared_context.{hpp,cpp} ← the shared ze_context and its cache
 │   ├── collective_options.hpp         ← CollectiveOptions (GPU_MP_*)
 │   └── mp_debug.hpp                   ← timers and report helpers
@@ -360,7 +363,7 @@ What a device plugin taking MP ranks guarantees, in the order of the test file:
 | Memory accounting    | counts the collectives' memory in `MP_DEVICE_MEMORY` before the first inference, and bounds it: a message larger than a fixed staging is still reduced exactly |
 | Caches               | reports through `MP_CACHE_GROUPS` of a compiled rank model the cache inputs it reads, the tokens per block and the bytes of a block; nothing for a model without caches |
 
-### intel_gpu (built with `ENABLE_MP`)
+### intel_gpu
 
 | Binary / suite                            | What it covers                                                                                                                          | Needs GPUs |
 |-------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|------------|
@@ -415,12 +418,12 @@ start at all:
   `libopenvino_mp_plugin.so`.
 - `ov_gpu_unit_tests` links the intel_gpu runtime statically and talks to
   Level Zero and OpenCL directly; `TPCollectivesTest` is in it only in a
-  build with `ENABLE_MP` on the Level Zero runtime.
+  build on the Level Zero runtime.
 - `ov_mp_func_tests` goes through `ov::Core` and needs `openvino_mp_plugin`
   and the rank devices' plugin present and registered. Its suites skip with the
   device plugin's reason when it has no collectives (intel_gpu on OpenCL).
-- `ov_gpu_func_tests` has the MP suites only in a build with `ENABLE_MP`; on
-  the OpenCL runtime they skip, and one test checks the plugin's reason.
+- `ov_gpu_func_tests` always has the MP suites; on the OpenCL runtime they
+  skip, and one test checks the plugin's reason.
 
 ## Level Zero Pitfalls
 
@@ -597,9 +600,10 @@ both are inserted by `TPInsertCollectives`. To add a third:
    call the collective through `instance.get_network().get_mp_channel()`.
    Teach `Graph::bind_collectives` (`src/plugin/graph.cpp`) about the new primitive, so
    its rank is checked and it is counted when the model is bound.
-5. Register the impl from `src/graph/registry/tp_*_impls.cpp` and with `REGISTER_IMPLS`
-   in `registry.hpp`, under `#ifdef ENABLE_MP` alongside the two existing ones. There is no
-   CPU fallback to register: without a shared L0 context the collective cannot run at all.
+5. Register the impl from `src/graph/registry/tp_*_impls.cpp` under `#ifdef OV_GPU_WITH_ZE_RT`,
+   as the two existing ones do (their impl sources are guarded the same way), and the
+   primitive with `REGISTER_IMPLS` in `registry.hpp`. There is no CPU fallback to register:
+   without a shared L0 context the collective cannot run at all.
 6. Give both the primitive and the impl `save`/`load`. A blob-restored impl is
    not rebuilt from its node, so without them every rank comes back as rank 0.
 

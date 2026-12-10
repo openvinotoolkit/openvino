@@ -573,11 +573,16 @@ gather staging and as without the handshake.
 
 ## intel_gpu Integration
 
-The collectives live in intel_gpu, compiled only with `ENABLE_MP`: two OCL
-primitives, `tp_allreduce` and `tp_gather`, implementing the in-graph
-`TPAllReduce` and `TPGather` ops, and the communicator under
-`src/runtime/ze/mp/`. The MP plugin reaches them through the private
-collective contract only.
+The collectives live in intel_gpu and are built with it, with or without the
+MP plugin: two OCL primitives, `tp_allreduce` and `tp_gather`, implementing
+the in-graph `TPAllReduce` and `TPGather` ops, and the communicator under
+`src/runtime/ze/mp/`. Their impls and the communicator exist only on the Level
+Zero runtime (`OV_GPU_WITH_ZE_RT`), so only there can an MP context be created;
+the plugin and the graph
+reach the communicator through the backend-neutral interface in
+`src/runtime/mp/communicator.hpp`, and choose and create it through the backend
+registry in `src/runtime/mp/collective_backend.hpp`. The MP plugin reaches
+them through the private collective contract only.
 
 ### MP context
 
@@ -594,7 +599,7 @@ the context of one rank:
 
 Other accepted parameters: `MP_COMMUNICATION_BUFFER_SIZE`,
 `MP_COMMUNICATION_TIMEOUT_MS`, `DEVICE_ID` and the `GPU_MP_*` options.
-`MP_CHANNELS` other than 1 is refused until it is implemented;
+`L0_P2P` refuses `MP_CHANNELS` other than 1;
 any other parameter is an error.
 
 ### Communication backends
@@ -636,8 +641,8 @@ graph of the model to the context's communicator (`Graph::build`):
   stream fails the compilation;
 - a model with collectives compiled for an ordinary context fails the
   compilation;
-- an MP context forces the in-order queue; an explicit out-of-order request
-  fails.
+- the L0_P2P backend forces the in-order queue, since its collectives run in
+  the model's queue; an explicit out-of-order request fails.
 
 The network then holds a `Channel` (group state + rank).
 
@@ -843,8 +848,8 @@ The options that change the architecture described above are named where they
 apply — `MP_TP_DISABLE_LM_HEAD_SHARDING` under sharding.
 
 The collectives are tuned in the GPU plugin, which runs them: `GPU_MP_*`
-options in a separate block of intel_gpu's `options.inl`, compiled only with
-`ENABLE_MP` (debug ones also need the GPU debug caps). They are read when an MP
+options in a separate block of intel_gpu's `options.inl` (debug ones need the
+GPU debug caps). They are read when an MP
 context is created, from the device configuration, the context parameters and
 the environment (`OV_GPU_MP_*`). `GPU_MP_TP_HALVING_MAX_BYTES` and
 `GPU_MP_TP_ENABLE_HALVING` are named under schedules, `GPU_MP_FORCE_SYNC_COLLECTIVE`

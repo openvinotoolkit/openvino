@@ -4,8 +4,6 @@
 
 #pragma once
 
-#ifdef ENABLE_MP
-
 #include "intel_gpu/primitives/tp_gather.hpp"
 #include "primitive_inst.h"
 
@@ -44,5 +42,3 @@ public:
 using tp_gather_inst = typed_primitive_inst<tp_gather>;
 
 }  // namespace cldnn
-
-#endif  // ENABLE_MP

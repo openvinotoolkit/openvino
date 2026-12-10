@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
+#ifdef OV_GPU_WITH_ZE_RT
 
 #    include "tp_allreduce.hpp"
 
@@ -123,4 +123,4 @@ std::unique_ptr<primitive_impl> TPAllReduce::create_impl(const program_node& nod
 BIND_BINARY_BUFFER_WITH_TYPE(cldnn::tp_allreduce)
 BIND_BINARY_BUFFER_WITH_TYPE(ov::intel_gpu::ocl::TPAllReduceImpl)
 
-#endif  // ENABLE_MP
+#endif  // OV_GPU_WITH_ZE_RT

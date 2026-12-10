@@ -33,6 +33,7 @@
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/profiling.hpp"
+#include "mp/collective_backend.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/core/weights_prefetch.hpp"
@@ -59,14 +60,6 @@
 
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
 #    include "transformations/mlir/interface/gpu_runtime.hpp"
-#endif
-
-#ifdef ENABLE_MP
-#    include <optional>
-
-#    include "ze/mp/collective_backend.hpp"
-#    include "ze/mp/rank_communicator.hpp"
-#    include "ze/ze_device.hpp"
 #endif
 
 // Undef DEVICE_TYPE macro which can be defined somewhere in windows headers as DWORD and conflict with our metric
@@ -408,11 +401,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
-#ifdef ENABLE_MP
     if (const auto& communicator = context_impl->get_mp_communicator()) {
         config.set_property(ov::intel_gpu::mp_communication_backend(communicator->backend()));
     }
-#endif
 
     auto transformed_model = clone_and_transform_model(model, config, context_impl);
 
@@ -428,39 +419,16 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     return std::make_shared<CompiledModel>(transformed_model, shared_from_this(), context_impl, config, weight_sharing_context);
 }
 
-#ifndef ENABLE_MP
-namespace {
-
-// L0_P2P, the only communication backend of the GPU plugin, is built with ENABLE_MP for Level Zero only.
-std::string mp_collectives_unavailable() {
-    const auto runtime = cldnn::get_default_runtime_type();
-    if (runtime == cldnn::runtime_types::ze) {
-        return "communication backend L0_P2P is not built into this GPU plugin (ENABLE_MP=OFF)";
-    }
-    return std::string("communication backend L0_P2P needs the Level Zero runtime (GPU_RT_TYPE=ZE), this GPU plugin runs on ") +
-           (runtime == cldnn::runtime_types::sycl ? "SYCL" : "OpenCL");
-}
-
-}  // namespace
-#endif
-
 ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_properties) const {
     if (remote_properties.empty()) {
         return get_default_context(m_default_device_id);
     }
-#ifdef ENABLE_MP
     if (remote_properties.count(ov::mp::internal::device_group.name()) != 0) {
         return create_mp_context(remote_properties);
     }
-#else
-    OPENVINO_ASSERT(remote_properties.count(ov::mp::internal::device_group.name()) == 0,
-                    "[GPU] cannot create a model-parallel context: ",
-                    mp_collectives_unavailable());
-#endif
     return std::make_shared<RemoteContextImpl>(get_default_contexts(), remote_properties);
 }
 
-#ifdef ENABLE_MP
 namespace {
 
 /// Removes `property` from `params` and returns its value, if it was there.
@@ -475,31 +443,11 @@ std::optional<T> take(ov::AnyMap& params, const ov::Property<T, M>& property) {
     return value;
 }
 
-cldnn::ze::mp::CollectiveOptions collective_options(const ExecutionConfig& config) {
-    cldnn::ze::mp::CollectiveOptions options;
-    options.enable_halving = config.get_mp_tp_enable_halving();
-    options.halving_max_bytes = config.get_mp_tp_halving_max_bytes();
-    options.force_sync_collective = GPU_DEBUG_VALUE_OR(config.get_mp_force_sync_collective(), false);
-    options.skip_collective = GPU_DEBUG_VALUE_OR(config.get_mp_skip_collective(), false);
-    options.validate_allreduce_output = GPU_DEBUG_VALUE_OR(config.get_mp_tp_validate_allreduce_output(), false);
-    options.verbosity = GPU_DEBUG_VALUE_OR(config.get_mp_verbose(), ov::log::Level::NO);
-
-    const auto profiling = GPU_DEBUG_VALUE_OR(config.get_mp_profiling(), MPProfilingMode::NONE);
-    options.profiling_host = profiling == MPProfilingMode::HOST || profiling == MPProfilingMode::ALL;
-    options.profiling_device = profiling == MPProfilingMode::DEVICE || profiling == MPProfilingMode::ALL;
-    if (profiling != MPProfilingMode::NONE) {
-        const auto period = static_cast<std::size_t>(GPU_DEBUG_VALUE_OR(config.get_mp_dump_period(), uint64_t{0}));
-        options.dump_period = period != 0 ? period : 1;
-        options.profiling_csv_dir = GPU_DEBUG_VALUE_OR(config.get_mp_dump_profiling_data_path(), std::string{});
-    }
-    return options;
-}
-
 }  // namespace
 
-cldnn::ze::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<std::string>& names,
-                                                            std::vector<std::string>& ids) const {
-    cldnn::ze::mp::DeviceGroup group;
+cldnn::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<std::string>& names,
+                                                        std::vector<std::string>& ids) const {
+    cldnn::mp::DeviceGroup group;
     group.names = names;
     ids.clear();
     for (const auto& name : names) {
@@ -519,20 +467,8 @@ cldnn::ze::mp::DeviceGroup Plugin::describe_mp_device_group(const std::vector<st
         }
         ids.push_back(std::move(id));
     }
-    for (size_t r = 0; r < ids.size(); ++r) {
-        const auto device = std::dynamic_pointer_cast<cldnn::ze::ze_device>(m_device_map.at(ids[r]));
-        if (!device) {
-            group.problem = "device " + names[r] + " does not run on Level Zero";
-            return group;
-        }
-        const auto driver = device->get_driver().handle();
-        if (r != 0 && driver != group.driver) {
-            group.problem = "all devices of a group must share a Level Zero driver, " + names[r] +
-                            " belongs to a different one than " + names[0];
-            return group;
-        }
-        group.driver = driver;
-        group.devices.push_back(device->get_device().handle());
+    for (const auto& id : ids) {
+        group.devices.push_back(m_device_map.at(id));
     }
     return group;
 }
@@ -544,12 +480,12 @@ ov::Any Plugin::query_mp_collectives(const std::string& name, const ov::AnyMap& 
     std::vector<std::string> ids;
     const auto group = describe_mp_device_group(group_it->second.as<std::vector<std::string>>(), ids);
     if (name == ov::mp::internal::communication_backends.name()) {
-        return decltype(ov::mp::internal::communication_backends)::value_type{cldnn::ze::mp::supported_backends(group)};
+        return decltype(ov::mp::internal::communication_backends)::value_type{cldnn::mp::supported_backends(group)};
     }
     const auto backend_it = arguments.find(ov::mp::internal::communication_backend.name());
     const auto backend =
         backend_it == arguments.end() ? std::string{ov::mp::auto_backend} : backend_it->second.as<std::string>();
-    return decltype(ov::mp::internal::communication_support)::value_type{cldnn::ze::mp::backend_support(group, backend)};
+    return decltype(ov::mp::internal::communication_support)::value_type{cldnn::mp::backend_support(group, backend)};
 }
 
 std::shared_ptr<RemoteContextImpl> Plugin::create_mp_context(const ov::AnyMap& params) const {
@@ -563,9 +499,7 @@ std::shared_ptr<RemoteContextImpl> Plugin::create_mp_context(const ov::AnyMap& p
     const auto& group = groups->at(0);
     OPENVINO_ASSERT(group.exchange != nullptr, "[GPU][MP] collective group 0 has no exchange endpoint");
 
-    const auto channels = take(rest, ov::mp::internal::channels);
-    OPENVINO_ASSERT(!channels.has_value() || *channels == 1,
-                    "[GPU][MP] only one channel per MP context is supported, got ", channels.value_or(0));
+    const auto channels = take(rest, ov::mp::internal::channels).value_or(1);
     const auto communication_buffer_size = take(rest, ov::mp::internal::communication_buffer_size).value_or(0);
     const auto timeout_ms = take(rest, ov::mp::internal::communication_timeout_ms).value_or(int64_t{5000});
     OPENVINO_ASSERT(timeout_ms >= 0, "[GPU][MP] ", ov::mp::internal::communication_timeout_ms.name(),
@@ -595,24 +529,19 @@ std::shared_ptr<RemoteContextImpl> Plugin::create_mp_context(const ov::AnyMap& p
     std::vector<std::string> ids;
     const auto device_group = describe_mp_device_group(group_names, ids);
     // Resolving the name is the binding support check: an unusable group or name fails here.
-    const auto backend = cldnn::ze::mp::resolve_backend(device_group, group.backend);
+    const auto& backend = cldnn::mp::resolve_backend(device_group, group.backend);
     OPENVINO_ASSERT(ids[rank] == own_id,
                     "[GPU][MP] rank ", rank, " runs on ", group_names[rank],
                     " by the group, but its context is created on ", get_device_name(), ".", own_id);
 
-    auto shared = cldnn::ze::mp::acquire_shared_context(device_group.driver, device_group.devices);
-
     // Applies the environment (OV_GPU_MP_*) on top of what was set.
     config.finalize(get_default_context(own_id).get(), nullptr);
-    auto communicator = std::make_shared<cldnn::ze::mp::RankCommunicator>(group.exchange,
-                                                                           backend,
-                                                                           std::move(shared),
-                                                                           std::chrono::milliseconds{timeout_ms},
-                                                                           collective_options(config),
-                                                                           communication_buffer_size);
+    auto communicator = backend.create_communicator(
+        device_group,
+        cldnn::mp::RankSetup{group.exchange, channels, std::chrono::milliseconds{timeout_ms}, communication_buffer_size},
+        config);
     return std::make_shared<RemoteContextImpl>(get_default_contexts(), std::move(communicator));
 }
-#endif  // ENABLE_MP
 
 std::shared_ptr<RemoteContextImpl> Plugin::get_default_context(const std::string& device_id, bool initialize) const {
     auto contexts = get_default_contexts();
@@ -760,11 +689,9 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
-#ifdef ENABLE_MP
     if (const auto& communicator = context_impl->get_mp_communicator()) {
         config.set_property(ov::intel_gpu::mp_communication_backend(communicator->backend()));
     }
-#endif
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();
 
@@ -913,14 +840,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }
     if (name == ov::mp::internal::communication_backends.name() || name == ov::mp::internal::communication_support.name()) {
-#ifdef ENABLE_MP
         return query_mp_collectives(name, options);
-#else
-        if (name == ov::mp::internal::communication_backends.name()) {
-            return decltype(ov::mp::internal::communication_backends)::value_type{};
-        }
-        return decltype(ov::mp::internal::communication_support)::value_type{mp_collectives_unavailable()};
-#endif
     }
 
     ov::AnyMap actual_runtime_info;

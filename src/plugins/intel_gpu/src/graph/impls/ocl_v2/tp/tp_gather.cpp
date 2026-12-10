@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
+#ifdef OV_GPU_WITH_ZE_RT
 
 #    include "tp_gather.hpp"
 
@@ -92,4 +92,4 @@ std::unique_ptr<primitive_impl> TPGather::create_impl(const program_node& node, 
 BIND_BINARY_BUFFER_WITH_TYPE(cldnn::tp_gather)
 BIND_BINARY_BUFFER_WITH_TYPE(ov::intel_gpu::ocl::TPGatherImpl)
 
-#endif  // ENABLE_MP
+#endif  // OV_GPU_WITH_ZE_RT

@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
-
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/primitives/tp_allreduce.hpp"
@@ -34,5 +32,3 @@ static void CreateTPAllReduceOp(ProgramBuilder& p,
 REGISTER_FACTORY_IMPL(internal, TPAllReduce);
 
 }  // namespace ov::intel_gpu
-
-#endif  // ENABLE_MP

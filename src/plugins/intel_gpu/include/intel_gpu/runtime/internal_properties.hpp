@@ -250,7 +250,6 @@ static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> 
 static constexpr Property<bool, ov::PropertyMutability::RW> qsa_ocl_disable_xmx{"GPU_QSA_OCL_DISABLE_XMX"};
 static constexpr Property<int, ov::PropertyMutability::RW> qsa_score_budget_bytes{"GPU_QSA_SCORE_BUDGET_BYTES"};
 
-#ifdef ENABLE_MP
 // ---- Model parallel: collectives of the ranks of an MP compiled model ----
 //
 // Read when an MP context is created (create_context with ov::mp::internal parameters), from the device's
@@ -302,7 +301,6 @@ static constexpr Property<std::string, ov::PropertyMutability::RW> mp_dump_profi
 static constexpr Property<bool, ov::PropertyMutability::RW> mp_force_sync_collective{"GPU_MP_FORCE_SYNC_COLLECTIVE"};
 static constexpr Property<bool, ov::PropertyMutability::RW> mp_skip_collective{"GPU_MP_SKIP_COLLECTIVE"};
 static constexpr Property<bool, ov::PropertyMutability::RW> mp_tp_validate_allreduce_output{"GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT"};
-#endif  // ENABLE_MP
 }  // namespace ov::intel_gpu
 
 namespace cldnn {

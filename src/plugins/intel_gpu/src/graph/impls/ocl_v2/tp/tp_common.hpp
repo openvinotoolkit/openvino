@@ -50,9 +50,11 @@ struct AbortOnFailure {
 };
 
 /// The network's MP channel; throws naming `primitive` when the model is not bound to an MP context.
-inline const cldnn::ze::mp::Channel& require_channel(const std::shared_ptr<cldnn::ze::mp::Channel>& channel, const char* primitive) {
+inline const cldnn::ze::mp::Channel& require_channel(const std::shared_ptr<cldnn::mp::Channel>& channel, const char* primitive) {
     OPENVINO_ASSERT(channel != nullptr, "[GPU][TP] ", primitive, " has no MP channel; the model must be compiled or imported with an MP context");
-    return *channel;
+    const auto* l0_channel = dynamic_cast<const cldnn::ze::mp::Channel*>(channel.get());
+    OPENVINO_ASSERT(l0_channel != nullptr, "[GPU][TP] ", primitive, " runs on L0_P2P, but the network is bound to another backend");
+    return *l0_channel;
 }
 
 /// The in-order immediate list the model runs on, which a spliced collective is appended to.
