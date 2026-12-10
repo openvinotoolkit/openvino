@@ -2032,6 +2032,21 @@ struct MoeMixedDtypeParams {
     bool gateless = false;
     // Up symmetric (signed weights, no zero point), as GGUF Q5_0 up; gate-less only
     bool up_symmetric = false;
+    // false: prefill on the per-expert OneDNN matmuls (GPU_MOE_USE_GROUPED_GEMM_PREFILL=0)
+    bool grouped_prefill = true;
+    // > 0: dynamic quantization on, with this GPU_MOE_DYNAMIC_QUANTIZATION_THRESHOLD
+    size_t dq_threshold = 0;
+
+    MoeMixedDtypeParams with_per_expert_prefill() const {
+        auto p = *this;
+        p.grouped_prefill = false;
+        return p;
+    }
+    MoeMixedDtypeParams with_dyn_quan(size_t threshold) const {
+        auto p = *this;
+        p.dq_threshold = threshold;
+        return p;
+    }
 };
 
 class moe_3gemm_compressed_gpu_mixed_dtype : public ::testing::TestWithParam<MoeMixedDtypeParams> {
@@ -2039,7 +2054,8 @@ public:
     static std::string GetTestCaseName(const testing::TestParamInfo<MoeMixedDtypeParams>& obj) {
         const auto& p = obj.param;
         return std::string(p.gate_up_u4 ? "gate_up_u4" : "gate_up_u8") + (p.down_u4 ? "_down_u4" : "_down_u8") + (p.down_symmetric ? "_sym" : "") + "_g" +
-               std::to_string(p.group_size) + "_seq" + std::to_string(p.seq_len) + (p.gateless ? "_gateless" : "") + (p.up_symmetric ? "_up_sym" : "");
+               std::to_string(p.group_size) + "_seq" + std::to_string(p.seq_len) + (p.gateless ? "_gateless" : "") + (p.up_symmetric ? "_up_sym" : "") +
+               (p.grouped_prefill ? "" : "_per_expert") + (p.dq_threshold > 0 ? "_dq" + std::to_string(p.dq_threshold) : "");
     }
 };
 
@@ -2203,6 +2219,11 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    net_config.set_property(ov::intel_gpu::moe_use_grouped_gemm_prefill(param.grouped_prefill));
+    if (param.dq_threshold > 0) {
+        net_config.set_user_property(ov::hint::dynamic_quantization_group_size(UINT64_MAX));
+        net_config.set_property(ov::intel_gpu::moe_dynamic_quantization_threshold(param.dq_threshold));
+    }
     network network(engine, topology, net_config);
     network.set_input_data("hidden_states", hidden_states_mem);
     network.set_input_data("routing_weights", routing_weights_mem);
@@ -2221,6 +2242,22 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
         ASSERT_NEAR(static_cast<float>(output_ptr[i]), static_cast<float>(ref_output[i]), tolerance) << "i = " << i;
     }
     ASSERT_FALSE(all_zero) << "output is all zeros - the MoE stage was silently skipped";
+
+    // Above the 32-token batched GEMV threshold, prefill runs the OneDNN grouped GEMM or the per-expert OneDNN matmuls.
+    // The grouped GEMM quantizes the activations above dq_threshold tokens where every weight is 4-bit or symmetric.
+    const bool prefill = config.seq_len > 32;
+    const bool dq_weights = (param.gate_up_u4 || param.up_symmetric) && (param.down_u4 || param.down_symmetric);
+    const bool dyn_quan = prefill && param.grouped_prefill && param.dq_threshold > 0 && config.seq_len > param.dq_threshold &&
+                          engine.get_device_info().arch >= gpu_arch::xe2 && dq_weights && expects_moe_dyn_quan(UINT64_MAX, UINT64_MAX, param.group_size);
+    const auto moe_inst = network.get_primitive("moe");
+    const auto executed_kernels = moe_inst->get_impl()->get_kernels_dump_info(*moe_inst->get_impl_params()).get_entries();
+    ASSERT_EQ(executed_kernels.find("moe_scatter_reduction_row_lut_prefill_scatter_reduce") != std::string::npos, prefill && param.grouped_prefill)
+        << "executed kernels: " << executed_kernels;
+    ASSERT_EQ(executed_kernels.find("moe_3gemm_swiglu_fuse_index_add") != std::string::npos, prefill && !param.grouped_prefill)
+        << "executed kernels: " << executed_kernels;
+    for (const char* kernel_name : {"moe_3gemm_dyn_quan_quantize_gate_up", "moe_3gemm_dyn_quan_quantize_down"}) {
+        ASSERT_EQ(executed_kernels.find(kernel_name) != std::string::npos, dyn_quan) << kernel_name << ", executed kernels: " << executed_kernels;
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,
@@ -2252,7 +2289,14 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{1, false, true, false, 32, true, true},
                              MoeMixedDtypeParams{33, false, true, false, 32, true, true},
                              MoeMixedDtypeParams{1, false, false, true, 32, true, true},
-                             MoeMixedDtypeParams{33, false, false, true, 32, true, true}),
+                             MoeMixedDtypeParams{33, false, false, true, 32, true, true},
+                             // Gate-less prefill on the per-expert OneDNN matmuls, and on dynamically quantized
+                             // activations (u4/u4, above a lowered threshold)
+                             MoeMixedDtypeParams{33, true, true, false, 128, true}.with_per_expert_prefill(),
+                             MoeMixedDtypeParams{33, false, true, false, 128, true}.with_per_expert_prefill(),
+                             MoeMixedDtypeParams{33, false, false, true, 32, true, true}.with_per_expert_prefill(),
+                             MoeMixedDtypeParams{33, true, true, false, 128, true}.with_dyn_quan(32),
+                             MoeMixedDtypeParams{33, true, true, false, 128}.with_dyn_quan(32)),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
