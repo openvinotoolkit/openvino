@@ -235,8 +235,9 @@ TEST_F(TransformationTestsF, ConvertAvgPool14ToAvgPool1_ceil_torch_window_in_pad
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
-// Length, kernel, stride, pads begin, pads end, exclude pad, whether CEIL can add a window starting in the padding.
-using CeilTorchCase = std::tuple<size_t, size_t, size_t, size_t, size_t, bool, bool>;
+// Length, kernel, stride, pads begin, pads end, exclude pad, whether CEIL can add a window starting in the padding,
+// auto pad.
+using CeilTorchCase = std::tuple<size_t, size_t, size_t, size_t, size_t, bool, bool, ov::op::PadType>;
 // Case and whether the input length is dynamic.
 using CeilTorchParams = std::tuple<CeilTorchCase, bool>;
 
@@ -245,10 +246,11 @@ class ConvertAvgPool14ToAvgPool1CeilTorch : public TransformationTestsF,
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<CeilTorchParams>& info) {
         const auto& [test_case, dynamic] = info.param;
-        const auto& [length, kernel, stride, pad_begin, pad_end, exclude_pad, sliced] = test_case;
+        const auto& [length, kernel, stride, pad_begin, pad_end, exclude_pad, sliced, auto_pad] = test_case;
         std::ostringstream name;
         name << "length" << (dynamic ? "Dynamic" : std::to_string(length)) << "_kernel" << kernel << "_stride" << stride
-             << "_pads" << pad_begin << "x" << pad_end << (exclude_pad ? "_excludePad" : "_includePad");
+             << "_pads" << pad_begin << "x" << pad_end << (exclude_pad ? "_excludePad" : "_includePad")
+             << (auto_pad == ov::op::PadType::VALID ? "_valid" : "");
         return name.str();
     }
 
@@ -256,7 +258,7 @@ protected:
     void SetUp() override {
         TransformationTestsF::SetUp();
         const auto& [test_case, dynamic] = GetParam();
-        const auto& [length, kernel, stride, pad_begin, pad_end, exclude_pad, sliced] = test_case;
+        const auto& [length, kernel, stride, pad_begin, pad_end, exclude_pad, sliced, auto_pad] = test_case;
         m_data = ov::Tensor(ov::element::f32, ov::Shape{1, 2, length});
         std::iota(m_data.data<float>(), m_data.data<float>() + m_data.get_size(), 1.0f);
         const auto shape = dynamic ? ov::PartialShape{1, 2, -1} : ov::PartialShape(m_data.get_shape());
@@ -268,7 +270,8 @@ protected:
                                                                      ov::Shape{pad_end},
                                                                      ov::Shape{kernel},
                                                                      exclude_pad,
-                                                                     ov::op::RoundingType::CEIL_TORCH);
+                                                                     ov::op::RoundingType::CEIL_TORCH,
+                                                                     auto_pad);
         model = std::make_shared<ov::Model>(avg_pool->outputs(), ov::ParameterVector{input});
         m_original = model->clone();
         model_ref = get_model_ref(test_case, shape, avg_pool->get_output_partial_shape(0));
@@ -291,7 +294,7 @@ protected:
     static std::shared_ptr<ov::Model> get_model_ref(const CeilTorchCase& test_case,
                                                     const ov::PartialShape& shape,
                                                     const ov::PartialShape& output_shape_v14) {
-        const auto& [length, kernel, stride, pad_begin, pad_end, exclude_pad, sliced] = test_case;
+        const auto& [length, kernel, stride, pad_begin, pad_end, exclude_pad, sliced, auto_pad] = test_case;
         const auto input = std::make_shared<v0::Parameter>(ov::element::f32, shape);
         ov::Output<ov::Node> pool_input = input;
         ov::Shape pads_begin{pad_begin}, pads_end{pad_end};
@@ -305,7 +308,8 @@ protected:
                                                             pads_end,
                                                             ov::Shape{kernel},
                                                             exclude_pad,
-                                                            ov::op::RoundingType::CEIL);
+                                                            ov::op::RoundingType::CEIL,
+                                                            auto_pad);
         if (!sliced) {
             return std::make_shared<ov::Model>(avg_pool->outputs(), ov::ParameterVector{input});
         }
@@ -335,14 +339,17 @@ private:
 
 TEST_P(ConvertAvgPool14ToAvgPool1CeilTorch, matches_v14_results) {}
 
-INSTANTIATE_TEST_SUITE_P(TransformationTests,
-                         ConvertAvgPool14ToAvgPool1CeilTorch,
-                         testing::Combine(testing::Values(CeilTorchCase{7, 4, 4, 0, 3, true, true},
-                                                          CeilTorchCase{5, 2, 2, 1, 1, true, true},
-                                                          CeilTorchCase{5, 2, 2, 1, 1, false, true},
-                                                          CeilTorchCase{6, 3, 2, 1, 1, true, false},
-                                                          CeilTorchCase{10, 8, 2, 0, 1, true, false},
-                                                          CeilTorchCase{3, 9, 9, 1, 8, true, true},
-                                                          CeilTorchCase{7, 3, 2, 3, 5, false, false}),
-                                          testing::Bool()),
-                         ConvertAvgPool14ToAvgPool1CeilTorch::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    TransformationTests,
+    ConvertAvgPool14ToAvgPool1CeilTorch,
+    testing::Combine(testing::Values(CeilTorchCase{7, 4, 4, 0, 3, true, true, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{5, 2, 2, 1, 1, true, true, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{5, 2, 2, 1, 1, false, true, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{6, 3, 2, 1, 1, true, false, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{10, 8, 2, 0, 1, true, false, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{3, 9, 9, 1, 8, true, true, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{7, 3, 2, 3, 5, false, false, ov::op::PadType::EXPLICIT},
+                                     CeilTorchCase{4, 2, 4, 0, 0, true, true, ov::op::PadType::VALID},
+                                     CeilTorchCase{4, 2, 4, 0, 0, false, true, ov::op::PadType::VALID}),
+                     testing::Bool()),
+    ConvertAvgPool14ToAvgPool1CeilTorch::getTestCaseName);

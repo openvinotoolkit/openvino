@@ -105,7 +105,8 @@ ConvertAvgPool14ToAvgPool1::ConvertAvgPool14ToAvgPool1() {
             const auto& pads_begin_v14 = avg_pool_v14->get_pads_begin();
             const auto& pads_end_v14 = avg_pool_v14->get_pads_end();
             const auto auto_pad = avg_pool_v14->get_auto_pad();
-            const bool has_explicit_pads = auto_pad == ov::op::PadType::EXPLICIT || auto_pad == ov::op::PadType::NOTSET;
+            // VALID pads are canonicalized to zero; SAME_* pads depend on the runtime input shape.
+            const bool has_fixed_pads = auto_pad == ov::op::PadType::EXPLICIT || auto_pad == ov::op::PadType::VALID;
             const auto& shape_in = input.get_partial_shape();
             const auto& shape_v14 = avg_pool_v14->get_output_partial_shape(0);
             const auto& shape_v1 = avg_pool_v1->get_output_partial_shape(0);
@@ -122,7 +123,7 @@ ConvertAvgPool14ToAvgPool1::ConvertAvgPool14ToAvgPool1() {
                     // Makes the runtime bound below evaluate to the static extent.
                     offsets.push_back(stops.back() - shape_in[axis].get_length());
                     steps.push_back(1);
-                } else if (!is_static && has_explicit_pads && pads_end_v14[i] + strides[i] > kernel[i] &&
+                } else if (!is_static && has_fixed_pads && pads_end_v14[i] + strides[i] > kernel[i] &&
                            pads_end_v14[i] <= kernel[i] && (exclude_pad || pads_begin_v14[i] == pads_end_v14[i])) {
                     // With pads_end <= kernel at most one CEIL window starts in the padding, and the workaround
                     // above matches CEIL_TORCH only for symmetric padding.
