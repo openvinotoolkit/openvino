@@ -17,4 +17,4 @@ class LookaheadRegistry {
 public:
     static std::shared_ptr<LookaheadContext> acquire(cldnn::network& network);
 };
-}
+}  // namespace ov::intel_gpu::ocl::moe

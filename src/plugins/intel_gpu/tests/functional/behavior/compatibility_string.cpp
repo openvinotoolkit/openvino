@@ -68,10 +68,7 @@ TEST_F(CompatibilityStringGPU, UnboundPredictorIsNotSerializedOrRequired) {
     ov::Core core;
     auto predictor = ov::test::utils::make_conv_pool_relu();
     ov::CompiledModel compiled_model;
-    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(
-                           model,
-                           ov::test::utils::DEVICE_GPU,
-                           {{ov::intel_gpu::les_predictor(predictor)}}));
+    OV_ASSERT_NO_THROW(compiled_model = core.compile_model(model, ov::test::utils::DEVICE_GPU, {{ov::intel_gpu::les_predictor(predictor)}}));
 
     std::ostringstream blob(std::ios::out | std::ios::binary);
     OV_ASSERT_NO_THROW(compiled_model.export_model(blob));
@@ -84,7 +81,7 @@ TEST_F(CompatibilityStringGPU, UnboundPredictorIsNotSerializedOrRequired) {
     ASSERT_GE(bytes.size(), requirements_version_offset + sizeof(uint32_t));
     uint32_t requirements_version = 0;
     std::memcpy(&requirements_version, bytes.data() + requirements_version_offset, sizeof(requirements_version));
-    EXPECT_EQ(requirements_version, 2u);
+    EXPECT_EQ(requirements_version, 2U);
 
     std::istringstream input(bytes, std::ios::in | std::ios::binary);
     OV_ASSERT_NO_THROW(core.import_model(input, ov::test::utils::DEVICE_GPU));

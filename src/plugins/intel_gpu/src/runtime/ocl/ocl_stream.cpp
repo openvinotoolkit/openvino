@@ -59,28 +59,26 @@ cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, uint32_t size) {
     return kernel.setArg(idx, size, nullptr);
 }
 
-cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, cldnn::memory::cptr mem) {
+cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, const cldnn::memory::cptr& mem) {
     if (!mem) {
         return CL_INVALID_ARG_VALUE;
     }
 
     if (mem->get_layout().format.is_image_2d()) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_image2d>(mem)->get_buffer();
+        auto buf = dynamic_cast<const ocl::gpu_image2d*>(mem.get())->get_buffer();
         GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (image) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
         return kernel.setArg(idx, buf);
     }
     if (memory_capabilities::is_usm_type(mem->get_allocation_type())) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_buffer();
-        auto mem_type = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_allocation_type();
-        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << mem_type << ") " << idx << " mem: " << buf.get() << " size: " << mem->size()
-                               << std::endl;
+        const auto* usm_mem = dynamic_cast<const ocl::gpu_usm*>(mem.get());
+        auto buf = usm_mem->get_buffer();
+        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem->get_allocation_type() << ") " << idx << " mem: " << buf.get()
+                               << " size: " << mem->size() << std::endl;
         return kernel.setArgUsm(idx, buf);
     }
-    auto buf = std::dynamic_pointer_cast<const ocl::gpu_buffer>(mem)->get_buffer();
+    auto buf = dynamic_cast<const ocl::gpu_buffer*>(mem.get())->get_buffer();
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (buffer) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
     return kernel.setArg(idx, buf);
-
-    return CL_INVALID_ARG_VALUE;
 }
 
 void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, const kernel_arguments_data& data) {
@@ -363,14 +361,12 @@ void ocl_stream::enqueue_external_barrier(const std::vector<event::ptr>& deps) {
     try {
         for (const auto& dependency : deps) {
             auto* native = dynamic_cast<ocl_base_event*>(dependency.get());
-            OPENVINO_ASSERT(native && !dynamic_cast<ocl_events*>(dependency.get()),
-                            "LES external dependencies require individual native OpenCL events");
+            OPENVINO_ASSERT(native && !dynamic_cast<ocl_events*>(dependency.get()), "LES external dependencies require individual native OpenCL events");
             auto handle = native->get();
             OPENVINO_ASSERT(handle.get() != nullptr, "LES external dependency has no native OpenCL event");
             OPENVINO_ASSERT(handle.getInfo<CL_EVENT_CONTEXT>().get() == _engine.get_cl_context().get(),
                             "LES external dependency belongs to a different OpenCL context");
-            OPENVINO_ASSERT(handle.getInfo<CL_EVENT_COMMAND_EXECUTION_STATUS>() >= CL_COMPLETE,
-                            "LES external dependency failed");
+            OPENVINO_ASSERT(handle.getInfo<CL_EVENT_COMMAND_EXECUTION_STATUS>() >= CL_COMPLETE, "LES external dependency failed");
             native_events.push_back(std::move(handle));
         }
         _command_queue.enqueueBarrierWithWaitList(&native_events, nullptr);

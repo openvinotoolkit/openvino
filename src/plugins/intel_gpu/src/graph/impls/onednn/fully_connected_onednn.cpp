@@ -174,9 +174,7 @@ protected:
         return args;
     }
 
-    void set_weights_arguments(fully_connected_inst& instance,
-                               std::unordered_map<int, dnnl::memory>& args,
-                               const layout& input_layout) const {
+    void set_weights_arguments(fully_connected_inst& instance, std::unordered_map<int, dnnl::memory>& args, const layout& input_layout) const {
         auto weights = instance.weights_memory();
         auto weights_offset = onednn::get_offset(instance.get_input_layout(1), _pd.dnnl::primitive_desc_base::weights_desc(0));
         args.insert({DNNL_ARG_WEIGHTS, weights->get_onednn_memory(_pd.weights_desc(0), weights_offset)});
@@ -567,8 +565,7 @@ FullyConnectedPredictionEntry make_fc_prediction_entry(primitive_inst& instance,
     auto source_layout = input_layout ? *input_layout : params.input_layouts[0];
     if (input_layout) {
         const auto shape = input_layout->get_partial_shape();
-        OPENVINO_ASSERT(shape.rank().is_static() && shape.size() > 0 && shape[shape.size() - 1].is_static(),
-                        "Lookahead hidden requires static feature width");
+        OPENVINO_ASSERT(shape.rank().is_static() && shape.size() > 0 && shape[shape.size() - 1].is_static(), "Lookahead hidden requires static feature width");
         ov::PartialShape source_shape;
         for (size_t axis = 0; axis + 1 < rank; ++axis) {
             source_shape.push_back(1);
@@ -587,16 +584,20 @@ FullyConnectedPredictionEntry make_fc_prediction_entry(primitive_inst& instance,
     memory::ptr scratchpad;
     if (projection->_scratchpad_md.get_size()) {
         auto& engine = instance.get_network().get_engine();
-        scratchpad = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(projection->_scratchpad_md.get_size())},
-                                                  data_types::u8, format::bfyx}, allocation_type::usm_device, false);
+        scratchpad = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(projection->_scratchpad_md.get_size())}, data_types::u8, format::bfyx},
+                                            allocation_type::usm_device,
+                                            false);
         arguments[DNNL_ARG_SCRATCHPAD] = scratchpad->get_onednn_memory(projection->_scratchpad_md);
     }
     auto* stream = &instance.get_network().get_stream();
     const auto source_desc = projection->_pd.src_desc(0);
     const auto destination_desc = projection->_pd.dst_desc(0);
-    return {params.input_layouts[0], params.output_layouts[0],
-            [implementation, projection, stream, arguments = std::move(arguments), scratchpad, source_desc, destination_desc]
-            (const memory::ptr& hidden, const memory::ptr& logits, const std::vector<event::ptr>& events) mutable {
+    return {params.input_layouts[0],
+            params.output_layouts[0],
+            [implementation, projection, stream, arguments = std::move(arguments), scratchpad, source_desc, destination_desc](
+                const memory::ptr& hidden,
+                const memory::ptr& logits,
+                const std::vector<event::ptr>& events) mutable {
                 arguments[DNNL_ARG_SRC] = hidden->get_onednn_memory(source_desc);
                 arguments[DNNL_ARG_DST] = logits->get_onednn_memory(destination_desc);
                 stream->enqueue_barrier(events);

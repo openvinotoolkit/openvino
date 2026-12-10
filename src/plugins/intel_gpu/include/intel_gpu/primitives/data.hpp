@@ -385,8 +385,7 @@ public:
         ob << make_data(&_allocation_type, sizeof(_allocation_type));
 
         const bool partial_upload = _skip_device_transfer && _partial_upload_bytes > 0;
-        OPENVINO_ASSERT(!partial_upload || _partial_upload_bytes < partial_upload_cache_marker,
-                "OTD partial cache size exceeds serialization marker range");
+        OPENVINO_ASSERT(!partial_upload || _partial_upload_bytes < partial_upload_cache_marker, "OTD partial cache size exceeds serialization marker range");
         size_t data_size = partial_upload ? partial_upload_cache_marker | _partial_upload_bytes : mem->size();
         ob << make_data(&data_size, sizeof(size_t));
 
@@ -396,7 +395,7 @@ public:
         }
         bool do_weightless_caching = cache_info->save(ob, data_size);
         OPENVINO_ASSERT(!_skip_device_transfer || _partial_upload_bytes > 0 || do_weightless_caching,
-                "[GPU] Skipped device transfer requires partial upload bytes when weightless caching is disabled");
+                        "[GPU] Skipped device transfer requires partial upload bytes when weightless caching is disabled");
         const auto& engine = mem->get_engine();
         const auto& dev_info = engine->get_device_info();
         if (!do_weightless_caching) {
@@ -450,12 +449,11 @@ public:
         ib >> weightless_caching;
         const auto& dev_info = ib.get_engine().get_device_info();
         const bool can_use_zero_copy_mode = ib.get_engine().can_use_host_usm_zero_copy() && ib.is_tensor_aligned(ov::util::min_page_alignment) &&
-                        host_buffer_base_ptr != nullptr && !weightless_caching && data_size > 0;
+                                            host_buffer_base_ptr != nullptr && !weightless_caching && data_size > 0;
         if (partial_upload) {
             auto physical_shape = output_layout.get_partial_shape();
             const auto full_shape = output_layout.get_shape();
-            OPENVINO_ASSERT(full_shape[0] > 0 && output_layout.bytes_count() % full_shape[0] == 0,
-                            "[GPU] Invalid OTD partial layout in cache");
+            OPENVINO_ASSERT(full_shape[0] > 0 && output_layout.bytes_count() % full_shape[0] == 0, "[GPU] Invalid OTD partial layout in cache");
             const auto bytes_per_expert = output_layout.bytes_count() / full_shape[0];
             OPENVINO_ASSERT(bytes_per_expert > 0 && partial_upload_bytes % bytes_per_expert == 0,
                             "[GPU] OTD partial byte count does not align to expert layout");

@@ -19,7 +19,7 @@ class CommandQueue;
 namespace cldnn {
 class engine;
 class stream;
-}
+}  // namespace cldnn
 
 namespace ov::intel_gpu::ocl::moe {
 

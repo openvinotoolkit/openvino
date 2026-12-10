@@ -88,7 +88,7 @@ TEST(moe_les_network, non_moe_graph_preserves_output) {
     auto& engine = get_test_engine();
     cldnn::layout input_layout{cldnn::data_types::f32, cldnn::format::bfyx, {1, 1, 1, 2}};
     auto input = engine.allocate_memory(input_layout);
-    tests::set_values(input, std::vector<float>{-2.0f, 3.0f});
+    tests::set_values(input, std::vector<float>{-2.0F, 3.0F});
     cldnn::topology topology;
     topology.add(cldnn::input_layout("input", input_layout));
     topology.add(cldnn::activation("output", cldnn::input_info("input"), cldnn::activation_func::relu));
@@ -100,21 +100,20 @@ TEST(moe_les_network, non_moe_graph_preserves_output) {
         network.set_input_data("input", input);
         auto output = network.execute().at("output").get_memory();
         cldnn::mem_lock<float, cldnn::mem_lock_type::read> values(output, network.get_stream());
-        EXPECT_FLOAT_EQ(values[0], 0.0f);
-        EXPECT_FLOAT_EQ(values[1], 3.0f);
+        EXPECT_FLOAT_EQ(values[0], 0.0F);
+        EXPECT_FLOAT_EQ(values[1], 3.0F);
     }
 }
 
 class moe_les_chain : public testing::Test {
 protected:
-    std::unique_ptr<cldnn::program> make_program(bool enabled = true) {
+    static std::unique_ptr<cldnn::program> make_program(bool enabled = true) {
         auto config = get_test_default_config(get_test_engine());
         config.set_property(ov::intel_gpu::moe_lookahead_prefetch(enabled));
         return std::make_unique<cldnn::program>(get_test_engine(), config);
     }
 
-    void add(cldnn::program& program, const std::string& id,
-             const std::vector<std::string>& dependencies = {}, bool moe = false) {
+    static void add(cldnn::program& program, const std::string& id, const std::vector<std::string>& dependencies = {}, bool moe = false) {
         std::vector<cldnn::input_info> inputs;
         for (const auto& dependency : dependencies) {
             inputs.emplace_back(dependency);
@@ -133,7 +132,7 @@ protected:
         }
         auto& node = program.get_or_create(primitive);
         for (const auto& dependency : dependencies) {
-            program.add_connection(program.get_node(dependency), node);
+            cldnn::program::add_connection(program.get_node(dependency), node);
         }
         if (moe) {
             cldnn::layout output_layout{ov::PartialShape{1, 1, 2}, cldnn::data_types::f32, cldnn::format::bfyx};
@@ -141,7 +140,7 @@ protected:
         }
     }
 
-    cldnn::program::les_moe_link find(const cldnn::program& program, const std::string& target) {
+    static cldnn::program::les_moe_link find(const cldnn::program& program, const std::string& target) {
         for (const auto& link : program.get_les_moe_links()) {
             if (link.target_moe == target) {
                 return link;
@@ -151,12 +150,12 @@ protected:
         return {};
     }
 
-    std::unique_ptr<cldnn::program> router_program(bool sigmoid,
-                                                   bool variable_weights = false,
-                                                   bool projection_bias = false,
-                                                   bool wrong_router_ports = false,
-                                                   bool multiple_tokens = false,
-                                                   bool dynamic_tokens = false) {
+    static std::unique_ptr<cldnn::program> router_program(bool sigmoid,
+                                                          bool variable_weights = false,
+                                                          bool projection_bias = false,
+                                                          bool wrong_router_ports = false,
+                                                          bool multiple_tokens = false,
+                                                          bool dynamic_tokens = false) {
         auto program = make_program();
         cldnn::layout hidden_layout{ov::PartialShape{1, 1, 2}, cldnn::data_types::f16, cldnn::format::bfyx};
         if (multiple_tokens) {
@@ -180,12 +179,10 @@ protected:
         std::string projection_bias_id;
         if (projection_bias) {
             projection_bias_id = "projection_bias";
-            auto bias_memory = get_test_engine().allocate_memory(cldnn::layout{
-                ov::PartialShape{4}, cldnn::data_types::f16, cldnn::format::bfyx});
+            auto bias_memory = get_test_engine().allocate_memory(cldnn::layout{ov::PartialShape{4}, cldnn::data_types::f16, cldnn::format::bfyx});
             program->get_or_create(std::make_shared<cldnn::data>(projection_bias_id, bias_memory));
         }
-        auto projection = std::make_shared<cldnn::fully_connected>("projection", cldnn::input_info("source"),
-                                                                  "router_weights", projection_bias_id, 3);
+        auto projection = std::make_shared<cldnn::fully_connected>("projection", cldnn::input_info("source"), "router_weights", projection_bias_id, 3);
         auto& projection_node = program->get_or_create(projection);
         program->add_connection(program->get_node("source"), projection_node);
         program->add_connection(program->get_node("router_weights"), projection_node);
@@ -195,13 +192,12 @@ protected:
         cldnn::MoERouterFused::Config config{};
         config.num_expert = 4;
         config.top_k = 2;
-        config.routing_type = sigmoid ? cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS
-                                      : cldnn::MoERouterFused::RoutingType::SOFTMAX;
+        config.routing_type = sigmoid ? cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS : cldnn::MoERouterFused::RoutingType::SOFTMAX;
         std::vector<cldnn::input_info> inputs{cldnn::input_info("projection")};
         if (sigmoid) {
             for (const auto& parameter : std::vector<std::pair<std::string, size_t>>{{"bias", 4}, {"eps", 1}}) {
-                auto memory = get_test_engine().allocate_memory(cldnn::layout{
-                    ov::PartialShape{static_cast<int64_t>(parameter.second)}, cldnn::data_types::f16, cldnn::format::bfyx});
+                auto memory = get_test_engine().allocate_memory(
+                    cldnn::layout{ov::PartialShape{static_cast<int64_t>(parameter.second)}, cldnn::data_types::f16, cldnn::format::bfyx});
                 program->get_or_create(std::make_shared<cldnn::data>(parameter.first, memory));
                 inputs.emplace_back(parameter.first);
             }
@@ -210,10 +206,12 @@ protected:
         for (const auto& input : inputs) {
             program->add_connection(program->get_node(input.pid), router);
         }
-        auto& target = program->get_or_create(std::make_shared<cldnn::moe_3gemm_fused_compressed>("target",
-            std::vector<cldnn::input_info>{cldnn::input_info("source"), cldnn::input_info("router", 0),
-                                          cldnn::input_info("router", wrong_router_ports ? 0 : 1)},
-            cldnn::MOECompressed::Config{}));
+        auto& target = program->get_or_create(
+            std::make_shared<cldnn::moe_3gemm_fused_compressed>("target",
+                                                                std::vector<cldnn::input_info>{cldnn::input_info("source"),
+                                                                                               cldnn::input_info("router", 0),
+                                                                                               cldnn::input_info("router", wrong_router_ports ? 0 : 1)},
+                                                                cldnn::MOECompressed::Config{}));
         program->add_connection(program->get_node("source"), target);
         program->add_connection(router, target, 0);
         program->add_connection(router, target, wrong_router_ports ? 0 : 1);
@@ -252,8 +250,7 @@ TEST_F(moe_les_chain, router_hidden_reshape_preserves_source_identity) {
     auto program = router_program(false);
     auto& source = program->get_node("source");
     auto& projection = program->get_node("projection");
-    auto& view = program->get_or_create(std::make_shared<cldnn::reshape>(
-        "router_hidden_view", cldnn::input_info("source"), cldnn::tensor{1, 1, 2, 1}));
+    auto& view = program->get_or_create(std::make_shared<cldnn::reshape>("router_hidden_view", cldnn::input_info("source"), cldnn::tensor{1, 1, 2, 1}));
     program->add_connection(source, view);
     projection.replace_dependency(0, view);
     EXPECT_EQ(program->get_les_router_links().back().status, cldnn::program::les_router_status::supported);

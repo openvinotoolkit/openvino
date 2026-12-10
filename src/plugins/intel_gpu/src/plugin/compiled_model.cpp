@@ -170,8 +170,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     uint32_t requirements_version = 0;
     ib >> requirements_version;
     if (requirements_version == external_les_requirements_version) {
-        OPENVINO_ASSERT(m_config.get_les_predictor(),
-                        "[GPU] Importing this compiled blob requires GPU_LES_PREDICTOR");
+        OPENVINO_ASSERT(m_config.get_les_predictor(), "[GPU] Importing this compiled blob requires GPU_LES_PREDICTOR");
         m_external_les_predictor_required = true;
     } else if (requirements_version != runtime_requirements_version) {
         OPENVINO_THROW("[GPU] Unsupported compatibility descriptor version ", requirements_version,
@@ -353,9 +352,7 @@ void CompiledModel::export_model(std::ostream& model) const {
     // Compatibility-descriptor block (see blob format above).
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
-    const uint32_t requirements_version = m_external_les_predictor_required
-                                              ? external_les_requirements_version
-                                              : runtime_requirements_version;
+    const uint32_t requirements_version = m_external_les_predictor_required ? external_les_requirements_version : runtime_requirements_version;
     ob << requirements_version;
     ob << m_runtime_requirements;
 

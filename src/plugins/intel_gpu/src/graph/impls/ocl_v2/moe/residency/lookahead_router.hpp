@@ -59,21 +59,17 @@ class LookaheadRouter {
 public:
     using Result = LookaheadReadback::Result;
 
-    LookaheadRouter(cldnn::network& owner,
-                    const cldnn::primitive_id& hidden,
-                                        const cldnn::primitive_id& router,
-                                        const cldnn::primitive_id& projection)
-                : m_engine(owner.get_engine()),
-                    m_stream(owner.get_stream_ptr()),
-                    m_projection_instance(owner.get_primitive(projection).get()),
-                    m_router_instance(owner.get_primitive(router).get()),
+    LookaheadRouter(cldnn::network& owner, const cldnn::primitive_id& hidden, const cldnn::primitive_id& router, const cldnn::primitive_id& projection)
+        : m_engine(owner.get_engine()),
+          m_stream(owner.get_stream_ptr()),
+          m_projection_instance(owner.get_primitive(projection).get()),
+          m_router_instance(owner.get_primitive(router).get()),
           m_input_layout(owner.get_program()->get_node(hidden).get_output_layout()) {
         validate();
     }
 
     Result enqueue(const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready, const cl::CommandQueue& copy_queue) {
-        OPENVINO_ASSERT(hidden && ready && hidden->count() == m_input_layout.count() &&
-                            hidden->get_layout().data_type == m_input_layout.data_type &&
+        OPENVINO_ASSERT(hidden && ready && hidden->count() == m_input_layout.count() && hidden->get_layout().data_type == m_input_layout.data_type &&
                             !hidden->get_layout().data_padding,
                         "Invalid lookahead hidden input");
         if (!m_projection.enqueue) {
@@ -102,8 +98,7 @@ private:
             shape[axis] = 1;
         }
         m_input_layout.set_partial_shape(shape);
-        OPENVINO_ASSERT(m_projection_instance->type() == cldnn::fully_connected::type_id() &&
-                            m_router_instance->type() == cldnn::moe_router_fused::type_id(),
+        OPENVINO_ASSERT(m_projection_instance->type() == cldnn::fully_connected::type_id() && m_router_instance->type() == cldnn::moe_router_fused::type_id(),
                         "Lookahead requires the next-layer FC and fused router");
     }
 
@@ -113,11 +108,10 @@ private:
         const auto top_k = m_router_instance->get_typed_desc<cldnn::moe_router_fused>()->_config.top_k;
         const ov::PartialShape topk_shape{1, static_cast<int64_t>(top_k)};
         m_weights = m_engine.allocate_memory(cldnn::layout{topk_shape, m_projection.output_layout.data_type, cldnn::format::bfyx},
-                                             cldnn::allocation_type::usm_device, false);
-        m_indices = m_engine.allocate_memory(cldnn::layout{topk_shape, cldnn::data_types::i32, cldnn::format::bfyx},
-                                             cldnn::allocation_type::usm_device, false);
-        m_router = make_router_prediction_entry(*m_router_instance, m_logits->get_layout(),
-                               m_weights->get_layout(), m_indices->get_layout());
+                                             cldnn::allocation_type::usm_device,
+                                             false);
+        m_indices = m_engine.allocate_memory(cldnn::layout{topk_shape, cldnn::data_types::i32, cldnn::format::bfyx}, cldnn::allocation_type::usm_device, false);
+        m_router = make_router_prediction_entry(*m_router_instance, m_logits->get_layout(), m_weights->get_layout(), m_indices->get_layout());
     }
 
     cldnn::engine& m_engine;

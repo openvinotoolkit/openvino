@@ -17,9 +17,13 @@ using ov::intel_gpu::ocl::moe::LRUCache;
 
 namespace {
 class LookaheadTestEvent : public cldnn::event {
-    void wait_impl() override { ADD_FAILURE() << "LRU operations must not wait for GPU events"; }
+    void wait_impl() override {
+        ADD_FAILURE() << "LRU operations must not wait for GPU events";
+    }
     void set_impl() override {}
-    bool is_set_impl() override { return false; }
+    bool is_set_impl() override {
+        return false;
+    }
 };
 
 cldnn::event::ptr make_lookahead_test_event() {

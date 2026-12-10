@@ -6,23 +6,22 @@
 #include <filesystem>
 #include <fstream>
 
-#include "common_test_utils/common_utils.hpp"
+#    include "common_test_utils/common_utils.hpp"
 #include "ocl_v2/moe/expert_weight_providers.hpp"
 #include "test_utils/test_utils.h"
-#include "ocl_v2/moe/residency/lookahead_router.hpp"
-#include "ocl_v2/moe/residency/moe_lookahead_registry.hpp"
-#include "intel_gpu/primitives/fully_connected.hpp"
-#include "intel_gpu/primitives/reshape.hpp"
-#include <array>
-#include <chrono>
-#include <cstdlib>
-#include <fstream>
-#include <future>
-#include <iostream>
-#include <unordered_set>
-#include "runtime/ocl/ocl_engine.hpp"
-#include "runtime/ocl/ocl_stream.hpp"
-#include "runtime/ocl/ocl_event.hpp"
+#    include "ocl_v2/moe/residency/lookahead_router.hpp"
+#    include "ocl_v2/moe/residency/moe_lookahead_registry.hpp"
+#    include "intel_gpu/primitives/fully_connected.hpp"
+#    include "intel_gpu/primitives/reshape.hpp"
+#    include <array>
+#    include <chrono>
+#    include <cstdlib>
+#    include <future>
+#    include <iostream>
+#    include <unordered_set>
+#    include "runtime/ocl/ocl_engine.hpp"
+#    include "runtime/ocl/ocl_event.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
 
 using namespace cldnn;
 using namespace tests;
@@ -36,14 +35,10 @@ namespace otd = ov::intel_gpu::ocl::moe_otd;
 
 TEST(moe_expert_waves, partitions_by_unique_experts_not_token_count) {
     using ov::intel_gpu::ocl::moe::plan_expert_waves;
-    EXPECT_EQ(plan_expert_waves({1, 2, 1, 3, 2, 4}, 2),
-              (std::vector<std::pair<size_t, size_t>>{{0, 3}, {3, 5}, {5, 6}}));
-    EXPECT_EQ(plan_expert_waves({1, 2, 1, 2, 1, 2}, 2),
-              (std::vector<std::pair<size_t, size_t>>{{0, 6}}));
-    EXPECT_EQ(plan_expert_waves({5, 6, 7, 8}, 3),
-              (std::vector<std::pair<size_t, size_t>>{{0, 3}, {3, 4}}));
-    EXPECT_EQ(plan_expert_waves({5, 6, 5}, 1),
-              (std::vector<std::pair<size_t, size_t>>{{0, 1}, {1, 2}, {2, 3}}));
+    EXPECT_EQ(plan_expert_waves({1, 2, 1, 3, 2, 4}, 2), (std::vector<std::pair<size_t, size_t>>{{0, 3}, {3, 5}, {5, 6}}));
+    EXPECT_EQ(plan_expert_waves({1, 2, 1, 2, 1, 2}, 2), (std::vector<std::pair<size_t, size_t>>{{0, 6}}));
+    EXPECT_EQ(plan_expert_waves({5, 6, 7, 8}, 3), (std::vector<std::pair<size_t, size_t>>{{0, 3}, {3, 4}}));
+    EXPECT_EQ(plan_expert_waves({5, 6, 5}, 1), (std::vector<std::pair<size_t, size_t>>{{0, 1}, {1, 2}, {2, 3}}));
     EXPECT_TRUE(plan_expert_waves({}, 4).empty());
     EXPECT_ANY_THROW(plan_expert_waves({1}, 0));
 }
@@ -74,8 +69,7 @@ protected:
         if (get_test_engine().type() != engine_types::ocl) {
             GTEST_SKIP() << "LES upload tests require the OpenCL runtime";
         }
-        const auto candidate = std::filesystem::temp_directory_path() /
-                               ("ov_les_upload_" + ov::test::utils::generateTestFilePrefix());
+        const auto candidate = std::filesystem::temp_directory_path() / ("ov_les_upload_" + ov::test::utils::generateTestFilePrefix());
         ASSERT_TRUE(std::filesystem::create_directory(candidate));
         directory = candidate;
         path = directory / "weights.bin";
@@ -96,16 +90,15 @@ protected:
         ASSERT_TRUE(output.good());
     }
 
-    stream::ptr lane(bool profiling = false) {
+    static stream::ptr lane(bool profiling = false) {
         auto& engine = get_test_engine();
         auto config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order), ov::enable_profiling(profiling));
         return engine.create_stream(config);
     }
 
-    memory::ptr buffer(size_t count, data_types type = data_types::u8, size_t experts = 1) {
-        return get_test_engine().allocate_memory(layout{type, format::bfyx,
-            {static_cast<int>(experts), 1, 1, static_cast<int>(count)}});
+    static memory::ptr buffer(size_t count, data_types type = data_types::u8, size_t experts = 1) {
+        return get_test_engine().allocate_memory(layout{type, format::bfyx, {static_cast<int>(experts), 1, 1, static_cast<int>(count)}});
     }
 
     static RoutedWeightViews views(const moe_weights& weights) {
@@ -116,14 +109,12 @@ protected:
         return result;
     }
 
-    static std::vector<otd::SlicedTensor> upload_plan(const moe_weights& weights, size_t experts,
-                                                    const std::vector<size_t>& offsets) {
+    static std::vector<otd::SlicedTensor> upload_plan(const moe_weights& weights, size_t experts, const std::vector<size_t>& offsets) {
         std::vector<otd::SlicedTensor> result;
         const auto inputs = views(weights);
         for (size_t component = 0; component < 3; ++component) {
             if (inputs.weight[component]) {
-                result.push_back({inputs.weight[component], inputs.weight[component]->get_layout().bytes_count() / experts,
-                                  nullptr, offsets[component]});
+                result.push_back({inputs.weight[component], inputs.weight[component]->get_layout().bytes_count() / experts, nullptr, offsets[component]});
             }
         }
         return result;
@@ -132,8 +123,7 @@ protected:
 
 TEST_F(moe_les_upload, topk_readback_barrier_preserves_input_dependencies) {
     auto compute = lane();
-    auto indices = get_test_engine().allocate_memory(
-        layout{data_types::i32, format::bfyx, {1, 1, 1, 4}}, allocation_type::usm_device, false);
+    auto indices = get_test_engine().allocate_memory(layout{data_types::i32, format::bfyx, {1, 1, 1, 4}}, allocation_type::usm_device, false);
     const std::array<uint32_t, 4> expected{149, 236, 139, 245};
     const auto producer = indices->copy_from(*compute, expected.data(), false);
     compute->enqueue_barrier({producer});
@@ -147,14 +137,20 @@ TEST_F(moe_les_upload, weights_stream_while_quantization_copies_resident_sources
     for (bool profiling : {false, true}) {
         auto transfer = lane(profiling);
         moe_weights weights;
-        std::array<memory::ptr*, 9> tensors{&weights.gate_w, &weights.up_w, &weights.down_w,
-            &weights.gate_s, &weights.up_s, &weights.down_s, &weights.gate_z, &weights.up_z, &weights.down_z};
+        std::array<memory::ptr*, 9> tensors{&weights.gate_w,
+                                            &weights.up_w,
+                                            &weights.down_w,
+                                            &weights.gate_s,
+                                            &weights.up_s,
+                                            &weights.down_s,
+                                            &weights.gate_z,
+                                            &weights.up_z,
+                                            &weights.down_z};
         std::vector<size_t> offsets;
         std::vector<uint8_t> file;
         std::vector<otd::SlicedTensor> plan;
         for (size_t component = 0; component < tensors.size(); ++component) {
-            *tensors[component] = component < 3 ? buffer(16, data_types::u8, 2) :
-                buffer(8, component < 6 ? data_types::f16 : data_types::u4, 2);
+            *tensors[component] = component < 3 ? buffer(16, data_types::u8, 2) : buffer(8, component < 6 ? data_types::f16 : data_types::u4, 2);
             offsets.push_back(file.size());
             auto bytes = (*tensors[component])->get_layout().bytes_count();
             for (size_t index = 0; index < bytes; ++index) {
@@ -197,9 +193,7 @@ TEST_F(moe_les_upload, weights_stream_while_quantization_copies_resident_sources
 }
 
 TEST_F(moe_les_upload, async_metadata_upload_matches_known_bytes) {
-    const std::vector<uint8_t> source{0x00, 0x10, 0x01, 0x11, 0x02, 0x12,
-                                      0x03, 0x13, 0x04, 0x14, 0x05, 0x15,
-                                      0x10, 0x32, 0x54};
+    const std::vector<uint8_t> source{0x00, 0x10, 0x01, 0x11, 0x02, 0x12, 0x03, 0x13, 0x04, 0x14, 0x05, 0x15, 0x10, 0x32, 0x54};
     auto transfer = lane();
     otd::ParallelWeightReader reader(path);
     moe_weights weights;
@@ -236,8 +230,8 @@ TEST_F(moe_les_upload, staging_reuse_preserves_large_tensor_source) {
     otd::ParallelWeightReader reader(path);
     for (auto allocation : {allocation_type::cl_mem, allocation_type::usm_device}) {
         moe_weights weights;
-        weights.gate_w = get_test_engine().allocate_memory(
-            layout{data_types::u8, format::bfyx, {1, 1, 1, static_cast<int32_t>(source.size())}}, allocation, false);
+        weights.gate_w =
+            get_test_engine().allocate_memory(layout{data_types::u8, format::bfyx, {1, 1, 1, static_cast<int32_t>(source.size())}}, allocation, false);
         auto events = otd::fill_weights_memory_async(*transfer, reader, upload_plan(weights, config.num_expert, std::vector<size_t>(9)), {0}, {0});
         EXPECT_EQ(events.size(), 3U);
         std::vector<uint8_t> actual(source.size());
@@ -279,8 +273,9 @@ TEST_F(moe_les_upload, DISABLED_minicpm5_transfer_benchmark) {
     otd::LookaheadStagingPool staging;
     std::vector<otd::SlicedTensor> plan;
     for (size_t component = 0; component < components; ++component) {
-        auto slot = get_test_engine().allocate_memory(layout{data_types::u8, format::bfyx,
-            {1, 1, 1, static_cast<int32_t>(slice_bytes)}}, allocation_type::usm_device, false);
+        auto slot = get_test_engine().allocate_memory(layout{data_types::u8, format::bfyx, {1, 1, 1, static_cast<int32_t>(slice_bytes)}},
+                                                      allocation_type::usm_device,
+                                                      false);
         plan.push_back({slot, slice_bytes, nullptr, component * experts * slice_bytes});
     }
     for (uint32_t expert = 0; expert < experts; ++expert) {
@@ -316,9 +311,8 @@ TEST_F(moe_les_upload, DISABLED_minicpm5_transfer_benchmark) {
                 }
                 ASSERT_EQ(executing, 1U) << "GPU copy event did not report execution time";
             }
-            std::cout << "LES_UPLOAD_CSV," << pass << ',' << expert << ',' << bytes << ',' << read_ns << ','
-                      << copy_ns << ',' << ns(submitted - start) << ',' << ns(complete - submitted) << ','
-                      << ns(complete - start) << '\n';
+            std::cout << "LES_UPLOAD_CSV," << pass << ',' << expert << ',' << bytes << ',' << read_ns << ',' << copy_ns << ',' << ns(submitted - start) << ','
+                      << ns(complete - submitted) << ',' << ns(complete - start) << '\n';
         }
     }
     for (size_t component = 0; component < components; ++component) {
@@ -376,7 +370,7 @@ TEST_F(moe_les_upload, learned_head_routes_each_row_of_variable_verifier_blocks)
     }
 }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#    ifdef ENABLE_ONEDNN_FOR_GPU
 TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent) {
     auto& engine = get_test_engine();
     const auto& device = engine.get_device_info();
@@ -404,8 +398,7 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     config.routing_type = MoERouterFused::RoutingType::SOFTMAX;
     topology graph;
     graph.add(input_layout("hidden", hidden_layout));
-    graph.add(reshape("flattened_hidden", input_info("hidden"), false,
-                      std::vector<int64_t>{1, 16}, ov::PartialShape{1, 16}));
+    graph.add(reshape("flattened_hidden", input_info("hidden"), false, std::vector<int64_t>{1, 16}, ov::PartialShape{1, 16}));
     graph.add(data("weights", weights));
     graph.add(fully_connected("projection", input_info("flattened_hidden"), "weights"));
     graph.add(moe_router_fused("router", {input_info("projection")}, config));
@@ -418,8 +411,7 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     expert_config.top_k = 1;
     auto provider = std::make_shared<OffloadExpertWeightProvider>(4, expert_config, std::vector<size_t>(9), path);
     moe_weights expert_weights;
-    expert_weights.gate_w = engine.reinterpret_buffer(*buffer(16, data_types::u8, 4),
-        layout{data_types::u8, format::bfyx, {16, 1, 1, 16}});
+    expert_weights.gate_w = engine.reinterpret_buffer(*buffer(16, data_types::u8, 4), layout{data_types::u8, format::bfyx, {16, 1, 1, 16}});
     provider->bind(expert_weights);
     auto& compute = actual.get_stream();
     ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(engine, compute);
@@ -427,8 +419,7 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     const auto& copy_queue = prefetcher.get_copy_queue();
     uint32_t actual_id = 0;
     auto readback_stream = lane();
-    auto readback_memory = engine.allocate_memory(
-        layout{data_types::i32, format::bfyx, {1, 1, 1, 1}}, allocation_type::usm_host, false);
+    auto readback_memory = engine.allocate_memory(layout{data_types::i32, format::bfyx, {1, 1, 1, 1}}, allocation_type::usm_host, false);
     actual.execute();
     auto actual_ready = compute.enqueue_marker({}, true);
     auto prediction = lookahead.enqueue(predicted_hidden, actual_ready, copy_queue);
@@ -464,11 +455,12 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     EXPECT_EQ(*prediction.cpu_indices, std::vector<uint32_t>{5});
     prefetcher.advance(1, 0);
     auto consumed = std::make_shared<std::atomic<bool>>(false);
-    prefetcher.submit_prefetch({1, 1, prediction.cpu_indices->size(), prediction.indices, prediction.ready,
-                                provider, consumed, prediction.cpu_indices});
+    prefetcher.submit_prefetch({1, 1, prediction.cpu_indices->size(), prediction.indices, prediction.ready, provider, consumed, prediction.cpu_indices});
     prefetcher.drain();
     EXPECT_TRUE(consumed->load(std::memory_order_acquire));
-    auto predicted = provider->cache().partition_3way({5}, [&] { return prefetcher.make_ready_event(); });
+    auto predicted = provider->cache().partition_3way({5}, [&] {
+        return prefetcher.make_ready_event();
+    });
     ASSERT_TRUE(predicted);
     EXPECT_EQ(predicted->ready_pairs, std::vector<size_t>{0});
     provider->cache().unpin_all(compute.enqueue_marker({}, true));
@@ -479,7 +471,7 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     EXPECT_EQ(actual_id, 2U);
 }
 
-#endif
+#    endif
 
 TEST_F(moe_les_upload, lookahead_registry_shares_without_owning_context) {
     auto& engine = get_test_engine();
@@ -593,8 +585,8 @@ TEST_F(moe_les_upload, partitioned_demand_returns_ready_pairs_before_upload_fini
     write(file);
     MOECompressed::Config config{};
     config.num_expert = 3;
-    auto provider = std::make_shared<OffloadExpertWeightProvider>(
-        2, config, std::vector<size_t>(cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count), path);
+    auto provider =
+        std::make_shared<OffloadExpertWeightProvider>(2, config, std::vector<size_t>(cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count), path);
     moe_weights weights;
     weights.gate_w = buffer(16, data_types::u8, 3);
     provider->bind(weights);
@@ -602,14 +594,18 @@ TEST_F(moe_les_upload, partitioned_demand_returns_ready_pairs_before_upload_fini
     ASSERT_TRUE(provider->try_acquire_simultaneous({0, 2}, views(weights), views(weights), *compute));
     ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(get_test_engine(), get_test_default_config(get_test_engine()));
     prefetcher.bind(provider);
-    auto make_event = [&] { return prefetcher.make_ready_event(); };
+    auto make_event = [&] {
+        return prefetcher.make_ready_event();
+    };
     auto initial = provider->cache().partition_3way({0, 2}, make_event);
     ASSERT_TRUE(initial);
     cl::UserEvent gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     provider->cache().unpin_all(std::make_shared<cldnn::ocl::ocl_event>(gate));
     auto demand = provider->cache().partition_3way({1, 0, 1, 0}, make_event);
     ASSERT_TRUE(demand);
-    auto submit = std::async(std::launch::async, [&] { return prefetcher.demand_async(*provider, {1}); });
+    auto submit = std::async(std::launch::async, [&] {
+        return prefetcher.demand_async(*provider, {1});
+    });
     auto submitted = submit.wait_for(std::chrono::seconds(1));
     bool gpu_pending = false;
     event::ptr consumer;
@@ -660,7 +656,9 @@ TEST_F(moe_les_upload, consecutive_waves_wait_for_previous_slot_consumers) {
     auto compute = lane();
     ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(get_test_engine(), get_test_default_config(get_test_engine()));
     prefetcher.bind(provider);
-    auto make_event = [&] { return prefetcher.make_ready_event(); };
+    auto make_event = [&] {
+        return prefetcher.make_ready_event();
+    };
     auto first = provider->cache().partition_3way({0, 1}, make_event);
     ASSERT_TRUE(first);
     auto first_ready = prefetcher.demand_async(*provider, {0, 1});
@@ -673,7 +671,9 @@ TEST_F(moe_les_upload, consecutive_waves_wait_for_previous_slot_consumers) {
         FAIL() << "Second wave could not reserve reusable slots";
     }
     auto second_ready = prefetcher.demand_async(*provider, {2, 3});
-    auto waiting = std::async(std::launch::async, [&] { second_ready->wait(); });
+    auto waiting = std::async(std::launch::async, [&] {
+        second_ready->wait();
+    });
     const auto status = waiting.wait_for(std::chrono::milliseconds(100));
     gate.setStatus(CL_COMPLETE);
     EXPECT_EQ(status, std::future_status::timeout);
@@ -702,8 +702,7 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     current_weights.gate_w = buffer(16, data_types::u8, 8);
     current_provider->bind(current_weights);
     auto compute = lane();
-    auto predicted_ids = get_test_engine().allocate_memory(
-        layout{data_types::i32, format::bfyx, {1, 1, 1, 1}}, allocation_type::usm_host, false);
+    auto predicted_ids = get_test_engine().allocate_memory(layout{data_types::i32, format::bfyx, {1, 1, 1, 1}}, allocation_type::usm_host, false);
     const uint32_t predicted_expert = 1;
     predicted_ids->copy_from(*compute, &predicted_expert, true);
     compute->flush();
@@ -711,7 +710,9 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     prefetcher.bind(provider);
     prefetcher.bind(current_provider);
     prefetcher.advance(1, 0);
-    auto current = current_provider->cache().partition_3way({0}, [&] { return prefetcher.make_ready_event(); });
+    auto current = current_provider->cache().partition_3way({0}, [&] {
+        return prefetcher.make_ready_event();
+    });
     ASSERT_TRUE(current);
     auto current_copy = prefetcher.demand_async(*current_provider, {0});
     cl::UserEvent prediction_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
@@ -720,7 +721,9 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     dynamic_cast<cldnn::ocl::ocl_stream&>(*compute).enqueue_external_barrier({current_copy});
     auto pass_b_ready = compute->enqueue_marker({}, true);
     compute->flush();
-    auto current_finished = std::async(std::launch::async, [&] { pass_b_ready->wait(); });
+    auto current_finished = std::async(std::launch::async, [&] {
+        pass_b_ready->wait();
+    });
     const auto before_prediction = current_finished.wait_for(std::chrono::seconds(2));
     EXPECT_FALSE(consumed->load(std::memory_order_acquire));
     EXPECT_EQ(provider->cache().size(), 0U);
@@ -730,7 +733,9 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     current_provider->cache().unpin_all(pass_b_ready);
     EXPECT_NO_THROW(prefetcher.drain());
     EXPECT_TRUE(consumed->load(std::memory_order_acquire));
-    auto demand = provider->cache().partition_3way({1}, [&] { return prefetcher.make_ready_event(); });
+    auto demand = provider->cache().partition_3way({1}, [&] {
+        return prefetcher.make_ready_event();
+    });
     ASSERT_TRUE(demand);
     EXPECT_EQ(demand->ready_pairs, std::vector<size_t>{0});
     EXPECT_TRUE(demand->missing.empty());
@@ -780,7 +785,9 @@ TEST_F(moe_les_upload, stale_prediction_is_cancelled_without_waiting_for_gpu) {
     auto consumed = std::make_shared<std::atomic<bool>>(false);
     prefetcher.submit_prefetch({1, 1, 1, buffer(1, data_types::i32), std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed, {}});
     prefetcher.advance(1, 1);
-    auto drained = std::async(std::launch::async, [&] { prefetcher.drain(); });
+    auto drained = std::async(std::launch::async, [&] {
+        prefetcher.drain();
+    });
     const auto status = drained.wait_for(std::chrono::seconds(2));
     prediction_gate.setStatus(CL_COMPLETE);
     EXPECT_EQ(status, std::future_status::ready);
@@ -793,8 +800,8 @@ TEST_F(moe_les_upload, lookahead_upload_retains_resources_after_provider_destruc
     write(std::vector<uint8_t>(32, 11));
     MOECompressed::Config config{};
     config.num_expert = 2;
-    auto provider = std::make_shared<OffloadExpertWeightProvider>(
-        1, config, std::vector<size_t>(cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count), path);
+    auto provider =
+        std::make_shared<OffloadExpertWeightProvider>(1, config, std::vector<size_t>(cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count), path);
     moe_weights weights;
     weights.gate_w = buffer(16, data_types::u8, 2);
     provider->bind(weights);
@@ -802,7 +809,9 @@ TEST_F(moe_les_upload, lookahead_upload_retains_resources_after_provider_destruc
     ASSERT_TRUE(provider->try_acquire_simultaneous({0}, views(weights), views(weights), *compute));
     ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(get_test_engine(), get_test_default_config(get_test_engine()));
     prefetcher.bind(provider);
-    auto make_event = [&] { return prefetcher.make_ready_event(); };
+    auto make_event = [&] {
+        return prefetcher.make_ready_event();
+    };
     ASSERT_TRUE(provider->cache().partition_3way({0}, make_event));
     cl::UserEvent gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     provider->cache().unpin_all(std::make_shared<cldnn::ocl::ocl_event>(gate));
@@ -826,23 +835,26 @@ TEST_F(moe_les_upload, lookahead_cancellation_allows_callback_after_worker_destr
     write(std::vector<uint8_t>(32, 7));
     MOECompressed::Config config{};
     config.num_expert = 2;
-    auto provider = std::make_shared<OffloadExpertWeightProvider>(
-        1, config, std::vector<size_t>(cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count), path);
+    auto provider =
+        std::make_shared<OffloadExpertWeightProvider>(1, config, std::vector<size_t>(cldnn::moe_3gemm_fused_compressed::serialized_weight_offset_count), path);
     moe_weights weights;
     weights.gate_w = buffer(16, data_types::u8, 2);
     provider->bind(weights);
     auto compute = lane();
     ASSERT_TRUE(provider->try_acquire_simultaneous({0}, views(weights), views(weights), *compute));
-    auto prefetcher = std::make_unique<ov::intel_gpu::ocl::moe::ExpertPrefetcher>(
-        get_test_engine(), get_test_default_config(get_test_engine()));
+    auto prefetcher = std::make_unique<ov::intel_gpu::ocl::moe::ExpertPrefetcher>(get_test_engine(), get_test_default_config(get_test_engine()));
     prefetcher->bind(provider);
-    auto make_event = [&] { return prefetcher->make_ready_event(); };
+    auto make_event = [&] {
+        return prefetcher->make_ready_event();
+    };
     ASSERT_TRUE(provider->cache().partition_3way({0}, make_event));
     cl::UserEvent gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     provider->cache().unpin_all(std::make_shared<cldnn::ocl::ocl_event>(gate));
     ASSERT_TRUE(provider->cache().partition_3way({1}, make_event));
     auto completion = prefetcher->demand_async(*provider, {1});
-    auto destroyed = std::async(std::launch::async, [&] { prefetcher.reset(); });
+    auto destroyed = std::async(std::launch::async, [&] {
+        prefetcher.reset();
+    });
     const auto status = destroyed.wait_for(std::chrono::seconds(2));
     gate.setStatus(CL_COMPLETE);
     EXPECT_EQ(status, std::future_status::ready);
@@ -860,7 +872,9 @@ TEST_F(moe_les_upload, lookahead_upload_failure_terminates_all_waiters) {
     provider->bind(weights);
     ov::intel_gpu::ocl::moe::ExpertPrefetcher prefetcher(get_test_engine(), get_test_default_config(get_test_engine()));
     prefetcher.bind(provider);
-    auto demand = provider->cache().partition_3way({1, 0}, [&] { return prefetcher.make_ready_event(); });
+    auto demand = provider->cache().partition_3way({1, 0}, [&] {
+        return prefetcher.make_ready_event();
+    });
     ASSERT_TRUE(demand);
     auto completion = prefetcher.demand_async(*provider, {1, 0});
     EXPECT_ANY_THROW(prefetcher.drain());
@@ -880,7 +894,9 @@ TEST_F(moe_les_upload, lookahead_upload_failure_terminates_all_waiters) {
     auto compute = lane();
     ASSERT_TRUE(prefetcher.recover(*compute));
     EXPECT_EQ(provider->cache().size(), 0U);
-    auto retry = provider->cache().partition_3way({0}, [&] { return prefetcher.make_ready_event(); });
+    auto retry = provider->cache().partition_3way({0}, [&] {
+        return prefetcher.make_ready_event();
+    });
     ASSERT_TRUE(retry);
     ASSERT_EQ(retry->missing.size(), 1U);
     auto retried = prefetcher.demand_async(*provider, {0});

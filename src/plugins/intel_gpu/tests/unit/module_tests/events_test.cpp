@@ -23,18 +23,17 @@ using namespace ::tests;
 
 class cross_queue_event : public ::testing::TestWithParam<bool> {
 protected:
-    void check_upload_visibility(bool external_barrier, QueueTypes queue_type = QueueTypes::in_order);
+    static void check_upload_visibility(bool external_barrier, QueueTypes queue_type = QueueTypes::in_order);
 };
 
 void cross_queue_event::check_upload_visibility(bool external_barrier, QueueTypes queue_type) {
     auto& engine = get_test_engine();
     auto config = get_test_default_config(engine);
-    config.set_property(ov::enable_profiling(GetParam()),
-                        ov::intel_gpu::queue_type(queue_type));
+    config.set_property(ov::enable_profiling(GetParam()), ov::intel_gpu::queue_type(queue_type));
     auto transfer = engine.create_stream(config);
     auto other_transfer = external_barrier ? engine.create_stream(config) : nullptr;
     auto compute = engine.create_stream(config);
-    auto& transfer_queue = dynamic_cast<ocl::ocl_stream&>(*transfer).get_cl_queue();
+    const auto& transfer_queue = dynamic_cast<ocl::ocl_stream&>(*transfer).get_cl_queue();
     auto compute_queue = dynamic_cast<ocl::ocl_stream&>(*compute).get_cl_queue();
     const auto& context = dynamic_cast<const ocl::ocl_engine&>(engine).get_cl_context();
 
@@ -45,7 +44,9 @@ void cross_queue_event::check_upload_visibility(bool external_barrier, QueueType
     }
     cl::Buffer slot(context, CL_MEM_READ_WRITE, sizeof(source));
     cl::Buffer output(context, CL_MEM_READ_WRITE, sizeof(source));
-    cl::Program program(context, "__kernel void consume(__global const uint* input, __global uint* output) { size_t index = get_global_id(0); output[index] = input[index]; }");
+    cl::Program program(
+        context,
+        "__kernel void consume(__global const uint* input, __global uint* output) { size_t index = get_global_id(0); output[index] = input[index]; }");
     program.build();
     cl::Kernel kernel(program, "consume");
     kernel.setArg(0, slot);
@@ -61,9 +62,8 @@ void cross_queue_event::check_upload_visibility(bool external_barrier, QueueType
     if (external_barrier) {
         cl::Event other_done;
         std::vector<cl::Event> other_deps{other_gate};
-        auto& other_queue = dynamic_cast<ocl::ocl_stream&>(*other_transfer).get_cl_queue();
-        other_queue.enqueueWriteBuffer(slot, CL_FALSE, first_bytes, sizeof(source) - first_bytes,
-                                       source.data() + source.size() / 2, &other_deps, &other_done);
+        const auto& other_queue = dynamic_cast<ocl::ocl_stream&>(*other_transfer).get_cl_queue();
+        other_queue.enqueueWriteBuffer(slot, CL_FALSE, first_bytes, sizeof(source) - first_bytes, source.data() + source.size() / 2, &other_deps, &other_done);
         dynamic_cast<ocl::ocl_stream&>(*compute).enqueue_external_barrier(
             {std::make_shared<ocl::ocl_event>(upload_done), std::make_shared<ocl::ocl_event>(other_done)});
     } else {
@@ -136,8 +136,7 @@ TEST_P(cross_queue_event, external_barrier_rejects_foreign_context_and_failed_ev
 TEST_P(cross_queue_event, external_barrier_propagates_late_dependency_failure) {
     auto& engine = get_test_engine();
     auto config = get_test_default_config(engine);
-    config.set_property(ov::enable_profiling(GetParam()),
-                        ov::intel_gpu::queue_type(QueueTypes::in_order));
+    config.set_property(ov::enable_profiling(GetParam()), ov::intel_gpu::queue_type(QueueTypes::in_order));
     auto stream = engine.create_stream(config);
     auto& compute = dynamic_cast<ocl::ocl_stream&>(*stream);
     cl::UserEvent gate(dynamic_cast<const ocl::ocl_engine&>(engine).get_cl_context());
@@ -148,12 +147,9 @@ TEST_P(cross_queue_event, external_barrier_propagates_late_dependency_failure) {
     EXPECT_THROW(completion->wait(), ov::Exception);
 }
 
-INSTANTIATE_TEST_SUITE_P(les_capability,
-                         cross_queue_event,
-                         ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                             return info.param ? "profiling_enabled" : "profiling_disabled";
-                         });
+INSTANTIATE_TEST_SUITE_P(les_capability, cross_queue_event, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+    return info.param ? "profiling_enabled" : "profiling_disabled";
+});
 
 namespace {
 // Synthesized start timestamps need the optional OpenCL 2.1 device/host timer; without

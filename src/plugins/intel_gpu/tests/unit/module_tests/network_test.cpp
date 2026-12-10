@@ -50,9 +50,13 @@ TEST(moe_les_network, shutdown_callback_runs_before_stream_finish) {
     auto& stream = dynamic_cast<cldnn::ocl::ocl_stream&>(network->get_stream());
     stream.enqueue_external_barrier({std::make_shared<cldnn::ocl::ocl_event>(*gate)});
     stream.flush();
-    network->set_shutdown_callback([gate] { gate->setStatus(CL_COMPLETE); });
+    network->set_shutdown_callback([gate] {
+        gate->setStatus(CL_COMPLETE);
+    });
 
-    auto destroyed = std::async(std::launch::async, [network = std::move(network)]() mutable { network.reset(); });
+    auto destroyed = std::async(std::launch::async, [network = std::move(network)]() mutable {
+        network.reset();
+    });
     const auto status = destroyed.wait_for(std::chrono::seconds(2));
     if (status != std::future_status::ready) {
         gate->setStatus(CL_COMPLETE);

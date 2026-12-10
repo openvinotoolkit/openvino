@@ -53,7 +53,9 @@ public:
 
     cldnn::engine& get_engine() const { return m_context->get_engine(); }
     const ExecutionConfig& get_config() const { return m_config; }
-    bool has_external_les_predictor() const { return m_external_les_predictor_bound; }
+    bool has_external_les_predictor() const {
+        return m_external_les_predictor_bound;
+    }
     void clear_les_predictor();
 
     const std::map<size_t, cldnn::layout>& get_input_layouts() const { return m_input_layouts; }

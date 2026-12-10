@@ -516,8 +516,7 @@ std::vector<program::les_moe_link> program::get_les_moe_links() const {
             while (!pending.empty()) {
                 const auto* node = pending.back();
                 pending.pop_back();
-                if (!visited.insert(node).second || node->is_constant() || node->is_type<data>() ||
-                    node->is_type<loop>() || node->is_type<condition>()) {
+                if (!visited.insert(node).second || node->is_constant() || node->is_type<data>() || node->is_type<loop>() || node->is_type<condition>()) {
                     continue;
                 }
                 if (node->is_type<moe_3gemm_fused_compressed>()) {
@@ -575,16 +574,14 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
             }
             const auto& target = get_node(chain.target_moe);
             const auto& dependencies = target.get_dependencies();
-            if (dependencies.size() < 3 || dependencies[1].first != dependencies[2].first ||
-                dependencies[1].second != 0 || dependencies[2].second != 1 ||
+            if (dependencies.size() < 3 || dependencies[1].first != dependencies[2].first || dependencies[1].second != 0 || dependencies[2].second != 1 ||
                 !dependencies[1].first->is_type<moe_router_fused>()) {
                 return les_router_status::unsupported_router;
             }
             const auto& router = *dependencies[1].first;
             const auto config = std::static_pointer_cast<const moe_router_fused>(router.get_primitive())->_config;
             if (config.top_k <= 0 || config.top_k > config.num_expert || config.num_expert > 1024 ||
-                (config.routing_type != MoERouterFused::RoutingType::SOFTMAX &&
-                 config.routing_type != MoERouterFused::RoutingType::SIGMOID_BIAS)) {
+                (config.routing_type != MoERouterFused::RoutingType::SOFTMAX && config.routing_type != MoERouterFused::RoutingType::SIGMOID_BIAS)) {
                 return les_router_status::unsupported_router;
             }
             link.router = router.id();
@@ -611,26 +608,21 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                 }
                 return les_router_status::unsupported_projection;
             }
-            const size_t parameter_count = (desc->bias.is_valid() ? 3U : 2U) +
-                                           (desc->compressed_weights ? 1U : 0U) +
-                                           (desc->decompression_zero_point.is_valid() ? 1U : 0U) +
-                                           (desc->activation_scale.is_valid() ? 1U : 0U) +
-                                           (desc->activation_zero_point.is_valid() ? 1U : 0U) +
-                                           (desc->activation_precomputed_reduction.is_valid() ? 1U : 0U);
+            const size_t parameter_count = (desc->bias.is_valid() ? 3U : 2U) + (desc->compressed_weights ? 1U : 0U) +
+                                           (desc->decompression_zero_point.is_valid() ? 1U : 0U) + (desc->activation_scale.is_valid() ? 1U : 0U) +
+                                           (desc->activation_zero_point.is_valid() ? 1U : 0U) + (desc->activation_precomputed_reduction.is_valid() ? 1U : 0U);
             if (inputs.size() != parameter_count) {
                 link.rejection_reason = "projection_unexpected_input_count";
                 return les_router_status::unsupported_projection;
             }
             const auto* projection_hidden = inputs.front().first;
-                 while (projection_hidden->id() != chain.target_hidden &&
-                     (projection_hidden->is_type<reshape>() || projection_hidden->is_type<dynamic_quantize>()) &&
-                   !projection_hidden->has_fused_primitives() && !projection_hidden->get_dependencies().empty() &&
-                   projection_hidden->get_dependencies().front().second == 0) {
+            while (projection_hidden->id() != chain.target_hidden &&
+                   (projection_hidden->is_type<reshape>() || projection_hidden->is_type<dynamic_quantize>()) && !projection_hidden->has_fused_primitives() &&
+                   !projection_hidden->get_dependencies().empty() && projection_hidden->get_dependencies().front().second == 0) {
                 projection_hidden = projection_hidden->get_dependencies().front().first;
             }
             if (inputs[0].second != 0 || projection_hidden->id() != chain.target_hidden) {
-                link.rejection_reason = "projection_hidden_source_mismatch:fc=" + inputs.front().first->id() +
-                                        ";target=" + chain.target_hidden;
+                link.rejection_reason = "projection_hidden_source_mismatch:fc=" + inputs.front().first->id() + ";target=" + chain.target_hidden;
                 return les_router_status::unsupported_projection;
             }
             if (inputs[1].second != 0 || (desc->bias.is_valid() && inputs[2].second != 0)) {
@@ -644,10 +636,8 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
             }
             const size_t scale_index = desc->bias.is_valid() ? 3U : 2U;
             const primitive_id compression_scale = desc->compressed_weights ? inputs[scale_index].first->id() : primitive_id{};
-            const primitive_id compression_zero = desc->decompression_zero_point.is_valid()
-                                                     ? inputs[scale_index + 1].first->id() : primitive_id{};
-            if (desc->compressed_weights && (inputs[scale_index].second != 0 ||
-                (!compression_zero.empty() && inputs[scale_index + 1].second != 0))) {
+            const primitive_id compression_zero = desc->decompression_zero_point.is_valid() ? inputs[scale_index + 1].first->id() : primitive_id{};
+            if (desc->compressed_weights && (inputs[scale_index].second != 0 || (!compression_zero.empty() && inputs[scale_index + 1].second != 0))) {
                 link.rejection_reason = "projection_compression_parameter_port_mismatch";
                 return les_router_status::unsupported_projection;
             }
@@ -655,8 +645,7 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                 link.routing_bias = router_dependencies[1].first->id();
                 link.routing_eps = router_dependencies[2].first->id();
             }
-            for (const auto& id : {link.weights, link.projection_bias, link.routing_bias, link.routing_eps,
-                                   compression_scale, compression_zero}) {
+            for (const auto& id : {link.weights, link.projection_bias, link.routing_bias, link.routing_eps, compression_scale, compression_zero}) {
                 if (!id.empty() && !get_node(id).is_type<data>()) {
                     return les_router_status::non_constant_parameter;
                 }
@@ -677,17 +666,13 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                     return dimension.compatible(1);
                 });
             };
-                        const bool supported_weights = desc->compressed_weights
-                                                                                             ? weights.data_type == data_types::u4 || weights.data_type == data_types::i4 ||
-                                                                                                 weights.data_type == data_types::u8 || weights.data_type == data_types::i8
-                                                                                             : weights.data_type == data_types::f16;
-                        if (weights.is_dynamic() || !supported_weights ||
-                                hidden.data_type != data_types::f16 || target_hidden.data_type != data_types::f16 ||
+            const bool supported_weights = desc->compressed_weights ? weights.data_type == data_types::u4 || weights.data_type == data_types::i4 ||
+                                                                          weights.data_type == data_types::u8 || weights.data_type == data_types::i8
+                                                                    : weights.data_type == data_types::f16;
+            if (weights.is_dynamic() || !supported_weights || hidden.data_type != data_types::f16 || target_hidden.data_type != data_types::f16 ||
                 weights.format != format::bfyx || hidden.format != format::bfyx || target_hidden.format != format::bfyx ||
-                                weights.get_linear_size() != weights.count() ||
-                weights.get_partial_shape().size() != 2 ||
-                !desc->weights_transposed || weights.get_shape()[0] != link.experts ||
-                !supports_single_token(hidden, weights.get_shape()[1]) ||
+                weights.get_linear_size() != weights.count() || weights.get_partial_shape().size() != 2 || !desc->weights_transposed ||
+                weights.get_shape()[0] != link.experts || !supports_single_token(hidden, weights.get_shape()[1]) ||
                 !supports_single_token(target_hidden, weights.get_shape()[1]) ||
                 !supports_single_token(inputs.front().first->get_output_layout(), weights.get_shape()[1])) {
                 link.rejection_reason = "unsupported_single_token_layout";
@@ -699,12 +684,10 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                         return !scale;
                     }
                     const auto& value = get_node(parameter).get_output_layout();
-                    if (value.is_dynamic() || (value.format != format::bfyx && value.format != format::fbyx) ||
-                        value.get_linear_size() != value.count() ||
-                        (scale ? value.data_type != data_types::f16 :
-                         value.data_type != data_types::f16 && value.data_type != data_types::u4 &&
-                         value.data_type != data_types::i4 && value.data_type != data_types::u8 &&
-                         value.data_type != data_types::i8)) {
+                    if (value.is_dynamic() || (value.format != format::bfyx && value.format != format::fbyx) || value.get_linear_size() != value.count() ||
+                        (scale ? value.data_type != data_types::f16
+                               : value.data_type != data_types::f16 && value.data_type != data_types::u4 && value.data_type != data_types::i4 &&
+                                     value.data_type != data_types::u8 && value.data_type != data_types::i8)) {
                         return false;
                     }
                     if (value.count() == 1) {
@@ -716,8 +699,7 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                            shape.front() * (shape.size() > 1 ? shape[1] : 1) == value.count() &&
                            (shape.front() == link.experts || (shape.size() >= 2 && shape[1] == link.experts));
                 };
-                if (!validate_compression_parameter(compression_scale, true) ||
-                    !validate_compression_parameter(compression_zero, false)) {
+                if (!validate_compression_parameter(compression_scale, true) || !validate_compression_parameter(compression_zero, false)) {
                     link.rejection_reason = "unsupported_compressed_projection_parameters";
                     return les_router_status::unsupported_layout;
                 }
@@ -728,15 +710,14 @@ std::vector<program::les_router_link> program::get_les_router_links() const {
                 }
                 const auto& parameter = get_node(id).get_output_layout();
                 // The prediction reuses the router's own parameter memory, so only the element count matters ([E] or [1, E]).
-                const bool valid = !parameter.is_dynamic() && parameter.count() == count && parameter.get_linear_size() == count &&
-                                   parameter.data_type == data_types::f16;
+                const bool valid =
+                    !parameter.is_dynamic() && parameter.count() == count && parameter.get_linear_size() == count && parameter.data_type == data_types::f16;
                 if (!valid) {
                     link.rejection_reason = "unsupported_router_parameter_layout " + id + " " + parameter.to_short_string();
                 }
                 return valid;
             };
-            if (!validate_parameter(link.projection_bias, link.experts) ||
-                !validate_parameter(link.routing_bias, link.experts) ||
+            if (!validate_parameter(link.projection_bias, link.experts) || !validate_parameter(link.routing_bias, link.experts) ||
                 !validate_parameter(link.routing_eps, 1)) {
                 return les_router_status::unsupported_layout;
             }

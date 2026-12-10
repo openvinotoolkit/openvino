@@ -221,6 +221,11 @@ struct ImplementationsFactory {
     std::vector<std::shared_ptr<primitive_impl>> m_dynamic_impls_cache;
 
     std::shared_ptr<primitive_impl> get_primitive_impl_for_params(primitive_inst& inst, const kernel_impl_params& params, bool use_async_compilation);
+    // First available impl of the given shape type that supports `params`; it is created from `create_params` if given.
+    std::unique_ptr<primitive_impl> find_impl(const program_node* node,
+                                              const kernel_impl_params& params,
+                                              shape_types shape_type,
+                                              const kernel_impl_params* create_params = nullptr) const;
     bool has(impl_types impl_type) const;
 };
 
@@ -332,6 +337,12 @@ public:
     const kernel_impl_params* get_impl_params() const {
         return _impl_params.get();
     }
+    const ImplementationsFactory& get_impls_factory() const {
+        return *_impls_factory;
+    }
+    // A dynamic convolution/deconvolution with a static-only oneDNN impl, constant weights, no zero points and no fused f32
+    // constant: its static impl for a new shape can be created ahead of execution, see network::create_static_impls_ahead().
+    bool can_create_static_impl_ahead() const;
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
     const primitive_impl* get_impl() const {
         return _impl.get();

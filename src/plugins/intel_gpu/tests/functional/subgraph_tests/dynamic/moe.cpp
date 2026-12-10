@@ -295,7 +295,7 @@ protected:
                                                   128);
 
         configure_moe_model();
-                functionRefs = function->clone();
+        functionRefs = function->clone();
 
         const auto file_prefix = ov::test::utils::generateTestFilePrefix();
         xml_path = file_prefix + ".xml";
@@ -399,10 +399,10 @@ protected:
         function = std::make_shared<ov::Model>(second->get_results(), function->get_parameters());
     }
 
-    std::shared_ptr<ov::Model> make_predictor(size_t predictor_experts) const;
+    static std::shared_ptr<ov::Model> make_predictor(size_t predictor_experts);
 };
 
-std::shared_ptr<ov::Model> MoELearnedPredictorImportTest::make_predictor(size_t predictor_experts) const {
+std::shared_ptr<ov::Model> MoELearnedPredictorImportTest::make_predictor(size_t predictor_experts) {
     const ov::PartialShape head_input_shape{-1, hidden_size};
     auto current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, head_input_shape);
     auto previous = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, head_input_shape);
