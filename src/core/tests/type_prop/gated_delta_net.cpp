@@ -96,10 +96,48 @@ TEST(type_prop, gated_delta_net_invalid_gate_rank) {
                                            Shape{2, 5, 4, 8},
                                            Shape{2, 5, 4, 16},
                                            Shape{2, 4, 8, 16},
+                                           Shape{2, 5, 4, 8, 1},
+                                           Shape{2, 5, 4}),
+                    NodeValidationFailure,
+                    testing::HasSubstr("Rank of `gate` input should be in [3, 4] list"));
+}
+
+TEST(type_prop, gated_delta_net_per_key_gate) {
+    const auto op = make_gdn(element::f32,
+                             Shape{2, 5, 2, 8},
+                             Shape{2, 5, 2, 8},
+                             Shape{2, 5, 4, 16},
+                             Shape{2, 4, 8, 16},
+                             Shape{2, 5, 4, 8},
+                             Shape{2, 5, 4});
+
+    EXPECT_EQ(op->get_output_partial_shape(0), PartialShape(Shape{2, 5, 4, 16}));
+    EXPECT_EQ(op->get_output_partial_shape(1), PartialShape(Shape{2, 4, 8, 16}));
+}
+
+TEST(type_prop, gated_delta_net_per_key_gate_partial_shape) {
+    const auto op = make_gdn(element::f32,
+                             PartialShape{-1, -1, {2, 8}, 64},
+                             PartialShape{-1, -1, {2, 8}, 64},
+                             PartialShape{-1, -1, {2, 8}, 32},
+                             PartialShape{-1, {2, 8}, 64, 32},
+                             PartialShape{-1, -1, {2, 8}, -1},
+                             PartialShape{-1, -1, {2, 8}});
+
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{-1, -1, {2, 8}, 32}));
+    EXPECT_EQ(op->get_output_partial_shape(1), (PartialShape{-1, {2, 8}, 64, 32}));
+}
+
+TEST(type_prop, gated_delta_net_per_key_gate_width_mismatch) {
+    OV_EXPECT_THROW(std::ignore = make_gdn(element::f32,
+                                           Shape{2, 5, 4, 8},
+                                           Shape{2, 5, 4, 8},
+                                           Shape{2, 5, 4, 16},
+                                           Shape{2, 4, 8, 16},
                                            Shape{2, 5, 4, 1},
                                            Shape{2, 5, 4}),
                     NodeValidationFailure,
-                    testing::HasSubstr("Rank of `gate` input should be in [3] list"));
+                    testing::HasSubstr("A per-key gate must have the key head size as its last dim"));
 }
 
 TEST(type_prop, gated_delta_net_invalid_type) {

@@ -384,5 +384,42 @@ void GatedDeltaNet::SetUp() {
     function = buildLoopedGDN(-1, -1, qk_head_num, v_head_num, qk_head_size, v_head_size, prec);
 }
 
+void GatedDeltaNetPerKeyGate::SetUp() {
+    const auto& [batch, seq_len, qk_head_num, v_head_num, qk_head_size, v_head_size, prec, device] = GetParam();
+
+    targetDevice = device;
+    inType = prec;
+    configuration[ov::hint::inference_precision.name()] = prec;
+    abs_threshold = prec == ov::element::f32 ? 1e-5f : 0.0015f;
+
+    const auto B = static_cast<size_t>(batch);
+    const auto T = static_cast<size_t>(seq_len);
+    const auto qk_H = static_cast<size_t>(qk_head_num);
+    const auto v_H = static_cast<size_t>(v_head_num);
+    const auto K = static_cast<size_t>(qk_head_size);
+    const auto V = static_cast<size_t>(v_head_size);
+    const ov::Shape q_shape{B, T, qk_H, K};
+    const ov::Shape v_shape{B, T, v_H, V};
+    const ov::Shape h_shape{B, v_H, K, V};
+    const ov::Shape g_shape{B, T, v_H, K};
+    const ov::Shape beta_shape{B, T, v_H};
+    init_input_shapes(static_shapes_to_test_representation({q_shape, q_shape, v_shape, h_shape, g_shape, beta_shape}));
+
+    ov::ParameterVector params;
+    for (const auto& shape : {q_shape, q_shape, v_shape, h_shape, g_shape, beta_shape}) {
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(prec, shape));
+    }
+    auto gdn = std::make_shared<ov::op::internal::GatedDeltaNet>(params[0],
+                                                                 params[1],
+                                                                 params[2],
+                                                                 params[3],
+                                                                 params[4],
+                                                                 params[5],
+                                                                 true,
+                                                                 1e-6f,
+                                                                 1e-6f);
+    function = std::make_shared<ov::Model>(gdn->outputs(), params);
+}
+
 }  // namespace test
 }  // namespace ov
