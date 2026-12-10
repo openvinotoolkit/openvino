@@ -140,30 +140,34 @@ OutputVector translate_avg_pool_base(const NodeContext& context, int dims) {
             slice_steps.push_back(s);
         }
     }
-    std::shared_ptr<v0::Constant> slice_axes_const;
+    std::shared_ptr<Node> slice_axes_const;
     Output<Node> window_count;
     if (!slice_axes.empty()) {
-        slice_axes_const = v0::Constant::create(element::i64, Shape{slice_axes.size()}, slice_axes);
+        slice_axes_const =
+            context.mark_node(v0::Constant::create(element::i64, Shape{slice_axes.size()}, slice_axes));
         auto shape_of = context.mark_node(std::make_shared<v3::ShapeOf>(input));
-        auto zero = v0::Constant::create(element::i64, Shape{}, {0});
+        auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
         auto lengths = context.mark_node(std::make_shared<v8::Gather>(shape_of, slice_axes_const, zero));
-        auto steps_const = v0::Constant::create(element::i64, Shape{slice_steps.size()}, slice_steps);
+        auto steps_const =
+            context.mark_node(v0::Constant::create(element::i64, Shape{slice_steps.size()}, slice_steps));
         const auto count = [&](const std::vector<int64_t>& offsets) {
-            auto offsets_const = v0::Constant::create(element::i64, Shape{offsets.size()}, offsets);
+            auto offsets_const =
+                context.mark_node(v0::Constant::create(element::i64, Shape{offsets.size()}, offsets));
             auto shifted_lengths = context.mark_node(std::make_shared<v1::Add>(lengths, offsets_const));
             return context.mark_node(std::make_shared<v1::Divide>(shifted_lengths, steps_const));
         };
         window_count = context.mark_node(std::make_shared<v1::Minimum>(count(window_offsets), count(start_offsets)));
     }
     if (pad_explicitly) {
-        auto pads_const = v0::Constant::create(element::i64, Shape{explicit_pads.size()}, explicit_pads);
+        auto pads_const =
+            context.mark_node(v0::Constant::create(element::i64, Shape{explicit_pads.size()}, explicit_pads));
         input = context.mark_node(std::make_shared<v12::Pad>(input, pads_const, pads_const, PadMode::CONSTANT));
     }
     Output<Node> res;
     if (single_window) {
         std::vector<int64_t> spatial_axes(kernel.size());
         std::iota(spatial_axes.begin(), spatial_axes.end(), 2);
-        auto axes = v0::Constant::create(element::i64, Shape{spatial_axes.size()}, spatial_axes);
+        auto axes = context.mark_node(v0::Constant::create(element::i64, Shape{spatial_axes.size()}, spatial_axes));
         res = context.mark_node(std::make_shared<v1::ReduceMean>(input, axes, true));
     } else {
         res = context.mark_node(std::make_shared<v14::AvgPool>(input,
@@ -176,8 +180,8 @@ OutputVector translate_avg_pool_base(const NodeContext& context, int dims) {
     }
     if (slice_axes_const) {
         const auto& axes_shape = slice_axes_const->get_shape();
-        auto zeros = v0::Constant::create(element::i64, axes_shape, {0});
-        auto ones = v0::Constant::create(element::i64, axes_shape, {1});
+        auto zeros = context.mark_node(v0::Constant::create(element::i64, axes_shape, {0}));
+        auto ones = context.mark_node(v0::Constant::create(element::i64, axes_shape, {1}));
         res = context.mark_node(std::make_shared<v8::Slice>(res, zeros, window_count, ones, slice_axes_const));
     }
 

@@ -21,6 +21,10 @@ namespace {
 bool is_single_window_with_oversized_kernel(const Output<Node>& output) {
     const auto pool = ov::as_type<const ov::op::util::AvgPoolBase>(output.get_node());
     OPENVINO_ASSERT(pool, "AvgPoolToReduce: matched node is expected to be an AvgPool");
+    // ReduceMean casts the divisor to an integer input type and does not round like integer AvgPool.
+    if (!pool->get_input_element_type(0).is_real()) {
+        return false;
+    }
     const auto auto_pad = pool->get_auto_pad();
     if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER) {
         return false;
