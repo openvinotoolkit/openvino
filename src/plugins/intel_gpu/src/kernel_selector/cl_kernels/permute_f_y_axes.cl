@@ -31,13 +31,30 @@ KERNEL (permute_f_y_axes)(
     const int b_idx = bf / INPUT0_FEATURE_NUM;
     const int x_start = get_global_id(0) * BLOCK_SIZE;
     const int y_idx = get_global_id(1);
+    const int f_out_idx = get_global_id(1);
+    const int y_out_idx = bf % INPUT0_FEATURE_NUM;
+#if HAS_FUSED_OPS && IS_DYNAMIC
+    // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs them contiguous and aligned to the
+    // vector. A padded or offset input may not be: the fused ops are applied per element then. The vectors of a work
+    // item follow each other along X from a multiple of VEC_SIZE, so checking the first one covers all of them.
+    const bool can_load_fused_vec = CAN_LOAD_FUSED_VEC(b_idx, f_out_idx, y_out_idx, x_start);
+#endif
 
     __attribute__((opencl_unroll_hint(J_TIMES)))
     for (int j = 0; j < J_TIMES; ++j) {
         const int x_idx = x_start + j * VEC_SIZE;
-        const int f_out_idx = get_global_id(1);
-        const int y_out_idx = bf % INPUT0_FEATURE_NUM;
 #if HAS_FUSED_OPS
+#if IS_DYNAMIC
+        if (!can_load_fused_vec) {
+            for (int k = 0; k < VEC_SIZE; ++k) {
+                const int x_idx = x_start + j * VEC_SIZE + k;
+                INPUT0_TYPE res = input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)];
+                FUSED_OPS;
+                output[OUTPUT_GET_INDEX(b_idx, f_out_idx, y_out_idx, x_idx)] = FUSED_OPS_RESULT;
+            }
+            continue;
+        }
+#endif
         OUT_VEC_TYPE result;
         IN_VEC_TYPE res = READ_VEC(0, &input[INPUT0_GET_INDEX(b_idx, f_idx, y_idx, x_idx)]);
         FUSED_OPS_VEC;
@@ -169,21 +186,25 @@ KERNEL (permute_f_y_axes)(
     barrier(CLK_LOCAL_MEM_FENCE);
 
     const int f_out_idx = y_begin + bf_local;
-#if HAS_FUSED_OPS
-    // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs vector alignment. Output rows
-    // have F elements, so use it only when F keeps every vector aligned; otherwise apply the fused ops per element.
-    // The fused inputs are static along the vector axis (checked when the kernel is selected), so none of them
-    // broadcasts along it at run time.
-    const bool vector_store = INPUT0_FEATURE_NUM % VEC_SIZE == 0;
-#else
-    const bool vector_store = true;
-#endif
     if (f_out_idx < INPUT0_SIZE_Y) {
+#if HAS_FUSED_OPS
+        // FUSED_OPS_VEC loads the fused inputs through a vector pointer cast, which needs them contiguous and aligned to
+        // the vector. A row of F elements, a padded input or an offset input may not be: the fused ops are applied per
+        // element then. The vectors of a work item follow each other along Y from f_begin, a multiple of VEC_SIZE, so
+        // checking the first one covers all of them. The fused inputs are static along the vector axis (checked when
+        // the kernel is selected), so none of them broadcasts along it at run time.
+        const bool can_load_fused_vec = CAN_LOAD_FUSED_VEC(b_idx, f_out_idx, f_begin, x_idx);
+#endif
         __attribute__((opencl_unroll_hint(J_TIMES)))
         for (int j = 0; j < J_TIMES; ++j) {
             const int j_vec = j * VEC_SIZE;
             const int y_out_begin = f_begin + j_vec;
-            if (vector_store && y_out_begin + VEC_SIZE <= INPUT0_FEATURE_NUM) {
+#if HAS_FUSED_OPS
+            const bool vector_store = y_out_begin + VEC_SIZE <= INPUT0_FEATURE_NUM && can_load_fused_vec;
+#else
+            const bool vector_store = y_out_begin + VEC_SIZE <= INPUT0_FEATURE_NUM;
+#endif
+            if (vector_store) {
                 const int y_out_idx = y_out_begin;
 #if HAS_FUSED_OPS
                 ACC_VEC_TYPE res = READ_VEC(0, &transpose_buf[bf_local][j_vec]);

@@ -96,6 +96,34 @@ size_t GetTileSize(const permute_params& params) {
     return std::min(GetTileHeight(params), GetTileWidth(params));
 }
 
+// Condition, in terms of the output indices b, f, y and x of one vector, under which FUSED_OPS_VEC may load the fused
+// inputs. It loads VEC_SIZE elements of every input along the vector axis through a vector pointer, so they have to be
+// contiguous and the first one has to be aligned to the vector. Which input is padded or offset (for example the output
+// of an in-place crop) is known only at run time, so the kernel checks the addresses of the first and the last element
+// and loads element by element when they do not fit. An input with extent 1 along the vector axis is read as a scalar.
+std::string GetFusedVecLoadCondition(const permute_params& params, Tensor::DataChannelName vec_axis) {
+    const bool is_y = vec_axis == Tensor::DataChannelName::Y;
+    std::string condition = "1";
+    for (const auto& fused_op : params.fused_ops) {
+        const FusedOpsCodeGenerator generator(fused_op);
+        for (size_t input_id = 0; input_id < fused_op.tensors.size(); ++input_id) {
+            const auto& tensor = fused_op.tensors[input_id];
+            if ((is_y ? tensor.Y() : tensor.X()).v == 1) {
+                continue;
+            }
+            std::vector<std::string> first_idx = {"(b)", "(f)", "(y)", "(x)"};
+            std::vector<std::string> last_idx = first_idx;
+            auto& vec_idx = last_idx[is_y ? 2 : 3];
+            vec_idx = "((" + vec_idx + ") + VEC_SIZE - 1)";
+            const auto first = generator.GetIdx(input_id, FusedOpsCodeGenerator::idx_desc(first_idx, tensor), true);
+            const auto last = generator.GetIdx(input_id, FusedOpsCodeGenerator::idx_desc(last_idx, tensor), true);
+            // The index macros expand to an unparenthesized sum, so the operands of % and - need parentheses.
+            condition += " && ((" + first + ") % VEC_SIZE == 0) && ((" + last + ") - (" + first + ") == VEC_SIZE - 1)";
+        }
+    }
+    return "(" + condition + ")";
+}
+
 }  // namespace
 
 ParamsKey PermuteKernel_f_y_axes::GetSupportedKey() const {
@@ -170,6 +198,9 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
         const FusedOpsConfiguration conf_vec = {"_VEC", original_output_order, "res", params.inputs[0].GetDType(), vector_size, LoadType::LT_UNALIGNED, \
                                                 BoundaryCheck::ENABLED, IndexType::TENSOR_COORD, channel};
         jit.Merge(MakeFusedOpsJitConstants(params, {conf_scalar, conf_vec}));
+        if (params.is_shape_agnostic) {
+            jit.AddConstant(MakeJitConstant("CAN_LOAD_FUSED_VEC(b, f, y, x)", GetFusedVecLoadCondition(params, channel)));
+        }
     }
     return jit;
 }
@@ -259,15 +290,13 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
         }
         // FUSED_OPS_VEC loads VEC_SIZE elements of every fused input along the vector axis (Y with x == 1, X
         // otherwise). An input that is dynamic along it can have extent 1 at run time and has to broadcast, so
-        // another kernel must serve it. With x == 1 the Y pitch of an input is its padded X extent, so X padding
-        // makes those elements non-contiguous; an input with Y == 1 is read as a scalar and may be padded.
+        // another kernel must serve it. Padding of an input is not checked here: the kernel looks at the actual
+        // addresses at run time (CAN_LOAD_FUSED_VEC), because an input such as the output of an in-place crop has
+        // padding that is known only then.
         const bool vec_axis_is_y = in.X().v == 1;
         for (const auto& fused_op : params.fused_ops) {
             for (const auto& tensor : fused_op.tensors) {
                 if ((vec_axis_is_y ? tensor.Y() : tensor.X()).is_dynamic) {
-                    DO_NOT_USE_THIS_KERNEL(p.layerID);
-                }
-                if (vec_axis_is_y && tensor.Y().v != 1 && has_x_padding(tensor)) {
                     DO_NOT_USE_THIS_KERNEL(p.layerID);
                 }
             }

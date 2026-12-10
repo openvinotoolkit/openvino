@@ -2951,8 +2951,8 @@ struct FYAxesDynamicExtra {
     std::function<ov::Shape(const ov::Shape&)> scale_shape;
     // Gives the output of the permute one element of upper X padding.
     bool pad_output_x = false;
-    // Gives the fused multiply operand one element of upper X padding (it is copied into a padded buffer first).
-    bool pad_scale_x = false;
+    // Padding of the fused multiply operand (it is copied into a padded buffer first).
+    std::optional<padding> pad_scale;
 };
 
 // True if the bf16 value is the product rounded either way: at an exact tie the kernel can round the other way than
@@ -2991,9 +2991,9 @@ void test_permute_f_y_axes_dynamic(const std::vector<uint16_t>& order, const ov:
     if (fuse_multiply) {
         topology.add(input_layout("scale", layout{extra.scale_dyn_shape.value_or(out_dyn_shape), dt, fmt}));
         std::string scale_operand = "scale";
-        if (extra.pad_scale_x) {
+        if (extra.pad_scale) {
             auto padded_scale = reorder("scale_padded", input_info("scale"), fmt, dt);
-            padded_scale.output_paddings = {padding({0, 0, 0, 0}, {0, 0, 0, 1})};
+            padded_scale.output_paddings = {*extra.pad_scale};
             topology.add(padded_scale);
             scale_operand = "scale_padded";
         }
@@ -3074,7 +3074,8 @@ template <typename T>
 void test_permute_f_y_axes_dynamic_all(bool fuse_multiply) {
     // Y dynamic, F a multiple of the tile (LFM3-VL conv block, second Transpose).
     test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {1, 48, -1}, {{1, 48, 37}, {1, 48, 3}, {1, 48, 64}}, fuse_multiply);
-    // Y dynamic, F static but not a multiple of the vector size: fused ops run per element.
+    // Y dynamic, F static but not a multiple of the vector size: the rows of the fused input have 37 elements, so only
+    // some of them start aligned and the fused ops are applied per element on the others.
     test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, 37, -1}, {{2, 37, 19}, {1, 37, 1}, {3, 37, 33}}, fuse_multiply);
     test_permute_f_y_axes_dynamic<T>({0, 2, 1}, {-1, 3, -1}, {{2, 3, 19}, {1, 3, 17}, {3, 3, 1}}, fuse_multiply);
     // x > 1: the copy along X (LFM3-VL attention Transposes).
@@ -3157,24 +3158,186 @@ TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_not_used_for_padded_x) {
 }
 
 // The same holds for a fused operand: with x == 1 it is loaded as VEC_SIZE contiguous Y elements, which X padding of the
-// operand would break. An operand with Y == 1 is read as a scalar, so its padding does not matter.
-TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_padded_x_operand_keeps_other_kernel) {
+// operand breaks. The kernel finds that out at run time and applies the fused op per element, so it serves the operand
+// with correct values. An operand with Y == 1 is read as a scalar, so its padding does not matter.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_padded_x_operand) {
     // F = 4 is static, so the output Y (and the operand Y) is 4: the operand varies along Y and broadcasts along F.
     FYAxesDynamicExtra varies_along_y;
-    varies_along_y.pad_scale_x = true;
+    varies_along_y.pad_scale = padding({0, 0, 0, 0}, {0, 0, 0, 1});
     varies_along_y.scale_dyn_shape = ov::PartialShape{-1, 1, 4, 1};
     varies_along_y.scale_shape = [](const ov::Shape& out) {
         return ov::Shape{out[0], 1, out[2], out[3]};
     };
-    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, 4, -1, 1}, {{1, 4, 3, 1}, {2, 4, 9, 1}}, true, false,
+    test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, 4, -1, 1}, {{1, 4, 3, 1}, {2, 4, 9, 1}}, true, true,
                                          varies_along_y);
-    // The operand broadcasts along Y: the padded operand is read as a scalar and the kernel still serves it.
+    // The operand broadcasts along Y: the padded operand is read as a scalar.
     FYAxesDynamicExtra broadcast_y;
-    broadcast_y.pad_scale_x = true;
+    broadcast_y.pad_scale = padding({0, 0, 0, 0}, {0, 0, 0, 1});
     broadcast_y.scale_dyn_shape = ov::PartialShape{-1, -1, 1, 1};
     broadcast_y.scale_shape = [](const ov::Shape& out) {
         return ov::Shape{out[0], out[1], 1, out[3]};
     };
     test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, {-1, 4, -1, 1}, {{1, 4, 3, 1}, {2, 4, 9, 1}}, true, true,
                                          broadcast_y);
+}
+
+namespace {
+// Runs one variant of a padded fused operand with f32 and f16. A misaligned f16 vector load returns wrong values on some
+// devices, while a misaligned f32 one can happen to work, so both types are checked.
+void test_permute_f_y_axes_padded_operand(const std::string& variant,
+                                          const ov::PartialShape& dyn_shape,
+                                          const std::vector<ov::Shape>& shapes,
+                                          const FYAxesDynamicExtra& extra) {
+    {
+        SCOPED_TRACE(variant + ", f32");
+        test_permute_f_y_axes_dynamic<float>({0, 2, 1, 3}, dyn_shape, shapes, true, true, extra);
+    }
+    {
+        SCOPED_TRACE(variant + ", f16");
+        test_permute_f_y_axes_dynamic<ov::float16>({0, 2, 1, 3}, dyn_shape, shapes, true, true, extra);
+    }
+}
+}  // namespace
+
+// FUSED_OPS_VEC loads a vector of a fused operand through a pointer cast, so the addresses have to be contiguous and
+// aligned to the vector. Padding along the vector axis (Y for x == 1, X for x > 1) changes the row pitch and the offset of
+// the first element and can break that: the kernel checks the addresses at run time and applies the fused op per element
+// when they do not fit, so it keeps serving the operand with correct values, whether the padding is aligned or not.
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_padded_vector_axis) {
+    // x == 1: the vector axis is the output Y (= the input F = 4). The operand has the output shape, so its rows (output F)
+    // start at multiples of the padded Y extent.
+    const std::vector<ov::Shape> y_shapes = {{1, 4, 3, 1}, {2, 4, 9, 1}};
+    const ov::PartialShape y_dyn_shape{-1, 4, -1, 1};
+    // The padded row has 5 elements, so only every fourth row starts aligned.
+    FYAxesDynamicExtra pad_y_upper;
+    pad_y_upper.pad_scale = padding({0, 0, 0, 0}, {0, 0, 1, 0});
+    test_permute_f_y_axes_padded_operand("pad_y_upper", y_dyn_shape, y_shapes, pad_y_upper);
+    // The first element of every row is offset by 1.
+    FYAxesDynamicExtra pad_y_lower;
+    pad_y_lower.pad_scale = padding({0, 0, 1, 0}, {0, 0, 0, 0});
+    test_permute_f_y_axes_padded_operand("pad_y_lower", y_dyn_shape, y_shapes, pad_y_lower);
+    // The padded row has 8 elements and the first element is offset by 4: every vector stays aligned.
+    FYAxesDynamicExtra pad_y_aligned;
+    pad_y_aligned.pad_scale = padding({0, 0, 4, 0}, {0, 0, 0, 0});
+    test_permute_f_y_axes_padded_operand("pad_y_aligned", y_dyn_shape, y_shapes, pad_y_aligned);
+    // Padding along F only moves whole rows of 4 elements.
+    FYAxesDynamicExtra pad_f;
+    pad_f.pad_scale = padding({0, 1, 0, 0}, {0, 1, 0, 0});
+    test_permute_f_y_axes_padded_operand("pad_f", y_dyn_shape, y_shapes, pad_f);
+    // The operand broadcasts along Y: it is read as a scalar.
+    FYAxesDynamicExtra broadcast_y;
+    broadcast_y.pad_scale = padding({0, 0, 1, 0}, {0, 0, 1, 1});
+    broadcast_y.scale_dyn_shape = ov::PartialShape{-1, -1, 1, 1};
+    broadcast_y.scale_shape = [](const ov::Shape& out) {
+        return ov::Shape{out[0], out[1], 1, out[3]};
+    };
+    test_permute_f_y_axes_padded_operand("broadcast_y", y_dyn_shape, y_shapes, broadcast_y);
+
+    // x > 1: the vector axis is X (= 8); the operand rows (output Y) start at multiples of the padded X extent.
+    const std::vector<ov::Shape> x_shapes = {{1, 13, 4, 8}, {2, 3, 4, 8}};
+    const ov::PartialShape x_dyn_shape{-1, -1, 4, 8};
+    // The padded row has 9 elements, so only every fourth row starts aligned.
+    FYAxesDynamicExtra pad_x_upper;
+    pad_x_upper.pad_scale = padding({0, 0, 0, 0}, {0, 0, 0, 1});
+    test_permute_f_y_axes_padded_operand("pad_x_upper", x_dyn_shape, x_shapes, pad_x_upper);
+    // The first element of every row is offset by 1.
+    FYAxesDynamicExtra pad_x_lower;
+    pad_x_lower.pad_scale = padding({0, 0, 0, 1}, {0, 0, 0, 0});
+    test_permute_f_y_axes_padded_operand("pad_x_lower", x_dyn_shape, x_shapes, pad_x_lower);
+    // The padded row has 16 elements and the first element is offset by 4: every vector stays aligned.
+    FYAxesDynamicExtra pad_x_aligned;
+    pad_x_aligned.pad_scale = padding({0, 0, 0, 4}, {0, 0, 0, 4});
+    test_permute_f_y_axes_padded_operand("pad_x_aligned", x_dyn_shape, x_shapes, pad_x_aligned);
+    // Padding along Y only moves whole rows of 8 elements.
+    FYAxesDynamicExtra pad_y_rows;
+    pad_y_rows.pad_scale = padding({0, 0, 1, 0}, {0, 0, 1, 0});
+    test_permute_f_y_axes_padded_operand("pad_y_rows", x_dyn_shape, x_shapes, pad_y_rows);
+    // The operand broadcasts along X (static X == 1): it is read as a scalar.
+    FYAxesDynamicExtra broadcast_x;
+    broadcast_x.pad_scale = padding({0, 0, 0, 1}, {0, 0, 0, 1});
+    broadcast_x.scale_dyn_shape = ov::PartialShape{-1, 4, -1, 1};
+    broadcast_x.scale_shape = [](const ov::Shape& out) {
+        return ov::Shape{out[0], out[1], out[2], 1};
+    };
+    test_permute_f_y_axes_padded_operand("broadcast_x", x_dyn_shape, x_shapes, broadcast_x);
+}
+
+namespace {
+// The fused operand is the output of an in-place crop, as in the LFM3-VL conv block (the gate is the second third of the
+// in_proj output): its padding along the vector axis is dynamic, so it is known only at run time. The kernel has to keep
+// serving the operand with correct values, both when the padding keeps the vectors aligned and when it does not.
+template <typename T>
+void test_permute_f_y_axes_fused_in_place_crop(int64_t hidden) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto dt = ov::element::from<T>();
+    const auto fmt = format::bfyx;
+
+    auto axis_mem = engine.allocate_memory({ov::PartialShape{}, data_types::i64, fmt});
+    auto splits_mem = engine.allocate_memory({ov::PartialShape{3}, data_types::i64, fmt});
+    auto one_mem = engine.allocate_memory({ov::PartialShape{1, 1, 1}, dt, fmt});
+    set_values<int64_t>(axis_mem, {2});
+    set_values<int64_t>(splits_mem, {hidden, hidden, hidden});
+    set_values<T>(one_mem, {static_cast<T>(1.0f)});
+
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, hidden, -1}, dt, fmt}),
+                      input_layout("wide_in", layout{ov::PartialShape{-1, -1, 3 * hidden}, dt, fmt}),
+                      data("axis", axis_mem),
+                      data("splits", splits_mem),
+                      data("one", one_mem),
+                      permute("permute", input_info("input"), {0, 2, 1}),
+                      eltwise("wide", input_info("wide_in"), input_info("one"), eltwise_mode::prod),
+                      crop("gate", {input_info("wide"), input_info("axis"), input_info("splits")}, tensor(1), tensor(0),
+                           crop_ngraph_op_mode::variadic_split, 1, 2),
+                      eltwise("mul", input_info("permute"), input_info("gate"), eltwise_mode::prod),
+                      reorder("out", input_info("mul"), fmt, dt));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    const size_t h = static_cast<size_t>(hidden);
+    for (const auto& [batch, seq] : std::vector<std::pair<size_t, size_t>>{{1, 37}, {2, 5}}) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(ov::Shape{batch, h, seq}), dt, fmt});
+        auto wide = engine.allocate_memory(layout{ov::PartialShape(ov::Shape{batch, seq, 3 * h}), dt, fmt});
+        const auto input_data = rg.generate_random_1d<T>(input->count(), -8, 8);
+        const auto wide_data = rg.generate_random_1d<T>(wide->count(), -2, 2);
+        set_values(input, input_data);
+        set_values(wide, wide_data);
+        network.set_input_data("input", input);
+        network.set_input_data("wide_in", wide);
+
+        auto outputs = network.execute();
+        auto permute_inst = network.get_primitive("permute");
+        ASSERT_TRUE(permute_inst->get_node().has_fused_primitives());
+        EXPECT_EQ(permute_inst->get_impl()->get_kernel_name(), "permute_f_y_axes") << "hidden " << hidden;
+        EXPECT_TRUE(network.get_primitive("gate")->can_be_optimized()) << "hidden " << hidden;
+        ASSERT_EQ(outputs.at("out").get_layout().get_partial_shape(), ov::PartialShape(ov::Shape{batch, seq, h}));
+
+        cldnn::mem_lock<T, mem_lock_type::read> output_ptr(outputs.at("out").get_memory(), get_test_stream());
+        for (size_t b = 0; b < batch; ++b) {
+            for (size_t s = 0; s < seq; ++s) {
+                for (size_t y = 0; y < h; ++y) {
+                    const float product = static_cast<float>(input_data[(b * h + y) * seq + s]) *
+                                          static_cast<float>(wide_data[(b * seq + s) * 3 * h + h + y]);
+                    ASSERT_EQ(output_ptr[(b * seq + s) * h + y], static_cast<T>(product))
+                        << "hidden " << hidden << ", b " << b << ", s " << s << ", y " << y;
+                }
+            }
+        }
+    }
+}
+}  // namespace
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_in_place_crop_f16) {
+    // Lower padding 16 and row pitch 48: every vector of 4 stays aligned. Lower padding 10 and row pitch 30: only the
+    // vectors of odd rows are aligned.
+    test_permute_f_y_axes_fused_in_place_crop<ov::float16>(16);
+    test_permute_f_y_axes_fused_in_place_crop<ov::float16>(10);
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_f_y_axes_fused_in_place_crop_f32) {
+    test_permute_f_y_axes_fused_in_place_crop<float>(16);
+    test_permute_f_y_axes_fused_in_place_crop<float>(10);
 }
