@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -54,6 +55,15 @@ std::vector<Conversion> supportedConversions() {
         }
     }
     return conversions;
+}
+
+// The lengths 1 to n, then `more`. Built at its final size: GCC 11 reports a false -Wstringop-overflow on a range
+// insert into a full vector, from the in-place copy branch that cannot run.
+std::vector<size_t> lengthsUpTo(size_t n, std::initializer_list<size_t> more) {
+    std::vector<size_t> lengths(n + more.size());
+    std::iota(lengths.begin(), lengths.begin() + static_cast<std::ptrdiff_t>(n), size_t{1});
+    std::copy(more.begin(), more.end(), lengths.begin() + static_cast<std::ptrdiff_t>(n));
+    return lengths;
 }
 
 // Reduces `rows` contiguous rows of `len` values into dst[0, rows) on the calling thread with `conversion`.
@@ -868,9 +878,7 @@ std::vector<ov::float16> exactSquaresInput(size_t size, size_t len, int exponent
 TEST(ReduceF16ExactOutputTest, L2ExactSquareSums) {
     std::mt19937 gen(43);
     for (const int exponent : {-24, -10, 0}) {
-        std::vector<size_t> lengths(33);
-        std::iota(lengths.begin(), lengths.end(), size_t{1});
-        lengths.insert(lengths.end(), {64, 100, 511, 1000});
+        const auto lengths = lengthsUpTo(33, {64, 100, 511, 1000});
         for (const size_t len : lengths) {
             for (const size_t rows : {1, 4, 5, 9}) {
                 const auto input = exactSquaresInput(rows * len, len, exponent, gen);
@@ -1197,10 +1205,8 @@ void fillRow(ov::float16* row, size_t len, RowKind kind, std::mt19937& gen) {
 // normal values, subnormals, large values and subnormals, any bits, normal values and one inf or NaN.
 TEST_P(ReduceF16PathTest, RandomRows) {
     std::mt19937 gen(5);
-    std::vector<size_t> lengths(80);
-    std::iota(lengths.begin(), lengths.end(), size_t{1});
-    lengths.insert(lengths.end(), {95,  96,  97,  127, 128,  129,  255,  256,  257,  383,  384, 385,
-                                   511, 512, 513, 515, 1000, 1023, 1024, 1025, 1531, 2047, 2048});
+    auto lengths = lengthsUpTo(80, {95,  96,  97,  127, 128,  129,  255,  256,  257,  383,  384, 385,
+                                    511, 512, 513, 515, 1000, 1023, 1024, 1025, 1531, 2047, 2048});
     std::uniform_int_distribution<size_t> anyLength(1, 2048);
     for (size_t i = 0; i < 32; ++i) {
         lengths.push_back(anyLength(gen));
@@ -1829,9 +1835,8 @@ protected:
 
 TEST_P(ReduceF16ProdBoundTest, ContiguousRuns) {
     std::mt19937 gen(17);
-    std::vector<size_t> lengths(140);
-    std::iota(lengths.begin(), lengths.end(), size_t{1});
-    lengths.insert(lengths.end(), {159, 160, 161, 191, 255, 256, 257, 383, 1023, 1024, 1025, 1052, 2047, 8192, 8221});
+    const auto lengths =
+        lengthsUpTo(140, {159, 160, 161, 191, 255, 256, 257, 383, 1023, 1024, 1025, 1052, 2047, 8192, 8221});
     const std::array<size_t, 7> outers{1, 2, 3, 5, 9, 63, 65};
     for (size_t l = 0; l < lengths.size(); ++l) {
         const size_t outer = lengths[l] > 2048 ? 2 : outers[l % outers.size()];
