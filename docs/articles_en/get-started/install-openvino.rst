@@ -1,4 +1,4 @@
-Install OpenVINO™ 2026.5
+Install OpenVINO™ 2026.5.1
 ==========================
 
 

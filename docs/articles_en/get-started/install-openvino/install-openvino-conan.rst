@@ -42,7 +42,7 @@ Installing OpenVINO Runtime with Conan Package Manager
    .. code-block:: sh
 
       [requires]
-      openvino/2026.5.0
+      openvino/2026.5.1
       [generators]
       CMakeDeps
       CMakeToolchain
