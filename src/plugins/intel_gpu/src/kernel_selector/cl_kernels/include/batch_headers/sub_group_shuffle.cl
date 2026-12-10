@@ -9,7 +9,7 @@
 #define _sub_group_shuffle_up(c, n, d) intel_sub_group_shuffle_up(c, n, d)
 #define _sub_group_shuffle_down(c, n, d) intel_sub_group_shuffle_down(c, n, d)
 // Devices without sub-groups (e.g. NVIDIA) get no shuffle declarations below.
-#elif (__OPENCL_C_VERSION__ >= 200) && (defined(cl_khr_subgroups) || defined(__opencl_c_subgroups))
+#elif (__OPENCL_C_VERSION__ >= 200) && (defined(cl_intel_subgroups) || defined(cl_khr_subgroups))
 
 // The spec for intel_subgroup_shuffle says that index (c) need not be the same value for all work-items in
 // a subgroup while sub_group_broadcast requires that.
