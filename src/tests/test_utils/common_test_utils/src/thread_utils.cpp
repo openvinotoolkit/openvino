@@ -14,11 +14,17 @@
 #include "openvino/util/stack_util.hpp"
 
 #ifdef _WIN32
+// clang-format off
+// WIN32_LEAN_AND_MEAN keeps rpcndr.h (global `byte`) out: it clashes with std::byte in unity builds.
 #    ifndef NOMINMAX
 #        define NOMINMAX
 #    endif
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
 #    include <process.h>
 #    include <windows.h>
+// clang-format on
 #else
 #    include <limits.h>
 #    include <pthread.h>
