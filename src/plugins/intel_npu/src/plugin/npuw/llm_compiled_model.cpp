@@ -2308,4 +2308,11 @@ void ov::npuw::LLMCompiledModel::implement_properties() {
                           BIND(npuw::text_embed::enabled, NPUW_TEXT_EMBED, get),
                           BIND(npuw::text_rerank::enabled, NPUW_TEXT_RERANK, get)});
 #undef BIND
+
+    // Report the (aligned) value NPUW actually reserves in the KV cache rather than the configured one,
+    // so that callers can compute the real past-KV capacity as MAX_PROMPT_LEN + MIN_RESPONSE_LEN - this.
+    m_prop_to_opt.insert({ov::intel_npu::npuw::llm::max_generation_token_len.name(),
+                          {ov::PropertyMutability::RO, [this](const ::intel_npu::Config&) -> ov::Any {
+                               return m_kvcache_desc.max_generation_token_len;
+                           }}});
 }
