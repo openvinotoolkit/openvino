@@ -17,7 +17,7 @@
 // These need two discrete Intel GPUs under one L0 driver; without them the
 // whole suite skips.
 
-#ifdef ENABLE_MP
+#ifdef OV_GPU_WITH_ZE_RT
 
 // First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
 // plain include of openvino/zero_api.hpp before it would drop.
@@ -2065,4 +2065,4 @@ TEST(TPPrimitivesTest, RuleOutRecordAndReplay) {
 
 }  // namespace
 
-#endif  // ENABLE_MP
+#endif  // OV_GPU_WITH_ZE_RT

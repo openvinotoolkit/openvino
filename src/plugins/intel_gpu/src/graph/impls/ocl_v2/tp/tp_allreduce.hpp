@@ -9,7 +9,7 @@
 
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
-#include "ze/mp/collective_backend.hpp"
+#include "ze/mp/l0_p2p_backend.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 

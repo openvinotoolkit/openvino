@@ -644,11 +644,9 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
 #endif
-#ifdef ENABLE_MP
         if (user->is_type<tp_allreduce>() || user->is_type<tp_gather>()) {
             return false;
         }
-#endif
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
         // sub-view from in-place crop would be read incorrectly.
         if (user->is_type<mvn>()) {

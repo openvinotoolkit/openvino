@@ -22,11 +22,9 @@
 #include <map>
 #include <memory>
 
-#ifdef ENABLE_MP
-namespace cldnn::ze::mp {
-class RankCommunicator;
-}  // namespace cldnn::ze::mp
-#endif
+namespace cldnn::mp {
+class Communicator;
+}  // namespace cldnn::mp
 
 namespace ov::intel_gpu {
 
@@ -59,20 +57,17 @@ public:
      */
     RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const ov::AnyMap& params);
 
-#ifdef ENABLE_MP
     /**
-     * @brief Constructs the context of one rank of a model-parallel group.
+     * @brief Constructs the context of one rank of a collective group.
      *
      * @param known_contexts Map of existing in Plugin contexts.
-     * @param communicator This rank's MP communicator; the context sits on its device-group Level Zero context
-     *                     and owns it, so every model compiled or imported with the context binds to it.
+     * @param communicator This rank's communicator; the context runs on the communicator's rank device and owns
+     *                     the communicator, so every model compiled or imported with the context binds to it.
      */
-    RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts,
-                      std::shared_ptr<cldnn::ze::mp::RankCommunicator> communicator);
+    RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, std::shared_ptr<cldnn::mp::Communicator> communicator);
 
     /// The MP communicator of this context; null for a context created without MP parameters.
-    const std::shared_ptr<cldnn::ze::mp::RankCommunicator>& get_mp_communicator() const { return m_mp_communicator; }
-#endif
+    const std::shared_ptr<cldnn::mp::Communicator>& get_mp_communicator() const { return m_mp_communicator; }
 
     const std::string& get_device_name() const override;
 
@@ -124,11 +119,9 @@ private:
 
     void init_properties();
 
-#ifdef ENABLE_MP
     // Declared first so it is destroyed last: the device and the engine below sit on the
     // device-group context the communicator keeps alive.
-    std::shared_ptr<cldnn::ze::mp::RankCommunicator> m_mp_communicator;
-#endif
+    std::shared_ptr<cldnn::mp::Communicator> m_mp_communicator;
     std::shared_ptr<cldnn::device> m_device;
     std::shared_ptr<cldnn::engine> m_engine;
     ov::intel_gpu::gpu_handle_param m_va_display = nullptr;

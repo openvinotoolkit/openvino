@@ -146,7 +146,6 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, record_replay_dynamic, false, "Enable leve
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_types, std::vector<std::string>{}, "Space separated list of layer types to force FP32 precision; PASSTHROUGH_OPS selects data movement types (no automatic propagation)")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_names, std::vector<std::string>{}, "Space separated list of layer name substrings to force FP32 precision (AND with layer_types if both set)")
 
-#ifdef ENABLE_MP
 // ---- Tensor parallel ----
 // Collectives of the ranks of an MP compiled model. Read when an MP context is created: from the device's
 // configuration, the context parameters and the environment, e.g. OV_GPU_MP_TP_ENABLE_HALVING.
@@ -161,4 +160,3 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_dump_profiling_data_path, std::string{}
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_force_sync_collective, false, "Force collectives off the spliced model queue onto their own queue with a full drain")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_skip_collective, false, "DANGEROUS: return from every AllReduce and Gather without doing anything. Output buffers keep whatever they held")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_tp_validate_allreduce_output, false, "After every AllReduce, compare a checksum of each rank's output across the ranks and report any difference. Drains the queue at every collective")
-#endif  // ENABLE_MP

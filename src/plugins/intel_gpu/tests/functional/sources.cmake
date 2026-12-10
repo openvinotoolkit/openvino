@@ -22,6 +22,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_output_deep_chain_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_output_multiop_chain_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_tests/gpu_dyn_output_rebind_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/mp_context.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/dx11_nthandle.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/dx11_remote_ctx_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/dx12_nthandle.cpp
@@ -32,6 +33,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/runtime_weights_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/va_remote_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/remote_tensor_tests/ze_remote_tensor_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/mp/collective_contract.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/exec_graph_info.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/exec_net_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/ov_executable_network/get_metric.cpp
@@ -401,22 +403,10 @@ set(GPU_FUNCTIONAL_TEST_MLIR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/mlir_op/unary_eltwise.cpp
 )
 
-# The collectives are built only with the MP plugin.
-set(GPU_FUNCTIONAL_TEST_TP_SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/mp/collective_contract.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/mp/mp_context.cpp
-)
-
 set(GPU_FUNC_TEST_CHECK_SOURCES_EXCLUDE_FILES)
 
 if(ENABLE_MLIR_FOR_GPU)
     list(APPEND GPU_FUNCTIONAL_TEST_SOURCES ${GPU_FUNCTIONAL_TEST_MLIR_SOURCES})
 else()
     list(APPEND GPU_FUNC_TEST_CHECK_SOURCES_EXCLUDE_FILES ${GPU_FUNCTIONAL_TEST_MLIR_SOURCES})
-endif()
-
-if(ENABLE_MP)
-    list(APPEND GPU_FUNCTIONAL_TEST_SOURCES ${GPU_FUNCTIONAL_TEST_TP_SOURCES})
-else()
-    list(APPEND GPU_FUNC_TEST_CHECK_SOURCES_EXCLUDE_FILES ${GPU_FUNCTIONAL_TEST_TP_SOURCES})
 endif()

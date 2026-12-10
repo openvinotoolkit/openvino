@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
-
 #include "tp_gather_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
@@ -57,5 +55,3 @@ tp_gather_inst::typed_primitive_inst(network& network, const tp_gather_node& nod
     : parent(network, node) {}
 
 }  // namespace cldnn
-
-#endif  // ENABLE_MP

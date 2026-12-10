@@ -15,6 +15,7 @@
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/stream.hpp"
+#include "mp/communicator.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
@@ -435,16 +436,13 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
-#ifdef ENABLE_MP
-    // A collective is spliced into the model's queue and relies on it running
-    // in submission order, which only an in-order queue guarantees.
-    if (dynamic_cast<const RemoteContextImpl*>(context)->get_mp_communicator()) {
+    const auto& communicator = dynamic_cast<const RemoteContextImpl*>(context)->get_mp_communicator();
+    if (communicator && communicator->requires_in_order_queue()) {
         OPENVINO_ASSERT(!is_set_by_user(ov::intel_gpu::queue_type) || get_queue_type() == QueueTypes::in_order,
-                        "[GPU][MP] a model compiled for an MP context needs an in-order queue, ",
+                        "[GPU][MP] communication backend ", communicator->backend(), " needs an in-order queue, ",
                         ov::intel_gpu::queue_type.name(), "=", get_queue_type(), " was requested");
         m_queue_type = QueueTypes::in_order;
     }
-#endif
 
     // Enable dynamic quantization by default, unless accuracy is prioritized.
     // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).

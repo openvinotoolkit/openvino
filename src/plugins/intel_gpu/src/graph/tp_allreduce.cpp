@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_MP
-
 #include "tp_allreduce_inst.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
@@ -33,5 +31,3 @@ tp_allreduce_inst::typed_primitive_inst(network& network, const tp_allreduce_nod
     : parent(network, node) {}
 
 }  // namespace cldnn
-
-#endif  // ENABLE_MP
