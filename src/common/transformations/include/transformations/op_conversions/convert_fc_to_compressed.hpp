@@ -46,6 +46,7 @@ public:
      * @param grouped Flag indicating whether the compression uses grouped quantization
      * @param batched_weights Flag indicating whether the weights have a batch dimension
      * @param result_nodes Output vector to collect intermediate nodes created during processing
+     * @param convert_u3zp_to_u8 Flag indicating whether to convert u3 zero points of u3 weights to u8
      *
      * @return A tuple containing processed compressed weights, decompression scales, and decompression zero points.
      */
@@ -56,7 +57,8 @@ public:
                                bool has_transpose,
                                bool grouped,
                                bool batched_weights,
-                               std::vector<std::shared_ptr<ov::Node>>& result_nodes);
+                               std::vector<std::shared_ptr<ov::Node>>& result_nodes,
+                               bool convert_u3zp_to_u8 = false);
 
     /**
      * @brief Returns the decompression group size along IC of processed scales,

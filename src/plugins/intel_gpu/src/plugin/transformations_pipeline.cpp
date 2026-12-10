@@ -1164,13 +1164,16 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                  supported_activation_types);
             // oneDNN grouped matmul accepts a per-tensor zero point only for u3 weights.
             // Keep other scalar zero points on the decompressed GatherMatmul path.
+            // oneDNN has no u3 zero points, so the pass converts them to u8.
             auto supports_gather_compression = [](const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, size_t, size_t, size_t) {
                 const auto zp = op->input_value(5);
                 return zp.get_element_type() == ov::element::dynamic || ov::shape_size(zp.get_shape()) != 1 || op->get_input_element_type(1) == ov::element::u3;
             };
             manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
                                                                                          supported_compressed_weights_types,
-                                                                                         supports_gather_compression);
+                                                                                         supports_gather_compression,
+                                                                                         false,  // convert_u4zp_to_u8
+                                                                                         true);  // convert_u3zp_to_u8
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {

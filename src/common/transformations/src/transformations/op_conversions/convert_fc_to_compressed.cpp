@@ -40,7 +40,8 @@ ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
     bool has_transpose,
     bool grouped,
     bool batched_weights,
-    std::vector<std::shared_ptr<ov::Node>>& result_nodes) {
+    std::vector<std::shared_ptr<ov::Node>>& result_nodes,
+    bool convert_u3zp_to_u8) {
     const size_t final_weights_rank = batched_weights ? 3 : 2;
     auto combine_groups = [has_transpose, grouped, final_weights_rank](std::shared_ptr<ov::Node> node) {
         auto constant = ov::as_type_ptr<v0::Constant>(node);
@@ -93,6 +94,12 @@ ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
         // WA: Convert ZP to u8 for OneDNN case to avoid u4 reorder
         optional_zero_point = convert_u4const_to_u8(
             combine_groups(weights_block->get_anchor("sub_const", pattern_map).value().get_node_shared_ptr()));
+        // WA: OneDNN has no u3 zero points, so convert them to u8 whatever their shape
+        const auto& weights = weights_block->get_anchor("weights", pattern_map).value();
+        if (convert_u3zp_to_u8 && weights.get_element_type() == ov::element::u3 &&
+            optional_zero_point->get_output_element_type(0) == ov::element::u3) {
+            optional_zero_point = ov::op::util::make_try_fold<v0::Convert>(optional_zero_point, ov::element::u8);
+        }
     }
 
     std::shared_ptr<ov::Node> fc_input_b =

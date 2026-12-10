@@ -1,0 +1,109 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
+
+#include <memory>
+#include <string>
+
+#include "common_test_utils/common_utils.hpp"
+#include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/pass/manager.hpp"
+#include "ov_ops/gather_matmul.hpp"
+#include "ov_ops/gather_matmul_compressed.hpp"
+
+namespace {
+struct ConvertGatherMatmulZPParams {
+    ov::element::Type weights_type;
+    bool grouped;
+    bool scalar_zp;
+    bool convert_u3zp_to_u8;
+    ov::element::Type expected_zp_type;
+};
+
+class ConvertGatherMatmulToCompressedZP : public testing::WithParamInterface<ConvertGatherMatmulZPParams>,
+                                          public TransformationTestsF {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ConvertGatherMatmulZPParams>& info) {
+        const auto& p = info.param;
+        return p.weights_type.get_type_name() + (p.grouped ? "_Grouped" : "_PerOC") +
+               (p.scalar_zp ? "_ScalarZP" : "_ZP") + "_ConvertU3ZP_" + std::to_string(p.convert_u3zp_to_u8);
+    }
+};
+
+TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
+    const auto& p = GetParam();
+    const size_t E = 4, OC = 8, n_groups = 2, group_size = 32, IC = n_groups * group_size;
+    const ov::Shape wei_shape = p.grouped ? ov::Shape{E, OC, n_groups, group_size} : ov::Shape{E, OC, IC};
+    const ov::Shape scale_shape = p.grouped ? ov::Shape{E, OC, n_groups, 1} : ov::Shape{E, OC, 1};
+    const ov::Shape zp_shape = p.scalar_zp ? ov::Shape{1} : scale_shape;
+
+    manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(
+        std::vector<ov::element::Type>{ov::element::f32},
+        std::vector<ov::element::Type>{p.weights_type},
+        nullptr,
+        false,
+        p.convert_u3zp_to_u8);
+
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, IC});
+        auto weights = ov::op::v0::Constant::create(p.weights_type, wei_shape, {1});
+        auto weights_convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+        auto zp = ov::op::v0::Constant::create(p.weights_type, zp_shape, {4});
+        auto zp_convert = std::make_shared<ov::op::v0::Convert>(zp, ov::element::f32);
+        auto subtract = std::make_shared<ov::op::v1::Subtract>(weights_convert, zp_convert);
+        auto scale = ov::op::v0::Constant::create(ov::element::f32, scale_shape, {0.5f});
+        std::shared_ptr<ov::Node> decompressed = std::make_shared<ov::op::v1::Multiply>(subtract, scale);
+        if (p.grouped) {
+            auto target_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {E, OC, IC});
+            decompressed = std::make_shared<ov::op::v1::Reshape>(decompressed, target_shape, false);
+        }
+        auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3, 2}, {0, 1, 2, 3, 0, 1});
+        auto gather_matmul = std::make_shared<ov::op::internal::GatherMatmul>(input, decompressed, indices);
+        model = std::make_shared<ov::Model>(ov::OutputVector{gather_matmul}, ov::ParameterVector{input});
+    }
+    {
+        const ov::Shape ref_scale_shape = p.grouped ? ov::Shape{E, OC, n_groups} : scale_shape;
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, IC});
+        auto weights = ov::op::v0::Constant::create(p.weights_type, ov::Shape{E, OC, IC}, {1});
+        auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3, 2}, {0, 1, 2, 3, 0, 1});
+        auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
+        auto scale = ov::op::v0::Constant::create(ov::element::f32, ref_scale_shape, {0.5f});
+        auto zp = ov::op::v0::Constant::create(p.expected_zp_type, p.scalar_zp ? ov::Shape{1} : ref_scale_shape, {4});
+        auto gather_matmul =
+            std::make_shared<ov::op::internal::GatherMatmulCompressed>(input, weights, indices, bias, scale, zp);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{gather_matmul}, ov::ParameterVector{input});
+    }
+}
+
+using ov::element::u3;
+using ov::element::u4;
+using ov::element::u8;
+
+const std::vector<ConvertGatherMatmulZPParams> params = {
+    // u3 zero points of any shape are converted to u8 when requested
+    {u3, false, true, true, u8},
+    {u3, false, false, true, u8},
+    {u3, true, true, true, u8},
+    {u3, true, false, true, u8},
+    // and are kept as u3 otherwise
+    {u3, false, true, false, u3},
+    {u3, true, false, false, u3},
+    // the flag does not touch other zero point types
+    {u4, true, false, true, u4},
+};
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         ConvertGatherMatmulToCompressedZP,
+                         ::testing::ValuesIn(params),
+                         ConvertGatherMatmulToCompressedZP::getTestCaseName);
+
+}  // namespace
