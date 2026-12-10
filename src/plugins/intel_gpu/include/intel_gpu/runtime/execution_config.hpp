@@ -34,12 +34,14 @@ struct ExecutionConfig : public ov::PluginConfig {
     using ov::PluginConfig::finalize;
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
+    bool has_explicit_dq_group() const { return m_explicit_dq_group; }
     void apply_weightless_options();
 
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
     bool visit_attributes(ov::AttributeVisitor& visitor);
 
 protected:
+    bool m_explicit_dq_group = false;
     void finalize_impl(const IRemoteContext* context) override;
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
     void apply_rt_info(const IRemoteContext* context, const ov::RTMap& rt_info, bool is_llm, bool is_paged_attention_model, bool has_lora);

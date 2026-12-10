@@ -1083,6 +1083,320 @@ struct gguf_qkv_mode {
 class gguf_qkv_dynamic_reference : public ::testing::TestWithParam<gguf_qkv_mode> {};
 }
 
+#if defined(OV_GPU_WITH_OCL_RT)
+static void check_gguf_prefill_dq(size_t channels, ov::element::Type type = ov::element::gguf_q4_k) {
+    const bool q5 = type == ov::element::gguf_q5_k;
+    const bool q6 = type == ov::element::gguf_q6_k;
+    const bool q8 = type == ov::element::gguf_q8_0;
+    constexpr size_t columns = 256;
+    auto& engine = get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (!device.supports_fp16 || !device.supports_intel_subgroups || !device.supports_intel_subgroups_short ||
+        !device.supports_intel_required_subgroup_size ||
+        std::find(device.supported_simd_sizes.begin(), device.supported_simd_sizes.end(), 16) == device.supported_simd_sizes.end()) {
+        GTEST_SKIP() << "Requires FP16 and Intel SIMD16 subgroup block reads";
+    }
+    if (!gguf_gemm_capable(engine, true, channels) || device.max_work_group_size < 256 ||
+        device.max_local_mem_size < (q6 ? 40960 : q8 ? 36864 : 33792))
+        GTEST_SKIP() << "Requires the compact GGUF OpenCL matrix kernel";
+
+    const auto precision = ov::element::f16;
+    const ov::float16 scale(0.5f);
+    const ov::float16 minimum(0.25f);
+    const auto q8_scale = [](size_t column) { return static_cast<float>(1 + column / 32 % 4) / 16.f; };
+    const auto q8_code = [](size_t channel, size_t column) {
+        return static_cast<int8_t>(static_cast<int>((channel + column * 3 + column / 32) % 23) - 11);
+    };
+    const auto q5_high = [](size_t channel, size_t column) { return (channel + column / 32 + column % 32 * 3) % 5 < 2; };
+    const auto q6_code = [](size_t channel, size_t column) { return (channel * 3 + column * 5 + column / 16) % 64; };
+    const auto q6_scale = [](size_t channel, size_t column) {
+        const int magnitude = static_cast<int>(1 + (channel + column / 16) % 7);
+        return (column / 16 % 2) ? -magnitude : magnitude;
+    };
+    std::vector<uint8_t> packed(channels * (columns / type.block_elem_count()) * type.block_byte_size());
+    if (q8) {
+        for (size_t channel = 0; channel < channels; ++channel) {
+            for (size_t column = 0; column < columns; column += 32) {
+                auto* block = packed.data() + (channel * (columns / 32) + column / 32) * type.block_byte_size();
+                const ov::float16 block_scale(q8_scale(column));
+                std::memcpy(block, &block_scale, sizeof(block_scale));
+                for (size_t offset = 0; offset < 32; ++offset)
+                    block[sizeof(block_scale) + offset] = static_cast<uint8_t>(q8_code(channel, column + offset));
+            }
+        }
+    }
+    if (q6) {
+        const ov::float16 base(0.03125f);
+        for (size_t channel = 0; channel < channels; ++channel) {
+            auto* block = packed.data() + channel * type.block_byte_size();
+            for (size_t column = 0; column < columns; ++column) {
+                const size_t half = column / 128;
+                const size_t quarter = column / 32 % 4;
+                const size_t offset = column % 32;
+                const size_t code = q6_code(channel, column);
+                block[half * 64 + (quarter % 2) * 32 + offset] |= static_cast<uint8_t>((code & 15) << (quarter / 2 * 4));
+                block[128 + half * 32 + offset] |= static_cast<uint8_t>((code >> 4) << (quarter * 2));
+            }
+            for (size_t column = 0; column < columns; column += 16)
+                block[192 + column / 16] = static_cast<uint8_t>(q6_scale(channel, column));
+            std::memcpy(block + 208, &base, sizeof(base));
+        }
+    }
+    for (size_t channel = 0; !q8 && !q6 && channel < channels; ++channel) {
+        auto* block = packed.data() + channel * type.block_byte_size();
+        std::memcpy(block, &scale, sizeof(scale));
+        std::memcpy(block + 2, &minimum, sizeof(minimum));
+        std::fill_n(block + 4, 8, uint8_t{1});
+        std::fill_n(block + 12, 4, uint8_t{0x11});
+        if (q5) {
+            for (size_t offset = 0; offset < 32; ++offset) {
+                for (size_t part = 0; part < 8; ++part)
+                    block[16 + offset] |= static_cast<uint8_t>(q5_high(channel, part * 32 + offset) << part);
+            }
+        }
+        std::fill_n(block + (q5 ? 48 : 16), 128, channel % 2 ? uint8_t{0x33} : uint8_t{0});
+    }
+    const auto input = std::make_shared<ov::op::v0::Parameter>(precision, ov::PartialShape{1, -1, columns});
+    const auto weights = std::make_shared<ov::op::v0::Constant>(type, ov::Shape{channels, columns}, packed.data());
+    const auto bias = std::make_shared<ov::op::v0::Constant>(precision, ov::Shape{0});
+    const auto unit_scale = ov::op::v0::Constant::create(precision, ov::Shape{1}, {1.f});
+    const auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(input, weights, bias, unit_scale, precision);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+    if (!q5 && !q6 && !q8) {
+        const ov::PartialShape input_shape{1, 128, columns};
+        auto absent = std::make_shared<ov::intel_gpu::op::Placeholder>();
+        auto shuffle_fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(
+            input, weights, absent, unit_scale, absent, precision);
+        auto shuffle_model = std::make_shared<ov::Model>(ov::OutputVector{shuffle_fc}, ov::ParameterVector{input});
+        ov::pass::Manager manager;
+        manager.register_pass<ov::intel_gpu::RepackGGUFWeightsShuffle>();
+        manager.run_passes(shuffle_model);
+        const auto shuffled = ov::as_type_ptr<ov::op::v0::Constant>(shuffle_fc->get_input_node_shared_ptr(1));
+        ASSERT_NE(shuffled, nullptr);
+        ASSERT_NE(shuffled->get_rt_info().count("intel_gpu_gguf_weights_shuffled"), 0u);
+        auto packed_memory = engine.allocate_memory({ov::PartialShape{channels, columns}, type, format::bfyx});
+        {
+            mem_lock<uint8_t, mem_lock_type::write> bytes(packed_memory, get_test_stream());
+            std::memcpy(bytes.data(), shuffled->get_data_ptr(), shuffled->get_byte_size());
+        }
+        auto scale_memory = engine.allocate_memory({ov::PartialShape{1}, precision, format::bfyx});
+        set_values(scale_memory, {ov::float16(1.f)});
+        std::vector<ov::float16> fallback_output;
+        std::string fallback_kernels;
+        for (const auto& test : {std::pair{false, 128}, std::pair{true, 0}, std::pair{true, 128}}) {
+            const auto [padded, group] = test;
+            layout input_desc{input_shape, precision, format::bfyx};
+            if (padded)
+                input_desc.data_padding = padding({0, 0, 0, 0}, {0, 16, 0, 0});
+            auto input_memory = engine.allocate_memory(input_desc);
+            {
+                mem_lock<ov::float16, mem_lock_type::write> values(input_memory, get_test_stream());
+                std::fill(values.begin(), values.end(), ov::float16(1.f));
+            }
+            auto primitive = fully_connected("fc", input_info("input"), "weights", "", "scale", "", precision);
+            primitive.gguf_weights_shuffled = true;
+            topology graph(input_layout("input", input_desc), data("weights", packed_memory), data("scale", scale_memory), primitive);
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            config.set_user_property(ov::hint::dynamic_quantization_group_size(group));
+            network inference(engine, graph, config);
+            ASSERT_TRUE(inference.get_program()->get_config().has_explicit_dq_group());
+            inference.set_input_data("input", input_memory);
+            auto output = inference.execute().at("fc").get_memory();
+            const auto instance = inference.get_primitive("fc");
+            ASSERT_EQ(static_cast<bool>(instance->get_impl_params()->get_input_layout(0).data_padding), padded);
+            const auto* implementation = dynamic_cast<ov::intel_gpu::ocl::PrimitiveImplOCL*>(instance->get_impl());
+            ASSERT_NE(implementation, nullptr);
+            const auto kernels = implementation->kernel_dump_info.get_entries();
+            ASSERT_FALSE(kernels.empty());
+            ASSERT_EQ(kernels.find("fc_gguf_q4k_s8_gemm") != std::string::npos, !padded) << kernels;
+            mem_lock<ov::float16> values(output, inference.get_stream());
+            if (padded && group == 0) {
+                fallback_output.assign(values.begin(), values.end());
+                fallback_kernels = kernels;
+            } else if (padded) {
+                EXPECT_EQ(kernels, fallback_kernels);
+                ASSERT_EQ(values.size(), fallback_output.size());
+                EXPECT_TRUE(std::equal(values.begin(), values.end(), fallback_output.begin()));
+            }
+        }
+    }
+    struct CacheDirectory {
+        std::filesystem::path path;
+        ~CacheDirectory() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+            EXPECT_FALSE(error) << error.message();
+        }
+    } cache{std::filesystem::temp_directory_path() / ov::test::utils::generateTestFilePrefix()};
+    ov::Core core;
+    struct DqMode {
+        std::optional<uint64_t> group;
+        std::optional<uint64_t> max_group;
+        bool cache_hit = false;
+    };
+    for (const auto& mode : {DqMode{}, DqMode{0, {}}, DqMode{128, {}}, DqMode{128, 128}, DqMode{0, 128},
+                             DqMode{128, 64}, DqMode{128, 128, true}, DqMode{0, 128, true}}) {
+        const bool enabled = mode.group == 128 && mode.max_group.value_or(128) >= 128;
+        ov::AnyMap config{ov::hint::inference_precision(precision), ov::enable_profiling(true), ov::num_streams(1)};
+        if (mode.group)
+            config.insert(ov::hint::dynamic_quantization_group_size(*mode.group));
+        if (mode.max_group) {
+            config.insert(ov::intel_gpu::hint::dynamic_quantization_group_size_max(*mode.max_group));
+            config.insert(ov::cache_dir(cache.path.string()));
+        }
+        auto compiled = core.compile_model(model, "GPU", config);
+        EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), mode.cache_hit);
+        for (const bool imported : {false, true}) {
+            if (imported) {
+                if (!enabled || mode.cache_hit)
+                    break;
+                std::stringstream binary;
+                compiled.export_model(binary);
+                compiled = core.import_model(binary, "GPU", ov::enable_profiling(true), ov::num_streams(1));
+            }
+            auto request = compiled.create_infer_request();
+            size_t iteration = 0;
+            std::vector<ov::float16> full_tile_output;
+            const std::array<size_t, 9> shapes{512, 513, 768, 1000, 1024, 1025, 1, 65, 1280};
+            for (const size_t rows : shapes) {
+                SCOPED_TRACE(::testing::Message() << "group=" << mode.group.value_or(999) << " max=" << mode.max_group.value_or(999)
+                                                  << " cache_hit=" << mode.cache_hit << " imported=" << imported << " rows=" << rows);
+                const bool use_dq = enabled && rows > 64;
+                ov::Tensor tensor(precision, {1, rows, columns});
+                auto* values = tensor.data<ov::float16>();
+                const auto input_pattern = rows == 1025 ? iteration - 1 : iteration;
+                for (size_t row = 0; row < rows; ++row) {
+                    for (size_t column = 0; column < columns; ++column) {
+                        const float factor = static_cast<float>(1 + (row + input_pattern) % 3 + column / 128);
+                        values[row * columns + column] = ov::float16(column % 32 == 0 ? factor : factor / 4.f);
+                    }
+                }
+                request.set_input_tensor(tensor);
+                request.infer();
+                std::string entries;
+                for (const auto& operation : compiled.get_runtime_model()->get_ordered_ops()) {
+                    const auto& info = operation->get_rt_info();
+                    const auto found = info.find("gguf_last_executed_kernels");
+                    if (found != info.end())
+                        entries += found->second.as<std::string>();
+                }
+                ASSERT_FALSE(entries.empty());
+                EXPECT_EQ(entries.find("_G128_sym") != std::string::npos, use_dq) << entries;
+                EXPECT_EQ(entries.find("_m1024") != std::string::npos, use_dq && rows == 1024) << entries;
+                EXPECT_EQ(entries.find("fc_gguf_q4k_s8_gemm") != std::string::npos, use_dq && !q8 && !q5 && !q6) << entries;
+                EXPECT_EQ(entries.find("fc_gguf_q5k_s8_gemm") != std::string::npos, use_dq && q5) << entries;
+                EXPECT_EQ(entries.find("fc_gguf_q6k_s8_gemm") != std::string::npos, use_dq && q6) << entries;
+                EXPECT_EQ(entries.find("fc_gguf_q8_0_s8_gemm") != std::string::npos, use_dq && q8) << entries;
+                const auto output = request.get_output_tensor();
+                ASSERT_EQ(output.get_shape(), (ov::Shape{1, rows, channels}));
+                const auto* actual = output.data<const ov::float16>();
+                if (use_dq && rows == 1024) {
+                    full_tile_output.assign(actual, actual + rows * channels);
+                } else if (use_dq && rows == 1025) {
+                    ASSERT_EQ(full_tile_output.size(), 1024 * channels);
+                    const auto mismatch = std::mismatch(full_tile_output.begin(), full_tile_output.end(), actual);
+                    ASSERT_TRUE(mismatch.first == full_tile_output.end())
+                        << "1024-row specialization and 1025-row generic path differ at output index "
+                        << std::distance(full_tile_output.begin(), mismatch.first);
+                }
+                for (size_t row = 0; row < rows; ++row) {
+                    std::array<float, columns> activation;
+                    float activation_sum = 0.f;
+                    for (size_t group_index = 0; group_index < columns / 128; ++group_index) {
+                        const size_t base = row * columns + group_index * 128;
+                        const float inverse = static_cast<float>(ov::float16(127.f / static_cast<float>(values[base])));
+                        const float quant_scale = static_cast<float>(ov::float16(1.f / inverse));
+                        for (size_t offset = 0; offset < 128; ++offset) {
+                            const float value = static_cast<float>(values[base + offset]);
+                            activation[group_index * 128 + offset] = use_dq ? std::nearbyint(value * inverse) * quant_scale : value;
+                            activation_sum += activation[group_index * 128 + offset];
+                        }
+                    }
+                    for (size_t channel = 0; channel < channels; ++channel) {
+                        if (q6) {
+                            float expected = 0.f;
+                            for (size_t column = 0; column < columns; ++column)
+                                expected += activation[column] * (static_cast<int>(q6_code(channel, column)) - 32) *
+                                            q6_scale(channel, column) * 0.03125f;
+                            ASSERT_NEAR(float(actual[row * channels + channel]), float(ov::float16(expected)), 0.125f)
+                                << "row=" << row << " channel=" << channel;
+                            continue;
+                        }
+                        if (q5) {
+                            const float common = 15.25f / 127.f;
+                            const float gain = std::nearbyint(0.5f * 128.f / common);
+                            const float bias_code = std::nearbyint(16384.f - 0.25f * 128.f / common) + 64.f;
+                            float expected = 0.f;
+                            for (size_t column = 0; column < columns; ++column) {
+                                const float code = (channel % 2 ? 3.f : 0.f) + (q5_high(channel, column) ? 16.f : 0.f);
+                                const float weight = use_dq ? (std::floor((code * gain + bias_code) / 128.f) - 128.f) * common
+                                                            : code * 0.5f - 0.25f;
+                                expected += activation[column] * weight;
+                            }
+                            ASSERT_NEAR(float(actual[row * channels + channel]), float(ov::float16(expected)), 0.125f)
+                                << "row=" << row << " channel=" << channel;
+                            continue;
+                        }
+                        if (q8) {
+                            float expected = 0.f;
+                            for (size_t column = 0; column < columns; ++column)
+                                expected += activation[column] * q8_code(channel, column) * q8_scale(column);
+                            ASSERT_NEAR(float(actual[row * channels + channel]), float(ov::float16(expected)), 0.0625f)
+                                << "row=" << row << " channel=" << channel;
+                            continue;
+                        }
+                        float weight = channel % 2 ? 1.25f : -0.25f;
+                        if (use_dq) {
+                            const float common = 7.25f / 127.f;
+                            const float gain = std::nearbyint(0.5f * 128.f / common);
+                            const float bias_code = std::nearbyint(16384.f - 0.25f * 128.f / common) + 64.f;
+                            weight = (std::floor(((channel % 2 ? 3.f : 0.f) * gain + bias_code) / 128.f) - 128.f) * common;
+                        }
+                        const auto expected = ov::float16(activation_sum * weight);
+                        ASSERT_NEAR(float(actual[row * channels + channel]), float(expected), 0.125f);
+                    }
+                }
+                ++iteration;
+            }
+        }
+    }
+}
+#endif
+
+TEST(fully_connected_gpu, gguf_q4k_prefill_dq_compact_dynamic_rows) {
+#if defined(OV_GPU_WITH_OCL_RT)
+    check_gguf_prefill_dq(128);
+#else
+    GTEST_SKIP() << "Q4_K prefill DQ requires OpenCL";
+#endif
+}
+
+TEST(fully_connected_gpu, gguf_q8_0_prefill_dq_compact_dynamic_rows) {
+#if defined(OV_GPU_WITH_OCL_RT)
+    check_gguf_prefill_dq(128, ov::element::gguf_q8_0);
+    check_gguf_prefill_dq(64, ov::element::gguf_q8_0);
+#else
+    GTEST_SKIP() << "Q8_0 prefill DQ requires OpenCL";
+#endif
+}
+
+TEST(fully_connected_gpu, gguf_q5k_prefill_dq_compact_dynamic_rows) {
+#if defined(OV_GPU_WITH_OCL_RT)
+    check_gguf_prefill_dq(256, ov::element::gguf_q5_k);
+#else
+    GTEST_SKIP() << "Q5_K prefill DQ requires OpenCL";
+#endif
+}
+
+TEST(fully_connected_gpu, gguf_q6k_prefill_dq_compact_dynamic_rows) {
+#if defined(OV_GPU_WITH_OCL_RT)
+    check_gguf_prefill_dq(256, ov::element::gguf_q6_k);
+#else
+    GTEST_SKIP() << "Q6_K prefill DQ requires OpenCL";
+#endif
+}
+
 TEST_P(gguf_qkv_dynamic_reference, matches_unfused_and_reference) {
 #if !defined(OV_GPU_WITH_OCL_RT) || !defined(ENABLE_ONEDNN_FOR_GPU)
     GTEST_SKIP() << "GGUF implementation requires OCL and oneDNN build support";

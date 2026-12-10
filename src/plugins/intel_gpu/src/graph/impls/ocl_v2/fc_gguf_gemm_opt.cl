@@ -135,4 +135,16 @@ inline void FUNC(gg_decode)(uint16 r, uint j, uint8* blo, uint8* bhi) {
 #error "fc_gguf_gemm_opt.cl: define exactly one GG_FMT_* format macro"
 #endif
 
+#if GG_COMPACT_S8_GEMM && (GG_FMT_Q4_K || GG_FMT_Q5_K || GG_FMT_Q6_K || GG_FMT_Q8_0)
+#ifndef GG_COMPACT_FULL_ROWS
+#define GG_COMPACT_FULL_ROWS 0
+#endif
+#if GG_FMT_Q8_0 && GG_N == 64
+#define GG_S8_HALF_TILE 1
+#else
+#define GG_S8_HALF_TILE 0
+#endif
+#include "fc_gguf_compact_s8_gemm.cl"
+#else
 #include "fc_gguf_gemm_body.cl"
+#endif

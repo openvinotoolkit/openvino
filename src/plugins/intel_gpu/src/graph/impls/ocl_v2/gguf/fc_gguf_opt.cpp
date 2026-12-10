@@ -494,29 +494,39 @@ protected:
 // matching DynamicQuantize (dynamic_quantize_gpu_opt). group == K reproduces the per-token contract.
 // The token dimension is dispatched as GWS.y, the group as GWS.x / ACT_DQ_WG_SIZE.
 // =================================================================================================
-constexpr int GGUF_ACT_DQ_WG_SIZE = 256;
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
+constexpr size_t GGUF_ACT_DQ_WG_SIZE = 256;
+constexpr size_t GGUF_Q4K_DQ_GROUP = 128;
+constexpr size_t GGUF_Q4K_DQ_WG = 32;
 
 class FCGGUFActDQGenerator : public KernelGenerator {
 public:
-    FCGGUFActDQGenerator() : KernelGenerator("fc_gguf_act_dq") {}
+    explicit FCGGUFActDQGenerator(size_t group_size = 0)
+        : KernelGenerator("fc_gguf_act_dq"), m_group_size(group_size) {}
 
 protected:
     [[nodiscard]] std::string get_entry_point(const RuntimeParams& params) const override {
         const size_t K = params.input_layouts[1].get_shape()[1];
-        return get_kernel_name() + "_K" + std::to_string(K) + "_G" + std::to_string(K) + "_sym";
+        const size_t group = m_group_size ? m_group_size : K;
+        return get_kernel_name() + "_K" + std::to_string(K) + "_G" + std::to_string(group) + "_sym";
     }
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = make_base_jit_constants(params);
         const size_t K = params.input_layouts[1].get_shape()[1];
-        validate_gguf_act_dq_config(K, K);
+        const size_t group = m_group_size ? m_group_size : K;
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        if (!m_group_size)
+            validate_gguf_act_dq_config(K, group);
+#endif
         jit.add({
             make_jit_constant("K_SIZE", static_cast<int>(K)),
-            make_jit_constant("ACT_DQ_WG_SIZE", GGUF_ACT_DQ_WG_SIZE),
+            make_jit_constant("ACT_DQ_WG_SIZE", m_group_size ? GGUF_Q4K_DQ_WG : GGUF_ACT_DQ_WG_SIZE),
             make_jit_constant("ACT_DQ_OUTPUT_VAL_MAX", 127.0f),
             make_jit_constant("ACT_DQ_MIN_VAL", 0.003f),
-            make_jit_constant("ACT_DQ_GROUP_SIZE", static_cast<int>(K)),
-            make_jit_constant("ACT_DQ_NUM_GROUPS", 1),
+            make_jit_constant("ACT_DQ_GROUP_SIZE", group),
+            make_jit_constant("ACT_DQ_NUM_GROUPS", K / group),
             make_jit_constant("ACT_DQ_ASYMMETRIC", 0),
         });
         return jit;
@@ -529,9 +539,10 @@ protected:
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
     }
-};
 
-#endif  // ENABLE_ONEDNN_FOR_GPU
+private:
+    size_t m_group_size;
+};
 
 // =================================================================================================
 // OpenCL DPAS prefill GEMM (fc_gguf_gemm_opt.cl).
@@ -727,6 +738,46 @@ private:
     bool m_skip_inactive;
 };
 
+class FCGGUFCompactDQGemmGenerator : public KernelGenerator {
+public:
+    explicit FCGGUFCompactDQGemmGenerator(const std::string& kernel_name, bool full_tile = false)
+        : KernelGenerator(kernel_name, "", "fc_gguf_gemm_opt"), m_full_tile(full_tile) {}
+
+protected:
+    [[nodiscard]] std::string get_entry_point(const RuntimeParams& params) const override {
+        return KernelGenerator::get_entry_point(params) + (m_full_tile ? "_m1024" : "");
+    }
+
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = make_base_jit_constants(params);
+        jit.add(make_type_jit_constants("INPUT0", params.get_input_layout(0).data_type));
+        jit.add(make_type_jit_constants("OUTPUT", params.get_output_layout(0).data_type));
+        const auto& weights = params.get_input_layout(1);
+        const auto format = weights.data_type == data_types::gguf_q8_0 ? "GG_FMT_Q8_0"
+                          : weights.data_type == data_types::gguf_q6_k ? "GG_FMT_Q6_K"
+                          : weights.data_type == data_types::gguf_q5_k ? "GG_FMT_Q5_K" : "GG_FMT_Q4_K";
+        jit.add({make_jit_constant(format, 1),
+                 make_jit_constant("GG_K", weights.get_shape()[1]),
+                 make_jit_constant("GG_N", weights.get_shape()[0]),
+                 make_jit_constant("GG_COMPACT_FULL_ROWS", m_full_tile ? 1024 : 0),
+                 make_jit_constant("GG_COMPACT_S8_GEMM", 1)});
+        return jit;
+    }
+
+    [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
+        return KernelGenerator::get_build_options(params) + " -cl-intel-256-GRF-per-thread";
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override { return {}; }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
+    }
+
+private:
+    bool m_full_tile;
+};
+
 // -------------------------------------------------------------------------------------------------
 // Per-node prefill kernel selection. Every function returns an empty string when the kernel can be
 // used and a human readable blocker otherwise.
@@ -869,6 +920,16 @@ public:
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[1], kOclGemmFormatDefines[1], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[2], kOclGemmFormatDefines[2], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], true)};
+    Stage::Ptr compact_act_dq_stage = make_stage<FCGGUFActDQGenerator>(GGUF_Q4K_DQ_GROUP);
+    Stage::Ptr q4k_s8_gemm_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q4k_s8_gemm");
+    Stage::Ptr q5k_s8_gemm_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q5k_s8_gemm");
+    Stage::Ptr q6k_s8_gemm_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q6k_s8_gemm");
+    Stage::Ptr q8_0_s8_gemm_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q8_0_s8_gemm");
+    Stage::Ptr q4k_full_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q4k_s8_gemm", true);
+    Stage::Ptr q5k_full_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q5k_s8_gemm", true);
+    Stage::Ptr q6k_full_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q6k_s8_gemm", true);
+    Stage::Ptr q8_full_stage = make_stage<FCGGUFCompactDQGemmGenerator>("fc_gguf_q8_0_s8_gemm", true);
+
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {}
     FCGGUFOptImpl(const program_node& node, const RuntimeParams& params) : FCGGUFOptImpl() {
         add_stage(gguf_stage, params);
@@ -923,6 +984,29 @@ public:
             break;
         case PrefillKernel::none:
             break;
+        }
+        const auto& config = node.get_program().get_config();
+        const auto& device = params.get_device_info();
+        const auto& simd = device.supported_simd_sizes;
+        const auto& dq_weights = params.get_input_layout(1).get_shape();
+        if (config.has_explicit_dq_group() && m_prefill_kernel == PrefillKernel::ocl &&
+            (m_q4k_shuffle || m_q5k_shuffle || m_q6k_shuffle || m_q8_0_shuffle) &&
+            device.max_work_group_size >= 256 &&
+            device.max_local_mem_size >= (m_q6k_shuffle ? 40960 : m_q8_0_shuffle ? 36864 : 33792) &&
+            (dq_weights[0] % 128 == 0 || (m_q8_0_shuffle && dq_weights[0] == 64)) &&
+            device.supports_fp16 && device.supports_intel_subgroups && device.supports_intel_subgroups_short &&
+            device.supports_intel_required_subgroup_size &&
+            std::find(simd.begin(), simd.end(), 16) != simd.end() &&
+            config.get_dynamic_quantization_group_size() == GGUF_Q4K_DQ_GROUP &&
+            config.get_dynamic_quantization_group_size_max() >= GGUF_Q4K_DQ_GROUP &&
+            config.get_execution_mode() != ov::hint::ExecutionMode::ACCURACY &&
+            !params.has_fused_primitives() && !params.typed_desc<fully_connected>()->bias.is_valid() &&
+            is_compact_dq_layout(params) && dq_weights[0] < 50000 &&
+            dq_weights[1] > 0 && dq_weights[1] % 256 == 0 &&
+            dq_weights[1] <= std::numeric_limits<uint32_t>::max() / (dq_weights[0] + 1)) {
+            add_stage(compact_act_dq_stage, params);
+            add_stage(compact_gemm_stage(), params);
+            add_stage(compact_gemm_stage(true), params);
         }
     }
 
@@ -1039,6 +1123,10 @@ public:
             if (M > decode_cutoff && binary_post_ops_match_output) {
                 // Prefill: use the per-node OpenCL GEMM or transcode + oneDNN fallback chosen at construction.
                 const size_t fmt = static_cast<size_t>(std::max(0, gguf_gemm_fmt_index(static_cast<element::Type_t>(in1.data_type))));
+                if (has_stage(compact_act_dq_stage)) {
+                    if (auto dq = try_execute_compact_dq(events, instance, M))
+                        return dq;
+                }
                 switch (m_prefill_kernel) {
                 case PrefillKernel::ocl:
                     return execute_ocl_gemm(events, instance, fmt);
@@ -1062,7 +1150,31 @@ public:
         return execute_stage(events, instance, gguf_stage);
     }
 
+    [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
+        if (!has_stage(compact_act_dq_stage) || !is_compact_dq_layout(params))
+            return {};
+
+        const auto& input = params.get_input_layout(0);
+        if (!input.has_upper_bound())
+            return {};
+
+        const size_t rows = derive_bm(input.get_partial_shape().get_max_shape());
+        const auto& weights = params.get_input_layout(1).get_shape();
+        if (rows <= m_small_m_threshold || rows > std::numeric_limits<uint32_t>::max() / std::max(weights[0], weights[1]))
+            return {};
+
+        const size_t elements = rows * weights[1];
+        return {{elements, ov::element::i8}, {elements / GGUF_Q4K_DQ_GROUP, ov::element::f16}};
+    }
+
 private:
+    static bool is_compact_dq_layout(const RuntimeParams& params) {
+        const auto& input = params.get_input_layout(0);
+        const auto& output = params.get_output_layout(0);
+        return input.data_type == data_types::f16 && input.format == format::bfyx && !input.data_padding &&
+               output.data_type == data_types::f16 && output.format == format::bfyx && !output.data_padding;
+    }
+
     // Bring the base auto-args execute_stage overloads into scope (the explicit-args overload below
     // would otherwise hide them by name).
     using PrimitiveImplOCL::execute_stage;
@@ -1079,7 +1191,8 @@ private:
                                     const std::vector<size_t>& local,
                                     const std::vector<cldnn::memory::ptr>& fused_inputs = {},
                                     bool needs_shape_info = false,
-                                    const std::vector<scalar_desc>& scalars = {}) const {
+                                    const std::vector<scalar_desc>& scalars = {},
+                                    bool needs_completion_event = false) const {
         cldnn::stream& stream = instance.get_network().get_stream();
         cldnn::kernel_arguments_data args;
         cldnn::kernel_arguments_desc desc;
@@ -1114,7 +1227,7 @@ private:
         desc.workGroups.global = global;
         desc.workGroups.local = local;
         kernel_dump_info.add_entry_point(stage.kernel->get_id());
-        return stream.enqueue_kernel(*stage.kernel, desc, {}, events, /*needs_completion_event=*/false);
+        return stream.enqueue_kernel(*stage.kernel, desc, {}, events, needs_completion_event);
     }
 
     // Collect the fused-primitive external input memories (e.g. SwiGLU up_proj output, residual tensor)
@@ -1131,16 +1244,60 @@ private:
         return fused_inputs;
     }
 
+    bool use_ocl_tail(const RuntimeParams& params, size_t rows, size_t fmt) const {
+        if (!has_stage(tail_gemm_stages[fmt]))
+            return false;
+        const auto cfg = pick_ocl_gemm_config(params);
+        const size_t token_tile = GGUF_TOKENS_PER_TILE * cfg.token_groups * cfg.token_local / cfg.row_blocks;
+        const size_t tail_rows = rows % token_tile;
+        return rows > token_tile && rows <= 1024 && tail_rows > 0 && tail_rows <= 32;
+    }
+
+    Stage::Ptr& compact_gemm_stage(bool full = false) {
+        if (full)
+            return m_q6k_shuffle ? q6k_full_stage : m_q8_0_shuffle ? q8_full_stage : m_q5k_shuffle ? q5k_full_stage : q4k_full_stage;
+        if (m_q6k_shuffle)
+            return q6k_s8_gemm_stage;
+        return m_q8_0_shuffle ? q8_0_s8_gemm_stage : m_q5k_shuffle ? q5k_s8_gemm_stage : q4k_s8_gemm_stage;
+    }
+
+    cldnn::event::ptr try_execute_compact_dq(const std::vector<cldnn::event::ptr>& events,
+                                          cldnn::primitive_inst& instance,
+                                          size_t rows) {
+        const auto& params = *instance.get_impl_params();
+        if (rows > m_small_m_threshold && is_compact_dq_layout(params) && !params.has_fused_primitives()) {
+            const auto& scratch = instance.get_intermediates_memories();
+            const auto& weights = params.get_input_layout(1).get_shape();
+            const auto& output = params.get_output_layout(0);
+            if (scratch.size() == 2 && !output.is_dynamic() &&
+                rows <= std::numeric_limits<uint32_t>::max() / std::max(weights[0], weights[1]) &&
+                params.get_input_layout(0).count() == rows * weights[1] && output.count() == rows * weights[0] &&
+                scratch[0]->size() >= rows * weights[1] &&
+                scratch[1]->size() / sizeof(ov::float16) >= rows * (weights[1] / GGUF_Q4K_DQ_GROUP)) {
+                auto* fc = dynamic_cast<cldnn::fully_connected_inst*>(&instance);
+                auto weight_memory = fc ? fc->weights_memory() : instance.dep_memory_ptr(1);
+                const auto quantized = execute_stage(events, instance, *compact_act_dq_stage,
+                                                     {instance.dep_memory_ptr(0)}, scratch,
+                                                     {GGUF_Q4K_DQ_WG * (weights[1] / GGUF_Q4K_DQ_GROUP), rows, 1},
+                                                     {GGUF_Q4K_DQ_WG, 1, 1}, {}, false, {}, true);
+                scalar_desc row_count{};
+                row_count.t = scalar_desc::Types::UINT32;
+                row_count.v.u32 = static_cast<uint32_t>(rows);
+                const bool full = rows == 1024 && has_stage(compact_gemm_stage(true));
+                return execute_stage({quantized}, instance, *compact_gemm_stage(full),
+                                     {scratch[0], scratch[1], weight_memory}, {instance.output_memory_ptr(0)},
+                                     {((weights[0] + 127) / 128) * 16, ((rows + 255) / 256) * 16, 1}, {16, 16, 1}, {}, false, {row_count}, true);
+            }
+        }
+        return {};
+    }
+
     // ---- Prefill GEMM (OCL): fc_gguf_gemm_opt.cl. Args come from get_arguments() + the stage descriptor. ----
     cldnn::event::ptr execute_ocl_gemm(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, size_t fmt) {
         const auto& params = *instance.get_impl_params();
         const size_t rows = derive_bm(params.get_input_layout(0).get_shape());
-        const auto cfg = pick_ocl_gemm_config(params);
-        const size_t token_tile = GGUF_TOKENS_PER_TILE * cfg.token_groups * cfg.token_local / cfg.row_blocks;
-        const size_t tail_rows = rows % token_tile;
-        const bool use_tail = rows > token_tile && rows <= 1024 && tail_rows > 0 && tail_rows <= 32 && has_stage(tail_gemm_stages[fmt]);
         Stage& gemm = rows <= m_small_m_threshold && has_stage(small_m_gemm_stages[fmt]) ? *small_m_gemm_stages[fmt]
-                  : use_tail ? *tail_gemm_stages[fmt] : *gemm_stages[fmt];
+                  : use_ocl_tail(params, rows, fmt) ? *tail_gemm_stages[fmt] : *gemm_stages[fmt];
         // Dispatch (M tiles) and the activation / output buffers change from call to call.
         gemm.kd.need_dispatch_data_update = true;
         gemm.kd.need_args_update = true;

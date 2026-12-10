@@ -164,6 +164,7 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
 ExecutionConfig::ExecutionConfig() = default;
 
 ExecutionConfig::ExecutionConfig(const ExecutionConfig& other) : ExecutionConfig() {
+    m_explicit_dq_group = other.m_explicit_dq_group;
     m_user_properties = other.m_user_properties;
     m_is_finalized = other.m_is_finalized;
     for (const auto& kv : other.m_options_map) {
@@ -172,6 +173,7 @@ ExecutionConfig::ExecutionConfig(const ExecutionConfig& other) : ExecutionConfig
 }
 
 ExecutionConfig& ExecutionConfig::operator=(const ExecutionConfig& other) {
+    m_explicit_dq_group = other.m_explicit_dq_group;
     m_user_properties = other.m_user_properties;
     m_is_finalized = other.m_is_finalized;
     for (const auto& kv : other.m_options_map) {
@@ -189,8 +191,12 @@ ExecutionConfig ExecutionConfig::clone() const {
 bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
     // The envelope selector is not part of the existing positional graph codec.
     auto properties = m_user_properties;
+    constexpr char explicit_group_key[] = "__gpu_explicit_dq_group";
+    if (m_explicit_dq_group)
+        properties[explicit_group_key] = true;
     properties.erase(ov::intel_gpu::export_hsm_format.name());
     visitor.on_attribute("m_user_properties", properties);
+    m_explicit_dq_group = properties.erase(explicit_group_key) != 0;
     if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
         properties.insert(*it);
     }
@@ -396,6 +402,8 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
 }
 
 void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
+    if (is_set_by_user(ov::hint::dynamic_quantization_group_size))
+        m_explicit_dq_group = true;
     apply_weightless_options();
 
     GPU_DEBUG_IF(get_help()) {
