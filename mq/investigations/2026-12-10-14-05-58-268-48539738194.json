@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-14-05-58-268-48539738194",
+  "timestamp": "2026-12-10T14:05:58Z",
+  "run_id": "48539738194",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48539738194",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "37436",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37436",
+  "author": "axinging",
+  "category": "Flaky Test",
+  "title": "test_complex_inv (TestComplexInv FP16 on CPU) fails with framework accuracy mismatch",
+  "signature": "AssertionError: Comparing with Framework failed ie_res framework_res|Flaky Test",
+  "signature_hash": "eb870183266cd648",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 4661 passed: test_tf_Inv.py::TestComplexInv::test_complex_inv[CPU, FP16, input_shape [3,4,5,6]] output mismatch vs TensorFlow (Max diff is inf)"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED ../../../home/runner/_work/openvino/openvino/install/tests/layer_tests/tensorflow_tests/test_tf_Inv.py::TestComplexInv::test_complex_inv[ ie_device:CPU - precision:FP16 - params:{'input_shape': [3, 4, 5, 6]} ]",
+    "E       AssertionError: Comparing with Framework failed: ie_res={'Imag:0': array([[[[-0.08087158,  2.7714844 ,  0.49316406, -0.46899414,",
+    "E                 -0.3918457 ,        -inf],",
+    "Max diff is inf",
+    "/home/runner/_work/openvino/openvino/install/tests/layer_tests/common/tf_layer_test_class.py:132: AssertionError",
+    "= 1 failed, 4661 passed, 1171 skipped, 19 xfailed, 117 xpassed, 49 warnings in 68.74s ="
+  ],
+  "root_cause": "Intermittent failure. TestComplexInv._prepare_input (tests/layer_tests/tensorflow_tests/test_tf_Inv.py:46) draws inputs from an unseeded np.random.default_rng(), so every run tests new values, and the FP16 CPU case failed on this draw. The IE output contains -inf entries where the TensorFlow reference is finite, so the harness reports Max diff is inf. Inputs are in [-2, 2), so an FP16 zero denominator is improbable and input magnitude alone does not explain the -inf. The mechanism is unverified and may lie in the FP16 division or reciprocal path of the CPU plugin. Not reproduced locally. PR 37436 changes only common/util, core model validation, the IR frontend and test utilities, none of which is on the TF Inv or CPU FP16 path.",
+  "reproduction_steps": "Run pytest tests/layer_tests/tensorflow_tests/test_tf_Inv.py -k test_complex_inv with the CPU device and FP16 precision several times, since inputs are random on each run. Not reproduced locally.",
+  "recommended_actions": [
+    "Seed the RNG in TestComplexInv._prepare_input (tests/layer_tests/tensorflow_tests/test_tf_Inv.py:46) or log the seed so the failing draw can be replayed.",
+    "Replay the failing draw and locate which element yields -inf in the CPU FP16 Inv path; a tolerance change does not fix inf.",
+    "Confirm the failure also occurs on master before treating it as a regression; PR 37436 does not touch this path.",
+    "Attempt 2 of run 48539738194 was already in progress at analysis time, so no remediation was requested."
+  ],
+  "prevention_strategies": "Seed randomized layer-test inputs and report the seed on failure. Guard complex Inv inputs so the denominator cannot be zero in the reference or the plugin.",
+  "historical_context": "Same signature eb870183266cd648 was first recorded on 2026-12-09 in run 48367761874 (PR 40882, Flaky Test, Linux ARM64). This is the second occurrence, about 19 hours later and outside the 12 hour escalation window."
+}

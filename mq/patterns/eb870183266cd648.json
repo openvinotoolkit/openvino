@@ -4,16 +4,19 @@
   "signature_hash": "eb870183266cd648",
   "title": "test_complex_inv (TestComplexInv FP16 on CPU) fails with framework accuracy mismatch",
   "category": "Flaky Test",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-09T18:53:51Z",
-  "last_seen": "2026-12-09T18:53:51Z",
+  "last_seen": "2026-12-10T14:05:58Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48539738194",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48367761874"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/37436",
     "https://github.com/openvinotoolkit/openvino/pull/40882"
   ],
   "recent_timestamps": [
+    "2026-12-10T14:05:58Z",
     "2026-12-09T18:53:51Z"
   ],
   "rerun_search_string": null
