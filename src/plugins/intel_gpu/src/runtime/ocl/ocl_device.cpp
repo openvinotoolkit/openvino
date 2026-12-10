@@ -4,10 +4,7 @@
 
 #include "ocl_device.hpp"
 
-// The oneDNN Intel GPU generator is only available when targeting Intel GPUs; NVIDIA builds compile this file for the
-// OpenCL kernel builder only. Guarding on the vendor rather than the runtime keeps it in the ZE runtime, which builds
-// this file too.
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_INTEL)
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_WITH_OCL_RT)
 #    ifndef NOMINMAX
 #        define NOMINMAX
 #    endif
@@ -58,7 +55,7 @@ namespace ocl {
 
 namespace {
 
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_INTEL)
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_WITH_OCL_RT)
 gpu_arch convert_ngen_arch(ngen::HW gpu_arch) {
     switch (gpu_arch) {
     case ngen::HW::Gen9:
@@ -311,7 +308,7 @@ device_info init_device_info(const cl::Device& device, const cl::Context& contex
     info.supports_counter_based_events = false;
     info.supports_leo = false;
 
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_INTEL)
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_WITH_OCL_RT)
     using namespace dnnl::impl::gpu::intel::jit;
     if (context.get() != nullptr) {
         ngen::Product product = ngen::OpenCLCodeGenerator<ngen::HW::Unknown>::detectHWInfo(context.get(), device.get());
