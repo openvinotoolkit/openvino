@@ -234,6 +234,7 @@ TEST_P(ActivationsScaling, Inference) {
 
 TEST_P(ActivationsScaling, Inference_cached) {
     std::string cacheDirName = ov::test::utils::generateTestFilePrefix() + "_gpu_model_cache";
+    ScaleFactorGuard scale_guard(core, targetDevice, 4.3f);
     std::unique_ptr<CacheDirGuard> cache_guard;
     {
         ov::test::utils::removeFilesWithExt(cacheDirName, "blob");
