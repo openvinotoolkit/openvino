@@ -43,6 +43,7 @@
 #include <thread>
 
 #include "common_test_utils/graph_comparator.hpp"
+#include "common_utils/device_queries.hpp"
 #include "fully_connected_inst.h"
 #include "impls/cm/fully_connected_woq_u2.hpp"
 #include "intel_gpu/graph/program.hpp"
