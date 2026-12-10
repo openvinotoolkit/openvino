@@ -59,28 +59,26 @@ cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, uint32_t size) {
     return kernel.setArg(idx, size, nullptr);
 }
 
-cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, cldnn::memory::cptr mem) {
+cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, const cldnn::memory::cptr& mem) {
     if (!mem) {
         return CL_INVALID_ARG_VALUE;
     }
 
     if (mem->get_layout().format.is_image_2d()) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_image2d>(mem)->get_buffer();
+        auto buf = dynamic_cast<const ocl::gpu_image2d*>(mem.get())->get_buffer();
         GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (image) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
         return kernel.setArg(idx, buf);
     }
     if (memory_capabilities::is_usm_type(mem->get_allocation_type())) {
-        auto buf = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_buffer();
-        auto mem_type = std::dynamic_pointer_cast<const ocl::gpu_usm>(mem)->get_allocation_type();
-        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << mem_type << ") " << idx << " mem: " << buf.get() << " size: " << mem->size()
-                               << std::endl;
+        const auto* usm_mem = dynamic_cast<const ocl::gpu_usm*>(mem.get());
+        auto buf = usm_mem->get_buffer();
+        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem->get_allocation_type() << ") " << idx << " mem: " << buf.get()
+                               << " size: " << mem->size() << std::endl;
         return kernel.setArgUsm(idx, buf);
     }
-    auto buf = std::dynamic_pointer_cast<const ocl::gpu_buffer>(mem)->get_buffer();
+    auto buf = dynamic_cast<const ocl::gpu_buffer*>(mem.get())->get_buffer();
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (buffer) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
     return kernel.setArg(idx, buf);
-
-    return CL_INVALID_ARG_VALUE;
 }
 
 void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, const kernel_arguments_data& data) {
@@ -203,8 +201,9 @@ void set_arguments_impl(ocl_kernel_type& kernel, const arguments_desc& args, con
 }
 
 std::shared_ptr<device_clock_sync> make_device_clock(const ocl_engine& engine, const ExecutionConfig& config) {
-    if (!config.get_enable_profiling())
+    if (!config.get_enable_profiling()) {
         return nullptr;
+    }
 
     auto clock = std::make_shared<device_clock_sync>(engine.get_cl_device());
     return clock->is_valid() ? clock : nullptr;
@@ -466,7 +465,7 @@ void ocl_stream::wait_for_events(const std::vector<event::ptr>& events) {
     }
 
     if (!clevents.empty()) {
-        auto err = clWaitForEvents(static_cast<cl_uint>(clevents.size()), &clevents[0]);
+        auto err = clWaitForEvents(static_cast<cl_uint>(clevents.size()), clevents.data());
         if (err != CL_SUCCESS) {
             OPENVINO_THROW("[GPU] clWaitForEvents failed with ", err, " code");
         }

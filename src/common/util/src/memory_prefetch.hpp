@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <span>
 #include <thread>
 
 #include "openvino/util/memory.hpp"
@@ -16,17 +17,24 @@
 
 namespace ov::util {
 
-// Touches one byte per page over [m_begin, m_end) to force the pages resident. The volatile
+/** @brief Asks the OS to read @p view in large I/Os before its pages are touched; no-op where unsupported. */
+#ifdef _WIN32
+void populate_hint(MemoryView view) noexcept;
+#else
+inline void populate_hint(MemoryView) noexcept {}
+#endif
+
+// Touches one byte per page of m_view to force the pages resident. The volatile
 // accumulator keeps the compiler from eliminating the read loop.
 struct PageToucher {
-    const uint8_t* m_begin;
-    const uint8_t* m_end;
+    const MemoryView m_view;
     const size_t m_page_size;
 
     void operator()() const noexcept {
+        populate_hint(m_view);
         volatile uint8_t local = 0;
-        for (auto begin = m_begin; begin < m_end; begin += m_page_size) {
-            local = static_cast<uint8_t>(local + *begin);
+        for (auto it = m_view.begin(); it < m_view.end(); it += m_page_size) {
+            local = static_cast<uint8_t>(local + static_cast<uint8_t>(*it));
         }
     }
 };
@@ -81,7 +89,7 @@ inline AlignedRegion clamp_align_region(const void* data, size_t mapping_size, s
         return {};
     }
     const auto available = mapping_size - offset;
-    const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+    const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
     auto region = align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
     region.m_length = align_size_up(region.m_length, page_size);
     return region;

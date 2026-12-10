@@ -54,6 +54,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/matmul_integer_to_float.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/matmulnbits.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/multi_head_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/pad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/qlinear_activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/com.microsoft/qlinear_concat.cpp
@@ -216,6 +217,7 @@ set(op_list
     ${CMAKE_CURRENT_LIST_DIR}/src/op/stft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/sub.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/sum.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/swiglu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/swish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/tanh.cpp

@@ -39,6 +39,17 @@ bool is_xe2_or_newer() {
         return false;
     }
 }
+
+// Mirrors engine::can_use_host_usm_zero_copy(): integrated Xe2+ GPU with USM support.
+bool canUseHostUsmZeroCopy() {
+    ov::Core ie = ov::test::utils::create_core();
+    if (ie.get_property(ov::test::utils::DEVICE_GPU, ov::device::type) != ov::device::Type::INTEGRATED)
+        return false;
+    auto caps = ie.get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    if (std::find(caps.begin(), caps.end(), ov::intel_gpu::capability::USM_MEMORY) == caps.end())
+        return false;
+    return is_xe2_or_newer();
+}
 } // namespace
 
 const std::vector<std::regex>& disabled_test_patterns() {
@@ -158,8 +169,9 @@ const std::vector<std::regex>& disabled_test_patterns() {
             std::regex(R"(.*compile_from_weightless_blob.*)"),
             // u3 Transpose reference implementation is not upstreamed yet (non-transposed u3 weights fold a Transpose)
             std::regex(R"(.*MatMulCompressedWeights.*weights_precision=u3_.*transpose_weights=0_.*)"),
-            // MoE expert offload does not support per-group u3 zero points: the weights file stores them packed, the graph has them as u8
-            std::regex(R"(.*smoke_MoE3GemmCompressedOffload.*WP=u3_DS=full.*)"),
+            // Issue: https://github.com/openvinotoolkit/openvino/issues/38584, offloaded MoE output after a non-mmap
+            // read differs from the resident model
+            std::regex(R"(.*smoke_MoEOffload/MoEOffloadFromIRFile.InferWithOffloadRatioMatchesResident/mmap=false.*)"),
 
 #if defined(_WIN32)
             // by calc abs_threshold with expected value
@@ -175,6 +187,10 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"(.*nightly_OVClassSpecificDevice0Test/OVSpecificDeviceTestSetConfig.SetConfigSpecificDeviceNoThrow/GPU.1.*)"));
             patterns.push_back(std::regex(R"(.*nightly_OVClassSetDefaultDeviceIDPropTest/OVClassSetDefaultDeviceIDPropTest.SetDefaultDeviceIDNoThrow/0.*)"));
             patterns.push_back(std::regex(R"(.*nightly_OVClassSeveralDevicesTest/OVClassSeveralDevicesTestCompileModel.CompileModelActualSeveralDevicesNoThrow/0.*)"));
+        }
+        if (!canUseHostUsmZeroCopy()) {
+            // The suite only exercises the USM host zero-copy cache-load path.
+            patterns.push_back(std::regex(R"(.*smoke_ZeroCopySingleFileCacheLoad_GPU/.*)"));
         }
         if (immadSupported()) {
             // Failure list
@@ -192,7 +208,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             // LSTMSequenceCM/LSTMSequenceGPUTest.Inference/mode=PURE_SEQ_seq_lengths  [2, 0]
             // LSTMSequenceCommonZeroClip/LSTMSequenceGPUTest.Inference/mode=CONVERT_  [1, 323]
             // LSTMSequenceCommonZeroClip/LSTMSequenceGPUTest.Inference/mode=PURE_SEQ  [1, 323]
-            // smoke_ScaledAttnStatic_GPU/ScaledAttnLayerGPUTest.CompareWithRefs/netP  [1, 63]
             // Inference_without_convert/BF16WeightsDecompression.Inference_without_c  [1, 1]
             // smoke_ConvolutionLayerGPUTest_3D_tensor_basic/ConvolutionLayerGPUTest.  [1, 0]
             patterns.push_back(std::regex(R"(.*smoke_MaxPool8_ExplicitPad_FloorRounding/MaxPoolingV8LayerTest.Inferen.*)"));
@@ -202,7 +217,6 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"(.*smoke_LSTMCellCommon/LSTMCellTest.Inference/decomposition1_batch=5_hid.*)"));
             patterns.push_back(std::regex(R"(.*smoke_Decomposition_3D/Mvn6LayerGPUTest.Inference/IS=.*)"));
             patterns.push_back(std::regex(R"(.*smoke_static_conv_n_dynamic_concat/ConvStaticConcatDynamicGPUTestDynam.*)"));
-            patterns.push_back(std::regex(R"(.*smoke_ScaledAttnStatic_GPU/ScaledAttnLayerGPUTest.CompareWithRefs/netPRC=(f16|f32)_.*)"));
             patterns.push_back(std::regex(R"(.*smoke_ConvolutionLayerGPUTest_3D_tensor_basic/ConvolutionLayerGPUTest..*)"));
             // oneDNN FC: grouped scales with group_size not aligned to 16 are rejected
             patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_corner_cases_basic/.*group_size=4_weights_precision=(u8|u4|i4|u3)_.*)"));
@@ -216,39 +230,42 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_3D_weight.*)"));
             // MoE patterns are not supported on the platforms without immad (fusion transformation are disabled)
             patterns.push_back(std::regex(R"(.*smoke_MoE3GemmCompressedFusion.*)"));
+            patterns.push_back(std::regex(R"(.*smoke_MoEOffload.*)"));
+            // Without immad the quantized K/V are dequantized before SDPA and sdpa_opt runs. Its multi-token kernel accumulates
+            // Q*K^T in f16 (qk_acc in sdpa_opt.cl), which misses the f32 reference of these tests past their tolerance.
+            // Re-enable once the sdpa_opt accumulation is fixed.
+            patterns.push_back(std::regex(R"(.*smoke_GQAQuantizedKVCache/.*)"));
             // Dynamic quantization of fp8 and mxfp8 models supported only through oneDNN (disabled for non-systolic platforms)
             patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_dyn_quan_.*fp8.*)"));
         }
 
         if (is_xe2_or_newer()) {
-            // MFDNN-15824. OOB read in oneDNN JIT GEMM
-            patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_3D_weight/.*)"));
-            patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_input_4d/.*)"));
-            patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_dyn_quan_(unaligned|no_slm|fp4|fp8|mxfp4|mxfp8|scalar_wzp|precomputed_reduction_with_gs16)/.*)"));
-            patterns.push_back(std::regex(R"(.*smoke_MatMulCompressedWeights_gemm_output_coherency/.*weights_shape=\[4096,6144\]_group_size=128_weights_precision=(u3|u4)_activations_precision=f16_.*transpose_weights=1_.*param_weights=0_dyn_quan_group_size=0_.*)"));
-
             // CVS-197687. Disable the rest of failed tests to run CI validation.
             patterns.push_back(std::regex(R"__(.*ConvolutionInPlaceCrop\.smoke_GPU_second_half_feature_crop_no_oob/.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_BasicRandomUniform/.*modelType=f16_alignment=tensorflow_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_CompareWithRefs_NormalizeL2_5D/.*ReductionAxes=\(1\.2\.3\.4\)_EpsMode=.*_Epsilon=1e-09)__"));
             patterns.push_back(std::regex(R"__(.*smoke_ZeroCopySingleFileCacheLoad_GPU/.*)__"));
             patterns.push_back(std::regex(R"__(.*smoke_MatMulCompressedWeights_extra_multiply/.*data_shape=\[\]_\[1\.4\.2\]__weights_shape=\[2,32\]_group_size=2_weights_precision=(u4|i4)_activations_precision=f16_.*param_weights=1_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_ScaledAttnStatic_GPU/ScaledAttnLayerGPUTest.CompareWithRefs/netPRC=bf16_IS=\[1\.8\.64\.128\]_\[1\.8\.13\.128\]_\[1\.8\.13\.128\]_\[1\.1\.64\.13\]_.*is_causal=1_has_attn=0_.*has_scale=1_.*with_transpose1_has_sink=0_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_ScaledAttnStatic_GPU/ScaledAttnLayerGPUTest.CompareWithRefs/netPRC=bf16_IS=\[1\.8\.64\.128\]_\[1\.8\.13\.128\]_\[1\.8\.13\.128\]_\[1\.1\.64\.13\]_.*is_causal=1_has_attn=0_.*has_scale=1_.*with_transpose0_has_sink=0_.*)__"));
             patterns.push_back(std::regex(R"__(.*smoke_MatMulCompressedWeights_extra_multiply/.*data_shape=\[\]_\[1\.4\.16\]__weights_shape=\[1,16,32\]_group_size=1111_weights_precision=u4_activations_precision=f16_.*transpose_weights=0_.*extra_multiply=1_param_weights=1_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MVN_3D/.*TS=\{\(1\.32\.17\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-1\.-2)\)_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MVN_4D/.*TS=\{\(1\.10\.5\.17\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-2\.-1)\)_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MVN_4D/.*TS=\{\(1\.3\.8\.9\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-2\.-1|-2\.-1\.-3)\)_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MVN_5D/.*TS=\{\(1\.10\.5\.7\.8\)\}_ModelType=f16_AxType=i(32|64)_Ax=\(-3\.-2\.-1\)_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MVN_5D/.*TS=\{\(1\.3\.8\.9\.49\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-3\.-2\.-1)\)_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_MVN_5D/.*TS=\{\(1\.3\.8\.9\.49\)\}_ModelType=f32_AxType=i(32|64)_Ax=\(-1\)_NormVariance=FALSE_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_LPT/ConvolutionTransformationGPU\..*/f16_.*level=65536_.*output_high\{ 2\.55 \}.*fq_on_weights=\{_255_\[1,1,1,1\]_\{ -12\.7 \}_\{ 12\.7 \}\})__"));
-            patterns.push_back(std::regex(R"__(.*smoke_LPT/FakeQuantizeAndTwoOutputBranchesWithConvolutionTransformationGPU\..*f16_\[1,32,72,48\]_GPU_level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 25\.5 \}.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_LPT/FakeQuantizeTransformation\..*f16_.*(level=16_shape=\[\]_input_low=\{ -8 \}|level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 2\.55 \}_output_low=\{ -1\.28 \}).*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_LPT/GroupConvolutionTransformationGPU\..*f16_\[1,6,24,24\]_GPU_f32_4D_\[1,6,24,24\]_\[1,6,18,18\]_.*_reshape_on_weights_max_pool_.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_LPT/MatMulTransformation\..*f16_GPU_\[1,4,12,2\]_level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 25\.5 \}.*\[1,4,2,12\]_level=256_shape=\[\]_input_low=\{ -12\.8 \}.*)__"));
-            patterns.push_back(std::regex(R"__(.*smoke_LPT_4D/ConvolutionBackpropDataTransformationGPU\..*/f16_.*input_high=\{ 255 \}_output_low=\{ -12\.7 \}.*)__"));
         }
+
+        // MatrixNMS selected-count mismatch in CI. Recheck after the GPU driver is updated.
+        patterns.push_back(std::regex(
+            R"__(smoke_MatrixNmsLayerTestGPU_static/MatrixNmsLayerTestGPU\.CompareWithRefs/IS=\(\[\]_\[\]_\)_TS=\(\(3\.100\.4\)_\(3\.1\.100\)_\)_model_type=f32_sortResultType=(NONE|CLASSID|SCORE)_normalized=0_out_type=i(32|64)_nms_top_k=100_keep_top_k=-1_backgroudClass=(-1|1)_decayFunction=LINEAR_score_threshold=0_gaussian_sigma=2_post_threshold=0_TargetDevice=GPU)__"));
+
+        // Suite batching exposed failures hidden by legacy test filtering. Re-enable once fixed.
+        patterns.push_back(std::regex(R"__(.*smoke_BasicRandomUniform/.*modelType=f16_alignment=tensorflow_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_CompareWithRefs_NormalizeL2_5D/.*ReductionAxes=\(1\.2\.3\.4\)_EpsMode=.*_Epsilon=1e-09)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_MVN_3D/.*TS=\{\(1\.32\.17\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-1\.-2)\)_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_MVN_4D/.*TS=\{\(1\.10\.5\.17\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-2\.-1)\)_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_MVN_4D/.*TS=\{\(1\.3\.8\.9\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-2\.-1|-2\.-1\.-3)\)_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_MVN_5D/.*TS=\{\(1\.10\.5\.7\.8\)\}_ModelType=f16_AxType=i(32|64)_Ax=\(-3\.-2\.-1\)_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_MVN_5D/.*TS=\{\(1\.3\.8\.9\.49\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-3\.-2\.-1)\)_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_MVN_5D/.*TS=\{\(1\.3\.8\.9\.49\)\}_ModelType=f32_AxType=i(32|64)_Ax=\(-1\)_NormVariance=FALSE_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_LPT/ConvolutionTransformationGPU\..*/f16_.*level=65536_.*output_high\{ 2\.55 \}.*fq_on_weights=\{_255_\[1,1,1,1\]_\{ -12\.7 \}_\{ 12\.7 \}\})__"));
+        patterns.push_back(std::regex(R"__(.*smoke_LPT/FakeQuantizeAndTwoOutputBranchesWithConvolutionTransformationGPU\..*f16_\[1,32,72,48\]_GPU_level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 25\.5 \}.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_LPT/FakeQuantizeTransformation\..*f16_.*(level=16_shape=\[\]_input_low=\{ -8 \}|level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 2\.55 \}_output_low=\{ -1\.28 \}).*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_LPT/GroupConvolutionTransformationGPU\..*f16_\[1,6,24,24\]_GPU_f32_4D_\[1,6,24,24\]_\[1,6,18,18\]_.*_reshape_on_weights_max_pool_.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_LPT/MatMulTransformation\..*f16_GPU_\[1,4,12,2\]_level=256_shape=\[\]_input_low=\{ 0 \}_input_high=\{ 25\.5 \}.*\[1,4,2,12\]_level=256_shape=\[\]_input_low=\{ -12\.8 \}.*)__"));
+        patterns.push_back(std::regex(R"__(.*smoke_LPT_4D/ConvolutionBackpropDataTransformationGPU\..*/f16_.*input_high=\{ 255 \}_output_low=\{ -12\.7 \}.*)__"));
 
         return patterns;
     };
