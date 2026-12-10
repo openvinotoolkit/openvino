@@ -200,6 +200,11 @@ struct ImplementationsFactory {
     std::vector<std::shared_ptr<primitive_impl>> m_dynamic_impls_cache;
 
     std::shared_ptr<primitive_impl> get_primitive_impl_for_params(primitive_inst& inst, const kernel_impl_params& params, bool use_async_compilation);
+    // First available impl of the given shape type that supports `params`; it is created from `create_params` if given.
+    std::unique_ptr<primitive_impl> find_impl(const program_node* node,
+                                              const kernel_impl_params& params,
+                                              shape_types shape_type,
+                                              const kernel_impl_params* create_params = nullptr) const;
     bool has(impl_types impl_type) const;
 };
 
@@ -281,6 +286,12 @@ public:
     const memory_restricter<uint32_t>& get_runtime_memory_dependencies() const { return _runtime_memory_dependencies; }
 
     const kernel_impl_params* get_impl_params() const { return _impl_params.get(); }
+    const ImplementationsFactory& get_impls_factory() const {
+        return *_impls_factory;
+    }
+    // A dynamic convolution/deconvolution with a static-only oneDNN impl, constant weights, no zero points and no fused f32
+    // constant: its static impl for a new shape can be created ahead of execution, see network::create_static_impls_ahead().
+    bool can_create_static_impl_ahead() const;
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
     const primitive_impl* get_impl() const { return _impl.get(); }
     primitive_impl* get_impl() { return _impl.get(); }
@@ -350,6 +361,7 @@ public:
     bool is_constant() const { return _is_constant; }
     bool needs_completion_event() const { return _needs_completion_event; }
     bool has_unfused_subgraph() const { return (_unfused_subgraph != nullptr); }
+    bool use_unfused_subgraph() const { return _use_unfused_subgraph; }
     bool has_node() const { return _node != nullptr; }
     bool has_inner_networks() const;
     void allocate_internal_buffers(bool reset = true);
@@ -442,6 +454,8 @@ protected:
     // Needed for dynamic path only, as fusion in some cases may be illegal, but it can't be checked on program build phase,
     // thus we do less restrictive fusion with runtime sanity check and unfusion when needed.
     cldnn::network::ptr _unfused_subgraph = nullptr;
+    // Fusion validity depends on runtime shapes, so the cached subgraph is used only when the current execution needs it.
+    bool _use_unfused_subgraph = false;
 
     // _output is optional because its initialization might be postponed (reshape_inst may either allocate it's own
     // buffer or attach input as output

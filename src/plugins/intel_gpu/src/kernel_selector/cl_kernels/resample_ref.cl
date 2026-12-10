@@ -111,7 +111,8 @@ inline void FUNC(get_cubic_coeff)(float* cubic_coef, float coord, float coef)
 
 #define TRIANGLE_COEFF(x) (ACCUMULATOR_MAX_FUNC(ACCUMULATOR_VAL_ZERO, ACCUMULATOR_VAL_ONE - ACCUMULATOR_ABS_FUNC(x)))
 
-KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
+KERNEL (resample_gpu_ref)(OPTIONAL_SHAPE_INFO_ARG
+                          __global INPUT0_TYPE* input,
                           __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
                           , FUSED_OPS_DECLS
@@ -157,8 +158,8 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
     }
 #endif
 
-    uint input_idx = FUNC_CALL(get_input_index)(safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4]);
-    uint output_idx = FUNC_CALL(get_output_index)(out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4]);
+    uint input_idx = FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4]);
+    uint output_idx = FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4]);
 
     in_pack_t interp_val_pack = ((const __global in_pack_t*)(input + input_idx))[0];
     out_pack_t res;
@@ -220,7 +221,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #endif
     }
 #endif
-    INPUT0_TYPE interp_val = input[FUNC_CALL(get_input_index)(safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4])];
+    INPUT0_TYPE interp_val = input[FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR safe_in_coords[0], safe_in_coords[1], 0, safe_in_coords[2], safe_in_coords[3], safe_in_coords[4])];
 #if PADDING_USED == 1
     if (isOutOfBounds)
         interp_val = TO_INPUT0_TYPE(INPUT0_VAL_ZERO);
@@ -241,7 +242,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #else // HAS_FUSED_OPS
     OUTPUT_TYPE res = TO_OUTPUT_TYPE(ACTIVATION(TO_OUTPUT_COMPUTE_TYPE(DECODE_INPUT0_COMPUTE_TYPE(interp_val)), ACTIVATION_PARAMS));
 #endif // HAS_FUSED_OPS
-    output[FUNC_CALL(get_output_index)(out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
+    output[FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
 #elif defined(SAMPLE_TYPE_CUBIC) // defined(SAMPLE_TYPE_NEAREST) && FEATURE_PACKED_MODE
     int out_coords[5];
     out_coords[4] = get_global_id(0);
@@ -312,7 +313,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #endif
                         {
                             interp_val = fma((ACCUMULATOR_TYPE)coeff_prod,
-                                             (ACCUMULATOR_TYPE)DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(coords_sum[0], coords_sum[1], 0, coords_sum[2], coords_sum[3], coords_sum[4])]),
+                                             (ACCUMULATOR_TYPE)DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR coords_sum[0], coords_sum[1], 0, coords_sum[2], coords_sum[3], coords_sum[4])]),
                                              interp_val);
                         }
                     }
@@ -337,7 +338,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #else // HAS_FUSED_OPS
     OUTPUT_TYPE res = TO_OUTPUT_TYPE(ACTIVATION(TO_OUTPUT_COMPUTE_TYPE(interp_val), ACTIVATION_PARAMS));
 #endif // HAS_FUSED_OPS
-    output[FUNC_CALL(get_output_index)(out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
+    output[FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR out_coords[0], out_coords[1], 0, out_coords[2], out_coords[3], out_coords[4])] = res;
 #elif defined(SAMPLE_TYPE_LINEAR_ONNX) // defined(SAMPLE_TYPE_NEAREST) && FEATURE_PACKED_MODE
 
 #if OUTPUT_DIMS <= 4
@@ -600,10 +601,11 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #ifndef LEFTOVERS
     const int fp_max = FEATURE_BLOCK_SIZE;
 #else
-    const int fp_max = min(FEATURE_BLOCK_SIZE, FEATURE_LEFTOVER);
+    // Only the last feature block is partial.
+    const int fp_max = min(FEATURE_BLOCK_SIZE, OUTPUT_FEATURE_NUM - feature);
 #endif
-    ACCUMULATOR_TYPE sum[fp_max] = {0};
-    ACCUMULATOR_TYPE wsum[fp_max] = {0};
+    ACCUMULATOR_TYPE sum[FEATURE_BLOCK_SIZE] = {0};
+    ACCUMULATOR_TYPE wsum[FEATURE_BLOCK_SIZE] = {0};
 
     for (int b = b_init; b < b_max; b++) {
         for (int f = f_init; f < f_max; f++) {
@@ -640,7 +642,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #if PADDING_USED == 1
                                 if (!isOutOfBounds)
 #endif
-                                    sum[fp] += w * TO_ACCUMULATOR_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(b, f + fp, 0, z, y, x)]));
+                                    sum[fp] += w * TO_ACCUMULATOR_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[FUNC_CALL(get_input_index)(OPTIONAL_SHAPE_INFO_TENSOR b, f + fp, 0, z, y, x)]));
                             }
                         }
                     }
@@ -658,7 +660,7 @@ KERNEL (resample_gpu_ref)(__global INPUT0_TYPE* input,
 #else
         OUTPUT_TYPE res = TO_OUTPUT_TYPE(ACTIVATION(TO_OUTPUT_COMPUTE_TYPE(interp_val), ACTIVATION_PARAMS));
 #endif
-        output[FUNC_CALL(get_output_index)(batch, feature + f, 0, oz, oy, ox)] = res;
+        output[FUNC_CALL(get_output_index)(OPTIONAL_SHAPE_INFO_TENSOR batch, feature + f, 0, oz, oy, ox)] = res;
     }
 #endif // defined(SAMPLE_TYPE_NEAREST) && FEATURE_PACKED_MODE
 }

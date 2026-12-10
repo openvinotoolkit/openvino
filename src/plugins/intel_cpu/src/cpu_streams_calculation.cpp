@@ -53,11 +53,6 @@ namespace ThreadPreferenceConstants {
 [[maybe_unused]] constexpr int INT8_EFFICIENCY_THRESHOLD = 4;
 [[maybe_unused]] constexpr int FP32_EFFICIENCY_THRESHOLD = 2;
 
-[[maybe_unused]] constexpr float ISA_THRESHOLD_SSE41 = 0.5F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_VNNI = 2.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AMX = 4.0F;
-
 [[maybe_unused]] constexpr float MEM_TOLERANCE_VERY_HIGH = 50.0F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_HIGH = 4.5F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_MEDIUM_HIGH = 2.5F;
@@ -105,8 +100,6 @@ namespace ThreadPreferenceConstants {
 
 }  // namespace ThreadPreferenceConstants
 
-namespace {
-
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
     using namespace ThreadPreferenceConstants;
@@ -121,12 +114,16 @@ float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
     case dnnl::cpu_isa::avx2_vnni_2:
         return ISA_THRESHOLD_VNNI;
     case dnnl::cpu_isa::avx512_core_amx:
+    case dnnl::cpu_isa::avx512_core_amx_fp16:
+    case dnnl::cpu_isa::avx10_2_amx_2:
         return ISA_THRESHOLD_AMX;
     default:
         return ISA_THRESHOLD_AVX2;
     }
 }
 #endif
+
+namespace {
 
 bool should_use_all_cores_for_latency(int main_cores, int efficient_cores, bool int8_intensive) {
     using namespace ThreadPreferenceConstants;
@@ -1140,6 +1137,27 @@ static void configure_arm64_linux_threads(Config& config,
 }
 #endif
 
+#if defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+void configure_arm64_win_threads(Config& config,
+                                 const std::vector<std::vector<int>>& proc_type_table,
+                                 bool int8_intensive,
+                                 bool is_LLM) {
+    using namespace ThreadPreferenceConstants;
+    config.modelPreferThreadsThroughput = ARM64_THREADS_DEFAULT;
+
+    const int main_cores = proc_type_table[0][MAIN_CORE_PROC];
+    const int efficient_cores = proc_type_table[0][EFFICIENT_CORE_PROC];
+
+    bool use_all_cores = should_use_all_cores_for_latency(main_cores, efficient_cores, int8_intensive);
+
+    if (use_all_cores && (!is_LLM || should_use_ecores_for_llm(efficient_cores, main_cores))) {
+        config.modelPreferThreadsLatency = main_cores + efficient_cores;
+    } else {
+        config.modelPreferThreadsLatency = main_cores;
+    }
+}
+#endif
+
 #if defined(OPENVINO_ARCH_ARM) && defined(__linux__)
 void configure_arm_linux_threads(Config& config,
                                  const std::vector<std::vector<int>>& proc_type_table,
@@ -1320,6 +1338,9 @@ int get_model_prefer_threads(const int num_streams,
 
 #if defined(OPENVINO_ARCH_ARM64) && defined(__linux__)
         configure_arm64_linux_threads(config, proc_type_table, int8_intensive, is_LLM);
+        (void)isaSpecificThreshold;
+#elif defined(OPENVINO_ARCH_ARM64) && defined(_WIN32)
+        configure_arm64_win_threads(config, proc_type_table, int8_intensive, is_LLM);
         (void)isaSpecificThreshold;
 #else
 
