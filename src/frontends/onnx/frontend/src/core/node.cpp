@@ -502,7 +502,9 @@ std::size_t Node::get_outputs_size() const {
 }
 
 ov::PartialShape Node::get_output_partial_shape(std::size_t index) const {
-    if (m_decoder != nullptr && index < m_decoder->get_output_size()) {
+    if (m_pimpl != nullptr && index < m_pimpl->get_outputs_size()) {
+        return m_pimpl->graph()->get_declared_shape(m_pimpl->output(static_cast<int>(index)));
+    } else if (m_decoder != nullptr && index < m_decoder->get_output_size()) {
         return m_decoder->get_output_tensor_info(index).m_partial_shape;
     }
     return ov::PartialShape::dynamic();
