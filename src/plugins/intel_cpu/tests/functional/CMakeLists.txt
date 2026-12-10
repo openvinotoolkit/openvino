@@ -70,8 +70,12 @@ ov_set_threading_interface_for(${TARGET_NAME})
 
 # compiled models stored for GoldenBlobsCPU (custom/behavior/compatibility_string.cpp), placed next to the test binary
 set(CPU_GOLDEN_BLOBS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/custom/behavior/data/blobs)
-add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CPU_GOLDEN_BLOBS_DIR} $<TARGET_FILE_DIR:${TARGET_NAME}>/cpu_golden_blobs)
+function(ov_cpu_add_golden_blobs TEST_TARGET_NAME)
+    add_custom_command(TARGET ${TEST_TARGET_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CPU_GOLDEN_BLOBS_DIR}
+                $<TARGET_FILE_DIR:${TEST_TARGET_NAME}>/cpu_golden_blobs)
+endfunction()
+ov_cpu_add_golden_blobs(${TARGET_NAME})
 install(DIRECTORY ${CPU_GOLDEN_BLOBS_DIR}/
         DESTINATION tests/cpu_golden_blobs
         COMPONENT tests
@@ -80,6 +84,9 @@ install(DIRECTORY ${CPU_GOLDEN_BLOBS_DIR}/
 ov_build_target_faster(${TARGET_NAME} PCH)
 
 include(cmake/specific_tests.cmake)
+if(TARGET ov_cpu_func_tests_subset)
+    ov_cpu_add_golden_blobs(ov_cpu_func_tests_subset)
+endif()
 include(cmake/target_per_test.cmake)
 
 # exclude 'ov_cpu_func_tests' from target 'all' if specific tests path was specified

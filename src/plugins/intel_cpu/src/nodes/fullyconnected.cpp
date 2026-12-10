@@ -57,7 +57,6 @@
 #endif
 #if defined(OV_CPU_WITH_KLEIDIAI)
 #    include "openvino/core/shape.hpp"
-#    include "utils/arm_isa_support.h"
 #endif
 
 using namespace dnnl;
@@ -167,6 +166,8 @@ Capabilities FullyConnected::requiredCompressedCapabilities([[maybe_unused]] con
         }
     }
     return caps;
+#elif defined(OV_CPU_WITH_KLEIDIAI)
+    return {capability::ov_dotprod};
 #else
     return {};
 #endif
@@ -258,7 +259,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         if (!isSupportedOperation(op, errorMessage)) {
             return false;
         }
-        if (!hasArmISASupport(ArmISA::DOTPROD)) {
+        if (!missing_capabilities(requiredCompressedCapabilities(op, config)).empty()) {
             return false;
         }
         if (config.fcDynamicQuantizationGroupSize != UINT64_MAX) {

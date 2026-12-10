@@ -38,6 +38,7 @@ constexpr std::string_view brgemm_i8 = "brgemm_i8";
 constexpr std::string_view fp8_bf16 = "fp8_bf16";
 constexpr std::string_view fp8_f16 = "fp8_f16";
 constexpr std::string_view dnnl_asimd = "dnnl.asimd";
+constexpr std::string_view ov_dotprod = "ov.dotprod";
 constexpr std::string_view ov_rvv = "ov.rvv";
 }  // namespace capability
 

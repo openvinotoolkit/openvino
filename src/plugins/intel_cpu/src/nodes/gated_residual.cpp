@@ -166,8 +166,13 @@ ov::element::TypeVector GatedResidual::getSupportedCompressedWeightsTypes() {
     return {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4};
 }
 
-Capabilities GatedResidual::requiredCapabilities([[maybe_unused]] const std::shared_ptr<const ov::Node>& op) {
-    return {capability::ov_avx2};
+Capabilities GatedResidual::requiredCapabilities(const std::shared_ptr<const ov::Node>& op) {
+    Capabilities caps{capability::ov_avx2};
+    const auto gr = ov::as_type_ptr<const ov::op::internal::GatedResidual>(op);
+    if (const auto layout = gr ? gr->get_read_layout() : std::nullopt; layout && layout->compressed) {
+        caps.push_back(capability::dnnl_avx2);
+    }
+    return caps;
 }
 
 bool GatedResidual::isSupportedOperation(const std::shared_ptr<const ov::Node>& op,
