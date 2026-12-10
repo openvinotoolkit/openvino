@@ -18,6 +18,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <regex>
 #include <string>
 #include <utility>
@@ -120,11 +121,13 @@ std::string apply_grid_layout(const std::string& ptx, grid_layout layout) {
     return out;
 }
 
-// The text CUDA gives for an error code.
+// The text CUDA gives for an error code, or "unknown error" for a code it has no text for.
 const char* cuda_error_string(CUresult result) {
     const char* text = nullptr;
-    cuGetErrorString(result, &text);
-    return text != nullptr ? text : "unknown error";
+    if (cuGetErrorString(result, &text) != CUDA_SUCCESS || text == nullptr) {
+        return "unknown error";
+    }
+    return text;
 }
 
 // Throws for a CUDA call that failed; `what` names the call and what it was for.
@@ -137,40 +140,88 @@ const char* cuda_error_string(CUresult result) {
 // Nothing is pushed when `ctx` is null or already current.
 class scoped_cuda_context {
 public:
-    explicit scoped_cuda_context(CUcontext ctx) {
-        CUcontext current = nullptr;
-        (void)cuCtxGetCurrent(&current);
-        _pushed = ctx != nullptr && ctx != current && cuCtxPushCurrent(ctx) == CUDA_SUCCESS;
+    // Throws if `ctx` cannot be made current, so that nothing is loaded or looked up in another context. `what` names
+    // what the context is made current for, in the error.
+    scoped_cuda_context(CUcontext ctx, const std::string& what) {
+        const CUresult r = enter(ctx);
+        if (r != CUDA_SUCCESS) {
+            throw_cuda_error(r, std::string(_failed_call) + " for " + what);
+        }
+    }
+    // For cleanup paths, which must not throw: result() tells whether `ctx` is current, and failed_call() names the
+    // call that failed if it is not.
+    scoped_cuda_context(CUcontext ctx, std::nothrow_t) {
+        _result = enter(ctx);
     }
     ~scoped_cuda_context() {
         if (_pushed) {
+            // A destructor cannot throw. A failed pop leaves `ctx` current on this thread; the log reports it.
             CUcontext popped = nullptr;
-            (void)cuCtxPopCurrent(&popped);
+            const CUresult r = cuCtxPopCurrent(&popped);
+            if (r != CUDA_SUCCESS) {
+                GPU_DEBUG_LOG << "[GPU] cuCtxPopCurrent failed: " << cuda_error_string(r) << std::endl;
+            }
         }
     }
     scoped_cuda_context(const scoped_cuda_context&) = delete;
     scoped_cuda_context& operator=(const scoped_cuda_context&) = delete;
 
+    CUresult result() const { return _result; }
+    const char* failed_call() const { return _failed_call; }
+
 private:
+    // Pushes `ctx` unless it is null or already current; on failure records the call that failed and returns its error.
+    CUresult enter(CUcontext ctx) {
+        if (ctx == nullptr) {
+            return CUDA_SUCCESS;
+        }
+        CUcontext current = nullptr;
+        CUresult r = cuCtxGetCurrent(&current);
+        if (r != CUDA_SUCCESS) {
+            _failed_call = "cuCtxGetCurrent";
+            return r;
+        }
+        if (current == ctx) {
+            return CUDA_SUCCESS;
+        }
+        r = cuCtxPushCurrent(ctx);
+        if (r != CUDA_SUCCESS) {
+            _failed_call = "cuCtxPushCurrent";
+            return r;
+        }
+        _pushed = true;
+        return CUDA_SUCCESS;
+    }
+
     bool _pushed = false;
+    const char* _failed_call = "";
+    CUresult _result = CUDA_SUCCESS;
 };
 
 }  // anonymous namespace
 
 cuda_module::~cuda_module() {
+    // A destructor cannot throw, so failures are logged.
     if (cu_module) {
-        CUresult r;
-        {
-            scoped_cuda_context guard(cu_context);
-            r = cuModuleUnload(cu_module);
-        }
-        if (r != CUDA_SUCCESS) {
-            GPU_DEBUG_LOG << "[GPU] cuModuleUnload failed: " << cuda_error_string(r) << std::endl;
+        scoped_cuda_context guard(cu_context, std::nothrow);
+        if (guard.result() != CUDA_SUCCESS) {
+            // cuModuleUnload unloads from the current context, so it is not called from another one; the module is
+            // freed when its context is destroyed instead.
+            GPU_DEBUG_LOG << "[GPU] " << guard.failed_call() << " failed, so the CUDA module is not unloaded: "
+                          << cuda_error_string(guard.result()) << std::endl;
+        } else {
+            const CUresult r = cuModuleUnload(cu_module);
+            if (r != CUDA_SUCCESS) {
+                GPU_DEBUG_LOG << "[GPU] cuModuleUnload failed: " << cuda_error_string(r) << std::endl;
+            }
         }
         cu_module = nullptr;
     }
     if (primary_ctx_device >= 0) {
-        (void)cuDevicePrimaryCtxRelease(static_cast<CUdevice>(primary_ctx_device));
+        const CUresult r = cuDevicePrimaryCtxRelease(static_cast<CUdevice>(primary_ctx_device));
+        if (r != CUDA_SUCCESS) {
+            GPU_DEBUG_LOG << "[GPU] cuDevicePrimaryCtxRelease failed: " << cuda_error_string(r) << std::endl;
+        }
         primary_ctx_device = -1;
     }
 }
@@ -224,17 +275,29 @@ std::shared_ptr<cuda_module> load_cuda_module(const std::string& ptx,
     // The module is unloaded from the context current here (ptx_program::context(), which the caller makes current). A
     // primary context is retained so that it outlives the module even if the SYCL runtime releases it first; unloading
     // from a released primary context fails with CUDA_ERROR_CONTEXT_IS_DESTROYED. Other contexts cannot be retained.
+    // A failure here throws, and the module's destructor unloads it from the context it was loaded into, still current.
     CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) == CUDA_SUCCESS && ctx != nullptr) {
-        module->cu_context = ctx;
-        CUdevice dev = 0;
-        CUcontext primary = nullptr;
-        if (cuCtxGetDevice(&dev) == CUDA_SUCCESS && cuDevicePrimaryCtxRetain(&primary, dev) == CUDA_SUCCESS) {
-            if (primary == ctx) {
-                module->primary_ctx_device = static_cast<int>(dev);
-            } else {
-                (void)cuDevicePrimaryCtxRelease(dev);
-            }
+    CUresult r = cuCtxGetCurrent(&ctx);
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuCtxGetCurrent for the module of kernel '" + requested_by + "'");
+    }
+    module->cu_context = ctx;
+    CUdevice dev = 0;
+    r = cuCtxGetDevice(&dev);
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuCtxGetDevice for the module of kernel '" + requested_by + "'");
+    }
+    CUcontext primary = nullptr;
+    r = cuDevicePrimaryCtxRetain(&primary, dev);
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuDevicePrimaryCtxRetain for the module of kernel '" + requested_by + "'");
+    }
+    if (primary == ctx) {
+        module->primary_ctx_device = static_cast<int>(dev);
+    } else {
+        r = cuDevicePrimaryCtxRelease(dev);
+        if (r != CUDA_SUCCESS) {
+            throw_cuda_error(r, "cuDevicePrimaryCtxRelease for the module of kernel '" + requested_by + "'");
         }
     }
     return module;
@@ -270,10 +333,16 @@ std::shared_ptr<cuda_function> get_cuda_function(const std::shared_ptr<cuda_modu
         throw_cuda_error(r, "cuFuncGetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) for '" + kernel_name + "'");
     }
     CUdevice device = 0;
+    r = cuCtxGetDevice(&device);
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuCtxGetDevice for '" + kernel_name + "'");
+    }
     int optin_shared_bytes = 0;
-    if (cuCtxGetDevice(&device) == CUDA_SUCCESS &&
-        cuDeviceGetAttribute(&optin_shared_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device) == CUDA_SUCCESS &&
-        optin_shared_bytes - static_shared_bytes > max_dynamic_shared_bytes) {
+    r = cuDeviceGetAttribute(&optin_shared_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device);
+    if (r != CUDA_SUCCESS) {
+        throw_cuda_error(r, "cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) for '" + kernel_name + "'");
+    }
+    if (optin_shared_bytes - static_shared_bytes > max_dynamic_shared_bytes) {
         r = cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, optin_shared_bytes - static_shared_bytes);
         if (r != CUDA_SUCCESS) {
             throw_cuda_error(r, "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES) for '" + kernel_name + "'");
@@ -518,7 +587,12 @@ ptx_program::ptx_program(std::string ptx, int cu_device) : _ptx(std::move(ptx)),
 
 ptx_program::~ptx_program() {
     // The modules are members, destroyed after this body; each retains the primary context itself while it is loaded.
-    (void)cuDevicePrimaryCtxRelease(static_cast<CUdevice>(_cu_device));
+    // A destructor cannot throw, so a failure is logged.
+    const CUresult r = cuDevicePrimaryCtxRelease(static_cast<CUdevice>(_cu_device));
+    if (r != CUDA_SUCCESS) {
+        GPU_DEBUG_LOG << "[GPU] cuDevicePrimaryCtxRelease for CUDA device " << _cu_device
+                      << " failed: " << cuda_error_string(r) << std::endl;
+    }
 }
 
 const std::vector<uint32_t>& ptx_program::local_param_alignments(const std::string& kernel_name) const {
@@ -572,10 +646,11 @@ std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layo
     OPENVINO_ASSERT(layout_idx < ptx_program::layout_count,
                     "[GPU] Invalid work-group layout index ", layout_idx, " for kernel '", kernel_name, "'");
     // launch() calls this on the submitting thread, which need not have the device's context current, so the module
-    // loads and the function lookups make it current. A launch that finds its function already looked up makes no
-    // CUDA call here.
+    // loads and the function lookups make it current. If it cannot be made current, the guard throws rather than load
+    // into another context, and std::call_once leaves the lookup to the next launch. A launch that finds its function
+    // already looked up makes no CUDA call here.
     std::call_once(_function_once[layout_idx], [&]() {
-        scoped_cuda_context guard(program->context());
+        scoped_cuda_context guard(program->context(), "kernel '" + kernel_name + "'");
         _functions[layout_idx] = get_cuda_function(program->module(layout_idx, kernel_name), kernel_name);
     });
     const auto& plain = _functions[layout_idx];
@@ -587,7 +662,7 @@ std::shared_ptr<cuda_function> ptx_kernel_state::function_for_launch(size_t layo
     std::lock_guard<std::mutex> lock(_capped_mutex);
     auto& capped = _capped_functions[{layout_idx, block_threads}];
     if (!capped) {
-        scoped_cuda_context guard(program->context());
+        scoped_cuda_context guard(program->context(), "kernel '" + kernel_name + "'");
         capped = get_cuda_function(program->capped_module(layout_idx, block_threads, kernel_name), kernel_name);
     }
 
