@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-16-07-36-934-48567940712",
+  "timestamp": "2026-12-10T16:07:36Z",
+  "run_id": "48567940712",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48567940712",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "38802",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38802",
+  "author": "Pranavsingh431",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache fails, import_model(istream) called 7 times instead of 8"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 8 times Actual: called 7 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2041 ms)"
+  ],
+  "root_cause": "Timing-dependent race test. CachingTest.LoadMultiWithConfig_race loops for about 2 s. Each iteration builds a MULTI device list of 1 to 9 mock devices and sets exact EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _)).Times(devCount - 1) at caching_test.cpp line 2673. In the failing iteration the mock recorded 7 istream import calls where 8 were expected, so the expectation stayed unsatisfied and the TearDown VerifyAndClearExpectations check (caching_test.cpp line 318) failed. This is a call-count assertion in the mock harness, not a model load error. The same signature now has 17 recorded occurrences across unrelated PRs, which points to a flake rather than a regression. The PR's changed files (ARM KleidiAI and FullyConnected code under src/plugins/intel_cpu) are not on the mock-plugin MULTI caching path (not verified in depth).",
+  "reproduction_steps": "Build the Windows Release inference functional tests and run the inference functional tests binary with --gtest_filter='*LoadMultiWithConfig_race*' in a loop. Each case runs for about 2 s, so the race may need several repetitions to reproduce.",
+  "recommended_actions": [
+    "PR #38802 is already merged, so the remediate_transient_failure request is expected to take no action (the job re-runs only while a PR is still queued).",
+    "Stabilize CachingTest.LoadMulti*_race in src/inference/tests/functional/caching_test.cpp: wait for all MULTI device loads to finish before verifying import_model expectations, or relax the exact count.",
+    "Review open rerun-pattern proposal PR #40636, which proposes the same search string. It is not yet on master, so the rerunner does not match this string until it merges.",
+    "Track this flake in one issue and link new occurrences to it."
+  ],
+  "prevention_strategies": "Keep race tests deterministic: do not assert exact mock call counts while asynchronous device loads are still running, and verify expectations only after that work completes. Track the flake in one issue and link new occurrences to it.",
+  "historical_context": "Pattern 43e136cf67333978 (first seen 2026-07-13) now has 17 occurrences, including this run. Related variants of the same test: 5f5789b1a8659a47, 0528d54ff68248cd and 18324e8563a426a9. 1bf590cbb88911b2 is a different CachingTest teardown sharing violation. None of the earlier occurrences fell within the last 12 hours."
+}
