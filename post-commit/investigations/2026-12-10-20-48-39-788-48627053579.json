@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-20-48-39-788-48627053579",
+  "timestamp": "2026-12-10T20:48:39Z",
+  "run_id": "48627053579",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48627053579",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "561e6a0b8273e30459214563f63d127ed1770181",
+  "pr_number": "39776",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39776",
+  "author": "darktears",
+  "category": "External Service",
+  "title": "LLM accuracy GPU tests fail downloading model from HuggingFace Hub (429 rate limit)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "Qwen2-0.5B-Instruct INT8-GPU and INT4-GPU failed with HfHubHTTPError 429 Too Many Requests while listing the model tree; TinyLlama INT8/INT4 cases passed."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exited 1 because the LLM accuracy GPU tests job failed (downstream consequence, not a separate defect)."
+    }
+  ],
+  "key_errors": [
+    "tests/llm/accuracy_conformance.py::test_accuracy_conformance[Qwen/Qwen2-0.5B-Instruct-INT8-GPU] FAILED\nhttpx.HTTPStatusError: Client error '429 Too Many Requests' for url 'https://huggingface.co/api/models/Qwen/Qwen2-0.5B-Instruct/tree/c540970f9e29518b1d8f06ab8b24cba66ad77b6d?recursive=true&expand=false'",
+    "huggingface_hub.errors.HfHubHTTPError: (Request ID: Root=1-6b1b0c97-20c3496f4d228476071ab2f6;78fbfedf-2ee3-4655-815f-8aa4d58da9dc)\n429 Too Many Requests: you have reached your 'api' rate limit.\nRetry after 55 seconds (0/3000 requests remaining in current 300s window).",
+    "FAILED tests/llm/accuracy_conformance.py::test_accuracy_conformance[Qwen/Qwen2-0.5B-Instruct-INT4-GPU] - huggingface_hub.errors.HfHubHTTPError\n====== 2 failed, 2 passed, 4 deselected, 19 warnings in 375.16s (0:06:15) ======"
+  ],
+  "root_cause": "tests/llm/accuracy_conformance.py calls huggingface_hub.snapshot_download(model_id) at line 108 during model setup, including for models already in the HF cache. snapshot_download always contacts the Hub API (GET /api/models/<id>/tree/<rev>?recursive=true) unless HF_HUB_OFFLINE is set, and the GPU step env does not set it, so a warm cache does not avoid the network call. The Hub returned 429 'api rate limit' (0/3000 requests remaining in the 300 s window) for the Qwen2-0.5B-Instruct cases at 20:33:27-20:33:29 UTC, after the TinyLlama cases had passed. The setup code has no retry or backoff, so the two cases errored immediately. The failure is external Hub throttling on shared API quota, not a code defect. The change under test (NPUW ORC section validation in src/plugins/intel_npu, commit 561e6a0b) does not touch this path.",
+  "reproduction_steps": "N/A: depends on the shared Hugging Face API rate-limit window and is not deterministic. Locally, running pytest tests/llm/accuracy_conformance.py -k GPU with an uncached model exercises the same snapshot_download call.",
+  "recommended_actions": [
+    "In tests/llm/accuracy_conformance.py, skip snapshot_download when the model is already cached, or set HF_HUB_OFFLINE=1 after models are warmed, so cached runs make no Hub API calls.",
+    "Wrap snapshot_download in retry with exponential backoff that honours the Retry-After value on HfHubHTTPError with status 429.",
+    "Pre-stage the Qwen2-0.5B-Instruct and TinyLlama models for the GPU and iGPU runners in a separate step, or stagger the LLM accuracy cases so they do not exhaust the Hub quota.",
+    "Re-run the failed job after the rate-limit window resets (manual action; this doctor does not re-run pipelines)."
+  ],
+  "prevention_strategies": "Treat every Hugging Face Hub call in CI as a potentially rate-limited external dependency: check the local cache before calling the Hub, set HF_HUB_OFFLINE=1 once models are warm, and retry 429 responses with backoff. Track this signature so recurrence triggers a code fix rather than repeated re-runs.",
+  "historical_context": "Same signature (pattern 4dd69b5f0be10a15, External Service) seen on 2026-10-12 (run 38260834403, LLM accuracy dGPU tests, Qwen2-0.5B-Instruct) and 2026-11-10 (run 42786614370, LLM accuracy iGPU tests, TinyLlama-1.1B-Chat). This is the third occurrence; no code-level fix has been recorded yet. Related but distinct: 2026-12-02 HF hub proxy unreachable (pattern 2927ab6a0a2f360e, Network)."
+}

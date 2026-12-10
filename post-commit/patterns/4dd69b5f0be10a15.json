@@ -4,18 +4,20 @@
   "signature_hash": "4dd69b5f0be10a15",
   "title": "LLM accuracy GPU tests fail downloading model from HuggingFace Hub (429 rate limit)",
   "category": "External Service",
-  "count": 2,
+  "count": 3,
   "first_seen": "2026-10-12T15:14:04Z",
-  "last_seen": "2026-11-10T11:31:30Z",
+  "last_seen": "2026-12-10T20:48:39Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48627053579",
     "https://github.com/openvinotoolkit/openvino/actions/runs/42786614370",
     "https://github.com/openvinotoolkit/openvino/actions/runs/38260834403"
   ],
   "affected_commits": [
+    "561e6a0b8273e30459214563f63d127ed1770181",
     "0f8c17cb5ddc50d2a35c1263b90b5ab0499de0d8",
     "64242771c11615bb7edf8a7557b47c8c89119b2f"
   ],
   "recent_timestamps": [
-    "2026-11-10T11:31:30Z"
+    "2026-12-10T20:48:39Z"
   ]
 }
