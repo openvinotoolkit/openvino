@@ -34,13 +34,13 @@ DPAS / tiling: `01-dpas-and-tiling.md`; numerics / dequant: `03-numerics-quantiz
 | subgroup | 16, full | - |
 | `coord.x` | multiple of 4 (8b), 2 (16b) | - |
 | base | 64 B aligned | misaligned 4 / 16 / 32 / 48 B read correctly if pitch % 16; 2 B wrong |
-| width | 64..224 B, multiple of 4 | 256 B and 1024 B f16 worked: never rely on it |
+| width | 64..2^24 B, multiple of 4 | 256 B and 1024 B f16 correct (within the specified range) |
 | pitch | >= width, multiple of 16 B | 260 / 264 B: **wrong results** |
-| height | (0, 224] | HW fills OOB rows with 0 |
+| height | (0, 2^24] | HW fills OOB rows with 0 |
 
 - `row_bytes >= 64 && row_bytes % 64 == 0` is stricter than the spec. With pitch and base integer multiples of the row, the spec needs only `width >= 64`, `pitch % 16` and a fixable base; 80 / 96 / 112 B rows are legal.
 - Device tolerance is not a rule: keep the 64 B base / 16 B pitch rules in the gate and guard the base rule with a host-side test of the gate.
-- Before a new 2D path or a gate change, check all of: SG16 on Xe2+; variant exists; 8b transform consumes 32 rows, transpose is 32b; width >= 64 B; pitch % 16 (row stride including padding); base 64 B aligned or fixed up; with fixup on a 32b read `prem % 4 == 0` provable; `coord.x` unit; surface height clamped to valid rows; no read with height <= 0; column tail via width = valid row bytes; dynamic-padding assumptions documented next to the gate; multi-block reads only over contiguous rows (not paged / indirect storage); fixup flags derived after any debug override.
+- Before a new 2D path or a gate change, check all of: SG16 on Xe2+; variant exists; 8b transform consumes 32 rows, transpose is 32b; width >= 64 B; pitch % 16 (row stride including padding); base 64 B aligned or fixed up with `width + prem <= pitch` proven; with fixup on a 32b read `prem % 4 == 0` provable; `coord.x` unit; surface height clamped to valid rows; no read with height <= 0; column tail via width = valid row bytes; dynamic-padding assumptions documented next to the gate; multi-block reads only over contiguous rows (not paged / indirect storage); fixup flags derived after any debug override.
 
 ## 3. Host gates: base fixup, padded views (ch02 §3)
 - A failed gate usually falls back to per-lane scalar gathers (an order of magnitude more messages): check width, pitch and base separately before accepting it.
@@ -48,10 +48,10 @@ DPAS / tiling: `01-dpas-and-tiling.md`; numerics / dequant: `03-numerics-quantiz
   ```c
   const uint prem = (uint)(as_long(src) & 63);
   const global T *src_b2d = (const global T *)((const global char *)src - prem);
-  const int width_b2d = width_bytes + (int)prem;   // widen backwards
+  const int width_b2d = width_bytes + (int)prem;   // widen backwards; must stay <= pitch_bytes
   const int x0 = (int)(prem / sizeof(T));          // read at (x0 + x, y)
   ```
-  The widening goes to lower addresses, so columns past the row stay OOB and zero-filled. Prove `base - prem` stays in the allocation (64 B-aligned allocation, view base `alloc_base + m * row`). Cost: 2 ANDs hoisted. 32b reads need `prem % 4 == 0`, else keep the strict gate. Derive the fixup flag **after** any override that forces 2D.
+  The widening goes to lower addresses, so columns past the row stay OOB and zero-filled. The pitch is unchanged, so prove `width_bytes + prem <= pitch_bytes`: for an `a`-byte-aligned base `prem <= 64 - a` (48 for 16 B), or use the exact static `prem`. Tightly packed rows fail it (80 B rows, pitch 80, view at row 1: prem 16, width 96 > 80) and keep the fallback; width > pitch on the device is untested. Prove `base - prem` stays in the allocation (64 B-aligned allocation, view base `alloc_base + m * row`). Cost: 2 ANDs hoisted. 32b reads need `prem % 4 == 0`, else keep the strict gate. Derive the fixup flag **after** any override that forces 2D.
 
 > **Case (attention kernel, B70, MEASURED):** f16 rows of 144 B (head size 72) failed a `% 64` gate only on base alignment (width 144 B and pitch 2304 B were legal), so two operands fell back to 256 per-lane scalar gathers per subgroup per loop iteration; `% 16` plus the base fixup made that prefill 6.96x faster, and skipping the all-zero depth tiles past the row end added 1.33x (9,570,971 -> 1,030,869 ns, 9.28x): check width, pitch and base separately before accepting a gather fallback.
 

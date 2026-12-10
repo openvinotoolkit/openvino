@@ -20,7 +20,7 @@ Source: `src/plugins/intel_gpu/docs/ocl_perf_guide/05-methodology-and-pitfalls.m
 
 | Change | Proof |
 |---|---|
-| Behaviour-preserving `.cl` refactor | L0 / L1 / L2 over all dumped configs; extracted helpers must be `always_inline` (plain `inline` changes the whole kernel's ISA, §5.6 #17) |
+| Behaviour-preserving `.cl` refactor | L0 / L1 / L2 over all dumped configs; where L1 / L1' differ, grade A alone is no proof (add an exact ISA or bitwise output comparison); extracted helpers must be `always_inline` (plain `inline` changes the whole kernel's ISA, §5.6 #17) |
 | Kernel bug fix | Only the target configs may leave grade A |
 | Host-only change | New source dump -> jit-set comparison (+ L1) + gtest result-set diff; only the intended transitions |
 | Adding a test | On the code before the fix the negative control FAILs as predicted |
@@ -35,7 +35,7 @@ Source: `src/plugins/intel_gpu/docs/ocl_perf_guide/05-methodology-and-pitfalls.m
 
 ## 2. Offline proof levels (ch05 §5.2.2-§5.2.5)
 
-- **L0** embedded text (comments/indentation stripped). **L1** `clang -E` token list per dumped config (not a string: `const int` != `constint`). **L1'** front-end IR (tautology for token-identical text). **L2** `ocloc -device bmg` ISA metrics: grade A identical; B heavy ops identical + no scratch increase + inst ±0.5% (needs a measurement); C anything else.
+- **L0** embedded text (comments/indentation stripped). **L1** `clang -E` token list per dumped config (not a string: `const int` != `constint`). **L1'** front-end IR (tautology for token-identical text). **L2** `ocloc -device bmg` ISA metrics: grade A = matching metrics, not identical ISA (operands, immediates and order are not compared; identity needs an exact disassembly comparison); B heavy ops identical + no scratch increase + inst ±0.5% (needs a measurement); C anything else.
 - Also: cross-dump ISA, jit-set multiset, built-binary check (`.inc` + plugin `.so` + statically linked `ov_gpu_unit_tests`; false negative during linking), offline compile for a device you lack (`-device dg2` / `arl-h`, not execution), output checksum (hard-coded default == swept config, off switch == HEAD bits).
 - Workflow: freeze a snapshot (never overwrite it), reference by explicit SHA (never `HEAD`), 0 base mismatches when indexing dumps, rerun the tool's self-test (negative controls must DIFF) after changing it, built-binary check only after the build finished.
 - False-proof traps: strip the appended `/* Build Log ... */`; `grep spill` is meaningless (`-abortOnSpill` in every .asm) - read zeinfo `*scratch*/*spill*/*private*` and `numGRF`; a `sync` ± alone gives C and clears if send/dpas/math/load/store/CALL did not move and no barrier was added; `disable_mid_thread_preemption` flips at IGC's ~600-inst threshold; synthetic single-macro variants are valid only without host-dependent jit; compile with the kernel's runtime build options (`-device xe2` is the lnl-m iGPU).

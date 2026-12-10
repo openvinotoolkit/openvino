@@ -62,9 +62,9 @@ Undefined-behavior conditions of the spec (`cl_intel_subgroup_2d_block_io` §6.1
 | subgroup | size 16, full | - |
 | `coord.x` | multiple of 4 for 8b, multiple of 2 for 16b | - |
 | base address | 64 B aligned | **a base misaligned by 4/16/32/48 B reads correctly even without fixup if the pitch is a multiple of 16 B**; misaligned by 2 B gives wrong results |
-| width | 64..224 B, multiple of 4 (8/16b) | **the 224 B upper bound works even when violated**: f16 reads are correct with width 256 B and 1024 B. Relying on it is forbidden |
+| width | 64..2^24 B, multiple of 4 (8/16b) | f16 reads with width 256 B and 1024 B were correct; both widths are within the specified range |
 | pitch | >= width, multiple of 16 B | a row stride of 260 B / 264 B (not a multiple of 16) gives **wrong results** |
-| height | (0, 224] | HW fills OOB rows with 0 |
+| height | (0, 2^24] | HW fills OOB rows with 0 |
 
 - A host gate written as `row_bytes >= 64 && row_bytes % 64 == 0` is **stricter** than the spec. For a tensor whose pitch and base
   are integer multiples of the row, the spec effectively requires only `width >= 64` and `pitch % 16`, plus a base that the kernel can
@@ -83,7 +83,7 @@ All must pass before adding a new 2D block path or changing a gate.
 | 3 | For 8b transform, accept 32-row consumption / over-read; for transpose, use 32b | §4 | no 16-row variant |
 | 4 | width >= 64 B, multiple of 4 for 8b/16b | row-byte computation | UB |
 | 5 | Pitch a multiple of 16 B (the row stride including padding) | §2, §3.5 | **silent wrong result** (B70 measured) |
-| 6 | 64 B base alignment proven, or base fixup on (round down, x shift, width widening) | §3.2 | wrong result, or (on B70) correct by chance |
+| 6 | 64 B base alignment proven, or base fixup on (round down, x shift, width widening) with `width + prem <= pitch` still proven | §3.2 | wrong result, or (on B70) correct by chance; widened width > pitch is undefined behaviour |
 | 7 | With base fixup on a 32b (transpose) read, is the remainder `prem % 4 == 0` provable (x shifts in dwords) | host proof; otherwise no fixup and the strict gate | WRONG result, not a performance problem |
 | 8 | Unit of `coord.x` (8b = byte, 16b = half, 32b = dword) | code review | columns off by 1/2x |
 | 9 | Surface height clamped to the rows actually valid (unwritten rows, last tile) | height = valid rows | NaN from unwritten memory leaks into the output |
@@ -102,18 +102,24 @@ Check every spec rule separately before accepting the fallback.
 
 A single `row_bytes % 64` gate lumps three rules (width, pitch, base). If pitch and base offset are integer multiples of the row,
 `row_bytes % 16 == 0 && row_bytes >= 64` already implies the width and pitch rules; only the base alignment remains. Fix it in the kernel:
-round the base down to 64 B, shift x by the remainder, widen the surface by the remainder.
+round the base down to 64 B, shift x by the remainder, widen the surface by the remainder. The widened surface must still satisfy
+`pitch >= width`.
 
 ```c
 const uint prem = (uint)(as_long(src) & 63);                       // bytes below the 64 B boundary
 const global T *src_b2d = (const global T *)((const global char *)src - prem);
-const int width_b2d = width_bytes + (int)prem;                     // widen backwards
+const int width_b2d = width_bytes + (int)prem;                     // widen backwards; must stay <= pitch_bytes
 const int x0 = (int)(prem / sizeof(T));                            // shift in elements
 // read at (int2)(x0 + x, y) with width width_b2d; pitch and height unchanged
 ```
 
 - The widening extends **backwards** (to lower addresses), so columns past the valid row stay OOB and the HW fills them with 0;
   the next segment of a packed row does not leak in (same effect as a column guard).
+- The pitch is unchanged, so the gate must prove `width_bytes + prem <= pitch_bytes`. `prem` is known only at run time: for a base
+  that is a multiple of `a` bytes, `prem <= 64 - a` (48 for 16 B), so gate on `pitch_bytes >= width_bytes + 64 - a`, or on the
+  exact `prem` when the view offset is static. Tightly packed rows fail it: 80 B rows with an 80 B pitch and a view that starts at
+  the second row give `prem = 16`, width 96 > pitch 80; keep the fallback for them. Rows of 144 B with a 2304 B pitch (the case
+  below) pass. Device behaviour with width > pitch was not tested.
 - Prove that `base - prem` stays inside the allocation: true when the allocation base is 64 B aligned and the view base is
   `alloc_base + m * row`.
 - Cost: 2 ANDs hoisted out of the loop (MEASURED, B70 / B580: within 0.7%).
@@ -133,7 +139,7 @@ In a simple data format every OpenVINO pitch is a product of padded dimensions, 
 - `row % 16 == 0 && row >= 64` implies the pitch rules (`pitch % 16`, `pitch >= width`);
 - batch / feature / Y padding only **multiplies** the pitch;
 - pad-before folds into the input offset as an integer multiple of rows, so the base is off by a multiple of 16 B and the base fixup
-  (§3.2) recovers it exactly.
+  (§3.2) recovers it exactly when the pitch leaves the headroom §3.2 requires.
 
 So a gate that refuses any `data_padding` is stricter than needed: the condition is "simple format and X unpadded". Read
 `padding::_lower_size` / `_upper_size` / `_dynamic_dims_mask` of the X channel through `get_channel_index`, the same way `jitter.cpp` does.
