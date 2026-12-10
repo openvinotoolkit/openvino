@@ -501,6 +501,36 @@ TEST_F(RuntimeRequirementsCPU, smoke_CacheOfSameMajorVersionIsReused) {
     ov::test::utils::removeDir(cache_dir);
 }
 
+TEST_F(RuntimeRequirementsCPU, smoke_CacheEntryIsPerPrecisionHint) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    const std::string cache_dir = ov::test::utils::generateTestFilePrefix() + "_cpu_hint_cache";
+    const std::vector<ov::AnyMap> configs = {
+        {ov::hint::inference_precision(ov::element::f32)},
+        {ov::hint::inference_precision(ov::element::bf16)},
+        {ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY)},
+        {ov::hint::execution_mode(ov::hint::ExecutionMode::PERFORMANCE)},
+    };
+    const auto fresh_precision = [&](const ov::AnyMap& config) {
+        return core.compile_model(model, ov::test::utils::DEVICE_CPU, config)
+            .get_property(ov::hint::inference_precision);
+    };
+    ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+    for (const bool cached : {false, true}) {
+        for (const auto& config : configs) {
+            ov::Core cache_core;
+            cache_core.set_property(ov::cache_dir(cache_dir));
+            const auto compiled_model = cache_core.compile_model(model, ov::test::utils::DEVICE_CPU, config);
+            EXPECT_EQ(compiled_model.get_property(ov::hint::inference_precision), fresh_precision(config))
+                << config.begin()->first << " " << config.begin()->second.as<std::string>();
+            if (cached) {
+                EXPECT_TRUE(compiled_model.get_property(ov::loaded_from_cache));
+            }
+        }
+    }
+    ov::test::utils::removeFilesWithExt(cache_dir, "blob");
+    ov::test::utils::removeDir(cache_dir);
+}
+
 TEST_F(CompatibilityStringCPU, smoke_RMSRequiresAvx2) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
 #if defined(OPENVINO_ARCH_X86_64)

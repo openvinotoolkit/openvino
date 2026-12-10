@@ -25,6 +25,7 @@
 #    include "transformations/snippets/x64/op/brgemm_utils.hpp"
 #elif defined(OPENVINO_ARCH_ARM64)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
+#    include "openvino/runtime/system_conf.hpp"
 #elif defined(OPENVINO_ARCH_RISCV64)
 #    include "nodes/kernels/riscv64/cpu_isa_traits.hpp"
 #endif
@@ -70,6 +71,7 @@ const std::map<std::string_view, Predicate, std::less<>>& predicates() {
          [] {
              return dnnl::impl::cpu::aarch64::mayiuse(dnnl::impl::cpu::aarch64::asimd);
          }},
+        {capability::ov_dotprod, ov::with_cpu_arm_dotprod},
 #elif defined(OPENVINO_ARCH_RISCV64)
         {capability::ov_rvv,
          [] {
