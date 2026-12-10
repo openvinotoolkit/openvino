@@ -317,16 +317,19 @@ event::ptr primitive_inst::set_output_memory(memory::ptr mem_new, bool check, si
 
 void primitive_inst::rebind_reused_eltw_output() {
     // Called once from network::allocate_primitives(); later calls are no-ops.
-    if (!_reused_eltw_rebind_pending)
+    if (!_reused_eltw_rebind_pending) {
         return;
+    }
     _reused_eltw_rebind_pending = false;
     const void* ctor_ptr = _reused_eltw_ctor_dst_ptr;
     _reused_eltw_ctor_dst_ptr = nullptr;
-    if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || !_outputs[0])
+    if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || !_outputs[0]) {
         return;
+    }
     // _deps may not be built yet at this point (build_insts_deps() runs after allocate_primitives()); use the node graph.
-    if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size())
+    if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size()) {
         return;
+    }
     const auto dep_port = _node->get_dependency_with_port(_reused_eltw_dep_idx);
     const auto dep_inst = _network.get_primitive(dep_port.first->id());
     if (dep_port.second != 0) {
@@ -334,15 +337,18 @@ void primitive_inst::rebind_reused_eltw_output() {
                                << "; keep the constructor binding (F18/P1-M)" << std::endl;
         return;
     }
-    if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0])
+    if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0]) {
         return;
+    }
     // Rebind only while dst is still the buffer bound at construction time (compared by raw pointer, no memory::ptr is held).
-    if (_outputs[0]->buffer_ptr() != ctor_ptr)
+    if (_outputs[0]->buffer_ptr() != ctor_ptr) {
         return;
+    }
     auto& eng = get_network().get_engine();
     auto dep_mem = dep_inst->_outputs[0];
-    if (eng.is_the_same_buffer(*dep_mem, *_outputs[0]))
+    if (eng.is_the_same_buffer(*dep_mem, *_outputs[0])) {
         return;
+    }
     const auto& out_layout = _impl_params->get_output_layout(0);
 #ifndef NDEBUG
     OPENVINO_ASSERT(dep_mem->size() >= out_layout.bytes_count(),
@@ -355,8 +361,9 @@ void primitive_inst::rebind_reused_eltw_output() {
 }
 
 bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
-    if (idx < 0 || !_node)
+    if (idx < 0 || !_node) {
         return false;
+    }
     const fused_primitive_desc* fused_op_desc = nullptr;
     for (const auto& fused_op : _node->get_fused_primitives()) {
         if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == idx) {
@@ -364,18 +371,22 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
             break;
         }
     }
-    if (!fused_op_desc)
+    if (!fused_op_desc) {
         return false;
+    }
     const auto mode = fused_op_desc->typed_desc<eltwise>()->mode;
-    if (mode == eltwise_mode::sum)
+    if (mode == eltwise_mode::sum) {
         return true;
-    if (mode != eltwise_mode::prod)
+    }
+    if (mode != eltwise_mode::prod) {
         return false;
+    }
 #ifdef ENABLE_ONEDNN_FOR_GPU
     // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure (F17 C1), so the answer is taken from
     // the compiled attrs of the actual impl and verified against this node's own post-op list.
-    if (!_impl || !_impl->is_onednn())
+    if (!_impl || !_impl->is_onednn()) {
         return false;
+    }
     const auto& list = _impl_params->fused_desc_onednn;
     std::vector<post_op_kind> expected;
     expected.reserve(list.size());
@@ -415,12 +426,14 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
         default:
             break;
         }
-        if (e.op_type == onednn_post_op_type::binary_mul_inplace && e.mem_dep == static_cast<size_t>(idx))
+        if (e.op_type == onednn_post_op_type::binary_mul_inplace && e.mem_dep == static_cast<size_t>(idx)) {
             inplace_slot = expected.size();
+        }
         expected.push_back(kind);
     }
-    if (!inplace_slot)
+    if (!inplace_slot) {
         return false;
+    }
     return _impl->is_binary_mul_inplace_post_op(expected, *inplace_slot);
 #else
     return false;
