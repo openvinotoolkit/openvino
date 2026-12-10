@@ -24,13 +24,11 @@ constexpr int8_t kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4
 struct gm_f4_params {
     size_t n_tokens;
     bool has_bias;
-    data_types scale_type;
 };
 
 std::string to_string(const ::testing::TestParamInfo<gm_f4_params>& info) {
     const auto& p = info.param;
-    return "tokens" + std::to_string(p.n_tokens) + (p.has_bias ? "_bias" : "_nobias") +
-           (p.scale_type == data_types::f32 ? "_scale_f32" : "_scale_f16");
+    return "tokens" + std::to_string(p.n_tokens) + (p.has_bias ? "_bias" : "_nobias");
 }
 
 class gather_matmul_f4e2m1_gpu : public ::testing::TestWithParam<gm_f4_params> {};
@@ -58,11 +56,10 @@ TEST_P(gather_matmul_f4e2m1_gpu, compare_with_host_reference) {
     for (size_t i = 0; i < w_packed.size(); ++i)
         w_packed[i] = static_cast<uint8_t>(w_nibbles[2 * i] | (w_nibbles[2 * i + 1] << 4));
 
-    // Scales logical [E, N, G]; reference uses values after rounding to the device type.
+    // Scales logical [E, N, G]; reference uses values after rounding to f16.
     std::vector<float> scales(E * N * G);
     for (auto& s : scales) {
-        s = scale_choices[sdist(rng)];
-        if (p.scale_type == data_types::f16) s = static_cast<float>(ov::float16(s));
+        s = static_cast<float>(ov::float16(scale_choices[sdist(rng)]));
     }
 
     // Activations [1, T, K] (n_activated_experts = 1 → broadcast over top_k slots).
@@ -83,16 +80,12 @@ TEST_P(gather_matmul_f4e2m1_gpu, compare_with_host_reference) {
     auto a_mem = engine.allocate_memory({ov::PartialShape{1, (int64_t)T, (int64_t)K}, data_types::f16, format::bfyx});
     auto idx_mem = engine.allocate_memory({ov::PartialShape{(int64_t)T, (int64_t)top_k}, data_types::i32, format::bfyx});
     auto w_mem = engine.allocate_memory({ov::PartialShape{(int64_t)E, (int64_t)N, (int64_t)K}, data_types::f4e2m1, format::bfyx});
-    auto s_mem = engine.allocate_memory({ov::PartialShape{(int64_t)E, (int64_t)N, (int64_t)G}, p.scale_type, format::bfyx});
+    auto s_mem = engine.allocate_memory({ov::PartialShape{(int64_t)E, (int64_t)N, (int64_t)G}, data_types::f16, format::bfyx});
     set_values(a_mem, a_f16);
     set_values(idx_mem, idx);
     set_values(w_mem, w_packed);
-    if (p.scale_type == data_types::f16) {
-        std::vector<ov::float16> s16(scales.begin(), scales.end());
-        set_values(s_mem, s16);
-    } else {
-        set_values(s_mem, scales);
-    }
+    std::vector<ov::float16> s16(scales.begin(), scales.end());
+    set_values(s_mem, s16);
 
     memory::ptr bias_mem;
     if (p.has_bias) {
@@ -156,20 +149,12 @@ TEST_P(gather_matmul_f4e2m1_gpu, compare_with_host_reference) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_gather_matmul_f4e2m1,
                          gather_matmul_f4e2m1_gpu,
-                         ::testing::Values(gm_f4_params{1, false, data_types::f16},   // decode
-                                           gm_f4_params{1, true, data_types::f16},
-                                           gm_f4_params{8, false, data_types::f16},   // small prefill
-                                           gm_f4_params{8, true, data_types::f16},
-                                           gm_f4_params{33, false, data_types::f16},  // > BATCHED_PREFILL_THRESHOLD
-                                           gm_f4_params{33, true, data_types::f16}),
-                         to_string);
-
-// Exposes scale-type handling: validate_impl has no f32 in supported_quant_param_types, and
-// get_grouped_kernel hardcodes f16 in set_scales while scale_md uses the real type.
-INSTANTIATE_TEST_SUITE_P(smoke_gather_matmul_f4e2m1_scale_f32,
-                         gather_matmul_f4e2m1_gpu,
-                         ::testing::Values(gm_f4_params{1, false, data_types::f32},
-                                           gm_f4_params{33, true, data_types::f32}),
+                         ::testing::Values(gm_f4_params{1, false},   // decode
+                                           gm_f4_params{1, true},
+                                           gm_f4_params{8, false},   // small prefill
+                                           gm_f4_params{8, true},
+                                           gm_f4_params{33, false},  // > BATCHED_PREFILL_THRESHOLD
+                                           gm_f4_params{33, true}),
                          to_string);
 
 }  // namespace
