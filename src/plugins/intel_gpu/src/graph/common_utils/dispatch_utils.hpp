@@ -22,9 +22,11 @@ enum class ChannelName : uint8_t { X = 0, Y = 1, Z = 2, W = 3, U = 4, V = 5, FEA
 size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim);
 
 // Throws when the local size `lws` of kernel `kernel_id` exceeds a work-group limit of the device: the per-dimension
-// limits (get_max_work_item_size) or max_work_group_size. A local size the runtime chooses (an empty lws or one with a
-// zero) is not checked. It is the ocl_v2 counterpart of kernel_selector's KernelBase::CheckDispatchData(), limited to
-// the limits every device enforces: OpenCL 2.0 allows a global size that the local size does not divide.
+// limits (get_max_work_item_size) or max_work_group_size. An empty lws, which leaves the work-group size to the
+// runtime, is not checked, nor is one holding a 0: that is invalid in a dimension with work-items, not a size the
+// runtime chooses, and is left to the backend to report. It is the ocl_v2 counterpart of kernel_selector's
+// KernelBase::CheckDispatchData(), limited to the limits every device enforces: OpenCL 2.0 allows a global size that
+// the local size does not divide.
 void check_work_group_limits(const std::string& kernel_id, const std::vector<size_t>& lws, const cldnn::device_info& info);
 
 std::vector<size_t> get_optimal_lws(const std::vector<size_t>& gws,

@@ -22,7 +22,10 @@ size_t get_max_work_item_size(const cldnn::device_info& info, size_t dim) {
 }
 
 void check_work_group_limits(const std::string& kernel_id, const std::vector<size_t>& lws, const cldnn::device_info& info) {
-    // Nothing to check against for a device that reports no work-group limit, or for a local size the runtime chooses.
+    // Nothing to check against for a device that reports no work-group limit or for an empty local size, which leaves
+    // the work-group size to the runtime. A local size holding a 0 is not one the runtime chooses: no backend reads it
+    // so. It is invalid in a dimension that has work-items (OpenCL refuses it with CL_INVALID_WORK_GROUP_SIZE, and the
+    // Level Zero stream divides the global size by it), but this check leaves it to the backend.
     if (info.max_work_group_size == 0 || lws.empty() || std::find(lws.begin(), lws.end(), size_t{0}) != lws.end()) {
         return;
     }
