@@ -210,7 +210,7 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
         if ((scale_dt != Datatype::F16 && scale_dt != Datatype::F32) || scale.Feature().v != 1 || scale.GetFirstElementOffset() != 0) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
-        if (!(scale.LogicalSize() == 1 || (scale.LogicalSize() == wo && scale.Batch().v == wo && !scale.PitchesDifferFromLogicalDims()))) {
+        if (scale.LogicalSize() != 1 && (scale.LogicalSize() != wo || scale.Batch().v != wo || scale.PitchesDifferFromLogicalDims())) {
             DO_NOT_USE_THIS_KERNEL(params.layerID);
         }
         if (fc_params.has_decompression_zp && !fc_params.scalar_zp) {
@@ -220,7 +220,7 @@ bool FullyConnected_GEMV::Validate(const Params& params) const {
                 zp.GetFirstElementOffset() != 0) {
                 DO_NOT_USE_THIS_KERNEL(params.layerID);
             }
-            if (!(zp.LogicalSize() == 1 || (zp.LogicalSize() == wo && zp.Batch().v == wo && !zp.PitchesDifferFromLogicalDims()))) {
+            if (zp.LogicalSize() != 1 && (zp.LogicalSize() != wo || zp.Batch().v != wo || zp.PitchesDifferFromLogicalDims())) {
                 DO_NOT_USE_THIS_KERNEL(params.layerID);
             }
         }
