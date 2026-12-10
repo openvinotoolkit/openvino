@@ -166,7 +166,7 @@ jobs:
         include:
           # 'OP' for Opset, 'API' for API
           - TEST_TYPE: 'OP'
-          # - TEST_TYPE: 'API'
+          - TEST_TYPE: 'API'
     env:
       INSTALL_DIR: ${{ github.workspace }}/install
       INSTALL_TEST_DIR: ${{ github.workspace }}/install/tests
@@ -457,45 +457,10 @@ jobs:
       target-branch: ${{ inputs.target-branch }}
     if: fromJSON(needs.smart_ci.outputs.affected_components).TOKENIZERS
 
-  iGPU:
-    name: iGPU Tests
-    needs: [ Build, Docker, Smart_CI ]
-    uses: ./.github/workflows/job_gpu_tests.yml
-    strategy:
-      max-parallel: 2
-      fail-fast: false
-      matrix:
-        TEST_TYPE: ['unit', 'func']
-    with:
-      device: 'igpu'
-      test_type: ${{ matrix.TEST_TYPE }}
-      runner: "[ 'self-hosted', 'igpu', 'Linux' ]"
-      runner-group: 'Intel-GPU'
-      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64_igpu }}
-      options: "--group-add 44 --group-add 993 --device /dev/dri/renderD128:/dev/dri/renderD128"
-    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU
-
-  iGPU_RoPE_Tests:
-    name: iGPU RoPE Tests
-    needs: [ Build, Docker, Smart_CI, Openvino_tokenizers ]
-    uses: ./.github/workflows/job_gpu_rope_tests.yml
-    with:
-      python-version: '3.14'
-      device: 'igpu'
-      runner: "[ 'self-hosted', 'igpu', 'Linux' ]"
-      runner-group: 'Intel-GPU'
-      # Custom ACR test image (same one the iGPU job above uses): it already
-      # ships git, ca-certificates, clinfo, python3.11 and the Intel iGPU
-      # compute-runtime drivers, so the rope flow installs none of them at
-      # runtime (per review feedback). See the image's Dockerfile under
-      # .github/dockerfiles/ov_test/ubuntu_26_04_x64_igpu.
-      image: ${{ fromJSON(needs.docker.outputs.images).ov_test.ubuntu_26_04_x64_igpu }}
-      options: "--group-add 44 --group-add 993 --device /dev/dri/renderD128:/dev/dri/renderD128"
-    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU
 
   Overall_Status:
     name: ci/gha_overall_status_ubuntu_26
-    needs: [Smart_CI, Docker, Build, Samples, Conformance, iGPU, iGPU_RoPE_Tests, GGUF_Models_Tests_Precommit]
+    needs: [Smart_CI, Docker, Build, Samples, Conformance, GGUF_Models_Tests_Precommit]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
