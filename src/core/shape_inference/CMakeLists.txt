@@ -101,6 +101,7 @@ target_sources(${TARGET_NAME}
     ${SHAPE_INFER_INCLUDE_DIR}/pa_kv_reorder_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/pad_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_attention_shape_inference.hpp
+    ${SHAPE_INFER_INCLUDE_DIR}/multi_head_latent_attention_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_causal_conv1d_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_gated_delta_net_shape_inference.hpp
     ${SHAPE_INFER_INCLUDE_DIR}/paged_selective_ssm_shape_inference.hpp

@@ -161,7 +161,10 @@ std::optional<std::vector<MatchedBranch>> match_branches(const ov::Output<ov::No
         const auto& branch = branches.emplace_back(MatchedBranch{block, matcher.get_pattern_value_map()});
         const auto& reference = branches.front();
         if (i == 0) {
-            const auto gather = ov::as_type_ptr<ov::op::util::GatherBase>(branch.get("gather")->get_node_shared_ptr());
+            const auto gather_output = branch.get("gather");
+            OPENVINO_ASSERT(gather_output, "BatchReplicatedBranches: matched branch has no Gather anchor");
+            const auto gather = ov::as_type_ptr<ov::op::util::GatherBase>(gather_output->get_node_shared_ptr());
+            OPENVINO_ASSERT(gather, "BatchReplicatedBranches: matched Gather has an unexpected type");
             if (gather->get_input_shape(0)[gather->get_axis()] != replica_count) {
                 return std::nullopt;
             }
@@ -199,7 +202,10 @@ bool batch_replicated_branches(const std::shared_ptr<ov::op::v0::Concat>& output
 
     // Branch i gathers slice i of data, so the stacked slices are data with the replica axis moved to the front.
     // Transpose is needed only when a dim before the replica axis is not 1, otherwise Reshape keeps the order
-    const auto gather = ov::as_type_ptr<ov::op::util::GatherBase>(reference.get("gather")->get_node_shared_ptr());
+    const auto gather_output = reference.get("gather");
+    OPENVINO_ASSERT(gather_output, "BatchReplicatedBranches: matched reference branch has no Gather anchor");
+    const auto gather = ov::as_type_ptr<ov::op::util::GatherBase>(gather_output->get_node_shared_ptr());
+    OPENVINO_ASSERT(gather, "BatchReplicatedBranches: matched Gather has an unexpected type");
     ov::Output<ov::Node> data = gather->input_value(0);
     const auto& data_shape = data.get_shape();
     const auto replica_axis = static_cast<size_t>(gather->get_axis());
