@@ -22,7 +22,7 @@ inline std::shared_ptr<ov::Model> recurrent_model(const RecurrentOptions& option
                                                  ov::element::Type type = ov::element::f32) {
     using namespace ov::opset13;
     using Value = ov::Output<ov::Node>;
-    constexpr int64_t tokens = 16, heads = 2, key_width = 32, value_width = 32;
+    constexpr int64_t tokens = 16, heads = 3, key_width = 32, value_width = 48;
     const ov::Shape q_shape{1, tokens, heads, key_width}, v_shape{1, tokens, heads, value_width};
     const ov::Shape state_shape{1, heads, key_width, value_width}, scalar_shape{1, tokens, heads};
     auto integer = [](std::initializer_list<int64_t> values) {

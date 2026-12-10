@@ -130,12 +130,13 @@ shape-inference selection, set `OV_GPU_ALLOW_NEW_SHAPE_INFER=YES` for both runs.
 The existing kernel accumulates the recurrence in FP32. The substitution changes
 reduction/rounding order and is not bit-exact: validate same-input outputs and
 the complete action pipeline before deployment. Standalone kernel timing is
-not a full-model speedup guarantee. Focused tests are selected with
-`--gtest_filter=RecurrentGatedDeltaNetGPU.*`. Set `KAIROS_PREFILL_IR` to the
-prefill XML path to enable the optional real-model matcher test; synthetic
-tests do not require model checkpoints. Runtime tests remain in the functional
-suite; direct pattern/reference-model checks are in the GPU transformation unit
-suite (`--gtest_filter=*RecurrentGDNTransformationTest*:*RecurrentGatedDeltaNetTransformation*`).
+not a full-model speedup guarantee. Select runtime tests in `ov_gpu_func_tests`
+with `--gtest_filter=RecurrentGatedDeltaNetGPU.*`. Select direct
+pattern/reference-model checks in `ov_gpu_unit_tests` with
+`--gtest_filter=*RecurrentGDNTransformationTest*:*RecurrentGatedDeltaNetTransformation*`.
+For that unit-suite filter, set `KAIROS_PREFILL_IR` to the prefill XML path to
+enable the optional real-model matcher test. Synthetic tests in either suite
+do not require model checkpoints.
 
 ## Troubleshooting / Debugging
 * [Debug utils](./docs/gpu_debug_utils.md)

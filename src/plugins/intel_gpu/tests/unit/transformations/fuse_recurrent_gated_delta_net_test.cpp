@@ -10,6 +10,7 @@
 #include "openvino/op/paged_gated_delta_net.hpp"
 #include "plugin/transformations/fuse_recurrent_gated_delta_net.hpp"
 #include "recurrent_gated_delta_net.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace {
 
@@ -26,18 +27,21 @@ std::shared_ptr<ov::Model> reference_model(ov::element::Type type) {
         return Constant::create(ov::element::i32, {values.size()}, values);
     };
     auto state = std::make_shared<Broadcast>(
-        Constant::create(type, {}, {0}), Constant::create(ov::element::i64, {4}, {2, 2, 32, 32}));
+        Constant::create(type, {}, {0}), Constant::create(ov::element::i64, {4}, {2, 3, 48, 32}));
     auto fused = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(
-        reshape(loop->input_value(7).get_node_shared_ptr()->input_value(0), {16, 2, 32}),
-        reshape(loop->input_value(4), {16, 2, 32}),
-        reshape(loop->input_value(5), {16, 2, 32}),
+        reshape(loop->input_value(7).get_node_shared_ptr()->input_value(0), {16, 3, 32}),
+        reshape(loop->input_value(4), {16, 3, 32}),
+        reshape(loop->input_value(5), {16, 3, 48}),
         state,
-        reshape(loop->input_value(3).get_node_shared_ptr()->input_value(0), {16, 2}),
-        reshape(loop->input_value(6), {16, 2}),
+        reshape(loop->input_value(3).get_node_shared_ptr()->input_value(0), {16, 3}),
+        reshape(loop->input_value(6), {16, 3}),
         metadata({0, 16}), metadata({0, 1}), metadata({0, 2}), metadata({0}), metadata({0}),
         false, 1e-6f, 1e-6f);
+    fused->get_rt_info()[ov::intel_gpu::recurrent_gdn_stateless] = true;
+    if (type == ov::element::f32)
+        ov::disable_conversion(fused, ov::element::f16);
     return std::make_shared<ov::Model>(
-        ov::OutputVector{reshape(fused, {1, 16, 2, 32})}, source->get_parameters());
+        ov::OutputVector{reshape(fused, {1, 16, 3, 48})}, source->get_parameters());
 }
 
 class RecurrentGDNTransformationTest
@@ -56,6 +60,7 @@ TEST_P(RecurrentGDNTransformationTest, MatchesOnlyStatelessExportedRecurrence) {
     model_ref = variant == -1 ? reference_model(type) : model->clone();
     manager.register_pass<ov::intel_gpu::FuseRecurrentGatedDeltaNet>();
     comparator.enable(FunctionsComparator::CONST_VALUES);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
 INSTANTIATE_TEST_SUITE_P(
