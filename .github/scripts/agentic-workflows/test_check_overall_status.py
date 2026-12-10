@@ -3,7 +3,7 @@
 
 import json
 import os
-import subprocess
+import subprocess  # nosec B404 - test only: used for mocks and exception types
 import tempfile
 import unittest
 from pathlib import Path
