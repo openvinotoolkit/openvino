@@ -452,20 +452,21 @@ bool onednn_eltwise_fusing_helpers::forward_view_chain_is_visible_or_concat_slot
 // outer dependency is `outer_dep_idx`. Keyed by mem_dep, not by position (the list is reordered/pruned by post-op optimization).
 bool onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(const program_node& node, int32_t outer_dep_idx, eltwise_mode mode) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    for (const auto& e : node.get_fused_primitives_onednn()) {
+    return std::ranges::any_of(node.get_fused_primitives_onednn(), [&](const auto& e) {
         if (e.mem_dep != static_cast<size_t>(outer_dep_idx)) {
             return false;
         }
         if (mode == eltwise_mode::sum) {
             return e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum;
         }
-    }
+        return e.op_type == onednn_post_op_type::binary_mul_inplace;
+    });
 #else
     (void)node;
     (void)outer_dep_idx;
     (void)mode;
-#endif
     return false;
+#endif
 }
 
 onednn_eltwise_fusing_helpers::sum_downgrade_reason onednn_eltwise_fusing_helpers::frozen_sum_downgrade_reason(const program_node& n,
