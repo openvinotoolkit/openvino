@@ -127,7 +127,6 @@ const std::vector<ov::AnyMap> cachingProperties = {
     {ov::intel_npu::batch_compiler_mode_settings("batch-compile-method=unroll")},
     {ov::intel_npu::batch_mode(ov::intel_npu::BatchMode::COMPILER)},
     {ov::intel_npu::compilation_mode("ReferenceSW")},
-    {ov::intel_npu::compilation_mode_params("dummy-op-replacement=true")},
     {ov::intel_npu::compiler_dynamic_quantization()},
     {ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::DRIVER)},
     {ov::intel_npu::dma_engines(1)},

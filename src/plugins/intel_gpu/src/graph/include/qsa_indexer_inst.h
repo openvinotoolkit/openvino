@@ -22,7 +22,7 @@ public:
         return get_dependency(index);
     }
 
-    // The output shapes follow the input shapes only, no input values are read on the host
+    // Output shapes come from input layouts only; key_length stays in GPU memory, so no host readback.
     std::vector<size_t> get_shape_infer_dependencies() const override {
         return {};
     }

@@ -22,7 +22,7 @@ public:
         return get_dependency(index);
     }
 
-    // The output shapes follow the query shape only, no input values are read on the host
+    // Output shape is derived from layouts only, so no host readback.
     std::vector<size_t> get_shape_infer_dependencies() const override {
         return {};
     }

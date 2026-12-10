@@ -22,8 +22,7 @@ public:
         return get_dependency(index);
     }
 
-    // The output shapes follow the index query shape only. With the default (all inputs), shape inference waited for
-    // every input to be computed on the GPU, a host sync in each QSA layer of every decode step.
+    // Output shapes come from the index_query layout only, so no host readback.
     std::vector<size_t> get_shape_infer_dependencies() const override {
         return {};
     }
