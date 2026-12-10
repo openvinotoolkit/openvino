@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "HTTPError: HTTP Error 504: Gateway Time-out while downloading model weights via urllib.request.urlretrieve (easyocr download_and_unzip)|Network",
+  "signature_hash": "c63673cc03e8c537",
+  "title": "test_easyocr detector fails with HTTP 504 Gateway Time-out downloading model weights",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-10T23:04:16Z",
+  "last_seen": "2026-12-10T23:04:16Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48656330722"
+  ],
+  "affected_commits": [
+    "7f2a7b7df940092445710f40092082f6bba2383c"
+  ],
+  "recent_timestamps": [
+    "2026-12-10T23:04:16Z"
+  ]
+}

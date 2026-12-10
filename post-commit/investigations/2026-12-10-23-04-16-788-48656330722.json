@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-23-04-16-788-48656330722",
+  "timestamp": "2026-12-10T23:04:16Z",
+  "run_id": "48656330722",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48656330722",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "7f2a7b7df940092445710f40092082f6bba2383c",
+  "pr_number": "40975",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40975",
+  "author": null,
+  "category": "Network",
+  "title": "test_easyocr detector fails with HTTP 504 Gateway Time-out downloading model weights",
+  "signature": "HTTPError: HTTP Error 504: Gateway Time-out while downloading model weights via urllib.request.urlretrieve (easyocr download_and_unzip)|Network",
+  "signature_hash": "c63673cc03e8c537",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 11 passed: TestEasyOCRConvertModel::test_convert_model[CPU-detector] raised HTTPError 504 while easyocr downloaded its detector weights"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 only because the PyTorch Models tests job failed; no independent error"
+    }
+  ],
+  "key_errors": [
+    "FAILED install/tests/model_hub_tests/pytorch/test_easyocr.py::TestEasyOCRConvertModel::test_convert_model[CPU-detector] - multiprocessing.context.ProcessError: detector running failed:",
+    "E   File \"/venv/lib/python3.11/site-packages/easyocr/utils.py\", line 628, in download_and_unzip\nE     urlretrieve(url, zip_path, reporthook=reporthook)",
+    "E   HTTPError: HTTP Error 504: Gateway Time-out",
+    "==== 1 failed, 11 passed, 46 skipped, 1792 deselected in 200.45s (0:03:20) ====",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test calls easyocr.Reader(['en']), which downloads detector weights with plain urllib.request.urlretrieve and no retry or backoff. The upstream model host returned HTTP 504 Gateway Time-out during that download. The multiprocessing wrapper turned it into a ProcessError, failing the only PyTorch model test that needs the network download. The commit only touches src/plugins/intel_gpu (1 file) and nothing on the model-hub test path, so this is a transient external failure, not a regression.",
+  "reproduction_steps": "N/A for the 504 itself (transient upstream error, not reproducible on demand). To exercise the same code path with network access: pip install easyocr==1.7.2, then python3 -m pytest tests/model_hub_tests/pytorch/test_easyocr.py -k detector.",
+  "recommended_actions": [
+    "Re-run the failed PyTorch Models tests job; the other 11 tests passed and the 504 is transient.",
+    "Add retry with backoff around EasyOCR weight downloads in tests/model_hub_tests/pytorch/test_easyocr.py, or pre-populate the EasyOCR model directory in CI so one upstream 504 does not fail the job.",
+    "If EasyOCR 504s recur, track the signature in this pattern record and consider mirroring the detector weights."
+  ],
+  "prevention_strategies": "Cache the EasyOCR model directory in CI, retry network downloads with backoff, and keep network-only model tests isolated so one upstream gateway error does not fail the whole PyTorch Models job.",
+  "historical_context": "No existing pattern has this signature. Related but distinct: 4dd69b5f0be10a15 (HF Hub 429 rate limit, External Service), 8788a3eff93ab889 (GitHub 504 cloning openvino.genai, Network), 77303b969eadbc6a (ArtifactService request timeouts, Network). All were transient upstream failures, like this one."
+}
