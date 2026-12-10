@@ -153,6 +153,18 @@ static constexpr Property<float> sparse_weights_decompression_rate{"CPU_SPARSE_W
  * different node therefore see remote memory access latency and reduced NUMA locality. To keep
  * locality, bind each application thread to the node of the stream it is expected to use, or limit
  * the model to one NUMA node.
+ * @note Every stream runs exactly one thread: there is no intra-op parallelism inside an inference.
+ * ov::inference_num_threads therefore does not set threads per stream. It is ignored under
+ * ov::hint::performance_mode(LATENCY) and otherwise only caps the number of streams, e.g.
+ * ov::inference_num_threads(8) yields up to 8 streams of 1 thread. get_property(ov::inference_num_threads)
+ * on the compiled model reports the resolved total thread count (equal to the stream count), not the
+ * requested value.
+ * @note Only infer() runs on the calling thread. start_async() still dispatches to the internal worker
+ * threads, but those workers now run one thread per stream, unpinned, with the stream count planned
+ * for this property, so asynchronous throughput and latency can differ from a model compiled without
+ * it. Callbacks still run on the CPU callback executor.
+ * @note cancel() is observed at node boundaries, not inside a running kernel. A cancelled infer()
+ * returns to its calling thread (throwing ov::Cancelled) after the currently executing node finishes.
  */
 static constexpr Property<bool> multi_app_thread_sync_execution{"CPU_MULTI_APP_THREAD_SYNC_EXECUTION"};
 
