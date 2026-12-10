@@ -566,9 +566,9 @@ bool ov::npuw::GQACompiledModel::has_dynamic_max_seq_len(const std::shared_ptr<c
     return false;
 }
 
-std::unordered_map<std::string, size_t> ov::npuw::GQACompiledModel::find_dynamic_kv_cache_output_axes(
+std::map<ov::Output<const ov::Node>, size_t> ov::npuw::GQACompiledModel::find_dynamic_kv_cache_output_axes(
     const std::vector<ov::Output<const ov::Node>>& outer_outputs) {
-    std::unordered_map<std::string, size_t> result;
+    std::map<ov::Output<const ov::Node>, size_t> result;
     for (const auto& output : outer_outputs) {
         const auto& full_name = output.get_node()->get_friendly_name();
         // ONNX frontend appends "/sink_port_0" to Result names; match before the first '/'.
@@ -582,7 +582,7 @@ std::unordered_map<std::string, size_t> ov::npuw::GQACompiledModel::find_dynamic
             // No resolvable capacity axis; get_tensor() will fall back.
             continue;
         }
-        result.emplace(full_name, *axis);
+        result.emplace(output, *axis);
     }
     return result;
 }
@@ -976,14 +976,14 @@ void ov::npuw::GQAInferRequest::init_dynamic_ports_locked(const ov::ICompiledMod
     const auto& output_axes = m_compiled_model->m_dynamic_kv_cache_output_axes;
     const auto& present_to_past = m_compiled_model->m_present_to_past_param_names;
     for (size_t i = 0; i < outer_outputs.size(); ++i) {
-        const auto& name = outer_outputs[i].get_node()->get_friendly_name();
-        const auto axis_it = output_axes.find(name);
+        const auto& port = outer_outputs[i];
+        const auto axis_it = output_axes.find(port);
         if (axis_it == output_axes.end()) {
             continue;
         }
         OPENVINO_ASSERT(i < inner_outputs.size(), "Output port index is out of range in inner infer request");
+        const auto& name = port.get_node()->get_friendly_name();
         PresentOutput output;
-        output.outer_port = outer_outputs[i];
         output.inner_port = inner_outputs[i];
         output.axis = axis_it->second;
         output.static_shape = inner_outputs[i].get_shape();
@@ -995,7 +995,7 @@ void ov::npuw::GQAInferRequest::init_dynamic_ports_locked(const ov::ICompiledMod
                 output.past = &past_it->second;
             }
         }
-        m_present_outputs.emplace(name, std::move(output));
+        m_present_outputs.emplace(port, std::move(output));
     }
 }
 
@@ -1194,7 +1194,7 @@ void copy_valid_kv_cache_prefix(const ov::SoPtr<ov::ITensor>& inner_tensor,
 }  // namespace
 
 void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
-    for (auto& [name, output] : m_present_outputs) {
+    for (auto& [port, output] : m_present_outputs) {
         if (std::holds_alternative<PresentOutput::BoundDirectly>(output.storage)) {
             continue;
         }
@@ -1231,7 +1231,7 @@ void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
                     caller->tensor->set_shape(shape);
                 } catch (const std::exception& ex) {
                     OPENVINO_THROW("GQA present output '",
-                                   name,
+                                   port.get_node()->get_friendly_name(),
                                    "' was bound with shape ",
                                    bound_shape,
                                    " and can't take the result shape ",
@@ -1278,8 +1278,7 @@ ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_tensor(const ov::Output<co
         return tensor;
     }
 
-    if (const auto output_it = m_present_outputs.find(name);
-        output_it != m_present_outputs.end() && output_it->second.outer_port == port) {
+    if (const auto output_it = m_present_outputs.find(port); output_it != m_present_outputs.end()) {
         const auto& output = output_it->second;
         if (const auto* caller = std::get_if<PresentOutput::CopyToCaller>(&output.storage)) {
             return caller->tensor;
@@ -1303,8 +1302,7 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     const auto& name = port.get_node()->get_friendly_name();
     GQA_TRACE("GQAInferRequest::set_tensor(port='" << name << "', shape=" << tensor->get_shape() << ")");
 
-    if (const auto output_it = m_present_outputs.find(name);
-        output_it != m_present_outputs.end() && output_it->second.outer_port == port) {
+    if (const auto output_it = m_present_outputs.find(port); output_it != m_present_outputs.end()) {
         // The caller binds its own present buffer.
         auto& output = output_it->second;
         if (fits_static_port(*tensor, name, output.inner_port, output.static_shape, output.axis, "present output")) {

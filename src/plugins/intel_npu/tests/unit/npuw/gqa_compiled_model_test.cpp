@@ -2027,8 +2027,14 @@ TEST_F(GQACompiledModelTest, ShortCallerBoundPresentOutputIsFilledFromTheStaticB
         const auto replacement = state->tensors.at("present_keys_0");
         ASSERT_NE(replacement._ptr, full_present._ptr);
         ASSERT_EQ(replacement->get_shape(), full_shape);
+        std::fill_n(static_cast<ov::float16*>(replacement->data()), replacement->get_size(), ov::float16{42.f});
         ASSERT_NO_THROW(request->infer());
         EXPECT_EQ(request->get_tensor(present_key_port)._ptr, short_present._ptr);
+        EXPECT_TRUE(is_kv_cache_prefix_of(short_present, replacement, axis));
+        const auto* old_data = static_cast<const ov::float16*>(full_present->data());
+        for (size_t i = 0; i < full_present->get_size(); ++i) {
+            EXPECT_EQ(old_data[i], ov::float16(7.f + static_cast<float>(i)));
+        }
     }
 }
 
@@ -2146,6 +2152,38 @@ TEST_F(GQACompiledModelTest, RejectsForeignDynamicPortsWithMatchingNames) {
         EXPECT_THROW(request.get_tensor(*port), ov::Exception);
         EXPECT_THROW(request.set_tensor(*port, tensor), ov::Exception);
     }
+}
+
+TEST_F(GQACompiledModelTest, BindsDynamicAndStaticResultsWithTheSameFriendlyNameSeparately) {
+    auto model = build_gqa_model_with_dynamic_kv_cache(2);
+    auto constant = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 2}, {0.f});
+    auto static_result = std::make_shared<ov::op::v0::Result>(constant);
+    static_result->set_friendly_name("present_keys_0");
+    model->add_results({static_result});
+
+    auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+        model,
+        m_plugin,
+        ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+        fake_inner_factory());
+    ov::npuw::GQAInferRequest request(compiled);
+    ov::Output<const ov::Node> dynamic_port, static_port;
+    for (const auto& port : compiled->outputs()) {
+        if (port.get_node()->get_friendly_name() == "present_keys_0") {
+            (port.get_partial_shape().is_dynamic() ? dynamic_port : static_port) = port;
+        }
+    }
+    ASSERT_TRUE(dynamic_port.get_node());
+    ASSERT_TRUE(static_port.get_node());
+
+    auto shape = dynamic_port.get_partial_shape();
+    shape[2] = 4;
+    auto dynamic_tensor = make_f16_kv_cache_tensor(shape.to_shape());
+    auto static_tensor = make_f16_kv_cache_tensor(static_port.get_shape());
+    ASSERT_NO_THROW(request.set_tensor(dynamic_port, dynamic_tensor));
+    ASSERT_NO_THROW(request.set_tensor(static_port, static_tensor));
+    EXPECT_EQ(request.get_tensor(dynamic_port)._ptr, dynamic_tensor._ptr);
+    EXPECT_EQ(request.get_tensor(static_port)._ptr, static_tensor._ptr);
 }
 
 TEST(GQACompiledModelCopyKvCachePrefixTest, CopiesPrefixAlongAxis2LeftAligned) {
@@ -2597,10 +2635,12 @@ TEST(GQACompiledModelPresentAxisTest, FindsDynamicPresentOutputsAtAxis2) {
         outputs.emplace_back(node, 0);
     }
     auto axes = ov::npuw::GQACompiledModel::find_dynamic_kv_cache_output_axes(outputs);
-    ASSERT_EQ(axes.count("present_keys_0"), 1u);
-    ASSERT_EQ(axes.count("present_values_0"), 1u);
-    EXPECT_EQ(axes.at("present_keys_0"), 2u);
-    EXPECT_EQ(axes.at("present_values_0"), 2u);
+    ASSERT_EQ(axes.size(), 2u);
+    for (const auto& [port, axis] : axes) {
+        const auto& name = port.get_node()->get_friendly_name();
+        EXPECT_TRUE(name == "present_keys_0" || name == "present_values_0");
+        EXPECT_EQ(axis, 2u);
+    }
 }
 
 TEST(GQACompiledModelPresentAxisTest, IgnoresFullyStaticPresentOutputs) {
@@ -2629,8 +2669,9 @@ TEST(GQACompiledModelPresentAxisTest, MatchesSinkPortSuffixedFriendlyName) {
         outputs.emplace_back(node, 0);
     }
     auto axes = ov::npuw::GQACompiledModel::find_dynamic_kv_cache_output_axes(outputs);
-    ASSERT_EQ(axes.count("present_keys_0/sink_port_0"), 1u);
-    EXPECT_EQ(axes.at("present_keys_0/sink_port_0"), 2u);
+    EXPECT_TRUE(std::any_of(axes.begin(), axes.end(), [](const auto& entry) {
+        return entry.first.get_node()->get_friendly_name() == "present_keys_0/sink_port_0" && entry.second == 2;
+    }));
 }
 
 TEST(GQACompiledModelPresentAxisTest, MatchesDotStylePresentNamingScheme) {
@@ -2652,10 +2693,12 @@ TEST(GQACompiledModelPresentAxisTest, MatchesDotStylePresentNamingScheme) {
         outputs.emplace_back(node, 0);
     }
     auto axes = ov::npuw::GQACompiledModel::find_dynamic_kv_cache_output_axes(outputs);
-    ASSERT_EQ(axes.count("present.0.key"), 1u);
-    ASSERT_EQ(axes.count("present.0.value"), 1u);
-    EXPECT_EQ(axes.at("present.0.key"), 2u);
-    EXPECT_EQ(axes.at("present.0.value"), 2u);
+    ASSERT_EQ(axes.size(), 2u);
+    for (const auto& [port, axis] : axes) {
+        const auto& name = port.get_node()->get_friendly_name();
+        EXPECT_TRUE(name == "present.0.key" || name == "present.0.value");
+        EXPECT_EQ(axis, 2u);
+    }
 }
 
 // find_present_to_past_param_names() derives the present->past mapping from the GQA

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,7 +62,6 @@ private:
     // A dynamic-axis present output: where it lives on the inner request, the past input
     // it continues (if known), and its tensor.
     struct PresentOutput {
-        ov::Output<const ov::Node> outer_port;
         ov::Output<const ov::Node> inner_port;
         size_t axis = 0;
         ov::Shape static_shape;
@@ -77,9 +77,9 @@ private:
         // another handle: the inner request already holds the tensor.
         std::variant<std::monostate, DenseResult, BoundDirectly, CopyToCaller> storage;
     };
-    // Every dynamic-axis port by name. Filled once, when the inner request is created.
+    // Filled once, when the inner request is created.
     mutable std::unordered_map<std::string, DynamicInput> m_dynamic_inputs;
-    mutable std::unordered_map<std::string, PresentOutput> m_present_outputs;
+    mutable std::map<ov::Output<const ov::Node>, PresentOutput> m_present_outputs;
     // Inner port of the GQA op's TOTAL_SEQUENCE_LENGTH Parameter, if resolved.
     mutable std::optional<ov::Output<const ov::Node>> m_total_seq_len_inner_port;
 
@@ -131,7 +131,7 @@ public:
 
     // Scans `outer_outputs` for present_key/present_value ports with a single dynamic
     // axis (output-side mirror of m_dynamic_kv_cache_axes). Exposed for testing.
-    static std::unordered_map<std::string, size_t> find_dynamic_kv_cache_output_axes(
+    static std::map<ov::Output<const ov::Node>, size_t> find_dynamic_kv_cache_output_axes(
         const std::vector<ov::Output<const ov::Node>>& outer_outputs);
 
     // Maps each present_key/present_value Result's name to its past_key/past_value
@@ -211,7 +211,7 @@ private:
     std::unordered_map<std::string, size_t> m_dynamic_kv_cache_axes;
     // present_key/present_value outer output name -> axis. Not serialized: cheaply
     // re-derivable from the outer output ports on both compile and import paths.
-    std::unordered_map<std::string, size_t> m_dynamic_kv_cache_output_axes;
+    std::map<ov::Output<const ov::Node>, size_t> m_dynamic_kv_cache_output_axes;
     // TOTAL_SEQUENCE_LENGTH Parameter name, if resolved. Used to compute an accurate
     // present_key/present_value length instead of mirroring past_key/past_value's own
     // (stale) length. Derived from the real model on first compile and serialized across
