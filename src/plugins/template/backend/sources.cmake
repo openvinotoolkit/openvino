@@ -81,6 +81,7 @@ set(OPS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/ops/lstm_cell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/matrix_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/mod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ops/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ops/multiply.cpp

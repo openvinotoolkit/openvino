@@ -134,6 +134,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/minimum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/multi_head_latent_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiply.cpp
