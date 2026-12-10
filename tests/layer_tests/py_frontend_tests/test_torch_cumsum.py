@@ -31,7 +31,8 @@ def test_cumsum_dtype(capture, dtype, explicit_dtype, monkeypatch):
     program = torch.export.export(model, (x,)) if capture == "export" else torch.jit.script(model)
     monkeypatch.setattr(torch.export.ExportedProgram, "run_decompositions",
                         lambda *args, **kwargs: pytest.fail("Conversion must not run decompositions"))
-    converted = ov.convert_model(program, example_input=(x,) if capture == "script" else None)
+    converted = ov.convert_model(program, example_input=(x,) if capture == "script" else None,
+                                 dynamo=capture == "export")
     expected = model(x).numpy()
     assert converted.output(0).get_element_type().to_dtype() == expected.dtype
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
@@ -47,7 +48,7 @@ def test_cumsum_out_dtype(dtype):
     x = torch.tensor([0, 1, 1, 0, 1], dtype=dtype)
     out = torch.zeros(5, dtype=torch.int32)
     model = Model()
-    converted = ov.convert_model(torch.jit.script(model), example_input=(x, out))
+    converted = ov.convert_model(torch.jit.script(model), example_input=(x, out), dynamo=False)
     assert converted.output(0).get_element_type() == ov.Type.i32
     compiled = ov.Core().compile_model(converted, "CPU")
     inputs = {port: tensor.numpy() for port, tensor in zip(compiled.inputs, (x, out))}
@@ -64,7 +65,7 @@ def test_cumsum_scripted_branch_dtype(dtype):
 
     x = torch.tensor([[0.25, 0.5, 0.75], [1.25, 1.5, 1.75]], dtype=dtype)
     model = Model()
-    converted = ov.convert_model(torch.jit.script(model), example_input=(x, torch.tensor(True)))
+    converted = ov.convert_model(torch.jit.script(model), example_input=(x, torch.tensor(True)), dynamo=False)
     compiled = ov.Core().compile_model(converted, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
     for condition in (False, True):
         expected = model(x, torch.tensor(condition)).numpy()
