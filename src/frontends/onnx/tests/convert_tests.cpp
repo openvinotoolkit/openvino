@@ -152,6 +152,18 @@ TEST(ONNXFeConvertException, exception_if_multi_head_attention_bias_with_packed_
                     testing::HasSubstr("'bias' input is not supported together with packed key/value"));
 }
 
+TEST(ONNXFeConvertException, exception_if_bernoulli_input_type_unsupported) {
+    OV_EXPECT_THROW(convert_model("bernoulli_wrong_input_type.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("Unsupported input type i32"));
+}
+
+TEST(ONNXFeConvertException, exception_if_bernoulli_dtype_unsupported) {
+    OV_EXPECT_THROW(convert_model("bernoulli_wrong_dtype.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("Unsupported dtype string"));
+}
+
 TEST(ONNXFeConvertException, exception_if_multi_head_attention_value_without_key) {
     OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_22_bad_value_without_key.onnx"),
                     ov::AssertFailure,
