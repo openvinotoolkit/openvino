@@ -1,9 +1,3 @@
-<!--
-Thank you for contributing to OpenVINO!
-Please keep this PR in draft while implementation or validation is in progress.
-See CONTRIBUTING_PR.md for detailed preparation and validation guidance.
-For items that are not applicable or cannot be completed, please explain why.
--->
 
 ### Details:
  - *item1*
@@ -12,23 +6,20 @@ For items that are not applicable or cannot be completed, please explain why.
 ### Tickets:
  - *ticket-id*
 
-### AI Assistance:
- - *AI assistance used: no / yes*
- - *If yes, summarize how AI was used and what human validation was performed (build/tests/manual checks).*
- - *For AI-generated code or PR content, we recommend using the relevant [OpenVINO skills](https://github.com/openvinotoolkit/openvino/tree/master/.claude/skills). Please list the skills used, if any.*
- - *Please follow the [AI Usage Policy](https://github.com/openvinotoolkit/openvino/blob/master/AI_USAGE_POLICY.md).*
 
-### Local Validation:
- - *Platform and build configuration: OS, architecture, device, and relevant build options.*
- - *Affected unit tests: commands or filters and results.*
- - *Affected functional tests: commands or filters and results.*
- - *Tests not run or not applicable: reasons and remaining validation needs.*
+### Ready for Review:
+Before opening a PR please refer to [CONTRIBUTING_PR.md](CONTRIBUTING_PR.md)
+Please check completed items. For non-applicable items, add "N/A" and a short
+reason beside the item. Leave incomplete items unchecked and explain any
+limitations below. Unchecked items are expected while this PR is in draft.
 
-### Performance and Accuracy:
- - *For performance or accuracy fixes: before-and-after performance and accuracy data for the affected workloads.*
- - *Reproduction details: baseline revision, hardware/software configuration, models or inputs, precision, metrics, and commands.*
- - *If either measurement is not applicable or unavailable, please explain why.*
+- [ ] Implementation and relevant validation are finalized.
+- [ ] I used AI to generate code or prepare this PR and followed the [AI Usage Policy](AI_USAGE_POLICY.md).
+- [ ] I used relevant [OpenVINO skills](.claude/skills) and described the AI assistance and human validation above.
+- [ ] Before opening this PR, I ran an AI-assisted review using the [OpenVINO code review skill](.claude/skills/code-review/SKILL.md).
+- [ ] I considered the AI review findings, addressed relevant remarks, and explained any remaining concerns.
+- [ ] I ran affected unit and functional tests locally on at least one available platform and recorded the commands, configuration, and results above.
+- [ ] For performance or accuracy fixes, I provided before-and-after performance and accuracy data and reproduction details above.
 
-### Review Preparation:
- - *Before opening this PR, we recommend an AI-assisted review using the [OpenVINO code review skill](https://github.com/openvinotoolkit/openvino/blob/master/.claude/skills/code-review/SKILL.md) and, when applicable, the [public API review skill](https://github.com/openvinotoolkit/openvino/blob/master/.claude/skills/ov-public-api-review/SKILL.md).*
- - *Review summary: skills used, relevant findings addressed, and any remaining concerns or review limitations.*
+### Exceptions and Remaining Validation:
+- *Please explain any non-applicable items, unavailable tools or tests, and remaining concerns.*
