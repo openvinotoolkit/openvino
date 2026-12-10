@@ -2420,7 +2420,7 @@ INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_perf_prefill_heads, page
     disable_reference_compare(paged_attention_test_params{ {{4096, 0}}, 8, 1, 512, 512, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }),
 }));
 
-INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_perf_cm, xattention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_cm_perf, xattention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // prefill-only
     disable_reference_compare(paged_attention_test_params{ {{4096, 0}}, 32, 8, 128, 128, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{256} }),
     disable_reference_compare(paged_attention_test_params{ {{4096, 4*1024}}, 32, 8, 128, 128, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{256} }),
@@ -2702,7 +2702,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_shared_kv_cache, shared_kv_cache_test, ::testing:
 }));
 
 // CM (XAttention) path
-INSTANTIATE_TEST_SUITE_P(smoke_shared_kv_cache_cm, shared_kv_cache_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+INSTANTIATE_TEST_SUITE_P(smoke_cm_shared_kv_cache, shared_kv_cache_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // Decode: 1 token, past=32
     paged_attention_test_params{ {{1, 32}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
     // Decode: 1 token, past=64
