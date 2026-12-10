@@ -28,8 +28,15 @@
 //
 // Depends on:
 //     nvidia/compat_common.cl   the cl_khr_fp16 pragma (the half overloads; they need no compat_half.cl built-in)
+//
+// OpenCL C 2.0 and later only. Below it the compiler declares no work_group_* built-ins, so the forwarding overloads
+// would call them through implicit declarations, which it accepts only with a warning ("is invalid in OpenCL") and
+// rejects under -Werror. OpenVINO's own kernels are built with -cl-std=CL2.0 or later, but a custom kernel is built with
+// the options it gives, and without -cl-std the compiler uses OpenCL C 1.2. Such a kernel cannot call the collectives
+// anyway. The NVIDIA compiler declares them under -cl-std=CL3.0 too, without __opencl_c_work_group_collective_functions,
+// so OpenCL C 3.0 keeps this file.
 
-#ifdef __NV_CL_C_VERSION
+#if defined(__NV_CL_C_VERSION) && __OPENCL_C_VERSION__ >= 200
 
 // %laneid does not change while a work-item runs, so this asm is not volatile and repeated reads may be folded.
 static inline uint ov_nv_laneid(void){
@@ -179,4 +186,4 @@ static inline half __attribute__((overloadable)) work_group_broadcast(half x, si
 #undef work_group_reduce_min
 #define work_group_reduce_min ov_nv_work_group_reduce_min
 
-#endif // __NV_CL_C_VERSION
+#endif // defined(__NV_CL_C_VERSION) && __OPENCL_C_VERSION__ >= 200
