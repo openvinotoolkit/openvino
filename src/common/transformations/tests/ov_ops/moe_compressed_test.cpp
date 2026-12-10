@@ -9,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <sstream>
+#include <tuple>
 
 #include "openvino/core/model.hpp"
 #include "openvino/core/op_extension.hpp"
@@ -200,13 +201,13 @@ TEST(MOECompressedConfigTest, ActivationMustMatchGate) {
     auto moe = find_moe_compressed(gateless);
     ASSERT_NE(moe, nullptr);
     config.activation_type = MOE::Activation_type::SWIGLU;
-    EXPECT_THROW(std::make_shared<MOECompressed>(moe->input_values(), config), ov::Exception);
+    EXPECT_THROW(std::ignore = std::make_shared<MOECompressed>(moe->input_values(), config), ov::Exception);
 
     auto gated = build_moe_compressed_model(config, false);
     moe = find_moe_compressed(gated);
     ASSERT_NE(moe, nullptr);
     config.activation_type = MOE::Activation_type::RELU_SQUARED;
-    EXPECT_THROW(std::make_shared<MOECompressed>(moe->input_values(), config), ov::Exception);
+    EXPECT_THROW(std::ignore = std::make_shared<MOECompressed>(moe->input_values(), config), ov::Exception);
 }
 
 // MOE without a gate (GEMM2_ACT) takes the GEMM3 inputs with an empty gate weight, and rejects a real one
@@ -227,10 +228,12 @@ TEST(MOEConfigTest, Gemm2ActTakesAnEmptyGate) {
     config.expert_type = MOE::Expert_type::GEMM2_ACT;
     config.activation_type = MOE::Activation_type::RELU_SQUARED;
 
-    auto moe = std::make_shared<MOE>(ov::OutputVector{hidden_states, routing_weights, topk_idx, empty_gate, up, down},
-                                     config);
+    auto moe =
+        std::make_shared<MOE>(ov::OutputVector{hidden_states, routing_weights, topk_idx, empty_gate, up, down}, config);
     EXPECT_EQ(moe->get_output_partial_shape(0), hidden_states->get_output_partial_shape(0));
-    EXPECT_THROW(std::make_shared<MOE>(ov::OutputVector{hidden_states, routing_weights, topk_idx, gate, up, down}, config),
-                 ov::Exception)
+    EXPECT_THROW(
+        std::ignore =
+            std::make_shared<MOE>(ov::OutputVector{hidden_states, routing_weights, topk_idx, gate, up, down}, config),
+        ov::Exception)
         << "GEMM2_ACT must reject a gate weight";
 }

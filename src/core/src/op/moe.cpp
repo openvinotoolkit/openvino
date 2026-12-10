@@ -81,10 +81,10 @@ void MOE::validate_and_infer_types() {
     // GEMM2_ACT has no gate: input 3 is empty and the expert count comes from the up weights
     size_t first_weight = 3;
     if (m_config.expert_type == Expert_type::GEMM2_ACT) {
-        NODE_VALIDATION_CHECK(this,
-                              get_input_element_type(3) == ov::element::dynamic &&
-                                  get_input_partial_shape(3) == ov::PartialShape{0},
-                              "GEMM2_ACT has no gate, so input 3 must be empty");
+        NODE_VALIDATION_CHECK(
+            this,
+            get_input_element_type(3) == ov::element::dynamic && get_input_partial_shape(3) == ov::PartialShape{0},
+            "GEMM2_ACT has no gate, so input 3 must be empty");
         first_weight = 4;
     }
     NODE_VALIDATION_CHECK(this, get_input_partial_shape(first_weight).is_static(), "Weights must have static shape.");
