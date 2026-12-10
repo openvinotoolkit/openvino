@@ -125,10 +125,21 @@ void validate_handle(const ov_onnx_graph_iterator_t* handle) {
     FRONT_END_GENERAL_CHECK(!error, "ONNX graph iterator: ", error.value_or(""));
 }
 
-/// Client graph context. Owns `ctx` (calls release) for top-level graphs, borrows it for nested graphs.
+class NodeHandle;
+
+/// Client graph context. Owns `ctx` (calls release) for top-level graphs. A nested graph borrows `ctx` from the node
+/// whose attribute holds it and keeps that node alive, so everything that refers to the nested graph (its iterator,
+/// decoders and their nodes) also keeps every enclosing node and the top-level context alive.
 class GraphContext {
 public:
-    GraphContext(const ov_onnx_graph_iterator_api_t* api, void* ctx, bool owned) : m_api(api), m_ctx(ctx), m_owned(owned) {}
+    GraphContext(const ov_onnx_graph_iterator_api_t* api,
+                 void* ctx,
+                 bool owned,
+                 std::shared_ptr<const NodeHandle> parent = nullptr)
+        : m_api(api),
+          m_ctx(ctx),
+          m_owned(owned),
+          m_parent(std::move(parent)) {}
 
     ~GraphContext() {
         // `release` sits at a fixed position in every version of the table, so this is safe before validation.
@@ -168,6 +179,8 @@ private:
     const ov_onnx_graph_iterator_api_t* m_api;
     void* m_ctx;
     bool m_owned;
+    // Destroyed after the destructor body, so the parent node is released after this context.
+    std::shared_ptr<const NodeHandle> m_parent;
 };
 
 /// A node acquired from the client; released when the last decoder or nested graph that uses it is destroyed.
@@ -255,6 +268,11 @@ void OwnedTensorMetaInfo::assign(const ov_onnx_gi_tensor_t& tensor) {
         break;
     }
     case OV_ONNX_GI_DATA_STRINGS:
+        FRONT_END_GENERAL_CHECK(info.m_element_type == ov::element::string,
+                                "ONNX graph iterator: tensor '",
+                                name,
+                                "' has STRINGS data but element type ",
+                                info.m_element_type);
         info.m_tensor_data_any = to_strings(tensor.data.strings.data, tensor.data.strings.count, "string tensor");
         // For non-raw data the FE expects the element count.
         info.m_tensor_data_size = tensor.data.strings.count;
@@ -343,8 +361,7 @@ private:
 
 class CGraphIterator : public GraphIterator {
 public:
-    /// \param parent  for a nested graph, the node whose attribute holds it (keeps the borrowed graph alive)
-    CGraphIterator(std::shared_ptr<const GraphContext> graph, std::shared_ptr<const NodeHandle> parent);
+    explicit CGraphIterator(std::shared_ptr<const GraphContext> graph);
 
     size_t size() const override {
         return m_size;
@@ -367,7 +384,6 @@ public:
 
 private:
     std::shared_ptr<const GraphContext> m_graph;
-    std::shared_ptr<const NodeHandle> m_parent;
     size_t m_input_count = 0;
     size_t m_output_count = 0;
     size_t m_size = 0;
@@ -377,8 +393,9 @@ private:
 GraphIterator::Ptr make_nested_graph_iterator(const ov_onnx_graph_iterator_t* handle,
                                               std::shared_ptr<const NodeHandle> parent) {
     validate_handle(handle);
-    std::shared_ptr<const GraphContext> graph = std::make_shared<GraphContext>(handle->api, handle->ctx, false);
-    return std::make_shared<CGraphIterator>(std::move(graph), std::move(parent));
+    std::shared_ptr<const GraphContext> graph =
+        std::make_shared<GraphContext>(handle->api, handle->ctx, false, std::move(parent));
+    return std::make_shared<CGraphIterator>(std::move(graph));
 }
 
 class CDecoderOperation : public DecoderBaseOperation {
@@ -476,6 +493,10 @@ CDecoderOperation::CDecoderOperation(std::shared_ptr<const NodeHandle> node_hand
     m_op_type = to_std_string(node.op_type);
     m_name = to_std_string(node.name);
     m_domain = to_std_string(node.domain);
+    // The operator registry keys the default domain as "".
+    if (m_domain == "ai.onnx") {
+        m_domain.clear();
+    }
     FRONT_END_GENERAL_CHECK(!m_op_type.empty(), "ONNX graph iterator: node '", m_name, "' has no op_type");
     FRONT_END_GENERAL_CHECK(node.opset_version >= 0,
                             "ONNX graph iterator: node '",
@@ -505,12 +526,12 @@ CDecoderOperation::CDecoderOperation(std::shared_ptr<const NodeHandle> node_hand
                                 "ONNX graph iterator: node '",
                                 m_name,
                                 "' has an attribute without a name");
-        const bool inserted = m_attributes.emplace(std::move(attr_name), &attribute).second;
+        const bool inserted = m_attributes.emplace(attr_name, &attribute).second;
         FRONT_END_GENERAL_CHECK(inserted,
                                 "ONNX graph iterator: node '",
                                 m_name,
                                 "' has duplicate attribute '",
-                                to_std_string(attribute.name),
+                                attr_name,
                                 "'");
     }
 }
@@ -589,9 +610,7 @@ ov::Any CDecoderOperation::get_attribute(const std::string& name) const {
     return nullptr;
 }
 
-CGraphIterator::CGraphIterator(std::shared_ptr<const GraphContext> graph, std::shared_ptr<const NodeHandle> parent)
-    : m_graph(std::move(graph)),
-      m_parent(std::move(parent)) {
+CGraphIterator::CGraphIterator(std::shared_ptr<const GraphContext> graph) : m_graph(std::move(graph)) {
     const auto& api = m_graph->api();
     m_input_count = api.get_input_count(m_graph->ctx());
     m_output_count = api.get_output_count(m_graph->ctx());
@@ -669,7 +688,7 @@ GraphIterator::Ptr make_graph_iterator(const ov_onnx_graph_iterator_t* handle) {
     // Take ownership before validating, so that every exit path releases the client context.
     std::shared_ptr<const GraphContext> graph = std::make_shared<GraphContext>(handle->api, handle->ctx, true);
     validate_handle(handle);
-    return std::make_shared<CGraphIterator>(std::move(graph), nullptr);
+    return std::make_shared<CGraphIterator>(std::move(graph));
 }
 
 }  // namespace ov::frontend::onnx

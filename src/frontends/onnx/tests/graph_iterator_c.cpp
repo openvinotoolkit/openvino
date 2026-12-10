@@ -139,11 +139,12 @@ public:
                   std::vector<ov_onnx_gi_tensor_t> inputs,
                   std::vector<ov_onnx_gi_tensor_t> outputs,
                   std::vector<ov_onnx_gi_attribute_t> attributes = {},
-                  int64_t opset_version = 13) {
+                  int64_t opset_version = 13,
+                  const std::string& domain = "") {
         ov_onnx_gi_node_t node{};
         node.op_type = m_storage.str(op_type);
         node.name = m_storage.str(op_type + "_" + std::to_string(m_nodes.size()));
-        node.domain = "";
+        node.domain = m_storage.str(domain);
         node.opset_version = opset_version;
         node.input_count = inputs.size();
         node.inputs = m_storage.array(std::move(inputs));
@@ -387,6 +388,21 @@ TEST(FrontEndGraphIteratorCTest, converts_empty_raw_initializer_without_data_poi
     test_case.run();
 }
 
+TEST(FrontEndGraphIteratorCTest, accepts_ai_onnx_as_default_domain) {
+    auto graph = std::make_unique<TestGraph>();
+    const auto x = graph->tensor("X", onnx_float, {2});
+    const auto y = graph->tensor("Y", onnx_float, {2});
+    graph->add_input(x);
+    graph->add_output(y);
+    graph->add_node("Relu", {x}, {y}, {}, 13, "ai.onnx");
+
+    const auto model = load_and_convert(std::move(graph));
+    ov::test::TestCase test_case(model);
+    test_case.add_input<float>({-1.f, 2.f});
+    test_case.add_expected_output<float>(ov::Shape{2}, {0.f, 2.f});
+    test_case.run();
+}
+
 TEST(FrontEndGraphIteratorCTest, reports_dynamic_rank_and_dimensions) {
     auto graph = std::make_unique<TestGraph>();
     auto a = graph->tensor("A", onnx_float, {});
@@ -617,6 +633,48 @@ INSTANTIATE_TEST_SUITE_P(FrontEndGraphIteratorCTest,
                              return info.param ? std::string("then_branch") : std::string("else_branch");
                          });
 
+// In partial conversion an op without a translator keeps its decoder in the model. Inside an If body, that decoder
+// has to keep the If node and the top-level context alive after the input model is gone.
+TEST(FrontEndGraphIteratorCTest, nested_decoders_keep_enclosing_graphs_alive) {
+    auto graph = std::make_unique<TestGraph>();
+    const auto cond = graph->tensor("cond", onnx_bool, {});
+    const auto x = graph->tensor("X", onnx_float, {2});
+    const auto y = graph->tensor("Y", onnx_float, {2});
+    graph->add_input(cond);
+    graph->add_input(x);
+    graph->add_output(y);
+
+    auto then_branch = std::make_unique<TestGraph>(graph->counters());
+    const auto then_out = then_branch->tensor("then_out", onnx_float, {2});
+    then_branch->add_output(then_out);
+    then_branch->add_node("OpWithoutTranslator", {x}, {then_out});
+    auto else_branch = std::make_unique<TestGraph>(graph->counters());
+    const auto else_out = else_branch->tensor("else_out", onnx_float, {2});
+    else_branch->add_output(else_out);
+    else_branch->add_node("Identity", {x}, {else_out});
+
+    auto then_attr = graph->graph_attribute("then_branch", std::move(then_branch));
+    auto else_attr = graph->graph_attribute("else_branch", std::move(else_branch));
+    graph->add_node("If", {cond}, {y}, {then_attr, else_attr});
+    const auto counters = graph->counters();
+
+    std::shared_ptr<ov::Model> model;
+    {
+        const auto frontend = onnx_frontend();
+        const ov_onnx_graph_iterator_t handle = graph->handle();
+        static_cast<void>(graph.release());
+        const auto input_model = frontend->load(&handle);
+        model = frontend->convert_partially(input_model);
+    }
+    ASSERT_NE(model, nullptr);
+    EXPECT_GT(counters->acquired_nodes, counters->released_nodes) << "No decoder outlived the input model";
+    EXPECT_EQ(counters->released, 0) << "The top-level context was released while a nested decoder was alive";
+
+    model.reset();
+    EXPECT_EQ(counters->released, 1);
+    EXPECT_EQ(counters->acquired_nodes, counters->released_nodes);
+}
+
 TEST(FrontEndGraphIteratorCTest, accepts_valid_source_provenance) {
     auto graph = make_add_graph([](TestGraph& g) {
         auto b = g.raw_tensor<float>("B", onnx_float, {2}, {1.f, 2.f});
@@ -717,6 +775,14 @@ INSTANTIATE_TEST_SUITE_P(
                              t.data.raw.data = nullptr;
                          },
                          "no data pointer"},
+        InvalidGraphCase{"strings_for_non_string_type",
+                         [](TestGraph& g, ov_onnx_gi_tensor_t& t) {
+                             t.data_kind = OV_ONNX_GI_DATA_STRINGS;
+                             t.data.strings.count = 2;
+                             t.data.strings.data = g.storage().array(
+                                 std::vector<ov_onnx_gi_string_t>{g.storage().bytes("a"), g.storage().bytes("b")});
+                         },
+                         "has STRINGS data but element type"},
         InvalidGraphCase{"reserved_memory_location",
                          [](TestGraph&, ov_onnx_gi_tensor_t& t) {
                              t.data_kind = OV_ONNX_GI_DATA_EXTERNAL;
