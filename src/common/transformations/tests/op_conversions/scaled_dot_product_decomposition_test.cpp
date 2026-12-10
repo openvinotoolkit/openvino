@@ -454,7 +454,8 @@ TEST_F(TransformationTestsF, ScaledDotProductAttentionDecompositionIntegerKeyVal
     }
 }
 
-namespace {
+// Not in an anonymous namespace: GCC rejects the hidden visibility that the RTTI macro gives to an internal type.
+namespace sdpa_decomposition_test {
 // Sets the parameter types of the model after the decomposition, as when a model is decomposed before they are
 // known. Validation fails if a MatMul of the decomposition then gets operands of different types.
 class RefineParameterTypes : public ov::pass::ModelPass {
@@ -474,7 +475,9 @@ public:
 private:
     std::vector<element::Type> m_types;
 };
+}  // namespace sdpa_decomposition_test
 
+namespace {
 // Query, key, value, attention mask and scale, of the given types.
 ParameterVector make_sdpa_parameters(const std::vector<element::Type>& types) {
     const std::vector<PartialShape> shapes{{1, 32, 32}, {1, 32, 32}, {1, 32, 32}, {1, 32, 32}, {1}};
@@ -496,7 +499,7 @@ void decompose_then_refine(std::shared_ptr<ov::Model>& model,
     const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(p[0], p[1], p[2], p[3], p[4], false);
     model = std::make_shared<ov::Model>(OutputVector{sdpa}, p);
     manager.register_pass<ov::pass::ScaledDotProductAttentionDecomposition>();
-    manager.register_pass<RefineParameterTypes>(after);
+    manager.register_pass<sdpa_decomposition_test::RefineParameterTypes>(after);
 
     const auto r = make_sdpa_parameters(after);
     const auto ref = scaled_dot_product_attention_decomposition(r[0],
