@@ -4,10 +4,12 @@
 
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <utility>
 
-#include "moe_gemm_base.hpp"
+#include "../primitive_ocl_base.hpp"
+#include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -19,16 +21,23 @@ namespace ov::intel_gpu::ocl {
 #define MOE_INTERNAL_BUFFER_EXPERT_MASK_BATCH              5   // expert_mask_batch
 #define MOE_INTERNAL_BUFFER_EXPERT_MASK_TOPK               6   // expert_mask_topk
 #define MOE_INTERNAL_BUFFER_ACTIVATED_EXPERT_IDS           7   // experts_ids for each activated expert
-#define MOE_INTERNAL_BUFFER_TOKEN_START_OFFSET_PER_EXPERT  8   // token start offset idx (input gather tokens) for each activated expert
-#define MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT 9   // token len (input gather tokens) for each activated expert
-#define MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT           10  // token idx per expert
-#define MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM         11  // num_actual_used_experts
-#define MOE_INTERNAL_BUFFER_GROUPED_OFFSETS                12  // int32_t cumulative end-offsets per expert for OneDNN grouped GEMM
-#define MOE_INTERNAL_BUFFER_ROW_LUT                        13  // gathered row index per (token, topk), inverse of token idx per expert
+#define MOE_INTERNAL_BUFFER_TOKEN_LEN_PER_ACTIVATED_EXPERT 8   // token len (input gather tokens) for each activated expert
+#define MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT           9   // token idx per expert
+#define MOE_INTERNAL_BUFFER_ACTUAL_USED_EXPERT_NUM         10  // num_actual_used_experts
+#define MOE_INTERNAL_BUFFER_GROUPED_OFFSETS                11  // int32_t cumulative end-offsets per expert for OneDNN grouped GEMM
+#define MOE_INTERNAL_BUFFER_ROW_LUT                        12  // gathered row index per (token, topk), inverse of token idx per expert
+// Dynamically quantized activations of the expert GEMMs: the int8 values of the gathered rows (the GEMM input) live in
+// buffer 2 and those of the hidden states, one row per token, in buffer 1, which the down projection writes only after
+// the gather.
+#define MOE_INTERNAL_BUFFER_DQ_HIDDEN_STATES        MOE_INTERNAL_BUFFER_DOWN_OUTPUT  // int8 hidden states
+#define MOE_INTERNAL_BUFFER_DQ_GEMM_INPUT_SCALES    13                               // per-group dequantization scales of the int8 gathered rows
+#define MOE_INTERNAL_BUFFER_DQ_HIDDEN_STATES_SCALES 14                               // per-group dequantization scales of the int8 hidden states
+#define MOE_INTERNAL_BUFFER_INT3_TILES              15                               // {expert, first row} per prefill row tile of the u3 expert GEMMs
 
-#define ENABLE_MOE_MICRO_GEMM_POST_PROC_SILU_MUL 1
-
-enum class MoE3GemmMicroKernelType : uint8_t { MLP_GATE = 0, MLP_UP = 1, MLP_DOWN = 2 };
+// Scale / zero point slots of an offloaded layer (gate/up/down), at fixed indices so that they keep the loaded experts
+#define MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS 16
+#define MOE_INTERNAL_BUFFER_OTD_ZP_SLOTS    19
+#define MOE_INTERNAL_BUFFER_OTD_END         22
 
 enum class MOE3GemmInputIndex : uint8_t {
     HIDDEN_STATES = 0,
@@ -57,11 +66,28 @@ enum class MOE3GemmInputIndex : uint8_t {
     SHARED_GATE_GATE_WEIGHT = 21
 };
 
-struct moe_3gemm_config {
-    int32_t weight_group_size = -1;
-    bool has_batch_dim = false;  // 0 - pa, 1 - non-pa
-};
+struct MoE3GemmRuntimeParams : public ImplRuntimeParams {};
 
-struct MoE3GemmRuntimeParams : public MoEGemmRuntimeParams {};
+// Weight group size of a projection with K = k. group_size == SIZE_MAX means per-channel compression: a single group
+// spans the whole K
+inline size_t get_group_size(const cldnn::MOECompressed::Config& config, size_t k) {
+    return config.group_size == std::numeric_limits<size_t>::max() ? k : config.group_size;
+}
+
+// Selects the gate activation MOE_GATE_ACT of moe_gate_activation.cl (SwiGLU by default)
+inline void add_gate_activation_jit(JitConstants& jit, ov::op::internal::MOE::Activation_type activation_type) {
+    switch (activation_type) {
+    case ov::op::internal::MOE::Activation_type::SWIGLU:
+        break;
+    case ov::op::internal::MOE::Activation_type::GEGLU_TANH:
+        jit.make("GATE_ACT_GELU_TANH", 1);
+        break;
+    case ov::op::internal::MOE::Activation_type::GEGLU_ERF:
+        jit.make("GATE_ACT_GELU_ERF", 1);
+        break;
+    default:
+        OPENVINO_THROW("MoE: unsupported gate activation ", static_cast<int>(activation_type));
+    }
+}
 
 }  // namespace ov::intel_gpu::ocl
