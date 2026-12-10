@@ -2925,13 +2925,55 @@ TEST(RemoteTensor, smoke_RejectRoiCopyToInsufficientShape) {
     EXPECT_EQ(larger.get_shape(), shape);
     EXPECT_EQ(output, (std::vector<uint8_t>{22, 33, 99, 99, 66, 77, 99, 99}));
 
+    ov::Tensor multi_batch(type, {2, 2, 2}, output.data());
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_to(multi_batch), ov::Exception, "does not fit destination tensor shape");
+
     const ov::Shape expanded_shape{1, 2, 2};
-    roi.set_shape(expanded_shape);
     std::vector<uint8_t> expanded_output(4);
     ov::Tensor expanded(type, expanded_shape, expanded_output.data());
     roi.copy_to(expanded);
     EXPECT_EQ(expanded.get_shape(), expanded_shape);
     EXPECT_EQ(expanded_output, (std::vector<uint8_t>{22, 33, 66, 77}));
+
+    roi.set_shape(expanded_shape);
+    std::fill(expanded_output.begin(), expanded_output.end(), 0);
+    ov::Tensor unexpanded(type, {2, 2}, expanded_output.data());
+    roi.copy_to(unexpanded);
+    EXPECT_EQ(unexpanded.get_shape(), (ov::Shape{2, 2}));
+    EXPECT_EQ(expanded_output, (std::vector<uint8_t>{22, 33, 66, 77}));
+}
+
+TEST(RemoteTensor, smoke_CopyRoiToRemoteWithLeadingSingleton) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::f32;
+    const ov::Shape owner_shape{2, 4};
+    std::vector<float> input{1.25f, 2.5f, 3.75f, 4.5f, 5.25f, 6.5f, 7.75f, 8.5f};
+    auto owner = context.create_tensor(type, owner_shape);
+    owner.copy_from(ov::Tensor(type, owner_shape, input.data()));
+    ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
+
+    const ov::Shape destination_shape{1, 2, 3};
+    const std::vector<float> expected{2.5f, 3.75f, -1.0f, 6.5f, 7.75f, -1.0f};
+    auto destination = context.create_tensor(type, destination_shape);
+    std::vector<float> output(6, -1.0f);
+    ov::Tensor host(type, destination_shape, output.data());
+    destination.copy_from(host);
+    roi.copy_to(destination);
+    EXPECT_EQ(destination.get_shape(), destination_shape);
+    destination.copy_to(host);
+    EXPECT_EQ(output, expected);
+
+    roi.set_shape({1, 2, 2});
+    const ov::Shape unexpanded_shape{2, 3};
+    auto unexpanded = context.create_tensor(type, unexpanded_shape);
+    std::fill(output.begin(), output.end(), -1.0f);
+    ov::Tensor unexpanded_host(type, unexpanded_shape, output.data());
+    unexpanded.copy_from(unexpanded_host);
+    roi.copy_to(unexpanded);
+    EXPECT_EQ(unexpanded.get_shape(), unexpanded_shape);
+    unexpanded.copy_to(unexpanded_host);
+    EXPECT_EQ(output, expected);
 }
 
 TEST(RemoteTensor, smoke_CopyRoiWithStridedHostTensor) {
@@ -2984,6 +3026,16 @@ TEST(RemoteTensor, smoke_CopyPackedRowsWithHostStride) {
     EXPECT_EQ(strided_output, (std::vector<uint8_t>{0x87, 0x65, 0x99, 0x43, 0x21, 0x99}));
 }
 
+TEST(RemoteTensor, smoke_RejectPackedRemoteRoiCopies) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    auto owner = context.create_tensor(ov::element::u4, {3, 4});
+    ov::RemoteTensor roi(owner, {1, 0}, {2, 4});
+    ov::Tensor host(ov::element::u4, roi.get_shape());
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_to(host), ov::Exception, "ROI copy is not supported for sub-byte element type");
+    OV_EXPECT_THROW_HAS_SUBSTRING(roi.copy_from(host), ov::Exception, "ROI copy is not supported for sub-byte element type");
+}
+
 TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
@@ -3002,6 +3054,20 @@ TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
     ov::Tensor host(type, shape, output.data());
     owner.copy_to(host);
     EXPECT_EQ(output, initial);
+}
+
+TEST(RemoteTensor, smoke_CopyEmptyTensorWithoutHostBuffer) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::f32;
+    const ov::Shape shape{2, 0, 3};
+    auto remote = context.create_tensor(type, shape);
+    ov::Tensor host(type, shape, static_cast<void*>(nullptr));
+    ASSERT_EQ(host.get_size(), 0);
+    EXPECT_NO_THROW(remote.copy_to(host));
+    EXPECT_NO_THROW(remote.copy_from(host));
+    EXPECT_EQ(remote.get_shape(), shape);
+    EXPECT_EQ(host.get_shape(), shape);
 }
 
 struct TestParams {
@@ -3091,6 +3157,7 @@ ov::RemoteTensor create_tensor(ov::intel_gpu::ocl::ClContext context,
     switch (sharing_type) {
         case RemoteTensorSharingType::PLUGIN_CL_TENSOR:
             return context.create_tensor(type, shape);
+        case RemoteTensorSharingType::PLUGIN_USM_HOST_TENSOR:
         case RemoteTensorSharingType::PLUGIN_HOST_TENSOR:
             return context.create_usm_host_tensor(type, shape);
         case  RemoteTensorSharingType::PLUGIN_USM_DEVICE_TENSOR:
@@ -3100,6 +3167,52 @@ ov::RemoteTensor create_tensor(ov::intel_gpu::ocl::ClContext context,
     }
 }
 }  // namespace
+
+using RemoteTensorStridedCopy = testing::TestWithParam<RemoteTensorSharingType>;
+
+TEST_P(RemoteTensorStridedCopy, smoke_FloatRoiWithStridedHostTensor) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
+
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
+    const auto sharing_type = GetParam();
+    if (sharing_type != RemoteTensorSharingType::PLUGIN_CL_TENSOR && !OpenCL(context).supports_usm()) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+
+    const auto type = ov::element::f32;
+    const ov::Shape owner_shape{2, 4};
+    auto owner = create_tensor(context, sharing_type, type, owner_shape);
+    std::vector<float> owner_data(8, -1.0f);
+    ov::Tensor owner_host(type, owner_shape, owner_data.data());
+    owner.copy_from(owner_host);
+    ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
+
+    std::vector<float> input{2.25f, -1.0f, 3.5f, -1.0f, 6.75f, -1.0f, 7.5f, -1.0f};
+    const ov::Strides input_strides{4 * sizeof(float), 2 * sizeof(float)};
+    roi.copy_from(ov::Tensor(type, {2, 2}, input.data(), input_strides));
+    owner.copy_to(owner_host);
+    EXPECT_EQ(owner_data, (std::vector<float>{-1.0f, 2.25f, 3.5f, -1.0f, -1.0f, 6.75f, 7.5f, -1.0f}));
+
+    const ov::Shape output_shape{1, 2, 3};
+    const ov::Strides output_strides{12 * sizeof(float), 6 * sizeof(float), 2 * sizeof(float)};
+    std::vector<float> output(12, -1.0f);
+    ov::Tensor host(type, output_shape, output.data(), output_strides);
+    roi.copy_to(host);
+    EXPECT_EQ(host.get_shape(), output_shape);
+    EXPECT_EQ(output, (std::vector<float>{2.25f, -1.0f, 3.5f, -1.0f, -1.0f, -1.0f, 6.75f, -1.0f, 7.5f, -1.0f, -1.0f, -1.0f}));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         RemoteTensorStridedCopy,
+                         testing::Values(RemoteTensorSharingType::PLUGIN_CL_TENSOR,
+                                         RemoteTensorSharingType::PLUGIN_USM_HOST_TENSOR,
+                                         RemoteTensorSharingType::PLUGIN_USM_DEVICE_TENSOR),
+                         [](const testing::TestParamInfo<RemoteTensorSharingType>& info) {
+                             return testing::PrintToString(info.param);
+                         });
 
 TEST(RemoteTensor, smoke_LockableHandling) {
 #if defined(ANDROID)
