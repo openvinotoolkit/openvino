@@ -378,6 +378,23 @@ TEST(GenericMoETopologyTest, ExpertCandidateRequiresTiledBatchedExperts) {
     }
 }
 
+TEST(GenericMoETopologyTest, ExpertCandidateDoesNotWeakenStrictRouterShapeChecks) {
+    const ov::npuw::moe::BatchedMoEPattern pattern;
+    for (const ov::Shape& logits_shape : {ov::Shape{1, 4}, ov::Shape{2, 5}}) {
+        SCOPED_TRACE(logits_shape);
+        auto graph = make_moe(Routing::TOPK_SOFTMAX, false, 2);
+        ASSERT_TRUE(pattern.match(graph.reduction));
+
+        auto logits = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, logits_shape);
+        graph.topk->input(0).replace_source_output(logits);
+        graph.model->add_parameters({logits});
+        ASSERT_NO_THROW(graph.model->validate_nodes_and_infer_types());
+
+        EXPECT_FALSE(pattern.match(graph.reduction));
+        EXPECT_TRUE(pattern.has_expert_candidate(graph.reduction));
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(ScoreViews,
                          BatchedMoEBoundaryTest,
                          ::testing::Combine(::testing::Values(size_t{1}, size_t{2}, size_t{7}),

@@ -7,6 +7,7 @@
 #include <optional>
 
 #include "openvino/core/node.hpp"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/tile.hpp"
@@ -54,8 +55,13 @@ public:
     bool has_expert_candidate(const std::shared_ptr<ov::Node>& reduction) const;
 
 private:
-    std::optional<BatchedMoE> extract_skeleton(ov::pass::pattern::Matcher& matcher,
-                                               bool require_integral_conversions) const;
+    struct Skeleton {
+        BatchedMoE moe;
+        ov::PartialShape scatter_data_shape;
+    };
+
+    std::optional<Skeleton> extract_skeleton(ov::pass::pattern::Matcher& matcher,
+                                             bool require_integral_conversions) const;
 
     std::shared_ptr<ov::Node> m_topk;
     std::shared_ptr<ov::Node> m_scatter;
