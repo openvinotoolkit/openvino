@@ -241,6 +241,7 @@ static constexpr Property<bool, ov::PropertyMutability::RW> network_marker{"GPU_
 static constexpr Property<bool, ov::PropertyMutability::RW> list_layers{"GPU_LIST_LAYERS"};
 static constexpr Property<bool, ov::PropertyMutability::RW> print_input_data_shapes{"GPU_PRINT_INPUT_DATA_SHAPES"};
 static constexpr Property<std::string, ov::PropertyMutability::RW> pa_mixed_route_mode{"GPU_PA_MIXED_ROUTE_MODE"};
+static constexpr Property<std::string, ov::PropertyMutability::RW> gguf_prefill_path{"GPU_GGUF_PREFILL_PATH"};
 static constexpr Property<bool, PropertyMutability::RW> record_replay_dynamic{"GPU_RECORD_REPLAY_DYNAMIC"};
 static constexpr Property<int64_t, ov::PropertyMutability::RW> gr_pd_row_threshold{"GPU_GR_PD_ROW_THRESHOLD"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> gr_scratch_limit_mb{"GPU_GR_SCRATCH_LIMIT_MB"};
