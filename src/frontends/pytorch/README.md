@@ -17,6 +17,7 @@ directories:
 
 * [include](./include) is a public frontend API.
 * [src](./src/) folder contains the sources of the component.
+* [docs](./docs/) folder contains the guides listed in [torch.compile and vLLM](#torchcompile-and-vllm).
 
 ## Architecture
 
@@ -51,12 +52,41 @@ flowchart TD
 
 OpenVINO PyTorch Frontend supports extensions. To add an extension, use
 `ov::frontend::pytorch::Frontend::add_extension()` API.
+In FX graphs, `ConversionExtension` matches plain Python function targets by their
+defining `module.qualified_name`, which can differ from an import alias.
 The following extension types are supported:
 
 * `ov::frontend::tensorflow::ConversionExtension` or `ov::frontend::ConversionExtension` - add a new Loader into the conversion pipeline.
 * `ov::TelemetryExtension` - enable telemetry for the frontend.
 * `ov::BaseOpExtension` - enable support for a custom operation.
 * `ov::detail::SOExtension` - allow support for `ov::BaseOpExtension` extensions loaded from an external library.
+
+### Python module extensions
+
+For TorchScript conversion, `ModuleExtension` replacement operations are assumed
+to return tensors that do not alias their inputs. Returning an input or a view
+of one is unsupported: aliasing is not preserved, and in-place mutations
+involving aliased outputs may silently produce incorrect results.
+
+### Exported-model inputs
+
+Conversion of a `torch.export.ExportedProgram` retains its static dimensions and
+per-dimension bounds. An explicitly requested input shape must not widen them;
+export again with the desired dynamic dimensions instead. OpenVINO does not
+enforce all export guards, including cross-input equality and divisibility
+constraints, so inference inputs must also satisfy the original program's guards.
+
+For `dynamo=True`, dynamic dimensions requested through `input` are exported
+with `Dim.AUTO`. If `torch.export` infers tighter bounds, for example a minimum
+spatial size, request a shape within them, such as `Dimension(16, -1)`. Pass a
+single list argument as `(list_of_tensors,)` and use distinct tensor objects for
+separate example inputs. Repeated tensor objects are rejected because
+`torch.export` can specialize their aliasing.
+
+Numeric input aliases are FX decoder node IDs, not flattened tensor positions.
+When dynamic shapes are requested using numeric aliases for a PyTorch module,
+conversion may export the model twice to resolve and verify the IDs. Use input
+names to avoid the extra export.
 
 ### Context-manager scopes in exported models
 
@@ -79,6 +109,30 @@ Operations inside the region, including `flat_apply` calls, are traced as well.
 This region trace runs after export for both models and supplied exported graphs.
 The original graph stays unchanged, no OpenVINO loops are introduced, and the
 trace must not introduce new shape guards.
+
+### Exported symbolic shape arithmetic
+
+Exported symbolic shape minima and maxima (`torch.sym_min` and `torch.sym_max`)
+are converted to runtime `Minimum` and `Maximum` operations. They can drive
+dynamic sizes such as TopK's K input without specializing to the example shape.
+`torch.sym_float` and `math.trunc` on symbolic sizes, as produced by
+`Upsample(recompute_scale_factor=True)`, are converted to `f32` and to `i64`
+truncation toward zero.
+
+### Operation names in exported models
+
+When converting with `openvino.convert_model(..., dynamo=True)` or converting a
+`torch.export.ExportedProgram`, operation friendly names include the original
+module path when it is available in the FX node's `nn_module_stack` metadata:
+`<module path>/<FX node name>/<PyTorch operation>/<OpenVINO operation>`.
+For example, `encoder.0.activation/relu/aten.relu.default/Relu` identifies a ReLU
+inside `encoder.0.activation`. Functional operations use their containing
+module's path, and the FX node name distinguishes repeated operations.
+
+Nodes without a non-empty module path retain names without that prefix.
+This does not change input/output tensor names or TorchScript conversion names.
+Subsequent graph optimizations may fuse or replace operations, so names do not
+guarantee a one-to-one mapping to the original graph.
 
 ## How to Implement Support for a New PyTorch Operation
 
@@ -348,6 +402,19 @@ tensors, which is not directly supported by OpenVINO, to workaround this problem
 name as input tensor. However if `mutate_input` was omitted in translation
 function, unchanged tensor will be returned after operation execution, so it is
 very important to pay attention to this.
+
+## torch.compile and vLLM
+
+The `torch.compile` backend and its vLLM integration are described in these guides:
+
+* [torch.compile backend internals](./docs/torch_compile.md): flow, weight freezing, fallback and compiled-model caches
+* [vLLM integration architecture](./docs/vllm_integration.md): plugin, graph rewrites, KV-cache ownership and side channel
+* [Custom operations of the vLLM path](./docs/custom_operations.md): `ov_ext::paged_attention` and `ov_ext::gdn_attention`
+* [Narrow default float type](./docs/default_float_type.md): bf16/f16 models and `CanonicalizeFloatPrecision`
+* [Testing the torch.compile and vLLM paths](./docs/vllm_tests.md)
+
+Installation and usage of the vLLM backend are in its
+[user guide](../../bindings/python/src/openvino/frontend/pytorch/torchdynamo/vllm/README.md).
 
 ## See Also
  * [OpenVINO README](../../../README.md)
