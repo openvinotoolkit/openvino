@@ -1350,7 +1350,9 @@ decode_split_t decode_split(const kernel_impl_params& params, const sdpa_ocl_con
     const size_t cores = std::max<size_t>(1, static_cast<size_t>(info.num_slices) * info.num_sub_slices_per_slice);
     const auto batch = static_cast<size_t>(params.output_layouts[0].get_partial_shape()[0].get_length());
     const size_t wgs = batch * qkv_heads_num(params, 1);
-    const size_t parts = std::max<size_t>(1, std::min({tiles, max_parts, ceil_div(cores, wgs)}));
+    // Up to these key counts the finalization stage cost more than the partitions saved on Xe2 and Xe3.
+    const size_t max_unsplit_keys = desc->is_kv_compressed ? 512 : 1024;
+    const size_t parts = k - first <= max_unsplit_keys ? 1 : std::max<size_t>(1, std::min({tiles, max_parts, ceil_div(cores, wgs)}));
     decode_split_t s;
     s.part_keys = ceil_div(tiles, parts) * tile;
     s.parts = ceil_div(tiles * tile, s.part_keys);

@@ -6276,8 +6276,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            // the historical regression shape for the LOWER_RIGHT col_offset/window interaction.
                                            sdpa_sliding_window_test_params{128, 1, 512, 4096, 1, 4095, /*causal_lower_right=*/false},
                                            // GQA decode, the window start in the middle of a key tile, with key partitions.
-                                           sdpa_sliding_window_test_params{128, 40, 1, 3000, 1, 1000, true, 10},
-                                           sdpa_sliding_window_test_params{64, 8, 1, 700, 1, 300, true, 2}),
+                                           sdpa_sliding_window_test_params{128, 40, 1, 3000, 1, 1500, true, 10},
+                                           sdpa_sliding_window_test_params{64, 8, 1, 3000, 1, 1300, true, 2}),
                          [](const testing::TestParamInfo<sdpa_sliding_window_test_params>& info) {
                              return "h" + std::to_string(info.param.head_size) + "_n" + std::to_string(info.param.num_heads) + "_sq" +
                                     std::to_string(info.param.seq_q) + "_sk" + std::to_string(info.param.seq_kv) + "_b" + std::to_string(info.param.batch) +
