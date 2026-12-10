@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -140,16 +141,27 @@ bool has_same_leading_dims(const ov::PartialShape& ps, const ov::PartialShape& r
     return true;
 }
 
-/// The [*, D] (or [*, C]) source the WRITE kernel reads for a broadcast view [*, 1, D] (or [*, C, 1]). The view's own source
-/// is used when it has the residual's rank. Otherwise the source has other leading dimensions, e.g. the [T, D] tokens of an
-/// MoE block whose reshape back to [B, L, D] was merged into the view once L became static (PA): the view without its
-/// singleton axis is then the same rows with the residual's leading dimensions.
+/// Shape of the [*, D] (or [*, C]) input the WRITE kernel reads for a broadcast view [*, 1, D] (or [*, C, 1]): the source if it has
+/// the residual's rank, else the view without its singleton axis. Ranks of `src` and `residual_ps` must be static.
+ov::PartialShape write_source_shape(const ov::Output<ov::Node>& src,
+                                    const ov::Output<ov::Node>& view,
+                                    int64_t singleton_axis,
+                                    const ov::PartialShape& residual_ps) {
+    const auto& src_ps = src.get_partial_shape();
+    if (src_ps.size() == residual_ps.size()) {
+        return src_ps;
+    }
+    std::vector<ov::Dimension> dims(view.get_partial_shape().begin(), view.get_partial_shape().end());
+    dims.erase(dims.begin() + (static_cast<std::ptrdiff_t>(dims.size()) + singleton_axis));
+    return ov::PartialShape(dims);
+}
+
+/// The input described by write_source_shape(): the source itself, or a Squeeze of the view (the same rows).
 ov::Output<ov::Node> write_source(const ov::Output<ov::Node>& src,
                                   const ov::Output<ov::Node>& view,
                                   int64_t singleton_axis,
                                   const ov::PartialShape& residual_ps) {
-    const auto& src_ps = src.get_partial_shape();
-    if (src_ps.rank().is_static() && residual_ps.rank().is_static() && src_ps.size() == residual_ps.size()) {
+    if (src.get_partial_shape().size() == residual_ps.size()) {
         return src;
     }
     auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {singleton_axis});
@@ -821,11 +833,12 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
         }
 
         // The kernel walks the residual's rows, so Y and the gate must share its leading dimensions.
-        const auto y_out = write_source(pm.at(y_src), pm.at(y_3d), -2, residual_ps);
-        const auto gate_out = write_source(pm.at(write_gate), pm.at(gate_3d), -1, residual_ps);
-        if (!has_same_leading_dims(y_out.get_partial_shape(), residual_ps) || !has_same_leading_dims(gate_out.get_partial_shape(), residual_ps)) {
+        if (!has_same_leading_dims(write_source_shape(pm.at(y_src), pm.at(y_3d), -2, residual_ps), residual_ps) ||
+            !has_same_leading_dims(write_source_shape(pm.at(write_gate), pm.at(gate_3d), -1, residual_ps), residual_ps)) {
             return false;
         }
+        const auto y_out = write_source(pm.at(y_src), pm.at(y_3d), -2, residual_ps);
+        const auto gate_out = write_source(pm.at(write_gate), pm.at(gate_3d), -1, residual_ps);
 
         auto gr = std::make_shared<op::GatedResidual>(ov::OutputVector{residual_out, y_out, gate_out},
                                                       op::GatedResidual::Mode::WRITE,

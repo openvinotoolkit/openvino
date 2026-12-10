@@ -46,6 +46,10 @@ public:
 ///
 /// The gate `S` is consumed as an opaque [*, C] input; the `2 * Sigmoid(...)` that produces
 /// it stays outside the fused op.
+///
+/// Y and S are read as [*, D] and [*, C] with the leading dimensions of R. When a source has another rank (e.g. [T, D] tokens
+/// reshaped straight to [B, L, 1, D] once L is static), the op takes a Squeeze of the broadcast view instead: the same rows.
+/// The pass refuses to fuse when Y or S may broadcast over the rows of R.
 class GatedResidualWriteFusion : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("GatedResidualWriteFusion");

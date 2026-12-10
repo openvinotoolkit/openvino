@@ -1713,10 +1713,12 @@ TEST_P(gated_residual_decomposed_write_test, merged_row_views_fuse_and_match_ref
     for (const auto& op : compiled.get_runtime_model()->get_ops()) {
         const auto it = op->get_rt_info().find("layerType");
         const auto layer_type = it != op->get_rt_info().end() ? it->second.as<std::string>() : std::string("?");
-        fused_nodes += layer_type == "GatedResidual" || layer_type == "gated_residual";
+        if (layer_type == "GatedResidual" || layer_type == "gated_residual") {
+            fused_nodes++;
+        }
         runtime_layers += layer_type + " ";
     }
-    EXPECT_EQ(fused_nodes, 1u) << "decomposed WRITE was not fused; runtime layers: " << runtime_layers;
+    EXPECT_EQ(fused_nodes, 1U) << "decomposed WRITE was not fused; runtime layers: " << runtime_layers;
 
     auto infer_request = compiled.create_infer_request();
     auto fill = [](ov::Tensor tensor, const std::vector<float>& data) {
@@ -1730,9 +1732,9 @@ TEST_P(gated_residual_decomposed_write_test, merged_row_views_fuse_and_match_ref
         const size_t rows = batch * uL;
         tests::random_generator rg;
         rg.set_seed(static_cast<uint32_t>(batch) + 3000);
-        const auto residual = random_vec(rg, rows * uCD, 1.0f);
-        const auto y = random_vec(rg, rows * uD, 1.0f);
-        const auto gate = random_vec(rg, rows * uC, 1.0f);
+        const auto residual = random_vec(rg, rows * uCD, 1.0F);
+        const auto y = random_vec(rg, rows * uD, 1.0F);
+        const auto gate = random_vec(rg, rows * uC, 1.0F);
 
         const ov::Shape residual_shape = flat_add ? ov::Shape{rows, uCD} : ov::Shape{batch, uL, uCD};
         ov::Tensor residual_tensor(et, residual_shape);
@@ -1753,7 +1755,7 @@ TEST_P(gated_residual_decomposed_write_test, merged_row_views_fuse_and_match_ref
         const auto* out_data = out_tensor.data<ov::float16>();
         ASSERT_EQ(out_tensor.get_size(), ref.size());
         for (size_t i = 0; i < ref.size(); i++) {
-            ASSERT_NEAR(static_cast<float>(out_data[i]), ref[i], 1e-2f) << "residual update mismatch at batch=" << batch << " index=" << i;
+            ASSERT_NEAR(static_cast<float>(out_data[i]), ref[i], 1e-2F) << "residual update mismatch at batch=" << batch << " index=" << i;
         }
     }
 }

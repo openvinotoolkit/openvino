@@ -626,7 +626,7 @@ TEST(gated_residual_fusion, gated_residual_write_merged_row_views_are_squeezed) 
     manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
-    ASSERT_EQ(count_gated_residual(model), 1u);
+    ASSERT_EQ(count_gated_residual(model), 1U);
     for (const auto& node : model->get_ops()) {
         auto gr = ov::as_type_ptr<op::GatedResidual>(node);
         if (!gr) {
@@ -651,7 +651,7 @@ TEST(gated_residual_fusion, gated_residual_write_merged_row_views_static_shapes)
     manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
-    ASSERT_EQ(count_gated_residual(model), 1u);
+    ASSERT_EQ(count_gated_residual(model), 1U);
 }
 
 TEST(gated_residual_fusion, gated_residual_write_keeps_a_source_with_the_residual_rank) {
@@ -661,7 +661,7 @@ TEST(gated_residual_fusion, gated_residual_write_keeps_a_source_with_the_residua
     manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
-    ASSERT_EQ(count_gated_residual(model), 1u);
+    ASSERT_EQ(count_gated_residual(model), 1U);
     for (const auto& node : model->get_ops()) {
         if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
             EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(gr->get_input_node_shared_ptr(1)));
@@ -678,7 +678,7 @@ TEST(gated_residual_fusion, gated_residual_write_rejects_merged_views_with_other
     manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
-    ASSERT_EQ(count_gated_residual(model), 0u);
+    ASSERT_EQ(count_gated_residual(model), 0U);
     for (const auto& node : model->get_ops()) {
         EXPECT_FALSE(ov::is_type<ov::op::v0::Squeeze>(node)) << "an unfused graph must not keep the speculative Squeeze";
     }
@@ -692,7 +692,7 @@ TEST(gated_residual_fusion, gated_residual_write_rejects_merged_gate_with_other_
     manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
-    ASSERT_EQ(count_gated_residual(model), 0u);
+    ASSERT_EQ(count_gated_residual(model), 0U);
 }
 
 TEST(gated_residual_fusion, gated_residual_write_flat_add_squeezes_a_higher_rank_source) {
@@ -709,7 +709,7 @@ TEST(gated_residual_fusion, gated_residual_write_flat_add_squeezes_a_higher_rank
     manager.register_pass<GatedResidualWriteFusion>();
     manager.run_passes(model);
 
-    ASSERT_EQ(count_gated_residual(model), 1u);
+    ASSERT_EQ(count_gated_residual(model), 1U);
     for (const auto& node : model->get_ops()) {
         if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
             EXPECT_EQ(gr->get_input_partial_shape(1), (ov::PartialShape{-1, D}));
