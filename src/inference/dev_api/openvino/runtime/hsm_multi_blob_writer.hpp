@@ -21,8 +21,8 @@ inline namespace v1 {
 
 /**
  * @brief Writes a multi-blob file into a borrowed stream or buffer: shared-context blobs (#BlobMagic::multi)
- * through its own #IWriter interface, model blobs through the stream or buffer handed out by #next_stream() /
- * #next_buffer(). Every blob starts at an `ov::util::min_page_alignment` boundary, the gap is zero-filled.
+ * through its own #IWriter interface, model blobs through the stream or buffer handed out by #begin_model_blob() /
+ * #reserve_model_blob(). Every blob starts at an `ov::util::min_page_alignment` boundary, the gap is zero-filled.
  *
  * The first #add_section() starts a new shared-context blob and #finalize() ends it; shared-context and model
  * blobs may interleave, but no model blob can start while a shared-context blob is open.
@@ -81,7 +81,7 @@ public:
      * padded.
      * @throw ov::Exception if this writer was opened on a buffer, or a shared-context blob is open.
      */
-    std::ostream& next_stream();
+    std::ostream& begin_model_blob();
 
     /**
      * @brief Starts a new model blob of exactly @p size bytes and returns the part of the buffer to write it to.
@@ -89,12 +89,12 @@ public:
      * @throw ov::Exception if this writer was opened on a stream, a shared-context blob is open, or the blob
      * doesn't fit the rest of the buffer.
      */
-    std::span<std::byte> next_buffer(size_t size);
+    std::span<std::byte> reserve_model_blob(size_t size);
 
     /**
-     * @brief Rolls back the model blob started by the last #next_stream() / #next_buffer() - call it when writing
-     * that blob failed. Its bytes are zero-filled and the next blob starts in its place. Does nothing if no such blob
-     * is pending (nothing handed out yet, already discarded, or a shared-context blob started since).
+     * @brief Rolls back the model blob started by the last #begin_model_blob() / #reserve_model_blob() - call it when
+     * writing that blob failed. Its bytes are zero-filled and the next blob starts in its place. Does nothing if no
+     * such blob is pending (nothing handed out yet, already discarded, or a shared-context blob started since).
      * @note A stream's error state is cleared first; if zero-filling fails too, the stream is left failed.
      */
     void discard();

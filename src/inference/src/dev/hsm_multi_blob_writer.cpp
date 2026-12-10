@@ -169,18 +169,18 @@ std::error_code MultiBlobWriter::finalize() {
     return result;
 }
 
-std::ostream& MultiBlobWriter::next_stream() {
+std::ostream& MultiBlobWriter::begin_model_blob() {
     OPENVINO_ASSERT(!m_writer, "HSM multi-blob writer: finalize() the shared-context blob first");
     auto* stream = std::get_if<std::ostream*>(&m_destination);
-    OPENVINO_ASSERT(stream, "HSM multi-blob writer: opened on a buffer, use next_buffer()");
+    OPENVINO_ASSERT(stream, "HSM multi-blob writer: opened on a buffer, use reserve_model_blob()");
     m_blob_start = start_blob();
     return **stream;
 }
 
-std::span<std::byte> MultiBlobWriter::next_buffer(size_t size) {
+std::span<std::byte> MultiBlobWriter::reserve_model_blob(size_t size) {
     OPENVINO_ASSERT(!m_writer, "HSM multi-blob writer: finalize() the shared-context blob first");
     auto* buffer = std::get_if<std::span<std::byte>>(&m_destination);
-    OPENVINO_ASSERT(buffer, "HSM multi-blob writer: opened on a stream, use next_stream()");
+    OPENVINO_ASSERT(buffer, "HSM multi-blob writer: opened on a stream, use begin_model_blob()");
     const auto start = *start_blob();
     OPENVINO_ASSERT(size <= buffer->size() - start,
                     "HSM multi-blob writer: a blob of ",
