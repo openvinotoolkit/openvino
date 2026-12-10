@@ -465,6 +465,7 @@ void SyncInferRequest::enqueue() {
             auto network = m_graph->get_network();
             auto bound = m_bound_remote_inputs.find(port_idx);
             const bool already_bound = bound != m_bound_remote_inputs.end() && bound->second.user_tensor == user_tensor.ptr &&
+                                       bound->second.user_tensor->get_original_memory() == bound->second.user_memory &&
                                        network->get_output_memory(internal_name) == bound->second.memory;
             if (!already_bound) {
                 m_bound_remote_inputs.erase(port_idx);
@@ -472,7 +473,7 @@ void SyncInferRequest::enqueue() {
                 auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(user_tensor.ptr);
                 if (remote_tensor && events.empty() && !is_repacked && port.get_partial_shape().is_static() &&
                     !is_convert_required(remote_tensor->get_element_type(), convert_to_supported_device_type(remote_tensor->get_element_type()))) {
-                    m_bound_remote_inputs[port_idx] = {user_tensor.ptr, network->get_output_memory(internal_name)};
+                    m_bound_remote_inputs[port_idx] = {remote_tensor, remote_tensor->get_original_memory(), network->get_output_memory(internal_name)};
                 }
                 std::move(events.begin(), events.end(), std::back_inserter(dependencies));
             }

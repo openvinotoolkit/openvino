@@ -80,6 +80,19 @@ TEST_F(remote_input_binding, tensor_replaced_by_set_tensor) {
     infer_and_check(request, 14.0f);
 }
 
+// set_shape() to a larger shape reallocates the tensor, so the same tensor is backed by a new buffer.
+TEST_F(remote_input_binding, same_tensor_reallocated) {
+    auto request = compiled_model.create_infer_request();
+    auto a = make_input(1.0f);
+    request.set_input_tensor(0, a);
+    request.set_input_tensor(1, make_input(10.0f));
+    infer_and_check(request, 11.0f);
+    a.set_shape({1, 64});
+    a.set_shape(shape);
+    fill(a, 5.0f);
+    infer_and_check(request, 15.0f);
+}
+
 TEST_F(remote_input_binding, requests_sharing_network) {
     auto first = compiled_model.create_infer_request();
     auto second = compiled_model.create_infer_request();
