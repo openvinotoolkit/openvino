@@ -33,6 +33,8 @@ enum class ContextType {
     OCL = 0,        //!< Pure OpenCL context
     VA_SHARED = 1,  //!< Context shared with a video decoding device
     ZE = 2,         //!< Pure Level Zero context
+    SYCL = 3,       //!< Pure SYCL context. Native handles (OpenCL, Level Zero, etc.)
+                    //!< can be obtained via sycl::get_native<backend>().
 };
 
 /** @cond INTERNAL */
@@ -44,6 +46,8 @@ inline std::ostream& operator<<(std::ostream& os, const ContextType& context_typ
         return os << "VA_SHARED";
     case ContextType::ZE:
         return os << "ZE";
+    case ContextType::SYCL:
+        return os << "SYCL";
     default:
         OPENVINO_THROW("Unsupported context type");
     }
@@ -58,6 +62,8 @@ inline std::istream& operator>>(std::istream& is, ContextType& context_type) {
         context_type = ContextType::VA_SHARED;
     } else if (str == "ZE") {
         context_type = ContextType::ZE;
+    } else if (str == "SYCL") {
+        context_type = ContextType::SYCL;
     } else {
         OPENVINO_THROW("Unsupported context type: ", str);
     }

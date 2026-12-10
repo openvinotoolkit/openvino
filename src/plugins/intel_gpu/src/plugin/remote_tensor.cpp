@@ -146,6 +146,7 @@ void validate_and_check_shapes(const std::shared_ptr<const ov::ITensor>& src, co
 TensorType RemoteTensorImpl::allocation_type_to_tensor_type(cldnn::allocation_type t) {
     switch (t) {
     case cldnn::allocation_type::cl_mem: return TensorType::BT_BUF_INTERNAL;
+    case cldnn::allocation_type::sycl_buffer: return TensorType::BT_BUF_INTERNAL;
     case cldnn::allocation_type::usm_host: return TensorType::BT_USM_HOST_INTERNAL;
     case cldnn::allocation_type::usm_device: return TensorType::BT_USM_DEVICE_INTERNAL;
     default: return TensorType::BT_EMPTY;
@@ -175,10 +176,6 @@ RemoteTensorImpl::RemoteTensorImpl(RemoteContextImpl::Ptr context,
     , m_shared_buffer_handle(shared_buffer_handle)
     , m_va_mem(va_mem)
     , m_mapped_memory(std::move(mapped_memory)) {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: enable RemoteTensor for SYCL_RT once SYCL interop is wired up.
-    OPENVINO_THROW("[GPU] RemoteTensor is not supported with SYCL runtime yet");
-#endif
     if (m_mem_type == TensorType::BT_CPU_VA && m_va_mem.size < 0) {
         // Resolve the "derive from tensor shape" size (-1) before the cache key is computed, so that the cache key,
         // the imported host buffer and the reported cpu_va_size always agree. Otherwise re-wrapping the memory with
@@ -535,6 +532,8 @@ void RemoteTensorImpl::update_properties() {
         params = m_memory_object->get_internal_params(cldnn::runtime_types::ocl);
     } else if (ctx_type == ContextType::ZE) {
         params = m_memory_object->get_internal_params(cldnn::runtime_types::ze);
+    } else if (ctx_type == ContextType::SYCL) {
+        params = m_memory_object->get_internal_params(cldnn::runtime_types::sycl);
     } else {
         OPENVINO_THROW("[GPU] Can't update RemoteTensorImpl properties for unsupported context type (", ctx_type, ")");
     }

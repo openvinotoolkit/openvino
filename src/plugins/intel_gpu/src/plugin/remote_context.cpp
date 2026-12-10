@@ -44,9 +44,7 @@ ContextType get_default_context_type() {
     #elif defined(OV_GPU_WITH_OCL_RT)
         return ContextType::OCL;
     #elif defined(OV_GPU_WITH_SYCL_RT)
-        // TODO: return OCL or ZE ContextType according to the underlying SYCL backend.
-        // OCL is used as a placeholder for now.
-        return ContextType::OCL;
+        return ContextType::SYCL;
     #else
         #error "Expected OpenVINO GPU runtime macros to be defined"
     #endif
@@ -134,11 +132,6 @@ const cldnn::engine& RemoteContextImpl::get_engine() const {
 }
 
 void RemoteContextImpl::init_properties() {
-#ifdef OV_GPU_WITH_SYCL_RT
-    // TODO: populate SYCL-backed RemoteContext properties once SYCL interop is wired up.
-    // SYCL engine exposes no OCL/ZE user-context handles; leave properties empty (RemoteTensor is blocked separately).
-    return;
-#endif
     switch (m_type) {
     case ContextType::OCL:
         properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::OCL));
@@ -153,6 +146,11 @@ void RemoteContextImpl::init_properties() {
     case ContextType::ZE:
         properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::ZE));
         properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::ze)));
+        break;
+    case ContextType::SYCL:
+        properties.insert(ov::intel_gpu::context_type(ov::intel_gpu::ContextType::SYCL));
+        // The SYCL context handle is the one every allocation and command queue of the engine belong to.
+        properties.insert(ov::intel_gpu::ocl_context(m_engine->get_user_context(cldnn::runtime_types::sycl)));
         break;
     default:
         OPENVINO_THROW("[GPU] Unsupported shared context type ", m_type);
