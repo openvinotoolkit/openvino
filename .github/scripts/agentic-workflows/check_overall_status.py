@@ -9,7 +9,7 @@ import json
 import os
 import re
 import secrets
-import subprocess
+import subprocess  # nosec B404 - gh is called with a fixed argv, no shell
 from urllib.parse import urlsplit
 
 from common import OVERALL_STATUS_RE, handle_numeric_id, require_env, resolve_repository

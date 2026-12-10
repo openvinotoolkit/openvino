@@ -26,6 +26,9 @@
 #include "lstm_seq_inst.h"
 #include "border_inst.h"
 #include "lora_inst.h"
+#ifdef ENABLE_MLIR_FOR_GPU
+#include "mlir_primitive_inst.h"
+#endif
 #include "mvn_inst.h"
 #include "paged_qsa_indexer_inst.h"
 #include "qsa_indexer_inst.h"
@@ -87,6 +90,10 @@ bool concat_in_place_optimization::match(const program_node& concat_node,
                                          std::vector<kernel_impl_params>& pred_params,
                                          bool is_runtime) {
     if (concat_node.is_output() || !concat_params.fused_desc.empty() || concat_node.is_in_shape_of_subgraph()) {
+        return false;
+    }
+    // do not optimize concat, that must be calculated in propagate_constants
+    if (concat_node.is_constant()) {
         return false;
     }
     bool do_runtime_buffer_fusing = true;
@@ -617,6 +624,12 @@ bool crop_in_place_optimization::match(const program_node& node,
         if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
             return false;
         }
+#ifdef ENABLE_MLIR_FOR_GPU
+        // MLIR kernels require dense inputs
+        if (user->is_type<mlir_primitive>()) {
+            return false;
+        }
+#endif
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
         // sub-view from in-place crop would be read incorrectly.
         if (user->is_type<mvn>()) {
