@@ -31,8 +31,8 @@ OutputVector translate_avg_pool_base(const NodeContext& context, int dims) {
     auto input = context.get_input(0);
     auto input_shape = context.mark_node(std::make_shared<v3::ShapeOf>(input));
 
-    auto const_0 = v0::Constant::create(element::i64, Shape{1}, {0});
-    auto const_1 = v0::Constant::create(element::i64, Shape{1}, {1});
+    auto const_0 = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {0}));
+    auto const_1 = context.mark_node(v0::Constant::create(element::i64, Shape{1}, {1}));
     bool is_static = input.get_partial_shape().rank().is_static();
     bool no_batch_dim = is_static && input.get_partial_shape().rank().get_length() == dims + 1;
 
@@ -143,16 +143,14 @@ OutputVector translate_avg_pool_base(const NodeContext& context, int dims) {
     std::shared_ptr<Node> slice_axes_const;
     Output<Node> window_count;
     if (!slice_axes.empty()) {
-        slice_axes_const =
-            context.mark_node(v0::Constant::create(element::i64, Shape{slice_axes.size()}, slice_axes));
+        slice_axes_const = context.mark_node(v0::Constant::create(element::i64, Shape{slice_axes.size()}, slice_axes));
         auto shape_of = context.mark_node(std::make_shared<v3::ShapeOf>(input));
         auto zero = context.mark_node(v0::Constant::create(element::i64, Shape{}, {0}));
         auto lengths = context.mark_node(std::make_shared<v8::Gather>(shape_of, slice_axes_const, zero));
         auto steps_const =
             context.mark_node(v0::Constant::create(element::i64, Shape{slice_steps.size()}, slice_steps));
         const auto count = [&](const std::vector<int64_t>& offsets) {
-            auto offsets_const =
-                context.mark_node(v0::Constant::create(element::i64, Shape{offsets.size()}, offsets));
+            auto offsets_const = context.mark_node(v0::Constant::create(element::i64, Shape{offsets.size()}, offsets));
             auto shifted_lengths = context.mark_node(std::make_shared<v1::Add>(lengths, offsets_const));
             return context.mark_node(std::make_shared<v1::Divide>(shifted_lengths, steps_const));
         };
