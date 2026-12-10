@@ -797,4 +797,56 @@ TEST(TPShardingVerifierTest, RejectsUnannotatedGateReshape) {
 }
 
 
+// Dynamic [?, ?, H, D] split on axis 2 reshaped with Concat(Gather(ShapeOf(x), {0, 1}), -1) -> [?, ?, ?]
+// (exact stateful Qwen3.5 attention output reshape) is proven cleanly.
+TEST(TPShardingVerifierTest, ProvesInferredDynamicReshapeBeforeGatedOutput) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 1, 16});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{32, 1}, {1.0f});
+    set_shard(w, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, {{32, 1}}, "test"));
+    auto split_x = std::make_shared<ov::op::v1::Multiply>(
+        x,
+        std::make_shared<ov::op::v1::Reshape>(
+            w, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{1, 1, -1, 1}), false));
+
+    // Separate Parameter for shape source so OpenVINO leaves out[2] dynamic (matching SDPA vs input_layernorm symbols).
+    auto ref = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 64});
+    auto bs = std::make_shared<ov::op::v8::Gather>(
+        std::make_shared<ov::op::v3::ShapeOf>(ref, ov::element::i64),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, 1}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0}));
+    auto target = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{bs, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})},
+        0);
+    auto reshaped = std::make_shared<ov::op::v1::Reshape>(split_x, target, false);
+    ASSERT_TRUE(reshaped->get_output_partial_shape(0)[2].is_dynamic());
+
+    auto out_w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{64, 512}, {0.1f});
+    set_shard(out_w, ShardAnnotation(ShardStrategy::ROW_PARALLEL, 1, {{512, 16}}, "test"));
+    auto out_mm = std::make_shared<ov::op::v0::MatMul>(reshaped, out_w, false, true);
+    set_role(out_mm, ProjectionRole(ShardStrategy::ROW_PARALLEL, Collective::ALL_REDUCE, 0, "test"));
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{out_mm}, ov::ParameterVector{x, ref});
+    OV_ASSERT_NO_THROW(TPShardingVerifier(4).run_on_model(model));
+}
+
+// Dynamic [?, ?, 32, 16] split on axis 2 flattened with {0, -1} -> [?, ?] over a non-unit dynamic dim 1
+// must still be rejected by the verifier.
+TEST(TPShardingVerifierTest, Rejects4DTo2DDynamicFlattenOverNonUnitAxis) {
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, 1, 16});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{32, 1}, {1.0f});
+    set_shard(w, ShardAnnotation(ShardStrategy::COLUMN_PARALLEL, 0, {{32, 1}}, "test"));
+    auto split_x = std::make_shared<ov::op::v1::Multiply>(
+        x,
+        std::make_shared<ov::op::v1::Reshape>(
+            w, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{1, 1, -1, 1}), false));
+    auto bad = std::make_shared<ov::op::v1::Reshape>(
+        split_x, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{0, -1}), true);
+    bad->set_friendly_name("bad_4d_to_2d");
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{bad}, ov::ParameterVector{x});
+
+    OV_EXPECT_THROW(TPShardingVerifier(4).run_on_model(model),
+                    ov::Exception,
+                    AllOf(HasSubstr("Sharding verification failed"), HasSubstr("\"bad_4d_to_2d\" (Reshape)")));
+}
+
 }  // namespace ov::mp::tp::tests

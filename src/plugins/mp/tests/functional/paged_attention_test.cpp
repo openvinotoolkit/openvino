@@ -885,6 +885,137 @@ TEST(MPHybridCacheShardOnlyTest, HybridCacheLifecycleAndPrefillDecodeSmoke) {
     expect_finite_output(1);
 }
 
+
+// Single-GPU (OV_MP_TP_SHARD_ONLY=1, shard_degree=4) smoke test on the 4-layer Qwen3.5 hybrid MoE model:
+// 3 linear-attention layers + 1 Gated Output Attention layer (Q=32, KV=2) + 4 tiled 3-GEMM MoE + gated shared
+// expert layers (u4 group_size=128, inter=1024 -> 256/rank) + lm_head with Gather before MatMul.
+TEST(MPHybridCacheShardOnlyTest, Qwen35FourLayerHybridMoEShardOnlySmoke) {
+    if (rank_devices().empty())
+        GTEST_SKIP() << "need at least 1 " << rank_device_type() << " device";
+
+    ScopedShardOnlyEnv shard_only_env;
+
+    const std::string dev = rank_device(0);
+    const std::string mp_dev = "MP:" + dev + "," + dev + "," + dev + "," + dev;
+
+    Qwen35HybridConfig cfg;
+    cfg.num_linear_layers = 3;
+    cfg.hidden = 256;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.la_heads = 4;
+    cfg.la_k_dim = 8;
+    cfg.la_v_dim = 16;
+    cfg.num_experts = 8;
+    cfg.top_k = 2;
+    cfg.moe_intermediate = 1024;
+    cfg.group_size = 128;
+    cfg.vocab_size = 256;
+    cfg.weights_precision = ov::element::u4;
+    cfg.activation_precision = ov::element::f32;
+    cfg.paged = true;
+    cfg.gather_before_lm_head = true;
+
+    auto model = make_qwen35_hybrid_block(cfg);
+
+    ov::Core core;
+    auto compiled = core.compile_model(
+        model,
+        mp_dev,
+        ov::AnyMap{
+            tensor_parallel(),
+            ov::device::properties(rank_device_type(),
+                                   ov::hint::inference_precision(ov::element::f16),
+                                   ov::hint::kv_cache_precision(ov::element::f16)),
+        });
+
+    ASSERT_TRUE(ov::util::contains(compiled.get_property(ov::supported_properties), ov::plugin_managed_cache.name()));
+    auto cache = compiled.get_property(ov::plugin_managed_cache);
+    ASSERT_TRUE(static_cast<bool>(cache));
+
+    const auto groups = cache.get_groups();
+    ASSERT_EQ(groups.size(), 2u);
+    size_t kv_group = groups.size();
+    size_t la_group = groups.size();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].kind == ov::CacheKind::KEY_VALUE)
+            kv_group = i;
+        else if (groups[i].kind == ov::CacheKind::LINEAR_ATTENTION_STATE)
+            la_group = i;
+    }
+    ASSERT_LT(kv_group, groups.size());
+    ASSERT_LT(la_group, groups.size());
+    EXPECT_EQ(groups[kv_group].tensors.size(), 2u);   // 1 full-attention layer (K + V)
+    EXPECT_EQ(groups[la_group].tensors.size(), 6u);   // 3 linear-attention layers (3 conv + 3 gdn)
+    EXPECT_EQ(groups[la_group].block_size, 1u);
+    EXPECT_GT(groups[kv_group].block_size_in_bytes, 0u);
+    EXPECT_GT(groups[la_group].block_size_in_bytes, 0u);
+    EXPECT_GT(cache.get_available_memory(), 0u);
+
+    const size_t kv_block_size = groups[kv_group].block_size;
+    constexpr int32_t prefill_tokens = 8;
+    const size_t kv_blocks = (static_cast<size_t>(prefill_tokens) + kv_block_size) / kv_block_size + 1;
+    cache.allocate(kv_group, kv_blocks, true);
+    cache.allocate(la_group, 2, true);
+
+    auto request = compiled.create_infer_request();
+    auto set_i32 = [&](const std::string& name, const std::vector<int32_t>& values) {
+        ov::Tensor t(ov::element::i32, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int32_t>());
+        request.set_tensor(name, t);
+    };
+    auto set_i64 = [&](const std::string& name, const std::vector<int64_t>& values) {
+        ov::Tensor t(ov::element::i64, ov::Shape{values.size()});
+        std::copy(values.begin(), values.end(), t.data<int64_t>());
+        request.set_tensor(name, t);
+    };
+    auto set_scalar_i32 = [&](const std::string& name, int32_t value) {
+        ov::Tensor t(ov::element::i32, ov::Shape{});
+        *t.data<int32_t>() = value;
+        request.set_tensor(name, t);
+    };
+
+    auto check_logits = [&](size_t expected_sampled) {
+        const auto out = request.get_output_tensor(0);
+        ov::Tensor host(out.get_element_type(), out.get_shape());
+        out.copy_to(host);
+        ASSERT_EQ(host.get_shape(), (ov::Shape{expected_sampled, 1, cfg.vocab_size}));
+        for (size_t i = 0; i < host.get_size(); ++i)
+            ASSERT_TRUE(std::isfinite(host.data<float>()[i])) << "non-finite logit at " << i;
+    };
+
+    // Prefill (8 tokens, gather last token logits).
+    request.set_tensor("input", make_block_input(ov::Shape{static_cast<size_t>(prefill_tokens), 1, cfg.hidden}, 11));
+    set_i32("past_lens", {0});
+    set_i32("subsequence_begins", {0, prefill_tokens});
+    set_i32("block_indices", {0, 1});
+    set_i32("block_indices_begins", {0, 2});
+    set_scalar_i32("max_context_len", prefill_tokens);
+    set_i32("la.block_indices", {0, 0});
+    set_i32("la.block_indices_begins", {0, 2});
+    set_i32("la.past_lens", {0});
+    set_i32("la.cache_interval", {0});
+    set_i64("sampled_tokens_indices", {prefill_tokens - 1});
+    EXPECT_NO_THROW(request.infer());
+    check_logits(1);
+
+    // Decode (1 token, gather token 0 logits).
+    request.set_tensor("input", make_block_input(ov::Shape{1, 1, cfg.hidden}, 12));
+    set_i32("past_lens", {prefill_tokens});
+    set_i32("subsequence_begins", {0, 1});
+    set_i32("block_indices", {0, 1});
+    set_i32("block_indices_begins", {0, 2});
+    set_scalar_i32("max_context_len", prefill_tokens + 1);
+    set_i32("la.block_indices", {0, 0});
+    set_i32("la.block_indices_begins", {0, 2});
+    set_i32("la.past_lens", {prefill_tokens});
+    set_i32("la.cache_interval", {0});
+    set_i64("sampled_tokens_indices", {0});
+    EXPECT_NO_THROW(request.infer());
+    check_logits(1);
+}
+
 #endif  // ENABLE_MP_DEBUG_CAPS
 
 }  // namespace

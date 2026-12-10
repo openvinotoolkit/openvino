@@ -20,6 +20,7 @@
 #include "openvino/op/util/mp_collective_base.hpp"
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
+#include "mp_transformations/rank_weights.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "transformations/src/block_utils.hpp"
 #include "openvino/pass/manager.hpp"
@@ -1588,6 +1589,97 @@ TEST(TPRankPassesMoETest, ShardedMoEFusesThroughConvertTiledAndMoeOpFusion) {
     const auto add_targets = combine_add->output(0).get_target_inputs();
     ASSERT_EQ(add_targets.size(), 1u);
     EXPECT_TRUE(ov::is_type<ov::op::internal::TPAllReduce>(add_targets.begin()->get_node()));
+}
+
+// Shards the 4-layer Qwen3.5 hybrid MoE model across N = 2, 4, 8 in both stateful and paged+gather modes,
+// verifying 5 TPAllReduce (1 gated attn + 4 Combined MoE AllReduce) + 1 TPGather = 6 collectives per rank
+// and accurate per-rank weight accounting.
+TEST(TPRankPassesQwen35HybridTest, ShardsAndInsertsCollectivesAcrossWorldSizes) {
+    for (const bool paged : {false, true}) {
+        Qwen35HybridConfig cfg;
+        cfg.paged = paged;
+        cfg.gather_before_lm_head = paged;
+        auto base = make_qwen35_hybrid_block(cfg);
+
+        size_t prev_rank_bytes = std::numeric_limits<size_t>::max();
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE(std::string(paged ? "paged" : "stateful") + " world=" + std::to_string(world_size));
+            auto analyzed = base->clone();
+            const auto report = analyze(analyzed, world_size);
+            ASSERT_EQ(report->attention_blocks, 1u);
+            ASSERT_EQ(report->mlp_blocks, 4u);
+            ASSERT_TRUE(report->lm_head);
+            ASSERT_TRUE(report->unclaimed.empty());
+
+            const auto weights = rank_weights(*analyzed, world_size);
+            EXPECT_GT(weights.split, 0u);
+            EXPECT_GT(weights.replicated, 0u);
+            ASSERT_EQ(weights.per_rank.size(), world_size);
+            EXPECT_LT(weights.per_rank[0], prev_rank_bytes);
+            prev_rank_bytes = weights.per_rank[0];
+
+            for (uint32_t rank = 0; rank < world_size; ++rank) {
+                const auto shard = rank_model(analyzed, rank, world_size);
+                EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPAllReduce::get_type_info_static()), 5u);
+                EXPECT_EQ(count_ops_of_type(shard, ov::op::internal::TPGather::get_type_info_static()), 1u);
+            }
+        }
+    }
+}
+
+// Verifies all 4 tiled 3-GEMM MoE layers of the rank-0 sharded 4-layer Qwen3.5 hybrid model
+// (N=4, inter=1024 -> 256, u4 group_size=128) fuse cleanly into 4 MOECompressed nodes feeding
+// moe_combine_add -> TPAllReduce.
+TEST(TPRankPassesQwen35HybridTest, AllFourMoELayersFuseIntoMOECompressed) {
+    Qwen35HybridConfig cfg;
+    cfg.paged = true;
+    cfg.gather_before_lm_head = true;
+    cfg.hidden = 256;
+    cfg.num_heads = 32;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 32;
+    cfg.num_experts = 8;
+    cfg.top_k = 2;
+    cfg.moe_intermediate = 1024;
+    cfg.group_size = 128;
+    cfg.weights_precision = ov::element::u4;
+    cfg.activation_precision = ov::element::f16;
+
+    auto model = make_qwen35_hybrid_block(cfg);
+    const auto shards = rank_models(model, /*world_size=*/4);
+    auto rank0 = shards[0]->clone();
+
+    const std::vector<ov::element::Type> wei_types{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8};
+    const std::vector<ov::element::Type> act_types{ov::element::f16, ov::element::f32};
+
+    ov::pass::Manager pm;
+    pm.register_pass<ov::pass::MarkDequantization>(wei_types, /*fold_subtract_const=*/false);
+    pm.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(wei_types, act_types);
+    pm.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(act_types, wei_types);
+    pm.register_pass<ov::pass::MoeOpFusion>();
+    pm.run_passes(rank0);
+
+    size_t moe_count = 0;
+    for (const auto& op : rank0->get_ordered_ops()) {
+        if (auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(op)) {
+            ++moe_count;
+            EXPECT_EQ(moe->get_config().expert_type, ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU);
+            EXPECT_EQ(moe->get_config().num_expert, cfg.num_experts);
+            EXPECT_EQ(moe->get_config().top_k, cfg.top_k);
+            EXPECT_EQ(moe->get_config().hidden_size, cfg.hidden);
+            EXPECT_EQ(moe->get_config().inter_size, cfg.moe_intermediate / 4);
+            EXPECT_EQ(moe->get_config().group_size, static_cast<size_t>(cfg.group_size));
+
+            const auto moe_targets = moe->output(0).get_target_inputs();
+            ASSERT_EQ(moe_targets.size(), 1u);
+            auto* combine_add = moe_targets.begin()->get_node();
+            ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(combine_add));
+            const auto add_targets = combine_add->output(0).get_target_inputs();
+            ASSERT_EQ(add_targets.size(), 1u);
+            EXPECT_TRUE(ov::is_type<ov::op::internal::TPAllReduce>(add_targets.begin()->get_node()));
+        }
+    }
+    EXPECT_EQ(moe_count, 4u);
 }
 
 }  // namespace ov::mp::tp::tests

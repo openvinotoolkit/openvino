@@ -205,7 +205,9 @@ std::vector<std::shared_ptr<ov::Node>> collect_forward_out_projections(const std
     auto enqueue_outputs = [&](ov::Node* n) {
         for (size_t i = 0; i < n->get_output_size(); ++i) {
             const auto out = n->output(i);
-            if (!out.get_element_type().is_real() || traces_forward_to_assign(out))
+            // Do not prune on traces_forward_to_assign: stateful Loop outputs may pack (output, next_state)
+            // through a shared Concat before splitting to Assign and out_proj; AssignBase is skipped below.
+            if (!out.get_element_type().is_real())
                 continue;
             for (const auto& target : out.get_target_inputs()) {
                 auto* dst = target.get_node();

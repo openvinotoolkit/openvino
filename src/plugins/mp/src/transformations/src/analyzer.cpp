@@ -9,10 +9,16 @@
 
 #include "block_utils.hpp"
 #include "itt.hpp"
+#include "mp_transformations/verifier.hpp"
+#include "openvino/core/bound_evaluation_util.hpp"
+#include "openvino/core/descriptor_tensor.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/tile.hpp"
+#include "openvino/op/util/symbolic_info.hpp"
 #include "openvino/pass/manager.hpp"
-#include "mp_transformations/verifier.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
@@ -20,6 +26,75 @@ namespace mp {
 namespace tp {
 
 namespace {
+
+bool is_const_one(const ov::Output<ov::Node>& out) {
+    if (!out.get_element_type().is_integral())
+        return false;
+    const auto [lo, hi] = ov::util::evaluate_both_bounds(out);
+    if (!lo || !hi)
+        return false;
+    const auto vlo = ov::op::v0::Constant(lo).cast_vector<int64_t>();
+    const auto vhi = ov::op::v0::Constant(hi).cast_vector<int64_t>();
+    return vlo.size() == 1 && vhi.size() == 1 && vlo[0] == 1 && vhi[0] == 1;
+}
+
+/// Non-mutating symbolic shape propagation so dynamic shape-preserving subgraphs (such as
+/// paged-attention MoE blocks doing `Reshape({-1, H}) -> Tile({E, 1}) -> Reshape({E, -1, H}) -> Reshape({B, -1, H})`)
+/// retain static dimensions (e.g. `S = 1`) through to attention blocks and `TPShardingVerifier`.
+void propagate_symbolic_shapes(ov::Model& model) {
+    for (const auto& op : model.get_ordered_ops()) {
+        op->invalidate_values();
+        for (auto& output : op->outputs())
+            ov::skip_invalidation(output);
+        op->revalidate_and_infer_types();
+
+        // Exact identity 1: integral Multiply(x, 1) or Multiply(1, x) preserves value symbol.
+        if (const auto mul = ov::as_type_ptr<ov::op::v1::Multiply>(op)) {
+            if (mul->get_output_element_type(0).is_integral()) {
+                for (size_t i = 0; i < 2; ++i) {
+                    if (is_const_one(mul->input_value(1 - i))) {
+                        const auto syms = mul->input_value(i).get_tensor().get_value_symbol();
+                        if (!syms.empty() && syms[0] != nullptr)
+                            mul->get_output_tensor(0).set_value_symbol(syms);
+                    }
+                }
+            }
+        }
+
+        // Exact identity 2: Tile([S, H], {E, 1}) -> Reshape({E, -1, H}) preserves symbol S on dim[1].
+        if (const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(op)) {
+            if (const auto tile = ov::as_type_ptr<ov::op::v0::Tile>(reshape->get_input_node_shared_ptr(0))) {
+                const auto repeats = ov::as_type_ptr<ov::op::v0::Constant>(tile->get_input_node_shared_ptr(1));
+                const auto target = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1));
+                const auto& tile_in = tile->get_input_partial_shape(0);
+                auto out_ps = reshape->get_output_partial_shape(0);
+                if (repeats && target && tile_in.rank().is_static() && tile_in.size() == 2 &&
+                    out_ps.rank().is_static() && out_ps.size() == 3) {
+                    const auto rep = repeats->cast_vector<int64_t>();
+                    const auto tgt = target->cast_vector<int64_t>();
+                    if (rep.size() == 2 && tgt.size() == 3 && rep[1] == 1 && tgt[0] == rep[0] && tgt[1] == -1 &&
+                        tile_in[0].has_symbol() && out_ps[1].is_dynamic()) {
+                        out_ps[1].set_symbol(tile_in[0].get_symbol());
+                        reshape->set_output_type(0, reshape->get_output_element_type(0), out_ps);
+                    }
+                }
+            }
+        }
+
+        for (auto& output : op->outputs()) {
+            auto shape = output.get_partial_shape();
+            if (shape.rank().is_static()) {
+                for (auto& d : shape) {
+                    if (d.is_static() && d.has_symbol())
+                        d.set_symbol(nullptr);
+                    else if (!d.is_static() && !d.has_symbol())
+                        d.set_symbol(std::make_shared<ov::Symbol>());
+                }
+                ov::descriptor::set_tensor_type(output.get_tensor(), output.get_element_type(), shape);
+            }
+        }
+    }
+}
 
 size_t weight_bytes(const std::shared_ptr<ov::Node>& matmul) {
     size_t bytes = 0;
@@ -63,6 +138,8 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(TPLayerAnalyzer);
     OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_transforms, "TPLayerAnalyzer");
     OPENVINO_ASSERT(m_config.world_size >= 2, "[MP][TP] the analysis needs at least 2 ranks");
+
+    propagate_symbolic_shapes(*model);
 
     ov::pass::Manager manager("TPLayerAnalyzer");
     manager.set_per_pass_validation(false);

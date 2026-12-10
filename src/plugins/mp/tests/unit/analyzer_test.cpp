@@ -295,26 +295,64 @@ TEST(TPAnalyzerTest, LeavesTheVocabularyProjectionWholeOnRequest) {
 }
 
 // Real models, listed in OV_MP_TEST_MODELS (IR paths separated by ':').
+// Optional env vars:
+//   OV_MP_TEST_MODELS_PAGED=1         -- convert via SDPAToPagedAttention + Gather before lm_head (GenAI pipeline)
+//   OV_MP_TEST_MODELS_WORLD_SIZES=... -- comma-separated world sizes (default: 2,4)
 TEST(TPAnalyzerModels, BuildEveryRankModel) {
     const char* list = std::getenv("OV_MP_TEST_MODELS");
     if (list == nullptr || *list == 0)
         GTEST_SKIP() << "set OV_MP_TEST_MODELS to IR paths separated by ':'";
+    const char* paged_env = std::getenv("OV_MP_TEST_MODELS_PAGED");
+    const bool convert_paged = paged_env != nullptr && std::string(paged_env) == "1";
+
+    std::vector<uint32_t> world_sizes{2u, 4u};
+    if (const char* ws_env = std::getenv("OV_MP_TEST_MODELS_WORLD_SIZES"); ws_env != nullptr && *ws_env != 0) {
+        world_sizes.clear();
+        std::stringstream ss(ws_env);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (!item.empty())
+                world_sizes.push_back(static_cast<uint32_t>(std::stoul(item)));
+        }
+    }
+
     ov::Core core;
     std::stringstream paths(list);
     std::string path;
     while (std::getline(paths, path, ':')) {
-        const auto model = core.read_model(path);
+        auto model = core.read_model(path);
+        if (convert_paged) {
+            ov::pass::SDPAToPagedAttention(false, false, true, false, false, false).run_on_model(model);
+            model->validate_nodes_and_infer_types();
+            // Match GenAI's apply_gather_before_matmul_transformation on 3D lm_head MatMul.
+            auto last = model->output(0).get_node()->input_value(0).get_node_shared_ptr();
+            if (auto lm = ov::as_type_ptr<ov::op::v0::MatMul>(last)) {
+                const auto rank = lm->input(0).get_partial_shape().rank();
+                if (rank.is_static() && rank.get_length() == 3) {
+                    auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+                    indices->set_friendly_name("sampled_tokens_indices");
+                    indices->output(0).get_tensor().set_names({"sampled_tokens_indices"});
+                    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0});
+                    auto gather = std::make_shared<ov::op::v8::Gather>(lm->input_value(0), indices, axis);
+                    lm->input(0).replace_source_output(gather);
+                    model->add_parameters({indices});
+                    model->validate_nodes_and_infer_types();
+                }
+            }
+        }
         const auto tables = gather_tables(model);
-        for (const uint32_t world_size : {2u, 4u}) {
-            SCOPED_TRACE(path + " on " + std::to_string(world_size) + " ranks");
+        for (const uint32_t world_size : world_sizes) {
+            SCOPED_TRACE(path + (convert_paged ? " [paged]" : " [raw]") + " on " + std::to_string(world_size) +
+                         " ranks");
             auto analyzed = model->clone();
             const auto report = analyze(analyzed, world_size);
-            EXPECT_EQ(report->attention_blocks, report->mlp_blocks);
+            EXPECT_GT(report->attention_blocks, 0u);
+            EXPECT_GE(report->mlp_blocks, report->attention_blocks);
             EXPECT_TRUE(report->unclaimed.empty()) << report->unclaimed.front();
             for (uint32_t rank = 0; rank < world_size; ++rank) {
                 const auto model_of_rank = rank_model(analyzed, rank, world_size);
                 EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::TPAllReduce::get_type_info_static()),
-                          2 * report->attention_blocks);
+                          report->attention_blocks + report->mlp_blocks);
                 EXPECT_EQ(count_ops_of_type(model_of_rank, ov::op::internal::TPGather::get_type_info_static()),
                           report->lm_head ? 1u : 0u);
                 EXPECT_EQ(gather_tables(model_of_rank), tables) << "an embedding table was cut";
@@ -938,6 +976,261 @@ TEST(TPAnalyzerTest, TagsStatefulLinearAttentionGroupConvAndGatedDeltaNetProject
         ASSERT_TRUE(claimed.count(name)) << name;
         EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::REPLICATED) << name;
         EXPECT_EQ(claimed.at(name).collective, Collective::NONE) << name;
+        EXPECT_EQ(claimed.at(name).block, "TPReplicatedLinearAttentionBlock") << name;
+    }
+}
+
+// Checked-in 4-layer Qwen3.5 hybrid MoE model (3 replicated linear-attention layers +
+// 1 Gated Output Attention layer Q=32, KV=2 + 4 tiled 3-GEMM MoE + gated shared expert layers + lm_head).
+TEST(TPAnalyzerTest, RecognizesQwen35Hybrid4LayerModel) {
+    struct Mode {
+        bool paged;
+        bool gather_before_lm_head;
+        const char* label;
+    };
+    const std::vector<Mode> modes{
+        {false, false, "stateful"},
+        {true, false, "paged"},
+        {true, true, "paged_with_gather"},
+    };
+
+    for (const auto& mode : modes) {
+        Qwen35HybridConfig cfg;
+        cfg.paged = mode.paged;
+        cfg.gather_before_lm_head = mode.gather_before_lm_head;
+        auto base = make_qwen35_hybrid_block(cfg);
+
+        for (const uint32_t world_size : {2u, 4u, 8u}) {
+            SCOPED_TRACE(std::string(mode.label) + " world=" + std::to_string(world_size));
+            auto model = base->clone();
+            const auto report = analyze(model, world_size);
+            EXPECT_EQ(report->attention_blocks, 1u);
+            EXPECT_EQ(report->mlp_blocks, 4u);
+            EXPECT_TRUE(report->lm_head);
+            EXPECT_EQ(report->num_heads, static_cast<int64_t>(cfg.num_heads));
+            EXPECT_EQ(report->num_kv_heads, static_cast<int64_t>(cfg.num_kv_heads));
+            EXPECT_EQ(report->head_dim, static_cast<int64_t>(cfg.head_dim));
+            EXPECT_EQ(report->kv_replicas, world_size > cfg.num_kv_heads ? world_size / cfg.num_kv_heads : 1u);
+            EXPECT_TRUE(report->unclaimed.empty()) << (report->unclaimed.empty() ? "" : report->unclaimed.front());
+        }
+    }
+}
+
+// Reproduces the real Qwen3.5-122B paged-attention shape-loss pattern where an upstream MoE layer
+// reshapes [tokens, 1, H] -> [-1, H] -> Tile({E, 1}) -> Reshape({E, -1, H}) -> Reshape([B, -1, H])
+// and computes router broadcast via Multiply(B, 1), before feeding a downstream PagedAttention layer.
+TEST(TPAnalyzerTest, PropagatesSymbolicShapesThroughTiledMoEBeforePagedAttention) {
+    const int64_t H = 256;
+    const int64_t E = 8;
+    const int64_t inter = 256;
+    const int64_t top_k = 2;
+
+    auto input_2d = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, H});
+    input_2d->set_friendly_name("inputs_embeds");
+    auto x = std::make_shared<ov::op::v0::Unsqueeze>(
+        input_2d,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{1}));  // [?, 1, H]
+
+    auto shape_of_x = std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i64);
+    auto b_dim = std::make_shared<ov::op::v8::Gather>(
+        shape_of_x,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0}));
+    auto s_dim = std::make_shared<ov::op::v8::Gather>(
+        shape_of_x,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{0}));
+
+    auto flat = std::make_shared<ov::op::v1::Reshape>(
+        x,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{-1, H}),
+        false);
+    auto num_tokens = std::make_shared<ov::op::v1::Multiply>(b_dim, s_dim);  // B * 1
+
+    // Router + scatter using Multiply(B, 1) -> Broadcast -> ScatterElementsUpdate -> Reshape([E, B, -1])
+    auto router_w = make_moe_weight({static_cast<size_t>(E), static_cast<size_t>(H)}, -1, ov::element::f32, ov::element::f32, true, 11);
+    auto router_mm = std::make_shared<ov::op::v0::MatMul>(flat, router_w, false, true);
+    auto probs = std::make_shared<ov::op::v8::Softmax>(router_mm, -1);
+    auto topk = std::make_shared<ov::op::v11::TopK>(
+        probs,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{top_k}),
+        -1,
+        ov::op::v11::TopK::Mode::MAX,
+        ov::op::v11::TopK::SortType::SORT_VALUES);
+    auto zeros_shape = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{num_tokens, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{E})},
+        0);
+    auto zeros = std::make_shared<ov::op::v3::Broadcast>(
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, std::vector<float>{0.0f}),
+        zeros_shape);
+    auto scattered = std::make_shared<ov::op::v12::ScatterElementsUpdate>(
+        zeros,
+        topk->output(1),
+        topk->output(0),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, std::vector<int64_t>{1}));
+    auto r_t = std::make_shared<ov::op::v1::Transpose>(
+        scattered,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, 0}));
+    auto r_3d_shape = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{E}),
+                         b_dim,
+                         ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})},
+        0);
+    auto r_w = std::make_shared<ov::op::v0::Unsqueeze>(
+        std::make_shared<ov::op::v1::Reshape>(r_t, r_3d_shape, false),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}));
+
+    // Routed experts: Tile({E, 1}) -> Reshape({E, -1, H}) -> 3D MatMuls -> Reshape([E, B, -1, H])
+    auto tile = std::make_shared<ov::op::v0::Tile>(
+        flat,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{E, 1}));
+    auto tiled = std::make_shared<ov::op::v1::Reshape>(
+        tile,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{E, -1, H}),
+        false);
+    auto gw = make_moe_weight({static_cast<size_t>(E), static_cast<size_t>(inter), static_cast<size_t>(H)}, 32, ov::element::u4, ov::element::f32, true, 21);
+    auto uw = make_moe_weight({static_cast<size_t>(E), static_cast<size_t>(inter), static_cast<size_t>(H)}, 32, ov::element::u4, ov::element::f32, true, 22);
+    auto dw = make_moe_weight({static_cast<size_t>(E), static_cast<size_t>(H), static_cast<size_t>(inter)}, 32, ov::element::u4, ov::element::f32, true, 23);
+    auto down = std::make_shared<ov::op::v0::MatMul>(
+        std::make_shared<ov::op::v1::Multiply>(
+            std::make_shared<ov::op::v4::Swish>(std::make_shared<ov::op::v0::MatMul>(tiled, gw, false, true)),
+            std::make_shared<ov::op::v0::MatMul>(tiled, uw, false, true)),
+        dw,
+        false,
+        true);
+    auto end_shape = std::make_shared<ov::op::v0::Concat>(
+        ov::OutputVector{ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{E}),
+                         b_dim,
+                         ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}),
+                         ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{H})},
+        0);
+    auto routed = std::make_shared<ov::op::v1::ReduceSum>(
+        std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v1::Reshape>(down, end_shape, false), r_w),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}),
+        false);
+    auto after_moe = std::make_shared<ov::op::v1::Add>(x, routed);
+
+    // Confirm raw shape inference loses static dim[1]=1 (matching real Qwen3.5-122B after SDPAToPagedAttention).
+    ASSERT_TRUE(after_moe->get_output_partial_shape(0)[1].is_dynamic());
+
+    // Feed after_moe into a downstream Gated Output PagedAttention block.
+    BlockConfig pa_cfg;
+    pa_cfg.hidden = static_cast<size_t>(H);
+    pa_cfg.num_heads = 16;
+    pa_cfg.num_kv_heads = 2;
+    pa_cfg.head_dim = 16;
+    pa_cfg.intermediate = 256;
+    pa_cfg.group_size = 32;
+    pa_cfg.attn_output_gate = true;
+    pa_cfg.gate_split = GateSplit::VARIADIC_DYNAMIC;
+    auto pa_model = make_paged_attention_block(pa_cfg);
+    auto pa_params = pa_model->get_parameters();
+    for (const auto& t : pa_params[0]->output(0).get_target_inputs())
+        t.replace_source_output(after_moe);
+    pa_params[0] = input_2d;
+    auto model = std::make_shared<ov::Model>(pa_model->get_results(), pa_params, "TPTestSymbolicMoEBeforePA");
+
+    for (const uint32_t world_size : {2u, 4u, 8u}) {
+        SCOPED_TRACE("world=" + std::to_string(world_size));
+        auto m = model->clone();
+        const auto report = analyze(m, world_size);
+        EXPECT_EQ(report->attention_blocks, 1u);
+        EXPECT_EQ(report->mlp_blocks, 2u);
+        EXPECT_TRUE(report->unclaimed.empty());
+    }
+}
+
+// Reproduces the real Qwen3.5-122B stateful Loop pattern where Loop packs (output, next_state)
+// through a shared Concat before slicing one branch to Assign and the other to out_proj.
+TEST(TPAnalyzerTest, TagsStatefulLoopPackedConcatLinearAttention) {
+    MoEConfig config;
+    config.hidden = 128;
+    config.num_heads = 8;
+    config.num_kv_heads = 2;
+    config.head_dim = 16;
+    config.num_experts = 4;
+    config.top_k = 2;
+    config.moe_intermediate = 128;
+    config.group_size = 16;
+    config.weights_precision = ov::element::u4;
+    config.shared_expert = true;
+
+    auto base = make_tiled_3gemm_moe_block(config);
+    ov::ParameterVector params = base->get_parameters();
+    ov::Output<ov::Node> x = base->get_results()[0]->input_value(0);
+
+    auto make_lin = [&](const ov::Output<ov::Node>& in, size_t in_f, size_t out_f, size_t seed, const std::string& name) {
+        auto w = make_moe_weight({out_f, in_f}, -1, ov::element::f32, ov::element::f32, true, seed);
+        auto mm = std::make_shared<ov::op::v0::MatMul>(in, w, false, true);
+        mm->set_friendly_name(name);
+        return mm;
+    };
+
+    const size_t dim = 64;
+    auto in_q = make_lin(x, config.hidden, dim, 601, "loop_in_proj_qkv");
+    auto in_z = make_lin(x, config.hidden, dim, 602, "loop_in_proj_z");
+
+    auto state_var = std::make_shared<ov::op::util::Variable>(
+        ov::op::util::VariableInfo{ov::PartialShape{1, 1, static_cast<int64_t>(dim)}, ov::element::f32, "loop_state"});
+    auto state_init = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, dim}, {0.0f});
+    auto state_rv = std::make_shared<ov::op::v6::ReadValue>(state_init, state_var);
+
+    // Minimal 1-step Loop taking (in_q, state_rv) and returning (out, next_state).
+    auto b_in = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, static_cast<int64_t>(dim)});
+    auto b_st = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, static_cast<int64_t>(dim)});
+    auto b_cond = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{1}, {true});
+    auto b_sum = std::make_shared<ov::op::v1::Add>(b_in, b_st);
+    auto r_cond = std::make_shared<ov::op::v0::Result>(b_cond);
+    auto r_out = std::make_shared<ov::op::v0::Result>(b_sum);
+    auto r_st = std::make_shared<ov::op::v0::Result>(b_sum);
+    auto body = std::make_shared<ov::Model>(ov::ResultVector{r_cond, r_out, r_st}, ov::ParameterVector{b_in, b_st});
+
+    auto trip = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {1});
+    auto exec_cond = ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true});
+    auto loop = std::make_shared<ov::op::v5::Loop>(trip, exec_cond);
+    loop->set_function(body);
+    loop->set_special_body_ports({-1, 0});
+    loop->set_sliced_input(b_in, in_q, 0, 1, 1, -1, 1);
+    loop->set_merged_input(b_st, state_rv, r_st);
+    auto loop_out = loop->get_concatenated_slices(r_out, 0, 1, 1, -1, 1);
+    auto loop_next_state = loop->get_iter_value(r_st, -1);
+
+    // Pack both outputs via shared Concat, then Slice one branch to Assign and one to out_proj.
+    auto flat_out = std::make_shared<ov::op::v1::Reshape>(
+        loop_out, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}), false);
+    auto flat_st = std::make_shared<ov::op::v1::Reshape>(
+        loop_next_state, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}), false);
+    auto packed = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{flat_out, flat_st}, 0);
+
+    auto slice_st = std::make_shared<ov::op::v8::Slice>(
+        packed,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-static_cast<int64_t>(dim)}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{std::numeric_limits<int64_t>::max()}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}));
+    auto st_reshaped = std::make_shared<ov::op::v1::Reshape>(
+        slice_st, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, 1, static_cast<int64_t>(dim)}), false);
+    auto assign = std::make_shared<ov::op::v6::Assign>(st_reshaped, state_var);
+
+    auto slice_out = std::make_shared<ov::op::v8::Slice>(
+        packed,
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-static_cast<int64_t>(dim)}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}),
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{0}));
+    auto out_3d = std::make_shared<ov::op::v1::Reshape>(
+        slice_out, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, -1, static_cast<int64_t>(dim)}), false);
+    auto gated = std::make_shared<ov::op::v1::Multiply>(out_3d, std::make_shared<ov::op::v4::Swish>(in_z));
+    auto out_proj = make_lin(gated, dim, config.hidden, 603, "loop_out_proj");
+    auto res = std::make_shared<ov::op::v1::Add>(x, out_proj);
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{res}, ov::SinkVector{assign}, params, "TPTestStatefulLoopPacked");
+    const auto report = analyze(model, 2);
+    EXPECT_TRUE(report->unclaimed.empty());
+    const auto claimed = roles(model);
+    for (const char* name : {"loop_in_proj_qkv", "loop_in_proj_z", "loop_out_proj"}) {
+        ASSERT_TRUE(claimed.count(name)) << name;
+        EXPECT_EQ(claimed.at(name).strategy, ShardStrategy::REPLICATED) << name;
         EXPECT_EQ(claimed.at(name).block, "TPReplicatedLinearAttentionBlock") << name;
     }
 }

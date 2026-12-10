@@ -250,15 +250,25 @@ std::optional<std::pair<int64_t, Layout>> map_reshape_middle(const ov::PartialSh
         return std::nullopt;
     // A size-1 axis in front of the split one holds it only when every rank's part fits on it.
     for (;; ++b) {
-        if (!out[b].is_static())
-            return std::nullopt;
         const auto out_after = static_product(out, b + 1, m - trail);
-        if (out_after && in[axis].get_length() * *after == out[b].get_length() * *out_after) {
-            if (auto mapped = rescale(layout, *after, *out_after))
-                return std::make_pair(b, *mapped);
-        }
-        if (out[b].get_length() != 1 || b + 1 >= m - trail)
+        if (out[b].is_static()) {
+            if (out_after && in[axis].get_length() * *after == out[b].get_length() * *out_after) {
+                if (auto mapped = rescale(layout, *after, *out_after))
+                    return std::make_pair(b, *mapped);
+            }
+            if (out[b].get_length() != 1 || b + 1 >= m - trail)
+                return std::nullopt;
+        } else {
+            // Inferred dynamic output axis (e.g. Reshape([B, S, -1]) when B/S symbols differ):
+            // valid only when all trailing axes up to m - trail are static so axis b absorbs
+            // the exact remaining volume. check_size_input still verifies shape_input[b] is -1
+            // or annotated per rank.
+            if (out_after && (in[axis].get_length() * *after) % *out_after == 0) {
+                if (auto mapped = rescale(layout, *after, *out_after))
+                    return std::make_pair(b, *mapped);
+            }
             return std::nullopt;
+        }
     }
 }
 
