@@ -59,7 +59,8 @@ public:
     /**
      * @brief Asynchronous variant of @ref hint_prefetch: starts populating the region in the
      * background and returns immediately. Any background work is joined before this object is
-     * destroyed.
+     * destroyed. Meant for bulk loads of the whole region: large-I/O OS hints may be applied to the
+     * region while it is populated, they are dropped once the handle is ready.
      *
      * @param offset Offset within the mapping where prefetching starts.
      * @param size   Number of bytes to prefetch. Defaults to the rest of the
