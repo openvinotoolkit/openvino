@@ -31,10 +31,11 @@ struct AvgPoolToReduceParams {
     bool exclude_pad;
     op::RoundingType rounding_type;
     bool use_v1;
+    element::Type element_type = element::f32;
 };
 
 std::shared_ptr<Model> getModel(const AvgPoolToReduceParams& p) {
-    const auto data = std::make_shared<op::v0::Parameter>(element::f32, p.input_shape);
+    const auto data = std::make_shared<op::v0::Parameter>(p.element_type, p.input_shape);
     std::shared_ptr<Node> pool;
     if (p.use_v1) {
         pool = std::make_shared<op::v1::AvgPool>(data,
@@ -57,7 +58,7 @@ std::shared_ptr<Model> getModel(const AvgPoolToReduceParams& p) {
 }
 
 std::shared_ptr<Model> getModelRef(const AvgPoolToReduceParams& p) {
-    const auto data = std::make_shared<op::v0::Parameter>(element::f32, p.input_shape);
+    const auto data = std::make_shared<op::v0::Parameter>(p.element_type, p.input_shape);
     std::vector<int64_t> axes(p.kernel.size());
     std::iota(axes.begin(), axes.end(), 2);
     const auto axes_const = op::v0::Constant::create(element::i64, Shape{axes.size()}, axes);
@@ -103,7 +104,8 @@ constexpr auto CEIL = op::RoundingType::CEIL;
 constexpr auto FLOOR = op::RoundingType::FLOOR;
 using P = AvgPoolToReduceParams;
 
-// Name, input shape, kernel, strides, pads begin, pads end, exclude pad, rounding type, v1 (otherwise v14).
+// Name, input shape, kernel, strides, pads begin, pads end, exclude pad, rounding type, v1 (otherwise v14),
+// element type (f32 by default).
 INSTANTIATE_TEST_SUITE_P(
     TransformationTests,
     AvgPoolToReduceApplied,
@@ -125,7 +127,9 @@ INSTANTIATE_TEST_SUITE_P(
            P{"MultipleWindows", {1, 3, 7, 7}, {8, 8}, {2, 2}, {0, 0}, {7, 7}, true, CEIL_TORCH, false},
            P{"PadsBeginOutsideWindow", {1, 3, 7, 7}, {9, 9}, {9, 9}, {3, 3}, {0, 0}, true, FLOOR, true},
            // Unlike CEIL_TORCH, CEIL keeps a second window starting in the end padding.
-           P{"CeilAddsWindowInPadding", {1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL, true}),
+           P{"CeilAddsWindowInPadding", {1, 3, 7, 7}, {9, 9}, {9, 9}, {0, 0}, {8, 8}, true, CEIL, true},
+           // ReduceMean would cast the divisor 257 to u8.
+           P{"IntegerInput", {-1, 1, 257}, {258}, {258}, {0}, {1}, true, CEIL_TORCH, false, element::u8}),
     AvgPoolToReduceTest::getTestCaseName);
 
 }  // namespace
