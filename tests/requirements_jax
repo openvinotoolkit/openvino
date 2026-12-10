@@ -12,7 +12,8 @@ jax==0.4.33; (platform_system == "Darwin" and platform_machine == "x86_64") and 
 jax==0.4.30; python_version <= "3.9"
 # CVS-181416: to fix the regression in flax dependency orbax-checkpoint 0.11.33
 orbax-checkpoint==0.11.32
-flax==0.10.4
+flax==0.10.4; python_version < "3.14"
+flax==0.12.0; python_version >= "3.14"
 transformers==4.49.0
 defusedxml
 pillow
