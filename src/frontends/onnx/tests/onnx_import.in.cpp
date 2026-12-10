@@ -35,6 +35,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/prelu.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/pass/constant_folding.hpp"
@@ -9908,6 +9909,25 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_bf
     test_case.add_input<float>({0.0f, 1.0f});      // V: (1, 1, 2, 1)
     test_case.add_input<bool>({true, true});       // M: (1, 1, 1, 2)
     test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.5f});
+    test_case.run_with_tolerance_as_fp(1e-6f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_double) {
+    // Y-only f32 model with softmax_precision=DOUBLE must not take the SDPA path, which ignores the precision.
+    auto model = convert_model("attention_opset23_softmax_precision_double.onnx");
+    EXPECT_EQ(count_ops_of_type<op::v13::ScaledDotProductAttention>(model), 0);
+    ASSERT_EQ(count_ops_of_type<op::v8::Softmax>(model), 1);
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<op::v8::Softmax>(op))
+            EXPECT_EQ(op->get_input_element_type(0), element::f64);
+    }
+    EXPECT_EQ(model->output(0).get_element_type(), element::f32);
+
+    auto test_case = test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f});        // Q: (1, 1, 1, 1)
+    test_case.add_input<float>({0.0f, 1.0f});  // K: (1, 1, 2, 1)
+    test_case.add_input<float>({0.0f, 1.0f});  // V: (1, 1, 2, 1)
+    test_case.add_expected_output<float>(Shape{1, 1, 1, 1}, {0.7310586f});
     test_case.run_with_tolerance_as_fp(1e-6f);
 }
 

@@ -317,9 +317,8 @@ static ov::OutputVector attention_common(const ov::frontend::onnx::Node& node, i
     const auto& compute_type = Q.get_element_type();
     CHECK_VALID_NODE(node, compute_type != ov::element::dynamic, "Q input type must be static, got: ", compute_type);
 
-    // SDPA accumulates the softmax in at least f32, so only a narrower or differently rounded precision needs it.
-    const bool needs_softmax_cast = softmax_precision.is_static() && softmax_precision != compute_type &&
-                                    softmax_precision.bitwidth() <= compute_type.bitwidth();
+    // SDPA has no softmax precision override; any differing explicit precision needs the manual path.
+    const bool needs_softmax_cast = softmax_precision.is_static() && softmax_precision != compute_type;
     const bool use_manual_path = softcap > 0.0f || qk_matmul_output_mode >= 0 || has_nonpad || needs_softmax_cast;
 
     // Build the additive attention mask (-inf for disallowed positions).
