@@ -1408,7 +1408,13 @@ static int get_caller_thread_sync_planner_threads(const Config& config) {
         }
         return config.threads > 0 ? std::min(threads, config.threads) : threads;
     }
-    // THROUGHPUT without explicit streams: model_prefer_threads = 1 makes the planner size the stream count.
+    // THROUGHPUT without explicit streams: model_prefer_threads = 1 makes the planner size the stream count. The
+    // planner spreads all threads over num_requests streams, which force_single_thread_per_stream() would split back
+    // into one stream per thread, so the request hint must cap the thread budget as well.
+    if (config.hintNumRequests > 0) {
+        const int threads = static_cast<int>(config.hintNumRequests) * MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
+        return config.threads > 0 ? std::min(config.threads, threads) : threads;
+    }
     return config.threads;
 }
 

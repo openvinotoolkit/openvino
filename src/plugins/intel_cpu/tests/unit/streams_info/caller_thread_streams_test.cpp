@@ -272,6 +272,23 @@ CallerThreadStreamsTestCase tput_16cores_8streams_2requests = {
     {{2, MAIN_CORE_PROC, 1, 0, 0}},
 };
 
+// THROUGHPUT without num_streams but with num_requests(2): the request hint caps the stream count, so only 2 graph
+// slots of 1 thread are created instead of 2 x 8 threads being split into 16 single-thread streams.
+CallerThreadStreamsTestCase tput_16cores_auto_2requests = {
+    "tput_16cores_auto_2requests",
+    1,
+    false,
+    0,
+    2,
+    4,
+    ov::hint::SchedulingCoreType::ANY_CORE,
+    false,
+    false,
+    ov::hint::PerformanceMode::THROUGHPUT,
+    {{16, 16, 0, 0, 0, 0, 0}},
+    {{2, MAIN_CORE_PROC, 1, 0, 0}},
+};
+
 INSTANTIATE_TEST_SUITE_P(smoke_CallerThreadStreams,
                          CallerThreadStreamsTests,
                          ::testing::Values(latency_hybrid_pcore_only_ht,
@@ -283,7 +300,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_CallerThreadStreams,
                                            tput_2sockets_auto,
                                            tput_16cores_4streams,
                                            tput_16cores_4streams_reservation,
-                                           tput_16cores_8streams_2requests),
+                                           tput_16cores_8streams_2requests,
+                                           tput_16cores_auto_2requests),
                          [](const testing::TestParamInfo<CallerThreadStreamsTestCase>& info) {
                              return info.param.name;
                          });
