@@ -1179,7 +1179,10 @@ void RDFT::createPrimitive() {
     auto result = cache->getOrCreate(key, buildExecutor);
     executor = result.first;
 
-    Node::createPrimitive();
+    // Runtime axes and signal sizes are available only when inference starts.
+    if (isAxesConstant && (getOriginalInputsNumber() <= SIGNAL_SIZE_INDEX || isSignalSizesConstant)) {
+        Node::createPrimitive();
+    }
 }
 
 std::shared_ptr<RDFTExecutor> RDFTExecutor::build(bool inverse, NodeDesc* primDesc) {
