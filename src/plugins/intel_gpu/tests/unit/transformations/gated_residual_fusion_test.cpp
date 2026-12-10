@@ -34,6 +34,7 @@
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sigmoid.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -598,6 +599,123 @@ TEST(gated_residual_fusion, gated_residual_write_decomposed_form_is_fused) {
         EXPECT_EQ(gr->get_hc_count(), static_cast<size_t>(C));
         EXPECT_EQ(gr->get_hidden_size(), static_cast<size_t>(D));
         EXPECT_EQ(gr->get_output_partial_shape(0), (ov::PartialShape{T, C * D}));
+    }
+}
+
+/// Y and the gate reshaped straight to the residual's [?, L, 1, D] / [?, L, C, 1] views (the reshape of an MoE block back to
+/// [B, L, D] merged into the broadcast), added to a [?, L, C*D] residual.
+static std::shared_ptr<ov::Model> build_gr_write_merged_views(const ov::PartialShape& residual_shape,
+                                                              const ov::PartialShape& y_shape,
+                                                              const ov::PartialShape& gate_shape,
+                                                              const std::vector<int64_t>& y_view,
+                                                              const std::vector<int64_t>& gate_view) {
+    auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, residual_shape);
+    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, y_shape);
+    auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, gate_shape);
+
+    auto scaled = std::make_shared<ov::op::v1::Multiply>(reshape_to(s, gate_view), reshape_to(y, y_view));
+    auto added = std::make_shared<ov::op::v1::Add>(reshape_to(residual, {-1, L, C, D}), scaled);
+    auto out = reshape_to(added, {-1, L, C * D});
+    return std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{residual, y, s});
+}
+
+TEST(gated_residual_fusion, gated_residual_write_merged_row_views_are_squeezed) {
+    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, D}, {-1, C}, {-1, L, 1, D}, {-1, L, C, 1});
+
+    ov::pass::Manager manager;
+    manager.register_pass<GatedResidualWriteFusion>();
+    manager.run_passes(model);
+
+    ASSERT_EQ(count_gated_residual(model), 1u);
+    for (const auto& node : model->get_ops()) {
+        auto gr = ov::as_type_ptr<op::GatedResidual>(node);
+        if (!gr) {
+            continue;
+        }
+        EXPECT_EQ(gr->get_mode(), op::GatedResidual::Mode::WRITE);
+        EXPECT_EQ(gr->get_output_partial_shape(0), (ov::PartialShape{-1, L, C * D}));
+        // The kernel reads Y as [B, L, D] and the gate as [B, L, C]: the views without their singleton axis.
+        const auto y_in = gr->get_input_node_shared_ptr(1);
+        const auto gate_in = gr->get_input_node_shared_ptr(2);
+        ASSERT_NE(ov::as_type_ptr<ov::op::v0::Squeeze>(y_in), nullptr);
+        ASSERT_NE(ov::as_type_ptr<ov::op::v0::Squeeze>(gate_in), nullptr);
+        EXPECT_EQ(y_in->get_output_partial_shape(0), (ov::PartialShape{-1, L, D}));
+        EXPECT_EQ(gate_in->get_output_partial_shape(0), (ov::PartialShape{-1, L, C}));
+    }
+}
+
+TEST(gated_residual_fusion, gated_residual_write_merged_row_views_static_shapes) {
+    auto model = build_gr_write_merged_views({2, L, C * D}, {2 * L, D}, {2 * L, C}, {2, L, 1, D}, {2, L, C, 1});
+
+    ov::pass::Manager manager;
+    manager.register_pass<GatedResidualWriteFusion>();
+    manager.run_passes(model);
+
+    ASSERT_EQ(count_gated_residual(model), 1u);
+}
+
+TEST(gated_residual_fusion, gated_residual_write_keeps_a_source_with_the_residual_rank) {
+    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, L, D}, {-1, L, C}, {-1, L, 1, D}, {-1, L, C, 1});
+
+    ov::pass::Manager manager;
+    manager.register_pass<GatedResidualWriteFusion>();
+    manager.run_passes(model);
+
+    ASSERT_EQ(count_gated_residual(model), 1u);
+    for (const auto& node : model->get_ops()) {
+        if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
+            EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(gr->get_input_node_shared_ptr(1)));
+            EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(gr->get_input_node_shared_ptr(2)));
+        }
+    }
+}
+
+TEST(gated_residual_fusion, gated_residual_write_rejects_merged_views_with_other_leading_dims) {
+    // The views [1, ?, 1, D] / [1, ?, C, 1] broadcast against a [?, L, C*D] residual, which the row-wise kernel does not model.
+    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, D}, {-1, C}, {1, -1, 1, D}, {1, -1, C, 1});
+
+    ov::pass::Manager manager;
+    manager.register_pass<GatedResidualWriteFusion>();
+    manager.run_passes(model);
+
+    ASSERT_EQ(count_gated_residual(model), 0u);
+    for (const auto& node : model->get_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::v0::Squeeze>(node)) << "an unfused graph must not keep the speculative Squeeze";
+    }
+}
+
+TEST(gated_residual_fusion, gated_residual_write_rejects_merged_gate_with_other_leading_dims) {
+    // Only the gate view is merged to different leading dimensions than the residual's.
+    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, D}, {-1, C}, {-1, L, 1, D}, {1, -1, C, 1});
+
+    ov::pass::Manager manager;
+    manager.register_pass<GatedResidualWriteFusion>();
+    manager.run_passes(model);
+
+    ASSERT_EQ(count_gated_residual(model), 0u);
+}
+
+TEST(gated_residual_fusion, gated_residual_write_flat_add_squeezes_a_higher_rank_source) {
+    // [B, L, D] / [B, L, C] sources viewed as [B*L, 1, D] / [B*L, C, 1] against a flat [B*L, C*D] residual.
+    auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, C * D});
+    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, D});
+    auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, C});
+
+    auto scaled = std::make_shared<ov::op::v1::Multiply>(reshape_to(s, {-1, C, 1}), reshape_to(y, {-1, 1, D}));
+    auto out = std::make_shared<ov::op::v1::Add>(residual, reshape_to(scaled, {-1, C * D}));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{residual, y, s});
+
+    ov::pass::Manager manager;
+    manager.register_pass<GatedResidualWriteFusion>();
+    manager.run_passes(model);
+
+    ASSERT_EQ(count_gated_residual(model), 1u);
+    for (const auto& node : model->get_ops()) {
+        if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
+            EXPECT_EQ(gr->get_input_partial_shape(1), (ov::PartialShape{-1, D}));
+            EXPECT_EQ(gr->get_input_partial_shape(2), (ov::PartialShape{-1, C}));
+            EXPECT_EQ(gr->get_output_partial_shape(0), (ov::PartialShape{-1, C * D}));
+        }
     }
 }
 

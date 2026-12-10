@@ -1663,6 +1663,105 @@ TEST_P(gated_residual_dynamic_write_test, ov_model_reuses_dispatch_data) {
 // D = 256 is hidden_size / C.
 INSTANTIATE_TEST_SUITE_P(smoke, gated_residual_dynamic_write_test, ::testing::Values(gr_dynamic_write_case{64}, gr_dynamic_write_case{256}));
 
+// The decomposed WRITE whose Y / gate sources do not have the residual's rank (the [T, D] tokens of an MoE block whose reshape to
+// [B, L, D] was merged into the broadcast view once L is static) is fused through a Squeeze of the view and must match the reference.
+class gated_residual_decomposed_write_test : public ::testing::TestWithParam<bool> {};
+
+TEST_P(gated_residual_decomposed_write_test, merged_row_views_fuse_and_match_reference) {
+    if (!gr_available()) {
+        GTEST_SKIP() << "no GatedResidual implementation is available on this device";
+    }
+    const bool flat_add = GetParam();
+    const int64_t C = kBranches;
+    const int64_t D = 64;
+    const int64_t L = 4;
+    const int64_t CD = C * D;
+    const auto uC = static_cast<size_t>(C);
+    const auto uD = static_cast<size_t>(D);
+    const auto uL = static_cast<size_t>(L);
+    const auto uCD = static_cast<size_t>(CD);
+    const auto et = ov::element::f16;
+
+    auto i64 = [](std::vector<int64_t> v) {
+        return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{v.size()}, v);
+    };
+    auto reshape = [&](const ov::Output<ov::Node>& src, std::vector<int64_t> shape) {
+        return std::make_shared<ov::op::v1::Reshape>(src, i64(std::move(shape)), false);
+    };
+
+    // Split add: residual [B, L, C*D] with Y / gate as [B*L, D] / [B*L, C] reshaped straight to [B, L, 1, D] / [B, L, C, 1].
+    // Flat add: residual [B*L, C*D] with Y / gate as [B, L, D] / [B, L, C] viewed as [B*L, 1, D] / [B*L, C, 1].
+    auto residual_p = std::make_shared<ov::op::v0::Parameter>(et, flat_add ? ov::PartialShape{-1, CD} : ov::PartialShape{-1, L, CD});
+    auto y_p = std::make_shared<ov::op::v0::Parameter>(et, flat_add ? ov::PartialShape{-1, L, D} : ov::PartialShape{-1, D});
+    auto gate_p = std::make_shared<ov::op::v0::Parameter>(et, flat_add ? ov::PartialShape{-1, L, C} : ov::PartialShape{-1, C});
+
+    std::shared_ptr<ov::Node> out;
+    if (flat_add) {
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(reshape(gate_p, {-1, C, 1}), reshape(y_p, {-1, 1, D}));
+        out = std::make_shared<ov::op::v1::Add>(residual_p, reshape(scaled, {-1, CD}));
+    } else {
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(reshape(gate_p, {-1, L, C, 1}), reshape(y_p, {-1, L, 1, D}));
+        out = reshape(std::make_shared<ov::op::v1::Add>(reshape(residual_p, {-1, L, C, D}), scaled), {-1, L, CD});
+    }
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{residual_p, y_p, gate_p});
+
+    ov::Core core;
+    ov::CompiledModel compiled;
+    OV_ASSERT_NO_THROW(compiled = core.compile_model(model, test_device_name(), ov::hint::inference_precision(ov::element::f16)));
+    size_t fused_nodes = 0;
+    std::string runtime_layers;
+    for (const auto& op : compiled.get_runtime_model()->get_ops()) {
+        const auto it = op->get_rt_info().find("layerType");
+        const auto layer_type = it != op->get_rt_info().end() ? it->second.as<std::string>() : std::string("?");
+        fused_nodes += layer_type == "GatedResidual" || layer_type == "gated_residual";
+        runtime_layers += layer_type + " ";
+    }
+    EXPECT_EQ(fused_nodes, 1u) << "decomposed WRITE was not fused; runtime layers: " << runtime_layers;
+
+    auto infer_request = compiled.create_infer_request();
+    auto fill = [](ov::Tensor tensor, const std::vector<float>& data) {
+        auto* dst = tensor.data<ov::float16>();
+        ASSERT_EQ(tensor.get_size(), data.size());
+        for (size_t i = 0; i < data.size(); i++) {
+            dst[i] = ov::float16(data[i]);
+        }
+    };
+    for (const size_t batch : {size_t{3}, size_t{1}, size_t{9}}) {
+        const size_t rows = batch * uL;
+        tests::random_generator rg;
+        rg.set_seed(static_cast<uint32_t>(batch) + 3000);
+        const auto residual = random_vec(rg, rows * uCD, 1.0f);
+        const auto y = random_vec(rg, rows * uD, 1.0f);
+        const auto gate = random_vec(rg, rows * uC, 1.0f);
+
+        const ov::Shape residual_shape = flat_add ? ov::Shape{rows, uCD} : ov::Shape{batch, uL, uCD};
+        ov::Tensor residual_tensor(et, residual_shape);
+        ov::Tensor y_tensor(et, flat_add ? ov::Shape{batch, uL, uD} : ov::Shape{rows, uD});
+        ov::Tensor gate_tensor(et, flat_add ? ov::Shape{batch, uL, uC} : ov::Shape{rows, uC});
+        fill(residual_tensor, residual);
+        fill(y_tensor, y);
+        fill(gate_tensor, gate);
+        infer_request.set_tensor(residual_p, residual_tensor);
+        infer_request.set_tensor(y_p, y_tensor);
+        infer_request.set_tensor(gate_p, gate_tensor);
+
+        const auto ref = reference_write(rows, uC, uD, residual, y, gate);
+
+        OV_ASSERT_NO_THROW(infer_request.infer());
+        const auto out_tensor = infer_request.get_output_tensor(0);
+        ASSERT_EQ(out_tensor.get_shape(), residual_shape) << "batch=" << batch;
+        const auto* out_data = out_tensor.data<ov::float16>();
+        ASSERT_EQ(out_tensor.get_size(), ref.size());
+        for (size_t i = 0; i < ref.size(); i++) {
+            ASSERT_NEAR(static_cast<float>(out_data[i]), ref[i], 1e-2f) << "residual update mismatch at batch=" << batch << " index=" << i;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, gated_residual_decomposed_write_test, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+    return info.param ? std::string("flat_add") : std::string("split_add");
+});
+
 // Equivalence of the decomposed source graph and the fused kernel: the decomposed READ/MIX
 // model is compiled through the normal plugin pipeline (which must fuse it into a single
 // gated_residual node) and compared against the FP32 reference of the *decomposed* math.
