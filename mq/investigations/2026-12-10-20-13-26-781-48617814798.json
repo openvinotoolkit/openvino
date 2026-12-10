@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-20-13-26-781-48617814798",
+  "timestamp": "2026-12-10T20:13:26Z",
+  "run_id": "48617814798",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48617814798",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40975",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40975",
+  "author": "Asahi-Prv",
+  "category": "Flaky Test",
+  "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+  "signature": "test keras lstm flags numerical mismatch with dropout float32|Flaky Test",
+  "signature_hash": "a284d27dfee44614",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 2113 passed: TestKerasLSTM::test_keras_lstm_flags_float32 (input [4, 8, 3], dropouts 0.1/0.3, relu, use_bias False, flags True) fails 'Comparing with Framework failed' at FP32 tolerance 1e-4"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Layer Tests job failed"
+    }
+  ],
+  "key_errors": [
+    "install\\tests\\layer_tests\\tensorflow2_keras_tests\\test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[ ie_device:CPU - precision: - params:{'input_names': ['x'], 'input_shapes': [[4, 8, 3]], 'input_type': tf.float32, 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True} ] FAILED",
+    "E AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-0. , -1.523311 , 8.332937 ], ...]}; framework_res={'output_0': ... array([[-0. , -1.3133866 , 8.543384 ], ...])}.",
+    "install\\tests\\layer_tests\\common\\layer_test_class.py:111: AssertionError",
+    "= 1 failed, 2113 passed, 111 skipped, 7 xfailed, 26 xpassed, 242 warnings in 674.14s (0:11:14) ="
+  ],
+  "root_cause": "Numerical mismatch in one Keras LSTM parameterization (input [4, 8, 3], dropouts (0.1, 0.3), relu, use_bias False, flags True) against the TensorFlow reference, about 0.21 absolute in one row, far above the FP32 tolerance of 1e-4. The test harness seeds only its input RNG (np.random.default_rng(43) in tests/layer_tests/common/layer_test_class.py). The Keras LSTM weights are not seeded (no set_seed or seed in tests/layer_tests/tensorflow2_keras_tests for this layer), so each run uses different random weights and the mismatch is intermittent. The log also shows compress_to_fp16 in the model params, which may add FP16 weight rounding against the FP32 tolerance. The PR under test (#40975) changes only src/plugins/intel_gpu/src/runtime/ze/ze_device.cpp, which does not touch the CPU plugin, the TensorFlow frontend or this test, so it is not the cause.",
+  "reproduction_steps": "Build OpenVINO with the TensorFlow frontend and Python layer tests enabled, then run repeatedly: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 --ie_device=CPU. The failure is intermittent because the weights are unseeded.",
+  "recommended_actions": [
+    "Re-run the failed jobs (remediation requested via remediate_transient_failure for run 48617814798).",
+    "Seed the Keras LSTM weights in tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py (for example tf.random.set_seed or fixed kernel initializers) so the parameterization is deterministic.",
+    "Check whether compress_to_fp16 contributes by running the failing parameterization with and without compression.",
+    "Do not fix this in PR #40975; the failure is unrelated to the Level Zero include change."
+  ],
+  "prevention_strategies": "Seed all random weights in Keras RNN layer tests, and avoid FP32 tolerances of 1e-4 for RNN outputs unless the seed is fixed.",
+  "historical_context": "Pattern a284d27dfee44614 has been recorded 17 times since 2026-08-27 across unrelated PRs (for example #40947 in run 48396607562 and #40400 in run 48246736639). An older pattern 134f01149f41adcc (3 occurrences, June-July 2026) covers the same test under a job-specific signature."
+}
