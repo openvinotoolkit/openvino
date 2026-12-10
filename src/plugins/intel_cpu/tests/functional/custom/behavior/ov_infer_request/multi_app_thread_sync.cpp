@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <future>
@@ -44,6 +45,8 @@ struct ControllableOpState {
     std::atomic<bool> entered{false};
     std::atomic<bool> released{true};  // default: evaluate() does not block
     std::atomic<bool> should_throw{false};
+    // If set, only this thread blocks on the gate; other threads pass through.
+    std::atomic<std::thread::id> gated_thread_id{};
     std::atomic<std::thread::id> executing_thread_id{};
     // parallel_get_max_threads() as observed from inside evaluate(), i.e. the intra-op thread budget
     // node execution actually ran with (OpenMP ICV or TBB arena concurrency, depending on the backend).
@@ -129,7 +132,8 @@ public:
         {
             std::unique_lock<std::mutex> lock(m_state->mutex);
             m_state->cv.wait(lock, [&] {
-                return m_state->released.load();
+                const auto gated = m_state->gated_thread_id.load();
+                return m_state->released.load() || (gated != std::thread::id{} && gated != std::this_thread::get_id());
             });
         }
         if (m_state->should_throw.load()) {
@@ -511,6 +515,73 @@ TEST(AsyncInferRequestCancelTest, smoke_CancelDuringCallerThreadSyncInferRaisesC
     SetInput(ctx.infer_request, ctx.compiled_model.input(), 9.0F);
     ASSERT_NO_THROW(ctx.infer_request.infer());
     ASSERT_FLOAT_EQ(GetOutput(ctx.infer_request, ctx.compiled_model.output()), 9.0F);
+}
+
+// get_profiling_info() must read the graph slot this request's last infer() ran on, even though caller-thread mode
+// picks the slot per call: request A holds one slot (first run, so its counters are still empty) while request B
+// runs on the other slot.
+TEST(AsyncInferRequestProfilingTest, smoke_ProfilingReadsGraphSlotUsedByCallerThreadSyncInfer) {
+    auto state = std::make_shared<ControllableOpState>();
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    auto op = std::make_shared<ControllableOp>(ov::OutputVector{param}, state);
+    op->set_friendly_name("controllable");
+    auto result = std::make_shared<ov::op::v0::Result>(op);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result},
+                                             ov::ParameterVector{param},
+                                             "AsyncInferRequestProfilingTestModel");
+
+    ov::Core core;
+    auto compiled_model = core.compile_model(model,
+                                             ov::test::utils::DEVICE_CPU,
+                                             {ov::num_streams(2),
+                                              ov::enable_profiling(true),
+                                              ov::hint::enable_cpu_pinning(false),
+                                              ov::intel_cpu::multi_app_thread_sync_execution(true)});
+    ASSERT_TRUE(compiled_model.get_property(ov::intel_cpu::multi_app_thread_sync_execution));
+    auto request_a = compiled_model.create_infer_request();
+    auto request_b = compiled_model.create_infer_request();
+    SetInput(request_a, compiled_model.input(), 1.0F);
+    SetInput(request_b, compiled_model.input(), 2.0F);
+
+    auto op_start_time = [](const ov::InferRequest& request) {
+        for (const auto& info : request.get_profiling_info()) {
+            if (info.node_name == "controllable") {
+                return info.start_time;
+            }
+        }
+        return std::chrono::microseconds::zero();
+    };
+
+    std::promise<std::thread::id> a_thread_id;
+    auto a_thread_id_future = a_thread_id.get_future();
+    state->arm_gate();
+    auto in_flight = std::async(std::launch::async, [&] {
+        a_thread_id.set_value(std::this_thread::get_id());
+        request_a.infer();
+    });
+    struct ReleaseGuard {
+        std::shared_ptr<ControllableOpState> state;
+        ~ReleaseGuard() {
+            state->release();
+        }
+    } release_guard{state};
+    state->gated_thread_id = a_thread_id_future.get();
+    state->wait_until_entered();
+
+    // Keep B's node start strictly after A's at microsecond resolution.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    ASSERT_NO_THROW(request_b.infer());
+    ASSERT_FLOAT_EQ(GetOutput(request_b, compiled_model.output()), 2.0F);
+    const auto b_start = op_start_time(request_b);
+    EXPECT_NE(b_start, std::chrono::microseconds::zero());
+
+    state->release();
+    ASSERT_NO_THROW(in_flight.get());
+    // Both reads happen on this thread with both slots free: each request must still report its own slot.
+    const auto a_start = op_start_time(request_a);
+    EXPECT_NE(a_start, std::chrono::microseconds::zero());
+    EXPECT_LT(a_start, b_start);
+    EXPECT_EQ(op_start_time(request_b), b_start);
 }
 
 // With more app threads than configured streams (M > N), get_graph() finds every graph slot busy and
