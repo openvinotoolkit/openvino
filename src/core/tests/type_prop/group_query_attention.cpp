@@ -926,6 +926,18 @@ TEST(type_prop, group_query_attention_query_seqlens_fixed_capacity_grows_to_tota
     fits[6] = Constant::create(element::i32, Shape{}, {6});
     const auto unchanged = std::make_shared<op::internal::GroupQueryAttention>(fits, 6, 2, 1.0f, false, false);
     EXPECT_EQ(unchanged->get_output_partial_shape(1), (PartialShape{1, 2, 8, 8}));
+
+    // A runtime total_sequence_length sizes present at runtime; without one, the static past is the whole capacity.
+    auto runtime_total = grows;
+    runtime_total[6] = std::make_shared<Parameter>(element::i32, PartialShape{});
+    const auto runtime_sized =
+        std::make_shared<op::internal::GroupQueryAttention>(runtime_total, 6, 2, 1.0f, false, false);
+    EXPECT_EQ(runtime_sized->get_output_partial_shape(1), (PartialShape{1, 2, Dimension::dynamic(), 8}));
+
+    auto no_total = grows;
+    no_total[6] = Constant::create(element::dynamic, Shape{0}, {});
+    const auto capacity_bound = std::make_shared<op::internal::GroupQueryAttention>(no_total, 6, 2, 1.0f, false, false);
+    EXPECT_EQ(capacity_bound->get_output_partial_shape(1), (PartialShape{1, 2, 8, 8}));
 }
 
 TEST(type_prop, group_query_attention_query_seqlens_invalid) {

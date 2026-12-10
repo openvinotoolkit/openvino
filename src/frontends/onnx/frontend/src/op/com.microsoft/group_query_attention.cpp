@@ -279,10 +279,6 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
         ov_op_inputs.push_back(onnx_op_inputs[query_seqlens_index]);
     }
 
-    // Without query_seqlens ORT sizes a non-windowed present as max(past_rows, total_sequence_length), where
-    // total_sequence_length is either <= past_rows (static cache, written in place) or past_rows + kv_sequence_length
-    // (growing cache), a runtime choice. The op reads a static past as a fixed capacity, so the growing case is mapped
-    // here from the declared present_key length; undeclared means ORT's runtime-sized present.
     std::optional<ov::Output<ov::Node>> present_capacity;
     constexpr size_t past_key_idx = 3, past_value_idx = 4, total_seqlen_idx = 6;
     const auto& q_ps = ov_op_inputs[0].get_partial_shape();
@@ -291,28 +287,45 @@ ov::OutputVector group_query_attention(const ov::frontend::onnx::Node& node) {
     const auto is_static_rows = [](const ov::PartialShape& ps) {
         return ps.rank().is_static() && ps.rank().get_length() == 4 && ps[2].is_static() && ps[2].get_length() > 0;
     };
+    const auto pad_past = [&](int64_t rows) {
+        const auto pads_begin = v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0});
+        const auto pads_end = v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, rows, 0});
+        for (const auto idx : {past_key_idx, past_value_idx}) {
+            ov_op_inputs[idx] =
+                std::make_shared<v12::Pad>(ov_op_inputs[idx], pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+        }
+    };
+    const bool has_query_seqlens = common::is_input_valid(onnx_op_inputs, query_seqlens_index);
     if (has_past_key && sliding_window_cache == 0 && kv_cache_bit_width == 0 &&
-        !common::is_input_valid(onnx_op_inputs, query_seqlens_index) &&
         common::is_input_valid(onnx_op_inputs, total_seqlen_idx) && is_static_rows(q_ps) && is_static_rows(kv_ps) &&
         is_static_rows(past_ps)) {
         const int64_t past_rows = past_ps[2].get_length();
         const int64_t kv_rows = kv_ps[2].get_length();
-        // A declared rank with a symbolic length opts into ORT's runtime-sized present; a static length fixes it to
-        // past (static cache) or past + new (growing). Without any declared shape, keep the fixed past capacity.
         const auto declared = node.get_output_partial_shape(1);
-        const bool runtime_rows =
-            declared.rank().is_static() && declared.rank().get_length() == 4 && declared[2].is_dynamic();
-        const bool growing_rows = declared.rank().is_static() && declared.rank().get_length() == 4 &&
-                                  declared[2].is_static() && declared[2].get_length() == past_rows + kv_rows;
-        if (runtime_rows || growing_rows) {
-            // Pre-size the past to past + new rows so the op keeps its static in-place write (every write lands below
-            // that). A runtime-sized present is then trimmed to max(past_rows, total_sequence_length).
-            const auto pads_begin = v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 0, 0, 0});
-            const auto pads_end =
-                v0::Constant::create(ov::element::i64, ov::Shape{4}, std::vector<int64_t>{0, 0, kv_rows, 0});
-            for (const auto idx : {past_key_idx, past_value_idx}) {
-                ov_op_inputs[idx] =
-                    std::make_shared<v12::Pad>(ov_op_inputs[idx], pads_begin, pads_end, ov::op::PadMode::CONSTANT);
+        const bool declared_rank = declared.rank().is_static() && declared.rank().get_length() == 4;
+        if (has_query_seqlens) {
+            // total_sequence_length only bounds a padded chunk, and ORT's present is max(past_rows, it). A statically
+            // declared present capacity bounds it instead: pre-size the past to that capacity and drop the bound, so
+            // the op writes in place on a static buffer (output_qk is laid out over total_sequence_length, keep it).
+            if (qk_output == 0 && declared_rank && declared[2].is_static() && declared[2].get_length() >= past_rows) {
+                if (declared[2].get_length() > past_rows) {
+                    pad_past(declared[2].get_length() - past_rows);
+                }
+                ov_op_inputs[total_seqlen_idx] = make_empty_optional_input();
+            }
+        } else {
+            // Without query_seqlens ORT sizes a non-windowed present as max(past_rows, total_sequence_length), where
+            // total_sequence_length is either <= past_rows (static cache, written in place) or past_rows +
+            // kv_sequence_length (growing cache), a runtime choice. A symbolic declared length opts into that
+            // runtime-sized present; a static one fixes it to past (static cache) or past + new (growing). Without any
+            // declared shape, keep the fixed past capacity.
+            const bool runtime_rows = declared_rank && declared[2].is_dynamic();
+            const bool growing_rows =
+                declared_rank && declared[2].is_static() && declared[2].get_length() == past_rows + kv_rows;
+            if (runtime_rows || growing_rows) {
+                // Pre-size the past to past + new rows so the op keeps its static in-place write (every write lands
+                // below that). A runtime-sized present is then trimmed to max(past_rows, total_sequence_length).
+                pad_past(kv_rows);
             }
             if (runtime_rows) {
                 present_capacity = std::make_shared<v1::Maximum>(

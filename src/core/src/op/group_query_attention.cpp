@@ -528,7 +528,8 @@ void GroupQueryAttention::validate_and_infer_types() {
             if (total_len_const && output_kv_len.is_static()) {
                 output_kv_len =
                     Dimension(std::max(output_kv_len.get_length(), total_len_const->cast_vector<int64_t>().at(0)));
-            } else {
+            } else if (!has_fixed_kv_capacity() || !ov::util::is_empty_constant_tensor(total_len_input)) {
+                // Without total_sequence_length a preallocated past is the whole capacity: present keeps its rows.
                 output_kv_len = Dimension::dynamic();
             }
         } else {
