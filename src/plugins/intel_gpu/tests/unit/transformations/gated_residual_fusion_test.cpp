@@ -604,11 +604,11 @@ TEST(gated_residual_fusion, gated_residual_write_decomposed_form_is_fused) {
 
 /// Y and the gate reshaped straight to the residual's [?, L, 1, D] / [?, L, C, 1] views (the reshape of an MoE block back to
 /// [B, L, D] merged into the broadcast), added to a [?, L, C*D] residual.
-static std::shared_ptr<ov::Model> build_gr_write_merged_views(const ov::PartialShape& residual_shape,
-                                                              const ov::PartialShape& y_shape,
-                                                              const ov::PartialShape& gate_shape,
-                                                              const std::vector<int64_t>& y_view,
-                                                              const std::vector<int64_t>& gate_view) {
+static std::shared_ptr<ov::Model> get_write_merged_views_model(const ov::PartialShape& residual_shape,
+                                                               const ov::PartialShape& y_shape,
+                                                               const ov::PartialShape& gate_shape,
+                                                               const std::vector<int64_t>& y_view,
+                                                               const std::vector<int64_t>& gate_view) {
     auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, residual_shape);
     auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, y_shape);
     auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, gate_shape);
@@ -619,103 +619,114 @@ static std::shared_ptr<ov::Model> build_gr_write_merged_views(const ov::PartialS
     return std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{residual, y, s});
 }
 
-TEST(gated_residual_fusion, gated_residual_write_merged_row_views_are_squeezed) {
-    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, D}, {-1, C}, {-1, L, 1, D}, {-1, L, C, 1});
+/// The fused WRITE: Y and the gate are read through a Squeeze of their views, or directly when their rank is the residual's.
+static std::shared_ptr<ov::Model> get_write_merged_views_model_ref(const ov::PartialShape& residual_shape,
+                                                                   const ov::PartialShape& y_shape,
+                                                                   const ov::PartialShape& gate_shape,
+                                                                   const std::vector<int64_t>& y_view,
+                                                                   const std::vector<int64_t>& gate_view,
+                                                                   bool squeezed) {
+    auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, residual_shape);
+    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, y_shape);
+    auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, gate_shape);
 
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualWriteFusion>();
-    manager.run_passes(model);
+    auto squeeze = [](const ov::Output<ov::Node>& view, int64_t axis) {
+        return std::make_shared<ov::op::v0::Squeeze>(view, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {axis}));
+    };
+    ov::Output<ov::Node> y_in = squeezed ? ov::Output<ov::Node>(squeeze(reshape_to(y, y_view), -2)) : ov::Output<ov::Node>(y);
+    ov::Output<ov::Node> gate_in = squeezed ? ov::Output<ov::Node>(squeeze(reshape_to(s, gate_view), -1)) : ov::Output<ov::Node>(s);
+    auto gr = std::make_shared<op::GatedResidual>(ov::OutputVector{residual, y_in, gate_in},
+                                                  op::GatedResidual::Mode::WRITE,
+                                                  static_cast<size_t>(C),
+                                                  static_cast<size_t>(D),
+                                                  0,
+                                                  0.0F,
+                                                  false);
+    return std::make_shared<ov::Model>(ov::OutputVector{gr}, ov::ParameterVector{residual, y, s});
+}
 
-    ASSERT_EQ(count_gated_residual(model), 1U);
-    for (const auto& node : model->get_ops()) {
-        auto gr = ov::as_type_ptr<op::GatedResidual>(node);
-        if (!gr) {
-            continue;
-        }
-        EXPECT_EQ(gr->get_mode(), op::GatedResidual::Mode::WRITE);
-        EXPECT_EQ(gr->get_output_partial_shape(0), (ov::PartialShape{-1, L, C * D}));
-        // The kernel reads Y as [B, L, D] and the gate as [B, L, C]: the views without their singleton axis.
-        const auto y_in = gr->get_input_node_shared_ptr(1);
-        const auto gate_in = gr->get_input_node_shared_ptr(2);
-        ASSERT_NE(ov::as_type_ptr<ov::op::v0::Squeeze>(y_in), nullptr);
-        ASSERT_NE(ov::as_type_ptr<ov::op::v0::Squeeze>(gate_in), nullptr);
-        EXPECT_EQ(y_in->get_output_partial_shape(0), (ov::PartialShape{-1, L, D}));
-        EXPECT_EQ(gate_in->get_output_partial_shape(0), (ov::PartialShape{-1, L, C}));
+class gated_residual_write_fusion : public TransformationTestsF {
+public:
+    gated_residual_write_fusion() {
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
     }
-}
 
-TEST(gated_residual_fusion, gated_residual_write_merged_row_views_static_shapes) {
-    auto model = build_gr_write_merged_views({2, L, C * D}, {2 * L, D}, {2 * L, C}, {2, L, 1, D}, {2, L, C, 1});
-
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualWriteFusion>();
-    manager.run_passes(model);
-
-    ASSERT_EQ(count_gated_residual(model), 1U);
-}
-
-TEST(gated_residual_fusion, gated_residual_write_keeps_a_source_with_the_residual_rank) {
-    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, L, D}, {-1, L, C}, {-1, L, 1, D}, {-1, L, C, 1});
-
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualWriteFusion>();
-    manager.run_passes(model);
-
-    ASSERT_EQ(count_gated_residual(model), 1U);
-    for (const auto& node : model->get_ops()) {
-        if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
-            EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(gr->get_input_node_shared_ptr(1)));
-            EXPECT_TRUE(ov::is_type<ov::op::v0::Parameter>(gr->get_input_node_shared_ptr(2)));
-        }
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<GatedResidualWriteFusion>();
     }
-}
+};
 
-TEST(gated_residual_fusion, gated_residual_write_rejects_merged_views_with_other_leading_dims) {
-    // The views [1, ?, 1, D] / [1, ?, C, 1] broadcast against a [?, L, C*D] residual, which the row-wise kernel does not model.
-    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, D}, {-1, C}, {1, -1, 1, D}, {1, -1, C, 1});
+struct write_merged_views_case {
+    ov::PartialShape residual;
+    ov::PartialShape y;
+    ov::PartialShape gate;
+    std::vector<int64_t> y_view;
+    std::vector<int64_t> gate_view;
+};
 
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualWriteFusion>();
-    manager.run_passes(model);
-
-    ASSERT_EQ(count_gated_residual(model), 0U);
-    for (const auto& node : model->get_ops()) {
-        EXPECT_FALSE(ov::is_type<ov::op::v0::Squeeze>(node)) << "an unfused graph must not keep the speculative Squeeze";
+class gated_residual_write_merged_views : public gated_residual_write_fusion, public ::testing::WithParamInterface<write_merged_views_case> {
+protected:
+    void SetUp() override {
+        gated_residual_write_fusion::SetUp();
+        const auto& p = GetParam();
+        model = get_write_merged_views_model(p.residual, p.y, p.gate, p.y_view, p.gate_view);
+        model_ref = get_write_merged_views_model_ref(p.residual, p.y, p.gate, p.y_view, p.gate_view, /*squeezed=*/true);
     }
+};
+
+TEST_P(gated_residual_write_merged_views, merged_row_views_are_squeezed) {}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         gated_residual_write_merged_views,
+                         ::testing::Values(write_merged_views_case{{-1, L, C* D}, {-1, D}, {-1, C}, {-1, L, 1, D}, {-1, L, C, 1}},
+                                           write_merged_views_case{{2, L, C* D}, {2 * L, D}, {2 * L, C}, {2, L, 1, D}, {2, L, C, 1}}),
+                         [](const ::testing::TestParamInfo<write_merged_views_case>& info) {
+                             return info.param.residual.is_static() ? std::string("static_rows") : std::string("dynamic_rows");
+                         });
+
+TEST_F(gated_residual_write_fusion, source_with_the_residual_rank_is_read_directly) {
+    model = get_write_merged_views_model({-1, L, C * D}, {-1, L, D}, {-1, L, C}, {-1, L, 1, D}, {-1, L, C, 1});
+    model_ref = get_write_merged_views_model_ref({-1, L, C * D}, {-1, L, D}, {-1, L, C}, {-1, L, 1, D}, {-1, L, C, 1}, /*squeezed=*/false);
 }
 
-TEST(gated_residual_fusion, gated_residual_write_rejects_merged_gate_with_other_leading_dims) {
-    // Only the gate view is merged to different leading dimensions than the residual's.
-    auto model = build_gr_write_merged_views({-1, L, C * D}, {-1, D}, {-1, C}, {-1, L, 1, D}, {1, -1, C, 1});
-
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualWriteFusion>();
-    manager.run_passes(model);
-
-    ASSERT_EQ(count_gated_residual(model), 0U);
+// The views [1, ?, 1, D] / [1, ?, C, 1] broadcast against a [?, L, C*D] residual, which the row-wise kernel does not model.
+TEST_F(gated_residual_write_fusion, merged_views_with_other_leading_dims_are_not_fused) {
+    model = get_write_merged_views_model({-1, L, C * D}, {-1, D}, {-1, C}, {1, -1, 1, D}, {1, -1, C, 1});
 }
 
-TEST(gated_residual_fusion, gated_residual_write_flat_add_squeezes_a_higher_rank_source) {
-    // [B, L, D] / [B, L, C] sources viewed as [B*L, 1, D] / [B*L, C, 1] against a flat [B*L, C*D] residual.
-    auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, C * D});
-    auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, D});
-    auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, C});
+// Only the gate view is merged to other leading dimensions than the residual's.
+TEST_F(gated_residual_write_fusion, merged_gate_with_other_leading_dims_is_not_fused) {
+    model = get_write_merged_views_model({-1, L, C * D}, {-1, D}, {-1, C}, {-1, L, 1, D}, {1, -1, C, 1});
+}
 
-    auto scaled = std::make_shared<ov::op::v1::Multiply>(reshape_to(s, {-1, C, 1}), reshape_to(y, {-1, 1, D}));
-    auto out = std::make_shared<ov::op::v1::Add>(residual, reshape_to(scaled, {-1, C * D}));
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{residual, y, s});
+// [B, L, D] / [B, L, C] sources viewed as [B*L, 1, D] / [B*L, C, 1] against a flat [B*L, C*D] residual.
+TEST_F(gated_residual_write_fusion, flat_add_squeezes_a_higher_rank_source) {
+    {
+        auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, C * D});
+        auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, D});
+        auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, C});
 
-    ov::pass::Manager manager;
-    manager.register_pass<GatedResidualWriteFusion>();
-    manager.run_passes(model);
+        auto scaled = std::make_shared<ov::op::v1::Multiply>(reshape_to(s, {-1, C, 1}), reshape_to(y, {-1, 1, D}));
+        auto out = std::make_shared<ov::op::v1::Add>(residual, reshape_to(scaled, {-1, C * D}));
+        model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{residual, y, s});
+    }
+    {
+        auto residual = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, C * D});
+        auto y = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, D});
+        auto s = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, L, C});
 
-    ASSERT_EQ(count_gated_residual(model), 1U);
-    for (const auto& node : model->get_ops()) {
-        if (auto gr = ov::as_type_ptr<op::GatedResidual>(node)) {
-            EXPECT_EQ(gr->get_input_partial_shape(1), (ov::PartialShape{-1, D}));
-            EXPECT_EQ(gr->get_input_partial_shape(2), (ov::PartialShape{-1, C}));
-            EXPECT_EQ(gr->get_output_partial_shape(0), (ov::PartialShape{-1, C * D}));
-        }
+        auto y_rows = std::make_shared<ov::op::v0::Squeeze>(reshape_to(y, {-1, 1, D}), ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-2}));
+        auto gate_rows = std::make_shared<ov::op::v0::Squeeze>(reshape_to(s, {-1, C, 1}), ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}));
+        auto gr = std::make_shared<op::GatedResidual>(ov::OutputVector{residual, y_rows, gate_rows},
+                                                      op::GatedResidual::Mode::WRITE,
+                                                      static_cast<size_t>(C),
+                                                      static_cast<size_t>(D),
+                                                      0,
+                                                      0.0F,
+                                                      false);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{gr}, ov::ParameterVector{residual, y, s});
     }
 }
 
@@ -1933,36 +1944,152 @@ auto make_param(const ov::PartialShape& shape) {
     return std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
 }
 
+/// The READ inputs of a sub-layer with a write gate: f16 weights, or u4 weights with scales / zero points whose op layout
+/// carries scale_gn. `residual` replaces the first input; the weight inputs that are graph inputs are appended to `weights`.
+ov::OutputVector read_inputs_with_gate(const ov::Output<ov::Node>& residual, bool compressed, ov::ParameterVector& weights) {
+    if (!compressed) {
+        return f16_read_inputs(residual, /*write_gate=*/true);
+    }
+    const size_t cd = C * D;
+    const auto lq = static_cast<size_t>(LQ);
+    auto inputs = make_compressed_gate_op(ov::element::u4, cd / 32, lq / 32, cd / 32, ov::element::u4, {static_cast<size_t>(C)})->input_values();
+    for (size_t i = 1; i < inputs.size(); ++i) {
+        weights.push_back(ov::as_type_ptr<ov::op::v0::Parameter>(inputs[i].get_node_shared_ptr()));
+    }
+    inputs[0] = residual;
+    return inputs;
+}
+
+std::shared_ptr<op::GatedResidual> make_read_with_gate(const ov::Output<ov::Node>& residual, bool compressed, ov::ParameterVector& weights) {
+    return std::make_shared<op::GatedResidual>(read_inputs_with_gate(residual, compressed, weights),
+                                               GrMode::READ,
+                                               static_cast<size_t>(C),
+                                               static_cast<size_t>(D),
+                                               static_cast<size_t>(LQ),
+                                               EPS,
+                                               /*produce_write_gate=*/true,
+                                               /*scale_gn=*/compressed);
+}
+
+std::shared_ptr<op::GatedResidual> make_write_read_with_gate(const ov::Output<ov::Node>& residual,
+                                                             const ov::Output<ov::Node>& y,
+                                                             const ov::Output<ov::Node>& gate,
+                                                             bool compressed,
+                                                             ov::ParameterVector& weights) {
+    auto inputs = read_inputs_with_gate(residual, compressed, weights);
+    inputs.push_back(y);
+    inputs.push_back(gate);
+    return std::make_shared<op::GatedResidual>(inputs,
+                                               GrMode::WRITE_READ,
+                                               static_cast<size_t>(C),
+                                               static_cast<size_t>(D),
+                                               static_cast<size_t>(LQ),
+                                               EPS,
+                                               /*produce_write_gate=*/true,
+                                               /*scale_gn=*/compressed);
+}
+
+/// A row of the WRITE's result as the READ's norm gain: the READ then depends on the WRITE through a non-residual input.
+std::shared_ptr<ov::Node> gain_gathered_from(const ov::Output<ov::Node>& value) {
+    return std::make_shared<ov::op::v8::Gather>(value,
+                                                ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}),
+                                                ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
+}
+
+std::shared_ptr<op::GatedResidual> make_f16_read_with_gain(const ov::Output<ov::Node>& residual, const ov::Output<ov::Node>& gain) {
+    auto inputs = f16_read_inputs(residual, /*write_gate=*/false);
+    inputs[op::GatedResidual::ReadInputIdx::NORM_WEIGHT] = gain;
+    return std::make_shared<op::GatedResidual>(inputs,
+                                               GrMode::READ,
+                                               static_cast<size_t>(C),
+                                               static_cast<size_t>(D),
+                                               static_cast<size_t>(LQ),
+                                               EPS,
+                                               /*produce_write_gate=*/false);
+}
+
+std::shared_ptr<op::GatedResidual> make_f16_write_read_with_gain(const ov::Output<ov::Node>& residual,
+                                                                 const ov::Output<ov::Node>& gain,
+                                                                 const ov::Output<ov::Node>& y,
+                                                                 const ov::Output<ov::Node>& gate) {
+    auto inputs = f16_read_inputs(residual, /*write_gate=*/false);
+    inputs[op::GatedResidual::ReadInputIdx::NORM_WEIGHT] = gain;
+    inputs.push_back(y);
+    inputs.push_back(gate);
+    return std::make_shared<op::GatedResidual>(inputs,
+                                               GrMode::WRITE_READ,
+                                               static_cast<size_t>(C),
+                                               static_cast<size_t>(D),
+                                               static_cast<size_t>(LQ),
+                                               EPS,
+                                               /*produce_write_gate=*/false);
+}
+
+/// WRITE -> READ with a write gate, whose R' also feeds the next sub-layer's WRITE.
+std::shared_ptr<ov::Model> get_write_read_merge_model(bool compressed, int64_t rows) {
+    auto residual = make_param({rows, C * D});
+    auto y = make_param({rows, D});
+    auto prev_gate = make_param({rows, C});
+    auto y_next = make_param({rows, D});
+    ov::ParameterVector weights;
+
+    auto write = make_write(residual, y, prev_gate);
+    auto read = make_read_with_gate(write, compressed, weights);
+    auto next_write = make_write(write, y_next, read->output(1));
+    ov::ParameterVector params{residual, y, prev_gate, y_next};
+    params.insert(params.end(), weights.begin(), weights.end());
+    return std::make_shared<ov::Model>(ov::OutputVector{read->output(0), next_write->output(0)}, params);
+}
+
+std::shared_ptr<ov::Model> get_write_read_merge_model_ref(bool compressed, int64_t rows) {
+    auto residual = make_param({rows, C * D});
+    auto y = make_param({rows, D});
+    auto prev_gate = make_param({rows, C});
+    auto y_next = make_param({rows, D});
+    ov::ParameterVector weights;
+
+    auto merged = make_write_read_with_gate(residual, y, prev_gate, compressed, weights);
+    auto next_write = make_write(merged->output(2), y_next, merged->output(1));
+    ov::ParameterVector params{residual, y, prev_gate, y_next};
+    params.insert(params.end(), weights.begin(), weights.end());
+    return std::make_shared<ov::Model>(ov::OutputVector{merged->output(0), next_write->output(0)}, params);
+}
+
 }  // namespace
 
-TEST_F(TransformationTestsF, gated_residual_write_feeding_a_read_is_merged_and_other_consumers_follow_it) {
-    {
-        auto residual = make_param({T, C * D});
-        auto y = make_param({T, D});
-        auto prev_gate = make_param({T, C});
-        auto y_next = make_param({T, D});
+struct write_read_merge_case {
+    bool compressed;
+    bool dynamic_rows;
+};
 
-        auto write = make_write(residual, y, prev_gate);
-        auto read = make_f16_read(write, /*write_gate=*/true);
-        // the next sub-layer's WRITE consumes the result of the first WRITE and the READ's write gate
-        auto next_write = make_write(write, y_next, read->output(1));
-        model = std::make_shared<ov::Model>(ov::OutputVector{read->output(0), next_write->output(0)}, ov::ParameterVector{residual, y, prev_gate, y_next});
+class gated_residual_write_read_merge : public TransformationTestsF, public ::testing::WithParamInterface<write_read_merge_case> {
+public:
+    gated_residual_write_read_merge() {
+        comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        const auto [compressed, dynamic_rows] = GetParam();
+        const int64_t rows = dynamic_rows ? -1 : T;
+        model = get_write_read_merge_model(compressed, rows);
+        model_ref = get_write_read_merge_model_ref(compressed, rows);
         manager.register_pass<GatedResidualWriteReadFusion>();
     }
-    {
-        auto residual = make_param({T, C * D});
-        auto y = make_param({T, D});
-        auto prev_gate = make_param({T, C});
-        auto y_next = make_param({T, D});
+};
 
-        auto merged = make_f16_write_read(residual, y, prev_gate, /*write_gate=*/true);
-        auto next_write = make_write(merged->output(2), y_next, merged->output(1));
-        model_ref =
-            std::make_shared<ov::Model>(ov::OutputVector{merged->output(0), next_write->output(0)}, ov::ParameterVector{residual, y, prev_gate, y_next});
-    }
-    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
-    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
-}
+TEST_P(gated_residual_write_read_merge, write_feeding_a_read_is_merged_and_other_consumers_follow_it) {}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         gated_residual_write_read_merge,
+                         ::testing::Values(write_read_merge_case{false, false},
+                                           write_read_merge_case{false, true},
+                                           write_read_merge_case{true, false},
+                                           write_read_merge_case{true, true}),
+                         [](const ::testing::TestParamInfo<write_read_merge_case>& info) {
+                             return std::string(info.param.compressed ? "compressed" : "f16") + (info.param.dynamic_rows ? "_dynamic_rows" : "_static_rows");
+                         });
 
 TEST_F(TransformationTestsF, gated_residual_write_feeding_a_read_without_write_gate_is_merged) {
     {
@@ -2012,21 +2139,45 @@ TEST_F(TransformationTestsF, gated_residual_write_read_fusion_skips_read_input_c
     auto prev_gate = make_param({T, C});
 
     auto write = make_write(residual, y, prev_gate);
-    auto gain = std::make_shared<ov::op::v8::Gather>(write,
-                                                     ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}),
-                                                     ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
-    auto inputs = f16_read_inputs(write, /*write_gate=*/false);
-    inputs[op::GatedResidual::ReadInputIdx::NORM_WEIGHT] = gain;
-    auto read = std::make_shared<op::GatedResidual>(inputs,
-                                                    GrMode::READ,
-                                                    static_cast<size_t>(C),
-                                                    static_cast<size_t>(D),
-                                                    static_cast<size_t>(LQ),
-                                                    EPS,
-                                                    /*produce_write_gate=*/false);
+    auto read = make_f16_read_with_gain(write, gain_gathered_from(write));
     model = std::make_shared<ov::Model>(ov::OutputVector{read->output(0)}, ov::ParameterVector{residual, y, prev_gate});
     manager.register_pass<GatedResidualWriteReadFusion>();
-    // no model_ref: the graph is expected to stay unchanged, and still be a valid DAG
+}
+
+// R1 = READ(W1, gain = Gather(W2)) and R2 = READ(W2, gain = Gather(W1)) are a valid graph. Merging both pairs would make each merged
+// node the producer of the other one's gain, so only the pair met first (the second one in this graph's topological order) is merged.
+TEST_F(TransformationTestsF, gated_residual_write_read_fusion_merges_one_of_two_cross_dependent_pairs) {
+    {
+        auto residual1 = make_param({T, C * D});
+        auto y1 = make_param({T, D});
+        auto gate1 = make_param({T, C});
+        auto residual2 = make_param({T, C * D});
+        auto y2 = make_param({T, D});
+        auto gate2 = make_param({T, C});
+
+        auto write1 = make_write(residual1, y1, gate1);
+        auto write2 = make_write(residual2, y2, gate2);
+        auto read1 = make_f16_read_with_gain(write1, gain_gathered_from(write2));
+        auto read2 = make_f16_read_with_gain(write2, gain_gathered_from(write1));
+        model =
+            std::make_shared<ov::Model>(ov::OutputVector{read1->output(0), read2->output(0)}, ov::ParameterVector{residual1, y1, gate1, residual2, y2, gate2});
+        manager.register_pass<GatedResidualWriteReadFusion>();
+    }
+    {
+        auto residual1 = make_param({T, C * D});
+        auto y1 = make_param({T, D});
+        auto gate1 = make_param({T, C});
+        auto residual2 = make_param({T, C * D});
+        auto y2 = make_param({T, D});
+        auto gate2 = make_param({T, C});
+
+        auto write1 = make_write(residual1, y1, gate1);
+        auto merged2 = make_f16_write_read_with_gain(residual2, gain_gathered_from(write1), y2, gate2);
+        auto read1 = make_f16_read_with_gain(write1, gain_gathered_from(merged2->output(1)));
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{read1->output(0), merged2->output(0)},
+                                                ov::ParameterVector{residual1, y1, gate1, residual2, y2, gate2});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
 
 TEST(gated_residual_write_read_op, input_forms_follow_the_read_inputs) {

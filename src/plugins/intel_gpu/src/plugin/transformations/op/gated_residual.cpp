@@ -146,7 +146,7 @@ void GatedResidual::validate_and_infer_types() {
                           layout.has_value(),
                           "GatedResidual (READ) expects 4 inputs (5 with W_inject), 6 / 8 with compressed weights (without / with zero "
                           "points), or 8 / 11 with compressed weights and W_inject, got ",
-                          input_size);
+                          read_input_count(m_mode, input_size));
     const bool compressed = layout->compressed;
     const bool has_zp = layout->has_zp;
     NODE_VALIDATION_CHECK(this, m_lowrank > 0, "GatedResidual (READ) requires a positive low rank L.");

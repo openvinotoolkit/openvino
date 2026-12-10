@@ -9,7 +9,6 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -25,6 +24,7 @@
 #include "openvino/op/divide.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
@@ -41,6 +41,7 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/util/pp.hpp"
 #include "ov_ops/rms.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace ov::intel_gpu {
 
@@ -866,26 +867,15 @@ GatedResidualWriteFusion::GatedResidualWriteFusion() {
 // ===========================================================================
 namespace {
 
-// True if `node` is `target` or consumes it through any path. `order` maps the nodes of the model to their topological
-// position: a node placed before `target` cannot consume it, which bounds the walk.
-bool depends_on(const std::shared_ptr<ov::Node>& node,
-                const ov::Node* target,
-                const std::unordered_map<const ov::Node*, size_t>& order,
-                std::unordered_set<const ov::Node*>& visited) {
-    if (node.get() == target) {
-        return true;
-    }
-    const auto node_pos = order.find(node.get());
-    const auto target_pos = order.find(target);
-    if (node_pos == order.end() || target_pos == order.end() || node_pos->second < target_pos->second || !visited.insert(node.get()).second) {
-        return false;
-    }
-    for (const auto& input : node->input_values()) {
-        if (depends_on(input.get_node_shared_ptr(), target, order, visited)) {
-            return true;
-        }
-    }
-    return false;
+// Visits everything `value` is computed from, stopping at `target` (visited, not expanded), graph inputs and constants.
+void visit_producers(const ov::Output<ov::Node>& value, const ov::Node* target, std::unordered_set<ov::Node*>& visited) {
+    ov::op::util::visit_path(
+        value.get_node(),
+        visited,
+        [](ov::Node*) {},
+        [target](ov::Node* node) {
+            return node == target || ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::v0::Constant>(node);
+        });
 }
 
 }  // namespace
@@ -894,14 +884,8 @@ bool GatedResidualWriteReadFusion::run_on_model(const std::shared_ptr<ov::Model>
     using Mode = op::GatedResidual::Mode;
     constexpr size_t RESIDUAL_IDX = op::GatedResidual::ReadInputIdx::RESIDUAL;
 
-    const auto ordered_ops = model->get_ordered_ops();
-    std::unordered_map<const ov::Node*, size_t> order;
-    for (size_t i = 0; i < ordered_ops.size(); ++i) {
-        order.emplace(ordered_ops[i].get(), i);
-    }
-
     bool changed = false;
-    for (const auto& node : ordered_ops) {
+    for (const auto& node : model->get_ordered_ops()) {
         const auto read_node = ov::as_type_ptr<op::GatedResidual>(node);
         if (!read_node || read_node->get_mode() != Mode::READ || transformation_callback(read_node)) {
             continue;
@@ -915,13 +899,14 @@ bool GatedResidualWriteReadFusion::run_on_model(const std::shared_ptr<ov::Model>
         }
 
         // The merged node takes over the consumers of the WRITE, so a READ input computed from R' (e.g. a reshaped gain)
-        // would make the merged node its own producer.
-        bool cyclic = false;
-        for (size_t i = 0; i < read_node->get_input_size() && !cyclic; ++i) {
-            std::unordered_set<const ov::Node*> visited;
-            cyclic = i != RESIDUAL_IDX && depends_on(read_node->input_value(i).get_node_shared_ptr(), write_node.get(), order, visited);
+        // would make the merged node its own producer. Walked on the current graph: earlier fusions rewire consumers.
+        std::unordered_set<ov::Node*> producers;
+        for (size_t i = 0; i < read_node->get_input_size(); ++i) {
+            if (i != RESIDUAL_IDX) {
+                visit_producers(read_node->input_value(i), write_node.get(), producers);
+            }
         }
-        if (cyclic) {
+        if (producers.count(write_node.get()) != 0) {
             continue;
         }
 

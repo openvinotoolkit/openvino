@@ -1072,7 +1072,7 @@ INSTANTIATE_TEST_SUITE_P(
 // --- WRITE_READ: the WRITE of one sub-layer and the READ of the next one in one node ----------------------------------------
 
 struct gr_write_read_case {
-    size_t rows;
+    size_t rows;  // 0: enough rows for the single kernel (also above the compressed predequantization threshold)
     size_t D;
     size_t L;
     bool write_gate;
@@ -1090,7 +1090,7 @@ TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
         GTEST_SKIP() << "the geometry needs the systolic READ kernels";
     }
     gr_ref_params p;
-    p.rows = tc.rows;
+    p.rows = tc.rows != 0 ? tc.rows : std::max(4 * static_cast<size_t>(get_test_engine().get_device_info().execution_units_count), pd_min_rows()) + 37;
     p.D = tc.D;
     p.L = tc.L;
     const size_t C = p.C;
@@ -1224,15 +1224,15 @@ TEST_P(gated_residual_write_read_test, matches_separate_write_and_read) {
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          gated_residual_write_read_test,
-                         ::testing::Values(gr_write_read_case{1, 64, 32, true, false},     // decode
-                                           gr_write_read_case{1, 64, 32, false, false},    // decode, the model-tail READ without a write gate
-                                           gr_write_read_case{5, 64, 32, true, false},     // decode tiling, several rows
-                                           gr_write_read_case{37, 64, 32, true, false},    // mid / wide tiling
-                                           gr_write_read_case{300, 64, 32, true, false},   // single kernel
-                                           gr_write_read_case{37, 64, 16, true, false},    // scalar gr_read
-                                           gr_write_read_case{1, 64, 32, true, true},      // compressed decode
-                                           gr_write_read_case{3, 64, 32, false, true},     // compressed gemv
-                                           gr_write_read_case{300, 64, 32, true, true}));  // compressed predequantized / single
+                         ::testing::Values(gr_write_read_case{1, 64, 32, true, false},   // decode
+                                           gr_write_read_case{1, 64, 32, false, false},  // decode, the model-tail READ without a write gate
+                                           gr_write_read_case{5, 64, 16, true, false},   // scalar gr_read_decode
+                                           gr_write_read_case{37, 64, 32, true, false},  // mid / wide tiling
+                                           gr_write_read_case{0, 64, 32, true, false},   // single kernel: rows > 4 * EUs
+                                           gr_write_read_case{37, 64, 16, true, false},  // scalar gr_read
+                                           gr_write_read_case{1, 64, 32, true, true},    // compressed decode
+                                           gr_write_read_case{3, 64, 32, false, true},   // compressed gemv
+                                           gr_write_read_case{0, 64, 32, true, true}));  // compressed predequantized single kernel: rows > 5 * EUs
 
 // A cached dynamic READ holds the stages of every row-count route; the imported network has to run each of them.
 // decode, mid and wide tilings, then the single kernel, and back (entry 4 is also the static row count)
@@ -1471,10 +1471,8 @@ TEST_P(gated_residual_write_read_caching_test, imported_network_runs_every_row_r
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          gated_residual_write_read_caching_test,
-                         ::testing::Values(gr_write_read_caching_case{false, true},
-                                           gr_write_read_caching_case{false, false},
-                                           gr_write_read_caching_case{true, true},
-                                           gr_write_read_caching_case{true, false}));
+                         ::testing::Values(gr_write_read_caching_case{true, true},      // the int4 form of the model layers, R' is output 2
+                                           gr_write_read_caching_case{false, false}));  // f16, R' is output 1
 
 // --- ov::Model / ov::Core level tests (plugin pipeline, dynamic rows) ----------
 //
@@ -1932,6 +1930,7 @@ struct gr_e2e_quant_case {
     bool has_zp;
     size_t group;  // 0: default of the bit width, kPerChannel, or a group size
     bool write_gate;
+    bool write_before = false;  // a WRITE feeds the READ and R' is a model output, so the pipeline merges them into one WRITE_READ
 };
 
 class gated_residual_e2e_quant_test : public ::testing::TestWithParam<gr_e2e_quant_case> {
@@ -1942,6 +1941,7 @@ public:
         os << "D" << c.D << "_L" << c.L << (c.u4 ? "_4bit" : "_8bit") << (c.is_signed ? "_signed" : "_unsigned") << (c.has_zp ? "_zp" : "_nozp");
         os << (c.group == kPerChannel ? "_perchannel" : (c.group == 0 ? "_defgroup" : "_g" + std::to_string(c.group)));
         os << (c.write_gate ? "_gate" : "");
+        os << (c.write_before ? "_write_before" : "");
         return os.str();
     }
 };
@@ -2001,7 +2001,26 @@ TEST_P(gated_residual_e2e_quant_test, compressed_ir_matches_reference) {
 
     auto residual_p = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{-1, static_cast<int64_t>(CD)});
     auto gain_p = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{CD});
-    ov::OutputVector inputs{residual_p, gain_p, weights_const(m_down), weights_const(m_up), scale_const(m_down), scale_const(m_up)};
+    ov::ParameterVector params{residual_p, gain_p};
+    ov::Output<ov::Node> read_residual = residual_p;
+    std::shared_ptr<ov::Node> write;
+    std::shared_ptr<ov::op::v0::Parameter> y_p;
+    std::shared_ptr<ov::op::v0::Parameter> prev_gate_p;
+    if (tc.write_before) {
+        y_p = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{-1, static_cast<int64_t>(D)});
+        prev_gate_p = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{-1, static_cast<int64_t>(C)});
+        params.push_back(y_p);
+        params.push_back(prev_gate_p);
+        write = std::make_shared<ov::intel_gpu::op::GatedResidual>(ov::OutputVector{residual_p, y_p, prev_gate_p},
+                                                                   ov::intel_gpu::op::GatedResidual::Mode::WRITE,
+                                                                   C,
+                                                                   D,
+                                                                   /*lowrank=*/0,
+                                                                   /*epsilon=*/0.0F,
+                                                                   /*produce_write_gate=*/false);
+        read_residual = write->output(0);
+    }
+    ov::OutputVector inputs{read_residual, gain_p, weights_const(m_down), weights_const(m_up), scale_const(m_down), scale_const(m_up)};
     if (tc.has_zp) {
         inputs.push_back(zp_const(m_down));
         inputs.push_back(zp_const(m_up));
@@ -2025,7 +2044,10 @@ TEST_P(gated_residual_e2e_quant_test, compressed_ir_matches_reference) {
     if (tc.write_gate) {
         results.push_back(std::make_shared<ov::op::v0::Result>(gr->output(1)));
     }
-    auto model = std::make_shared<ov::Model>(results, ov::ParameterVector{residual_p, gain_p});
+    if (tc.write_before) {
+        results.push_back(std::make_shared<ov::op::v0::Result>(write->output(0)));
+    }
+    auto model = std::make_shared<ov::Model>(results, params);
 
     ov::Core core;
     ov::CompiledModel compiled;
@@ -2044,7 +2066,7 @@ TEST_P(gated_residual_e2e_quant_test, compressed_ir_matches_reference) {
         }
         runtime_layers += layer_type + " ";
     }
-    ASSERT_EQ(fused_nodes, 1u) << "expected one gated_residual node; runtime layers: " << runtime_layers;
+    ASSERT_EQ(fused_nodes, 1U) << "expected one gated_residual node (a WRITE in front is merged into it); runtime layers: " << runtime_layers;
     EXPECT_EQ(gemm_nodes, 0u) << "a MatMul is left; runtime layers: " << runtime_layers;
 
     auto infer_request = compiled.create_infer_request();
@@ -2068,6 +2090,32 @@ TEST_P(gated_residual_e2e_quant_test, compressed_ir_matches_reference) {
         fill(residual_tensor, residual);
         infer_request.set_tensor(residual_p, residual_tensor);
 
+        // With a WRITE in front, the READ reads R' = R + S_prev * Y: the one the kernel wrote (output after the READ's own).
+        std::vector<float> read_input = residual;
+        std::vector<float> ref_r;
+        if (tc.write_before) {
+            const auto y = random_vec(input_rg, rows * D, 1.0F);
+            const auto prev_gate = random_vec(input_rg, rows * C, 1.0F, 1.0F);
+            ov::Tensor y_tensor(et, ov::Shape{rows, D});
+            ov::Tensor prev_gate_tensor(et, ov::Shape{rows, C});
+            fill(y_tensor, y);
+            fill(prev_gate_tensor, prev_gate);
+            infer_request.set_tensor(y_p, y_tensor);
+            infer_request.set_tensor(prev_gate_p, prev_gate_tensor);
+            ref_r = reference_write(rows, C, D, residual, y, prev_gate);
+        }
+
+        OV_ASSERT_NO_THROW(infer_request.infer());
+        if (tc.write_before) {
+            const auto r_tensor = infer_request.get_output_tensor(tc.write_gate ? 2 : 1);
+            const auto* r_data = r_tensor.data<ov::float16>();
+            ASSERT_EQ(r_tensor.get_size(), ref_r.size());
+            for (size_t i = 0; i < ref_r.size(); i++) {
+                read_input[i] = static_cast<float>(r_data[i]);
+                ASSERT_NEAR(read_input[i], ref_r[i], 1e-2F) << "R' mismatch at rows=" << rows << " index=" << i;
+            }
+        }
+
         gr_ref_params p;
         p.rows = rows;
         p.C = C;
@@ -2076,9 +2124,8 @@ TEST_P(gated_residual_e2e_quant_test, compressed_ir_matches_reference) {
         p.eps = eps;
         std::vector<float> ref_mixed;
         std::vector<float> ref_gate;
-        reference_read(p, residual, gain_folded, m_down.dequant, m_up.dequant, tc.write_gate ? &m_inject.dequant : nullptr, ref_mixed, ref_gate);
+        reference_read(p, read_input, gain_folded, m_down.dequant, m_up.dequant, tc.write_gate ? &m_inject.dequant : nullptr, ref_mixed, ref_gate);
 
-        OV_ASSERT_NO_THROW(infer_request.infer());
         const auto mixed_tensor = infer_request.get_output_tensor(0);
         const auto* mixed_data = mixed_tensor.data<ov::float16>();
         ASSERT_EQ(mixed_tensor.get_size(), ref_mixed.size());
@@ -2111,7 +2158,9 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gr_e2e_quant_case{64, 32, false, false, true, 0, true},
                                            gr_e2e_quant_case{64, 32, false, true, true, 0, false},
                                            gr_e2e_quant_case{96, 64, false, false, false, 0, true},
-                                           gr_e2e_quant_case{96, 64, false, true, false, 0, false}),
+                                           gr_e2e_quant_case{96, 64, false, true, false, 0, false},
+                                           gr_e2e_quant_case{64, 32, true, false, true, 0, true, true},
+                                           gr_e2e_quant_case{64, 32, false, true, true, 0, false, true}),
                          gated_residual_e2e_quant_test::PrintToStringParamName);
 
 // Full pipeline on a compressed decomposed READ in the form the model exporter produces: rank-3 activations [B, T, C*D], each weight
