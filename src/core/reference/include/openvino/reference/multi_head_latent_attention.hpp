@@ -25,7 +25,7 @@ struct MultiHeadLatentAttentionArgs {
 };
 
 // Accumulates in float64 to match ORT's MultiHeadLatentAttention CPU kernel. Query rows past seqlens_k + 1 are never
-// read; present rows the step does not write are zeroed.
+// read; present rows beyond the past cache and this step's writes are zeroed.
 template <typename T, typename TIdx>
 void multi_head_latent_attention(const T* query,
                                  const T* key,
@@ -43,8 +43,10 @@ void multi_head_latent_attention(const T* query,
     for (size_t b = 0; b < a.batch; ++b) {
         const int64_t total_rows = static_cast<int64_t>(seqlens_k[b]) + 1;
         const int64_t past_rows = seq == total_seq ? 0 : total_rows - seq;
-        for (int64_t r = 0; r < std::min<int64_t>(past_rows, static_cast<int64_t>(a.past_len)); ++r)
-            std::copy_n(&past[(b * a.past_len + r) * D], D, &present[(b * a.present_len + r) * D]);
+        // The cache is updated in place: rows this step does not write keep their past content.
+        const size_t kept_rows = std::min(a.past_len, a.present_len);
+        if (kept_rows)
+            std::copy_n(&past[b * a.past_len * D], kept_rows * D, &present[b * a.present_len * D]);
         for (size_t s = 0; s < a.seq; ++s)
             std::copy_n(&key[(b * a.seq + s) * D], D, &present[(b * a.present_len + past_rows + s) * D]);
 
