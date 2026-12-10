@@ -74,6 +74,14 @@ void IGraph::set_workload_type(const ov::WorkloadType) {
     OPENVINO_THROW("set_workload_type not implemented");
 }
 
+void IGraph::set_qos(const ov::QoS) {
+    OPENVINO_THROW("set_qos not implemented");
+}
+
+ov::QoSInfo IGraph::get_qos_info() const {
+    OPENVINO_THROW("get_qos_info not implemented");
+}
+
 void IGraph::set_model_priority(const ov::hint::Priority) {
     OPENVINO_THROW("set_model_priority not implemented");
 }

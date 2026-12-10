@@ -484,6 +484,9 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
             config.set_user_property({ov::cache_mode(loaded_cache_mode)}, OptionVisibility::RELEASE);
         }
     } else {
+        if (model == nullptr) {
+            return nullptr;
+        }
         const auto* tensor_base = blob != nullptr ? static_cast<const size_t*>(blob->data()) : nullptr;
         ib_ptr = encryption_callbacks.decrypt ? std::make_unique<cldnn::EncryptedBinaryInputBuffer>(*model, engine, encryption_callbacks.decrypt)
                                               : std::make_unique<cldnn::BinaryInputBuffer>(*model, engine, tensor_base);

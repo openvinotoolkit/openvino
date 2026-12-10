@@ -42,7 +42,9 @@ audio branch. Built-in entries come from `projector_catalog` in
 For `resampler`, legacy FFN names are swapped only when the dimensions distinguish the layout;
 square FFNs keep the canonical order.
 
-The built-in `qwen3vl_merger` projector supports BF16 and Q8_0 weights.
+The built-in `qwen3vl_merger` projector supports BF16 and Q8_0 weights. MiniCPM-OCR-Jev uses it
+with a larger image budget (`clip.vision.image_min_pixels` / `image_max_pixels`), which is kept in
+the `gguf_mmproj` rt_info like every `clip.*` key.
 
 InternViT-6B (width 3200, 45 layers) uses RMS norms like the reference, but has no fixture.
 The LFM2.5 vocoder is a separate `lfm2.audio_vocoder` architecture.
@@ -282,6 +284,15 @@ complete image groups.
 Close greedy choices can diverge between engines because of different quantized arithmetic.
 Q4_K_M conversion has a known accuracy loss relative to llama.cpp, so Q4_K_M differences alone
 do not indicate an mmproj integration regression.
+
+### Legacy export layouts
+
+- Older MiniCPM-V `resampler` and `minicpmv4_6` exports store the FFN up and down weights under
+  swapped names. As in llama.cpp, the swap is detected from tensor shapes and undone.
+- Published MERaLiON-2 projectors store a per-frame `mm.a.norm_pre` (encoder width). llama.cpp,
+  and therefore this frontend, normalizes the stacked frames as one vector and repeats the
+  per-frame weight and bias across them. Hugging Face MERaLiON-2 normalizes each frame before
+  stacking, so features differ from the original model, not from llama.cpp.
 
 ## Projector extensions
 
