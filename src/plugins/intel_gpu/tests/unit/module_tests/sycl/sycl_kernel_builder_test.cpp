@@ -412,6 +412,100 @@ TEST(sycl_kernel_builder_reqd_work_group_size_nvidia, refuses_other_local_size) 
     }
 }
 
+class sycl_kernel_builder_local_layout : public ::testing::TestWithParam<bool> {};
+
+TEST_P(sycl_kernel_builder_local_layout, separates_static_and_dynamic_shared_memory) {
+    auto ctx = create_sycl_test_context();
+    auto& engine = *ctx.sycl_test_engine;
+    auto& stream = *ctx.sycl_test_stream;
+
+    const std::string source = R"__cl(
+        __kernel void local_layout(__global ulong* out, __local uchar* bytes, __local float4* vectors) {
+            __local uint table[64];
+            const uint index = get_local_id(0);
+            table[index] = 1000 + index;
+            vectors[index] = convert_float4((uint4)(2000, 3000, 4000, 5000) + index);
+            if (index < 3) {
+                bytes[index] = (uchar)(100 + index);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const uint neighbor = (index + 1) % 64;
+            const float4 value = vectors[neighbor];
+            __global ulong* record = out + 3 + 6 * index;
+            record[0] = table[neighbor];
+            record[1] = bytes[neighbor % 3];
+            record[2] = (ulong)value.x;
+            record[3] = (ulong)value.y;
+            record[4] = (ulong)value.z;
+            record[5] = (ulong)value.w;
+            if (index == 0) {
+                out[0] = (ulong)table;
+                out[1] = (ulong)bytes;
+                out[2] = (ulong)vectors;
+            }
+        }
+    )__cl";
+    kernel::ptr kern;
+    ASSERT_NO_THROW(kern = build_single_kernel(engine, source, GetParam()));
+
+    constexpr size_t work_items = 64;
+    constexpr size_t byte_count = 3;
+    constexpr size_t vector_bytes = work_items * 4 * sizeof(float);
+    constexpr size_t table_bytes = work_items * sizeof(uint32_t);
+    constexpr size_t address_words = 3;
+    constexpr size_t record_words = 6;
+    std::array<uint64_t, address_words + work_items * record_words> records;
+    records.fill(std::numeric_limits<uint64_t>::max());
+    const layout out_layout = {{static_cast<int64_t>(records.size())}, data_types::i64, format::bfyx};
+    auto out = engine.allocate_memory(out_layout);
+    ASSERT_NO_THROW(out->copy_from(stream, records.data(), true));
+
+    kernel_arguments_desc args_desc;
+    args_desc.workGroups.global = {work_items, 1, 1};
+    args_desc.workGroups.local = {work_items, 1, 1};
+    args_desc.arguments = {{argument_desc::Types::OUTPUT, 0},
+                           {argument_desc::Types::LOCAL_MEMORY_SIZE, 0},
+                           {argument_desc::Types::LOCAL_MEMORY_SIZE, 1}};
+    args_desc.local_memory_args = {byte_count, vector_bytes};
+    kernel_arguments_data args;
+    args.outputs = {out};
+    args.local_memory_args = &args_desc.local_memory_args;
+
+    ASSERT_NO_THROW(stream.set_arguments(*kern, args_desc, args));
+    ASSERT_NO_THROW(stream.enqueue_kernel(*kern, args_desc, args, {}, true)->wait());
+    ASSERT_NO_THROW(out->copy_to(stream, records.data(), true));
+
+    const uint64_t table = records[0];
+    const uint64_t bytes = records[1];
+    const uint64_t vectors = records[2];
+    for (const auto address : {table, bytes, vectors}) {
+        ASSERT_NE(address, std::numeric_limits<uint64_t>::max());
+    }
+    EXPECT_TRUE(bytes + byte_count <= vectors || vectors + vector_bytes <= bytes) << "bytes overlaps vectors";
+    EXPECT_TRUE(table + table_bytes <= bytes || bytes + byte_count <= table) << "table overlaps bytes";
+    EXPECT_TRUE(table + table_bytes <= vectors || vectors + vector_bytes <= table) << "table overlaps vectors";
+    // OpenCL C aligns a float4 to 16 bytes, so vectors has to start on a 16-byte boundary even after the 3 bytes of
+    // bytes: the layout has to pad between them rather than place vectors right after.
+    EXPECT_EQ(vectors % (4 * sizeof(float)), 0u) << "vectors is not aligned for float4";
+
+    for (size_t index = 0; index < work_items; ++index) {
+        SCOPED_TRACE(index);
+        const uint64_t neighbor = (index + 1) % work_items;
+        const std::array<uint64_t, record_words> expected = {
+            1000 + neighbor, 100 + neighbor % byte_count, 2000 + neighbor,
+            3000 + neighbor, 4000 + neighbor, 5000 + neighbor};
+        std::array<uint64_t, record_words> actual;
+        std::copy_n(records.begin() + address_words + index * record_words, record_words, actual.begin());
+        EXPECT_EQ(actual, expected);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(sycl_kernel_builder,
+                         sycl_kernel_builder_local_layout,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) { return info.param ? "cached_binary" : "source"; });
+
 // The NVIDIA backend places the __local arguments of a launch one after another in the dynamic shared memory, each at
 // its alignment, in 64 bits. Sizes near 2^64, as a negative size converted to size_t gives, used to wrap that sum: with
 // 16-byte-aligned sizes of SIZE_MAX and 1, both arguments got offset 0 and the total came to 1 byte, so the launch
