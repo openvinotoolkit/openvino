@@ -18,7 +18,7 @@ namespace ov::intel_gpu::op {
 /// @brief GPU-internal Gated Residual (Hyper Connection) operation.
 ///
 /// The op models the two halves of the gated-residual mechanism used by
-/// Qwen4-Exp / Qwen3.8-Flash-Next style models, where the residual stream is widened
+/// this style models, where the residual stream is widened
 /// from [B,T,D] to [B,T,C,D] (physically stored as [B,T,C*D]).
 ///
 /// READ (branch merge, executed *before* a sub-layer):
