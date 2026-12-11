@@ -50,6 +50,102 @@ TensorMetaInfo extract_tensor_meta_info(const TensorInfo& tensor_info) {
 
     return tensor_meta_info;
 }
+
+// Classifies the update_computation region of STABLEHLO_SCATTER, which the LiteRT converter stores as a
+// separate subgraph with two scalar inputs (current operand value, update value) and one output.
+// Returns "ASSIGN" (the region returns the update), "KEEP" (it returns the operand value), "ADD", "MUL",
+// "MAX" or "MIN" (a single binary operator applied to both inputs, either as a TFL builtin or as a
+// STABLEHLO_* builtin), or a description of any other region. The region is inspected rather than
+// translated: STABLEHLO_ADD and friends have no standalone translators, and the subgraphs of the model are
+// not available through NodeContext::get_subgraph for an op that is itself inside a subgraph (WHILE body).
+std::string classify_scatter_region(const tflite::Model* model, int32_t subgraph_index) {
+    FRONT_END_GENERAL_CHECK(model != nullptr && model->subgraphs() != nullptr,
+                            "STABLEHLO_SCATTER: the model subgraphs are not accessible");
+    const auto subgraphs = model->subgraphs();
+    FRONT_END_GENERAL_CHECK(
+        subgraph_index >= 0 && static_cast<flatbuffers::uoffset_t>(subgraph_index) < subgraphs->size(),
+        "STABLEHLO_SCATTER: update_computation_subgraph_index ",
+        subgraph_index,
+        " is out of range. Number of subgraphs: ",
+        subgraphs->size());
+    const auto region = subgraphs->Get(subgraph_index);
+    FRONT_END_GENERAL_CHECK(region != nullptr && region->inputs() != nullptr && region->outputs() != nullptr,
+                            "STABLEHLO_SCATTER: malformed update_computation subgraph ",
+                            subgraph_index);
+    if (region->inputs()->size() != 2 || region->outputs()->size() != 1) {
+        return "region with " + std::to_string(region->inputs()->size()) + " inputs and " +
+               std::to_string(region->outputs()->size()) + " outputs";
+    }
+    const int32_t operand_value = region->inputs()->Get(0);
+    const int32_t update_value = region->inputs()->Get(1);
+    const int32_t result = region->outputs()->Get(0);
+
+    const auto ops = region->operators();
+    const size_t num_ops = ops != nullptr ? ops->size() : 0;
+    if (num_ops == 0) {
+        if (result == update_value)
+            return "ASSIGN";
+        if (result == operand_value)
+            return "KEEP";
+        return "region without operators that does not return one of its inputs";
+    }
+    if (num_ops > 1)
+        return "region with " + std::to_string(num_ops) + " operators";
+
+    const auto op = ops->Get(0);
+    const auto op_codes = model->operator_codes();
+    FRONT_END_GENERAL_CHECK(op != nullptr && op_codes != nullptr && op->opcode_index() < op_codes->size() &&
+                                op_codes->Get(op->opcode_index()) != nullptr,
+                            "STABLEHLO_SCATTER: malformed operator in update_computation subgraph ",
+                            subgraph_index);
+    const auto op_code = op_codes->Get(op->opcode_index());
+    const auto deprecated_code = op_code->deprecated_builtin_code();
+    const auto code = deprecated_code < tflite::BuiltinOperator_PLACEHOLDER_FOR_GREATER_OP_CODES
+                          ? static_cast<tflite::BuiltinOperator>(deprecated_code)
+                          : op_code->builtin_code();
+    const std::string type = code >= tflite::BuiltinOperator_MIN && code <= tflite::BuiltinOperator_MAX
+                                 ? tflite::EnumNameBuiltinOperator(code)
+                                 : std::to_string(code);
+
+    const auto op_inputs = op->inputs();
+    const auto op_outputs = op->outputs();
+    if (op_inputs == nullptr || op_inputs->size() != 2 || op_outputs == nullptr || op_outputs->size() != 1 ||
+        op_outputs->Get(0) != result) {
+        return type + " that does not produce the region result from two inputs";
+    }
+    const int32_t lhs = op_inputs->Get(0);
+    const int32_t rhs = op_inputs->Get(1);
+    if (!((lhs == operand_value && rhs == update_value) || (lhs == update_value && rhs == operand_value))) {
+        return type + " that is not applied to (operand value, update value)";
+    }
+
+    switch (code) {
+    case tflite::BuiltinOperator_ADD: {
+        const auto options = op->builtin_options_as_AddOptions();
+        if (options != nullptr && options->fused_activation_function() != tflite::ActivationFunctionType_NONE)
+            return "ADD with a fused activation";
+        return "ADD";
+    }
+    case tflite::BuiltinOperator_MUL: {
+        const auto options = op->builtin_options_as_MulOptions();
+        if (options != nullptr && options->fused_activation_function() != tflite::ActivationFunctionType_NONE)
+            return "MUL with a fused activation";
+        return "MUL";
+    }
+    case tflite::BuiltinOperator_STABLEHLO_ADD:
+        return "ADD";
+    case tflite::BuiltinOperator_STABLEHLO_MULTIPLY:
+        return "MUL";
+    case tflite::BuiltinOperator_MAXIMUM:
+    case tflite::BuiltinOperator_STABLEHLO_MAXIMUM:
+        return "MAX";
+    case tflite::BuiltinOperator_MINIMUM:
+    case tflite::BuiltinOperator_STABLEHLO_MINIMUM:
+        return "MIN";
+    default:
+        return type;
+    }
+}
 }  // namespace
 
 size_t DecoderFlatBuffer::get_input_size() const {
@@ -263,6 +359,32 @@ ov::Any DecoderFlatBuffer::get_attribute(const std::string& name) const {
         return this->get_attribute(&tflite::WhileOptions::cond_subgraph_index);
     } else if (name == "body_subgraph_index" && m_type == "WHILE") {
         return this->get_attribute(&tflite::WhileOptions::body_subgraph_index);
+    } else if (m_type == "STABLEHLO_SCATTER") {
+        const auto opts = m_node_def->builtin_options_2_as<tflite::StablehloScatterOptions>();
+        FRONT_END_GENERAL_CHECK(opts != nullptr, "StablehloScatterOptions not found for STABLEHLO_SCATTER op");
+        const auto to_vector = [](const flatbuffers::Vector<int64_t>* dims) {
+            return dims != nullptr ? std::vector<int64_t>(dims->begin(), dims->end()) : std::vector<int64_t>{};
+        };
+        if (name == "update_window_dims")
+            return to_vector(opts->update_window_dims());
+        if (name == "inserted_window_dims")
+            return to_vector(opts->inserted_window_dims());
+        if (name == "scatter_dims_to_operand_dims")
+            return to_vector(opts->scatter_dims_to_operand_dims());
+        if (name == "index_vector_dim")
+            return static_cast<int64_t>(opts->index_vector_dim());
+        if (name == "indices_are_sorted")
+            return opts->indices_are_sorted();
+        if (name == "unique_indices")
+            return opts->unique_indices();
+        if (name == "update_computation") {
+            if (!flatbuffers::IsFieldPresent(opts,
+                                             tflite::StablehloScatterOptions::VT_UPDATE_COMPUTATION_SUBGRAPH_INDEX)) {
+                return {};
+            }
+            return classify_scatter_region(m_model, opts->update_computation_subgraph_index());
+        }
+        return {};
     } else if (name == "composite_name" && m_type == "STABLEHLO_COMPOSITE") {
         const auto opts = m_node_def->builtin_options_2_as<tflite::StableHLOCompositeOptions>();
         FRONT_END_GENERAL_CHECK(opts != nullptr, "StableHLOCompositeOptions not found for STABLEHLO_COMPOSITE op");
