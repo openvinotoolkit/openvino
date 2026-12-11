@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 576,
+  "total": 577,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6237,6 +6237,17 @@
       "category": "Code Issue",
       "signature_hash": "a28c280606e71e28",
       "pr_number": "40597"
+    },
+    {
+      "investigation_id": "2026-12-11-13-01-54-000-48766204320",
+      "run_id": "48766204320",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48766204320",
+      "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-11T13:01:54Z",
+      "title": "OpenVINO and OpenVINO Tokenizers not binary compatible, TF string ops unconverted",
+      "category": "Dependencies",
+      "signature_hash": "d880306d4c310e3c",
+      "pr_number": "40720"
     }
   ]
 }

@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-13-01-54-000-48766204320",
+  "timestamp": "2026-12-11T13:01:54Z",
+  "run_id": "48766204320",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48766204320",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40720",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40720",
+  "author": "mfhansen",
+  "category": "Dependencies",
+  "title": "OpenVINO and OpenVINO Tokenizers not binary compatible, TF string ops unconverted",
+  "signature": "openvino and openvino tokenizers versions are not binary compatible|Dependencies",
+  "signature_hash": "d880306d4c310e3c",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "TensorFlow 1 Layer Tests - TF FE: 422 failed, 5360 passed. Every failure is OVC conversion of TF string/ragged/hash-table ops (RaggedTensorToTensor, StaticRegexReplace, StringToHashBucketFast, StringLower, StringSplitV2, AsString, LookupTableFind, RaggedTensorToSparse). The log prints \"OpenVINO and OpenVINO Tokenizers versions are not binary compatible\"."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Layer Tests job failed; no independent error."
+    }
+  ],
+  "key_errors": [
+    "E       openvino._pyopenvino.OpConversionFailure: Check 'false' failed at src/frontends/common_translators/src/unconverted_ops_report.cpp:150:\nE       FrontEnd API failed with OpConversionFailure:\nE       Model wasn't fully converted.\nE       -- No conversion rule found for operations: StaticRegexReplace",
+    "Encountered unconverted operation(s) for which openvino-tokenizers package provides conversion extension(s): StringLower. Install OpenVINO Tokenizers",
+    "OpenVINO and OpenVINO Tokenizers versions are not binary compatible.\nOpenVINO version:            2026.5.0-94269-263a81516c1-gh-readonly-queue/releases/2026/5/pr-40720-f1ee5774b3164bf83245d748a7efc232ab179bd2\nOpenVINO Tokenizers version: 2026.5.0.0-1-988c2f45876-releases/2026/5"
+  ],
+  "root_cause": "The OpenVINO Tokenizers extension installed in the test job cannot be loaded by the OpenVINO build under test, so every TF string, ragged and hash-table op that needs the tokenizers conversion extension stays unconverted. The log (line 55140) prints the OVC message from tools/ovc/openvino/tools/ovc/utils.py:159, which is raised when openvino_tokenizers._get_factory() raises RuntimeError. The tokenizers wheel (openvino_tokenizers_wheel artifact, version 2026.5.0.0-1-988c2f45876-releases/2026/5) is built in the same run by .github/workflows/job_tokenizers.yml from the tip of openvino_tokenizers at TARGET_BRANCH (releases/2026/5), against the run's own OpenVINO wheel, and installs without error. PR #40720 changes only docs/ files, so it cannot affect the TF frontend, OVC or tokenizers. The same signature already failed on the Linux ARM64 run for the same merge group (run 48766204364), so the failure is deterministic and independent of platform, and probably affects every PR queued for releases/2026/5. The exact reason _get_factory() raises RuntimeError is not visible in the log because the import error is swallowed in the test helpers; the openvino_tokenizers repository could not be read in this run, so the tokenizers-side cause (ABI or API drift between the releases/2026/5 tokenizers tip and the OpenVINO release branch) is an inference. Confidence is Medium.",
+  "reproduction_steps": "1. Download the openvino_wheels and openvino_tokenizers_wheel artifacts of run 48766204320 and pip install them.\n2. python3 -c \"import openvino_tokenizers; openvino_tokenizers._get_factory()\" and look for RuntimeError.\n3. pytest install/tests/layer_tests/tensorflow_tests/test_tf_StringLower.py -m precommit",
+  "recommended_actions": [
+    "Do not rerun blindly: the failure is deterministic and also reproduced on the Linux ARM64 run for the same merge group.",
+    "Have the tokenizers maintainers check that openvino_tokenizers releases/2026/5 at 988c2f45876 loads against the OpenVINO build from releases/2026/5 (run import openvino_tokenizers; openvino_tokenizers._get_factory() with the wheels from this run) and fix or revert the incompatible change.",
+    "Check recent commits to releases/2026/5 in both repositories for an ABI or API change that broke extension loading.",
+    "Add a fail-fast check after installing the wheels in the TF layer and models jobs (import openvino_tokenizers and call _get_factory()) and stop swallowing the tokenizers import error in tests/layer_tests/common and tests/model_hub_tests/models_hub_common helpers.",
+    "Pin the tokenizers checkout ref in job_tokenizers.yml to a commit known to be compatible with the OpenVINO build under test."
+  ],
+  "prevention_strategies": "Build and test openvino_tokenizers against the exact OpenVINO commit under test, add a smoke check for extension loading right after wheel installation, and surface the tokenizers import error instead of silently skipping it.",
+  "historical_context": "Same signature d880306d4c310e3c was first recorded on the Linux ARM64 run 48766204364 (2026-12-11T11:52:25Z), same PR and merge group; this run is the second occurrence. Other tokenizers-related patterns are build-time failures (8d60fd1266878935 openvino dev wheel not on pip, 2baab38e090720ec / 8c8192df2f508443 / ab13d93818e84607 github.com download errors, c903843ea6da862b artifact ECONNREFUSED) and differ from this load-time incompatibility."
+}
