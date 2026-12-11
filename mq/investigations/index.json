@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 584,
+  "total": 585,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6323,6 +6323,17 @@
       "category": "Dependencies",
       "signature_hash": "75587efe606be392",
       "pr_number": "40336"
+    },
+    {
+      "investigation_id": "2026-12-11-16-23-17-000-48812213812",
+      "run_id": "48812213812",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48812213812",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-11T16:23:17Z",
+      "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
+      "category": "Dependencies",
+      "signature_hash": "75587efe606be392",
+      "pr_number": "40922"
     }
   ]
 }
