@@ -37,6 +37,7 @@
 #include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
+#include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace testing;
@@ -1406,22 +1407,19 @@ protected:
     }
 };
 
-// The matchers of the parent also mark the bodies: the temporary markers must not stay there
+// The matchers of the parent also mark the bodies. Mark must erase these temporary markers (reduceop_path, range_path,
+// fq_path) from the bodies too, as the stale ones affect a later run of the pass.
 class MarkAndAlignBodyTests : public MarkAndAlignTests {
 protected:
     void TearDown() override {
         MarkAndAlignTests::TearDown();
-        for (const auto& op : model->get_ops()) {
-            const auto tensor_iterator = ov::as_type_ptr<TensorIterator>(op);
-            if (!tensor_iterator) {
-                continue;
-            }
-            for (const auto& body_op : tensor_iterator->get_body()->get_ops()) {
-                for (const auto* key : {"reduceop_path", "range_path", "fq_path"}) {
-                    EXPECT_EQ(body_op->get_rt_info().count(key), 0u) << body_op->get_friendly_name() << ": " << key;
-                }
-            }
-        }
+        // The comparison in the base TearDown only checks that every rt_info key of model_ref is present in model, so a
+        // stale key in model is not reported. The reverse comparison reports it. InitNodeInfo gives model_ref the
+        // service keys that model has from the fixture (fused_names), which the reverse comparison would miss
+        // otherwise.
+        pass::InitNodeInfo().run_on_model(model_ref);
+        const auto res = comparator.compare(model_ref, model);
+        EXPECT_TRUE(res.valid) << res.message;
     }
 };
 
