@@ -643,6 +643,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/permute_slice_n_interpolation.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/rnn_sequences_optimization.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/rnn_sequences_optimization.hpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/sdpa_valid_kv_lengths_fusion.cpp
+    ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/sdpa_valid_kv_lengths_fusion.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/stateful_sdpa_fusion.cpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/stateful_sdpa_fusion.hpp
     ${CPU_SRC_DIR}/transformations/cpu_opset/common/pass/swap_convert_transpose.cpp

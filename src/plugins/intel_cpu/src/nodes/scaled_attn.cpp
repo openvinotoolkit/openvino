@@ -520,8 +520,9 @@ struct MHAKernel<ScaledDotProductAttention::KT_ONEDNN, T> {
             uint8_t* attn_mask_ptr = nullptr;
             size_t attn_mask_stride = 0;
             if (attention_mask) {
+                const size_t mask_batch = attention_mask.size(0) > 1 ? b : 0;
                 const size_t mask_head = attention_mask.size(1) > 1 ? h : 0;
-                attn_mask_ptr = static_cast<uint8_t*>(attention_mask.ptr_v(b, mask_head, 0, 0));
+                attn_mask_ptr = static_cast<uint8_t*>(attention_mask.ptr_v(mask_batch, mask_head, 0, 0));
                 if (attention_mask.size(2) > 1) {
                     attn_mask_stride = attention_mask.stride_bytes(2);
                 }
@@ -736,8 +737,9 @@ struct MHAKernel<ScaledDotProductAttention::KT_ACL, T> {
             uint8_t* attn_mask_ptr = nullptr;
             size_t attn_mask_stride = 0;
             if (attention_mask) {
+                const size_t mask_batch = attention_mask.size(0) > 1 ? b : 0;
                 const size_t mask_head = attention_mask.size(1) > 1 ? h : 0;
-                attn_mask_ptr = static_cast<uint8_t*>(attention_mask.ptr_v(b, mask_head, 0, 0));
+                attn_mask_ptr = static_cast<uint8_t*>(attention_mask.ptr_v(mask_batch, mask_head, 0, 0));
                 if (attention_mask.size(2) > 1) {
                     attn_mask_stride = attention_mask.stride_bytes(2);
                 }
@@ -1426,6 +1428,7 @@ struct ScaledDotProductAttention::AttentionExecutor : public ScaledDotProductAtt
                  const MemoryPtr presentk_input,
                  const MemoryPtr presentv_input,
                  const MemoryPtr beam_input,
+                 const MemoryPtr valid_kv_lengths_input,
                  const PlainTensor& k_scale_zp,
                  const PlainTensor& v_scale_zp,
                  const ov::intel_cpu::CacheSpec& k_param,
@@ -1537,6 +1540,85 @@ struct ScaledDotProductAttention::AttentionExecutor : public ScaledDotProductAtt
         }
         if (beam_table) {
             beam_table.assert_dims({B, L0 + L1});
+        }
+
+        if (valid_kv_lengths_input) {
+            const size_t kv_len = present_key.size(2);
+            const size_t len_count = valid_kv_lengths_input->getShape().getElementsCount();
+            OPENVINO_ASSERT(len_count == 1 || len_count == B,
+                            "ScaledDotProductAttention: valid_kv_lengths element count (",
+                            len_count,
+                            ") must be 1 or batch size (",
+                            B,
+                            ")");
+            const auto len_prec = valid_kv_lengths_input->getDesc().getPrecision();
+            auto read_valid_len = [&](size_t idx) -> int64_t {
+                if (len_prec == ov::element::i32) {
+                    return static_cast<int64_t>(valid_kv_lengths_input->getDataAs<int32_t>()[idx]);
+                }
+                if (len_prec == ov::element::i64) {
+                    return valid_kv_lengths_input->getDataAs<int64_t>()[idx];
+                }
+                OPENVINO_THROW("ScaledDotProductAttention: unsupported valid_kv_lengths precision ", len_prec);
+            };
+
+            bool has_padding = false;
+            for (size_t i = 0; i < len_count; ++i) {
+                if (read_valid_len(i) < static_cast<int64_t>(kv_len)) {
+                    has_padding = true;
+                    break;
+                }
+            }
+
+            if (has_padding) {
+                // Function-local scratch avoids high-water retention and any sharing across cached executors;
+                // PlainTensor assignment below transfers shared_ptr ownership for the duration of this call.
+                PlainTensor sanitized_k;
+                PlainTensor sanitized_v;
+                sanitized_k.resize<T>({B, Hk, kv_len, S});
+                sanitized_v.resize<T>({B, Hk, kv_len, SV});
+                const auto& cpu_parallel = context->getCpuParallel();
+                const size_t k_row_bytes = S * sizeof(T);
+                const size_t v_row_bytes = SV * sizeof(T);
+                const bool k_contiguous_rows = (k_input.stride(3) == 1 && k_input.stride(2) == S);
+                const bool v_contiguous_rows = (v_input.stride(3) == 1 && v_input.stride(2) == SV);
+
+                cpu_parallel->parallel_for2d(B, Hk, [&](size_t b, size_t h) {
+                    const int64_t raw_valid = read_valid_len(len_count == 1 ? 0 : b);
+                    const size_t valid_rows =
+                        raw_valid <= 0 ? size_t{0} : std::min(static_cast<size_t>(raw_valid), kv_len);
+                    const size_t tail_rows = kv_len - valid_rows;
+
+                    T* dst_k = sanitized_k.ptr<T>(b, h, 0, 0);
+                    T* dst_v = sanitized_v.ptr<T>(b, h, 0, 0);
+
+                    if (valid_rows > 0) {
+                        if (k_contiguous_rows) {
+                            std::memcpy(dst_k, k_input.ptr<T>(b, h, 0, 0), valid_rows * k_row_bytes);
+                        } else {
+                            for (size_t r = 0; r < valid_rows; ++r) {
+                                std::memcpy(dst_k + r * S, k_input.ptr<T>(b, h, r, 0), k_row_bytes);
+                            }
+                        }
+                        if (v_contiguous_rows) {
+                            std::memcpy(dst_v, v_input.ptr<T>(b, h, 0, 0), valid_rows * v_row_bytes);
+                        } else {
+                            for (size_t r = 0; r < valid_rows; ++r) {
+                                std::memcpy(dst_v + r * SV, v_input.ptr<T>(b, h, r, 0), v_row_bytes);
+                            }
+                        }
+                    }
+                    if (tail_rows > 0) {
+                        std::memset(dst_k + valid_rows * S, 0, tail_rows * k_row_bytes);
+                        std::memset(dst_v + valid_rows * SV, 0, tail_rows * v_row_bytes);
+                    }
+                });
+
+                k_input = sanitized_k;
+                v_input = sanitized_v;
+                present_key = sanitized_k;
+                present_value = sanitized_v;
+            }
         }
 
         bool auto_causal = false;
@@ -1842,13 +1924,38 @@ ScaledDotProductAttention::ScaledDotProductAttention(const std::shared_ptr<ov::N
     if (!isSupportedOperation(op, errorMessage)) {
         OPENVINO_THROW_NOT_IMPLEMENTED(errorMessage);
     }
-    const auto& cpuConfig = context->getConfig();
-    const auto& keyCachePrecision = cpuConfig.keyCachePrecision;
-    const auto& valueCachePrecision = cpuConfig.valueCachePrecision;
+
+    if (const auto node = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(op)) {
+        m_config.config.is_causal = node->get_causal();
+    } else if (const auto node = ov::as_type_ptr<const ScaledDotProductAttentionWithKVCache>(op)) {
+        m_config.config = node->get_config();
+    } else if (const auto node = ov::as_type_ptr<const SDPAWithTransposeReshape>(op)) {
+        m_config.config = node->get_config();
+    }
+
     const auto keyDims = getInputShapeAtPort(1).getDims();
     const auto valueDims = getInputShapeAtPort(2).getDims();
     const auto keyS = *(keyDims.end() - 1);
     const auto valueS = *(valueDims.end() - 1);
+
+    if (m_config.config.has_valid_kv_lengths) {
+        // Stateless valid-length SDPA reads raw K/V tensors directly; ignore stateful KV-cache codec/group options.
+        m_key_spec = {};
+        m_key_spec.alg = ov::internal::CacheQuantAlgorithm::SCALAR;
+        m_key_spec.by_channel = false;
+        m_key_spec.group_size = keyS;
+        m_key_spec.precision = getOriginalInputPrecisionAtPort(1);
+        m_value_spec = {};
+        m_value_spec.alg = ov::internal::CacheQuantAlgorithm::SCALAR;
+        m_value_spec.by_channel = false;
+        m_value_spec.group_size = valueS;
+        m_value_spec.precision = getOriginalInputPrecisionAtPort(2);
+        return;
+    }
+
+    const auto& cpuConfig = context->getConfig();
+    const auto& keyCachePrecision = cpuConfig.keyCachePrecision;
+    const auto& valueCachePrecision = cpuConfig.valueCachePrecision;
     const bool is_turbo_key = cpuConfig.keyCacheQuantAlg == ov::internal::CacheQuantAlgorithm::TURBO;
     const bool is_turbo_value = cpuConfig.valueCacheQuantAlg == ov::internal::CacheQuantAlgorithm::TURBO;
     if (is_turbo_key || is_turbo_value) {
@@ -1889,14 +1996,6 @@ ScaledDotProductAttention::ScaledDotProductAttention(const std::shared_ptr<ov::N
     m_value_spec.group_size = ov::intel_cpu::resolve_group_size(cpuConfig.valueCacheGroupSize, valueS);
     m_value_spec.precision = valueCachePrecision;
 
-    if (const auto node = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(op)) {
-        m_config.config.is_causal = node->get_causal();
-    } else if (const auto node = ov::as_type_ptr<const ScaledDotProductAttentionWithKVCache>(op)) {
-        m_config.config = node->get_config();
-    } else if (const auto node = ov::as_type_ptr<const SDPAWithTransposeReshape>(op)) {
-        m_config.config = node->get_config();
-    }
-
     m_key_spec.alg = cpuConfig.keyCacheQuantAlg;
     m_value_spec.alg = cpuConfig.valueCacheQuantAlg;
     m_key_spec.by_channel = cpuConfig.keyCacheQuantMode == ov::intel_cpu::Config::CacheQuantMode::BY_CHANNEL;
@@ -1907,7 +2006,8 @@ void ScaledDotProductAttention::initSupportedPrimitiveDescriptors() {
         return;
     }
     auto rtPrecision = getRuntimePrecision();
-    auto orginSDPInputNumber = getOriginalInputsNumber() - (m_config.config.fuse_concat ? 3 : 0);
+    const size_t extraInputs = m_config.config.fuse_concat ? 3 : (m_config.config.has_valid_kv_lengths ? 1 : 0);
+    auto orginSDPInputNumber = getOriginalInputsNumber() - extraInputs;
 
     NodeConfig config;
     const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
@@ -1981,6 +2081,13 @@ void ScaledDotProductAttention::initSupportedPrimitiveDescriptors() {
         config.outConfs[2].setMemDesc(
             creatorsMap.at(LayoutType::ncsp)->createSharedDesc(past_v_input_mem_precision, getOutputShapeAtPort(2)));
         config.outConfs[2].inPlace(-1);
+    } else if (m_config.config.has_valid_kv_lengths) {
+        auto len_prec = getOriginalInputPrecisionAtPort(orginSDPInputNumber);
+        if (none_of(len_prec, ov::element::i32, ov::element::i64)) {
+            len_prec = ov::element::i32;
+        }
+        config.inConfs[orginSDPInputNumber].setMemDesc(
+            creatorsMap.at(LayoutType::ncsp)->createSharedDesc(len_prec, getInputShapeAtPort(orginSDPInputNumber)));
     }
 
     config.outConfs[0].setMemDesc(
@@ -2001,30 +2108,44 @@ void ScaledDotProductAttention::createPrimitive() {
     const auto keyS = *(keyDims.end() - 1);
     const auto valueS = *(valueDims.end() - 1);
 
-    m_key_spec.group_size = cpuConfig.keyCacheGroupSize ? cpuConfig.keyCacheGroupSize : keyS;
-    m_key_spec.by_channel = false;
-    if (cpuConfig.keyCacheQuantMode == ov::intel_cpu::Config::CacheQuantMode::BY_CHANNEL) {
-        m_key_spec.by_channel = true;
-    } else if (cpuConfig.keyCacheQuantMode == ov::intel_cpu::Config::CacheQuantMode::BY_TOKEN) {
+    if (m_config.config.has_valid_kv_lengths) {
+        m_key_spec = {};
+        m_key_spec.alg = ov::internal::CacheQuantAlgorithm::SCALAR;
         m_key_spec.by_channel = false;
-    }
-    m_value_spec.group_size = cpuConfig.valueCacheGroupSize ? cpuConfig.valueCacheGroupSize : valueS;
-    OPENVINO_ASSERT(keyS % m_key_spec.group_size == 0,
-                    "ScaledDotProductAttention AttentionExecutor creation fails key state " + std::to_string(keyS) +
-                        " cannot be divided by group size " + std::to_string(m_key_spec.group_size));
+        m_key_spec.group_size = keyS;
+        m_key_spec.precision = rtPrecision;
+        m_value_spec = {};
+        m_value_spec.alg = ov::internal::CacheQuantAlgorithm::SCALAR;
+        m_value_spec.by_channel = false;
+        m_value_spec.group_size = valueS;
+        m_value_spec.precision = rtPrecision;
+    } else {
+        m_key_spec.group_size = cpuConfig.keyCacheGroupSize ? cpuConfig.keyCacheGroupSize : keyS;
+        m_key_spec.by_channel = false;
+        if (cpuConfig.keyCacheQuantMode == ov::intel_cpu::Config::CacheQuantMode::BY_CHANNEL) {
+            m_key_spec.by_channel = true;
+        } else if (cpuConfig.keyCacheQuantMode == ov::intel_cpu::Config::CacheQuantMode::BY_TOKEN) {
+            m_key_spec.by_channel = false;
+        }
+        m_value_spec.group_size = cpuConfig.valueCacheGroupSize ? cpuConfig.valueCacheGroupSize : valueS;
+        OPENVINO_ASSERT(keyS % m_key_spec.group_size == 0,
+                        "ScaledDotProductAttention AttentionExecutor creation fails key state " + std::to_string(keyS) +
+                            " cannot be divided by group size " + std::to_string(m_key_spec.group_size));
 
-    OPENVINO_ASSERT(valueS % m_value_spec.group_size == 0,
-                    "ScaledDotProductAttention AttentionExecutor creation fails value state " + std::to_string(keyS) +
-                        " cannot be divided by group size " + std::to_string(m_key_spec.group_size));
+        OPENVINO_ASSERT(valueS % m_value_spec.group_size == 0,
+                        "ScaledDotProductAttention AttentionExecutor creation fails value state " +
+                            std::to_string(keyS) + " cannot be divided by group size " +
+                            std::to_string(m_key_spec.group_size));
 
-    // For fuse_concat=true the cache is the internal state with quantization per config.
-    // Without fuse_concat the cache is the raw K/V input — use rtPrecision to decode it,
-    // since cpuConfig.{key,value}CachePrecision only describes the internal state.
-    if (m_key_spec.alg != ov::internal::CacheQuantAlgorithm::TURBO) {
-        m_key_spec.precision = m_config.config.fuse_concat ? getKeyCachePrecision() : rtPrecision;
-    }
-    if (m_value_spec.alg != ov::internal::CacheQuantAlgorithm::TURBO) {
-        m_value_spec.precision = m_config.config.fuse_concat ? getValueCachePrecision() : rtPrecision;
+        // For fuse_concat=true the cache is the internal state with quantization per config.
+        // Without fuse_concat the cache is the raw K/V input — use rtPrecision to decode it,
+        // since cpuConfig.{key,value}CachePrecision only describes the internal state.
+        if (m_key_spec.alg != ov::internal::CacheQuantAlgorithm::TURBO) {
+            m_key_spec.precision = m_config.config.fuse_concat ? getKeyCachePrecision() : rtPrecision;
+        }
+        if (m_value_spec.alg != ov::internal::CacheQuantAlgorithm::TURBO) {
+            m_value_spec.precision = m_config.config.fuse_concat ? getValueCachePrecision() : rtPrecision;
+        }
     }
 
     ScaledDotProductAttentionKey key = {rtPrecision};
@@ -2128,12 +2249,14 @@ ov::Extensions::Cpu::StridedData<float> ScaledDotProductAttention::get_per_threa
 }
 
 void ScaledDotProductAttention::execute(const dnnl::stream& strm) {
-    auto orginSDPInputNumber = getOriginalInputsNumber() - (m_config.config.fuse_concat ? 3 : 0);
+    const size_t extraInputs = m_config.config.fuse_concat ? 3 : (m_config.config.has_valid_kv_lengths ? 1 : 0);
+    auto orginSDPInputNumber = getOriginalInputsNumber() - extraInputs;
     std::vector<MemoryPtr> inputs(orginSDPInputNumber);
     auto output = getDstMemoryAtPort(0);
     MemoryPtr presentk_input;
     MemoryPtr presentv_input;
     MemoryPtr beam_input;
+    MemoryPtr valid_kv_lengths_input;
     for (size_t i = 0; i < orginSDPInputNumber; i++) {
         inputs[i] = getSrcMemoryAtPort(i);
     }
@@ -2153,6 +2276,9 @@ void ScaledDotProductAttention::execute(const dnnl::stream& strm) {
     } else {
         presentk_input = inputs[1];
         presentv_input = inputs[2];
+        if (m_config.config.has_valid_kv_lengths) {
+            valid_kv_lengths_input = getSrcMemoryAtPort(orginSDPInputNumber);
+        }
     }
     auto [per_thread_head_scratch, per_thread_head_stride] = get_per_thread_scratch();
     m_executor->execute(strm,
@@ -2162,6 +2288,7 @@ void ScaledDotProductAttention::execute(const dnnl::stream& strm) {
                         presentk_input,
                         presentv_input,
                         beam_input,
+                        valid_kv_lengths_input,
                         k_scale_zp,
                         v_scale_zp,
                         m_key_spec,
@@ -2203,6 +2330,8 @@ bool ScaledDotProductAttention::isSupportedOperation(const std::shared_ptr<const
         if (node) {
             if (node->get_config().fuse_concat) {
                 orgSDPAInput -= 3;
+            } else if (node->get_config().has_valid_kv_lengths) {
+                orgSDPAInput -= 1;
             }
         }
         if (orgSDPAInput > 3) {
@@ -3002,6 +3131,9 @@ static ov::element::Type side_cache_precision(bool is_turbo,
 
 ov::element::Type ScaledDotProductAttention::getKeyCachePrecision() {
     const auto rtPrecision = getRuntimePrecision();
+    if (m_config.config.has_valid_kv_lengths) {
+        return rtPrecision;
+    }
     const auto keyHint = context->getConfig().keyCachePrecision;
     const auto valueHint = context->getConfig().valueCachePrecision;
     const bool enableKVCacheFP16 = m_config.config.fuse_concat && ov::with_cpu_x86_avx2() &&
@@ -3014,6 +3146,9 @@ ov::element::Type ScaledDotProductAttention::getKeyCachePrecision() {
 
 ov::element::Type ScaledDotProductAttention::getValueCachePrecision() {
     const auto rtPrecision = getRuntimePrecision();
+    if (m_config.config.has_valid_kv_lengths) {
+        return rtPrecision;
+    }
     const auto keyHint = context->getConfig().keyCachePrecision;
     const auto valueHint = context->getConfig().valueCachePrecision;
     const bool enableKVCacheFP16 = m_config.config.fuse_concat && ov::with_cpu_x86_avx2() &&
