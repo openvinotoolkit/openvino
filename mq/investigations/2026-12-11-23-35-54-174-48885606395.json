@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-23-35-54-174-48885606395",
+  "timestamp": "2026-12-11T23:35:54Z",
+  "run_id": "48885606395",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48885606395",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "38891",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38891",
+  "author": "bumbosiepsak",
+  "category": "Dependencies",
+  "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
+  "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+  "signature_hash": "75587efe606be392",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "PyTorch LLM Model Tests: 4 failed, 3 passed. All 4 failures are ImportError 'cannot import name Tokenicer from tokenicer' raised while gptqmodel is imported for the quantized models (opt_gptq, llama_awq)."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because PyTorch Models tests failed (consequence, not cause)."
+    }
+  ],
+  "key_errors": [
+    "2026-12-11T23:05:04.6213701Z Collecting tokenicer>=0.0.12 (from gptqmodel==6.0.3->-r /__w/openvino/openvino/install/tests/model_hub_tests/pytorch/envs/llm.txt (line 34))",
+    "2026-12-11T23:05:56.8711941Z Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl",
+    "2026-12-11T23:07:39.3170952Z E               from tokenicer import Tokenicer",
+    "2026-12-11T23:07:39.3171725Z E           ImportError: cannot import name 'Tokenicer' from 'tokenicer' (/venv/lib/python3.11/site-packages/tokenicer/__init__.py)",
+    "2026-12-11T23:07:39.3105465Z ... test_convert_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit] ... optimum/gptq/quantizer.py line 50 -> gptqmodel/__init__.py -> gptqmodel/models/base.py line 21",
+    "2026-12-11T23:07:39.3858365Z ============ 4 failed, 3 passed, 31 deselected in 77.90s (0:01:17) ============"
+  ],
+  "root_cause": "tests/model_hub_tests/pytorch/envs/llm.txt hard-pins gptqmodel==6.0.3 (line 34) but leaves tokenicer unpinned. gptqmodel 6.0.3 requires tokenicer>=0.0.12 with no upper bound, and its gptqmodel/models/base.py line 21 runs 'from tokenicer import Tokenicer'. This run's install resolved tokenicer 0.1.2, whose installed __init__.py does not export Tokenicer, so importing gptqmodel fails. transformers' GPTQ quantizer imports gptqmodel lazily through optimum, so the ImportError surfaces inside AutoModelForCausalLM.from_pretrained for the quantized models (opt_gptq and llama_awq). The unquantized cases pass. The same signature has recurred 16 times today across different PRs. The PR's own changes (ONNX FE, thirdparty/onnx, tests/requirements_onnx, tests/requirements_pytorch, tests/constraints.txt, vcpkg.json) do not touch llm.txt or tokenicer, so this is a master-level dependency break triggered by an unpinned transitive dependency resolving to 0.1.2.",
+  "reproduction_steps": "In a clean Python 3.11 venv, install the requirements from tests/model_hub_tests/pytorch/envs/llm.txt (same pip index), then run: python3 -c \"from gptqmodel.models import GPTQModel\". It fails with the same ImportError when tokenicer 0.1.2 is resolved. Full repro: python3 -m pytest install/tests/model_hub_tests/pytorch/test_llm.py -m precommit -k \"opt_gptq or llama_awq\" (requires Hugging Face access).",
+  "recommended_actions": [
+    "Pin tokenicer explicitly in tests/model_hub_tests/pytorch/envs/llm.txt to a release that exports Tokenicer and is compatible with gptqmodel==6.0.3. The compatible version was NOT verified in this run because the sandbox could not reach the package index. Verify with: python3 -c \"from tokenicer import Tokenicer\" after installing the candidate pin, then re-run the four failing test_llm.py precommit cases.",
+    "Alternatively, pin gptqmodel to a release whose models/base.py matches the resolved tokenicer, following the hard-pin rules documented in llm.txt, and re-validate the opt_gptq and llama_awq precommit cases.",
+    "Add an import smoke check (python3 -c \"from gptqmodel.models import GPTQModel\") right after the LLM dependency install step so a broken resolution fails at install time with a clear message.",
+    "Do not request a plain rerun or re-queue: the failure is deterministic and recurs until llm.txt changes. It is not transient, so no automatic remediation was requested."
+  ],
+  "prevention_strategies": "Pin transitive dependencies that a hard-pinned quantization stack imports directly (tokenicer here), or add them to a constraints file. Add an import smoke check after the LLM install step. When a dependency is hard-pinned, review the resolved versions in the install log.",
+  "historical_context": "Pattern 75587efe606be392 (first seen 2026-12-11T13:56:51Z) now has 16 recorded occurrences including this run, across PRs 40979, 39260, 38891, 40981, 39602, 40597, 40922, 40336 and 40002. Investigations 2026-12-11-21-38-49-924-48860858231 and 2026-12-11-22-10-29-138-48873557269 identified the same root cause. The llm.txt pin has not landed yet."
+}
