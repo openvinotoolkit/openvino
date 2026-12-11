@@ -37,6 +37,8 @@
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/core/type/float8_e4m3.hpp"
+#include "openvino/core/type/float8_e5m2.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "selective_build.h"
 #include "shape_inference/custom/gather.hpp"
@@ -44,6 +46,7 @@
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 #include "utils/ngraph_utils.hpp"
+#include "utils/precision_support.h"
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include <cpu/x64/cpu_isa_traits.hpp>
@@ -56,7 +59,15 @@ using namespace dnnl::impl::cpu;
 namespace ov::intel_cpu::node {
 
 ov::element::TypeVector Gather::getSupportedCompressedWeightsTypes() {
-    return {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3};
+    ov::element::TypeVector types{ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3};
+    // fp8 dictionaries, with the native fp8 FC only: without GatherCompressed, an fp8 embedding that is tied with
+    // lm_head shares one decompression subgraph with the lm_head MatMul, which then gets constant folded to f32, so the
+    // embedding becomes a f32 Gather (4x memory) and lm_head a bf16 FC instead of a native fp8 one.
+    if (hasFp8NativeMatmulSupport()) {
+        types.push_back(ov::element::f8e4m3);
+        types.push_back(ov::element::f8e5m2);
+    }
+    return types;
 }
 
 bool Gather::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
@@ -158,7 +169,7 @@ void Gather::initSupportedPrimitiveDescriptors() {
     dataPrecision = getOriginalInputPrecisionAtPort(GATHER_DATA);
     // gather support same input and output precision or
     // input precision (f16/bf16) to output precision (f32) by convert node fusion.
-    // gather_compressed support input precision (u3/u4/i4/u8/i8) to output precision (f16/bf16/f32).
+    // gather_compressed support input precision (u3/u4/i4/u8/i8/f8e4m3/f8e5m2) to output precision (f16/bf16/f32).
     outPrecision = compressed ? getOriginalOutputPrecisionAtPort(0) : dataPrecision;
     if (!fusedWith.empty()) {
         outPrecision = fusedWith[fusedWith.size() - 1]->getOriginalOutputPrecisionAtPort(0);
@@ -906,7 +917,9 @@ private:
                   ctx,
                   ctx.inType,
                   OV_CASE(ov::element::u8, uint8_t),
-                  OV_CASE(ov::element::i8, int8_t));
+                  OV_CASE(ov::element::i8, int8_t),
+                  OV_CASE(ov::element::f8e4m3, ov::float8_e4m3),
+                  OV_CASE(ov::element::f8e5m2, ov::float8_e5m2));
     }
     void ExecCompressedLowBit_dispatch(ExecCompressedContext& ctx) {
         switch (ctx.inType) {

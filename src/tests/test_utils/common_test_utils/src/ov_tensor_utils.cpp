@@ -275,6 +275,8 @@ ov::Tensor create_and_fill_tensor_real_distribution(const ov::element::Type elem
         CASE(ov::element::Type_t::f16)
         CASE(ov::element::Type_t::f32)
         CASE(ov::element::Type_t::f64)
+        CASE(ov::element::Type_t::f8e4m3)
+        CASE(ov::element::Type_t::f8e5m2)
         CASE(ov::element::Type_t::f8e8m0)
     case ov::element::Type_t::u1:
     case ov::element::Type_t::i4:
