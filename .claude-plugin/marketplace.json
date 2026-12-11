@@ -7,7 +7,6 @@
   "plugins": [
     {
       "name": "openvino",
-      "displayName": "OpenVINO",
       "source": "./.claude",
       "description": "Skills for OpenVINO toolkit development: code review, transformations, GGUF, CI, debugging, and related contributor workflows.",
       "category": "development",
