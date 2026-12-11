@@ -49,7 +49,7 @@ Regardless of the automated tests, you should ensure the quality of your changes
      locally on at least one platform available to you. (execute test binaries 
      from the artifacts directory: ``<source dir>/bin/intel64/Release/``)
    * Include the platform, relevant build configuration, test commands or filters,
-     and results in the PR description.
+     and results in the "Details" section of the [PR template](./.github/pull_request_template.md).
    * If a test is not applicable or cannot be run on your available platform,
      please explain why and identify any remaining validation needs.
 * For performance or accuracy fixes, please provide before-and-after
