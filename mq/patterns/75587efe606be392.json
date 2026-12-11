@@ -1,0 +1,20 @@
+{
+    "schema_version": "1.0",
+    "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+    "signature_hash": "75587efe606be392",
+    "title": "PyTorch LLM model tests fail: cannot import name 'Tokenicer' from tokenicer (gptqmodel 6.0.3 transitive dependency)",
+    "category": "Dependencies",
+    "count": 1,
+    "first_seen": "2026-12-11T13:56:51Z",
+    "last_seen": "2026-12-11T13:56:51Z",
+    "recent_run_urls": [
+        "https://github.com/openvinotoolkit/openvino/actions/runs/48782484631"
+    ],
+    "affected_prs": [
+        "https://github.com/openvinotoolkit/openvino/pull/39602"
+    ],
+    "recent_timestamps": [
+        "2026-12-11T13:56:51Z"
+    ],
+    "rerun_search_string": null
+}
