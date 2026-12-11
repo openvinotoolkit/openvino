@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -12,9 +13,9 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
-
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -81,19 +82,20 @@ class FakeSubCompiledModel final : public ov::ICompiledModel {
 public:
     FakeSubCompiledModel(const std::shared_ptr<ov::Model>& model,
                         const std::shared_ptr<const ov::IPlugin>& plugin,
-                        std::string execution_device = {})
+                        std::string execution_device = "NPU")
         : ov::ICompiledModel(model, plugin, nullptr, nullptr),
           m_model(model),
           m_execution_device(std::move(execution_device)) {}
 
-    void export_model(std::ostream&) const override {}
+    void export_model(std::ostream& stream) const override {
+        stream << "inert test model";
+    }
     std::shared_ptr<const ov::Model> get_runtime_model() const override {
         return m_model;
     }
     void set_property(const ov::AnyMap&) override {}
     ov::Any get_property(const std::string& name) const override {
-        // Needed by CompiledModel::submodel_device() to resolve which m_dev_list entry this
-        // submodel belongs to when a genuine ORC blob is exported in a test.
+        // Needed by CompiledModel::submodel_device() to resolve which m_dev_list entry this submodel belongs to.
         if (name == ov::execution_devices.name() && !m_execution_device.empty()) {
             return std::vector<std::string>{m_execution_device};
         }
@@ -263,7 +265,7 @@ std::string shorten_submodel_section(std::string blob) {
     return stream.str();
 }
 
-void add_fake_submodel(const std::shared_ptr<ov::npuw::CompiledModel>& compiled, std::string device = {}) {
+void add_fake_submodel(const std::shared_ptr<ov::npuw::CompiledModel>& compiled, std::string device = "NPU") {
     auto model = make_simple_model("fake_sub");
     auto plugin = make_test_plugin();
     ov::npuw::CompiledModel::CompiledModelDesc desc;
@@ -294,6 +296,10 @@ std::string build_llm_blob_with_shared_bank_device(const std::string& bank_devic
     llm->m_cfg.update({{"NPUW_LLM_PREFILL_CHUNK_SIZE", "1024"}});
     llm->m_non_llm_props[ov::cache_mode.name()] = ov::CacheMode::OPTIMIZE_SPEED;
     llm->m_prefill_compiled = stage;
+    // Import requires at least one generate variant for a non-encoder-embedding model.
+    llm->m_kvcache_sizes = {1024u};
+    llm->m_generate_compiled_variants = {stage};
+    llm->m_kvcache_compiled = stage;
 
     std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
     llm->export_model(stream);
@@ -337,6 +343,148 @@ void expect_validation_throw_contains(const std::shared_ptr<ov::npuw::CompiledMo
     }
 }
 
+enum class SectionBoundary {
+    Valid,
+    ChildHeader,
+    ChildBody,
+    MetadataBody,
+    MetadataField,
+    WeightsBankField,
+    LegacyMetadataField,
+    LegacyValid,
+};
+
+std::string make_section_boundary_blob(const SectionBoundary boundary) {
+    namespace orc = ov::npuw::orc;
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    compiled->m_dev_list = {"NPU"};
+    compiled->m_cfg.update({{"NPUW_DEVICES", "NPU"}});
+    add_fake_submodel(compiled);
+    std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
+    compiled->export_model(buffer);
+
+    if (boundary == SectionBoundary::WeightsBankField) {
+        // Valid WGHT header whose payload lacks the first tensor uid; the next sibling supplies bytes past the bound.
+        auto section = orc::read_file(buffer);
+        const auto bank = std::ranges::find(section.children, ov::npuw::weights::Bank::kOrcType, &orc::Section::type);
+        EXPECT_NE(bank, section.children.end());
+        std::stringstream payload(std::ios::in | std::ios::out | std::ios::binary);
+        auto payload_writer = orc::Stream::writer(payload);
+        std::string bank_name = "test_bank";
+        std::size_t device_count = 1u;
+        std::string device = "CPU";
+        std::size_t tensor_count = 1u;
+        payload_writer & bank_name & device_count & device & tensor_count;
+        const auto bytes = payload.str();
+        const auto* raw = reinterpret_cast<const std::byte*>(bytes.data());
+        bank->payload.assign(raw, raw + bytes.size());
+        section.children.push_back(orc::Section::raw(bank->type, bank->version, std::vector<std::byte>(64u)));
+
+        std::stringstream rewritten(std::ios::in | std::ios::out | std::ios::binary);
+        orc::write_file(rewritten, section, orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
+        return rewritten.str();
+    }
+
+    if (boundary == SectionBoundary::LegacyMetadataField || boundary == SectionBoundary::LegacyValid) {
+        auto section = orc::read_file(buffer);
+        std::stringstream legacy(std::ios::in | std::ios::out | std::ios::binary);
+        orc::write_file_header(legacy, orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
+        orc::with_section(legacy, section.type, 0u, section.flags, [&] {
+            auto writer = orc::Stream::writer(legacy);
+            auto& metadata = section.children.front().payload;
+            writer.bytes(metadata.data(), metadata.size());
+            for (std::size_t idx = 1u; idx < section.children.size(); ++idx) {
+                writer & section.children[idx];
+            }
+        });
+        buffer.str(legacy.str());
+        buffer.clear();
+    }
+
+    orc::read_file_header(buffer);
+    const auto root_position = buffer.tellg();
+    orc::ScopedReadSection root(buffer);
+    auto header = root.header();
+    auto position = root_position;
+
+    if (boundary == SectionBoundary::LegacyMetadataField) {
+        header.size = 0u;
+    } else if (boundary != SectionBoundary::LegacyValid && boundary != SectionBoundary::Valid) {
+        const auto metadata_position = buffer.tellg();
+        orc::ScopedReadSection metadata(buffer, root.remaining());
+        const auto metadata_header = metadata.header();
+        metadata.read_remaining_blob();
+        const auto child_position = buffer.tellg();
+        const auto metadata_extent = static_cast<std::uint64_t>(child_position - metadata_position);
+        if (boundary == SectionBoundary::ChildHeader) {
+            header.size = metadata_extent + 1u;
+        } else if (boundary == SectionBoundary::ChildBody) {
+            orc::ScopedReadSection child(buffer, root.remaining());
+            header.size = static_cast<std::uint64_t>(buffer.tellg() - metadata_position);
+        } else if (boundary == SectionBoundary::MetadataBody) {
+            header.size = metadata_extent - 1u;
+        } else if (boundary == SectionBoundary::MetadataField) {
+            position = metadata_position;
+            header = metadata_header;
+            header.size = 0u;
+        }
+    }
+    buffer.seekp(position);
+    auto writer = orc::Stream::writer(buffer);
+    writer & header;
+    return buffer.str();
+}
+
+void expect_section_boundary_rejected(const SectionBoundary boundary,
+                                      const std::string& message,
+                                      const int nested_imports = 0) {
+    auto [plugin, core] = make_test_plugin_with_core();
+    EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+        .Times(nested_imports);
+    std::istringstream input(make_section_boundary_blob(boundary), std::ios::in | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(input, plugin, {}), ov::Exception, message);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfRootChildHeaderBeforeNestedImport) {
+    expect_section_boundary_rejected(SectionBoundary::ChildHeader, "header exceeds remaining parent payload");
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfRootChildBodyBeforeNestedImport) {
+    expect_section_boundary_rejected(SectionBoundary::ChildBody, "exceeds remaining payload");
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfRootMetadataBeforeNestedImport) {
+    expect_section_boundary_rejected(SectionBoundary::MetadataBody, "exceeds remaining payload");
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfMetadataFieldBeforeNestedImport) {
+    expect_section_boundary_rejected(SectionBoundary::MetadataField, "ORC read exceeds bounded input stream");
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfWeightsBankFieldBeforeSectionEnd) {
+    expect_section_boundary_rejected(SectionBoundary::WeightsBankField, "ORC read exceeds bounded input stream", 1);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsOutOfLegacyMetadataBeforeNestedImport) {
+    expect_section_boundary_rejected(SectionBoundary::LegacyMetadataField, "ORC read exceeds bounded input stream");
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsContainedSectionsAndImportsNestedModel) {
+    for (const auto boundary : {SectionBoundary::Valid, SectionBoundary::LegacyValid}) {
+        auto [plugin, core] = make_test_plugin_with_core();
+        EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+            .WillOnce([](std::istream& model, const std::string& device, const ov::AnyMap&) {
+                EXPECT_EQ(device, "NPU");
+                std::string payload;
+                std::getline(model, payload);
+                EXPECT_EQ(payload, "inert test model");
+                return ov::SoPtr<ov::ICompiledModel>{};
+            });
+        std::istringstream input(make_section_boundary_blob(boundary), std::ios::in | std::ios::binary);
+        EXPECT_NO_THROW(ov::npuw::CompiledModel::import_model(input, plugin, {}));
+    }
+}
+
 TEST(CompiledModelOrcImportValidationTest, AcceptsNoLinkInputRouting) {
     auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
     add_fake_submodel(compiled);
@@ -352,7 +500,9 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSubmodelBlobOverrunBeforeNeste
 
     EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
         .Times(0);
-    EXPECT_THROW(ov::npuw::CompiledModel::import_model(stream, plugin, {}), ov::Exception);
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::CompiledModel::import_model(stream, plugin, {}),
+                                  ov::Exception,
+                                  "exceeds remaining payload");
 }
 
 TEST(CompiledModelOrcImportValidationTest, ImportsSubmodelWithValidSectionSize) {
@@ -886,6 +1036,10 @@ protected:
             auto llm = std::make_shared<ov::npuw::LLMCompiledModel>(make_simple_model("llm"), plugin, true);
             llm->m_cfg.update({{"NPUW_LLM_PREFILL_CHUNK_SIZE", "1024"}});
             llm->m_prefill_compiled = stage;
+            // Import requires at least one generate variant for a non-encoder-embedding model.
+            llm->m_kvcache_sizes = {1024u};
+            llm->m_generate_compiled_variants = {stage};
+            llm->m_kvcache_compiled = stage;
             llm->export_model(stream);
         } else {
             stage->export_model(stream);

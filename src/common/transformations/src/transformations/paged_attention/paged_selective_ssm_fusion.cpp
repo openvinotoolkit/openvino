@@ -110,7 +110,7 @@ PagedSelectiveSSMFusion::PagedSelectiveSSMFusion(ov::pass::paged_attention::PaPa
             const auto& state_out = pm.at(read_value);
 
             const auto state_table_param =
-                pa_params.add(make_selective_ssm_state_table_name(m_layer_index++),
+                pa_params.add(make_selective_ssm_state_table_name(m_state_table_index++),
                               ov::element::dynamic,
                               make_selective_ssm_state_table_shape(state_out.get_partial_shape()));
             enable_keep_const_precision(state_table_param);

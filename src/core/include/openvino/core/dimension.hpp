@@ -33,14 +33,6 @@ public:
     /// \param max_dimension The upper inclusive limit for the dimension
     Dimension(value_type min_dimension, value_type max_dimension);
 
-    /// \brief Construct a dimension from string.
-    /// \param str String to parse to dimension.
-    /// \deprecated Use string view version of constructor instead. It will be removed in 2027.0 release.
-#ifdef IN_OV_COMPONENT
-    OPENVINO_DEPRECATED("This ctor is deprecated, use string_view version. Will be removed in 2027.0 release")
-#endif
-    Dimension(const std::string& str);
-
     /// \brief Construct a dimension from string view.
     /// \param sv String view to parse to dimension.
     /// \{

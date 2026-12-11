@@ -226,7 +226,13 @@ sdpa_ocl_config_t choose_config_kq_only(gpu_arch arch, size_t d_max) {
         }
         config.kq_sg_per_wg_queries = 2;
         config.micro_math = false;
-        solve_sv_split(config, d_max);
+        if (!solve_sv_split(config, d_max)) {
+            // Leave the S*V split unset so solve_tiling() can try its fallback KQ layout.
+            config.sv_sg_tile_values = 0;
+            config.sv_sg_tile_scores = 0;
+            config.sv_sg_per_wg_values = 0;
+            config.sv_sg_per_wg_scores = 0;
+        }
         return config;
     }
 
@@ -1851,7 +1857,9 @@ void add_mask_jit(JitConstants& jit, const jit_inputs& in) {
         jit.make("WITH_ATTN_MASK", 0);
     } else if (config.has_const_attn_mask_val) {
         jit.make("WITH_ATTN_MASK", 0);
-        jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
+        if (config.attn_mask_val != 0.0F) {
+            jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", config.attn_mask_val);
+        }
     } else if (has_scalar_runtime_attn_mask_input(in.params)) {
         jit.make("WITH_ATTN_MASK", 0);
         jit.make("HAS_SCALAR_ATTN_MASK", 1);
