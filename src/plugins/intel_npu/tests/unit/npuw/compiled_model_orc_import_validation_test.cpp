@@ -195,37 +195,6 @@ std::string export_compiled_model(const std::shared_ptr<ov::npuw::CompiledModel>
     return stream.str();
 }
 
-class ExportableSubCompiledModel final : public ov::ICompiledModel {
-public:
-    ExportableSubCompiledModel(const std::shared_ptr<ov::Model>& model,
-                               const std::shared_ptr<const ov::IPlugin>& plugin)
-        : ov::ICompiledModel(model, plugin, nullptr, nullptr),
-          m_model(model) {}
-
-    void export_model(std::ostream& stream) const override {
-        stream.write("compiled", 8);
-    }
-    std::shared_ptr<const ov::Model> get_runtime_model() const override {
-        return m_model;
-    }
-    void set_property(const ov::AnyMap&) override {}
-    ov::Any get_property(const std::string& name) const override {
-        if (name == ov::execution_devices.name()) {
-            return std::vector<std::string>{"NPU"};
-        }
-        return {};
-    }
-    std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
-        return {};
-    }
-    std::shared_ptr<ov::IAsyncInferRequest> create_infer_request() const override {
-        return {};
-    }
-
-private:
-    std::shared_ptr<ov::Model> m_model;
-};
-
 std::string make_submodel_orc_blob(const std::shared_ptr<TestPlugin>& plugin, const std::shared_ptr<TestCore>& core) {
     auto compiled = std::make_shared<ov::npuw::CompiledModel>(make_simple_model("outer"), plugin, true);
     compiled->m_cfg.update({{"NPUW_DEVICES", "NPU"}});
@@ -239,12 +208,10 @@ std::string make_submodel_orc_blob(const std::shared_ptr<TestPlugin>& plugin, co
     auto submodel_plugin = std::make_shared<TestPlugin>();
     auto submodel_model = make_simple_model("submodel");
     ov::npuw::CompiledModel::CompiledModelDesc desc;
-    desc.compiled_model =
-        ov::SoPtr<ov::ICompiledModel>{std::make_shared<ExportableSubCompiledModel>(submodel_model, submodel_plugin)};
+    desc.compiled_model = ov::SoPtr<ov::ICompiledModel>{
+        std::make_shared<FakeSubCompiledModel>(submodel_model, submodel_plugin, "compiled")};
     compiled->m_compiled_submodels.push_back(std::move(desc));
-    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
-    compiled->export_model(stream);
-    return stream.str();
+    return export_compiled_model(compiled);
 }
 
 std::string make_nested_npuw_orc_chain(std::size_t depth, const std::string& device = "NPU") {
@@ -370,7 +337,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSubmodelBlobOverrunBeforeNeste
 TEST(CompiledModelOrcImportValidationTest, ImportsSubmodelWithValidSectionSize) {
     auto [plugin, core] = make_test_plugin_with_core();
     auto blob = make_submodel_orc_blob(plugin, core);
-    auto imported_model = std::make_shared<ExportableSubCompiledModel>(make_simple_model("imported"), plugin);
+    auto imported_model = std::make_shared<FakeSubCompiledModel>(make_simple_model("imported"), plugin, "compiled");
     std::stringstream stream(blob, std::ios::in | std::ios::binary);
 
     EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
@@ -622,7 +589,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsNestedNpuwAtNpuPluginGateway) 
     std::stringstream stream(make_nested_npuw_orc_chain(2), std::ios::in | std::ios::out | std::ios::binary);
     OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(stream, "NPU", {{ov::intel_npu::use_npuw.name(), true}}),
                                   ov::Exception,
-                                  "NPU_USE_NPUW is disabled");
+                                  "nested NPUW imports are not supported");
 }
 
 TEST(CompiledModelOrcImportValidationTest, AcceptsMockedNestedNpuwOrcImportsBelowDepthLimit) {

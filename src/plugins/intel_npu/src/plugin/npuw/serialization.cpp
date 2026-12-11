@@ -40,6 +40,10 @@ ov::npuw::s11n::ImportDepthGuard::ImportDepthGuard(bool only_if_depth_is_zero) {
     m_active = true;
 }
 
+std::size_t ov::npuw::s11n::ImportDepthGuard::current_depth() {
+    return npuw_import_depth;
+}
+
 ov::npuw::s11n::ImportDepthGuard::~ImportDepthGuard() {
     if (m_active) {
         --npuw_import_depth;

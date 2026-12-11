@@ -122,6 +122,9 @@ public:
     explicit ImportDepthGuard(bool only_if_depth_is_zero = false);
     ~ImportDepthGuard();
 
+    // Number of NPUW imports currently active on this thread
+    static std::size_t current_depth();
+
     ImportDepthGuard(const ImportDepthGuard&) = delete;
     ImportDepthGuard& operator=(const ImportDepthGuard&) = delete;
 
