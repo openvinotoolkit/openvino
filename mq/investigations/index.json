@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 567,
+  "total": 568,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6138,6 +6138,17 @@
       "category": "Flaky Test",
       "signature_hash": "a284d27dfee44614",
       "pr_number": "39842"
+    },
+    {
+      "investigation_id": "2026-12-10-23-57-16-629-48661005855",
+      "run_id": "48661005855",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48661005855",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-10T23:57:16Z",
+      "title": "JS API tests fail installing openvino-node on Windows - DNS lookup failure downloading OpenVINO runtime (EAI_AGAIN)",
+      "category": "Network",
+      "signature_hash": "bad8ae52e86323f4",
+      "pr_number": "40987"
     }
   ]
 }

@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-10-23-57-16-629-48661005855",
+  "timestamp": "2026-12-10T23:57:16Z",
+  "run_id": "48661005855",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48661005855",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40987",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40987",
+  "author": "dependabot[bot]",
+  "category": "Network",
+  "title": "JS API tests fail installing openvino-node on Windows - DNS lookup failure downloading OpenVINO runtime (EAI_AGAIN)",
+  "signature": "failed to download openvino runtime getaddrinfo eai again storage openvinotoolkit org|Network",
+  "signature_hash": "bad8ae52e86323f4",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "JS API (24)",
+      "conclusion": "failure",
+      "symptom": "Step 'Test installation of openvino-node package' failed: npm i openvino-node could not download the OpenVINO runtime (getaddrinfo EAI_AGAIN storage.openvinotoolkit.org); the follow-up require check failed with MODULE_NOT_FOUND"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' exited 1 because JS API (24) failed (downstream consequence, no independent fault)"
+    }
+  ],
+  "key_errors": [
+    "npm error Failed to download OpenVINO runtime: Failed to send request: Error: getaddrinfo EAI_AGAIN storage.openvinotoolkit.org..",
+    "npm error UnhandledPromiseRejection: ... The promise rejected with the reason \"Failed to send request: Error: getaddrinfo EAI_AGAIN storage.openvinotoolkit.org.\".",
+    "Error: Cannot find module 'openvino-node'",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The Windows JS API job runs 'npm i openvino-node' in a fresh project directory (step 'Test installation of openvino-node package' in .github/workflows/windows_vs2022_release.yml, log job-149584339071.log lines 1794-1880). The openvino-node postinstall (install_runtime -> download_runtime) downloads the OpenVINO runtime archive from storage.openvinotoolkit.org. On runner aks-win-4-cores-8gb the DNS lookup failed with EAI_AGAIN (temporary failure in name resolution), so the download aborted with UnhandledPromiseRejection and npm exited 1. The following require() check then failed with MODULE_NOT_FOUND because the package was never installed. The failure is environmental (runner DNS or egress to storage.openvinotoolkit.org) and unrelated to PR 40987, whose changed files only bump GitHub Action versions in four workflow files. A second attempt of the run was already queued at analysis time.",
+  "reproduction_steps": "N/A - requires the Windows runner network path to storage.openvinotoolkit.org. To approximate locally: in an empty directory run npm i openvino-node with DNS for storage.openvinotoolkit.org unavailable (expect getaddrinfo EAI_AGAIN).",
+  "recommended_actions": [
+    "No code change required: the failure is a transient DNS resolution error on the Windows runner. Rerun the failed JS API (24) job.",
+    "If it recurs on aks-win-4-cores-8gb runners, check DNS resolution from the runner pool to storage.openvinotoolkit.org (infrastructure owners).",
+    "Optional hardening: add a retry around 'npm i openvino-node' in the step 'Test installation of openvino-node package' in .github/workflows/windows_vs2022_release.yml so transient download errors do not fail the job."
+  ],
+  "prevention_strategies": "Retry external downloads in the openvino-node install-test step. The rerun pattern 'getaddrinfo EAI_AGAIN' is already present in .github/scripts/workflow_rerun/errors_to_look_for.json, so the workflow rerunner covers this failure class without a new proposal.",
+  "historical_context": "Related prior failures: 2026-06-30 CMake oneapi-tbb download failed with an unresolvable storage.openvinotoolkit.org hostname (pattern b8b6bc5f75a07aea); 2026-08-31 Linux ARM64 samples download timed out from storage.openvinotoolkit.org (pattern ef7ff8098ad21c2c); 2026-11-10 JS API model download ECONNRESET (pattern 84f05233a122ae35); 2026-12-05 and 2026-12-09 NPU Models DNS and connection failures (patterns cdd9e42c945f8586, 3e1b5f493929bf46). Closest signature is 8a9dfcece16ecc76 (getaddrinfo EAI_AGAIN during Azure blob artifact upload), a different call site. No prior pattern has this exact npm openvino-node runtime-download signature."
+}

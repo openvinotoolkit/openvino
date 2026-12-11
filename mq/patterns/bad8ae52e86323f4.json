@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "failed to download openvino runtime getaddrinfo eai again storage openvinotoolkit org|Network",
+  "signature_hash": "bad8ae52e86323f4",
+  "title": "JS API tests fail installing openvino-node on Windows - DNS lookup failure downloading OpenVINO runtime (EAI_AGAIN)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-10T23:57:16Z",
+  "last_seen": "2026-12-10T23:57:16Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48661005855"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40987"
+  ],
+  "recent_timestamps": [
+    "2026-12-10T23:57:16Z"
+  ],
+  "rerun_search_string": "getaddrinfo EAI_AGAIN"
+}
