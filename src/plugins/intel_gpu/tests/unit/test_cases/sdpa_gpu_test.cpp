@@ -9010,6 +9010,37 @@ TEST(sdpa_gpu_custom, sdpa_opt_overflow_routing_eligibility) {
     EXPECT_FALSE(ov::intel_gpu::ocl::SDPAOpt::opt_head_sizes_supported(make_params({2, 16, 37}, {2, 16, 37}, {2, 16, 37}, ord3, data_types::f16, false)));
 }
 
+TEST(sdpa_gpu_custom, sdpa_opt_transposed_v_head_sizes) {
+    auto& engine = get_test_engine();
+    cldnn::program prog(engine);
+    const std::vector<int64_t> order{0, 1, 2, 3};
+    const std::vector<int64_t> transposed_v{0, 1, 3, 2};
+    kernel_impl_params params;
+    params.prog = &prog;
+    params.desc = std::make_shared<scaled_dot_product_attention>("sdpa",
+                                                                 std::vector{input_info("q"), input_info("k"), input_info("v")},
+                                                                 true,
+                                                                 -1,
+                                                                 order,
+                                                                 order,
+                                                                 transposed_v,
+                                                                 order);
+    const auto supports = [&](int64_t dk, int64_t dv, bool dpas_kv_reader) {
+        params.input_layouts = {layout({1, 8, 17, dk}, data_types::f16, format::bfyx),
+                                layout({1, 2, 40, dk}, data_types::f16, format::bfyx),
+                                layout({1, 2, dv, 40}, data_types::f16, format::bfyx)};
+        params.output_layouts = {layout({1, 8, 17, dv}, data_types::f16, format::bfyx)};
+        return ov::intel_gpu::ocl::SDPAOpt::opt_head_sizes_supported(params, dpas_kv_reader);
+    };
+
+    EXPECT_TRUE(supports(33, 33, true));
+    EXPECT_FALSE(supports(33, 33, false));
+    EXPECT_FALSE(supports(33, 32, true));
+    const auto& info = engine.get_device_info();
+    EXPECT_FALSE(supports(2 * static_cast<int64_t>(info.max_local_mem_size), 32, true));
+    EXPECT_FALSE(supports(32, 2 * static_cast<int64_t>(info.max_work_group_size), true));
+}
+
 // Covers single-token sdpa_opt with HAS_SINK_INPUT across multiple key partitions (partition_idx == 0 guard)
 // and sdpa_opt_finalization_stage barrier before tmp_slm reuse, for both <=16 and >16 subgroups per WG.
 TEST(sdpa_gpu_custom, sdpa_opt_single_token_sink_and_finalizer_barrier) {
@@ -9338,8 +9369,7 @@ TEST(sdpa_gpu_custom, sdpa_opt_plain_v_block_base_and_v_head_leftover_tail) {
         ASSERT_FALSE(sdpa_id.empty());
         const auto inst = net->get_primitive(sdpa_id);
         const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
-        const std::string expected_stage =
-            (c.seq_q == 1U) ? (c.indirect ? "sdpa_opt__single_ind" : "sdpa_opt__single_reg") : (c.indirect ? "sdpa_opt__multi_ind" : "sdpa_opt__multi_reg");
+        const std::string expected_stage = std::string(c.seq_q == 1U ? "sdpa_opt__single" : "sdpa_opt__multi") + (c.indirect ? "_ind" : "_reg");
         ASSERT_NE(kernels.find(expected_stage), std::string::npos) << "Executed kernels: " << kernels;
         ASSERT_EQ(out_mem->get_layout().get_shape(), out_shape);
 

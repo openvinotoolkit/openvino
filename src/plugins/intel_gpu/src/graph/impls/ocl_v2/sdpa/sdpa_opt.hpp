@@ -50,7 +50,7 @@ struct SDPAOpt : public ImplementationManager {
     // so it has to run on the regular sdpa_opt stages instead.
     [[nodiscard]] static bool has_bf16_compressed_kv_zero_point(const kernel_impl_params& params);
     // Static head-size, alignment, work-group, and SLM budget checks for sdpa_opt; unsupported shapes fall back to sdpa_ref.
-    [[nodiscard]] static bool opt_head_sizes_supported(const kernel_impl_params& params);
+    [[nodiscard]] static bool opt_head_sizes_supported(const kernel_impl_params& params, bool dpas_kv_reader = false);
     // Single-token partition overflow (>MAX_PARTITIONS_NUM) may route to regular/indirect multi_tokens only when
     // that stage supports the KV layout (uncompressed or per-token compressed, never per-channel compressed KV).
     [[nodiscard]] static bool opt_single_token_overflow_uses_multi_token(const kernel_impl_params& params);
@@ -87,7 +87,8 @@ struct SDPAOpt : public ImplementationManager {
         if (k_head_size.is_dynamic() || v_head_size.is_dynamic()) {
             return false;
         }
-        if (!opt_head_sizes_supported(*p)) {
+        const bool dpas_kv_reader = per_channel_kv ? per_channel_kv_on_dpas_lane(*p) : transposed_v_on_dpas_lane(*p);
+        if (!opt_head_sizes_supported(*p, dpas_kv_reader && desc->indirect_axis == -1)) {
             return false;
         }
 
@@ -99,23 +100,15 @@ struct SDPAOpt : public ImplementationManager {
             }
         }
 
-        // A V order that moves the head dim (e.g. {0,1,3,2}): sdpa_ocl's transposed-V reader takes it where it serves the op;
-        // everywhere else the opt kernels read it as a strided V (V_HEAD_STRIDED) and the checks below apply. Past the checks
-        // above: sdpa_ocl serves static heads only and reads one sink per head (sink_ptr[head]).
-        const auto& v_order = desc->input_v_transpose_order;
-        if (!v_order.empty() && v_order.back() != static_cast<int64_t>(v_order.size() - 1) && transposed_v_on_dpas_lane(*p)) {
-            return true;
+        // Per-channel KV requires the DPAS lane; a transposed V can otherwise use the regular strided reader.
+        if (per_channel_kv || dpas_kv_reader) {
+            return dpas_kv_reader;
         }
 
         const bool use_asymmetric_quantization =
             desc->quantization_attributes.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric;
         const bool combine_scales_and_zp = desc->quantization_attributes.output_storage_type != ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
 
-        // Per-channel compressed KV (the GQA decomposition's fused quantized cache): sdpa_ocl reads it, the opt kernels read
-        // one scale per token. So it stays here only where sdpa_ocl serves it, and SDPARef takes it otherwise.
-        if (per_channel_kv) {
-            return per_channel_kv_on_dpas_lane(*p);
-        }
         // Asymmetric planar compressed KV. On the sdpa_ocl lane this looks only at dpas_lane_op_supported(), never at
         // SDPAOclGenerator::supported(): an op sdpa_ocl refuses is silently demoted to opt (or SDPARef), so a passing
         // compressed test does not prove the ocl lane; check which kernel was dispatched. The bf16 zero-point layout the DPAS

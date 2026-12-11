@@ -86,7 +86,12 @@ struct stateless_kv : public primitive_base<stateless_kv> {
         ob << concat_axis;
         ob << is_seq_len_present_len;
         ob << window_size;
-        const uint8_t aux_mode = has_pos_idx ? kAuxModePosIdx : (has_min_present_len ? kAuxModeMinPresentLen : kAuxModeNoneOrCurLen);
+        uint8_t aux_mode = kAuxModeNoneOrCurLen;
+        if (has_pos_idx) {
+            aux_mode = kAuxModePosIdx;
+        } else if (has_min_present_len) {
+            aux_mode = kAuxModeMinPresentLen;
+        }
         ob << aux_mode;
         ob << sliding_window_cache;
     }

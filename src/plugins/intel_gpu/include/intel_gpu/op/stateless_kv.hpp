@@ -46,7 +46,7 @@ public:
                 const Output<Node>& min_present_len,
                 int64_t concat_axis,
                 bool is_seq_len_present_len,
-                MinPresentLenTag);
+                MinPresentLenTag tag);
 
     bool visit_attributes(ov::AttributeVisitor& visitor) override;
 

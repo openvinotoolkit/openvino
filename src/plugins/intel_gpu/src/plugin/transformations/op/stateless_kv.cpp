@@ -64,7 +64,7 @@ StatelessKV::StatelessKV(const Output<Node>& past,
                          const Output<Node>& min_present_len,
                          int64_t concat_axis,
                          bool is_seq_len_present_len,
-                         MinPresentLenTag)
+                         MinPresentLenTag /*tag*/)
     : StatelessKV({past, new_token_data, seq_len, min_present_len}, concat_axis, is_seq_len_present_len, -1, false, false, true) {
     validate_and_infer_types();
 }

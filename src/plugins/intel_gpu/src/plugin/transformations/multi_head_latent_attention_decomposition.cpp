@@ -46,7 +46,7 @@ bool fits_cache(const ov::Output<ov::Node>& total, const ov::Output<ov::Node>& p
         }
         // A runtime cap from the same cache remains valid even when L is dynamic.
         const auto* gather = ov::as_type<const ov::op::util::GatherBase>(bound.get_node());
-        if (!gather || gather->get_batch_dims() != 0 || scalar(gather->input_value(1)) != 2 || scalar(gather->input_value(2)) != 0) {
+        if (gather == nullptr || gather->get_batch_dims() != 0 || scalar(gather->input_value(1)) != 2 || scalar(gather->input_value(2)) != 0) {
             return false;
         }
         const auto* shape = gather->get_input_node_ptr(0);

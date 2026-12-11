@@ -409,7 +409,7 @@ bool SDPAOpt::opt_single_token_overflow_uses_multi_token(const kernel_impl_param
     return single_token_partitions_overflow(p) && !SDPABase::has_per_channel_compressed_kv(p);
 }
 
-bool SDPAOpt::opt_head_sizes_supported(const kernel_impl_params& params) {
+bool SDPAOpt::opt_head_sizes_supported(const kernel_impl_params& params, bool dpas_kv_reader) {
     // Canonicalize rank-3 ordinary SDPA layouts to 4D before indexing with extended 4D transpose orders.
     const SDPACanonicalParams canonical(params);
     const auto& canonical_params = canonical.get();
@@ -418,8 +418,8 @@ bool SDPAOpt::opt_head_sizes_supported(const kernel_impl_params& params) {
     if (k_head_size <= 0 || v_head_size <= 0) {
         return false;
     }
-    // sdpa_opt uses 4-byte-aligned subgroup block reads for K/V rows; odd head sizes fall back to sdpa_ref.
-    if (k_head_size % 2 != 0 || v_head_size % 2 != 0) {
+    // Regular opt stages need aligned rows for subgroup block reads. The DPAS reader handles odd, equal-width heads.
+    if ((k_head_size % 2 != 0 || v_head_size % 2 != 0) && (!dpas_kv_reader || k_head_size != v_head_size)) {
         return false;
     }
     const auto& info = canonical_params.get_device_info();
