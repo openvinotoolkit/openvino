@@ -308,8 +308,8 @@ inline bool masked_rows_prefers_small_q(const kernel_impl_params& params, size_t
     const auto desc = params.typed_desc<paged_attention>();
     const size_t subsequences = params.memory_deps.at(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS)->count() - 1;
     const size_t context_len = desc->sliding_window > 0 ? std::min(max_context_len, desc->sliding_window + max_tokens) : max_context_len;
-    const size_t subgroups = subsequences * desc->kv_heads_num * ceil_div(context_len, seq_len_partition_size) *
-                             ceil_div(max_tokens, get_gqa_multi_tokens_per_sg(params));
+    const size_t subgroups =
+        subsequences * desc->kv_heads_num * ceil_div(context_len, seq_len_partition_size) * ceil_div(max_tokens, get_gqa_multi_tokens_per_sg(params));
     const double per_eu = get_kv_compressed(params) ? masked_rows_small_q_subgroups_per_eu_compressed : masked_rows_small_q_subgroups_per_eu_f16;
     return static_cast<double>(subgroups) >= per_eu * params.get_device_info().execution_units_count;
 }
