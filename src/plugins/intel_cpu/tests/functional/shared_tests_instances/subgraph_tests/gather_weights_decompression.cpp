@@ -5,6 +5,7 @@
 #include "shared_test_classes/subgraph/gather_weights_decompression.hpp"
 
 #include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace ov::test;
 
@@ -48,6 +49,25 @@ INSTANTIATE_TEST_SUITE_P(smoke_GatherCompressedWeights_basic,
                                             ::testing::ValuesIn(output_precisions),
                                             ::testing::ValuesIn(decompression_multiply_types),
                                             ::testing::ValuesIn(decompression_subtract_types),
+                                            ::testing::ValuesIn(reshape_on_decompression)),
+                         GatherWeightsDecompression::get_test_case_name);
+
+// fp8 dictionaries take GatherCompressed with the native fp8 FC only (AMX-FP8), no zero points
+std::vector<ov::element::Type> weights_precisions_fp8() {
+    if (!ov::intel_cpu::hasFp8NativeMatmulSupport()) {
+        return {};
+    }
+    return {ov::element::f8e4m3, ov::element::f8e5m2};
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_GatherCompressedWeights_fp8,
+                         GatherWeightsDecompression,
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_CPU),
+                                            ::testing::ValuesIn(input_shapes_basic),
+                                            ::testing::ValuesIn(weights_precisions_fp8()),
+                                            ::testing::ValuesIn(output_precisions),
+                                            ::testing::ValuesIn(decompression_multiply_types),
+                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
                                             ::testing::ValuesIn(reshape_on_decompression)),
                          GatherWeightsDecompression::get_test_case_name);
 
