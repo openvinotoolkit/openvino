@@ -144,6 +144,9 @@ TEST_F(remote_input_binding, reallocated_buffer_released) {
 // With the application's queue, start_async() enqueues the inference before the core checks the tensors. A smaller shape
 // keeps the buffer, and the inference must not run on the previous view of the tensor.
 TEST_F(remote_input_binding, smaller_shape_with_user_queue) {
+    if (!context.is<ov::intel_gpu::ocl::ClContext>()) {
+        GTEST_SKIP() << "No OpenCL interoperability";
+    }
     OpenCL ocl(false);
     ov::RemoteContext user_context = ov::intel_gpu::ocl::ClContext(core, ocl._queue.get());
     auto request = core.compile_model(model, user_context, ov::hint::inference_precision(ov::element::f32)).create_infer_request();
