@@ -266,6 +266,16 @@ static uint32_t get_unique_net_id() {
     return ++id_gen;
 }
 
+static std::shared_ptr<memory_pool> create_memory_pool(const program& program, bool is_internal) {
+    const auto& config = program.get_config();
+    const auto& group_id = config.get_memory_pool_group();
+    if (group_id.empty() || is_internal || program.is_body_program() || !config.get_enable_memory_pool() || config.get_num_streams() != 1 ||
+        config.get_record_replay()) {
+        return std::make_shared<memory_pool>(program.get_engine(), config);
+    }
+    return program.get_engine().get_or_create_shared_memory_pool(group_id, config);
+}
+
 /*
 Network will always have net_id = 0 when it will be cldnn internal micronetwork (created i.e by propagate_constants
 opt pass).
@@ -274,7 +284,7 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
     : _program(program),
       _engine(program->get_engine()),
       _stream(stream),
-      _memory_pool(new memory_pool(program->get_engine(), program->get_config())),
+      _memory_pool(create_memory_pool(*program, is_internal)),
       _internal(is_internal),
       _is_primary_stream(is_primary_stream),
       _enable_profiling(program->get_config().get_enable_profiling()),
@@ -1378,6 +1388,8 @@ std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const ke
 }
 
 void network::execute_impl(const std::vector<event::ptr>& events) {
+    auto pool_guard = _memory_pool->acquire_execution_guard(net_id, _stream);
+    _shared_pool_switched = pool_guard.switched_network();
     bool is_recording = false;
     if (_record_replay_session) {
         if (_record_replay_session->replay(events, _exec_order)) {
@@ -1470,6 +1482,10 @@ void network::prepare_record_replay() {
         }
         // Variable state might invalidate recording when updated
         if (!_variables_state_info.empty()) {
+            return false;
+        }
+        // Shared memory pool requires host-side pool serialization and optional static reset on network switch
+        if (_memory_pool->is_shared()) {
             return false;
         }
         return std::all_of(_exec_order.begin(), _exec_order.end(), [](const auto& inst) {

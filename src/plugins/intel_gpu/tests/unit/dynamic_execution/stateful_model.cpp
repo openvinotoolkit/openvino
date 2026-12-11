@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/gather.hpp>
@@ -679,6 +680,98 @@ TEST(stateful_model, kv_cache_compressed_state_layout_keeps_zp_type_without_dyna
         EXPECT_EQ(zp_state->get_layout().bytes_count(), sizeof(int8_t) * 2 * iter)
             << "iteration " << iter << " zp layout " << zp_state->get_layout().to_short_string() << " mem_size=" << zp_state->get_memory()->size()
             << " actual_mem=" << zp_state->get_actual_mem_size();
+    }
+}
+
+TEST(stateful_model, shared_pool_preserves_stateful_kv_cache_across_peer_network) {
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{get_test_engine().get_device()});
+    auto& engine = context->get_engine();
+
+    const ov::Shape token_shape{1, 2, 1, 16};
+    const size_t heads = token_shape[1];
+    const size_t head_size = token_shape[3];
+    const auto token_lay = layout{token_shape, data_types::f32, format::bfyx};
+    ov::PartialShape kv_shape = token_shape;
+    kv_shape[0] = ov::Dimension::dynamic();
+    kv_shape[2] = ov::Dimension::dynamic();
+
+    ov::op::util::VariableInfo info{kv_shape, data_types::f32, "v0"};
+    topology kv_topo(input_layout("past", token_lay),
+                     input_layout("present", token_lay),
+                     read_value("kv_cache", {input_info("past")}, info.variable_id, {layout{kv_shape, data_types::f32, format::bfyx}}),
+                     kv_cache("concat", {input_info("kv_cache"), input_info("present")}, info, 2, 0, false, false, false),
+                     reorder("reorder", input_info("concat"), format::bfyx, data_types::f32));
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_kv_state"));
+
+    cldnn::network::ptr kv_net = get_network(engine, kv_topo, cfg, get_test_stream_ptr(), false);
+    ov::intel_gpu::VariableStateInfo var_info{info.variable_id, token_lay};
+    auto variable = std::make_shared<ov::intel_gpu::VariableState>(var_info, context, kv_net->get_shape_predictor());
+    kv_net->set_variable(info.variable_id, variable);
+
+    // Peer dynamic network in the same shared memory pool group writes -999.0f across buffers of matching sizes.
+    const layout peer_dyn_lay{ov::PartialShape{1, 2, -1, 16}, data_types::f32, format::bfyx};
+    topology peer_topo(input_layout("in", peer_dyn_lay),
+                       activation("dirty", input_info("in"), activation_func::linear, {1.0f, -999.0f}),
+                       activation("out", input_info("dirty"), activation_func::linear, {1.0f, 0.0f}));
+    cldnn::network::ptr peer_net = get_network(engine, peer_topo, cfg, get_test_stream_ptr(), false);
+    ASSERT_EQ(&kv_net->get_memory_pool(), &peer_net->get_memory_pool());
+    ASSERT_TRUE(kv_net->get_memory_pool().is_shared());
+
+    const auto make_token = [&](float base) {
+        std::vector<float> values(token_lay.count());
+        std::iota(values.begin(), values.end(), base);
+        auto mem = engine.allocate_memory(token_lay);
+        set_values(mem, values);
+        return std::make_pair(mem, values);
+    };
+
+    auto [past_mem, expected] = make_token(1.0f);
+    kv_net->set_input_data("past", past_mem);
+
+    size_t seq_len = 1;
+    for (size_t iter = 1; iter <= 3; ++iter) {
+        auto [present_mem, present] = make_token(100.0f * static_cast<float>(iter));
+        kv_net->set_input_data("present", present_mem);
+        auto outputs = kv_net->execute();
+
+        std::vector<float> concatenated;
+        for (size_t h = 0; h < heads; ++h) {
+            concatenated.insert(concatenated.end(), expected.begin() + h * seq_len * head_size, expected.begin() + (h + 1) * seq_len * head_size);
+            concatenated.insert(concatenated.end(), present.begin() + h * head_size, present.begin() + (h + 1) * head_size);
+        }
+        expected = std::move(concatenated);
+        ++seq_len;
+
+        auto output_mem = outputs.at("reorder").get_memory();
+        const auto output_layout = outputs.at("reorder").get_layout();
+        ASSERT_EQ(output_layout.get_shape(), (ov::Shape{1, heads, seq_len, head_size}));
+        const size_t padded_seq_len = static_cast<size_t>(output_layout.get_padded_dims()[2]);
+        {
+            cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, kv_net->get_stream());
+            for (size_t h = 0; h < heads; ++h) {
+                for (size_t s = 0; s < seq_len; ++s) {
+                    for (size_t d = 0; d < head_size; ++d) {
+                        const size_t expected_idx = (h * seq_len + s) * head_size + d;
+                        const size_t actual_idx = (h * padded_seq_len + s) * head_size + d;
+                        ASSERT_EQ(output_ptr[actual_idx], expected[expected_idx]) << "iteration " << iter << ", head " << h << ", seq " << s << ", dim " << d;
+                    }
+                }
+            }
+        }
+
+        // Run peer network with a matching/larger buffer size between KV steps to verify state memory is never overwritten.
+        const layout peer_run_lay{ov::Shape{1, heads, seq_len + 16, head_size}, data_types::f32, format::bfyx};
+        auto peer_in = engine.allocate_memory(peer_run_lay);
+        set_values(peer_in, std::vector<float>(peer_run_lay.count(), 0.0f));
+        peer_net->set_input_data("in", peer_in);
+        peer_net->execute();
+        auto peer_dirty_mem = peer_net->get_primitive("dirty")->output_memory_ptr(0);
+        ASSERT_TRUE(peer_dirty_mem != nullptr && variable->get_memory() != nullptr);
+        EXPECT_FALSE(engine.is_the_same_buffer(*peer_dirty_mem, *variable->get_memory()));
     }
 }
 

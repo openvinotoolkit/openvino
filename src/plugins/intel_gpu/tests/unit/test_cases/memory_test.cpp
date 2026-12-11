@@ -5,8 +5,11 @@
 #include <fully_connected_inst.h>
 #include <primitive_inst.h>
 
+#include <atomic>
+#include <cmath>
 #include <intel_gpu/primitives/activation.hpp>
 #include <intel_gpu/primitives/concatenation.hpp>
+#include <intel_gpu/primitives/convolution.hpp>
 #include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
@@ -17,6 +20,7 @@
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/runtime/memory_pool.hpp>
 #include <limits>
+#include <thread>
 
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "random_generator.hpp"
@@ -1076,5 +1080,383 @@ TEST_F(memory_pool, non_opt_intermidate_opt_after_cached) {
 
 TEST_F(memory_pool, add_mem_dep_test_cached) {
     this->test_add_mem_dep(true);
+}
+
+TEST_F(memory_pool, shared_pool_reuses_buffers_across_networks_and_isolates_groups) {
+    auto& engine = get_test_engine();
+    const layout in_layout(data_types::f32, format::bfyx, {1, 8, 16, 16});
+
+    auto make_topo = [&]() {
+        // Interleave pooling so primitive fusing cannot collapse intermediate nodes away.
+        return topology(input_layout("in", in_layout),
+                        activation("act1", input_info("in"), activation_func::linear, {2.0f, 1.0f}),
+                        pooling("pool1", input_info("act1"), pooling_mode::max, {1, 1}, {1, 1}),
+                        activation("act2", input_info("pool1"), activation_func::linear, {0.5f, 3.0f}),
+                        pooling("pool2", input_info("act2"), pooling_mode::max, {1, 1}, {1, 1}),
+                        activation("out", input_info("pool2"), activation_func::relu));
+    };
+
+    auto cfg_group_a = get_test_default_config(engine);
+    cfg_group_a.set_property(ov::intel_gpu::optimize_data(true));
+    cfg_group_a.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_a"));
+
+    auto cfg_group_b = get_test_default_config(engine);
+    cfg_group_b.set_property(ov::intel_gpu::optimize_data(true));
+    cfg_group_b.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_b"));
+
+    auto cfg_unshared = get_test_default_config(engine);
+    cfg_unshared.set_property(ov::intel_gpu::optimize_data(true));
+
+    network net_a1(engine, make_topo(), cfg_group_a);
+    const size_t pool_records_after_first = net_a1.get_memory_pool().get_non_padded_pool_size();
+    ASSERT_GT(pool_records_after_first, 0U);
+    ASSERT_TRUE(net_a1.get_memory_pool().is_shared());
+
+    network net_a2(engine, make_topo(), cfg_group_a);
+    EXPECT_EQ(&net_a1.get_memory_pool(), &net_a2.get_memory_pool());
+    EXPECT_EQ(net_a2.get_memory_pool().get_non_padded_pool_size(), pool_records_after_first);
+
+    // Intermediate buffers of net_a2 must reuse the exact underlying buffers allocated for net_a1.
+    bool reused_any_intermediate = false;
+    for (const auto* id : {"act1", "pool1", "pool2"}) {
+        auto m1 = net_a1.get_primitive(id)->output_memory_ptr(0);
+        for (const auto* id2 : {"act1", "pool1", "pool2"}) {
+            auto m2 = net_a2.get_primitive(id2)->output_memory_ptr(0);
+            if (m1 && m2 && engine.is_the_same_buffer(*m1, *m2)) {
+                reused_any_intermediate = true;
+            }
+        }
+    }
+    EXPECT_TRUE(reused_any_intermediate);
+
+    // Different group and unshared networks must get separate pools.
+    network net_b(engine, make_topo(), cfg_group_b);
+    network net_unshared(engine, make_topo(), cfg_unshared);
+    EXPECT_TRUE(net_b.get_memory_pool().is_shared());
+    EXPECT_NE(&net_a1.get_memory_pool(), &net_b.get_memory_pool());
+    EXPECT_FALSE(net_unshared.get_memory_pool().is_shared());
+    EXPECT_NE(&net_a1.get_memory_pool(), &net_unshared.get_memory_pool());
+}
+
+TEST_F(memory_pool, shared_pool_preserves_outputs_and_output_aliases_across_interleaved_runs) {
+    auto& engine = get_test_engine();
+    const layout in_layout(data_types::f32, format::bfyx, {1, 4, 8, 8});
+    const size_t elem_count = in_layout.count();
+
+    // Final reshape is optimized out, so act3 aliases the network output and must NOT be shared.
+    auto make_topo = [&](float a1, float b1, float a2, float b2) {
+        return topology(input_layout("in", in_layout),
+                        activation("act1", input_info("in"), activation_func::linear, {a1, b1}),
+                        activation("act2", input_info("act1"), activation_func::linear, {a2, b2}),
+                        activation("act3", input_info("act2"), activation_func::linear, {1.0f, 0.25f}),
+                        reshape("out", input_info("act3"), tensor(1, 4, 8, 8)));
+    };
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_output_alias"));
+
+    network net_a(engine, make_topo(2.0f, 1.0f, 3.0f, -0.5f), cfg);
+    network net_b(engine, make_topo(-1.5f, 4.0f, 2.0f, 1.0f), cfg);
+    ASSERT_EQ(&net_a.get_memory_pool(), &net_b.get_memory_pool());
+
+    auto in_a = engine.allocate_memory(in_layout);
+    auto in_b = engine.allocate_memory(in_layout);
+    std::vector<float> vals_a(elem_count), vals_b(elem_count);
+    for (size_t i = 0; i < elem_count; ++i) {
+        vals_a[i] = static_cast<float>(i % 17) * 0.25f;
+        vals_b[i] = -static_cast<float>(i % 13) * 0.5f + 2.0f;
+    }
+    set_values(in_a, vals_a);
+    set_values(in_b, vals_b);
+
+    net_a.set_input_data("in", in_a);
+    auto outputs_a = net_a.execute();
+
+    // Run net_b BEFORE reading net_a's output to verify net_b does not overwrite net_a's output buffer.
+    net_b.set_input_data("in", in_b);
+    auto outputs_b = net_b.execute();
+
+    auto out_mem_a = outputs_a.at("out").get_memory();
+    auto out_mem_b = outputs_b.at("out").get_memory();
+    EXPECT_FALSE(engine.is_the_same_buffer(*out_mem_a, *out_mem_b));
+
+    cldnn::mem_lock<float> lock_a(out_mem_a, get_test_stream());
+    cldnn::mem_lock<float> lock_b(out_mem_b, get_test_stream());
+    for (size_t i = 0; i < elem_count; ++i) {
+        const float expected_a = (vals_a[i] * 2.0f + 1.0f) * 3.0f - 0.5f + 0.25f;
+        const float expected_b = (vals_b[i] * -1.5f + 4.0f) * 2.0f + 1.0f + 0.25f;
+        EXPECT_NEAR(lock_a[i], expected_a, 1e-4f) << "net_a mismatch at " << i;
+        EXPECT_NEAR(lock_b[i], expected_b, 1e-4f) << "net_b mismatch at " << i;
+    }
+}
+
+TEST_F(memory_pool, shared_pool_dynamic_networks_reuse_and_accuracy) {
+    auto& engine = get_test_engine();
+    const layout dyn_layout(ov::PartialShape{1, 16, -1, -1}, data_types::f32, format::bfyx);
+
+    auto make_topo = [&](float scale, float bias) {
+        return topology(input_layout("in", dyn_layout),
+                        activation("act1", input_info("in"), activation_func::linear, {scale, bias}),
+                        activation("act2", input_info("act1"), activation_func::linear, {0.5f, 1.0f}),
+                        activation("act3", input_info("act2"), activation_func::linear, {2.0f, -0.5f}),
+                        activation("out", input_info("act3"), activation_func::linear, {1.0f, 0.0f}));
+    };
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_dynamic"));
+
+    network net_a(engine, make_topo(2.0f, 0.5f), cfg);
+    network net_b(engine, make_topo(-3.0f, 2.0f), cfg);
+    ASSERT_EQ(&net_a.get_memory_pool(), &net_b.get_memory_pool());
+
+    for (const int spatial : {8, 16, 12}) {
+        const layout cur_layout(ov::PartialShape{1, 16, spatial, spatial}, data_types::f32, format::bfyx);
+        const size_t n = cur_layout.count();
+        auto in_a = engine.allocate_memory(cur_layout);
+        auto in_b = engine.allocate_memory(cur_layout);
+        std::vector<float> va(n), vb(n);
+        for (size_t i = 0; i < n; ++i) {
+            va[i] = static_cast<float>(i % 19) * 0.1f;
+            vb[i] = static_cast<float>(i % 11) * 0.2f - 1.0f;
+        }
+        set_values(in_a, va);
+        set_values(in_b, vb);
+
+        net_a.set_input_data("in", in_a);
+        auto out_a = net_a.execute().at("out").get_memory();
+        const size_t pool_after_a = net_a.get_memory_pool().get_non_padded_pool_size();
+        ASSERT_GT(pool_after_a, 0U);
+
+        net_b.set_input_data("in", in_b);
+        auto out_b = net_b.execute().at("out").get_memory();
+        // When shape grows, net_b releases its old smaller buffer (reclaiming it) and reuses net_a's new buffer.
+        EXPECT_LE(net_b.get_memory_pool().get_non_padded_pool_size(), pool_after_a);
+        EXPECT_EQ(net_b.get_memory_pool().get_non_padded_pool_size(), 1U);
+        auto mem_a = net_a.get_primitive("act1")->output_memory_ptr(0);
+        auto mem_b = net_b.get_primitive("act1")->output_memory_ptr(0);
+        ASSERT_TRUE(mem_a && mem_b);
+        EXPECT_TRUE(engine.is_the_same_buffer(*mem_a, *mem_b));
+
+        cldnn::mem_lock<float> la(out_a, get_test_stream());
+        cldnn::mem_lock<float> lb(out_b, get_test_stream());
+        for (size_t i = 0; i < n; ++i) {
+            const float exp_a = ((va[i] * 2.0f + 0.5f) * 0.5f + 1.0f) * 2.0f - 0.5f;
+            const float exp_b = ((vb[i] * -3.0f + 2.0f) * 0.5f + 1.0f) * 2.0f - 0.5f;
+            EXPECT_NEAR(la[i], exp_a, 1e-4f);
+            EXPECT_NEAR(lb[i], exp_b, 1e-4f);
+        }
+    }
+}
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST_F(memory_pool, shared_pool_static_unaligned_blocked_reset_on_network_switch) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "Requires systolic array (oneDNN blocked convolution)";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    const ov::PartialShape in_pshape{1, 9, 16, 16};
+    const ov::PartialShape wei_pshape{16, 9, 3, 3};
+    const layout in_layout(in_pshape, data_types::f16, format::bfyx);
+    const layout wei_layout(wei_pshape, data_types::f16, format::bfyx);
+
+    auto in_data = rg.generate_random_1d<ov::float16>(ov::shape_size(in_pshape.get_shape()), -1, 1);
+    auto wei_data = rg.generate_random_1d<ov::float16>(wei_layout.count(), -1, 1);
+    auto in_mem = engine.allocate_memory(in_layout);
+    auto wei_mem = engine.allocate_memory(wei_layout);
+    set_values(in_mem, in_data);
+    set_values(wei_mem, wei_data);
+
+    topology conv_topo(input_layout("in1", in_layout),
+                       input_layout("in2", in_layout),
+                       data("weights", wei_mem),
+                       eltwise("elt", {input_info("in1"), input_info("in2")}, eltwise_mode::sum),
+                       reorder("blocked", input_info("elt"), format::b_fs_yx_fsv16, data_types::f16),
+                       convolution("conv",
+                                   input_info("blocked"),
+                                   "weights",
+                                   "",
+                                   1,
+                                   ov::Strides{1, 1},
+                                   ov::Strides{1, 1},
+                                   ov::CoordinateDiff{0, 0},
+                                   ov::CoordinateDiff{0, 0},
+                                   false),
+                       reorder("out", input_info("conv"), format::bfyx, data_types::f32));
+
+    auto conv_cfg = get_test_default_config(engine);
+    ov::intel_gpu::ImplementationDesc conv_impl{format::b_fs_yx_fsv16, "", impl_types::onednn};
+    conv_cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv", conv_impl}}));
+    conv_cfg.set_property(ov::intel_gpu::optimize_data(true));
+    conv_cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    conv_cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_static_reset"));
+
+    // Filler network uses the same byte size as the blocked 16-channel f16 buffer (1*16*16*16*2 = 8192 B)
+    // and fills every element with a large non-zero value to dirty the padded channel tail (channels 9..15).
+    const layout filler_layout(ov::PartialShape{1, 16, 16, 16}, data_types::f16, format::bfyx);
+    auto filler_in = engine.allocate_memory(filler_layout);
+    set_values(filler_in, std::vector<ov::float16>(filler_layout.count(), ov::float16(50.0f)));
+    topology filler_topo(input_layout("in", filler_layout),
+                         activation("dirty1", input_info("in"), activation_func::linear, {1.0f, 10.0f}),
+                         activation("dirty2", input_info("dirty1"), activation_func::linear, {1.0f, 10.0f}),
+                         activation("out", input_info("dirty2"), activation_func::linear, {1.0f, 0.0f}));
+
+    auto filler_cfg = get_test_default_config(engine);
+    filler_cfg.set_property(ov::intel_gpu::optimize_data(true));
+    filler_cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_static_reset"));
+
+    network conv_net(engine, conv_topo, conv_cfg);
+    network filler_net(engine, filler_topo, filler_cfg);
+    ASSERT_EQ(&conv_net.get_memory_pool(), &filler_net.get_memory_pool());
+
+    conv_net.set_input_data("in1", in_mem);
+    conv_net.set_input_data("in2", in_mem);
+    auto ref_mem = conv_net.execute().at("out").get_memory();
+    std::vector<float> ref_vals;
+    {
+        cldnn::mem_lock<float> ref_lock(ref_mem, conv_net.get_stream());
+        ref_vals.assign(ref_lock.begin(), ref_lock.end());
+    }
+
+    // Dirty the shared pool with filler_net, then re-run conv_net.
+    filler_net.set_input_data("in", filler_in);
+    filler_net.execute();
+
+    conv_net.set_input_data("in1", in_mem);
+    conv_net.set_input_data("in2", in_mem);
+    auto after_mem = conv_net.execute().at("out").get_memory();
+    cldnn::mem_lock<float> after_lock(after_mem, conv_net.get_stream());
+    ASSERT_EQ(after_lock.size(), ref_vals.size());
+    for (size_t i = 0; i < ref_vals.size(); ++i) {
+        EXPECT_NEAR(after_lock[i], ref_vals[i], 1e-3f) << "mismatch after shared-pool switch at " << i;
+    }
+}
+#endif
+
+TEST_F(memory_pool, shared_pool_concurrent_multithreaded_execution_serializes_safely) {
+    auto& engine = get_test_engine();
+    const layout dyn_layout(ov::PartialShape{1, 16, -1, -1}, data_types::f32, format::bfyx);
+    const layout run_layout(ov::PartialShape{1, 16, 16, 16}, data_types::f32, format::bfyx);
+    const size_t n = run_layout.count();
+
+    auto make_topo = [&](float scale, float bias) {
+        return topology(input_layout("in", dyn_layout),
+                        activation("act1", input_info("in"), activation_func::linear, {scale, bias}),
+                        activation("act2", input_info("act1"), activation_func::linear, {1.5f, -0.5f}),
+                        activation("act3", input_info("act2"), activation_func::linear, {0.5f, 2.0f}),
+                        activation("out", input_info("act3"), activation_func::linear, {1.0f, 0.0f}));
+    };
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_concurrent"));
+
+    network net_a(engine, make_topo(2.0f, 1.0f), cfg);
+    network net_b(engine, make_topo(-2.0f, 3.0f), cfg);
+    ASSERT_EQ(&net_a.get_memory_pool(), &net_b.get_memory_pool());
+
+    auto in_a = engine.allocate_memory(run_layout);
+    auto in_b = engine.allocate_memory(run_layout);
+    std::vector<float> va(n), vb(n);
+    for (size_t i = 0; i < n; ++i) {
+        va[i] = static_cast<float>(i % 23) * 0.125f;
+        vb[i] = static_cast<float>(i % 17) * 0.25f - 2.0f;
+    }
+    set_values(in_a, va);
+    set_values(in_b, vb);
+
+    std::atomic<bool> failed{false};
+    constexpr int kIters = 15;
+    auto worker = [&](network& net, const memory::ptr& input, const std::vector<float>& vals, float scale, float bias) {
+        try {
+            for (int iter = 0; iter < kIters; ++iter) {
+                net.set_input_data("in", input);
+                auto out = net.execute().at("out").get_memory();
+                cldnn::mem_lock<float> lock(out, net.get_stream());
+                for (size_t i = 0; i < n; ++i) {
+                    const float expected = ((vals[i] * scale + bias) * 1.5f - 0.5f) * 0.5f + 2.0f;
+                    if (std::fabs(lock[i] - expected) > 1e-3f) {
+                        failed.store(true);
+                        return;
+                    }
+                }
+            }
+        } catch (...) {
+            failed.store(true);
+        }
+    };
+
+    std::thread t1(worker, std::ref(net_a), std::cref(in_a), std::cref(va), 2.0f, 1.0f);
+    std::thread t2(worker, std::ref(net_b), std::cref(in_b), std::cref(vb), -2.0f, 3.0f);
+    t1.join();
+    t2.join();
+    EXPECT_FALSE(failed.load());
+}
+
+TEST_F(memory_pool, shared_pool_lifecycle_releases_unused_buffers_on_network_destruction) {
+    auto& engine = get_test_engine();
+    const layout large_layout(data_types::f32, format::bfyx, {1, 32, 32, 32});
+    const layout small_layout(data_types::f32, format::bfyx, {1, 4, 4, 4});
+
+    auto make_topo = [](const layout& l) {
+        return topology(input_layout("in", l),
+                        activation("act1", input_info("in"), activation_func::linear, {2.0f, 1.0f}),
+                        activation("act2", input_info("act1"), activation_func::linear, {0.5f, 0.5f}),
+                        activation("out", input_info("act2"), activation_func::linear, {1.0f, 0.0f}));
+    };
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_lifecycle"));
+
+    const cldnn::memory_pool* first_pool_addr = nullptr;
+    {
+        auto net_small = std::make_unique<network>(engine, make_topo(small_layout), cfg);
+        first_pool_addr = &net_small->get_memory_pool();
+        const size_t small_records = net_small->get_memory_pool().get_non_padded_pool_size();
+
+        {
+            auto net_large = std::make_unique<network>(engine, make_topo(large_layout), cfg);
+            EXPECT_EQ(&net_large->get_memory_pool(), first_pool_addr);
+            EXPECT_GT(net_large->get_memory_pool().get_non_padded_pool_size(), small_records);
+        }
+
+        // Destroying net_large must release its exclusive large buffers while keeping net_small functional.
+        EXPECT_EQ(net_small->get_memory_pool().get_non_padded_pool_size(), small_records);
+        auto in_small = engine.allocate_memory(small_layout);
+        set_values(in_small, std::vector<float>(small_layout.count(), 3.0f));
+        net_small->set_input_data("in", in_small);
+        auto out_small = net_small->execute().at("out").get_memory();
+        cldnn::mem_lock<float> lock(out_small, net_small->get_stream());
+        for (size_t i = 0; i < small_layout.count(); ++i) {
+            EXPECT_NEAR(lock[i], 4.0f, 1e-4f);
+        }
+    }
+
+    // After all networks in the group are destroyed, the weak_ptr expires and a new network gets a fresh pool.
+    network net_fresh(engine, make_topo(small_layout), cfg);
+    EXPECT_TRUE(net_fresh.get_memory_pool().is_shared());
+    EXPECT_GT(net_fresh.get_memory_pool().get_non_padded_pool_size(), 0U);
+}
+
+TEST_F(memory_pool, shared_pool_ignored_for_multi_stream) {
+    auto& engine = get_test_engine();
+    const layout in_layout(data_types::f32, format::bfyx, {1, 4, 8, 8});
+    topology topo(input_layout("in", in_layout),
+                  activation("act1", input_info("in"), activation_func::relu),
+                  activation("out", input_info("act1"), activation_func::relu));
+
+    auto cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::memory_pool_group("test_shared_group_multistream"));
+    cfg.set_property(ov::num_streams(2));
+
+    network net(engine, topo, cfg);
+    EXPECT_FALSE(net.get_memory_pool().is_shared());
 }
 }

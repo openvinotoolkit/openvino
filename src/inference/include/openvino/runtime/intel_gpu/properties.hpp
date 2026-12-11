@@ -189,6 +189,19 @@ static constexpr Property<bool> enable_large_allocations{"GPU_ENABLE_LARGE_ALLOC
 static constexpr Property<size_t, PropertyMutability::RW> offload_ratio{"OFFLOAD_RATIO"};
 
 /**
+ * @brief Specifies a shared memory pool group identifier for sharing activation memory buffers
+ * across multiple compiled models on the same GPU context.
+ * Models compiled with the same non-empty group identifier share an activation memory pool,
+ * reducing peak GPU memory consumption for multi-network pipelines whose sub-models execute
+ * sequentially. When models in the same group are invoked concurrently, executions are serialized
+ * by the shared pool to avoid buffer corruption.
+ * An empty string (default) disables cross-model pool sharing.
+ * This property applies only to single-stream scenarios and is ignored otherwise.
+ * @ingroup ov_runtime_ocl_gpu_prop_cpp_api
+ */
+static constexpr Property<std::string, PropertyMutability::RW> memory_pool_group{"GPU_MEMORY_POOL_GROUP"};
+
+/**
  * @brief These keys instruct the GPU plugin to use surface/buffer memory type.
  */
 namespace memory_type {

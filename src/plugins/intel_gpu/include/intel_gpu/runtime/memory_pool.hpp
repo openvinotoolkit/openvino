@@ -4,24 +4,27 @@
 
 #pragma once
 
+#include <atomic>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "layout.hpp"
 #include "memory_caps.hpp"
 #include "utils.hpp"
-
-#include <vector>
-#include <set>
-#include <unordered_set>
-#include <map>
-#include <list>
-#include <string>
-#include <atomic>
 
 namespace cldnn {
 
 struct memory;
 struct shared_mem_params;
 class engine;
+class stream;
 
 using primitive_id = std::string;
 using memory_ptr = std::shared_ptr<memory>;
@@ -174,17 +177,66 @@ struct padded_pool_comparer {
 
 class memory_pool {
     memory_ptr alloc_memory(const layout& layout, allocation_type type, bool reset = true);
-    static bool has_conflict(const memory_set& /*mem_cand*/, const memory_restricter<uint32_t>& /*restrictions*/);
+    static bool has_conflict(const memory_set& /*mem_cand*/, const memory_restricter<uint32_t>& /*restrictions*/, uint32_t network_id);
+    bool can_use_record(const memory_record& record, uint32_t network_id) const {
+        return _shared || record._network_id == network_id;
+    }
+    memory_ptr get_from_non_padded_pool_unlocked(const layout& layout,
+                                                 const primitive_id& prim_id,
+                                                 size_t unique_id,
+                                                 uint32_t network_id,
+                                                 const memory_restricter<uint32_t>& restrictions,
+                                                 allocation_type type,
+                                                 bool reset,
+                                                 bool is_dynamic);
+    memory_ptr get_from_padded_pool_unlocked(const layout& layout,
+                                             const primitive_id& prim_id,
+                                             size_t unique_id,
+                                             uint32_t network_id,
+                                             const memory_restricter<uint32_t>& restrictions,
+                                             allocation_type type);
 
     std::multimap<uint64_t, memory_record> _non_padded_pool;
     std::map<layout, std::list<memory_record>, padded_pool_comparer> _padded_pool;
     engine* _engine;
+    // A shared pool outlives the network that created it, so it owns a copy of the config.
+    std::shared_ptr<const ExecutionConfig> _config_holder;
     const ExecutionConfig& _config;
     float _mem_pool_util_threshold = 0.5F;
 
+    bool _shared = false;
+    // Lock order: _exec_mutex (outer, held across network::execute_impl) -> _pool_mutex (inner, pool state only).
+    std::mutex _exec_mutex;
+    mutable std::mutex _pool_mutex;
+    std::weak_ptr<stream> _last_stream;
+    uint32_t _last_network_id = 0;
+
 public:
-    explicit memory_pool(engine& engine, const ExecutionConfig& config);
+    class execution_guard {
+    public:
+        execution_guard() = default;
+        execution_guard(memory_pool& pool, uint32_t network_id, const std::shared_ptr<stream>& stream);
+        execution_guard(const execution_guard&) = delete;
+        execution_guard& operator=(const execution_guard&) = delete;
+        execution_guard(execution_guard&&) = default;
+        execution_guard& operator=(execution_guard&&) = default;
+        ~execution_guard() = default;
+
+        bool switched_network() const noexcept {
+            return _switched_network;
+        }
+
+    private:
+        std::unique_lock<std::mutex> _lock;
+        bool _switched_network = false;
+    };
+
+    explicit memory_pool(engine& engine, const ExecutionConfig& config, bool shared = false);
     ~memory_pool();
+    bool is_shared() const noexcept {
+        return _shared;
+    }
+    execution_guard acquire_execution_guard(uint32_t network_id, const std::shared_ptr<stream>& stream);
     memory_ptr get_memory(const layout& layout,
                           const primitive_id& id,
                           size_t unique_id,
@@ -212,7 +264,11 @@ public:
     void clear_pool_for_network(uint32_t network_id);
     void release_memory(memory* memory, const size_t& unique_id, primitive_id prim_id, uint32_t network_id);
 
-    size_t get_non_padded_pool_size() {
+    size_t get_non_padded_pool_size() const {
+        std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+        if (_shared) {
+            lock.lock();
+        }
         return _non_padded_pool.size();
     }
 

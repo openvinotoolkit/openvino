@@ -187,16 +187,20 @@ ExecutionConfig ExecutionConfig::clone() const {
 }
 
 bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
-    // The envelope selector is not part of the existing positional graph codec.
+    // Runtime-only properties are excluded from the positional graph codec so compiled blobs stay
+    // compatible and imported models take them from the import call's config instead of the blob.
     auto properties = m_user_properties;
     properties.erase(ov::intel_gpu::export_hsm_format.name());
+    properties.erase(ov::intel_gpu::memory_pool_group.name());
     visitor.on_attribute("m_user_properties", properties);
-    if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
-        properties.insert(*it);
+    for (const auto* excluded : {ov::intel_gpu::export_hsm_format.name(), ov::intel_gpu::memory_pool_group.name()}) {
+        if (const auto it = m_user_properties.find(excluded); it != m_user_properties.end()) {
+            properties.insert(*it);
+        }
     }
     m_user_properties = std::move(properties);
     for (auto& [name, option] : m_options_map) {
-        if (name != ov::intel_gpu::export_hsm_format.name()) {
+        if (name != ov::intel_gpu::export_hsm_format.name() && name != ov::intel_gpu::memory_pool_group.name()) {
             visitor.on_attribute(name + "__internal", option);
         }
     }
@@ -532,6 +536,11 @@ void ExecutionConfig::apply_performance_hints(const cldnn::device_info& info) {
         if (get_num_streams() != 1) {
             m_enable_kernels_reuse = false;
         }
+    }
+
+    // Shared memory pool groups apply only to single-stream scenarios
+    if (!get_memory_pool_group().empty() && get_num_streams() != 1) {
+        m_memory_pool_group = "";
     }
 }
 

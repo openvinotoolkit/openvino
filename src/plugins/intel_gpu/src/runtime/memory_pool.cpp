@@ -2,21 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/runtime/memory_pool.hpp"
+
 #include <algorithm>
 #include <fstream>
-#include <vector>
-
-#include "intel_gpu/runtime/memory.hpp"
-#include "intel_gpu/runtime/engine.hpp"
-#include "intel_gpu/runtime/memory_pool.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
-
 #include <list>
-#include <string>
-#include <utility>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
+#include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/engine.hpp"
+#include "intel_gpu/runtime/memory.hpp"
+#include "intel_gpu/runtime/stream.hpp"
 
 #ifdef GPU_DEBUG_CONFIG
 #define MEM_USER(uid, nid, pid, cnt) uid, nid, pid, cnt
@@ -36,14 +36,18 @@ memory::ptr memory_pool::alloc_memory(const layout& layout, allocation_type type
 
 memory_pool::~memory_pool() = default;
 
-bool memory_pool::has_conflict(const memory_set& mem_cand,
-                               const memory_restricter<uint32_t>& restrictions) {
-    return std::any_of(mem_cand.begin(), mem_cand.end(), [&restrictions](const auto& mem_usr) {
-        return restrictions.contains(static_cast<uint32_t>(mem_usr._unique_id));
+bool memory_pool::has_conflict(const memory_set& mem_cand, const memory_restricter<uint32_t>& restrictions, uint32_t network_id) {
+    // Users from other networks in a shared pool are idle while this network executes.
+    return std::any_of(mem_cand.begin(), mem_cand.end(), [&restrictions, network_id](const auto& mem_usr) {
+        return mem_usr._network_id == network_id && restrictions.contains(static_cast<uint32_t>(mem_usr._unique_id));
     });
 }
 
 void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive_id prim_id, uint32_t network_id) {
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+    }
     // check non padded pool first
     auto _layout = mem->get_layout();
     if (_layout.is_dynamic()) {
@@ -67,7 +71,7 @@ void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive
         const auto mem_tracker = mem->get_mem_tracker();
 
         while (it != _non_padded_pool.end() && (!mem_tracker || it->first <= mem_tracker->size())) {
-            if (it->second._network_id == network_id && it->second._type == type && get_mem_handle(*it->second._memory) == mem_handle) {
+            if (can_use_record(it->second, network_id) && it->second._type == type && get_mem_handle(*it->second._memory) == mem_handle) {
                 auto user_it = it->second._users.find({MEM_USER(unique_id, network_id, prim_id, _layout_bytes_count)});
                 // normally there should be only one entry
                 if (user_it != it->second._users.end()) {
@@ -101,7 +105,7 @@ void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive
             auto list_itr = list.begin();
 
             while (list_itr != list.end()) {
-                if (get_mem_handle(*list_itr->_memory) == mem_handle && list_itr->_network_id == network_id && list_itr->_type == type) {
+                if (get_mem_handle(*list_itr->_memory) == mem_handle && can_use_record(*list_itr, network_id) && list_itr->_type == type) {
                     auto user_it = list_itr->_users.find({MEM_USER(unique_id, network_id, prim_id, _layout_bytes_count)});
 
                     // normally there should be only one entry
@@ -111,7 +115,7 @@ void memory_pool::release_memory(memory* mem, const size_t& unique_id, primitive
                     if (list_itr->_users.empty()) {
 #ifdef GPU_DEBUG_CONFIG
                         GPU_DEBUG_IF(_config.get_dump_memory_pool()) {
-                            auto released_mem_size = mem->size();
+                            auto released_mem_size = list_itr->_memory->size();
                             total_mem_size_padded_pool -= released_mem_size;
                             if (type == allocation_type::usm_host) {
                                 mem_size_padded_pool_host -= released_mem_size;
@@ -175,6 +179,21 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
                                                   allocation_type type,
                                                   bool reset,
                                                   bool is_dynamic) {
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+    }
+    return get_from_non_padded_pool_unlocked(layout, prim_id, unique_id, network_id, restrictions, type, reset, is_dynamic);
+}
+
+memory::ptr memory_pool::get_from_non_padded_pool_unlocked(const layout& layout,
+                                                           const primitive_id& prim_id,
+                                                           size_t unique_id,
+                                                           uint32_t network_id,
+                                                           const memory_restricter<uint32_t>& restrictions,
+                                                           allocation_type type,
+                                                           bool reset,
+                                                           bool is_dynamic) {
     const auto layout_bytes_count = layout.bytes_count();
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const int f_block_size = get_feature_block_size(layout.format);
@@ -185,14 +204,14 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
             break;
         }
         const auto& mem_layout = it->second._memory->get_layout();
-        if (it->second._network_id == network_id && it->second._type == type && mem_layout.format != format::fs_b_yx_fsv32 &&
+        if (can_use_record(it->second, network_id) && it->second._type == type && mem_layout.format != format::fs_b_yx_fsv32 &&
             layout.format != format::fs_b_yx_fsv32 &&
             ((layout.format != format::b_fs_yx_fsv32 && layout.format != format::b_fs_zyx_fsv32) || (layout.feature() % 32 == 0)) &&
 #ifdef ENABLE_ONEDNN_FOR_GPU
             (!format::is_blocked(layout.format) || layout.feature() % f_block_size == 0 ||
              (mem_layout.format == layout.format && mem_layout.feature() % f_block_size == layout.feature() % f_block_size)) &&
 #endif // ENABLE_ONEDNN_FOR_GPU
-            !has_conflict(it->second._users, restrictions)) {
+            !has_conflict(it->second._users, restrictions, network_id)) {
             it->second._users.insert(memory_user(MEM_USER(unique_id, network_id, prim_id, layout_bytes_count)));
             auto ret_mem = _engine->reinterpret_buffer(*it->second._memory, layout);
             ret_mem->from_memory_pool = true;
@@ -226,6 +245,19 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
                                               uint32_t network_id,
                                               const memory_restricter<uint32_t>& restrictions,
                                               allocation_type type) {
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+    }
+    return get_from_padded_pool_unlocked(layout, prim_id, unique_id, network_id, restrictions, type);
+}
+
+memory::ptr memory_pool::get_from_padded_pool_unlocked(const layout& layout,
+                                                       const primitive_id& prim_id,
+                                                       size_t unique_id,
+                                                       uint32_t network_id,
+                                                       const memory_restricter<uint32_t>& restrictions,
+                                                       allocation_type type) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const int f_block_size = get_feature_block_size(layout.format);
 #endif // ENABLE_ONEDNN_FOR_GPU
@@ -233,20 +265,15 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
     if (first_level_cache != _padded_pool.end()) {
         for (auto& rec_list : first_level_cache->second) {
             const auto& mem_layout = rec_list._memory->get_layout();
-            if (rec_list._network_id == network_id &&
-                rec_list._type == type &&
-                ((layout.format != format::b_fs_yx_fsv32 && layout.format != format::b_fs_zyx_fsv32) ||
-                 (layout.feature() % 32 == 0)) &&
+            if (can_use_record(rec_list, network_id) && rec_list._type == type &&
+                ((layout.format != format::b_fs_yx_fsv32 && layout.format != format::b_fs_zyx_fsv32) || (layout.feature() % 32 == 0)) &&
 #ifdef ENABLE_ONEDNN_FOR_GPU
                 (!format::is_blocked(layout.format) || layout.feature() % f_block_size == 0 ||
                  mem_layout.feature() % f_block_size == layout.feature() % f_block_size) &&
 #endif // ENABLE_ONEDNN_FOR_GPU
                 // TODO: check if this condition always correct
-                layout.feature() <= mem_layout.feature() &&
-                layout.batch() <= mem_layout.batch() &&
-                mem_layout.format != format::fs_b_yx_fsv32 &&
-                layout.format != format::fs_b_yx_fsv32 &&
-                !has_conflict(rec_list._users, restrictions)) {
+                layout.feature() <= mem_layout.feature() && layout.batch() <= mem_layout.batch() && mem_layout.format != format::fs_b_yx_fsv32 &&
+                layout.format != format::fs_b_yx_fsv32 && !has_conflict(rec_list._users, restrictions, network_id)) {
                 auto ret_mem = _engine->reinterpret_buffer(*(rec_list._memory), layout);
                 rec_list._users.insert({MEM_USER(unique_id, network_id, prim_id, ret_mem->size())});
                 ret_mem->from_memory_pool = true;
@@ -300,6 +327,10 @@ memory::ptr memory_pool::get_memory(const layout& layout,
                                     bool reusable_across_network,
                                     bool reset,
                                     bool is_dynamic) {
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+    }
     bool do_reuse = reusable_across_network;
     GPU_DEBUG_IF(_config.get_disable_memory_reuse()) {
         do_reuse = false;
@@ -323,12 +354,77 @@ memory::ptr memory_pool::get_memory(const layout& layout,
     }
     if (!layout.data_padding || is_dynamic) {
         // non-padded buffers. For dynamic shape, use non-padded pool even if it has padding because we will reset the buffer if it is reused
-        return get_from_non_padded_pool(layout, prim_id, unique_id, network_id, restrictions, type, reset, is_dynamic);
+        return get_from_non_padded_pool_unlocked(layout, prim_id, unique_id, network_id, restrictions, type, reset, is_dynamic);
     }  // padded buffers
-        return get_from_padded_pool(layout, prim_id, unique_id, network_id, restrictions, type);
+    return get_from_padded_pool_unlocked(layout, prim_id, unique_id, network_id, restrictions, type);
 }
 
 void memory_pool::clear_pool_for_network(uint32_t network_id) {
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+        // Records allocated by this network may still be used by other networks: drop only this network's users
+        // and free a record only once no network references it.
+        const auto drop_users = [network_id](memory_record& record) {
+            for (auto user = record._users.begin(); user != record._users.end();) {
+                user = user->_network_id == network_id ? record._users.erase(user) : std::next(user);
+            }
+            return record._users.empty();
+        };
+        for (auto it = _non_padded_pool.begin(); it != _non_padded_pool.end();) {
+            if (drop_users(it->second)) {
+#ifdef GPU_DEBUG_CONFIG
+                GPU_DEBUG_IF(_config.get_dump_memory_pool()) {
+                    const auto released_mem_size = it->first;
+                    total_mem_size_non_padded_pool -= released_mem_size;
+                    if (it->second._type == allocation_type::usm_host) {
+                        mem_size_non_padded_pool_host -= released_mem_size;
+                    }
+                }
+#endif
+                it = _non_padded_pool.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = _padded_pool.begin(); it != _padded_pool.end();) {
+            auto& records = it->second;
+            for (auto rec = records.begin(); rec != records.end();) {
+                if (drop_users(*rec)) {
+#ifdef GPU_DEBUG_CONFIG
+                    GPU_DEBUG_IF(_config.get_dump_memory_pool()) {
+                        const auto released_mem_size = rec->_memory->size();
+                        total_mem_size_padded_pool -= released_mem_size;
+                        if (rec->_type == allocation_type::usm_host) {
+                            mem_size_padded_pool_host -= released_mem_size;
+                        }
+                    }
+#endif
+                    rec = records.erase(rec);
+                } else {
+                    ++rec;
+                }
+            }
+            it = records.empty() ? _padded_pool.erase(it) : std::next(it);
+        }
+#ifdef GPU_DEBUG_CONFIG
+        GPU_DEBUG_IF(_config.get_dump_memory_pool()) {
+            for (auto itr = _no_reusable_mems.begin(); itr != _no_reusable_mems.end();) {
+                if (itr->_network_id == network_id) {
+                    const auto released_mem_size = itr->_users.begin()->_mem_size;
+                    total_mem_size_no_reusable -= released_mem_size;
+                    if (itr->_type == allocation_type::usm_host) {
+                        mem_size_no_reusable_host -= released_mem_size;
+                    }
+                    itr = _no_reusable_mems.erase(itr);
+                } else {
+                    ++itr;
+                }
+            }
+        }
+#endif
+        return;
+    }
     // free up _non_padded_pool for this network
     {
         auto itr = _non_padded_pool.begin();
@@ -411,7 +507,22 @@ void memory_pool::clear_pool_for_network(uint32_t network_id) {
 #endif
 }
 
-memory_pool::memory_pool(engine& engine, const ExecutionConfig& config) : _engine(&engine), _config(config) {
+memory_pool::execution_guard::execution_guard(memory_pool& pool, uint32_t network_id, const std::shared_ptr<stream>& stream) : _lock(pool._exec_mutex) {
+    _switched_network = (pool._last_network_id != network_id);
+    if (_switched_network) {
+        if (auto previous = pool._last_stream.lock()) {
+            previous->finish();
+        }
+    }
+    pool._last_network_id = network_id;
+    pool._last_stream = stream;
+}
+
+memory_pool::memory_pool(engine& engine, const ExecutionConfig& config, bool shared)
+    : _engine(&engine),
+      _config_holder(shared ? std::make_shared<const ExecutionConfig>(config) : nullptr),
+      _config(shared ? *_config_holder : config),
+      _shared(shared) {
     _mem_pool_util_threshold = _config.get_mem_pool_util_threshold();
     if (_mem_pool_util_threshold < 0.F || _mem_pool_util_threshold > 1.F) {
         _mem_pool_util_threshold = std::clamp(_mem_pool_util_threshold, 0.F, 1.F);
@@ -419,6 +530,13 @@ memory_pool::memory_pool(engine& engine, const ExecutionConfig& config) : _engin
             << _mem_pool_util_threshold << std::endl;
     }
     GPU_DEBUG_TRACE_DETAIL << "mem_pool_util_threshold set to " << _mem_pool_util_threshold << std::endl;
+}
+
+memory_pool::execution_guard memory_pool::acquire_execution_guard(uint32_t network_id, const std::shared_ptr<stream>& stream) {
+    if (!_shared) {
+        return {};
+    }
+    return execution_guard(*this, network_id, stream);
 }
 
 #ifdef GPU_DEBUG_CONFIG
@@ -436,6 +554,10 @@ inline float get_utilization(size_t size, size_t total_size) {
 
 size_t memory_pool::get_total_mem_pool_size(allocation_type type) const {
 #ifdef GPU_DEBUG_CONFIG
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+    }
     const auto host_mem_size = mem_size_no_reusable_host + mem_size_non_padded_pool_host + mem_size_padded_pool_host;
     const auto total_mem_size = total_mem_size_no_reusable + total_mem_size_non_padded_pool + total_mem_size_padded_pool;
     if (type == allocation_type::usm_host) {
@@ -457,6 +579,10 @@ void memory_pool::dump(uint32_t net_id, int64_t iter, std::string dump_dir_path)
 
 void memory_pool::dump_to_file(uint32_t net_id, int64_t iter, std::string dump_dir_path) {
 #ifdef GPU_DEBUG_CONFIG
+    std::unique_lock<std::mutex> lock(_pool_mutex, std::defer_lock);
+    if (_shared) {
+        lock.lock();
+    }
     const std::string dump_file_name = "dump_runtime_memory_pool_net_" + std::to_string(net_id) + "_iter_" + std::to_string(iter) + ".csv";
     const std::string desc = "pool_type,layout,mem_ptr,mem_type,mem_pool_size,prim_id,unique_id,mem_size";
     const std::string dump_path = dump_dir_path + dump_file_name;

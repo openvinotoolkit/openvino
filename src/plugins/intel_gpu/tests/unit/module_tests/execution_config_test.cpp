@@ -2,20 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
-
-#include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 
+#include <sstream>
+
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/runtime/plugin_config.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
@@ -555,4 +558,73 @@ TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
 
     EXPECT_FALSE(config.get_enable_weightless());
     EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
+}
+
+TEST(execution_config, memory_pool_group_default_and_single_stream) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig default_config;
+    default_config.finalize(ctx.get(), nullptr);
+    EXPECT_TRUE(default_config.get_memory_pool_group().empty());
+
+    ExecutionConfig grouped_config;
+    grouped_config.set_user_property(ov::intel_gpu::memory_pool_group("pipeline_0"));
+    grouped_config.finalize(ctx.get(), nullptr);
+    EXPECT_EQ(grouped_config.get_memory_pool_group(), "pipeline_0");
+}
+
+TEST(execution_config, memory_pool_group_disabled_for_multi_stream) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig multi_stream_config;
+    multi_stream_config.set_user_property({ov::intel_gpu::memory_pool_group("pipeline_0"), ov::num_streams(2)});
+    multi_stream_config.finalize(ctx.get(), nullptr);
+    EXPECT_TRUE(multi_stream_config.get_memory_pool_group().empty());
+
+    ExecutionConfig throughput_config;
+    throughput_config.set_user_property({ov::intel_gpu::memory_pool_group("pipeline_0"), ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT)});
+    throughput_config.finalize(ctx.get(), nullptr);
+    EXPECT_TRUE(throughput_config.get_memory_pool_group().empty());
+}
+
+TEST(execution_config, memory_pool_group_excluded_from_serialization) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    ExecutionConfig exported_config;
+    exported_config.set_user_property(ov::intel_gpu::memory_pool_group("compile_time_group"));
+    exported_config.finalize(ctx.get(), nullptr);
+
+    std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        cldnn::BinaryOutputBuffer ob(ss);
+        ov::OstreamAttributeVisitor<cldnn::BinaryOutputBuffer> visitor(ob);
+        exported_config.visit_attributes(visitor);
+    }
+    EXPECT_EQ(exported_config.get_memory_pool_group(), "compile_time_group");
+
+    // Importing without specifying a group must not inherit compile_time_group from the blob.
+    {
+        ss.seekg(0);
+        cldnn::BinaryInputBuffer ib(ss, engine);
+        ExecutionConfig imported_default;
+        ov::IstreamAttributeVisitor<cldnn::BinaryInputBuffer> visitor(ib);
+        imported_default.visit_attributes(visitor);
+        imported_default.finalize(ctx.get(), nullptr);
+        EXPECT_TRUE(imported_default.get_memory_pool_group().empty());
+    }
+
+    // Importing with a new group preserves the caller's runtime group.
+    {
+        ss.seekg(0);
+        cldnn::BinaryInputBuffer ib(ss, engine);
+        ExecutionConfig imported_runtime;
+        imported_runtime.set_user_property(ov::intel_gpu::memory_pool_group("runtime_group"));
+        ov::IstreamAttributeVisitor<cldnn::BinaryInputBuffer> visitor(ib);
+        imported_runtime.visit_attributes(visitor);
+        imported_runtime.finalize(ctx.get(), nullptr);
+        EXPECT_EQ(imported_runtime.get_memory_pool_group(), "runtime_group");
+    }
 }
