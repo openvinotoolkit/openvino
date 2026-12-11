@@ -11,7 +11,9 @@
 
 #include "compare.hpp"
 #include "itt.hpp"
+#include "openvino/core/bound_evaluation_util.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "openvino/core/tensor_util.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -1179,11 +1181,11 @@ EliminateSliceBeforeGatherElements::EliminateSliceBeforeGatherElements() {
 
         // Negative indices are relative to the end of the sliced gather axis.
         if (!gather_axis_unchanged) {
-            const auto indices = ov::util::get_constant_from_source(gather_node->input_value(1));
-            if (!indices)
+            const auto lower_bound = ov::util::evaluate_lower_bound(gather_node->input_value(1));
+            if (!lower_bound)
                 return false;
-            const auto values = indices->cast_vector<int64_t>();
-            if (std::any_of(values.begin(), values.end(), [](int64_t index) {
+            const auto values = ov::util::to_vector<int64_t>(lower_bound);
+            if (!values || std::any_of(values->begin(), values->end(), [](int64_t index) {
                     return index < 0;
                 }))
                 return false;
