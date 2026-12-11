@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <span>
 #include <sstream>
@@ -96,20 +97,48 @@ bool all_zero(std::span<const std::byte> bytes) {
     });
 }
 
-// Fails writes past `capacity` bytes, like a full disk; overwriting bytes already written still works.
-class FullDiskStreamBuf final : public std::stringbuf {
+// An in-memory file: a seek past the end is allowed, a write past `capacity` bytes fails like on a full disk,
+// and in append mode every write goes to the end.
+class FileStreamBuf final : public std::streambuf {
 public:
-    explicit FullDiskStreamBuf(size_t capacity) : m_capacity{capacity} {}
+    explicit FileStreamBuf(size_t capacity, bool append = false) : m_capacity{capacity}, m_append{append} {}
+
+    const std::string& str() const {
+        return m_data;
+    }
 
 protected:
+    pos_type seekoff(off_type off, std::ios::seekdir dir, std::ios::openmode which) override {
+        const auto base = dir == std::ios::beg ? 0 : dir == std::ios::cur ? m_position : m_data.size();
+        return seekpos(static_cast<off_type>(base) + off, which);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios::openmode) override {
+        if (off_type(pos) < 0) {
+            return pos_type(off_type(-1));
+        }
+        m_position = static_cast<size_t>(off_type(pos));
+        return pos;
+    }
+
     std::streamsize xsputn(const char* s, std::streamsize n) override {
-        const auto position = static_cast<size_t>(pubseekoff(0, std::ios::cur, std::ios::out));
-        const auto room = position < m_capacity ? static_cast<std::streamsize>(m_capacity - position) : 0;
-        return std::stringbuf::xsputn(s, std::min(n, room));
+        if (m_append) {
+            m_position = m_data.size();
+        }
+        const auto count = std::min(static_cast<size_t>(n), m_capacity - std::min(m_position, m_capacity));
+        if (count > 0) {
+            m_data.resize(std::max(m_data.size(), m_position + count), '\0');
+            m_data.replace(m_position, count, s, count);
+            m_position += count;
+        }
+        return static_cast<std::streamsize>(count);
     }
 
 private:
+    std::string m_data;
+    size_t m_position = 0;
     size_t m_capacity;
+    bool m_append;
 };
 
 }  // namespace
@@ -307,7 +336,7 @@ TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_stream_is_replaced_by_the
 }
 
 TEST(HsmMultiBlobWriterTest, shared_context_blob_failing_with_a_full_stream_is_rolled_back) {
-    FullDiskStreamBuf buf{alignment + 80};  // room for the blob's header, not for its whole payload
+    FileStreamBuf buf{alignment + 80};  // room for the blob's header, not for its whole payload
     std::ostream stream(&buf);
     write(stream, "PREFIX");
     auto writer = open_writer(stream);
@@ -350,6 +379,28 @@ TEST(HsmMultiBlobWriterTest, shared_context_blob_that_does_not_fit_the_buffer_is
     EXPECT_TRUE(all_zero(buffer));
 
     EXPECT_EQ(writer.reserve_model_blob(4).data(), buffer.data());
+}
+
+TEST(HsmMultiBlobWriterTest, shared_context_blob_in_an_append_mode_stream_fails) {
+    FileStreamBuf buf{std::numeric_limits<size_t>::max(), /*append=*/true};
+    std::ostream stream(&buf);
+    auto writer = open_writer(stream);
+    const std::string payload = "context";
+    ASSERT_TRUE(writer.add_section(hsm::any_device_id, context_tag, view_of(payload)));
+    EXPECT_EQ(writer.finalize(), hsm::WriteErrc::write_failed);
+}
+
+TEST(HsmMultiBlobWriterTest, discard_of_an_unwritten_blob_past_the_end_writes_nothing) {
+    FileStreamBuf buf{4 * alignment};  // bounds the zeros a broken discard() would write
+    std::ostream stream(&buf);
+    write(stream, "PREFIX");
+    stream.seekp(alignment);
+    auto writer = open_writer(stream);
+    writer.begin_model_blob();
+    writer.discard();
+    EXPECT_TRUE(stream.good());
+    EXPECT_EQ(buf.str(), "PREFIX");
+    EXPECT_EQ(stream.tellp(), std::streampos(alignment));
 }
 
 TEST(HsmMultiBlobWriterTest, discarded_model_blob_in_a_buffer_is_replaced_by_the_next_one) {

@@ -80,9 +80,10 @@ void MultiBlobWriter::rollback(size_t start) noexcept {
             auto& out = **stream;
             out.clear();  // the blob failed, possibly the stream itself; zero-filling may still succeed
             out.seekp(0, std::ios::end);
-            if (const auto end = out.tellp(); end != std::streampos(-1)) {
+            // the end may lie before `start`, e.g. after a failed padding write or a seek past the end
+            if (const auto end = std::streamoff(out.tellp()); end > static_cast<std::streamoff>(start)) {
                 out.seekp(to_streampos(start));
-                for (auto left = static_cast<size_t>(std::streamoff(end)) - start; left > 0 && out;) {
+                for (auto left = static_cast<size_t>(end) - start; left > 0 && out;) {
                     const auto chunk = std::min(left, zeros.size());
                     out.write(zeros.data(), static_cast<std::streamsize>(chunk));
                     left -= chunk;
@@ -144,27 +145,34 @@ std::error_code MultiBlobWriter::finalize() {
     std::error_code result;
     try {
         result = m_writer->finalize();
+        m_writer.reset();
+        if (!result) {
+            // DeferredWriter always writes a model blob's magic; this one is a shared context.
+            const auto& magic = BlobMagic::multi.value;
+            if (auto* stream = std::get_if<std::ostream*>(&m_destination)) {
+                auto& out = **stream;
+                const auto end = out.tellp();
+                const auto target = to_streampos(m_writer_start);
+                out.seekp(target);
+                out.write(reinterpret_cast<const char*>(magic.data()), static_cast<std::streamsize>(magic.size()));
+                out.flush();
+                // an append-mode stream writes the magic at the end instead
+                if (out.tellp() != target + static_cast<std::streamoff>(magic.size()) || !out.seekp(end)) {
+                    result = make_error_code(WriteErrc::write_failed);
+                }
+            } else {
+                auto* container = std::get<std::span<std::byte>>(m_destination).data() + m_writer_start;
+                std::memcpy(container, magic.data(), magic.size());
+                m_buffer_used = m_writer_start + static_cast<size_t>(Header::view(container).container_size);
+            }
+        }
     } catch (...) {
         m_writer.reset();
         rollback(m_writer_start);
         throw;
     }
-    m_writer.reset();
     if (result) {
         rollback(m_writer_start);
-    } else {
-        // DeferredWriter always writes a model blob's magic; this one is a shared context.
-        const auto& magic = BlobMagic::multi.value;
-        if (auto* stream = std::get_if<std::ostream*>(&m_destination)) {
-            const auto end = (*stream)->tellp();
-            (*stream)->seekp(to_streampos(m_writer_start));
-            (*stream)->write(reinterpret_cast<const char*>(magic.data()), static_cast<std::streamsize>(magic.size()));
-            (*stream)->seekp(end);
-        } else {
-            auto* container = std::get<std::span<std::byte>>(m_destination).data() + m_writer_start;
-            std::memcpy(container, magic.data(), magic.size());
-            m_buffer_used = m_writer_start + static_cast<size_t>(Header::view(container).container_size);
-        }
     }
     return result;
 }
