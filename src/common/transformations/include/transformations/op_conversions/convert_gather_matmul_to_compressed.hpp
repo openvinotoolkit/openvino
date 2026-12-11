@@ -63,8 +63,7 @@ public:
     ConvertGatherMatmulToGatherMatmulCompressed(const std::vector<ov::element::Type>& supported_activation_types,
                                                 const std::vector<ov::element::Type>& supported_weights_types,
                                                 const SupportsPredicate& supports_config = nullptr,
-                                                bool convert_u4zp_to_u8 = false,
-                                                bool convert_u3zp_to_u8 = false);
+                                                const ov::element::TypeVector& convert_zp_types_to_u8 = {});
 };
 
 }  // namespace ov::pass

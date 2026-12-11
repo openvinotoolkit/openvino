@@ -229,7 +229,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
             }
             ov::NodeVector result_nodes;
             const auto [weights, scale, zp] =
-                ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, false, false, true, true, result_nodes);
+                ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(shared.block, pm, {}, false, true, true, result_nodes);
             // The kernels run the shared GEMM with the routed GEMM's group size, element types and zero point form.
             const auto& w_shape = weights->get_output_shape(0);
             const auto& s_shape = scale->get_output_shape(0);

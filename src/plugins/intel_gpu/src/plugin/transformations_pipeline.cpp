@@ -1172,8 +1172,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
                                                                                          supported_compressed_weights_types,
                                                                                          supports_gather_compression,
-                                                                                         false,  // convert_u4zp_to_u8
-                                                                                         true);  // convert_u3zp_to_u8
+                                                                                         ov::element::TypeVector{ov::element::u3});
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
             if (!config.get_moe_disable_fusion()) {

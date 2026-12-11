@@ -25,8 +25,8 @@ struct ConvertGatherMatmulZPParams {
     ov::element::Type weights_type;
     bool grouped;
     bool scalar_zp;
-    bool convert_u3zp_to_u8;
-    ov::element::Type expected_zp_type;
+    ov::element::TypeVector convert_zp_types_to_u8;
+    bool expect_converted_zp;
 };
 
 class ConvertGatherMatmulToCompressedZP : public testing::WithParamInterface<ConvertGatherMatmulZPParams>,
@@ -34,8 +34,13 @@ class ConvertGatherMatmulToCompressedZP : public testing::WithParamInterface<Con
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<ConvertGatherMatmulZPParams>& info) {
         const auto& p = info.param;
+        std::string convert_types;
+        for (const auto& t : p.convert_zp_types_to_u8) {
+            convert_types += "_" + t.get_type_name();
+        }
         return p.weights_type.get_type_name() + (p.grouped ? "_Grouped" : "_PerOC") +
-               (p.scalar_zp ? "_ScalarZP" : "_ZP") + "_ConvertU3ZP_" + std::to_string(p.convert_u3zp_to_u8);
+               (p.scalar_zp ? "_ScalarZP" : "_ZP") + "_ConvertZPToU8" +
+               (convert_types.empty() ? "_none" : convert_types);
     }
 };
 
@@ -50,8 +55,7 @@ TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
         std::vector<ov::element::Type>{ov::element::f32},
         std::vector<ov::element::Type>{p.weights_type},
         nullptr,
-        false,
-        p.convert_u3zp_to_u8);
+        p.convert_zp_types_to_u8);
 
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1, IC});
@@ -77,7 +81,9 @@ TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
         auto indices = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3, 2}, {0, 1, 2, 3, 0, 1});
         auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0});
         auto scale = ov::op::v0::Constant::create(ov::element::f32, ref_scale_shape, {0.5f});
-        auto zp = ov::op::v0::Constant::create(p.expected_zp_type, p.scalar_zp ? ov::Shape{1} : ref_scale_shape, {4});
+        auto zp = ov::op::v0::Constant::create(p.expect_converted_zp ? ov::element::u8 : p.weights_type,
+                                               p.scalar_zp ? ov::Shape{1} : ref_scale_shape,
+                                               {4});
         auto gather_matmul =
             std::make_shared<ov::op::internal::GatherMatmulCompressed>(input, weights, indices, bias, scale, zp);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{gather_matmul}, ov::ParameterVector{input});
@@ -86,19 +92,19 @@ TEST_P(ConvertGatherMatmulToCompressedZP, ZeroPointType) {
 
 using ov::element::u3;
 using ov::element::u4;
-using ov::element::u8;
 
 const std::vector<ConvertGatherMatmulZPParams> params = {
-    // u3 zero points of any shape are converted to u8 when requested
-    {u3, false, true, true, u8},
-    {u3, false, false, true, u8},
-    {u3, true, true, true, u8},
-    {u3, true, false, true, u8},
-    // and are kept as u3 otherwise
-    {u3, false, true, false, u3},
-    {u3, true, false, false, u3},
-    // the flag does not touch other zero point types
-    {u4, true, false, true, u4},
+    // zero points of a listed type are converted to u8 whatever their shape
+    {u3, false, true, {u3}, true},
+    {u3, false, false, {u3}, true},
+    {u3, true, true, {u3}, true},
+    {u3, true, false, {u3}, true},
+    {u4, true, false, {u4}, true},
+    {u4, false, true, {u3, u4}, true},
+    // and are kept as is otherwise
+    {u3, false, true, {}, false},
+    {u3, true, false, {}, false},
+    {u4, true, false, {u3}, false},
 };
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,

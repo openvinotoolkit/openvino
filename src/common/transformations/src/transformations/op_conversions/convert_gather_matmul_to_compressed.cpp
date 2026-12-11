@@ -28,8 +28,7 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
     const std::vector<ov::element::Type>& supported_activation_types,
     const std::vector<ov::element::Type>& supported_weights_types,
     const SupportsPredicate& supports_config,
-    bool convert_u4zp_to_u8,
-    bool convert_u3zp_to_u8) {
+    const ov::element::TypeVector& convert_zp_types_to_u8) {
     using namespace ov::pass::pattern;
     using ov::op::internal::GatherMatmul;
     using ov::op::internal::GatherMatmulCompressed;
@@ -56,14 +55,14 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
 
         ov::NodeVector result_nodes;
         const auto [bgm_input_b, bgm_input_scale, bgm_input_zp] =
-            ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(weights_block,
-                                                                                                  pattern_map,
-                                                                                                  convert_u4zp_to_u8,
-                                                                                                  has_transpose,
-                                                                                                  grouped,
-                                                                                                  batched_weights,
-                                                                                                  result_nodes,
-                                                                                                  convert_u3zp_to_u8);
+            ov::pass::ConvertFullyConnectedToFullyConnectedCompressed::process_compressed_weights(
+                weights_block,
+                pattern_map,
+                convert_zp_types_to_u8,
+                has_transpose,
+                grouped,
+                batched_weights,
+                result_nodes);
 
         auto new_bgm = std::make_shared<GatherMatmulCompressed>(pattern_map.at(activation),
                                                                 bgm_input_b,
