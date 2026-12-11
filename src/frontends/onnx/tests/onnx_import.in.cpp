@@ -9918,8 +9918,9 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_do
     EXPECT_EQ(count_ops_of_type<op::v13::ScaledDotProductAttention>(model), 0);
     ASSERT_EQ(count_ops_of_type<op::v8::Softmax>(model), 1);
     for (const auto& op : model->get_ordered_ops()) {
-        if (ov::is_type<op::v8::Softmax>(op))
+        if (ov::is_type<op::v8::Softmax>(op)) {
             EXPECT_EQ(op->get_input_element_type(0), element::f64);
+        }
     }
     EXPECT_EQ(model->output(0).get_element_type(), element::f32);
 
