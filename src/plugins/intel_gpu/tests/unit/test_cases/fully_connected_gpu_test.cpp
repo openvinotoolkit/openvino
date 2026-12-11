@@ -666,6 +666,99 @@ TEST(fully_connected_gpu, no_biases_5d_input_immad) {
     ASSERT_EQ(outputs.begin()->second.get_layout().spatial(0), weight_b);
 }
 
+TEST(fully_connected_gpu, static_add_const_along_output_features_or_not) {
+    auto& engine = get_test_engine();
+
+    // FC [..., K] x [N, K] -> [..., N] followed by a sum with a constant of the FC output rank (NUMPY broadcast)
+    auto run = [&](const ov::Shape& in_shape, size_t n, const ov::Shape& add_shape, bool new_shape_infer) {
+        SCOPED_TRACE("input " + in_shape.to_string() + ", N " + std::to_string(n) + ", constant " + add_shape.to_string());
+        const size_t k = in_shape.back();
+        ov::Shape out_shape = in_shape;
+        out_shape.back() = n;
+
+        // Small integers keep every result exact
+        std::vector<float> in_data(ov::shape_size(in_shape));
+        std::vector<float> weights_data(n * k);
+        std::vector<float> add_data(ov::shape_size(add_shape));
+        for (size_t i = 0; i < in_data.size(); ++i)
+            in_data[i] = static_cast<float>(static_cast<int>(i % 7) - 3);
+        for (size_t i = 0; i < weights_data.size(); ++i)
+            weights_data[i] = static_cast<float>(static_cast<int>(i % 5) - 2);
+        for (size_t i = 0; i < add_data.size(); ++i)
+            add_data[i] = -10000.f + 100.f * static_cast<float>(i);
+
+        std::vector<float> expected(ov::shape_size(out_shape));
+        for (size_t idx = 0; idx < expected.size(); ++idx) {
+            const size_t row = idx / n, col = idx % n;
+            float acc = 0.f;
+            for (size_t i = 0; i < k; ++i)
+                acc += in_data[row * k + i] * weights_data[col * k + i];
+            size_t rem = idx, add_idx = 0, add_stride = 1;
+            for (size_t d = out_shape.size(); d-- > 0;) {
+                const size_t coord = rem % out_shape[d];
+                rem /= out_shape[d];
+                add_idx += (add_shape[d] == 1 ? 0 : coord) * add_stride;
+                add_stride *= add_shape[d];
+            }
+            expected[idx] = acc + add_data[add_idx];
+        }
+
+        // Legacy shape infer keeps static 2D and 3D shapes in 4D layouts padded with trailing ones, as the plugin creates them
+        auto layout_shape = [&](ov::Shape shape) {
+            while (!new_shape_infer && shape.size() < 4)
+                shape.push_back(1);
+            return ov::PartialShape(shape);
+        };
+        auto input_mem = engine.allocate_memory({layout_shape(in_shape), data_types::f32, format::bfyx});
+        auto weights_mem = engine.allocate_memory({ov::PartialShape(ov::Shape{n, k}), data_types::f32, format::bfyx});
+        auto add_mem = engine.allocate_memory({layout_shape(add_shape), data_types::f32, format::bfyx});
+        set_values(input_mem, in_data);
+        set_values(weights_mem, weights_data);
+        set_values(add_mem, add_data);
+
+        topology topology(input_layout("input", input_mem->get_layout()),
+                          data("weights", weights_mem),
+                          data("add_data", add_mem),
+                          fully_connected("fc_prim", input_info("input"), "weights", "", in_shape.size(), 2),
+                          eltwise("add", {input_info("fc_prim"), input_info("add_data")}, eltwise_mode::sum),
+                          reorder("reorder", input_info("add"), format::bfyx, data_types::f32));
+
+        // The OCL kernels read a fused bias per output feature; XMX devices pick oneDNN unless OCL is forced
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(new_shape_infer));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc_prim", {format::bfyx, "", impl_types::ocl}}}));
+        network network(engine, topology, config);
+        network.set_input_data("input", input_mem);
+        // The FC may take the id of the output reorder that it replaces
+        const auto& order = network.get_program()->get_processing_order();
+        const auto fc_node = std::find_if(order.begin(), order.end(), [](const program_node* node) {
+            return node->is_type<fully_connected>();
+        });
+        ASSERT_NE(fc_node, order.end());
+        auto fc_impl = network.get_primitive((*fc_node)->id())->get_impl();
+        ASSERT_NE(fc_impl, nullptr);
+        ASSERT_FALSE(fc_impl->is_onednn());
+
+        auto output = network.execute().at("reorder").get_memory();
+        mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output->count(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_EQ(output_ptr[i], expected[i]) << "i = " << i;
+        }
+    };
+
+    for (bool new_shape_infer : {false, true}) {
+        SCOPED_TRACE(new_shape_infer ? "new shape infer" : "legacy shape infer");
+        // The attention mask of TF ALBERT: a 4D FC and a scalar (CVS-191245)
+        run({1, 1, 10, 1}, 10, {1, 1, 1, 1}, new_shape_infer);
+        run({1, 4, 10, 16}, 12, {1, 4, 1, 1}, new_shape_infer);
+        run({1, 12, 16}, 12, {1, 12, 1}, new_shape_infer);
+        // A bias of a 4D FC
+        run({1, 4, 10, 16}, 12, {1, 1, 1, 12}, new_shape_infer);
+    }
+}
+
 TEST(fully_connected_gpu, xb_f32_batch_1) {
     //  Input  : 3x1
     //  Output : 4x1

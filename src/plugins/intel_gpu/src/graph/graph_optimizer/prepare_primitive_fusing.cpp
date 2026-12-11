@@ -303,6 +303,8 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
 
         auto non_const_dep_idx = 1 - const_dep_idx.value();
 
+        // fuse_bias_f() replaces the node by a new one, which would lose the fused swiglu
+        bool has_fused_swiglu = false;
         for (const auto& dep : eltw_node.get_dependencies()) {
             auto& fused_prims = dep.first->get_fused_primitives();
             if (std::any_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& f_desc) {
@@ -310,17 +312,13 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
             })) {
                 GPU_DEBUG_TRACE_DETAIL << "Skip fusing " << eltw_node.id() << " to " << dep.first->id() << " because "
                                        << dep.first->id() << " has fused swiglu." << std::endl;
-                continue;
+                has_fused_swiglu = true;
+                break;
             }
         }
-
-        auto is_3d_fully_connected = [](program_node& node) {
-            if (!node.is_type<fully_connected>()) {
-                return false;
-            }
-
-            return node.as<fully_connected>().get_primitive()->input_size == 3;
-        };
+        if (has_fused_swiglu) {
+            continue;
+        }
 
         auto broadcast_type = eltw_node.get_primitive()->broadcast_spec.m_type;
         if (node->get_output_layout().is_dynamic()) {
@@ -370,24 +368,50 @@ void prepare_primitive_fusing::fuse_bias(program &p) {
                 continue;
             }
         } else {
+            auto& non_const_dep = eltw_node.get_dependency(non_const_dep_idx);
+            const auto& const_layout = eltw_node.get_dependency(const_dep_idx.value()).get_output_layout();
             ov::Dimension::value_type out_features = node->get_output_layout().feature();
-            bool is_3d_fc = false;
+            ov::Dimension::value_type const_features = const_layout.feature();
 
-            // Change out_features value to proper dimension for 3D FC case
-            if (is_3d_fully_connected(node->get_dependency(0))) {
-                out_features = node->get_input_layout(0).spatial(1);
-                is_3d_fc = true;
-            } else if (is_3d_fully_connected(node->get_dependency(1))) {
-                out_features = node->get_input_layout(1).spatial(1);
-                is_3d_fc = true;
+            // FC computes its output features in the innermost of its input_size dimensions
+            if (non_const_dep.is_type<fully_connected>()) {
+                const auto& fc_layout = non_const_dep.get_output_layout();
+                if (fc_layout.is_dynamic()) {
+                    continue;
+                }
+                if (p.is_new_shape_infer()) {
+                    // NUMPY broadcasting aligns the constant with the innermost dimensions of the output
+                    const auto& fc_pshape = fc_layout.get_partial_shape();
+                    const auto& const_pshape = const_layout.get_partial_shape();
+                    if (const_pshape.size() > fc_pshape.size() ||
+                        (const_pshape.size() < fc_pshape.size() && broadcast_type != ov::op::AutoBroadcastType::NUMPY)) {
+                        continue;
+                    }
+                    out_features = fc_pshape[fc_pshape.size() - 1].get_length();
+                    const_features = const_pshape.size() > 0 ? const_pshape[const_pshape.size() - 1].get_length() : 1;
+                } else {
+                    // Legacy shape infer aligns the layouts as tensors, which keep the output features in the feature axis of a 2D FC,
+                    // in y of a 3D FC and in x of a 4D or 5D FC. It may flatten higher ranks, so these are not fused
+                    const auto input_size = non_const_dep.as<fully_connected>().get_primitive()->input_size;
+                    if (input_size > 5) {
+                        continue;
+                    }
+                    auto get_features = [input_size](const layout& l) {
+                        if (input_size < 3) {
+                            return l.feature();
+                        }
+                        return l.spatial(input_size == 3 ? 1 : 0);
+                    };
+                    out_features = get_features(fc_layout);
+                    const_features = get_features(const_layout);
+                }
             }
-            auto& const_dep = eltw_node.get_dependency(const_dep_idx.value());
-            if ((const_dep.get_output_layout().feature() != out_features && !is_3d_fc) ||
-                const_dep.get_output_layout().count() != static_cast<size_t>(out_features)) {
+            // The constant is a bias only when all its values lie along the output features
+            if (const_features != out_features || const_layout.count() != static_cast<size_t>(out_features)) {
                 continue;
             }
             // Handle eltw as a bias only when eltw's shape is to be broadcasted to parent node
-            if (const_dep.get_output_layout().count() > node->get_dependency(non_const_dep_idx).get_output_layout().count()) {
+            if (const_layout.count() > non_const_dep.get_output_layout().count()) {
                 continue;
             }
         }
