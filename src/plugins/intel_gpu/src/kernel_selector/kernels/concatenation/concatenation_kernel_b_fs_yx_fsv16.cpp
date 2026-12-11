@@ -47,6 +47,9 @@ size_t getTileXY(const concatenation_params& params) {
     bool noOutputPad = params.outputs[0].X().pad.Total() == 0;
     if (noInputPad && noOutputPad) {
         tileXYMultiple = input.X().v * input.Y().v;
+        // 5D: Validate guarantees no Y/Z padding, so the whole ZYX plane is contiguous
+        if (input.GetLayout() == DataLayout::b_fs_zyx_fsv16)
+            tileXYMultiple *= input.Z().v;
     }
 
     while (tileXYMultiple % tileXY != 0) {
@@ -72,6 +75,8 @@ ParamsKey ConcatenationKernel_b_fs_yx_fsv16::GetSupportedKey() const {
     k.EnableOutputDataType(Datatype::UINT8);
     k.EnableInputLayout(DataLayout::b_fs_yx_fsv16);
     k.EnableOutputLayout(DataLayout::b_fs_yx_fsv16);
+    k.EnableInputLayout(DataLayout::b_fs_zyx_fsv16);
+    k.EnableOutputLayout(DataLayout::b_fs_zyx_fsv16);
     k.EnableTensorOffset();
     k.EnableTensorPitches();
     k.EnableBatching();
@@ -106,6 +111,19 @@ bool ConcatenationKernel_b_fs_yx_fsv16::Validate(const Params& p) const {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
+    if (same_layout == DataLayout::b_fs_zyx_fsv16) {
+        if (params.outputs[0].GetLayout() != same_layout)
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        auto has_spatial_pad = [](const DataTensor& t) {
+            return t.X().pad.Total() || t.Y().pad.Total() || t.Z().pad.Total();
+        };
+        if (has_spatial_pad(params.outputs[0]))
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        for (const auto& in : params.inputs)
+            if (has_spatial_pad(in))
+                DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
     return true;
 }
 
@@ -116,7 +134,7 @@ ConcatenationKernelBase::DispatchData ConcatenationKernel_b_fs_yx_fsv16::SetDefa
 
     size_t tileF = params.misalignment == 0 ? 1 : 2;
 
-    dispatchData.gws[0] = CeilDiv(input.X().v * input.Y().v, tileXY);
+    dispatchData.gws[0] = CeilDiv(input.X().v * input.Y().v * input.Z().v, tileXY);
     dispatchData.gws[1] = Align(input.Feature().v, 16 * tileF) / tileF;
     dispatchData.gws[2] = input.Batch().v;
 
