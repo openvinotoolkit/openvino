@@ -767,7 +767,14 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     load_table_val("ln2f", fp1);
     h->vfnmsac_vf(aux0, fp1, aux1);
 
-    // compute 2^n
+    // We do not count 2^n here, because n can reach 128 and 2^128 is not
+    // representable by fp32, so to get around this problem, instead of computing
+    // 2^n * exp(r) will be counted 2*2^(n-1)*exp(r), because 2^127
+    // and 2 are numbers representable in fp32.
+
+    // compute 2^(n-1)
+    load_table_val("one", fp1);
+    h->vfsub_vf(dst, dst, fp1);
     h->vfcvt_x_f_v(aux1, dst);
     load_table_val("exponent_bias", tmp);
     h->vadd_vx(aux1, aux1, tmp);
@@ -806,6 +813,8 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
 
     // y = y * 2^n
     h->vfmul_vv(dst, dst, aux1);
+    load_table_val("two", fp1);
+    h->vfmul_vf(dst, dst, fp1);
 }
 
 std::set<std::vector<element::Type>> jit_exp_emitter::get_supported_precisions(
@@ -821,6 +830,7 @@ void jit_exp_emitter::register_table_entries() {
     push_arg_entry_of("pol5", 0x3c07cfce);  // p5 = 0.00828929059f
 
     push_arg_entry_of("one", CONST_1_F);
+    push_arg_entry_of("two", 0x40000000);
     push_arg_entry_of("half", 0x3f000000);
     push_arg_entry_of("ln2f", 0x3f317218);
     push_arg_entry_of("log2ef", 0x3fb8aa3b);
