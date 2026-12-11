@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-11-00-49-311-48751132834",
+  "timestamp": "2026-12-11T11:00:49Z",
+  "run_id": "48751132834",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48751132834",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "commit_sha": "38e0cb69b25acd2de405eea2582024c2d7cd2f75",
+  "pr_number": "40809",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40809",
+  "author": "andrew-k-park",
+  "category": "External Service",
+  "title": "LLM accuracy GPU tests fail downloading model from HuggingFace Hub (429 rate limit)",
+  "signature": "huggingface_hub.errors.HfHubHTTPError: 429 Too Many Requests: you have reached your api rate limit|External Service",
+  "signature_hash": "4dd69b5f0be10a15",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "LLM accuracy iGPU tests / LLM accuracy GPU tests",
+      "conclusion": "failure",
+      "symptom": "TinyLlama-1.1B-Chat-v1.0 INT8-GPU and INT4-GPU failed with HfHubHTTPError 429 while listing the model tree; Qwen2-0.5B-Instruct INT8-GPU and INT4-GPU passed (2 failed, 2 passed, attempt 2)."
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_24",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check exited 1 because the LLM accuracy GPU job failed (downstream consequence, not a separate defect)."
+    }
+  ],
+  "key_errors": [
+    "tests/llm/accuracy_conformance.py::test_accuracy_conformance[TinyLlama/TinyLlama-1.1B-Chat-v1.0-INT8-GPU] FAILED [ 25%]\nhttpx.HTTPStatusError: Client error '429 Too Many Requests' for url 'https://huggingface.co/api/models/TinyLlama/TinyLlama-1.1B-Chat-v1.0/tree/fe8a4ea1ffedaf415f4da2f062534de366a451e6?recursive=true&expand=false'",
+    "File \"/__w/openvino/openvino/tests/llm/accuracy_conformance.py\", line 146, in setup_model\n    all_files = hf_api.list_repo_files(",
+    "huggingface_hub.errors.HfHubHTTPError: (Request ID: Root=1-6b1bd2c5-0b6b11c84d7ec47663d85ecf;0fe66be0-a71a-4d65-846c-e91e2721fc27)\n429 Too Many Requests: you have reached your 'api' rate limit.\nRetry after 21 seconds (0/3000 requests remaining in current 300s window).",
+    "tests/llm/accuracy_conformance.py::test_accuracy_conformance[TinyLlama/TinyLlama-1.1B-Chat-v1.0-INT4-GPU] FAILED [ 50%]",
+    "tests/llm/accuracy_conformance.py::test_accuracy_conformance[Qwen/Qwen2-0.5B-Instruct-INT8-GPU] PASSED [ 75%]",
+    "====== 2 failed, 2 passed, 4 deselected, 10 warnings in 300.84s (0:05:00) ======"
+  ],
+  "root_cause": "The Hugging Face Hub API rate limit was exhausted (HTTP 429, 0/3000 requests remaining in the 300 s window) during model setup in tests/llm/accuracy_conformance.py. setup_model() calls hf_api.list_repo_files(), which lists the repo tree via GET /api/models/<id>/tree/<rev>?recursive=true, before loading the cached model. setup_model() has no retry or backoff, so the first 429 fails that test case immediately. TinyLlama-1.1B-Chat-v1.0 INT8 and INT4 failed; Qwen2-0.5B-Instruct INT8 and INT4 passed in the same job, which fits transient per-request throttling rather than a broken model or download path. The failure happens at the HTTP layer before any inference runs. The committed change 38e0cb69 (Intel GPU f32 FullyConnected routing to OCL in src/plugins/intel_gpu) is unrelated to the Hub download path, so it is not the cause. The log traceback cites line 146 of setup_model at the run commit; the local checkout (50d1f857) has snapshot_download at line 108, so the two differ.",
+  "reproduction_steps": "N/A: depends on the shared Hugging Face API rate-limit window and is not deterministic. Locally, running pytest tests/llm/accuracy_conformance.py -k GPU with an uncached model exercises the same Hub listing call.",
+  "recommended_actions": [
+    "In tests/llm/accuracy_conformance.py setup_model(), skip the Hub listing when the model is already in HF_HUB_CACHE, or set HF_HUB_OFFLINE=1 for the LLM accuracy GPU steps once the models are warm.",
+    "Wrap the Hub call in retry with exponential backoff that honours the Retry-After value on HfHubHTTPError with status 429.",
+    "Pre-stage TinyLlama-1.1B-Chat-v1.0 and Qwen2-0.5B-Instruct on the iGPU and dGPU runners in a separate step, or stagger the LLM accuracy cases so they stay under the Hub quota.",
+    "Re-run the failed job after the rate-limit window resets (manual action; this doctor does not re-run pipelines)."
+  ],
+  "prevention_strategies": "Treat every Hugging Face Hub call in CI as a rate-limited external dependency: check the local cache before calling the Hub, set HF_HUB_OFFLINE=1 once models are warm, and retry 429 responses with backoff. Repeated occurrences of this signature should trigger a code fix in the test setup rather than repeated re-runs.",
+  "historical_context": "Same signature 4dd69b5f0be10a15 as earlier runs 38260834403 (2026-10-12, LLM accuracy dGPU), 42786614370 (2026-11-10, LLM accuracy iGPU) and 48627053579 (2026-12-10, LLM accuracy iGPU). Run 48751132834 attempt 1 was already recorded in investigation 2026-12-11-10-36-39-363-48751132834. This record covers attempt 2 of the same run, so the pattern count stays at 4 and is not incremented (no new occurrence). The per-job results differ between attempts: attempt 2 shows only the iGPU job failing. Related but distinct: pattern 2927ab6a0a2f360e (2026-12-02, Hub proxy unreachable, Network). PR number 40809 is taken from the squash-merge suffix of the head commit subject."
+}
