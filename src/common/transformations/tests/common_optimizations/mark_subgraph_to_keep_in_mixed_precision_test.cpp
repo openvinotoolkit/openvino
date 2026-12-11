@@ -1388,18 +1388,3 @@ TEST_F(TransformationTestsF, MarkRandomUniformAsPrecisionSensitive) {
     manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     manager.register_pass<ov::pass::ConvertPrecision>(fp_convert_precision_map, empty_fuse_map, true, false, true);
 }
-
-// ConvertPrecision(f32 -> f16) never marked a model without f32 tensors, so neither should the marking passes.
-TEST_F(TransformationTestsF, MarkAndAlignSkipModelWithoutF32) {
-    auto input_1 = make_shared<Parameter>(element::f16, PartialShape::dynamic(3));
-    auto input_2 = make_shared<Parameter>(element::f16, PartialShape::dynamic(3));
-    auto eps_const = Constant::create(element::f16, Shape{1}, {1.0e-5f});
-    auto add = make_shared<Add>(input_2, eps_const);
-    auto divide = make_shared<Divide>(input_1, add);
-    model = make_shared<Model>(OutputVector{divide}, ParameterVector{input_1, input_2});
-    model_ref = model->clone();
-
-    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
-    manager.register_pass<pass::AlignMixedFP32FP16Types>();
-    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
-}

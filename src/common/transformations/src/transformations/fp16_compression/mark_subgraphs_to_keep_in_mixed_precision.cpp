@@ -461,18 +461,6 @@ public:
     }
 };
 
-namespace {
-bool has_f32_tensors(const shared_ptr<ov::Model>& model) {
-    const auto ops = model->get_ops();
-    return std::any_of(ops.begin(), ops.end(), [](const shared_ptr<Node>& node) {
-        const auto outputs = node->outputs();
-        return std::any_of(outputs.begin(), outputs.end(), [](const Output<Node>& output) {
-            return output.get_element_type() == element::f32;
-        });
-    });
-}
-}  // namespace
-
 bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model>& m) {
     RUN_ON_MODEL_SCOPE(MarkSugraphsToKeepInMixedPrecision);
 
@@ -483,11 +471,6 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
                 run_on_model(sub_graph_node->get_function(static_cast<int>(i)));
             }
         }
-    }
-
-    // There is nothing to mark in a model without f32 tensors: ConvertPrecision(f32 -> f16) doesn't change it
-    if (!has_f32_tensors(m)) {
-        return false;
     }
 
     Manager manager(get_pass_config(), "MarkSugraphsToKeepInMixedPrecision");
