@@ -74,8 +74,6 @@ public:
     ze_device_graph_properties_t getCompilerProperties();
     uint32_t getCompilerVersion();
 
-    void updateInfo(const ov::AnyMap& properties);
-
 private:
     void initCompilerPropertiesLocked();
 

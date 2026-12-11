@@ -11,8 +11,8 @@
 namespace intel_npu {
 
 ZeroContext::ZeroContext(const std::shared_ptr<ZeroDriver>& driver)
-    : _log("NPUZeroContext", Logger::global().level()),
-      _driver(driver) {
+    : _driver(driver),
+      _log("NPUZeroContext", Logger::global().level()) {
     _log.debug("Initialize");
     OPENVINO_ASSERT(_driver != nullptr, "The driver of the level zero context is null");
 

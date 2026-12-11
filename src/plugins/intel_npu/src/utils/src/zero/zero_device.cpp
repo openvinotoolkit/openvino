@@ -242,10 +242,4 @@ uint32_t ZeroDevice::getCompilerVersion() {
     return ZE_MAKE_VERSION(_compiler_properties->compilerVersion.major, _compiler_properties->compilerVersion.minor);
 }
 
-void ZeroDevice::updateInfo(const ov::AnyMap& properties) {
-    if (properties.count(ov::log::level.name()) != 0) {
-        _log.setLevel(properties.at(ov::log::level.name()).as<ov::log::Level>());
-    }
-}
-
 }  // namespace intel_npu

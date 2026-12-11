@@ -67,9 +67,7 @@ std::shared_ptr<InferRequest> ZeroEngineDevice::createInferRequest(
     return std::make_shared<ZeroInferRequest>(_initStructs, compiledModel, config);
 }
 
-void ZeroEngineDevice::updateInfo(const ov::AnyMap& properties) {
-    _device->updateInfo(properties);
-}
+void ZeroEngineDevice::updateInfo(const ov::AnyMap&) {}
 
 bool ZeroEngineDevice::validateCompatibilityDescriptor(const std::string& compatibilityDescriptor) const {
     return _device->validateCompatibilityDescriptor(compatibilityDescriptor);
