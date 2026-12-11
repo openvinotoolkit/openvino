@@ -261,6 +261,18 @@ protected:
             const auto implementation = nodes.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
             EXPECT_NE(implementation.find("fully_connected_gpu_bfyx_ref"), std::string::npos) << implementation;
         }
+        // u2 weights get int8 activations with zero points in groups of a multiple of 16 and per-token groups, on Xe2 and Xe3
+        // (IP versions 20 and 30) only
+        if (weights_precision == ov::element::u2 && !param_weights) {
+            const auto arch = core->get_property(targetDevice, ov::device::architecture);
+            const auto pos = arch.find("arch=v");
+            const int ip_major = pos == std::string::npos ? 0 : std::stoi(arch.substr(pos + 6));
+            const bool grouped_zp = std::get<5>(test_param) == ov::test::utils::DecompressionType::full && shape_params.weights_group_size > 0 &&
+                                    shape_params.weights_group_size % 16 == 0;
+            const bool per_token = std::get<10>(test_param) == std::numeric_limits<uint64_t>::max();
+            const bool expect_dq = grouped_zp && per_token && (ip_major == 20 || ip_major == 30);
+            EXPECT_EQ(!ov::test::GetNodesWithTypes(runtime_model, {"DynamicQuantize"}).empty(), expect_dq) << arch;
+        }
     }
 };
 
@@ -513,6 +525,30 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),
                        ::testing::ValuesIn(group_size),
                        ::testing::Values(2.0f)),  // Note: this is because of potential cldnn accuracy issue
+    MatmulWeightsDecompression::get_test_case_name);
+
+// u2: int8 activations with zero points in groups of a multiple of 16 and per-token groups only. Groups of 8 (which oneDNN
+// rejects), a per-channel or a scalar zero point keep f16
+const std::vector<ShapeParams> input_shapes_dyn_quan_u2 = {
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}, {1024, 1, 1024}}}, {1024, 1024}, 128},
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}, 8},
+    {{{-1, -1, 1024}, {{1024, 1, 1024}, {1, 1, 1024}}}, {1024, 1024}},
+};
+INSTANTIATE_TEST_SUITE_P(
+    smoke_MatMulCompressedWeights_dyn_quan_u2,
+    MatmulWeightsDecompression,
+    ::testing::Combine(::testing::ValuesIn(input_shapes_dyn_quan_u2),
+                       ::testing::Values(ov::element::u2),
+                       ::testing::Values(ov::element::f16),
+                       ::testing::Values(ov::element::f16),
+                       ::testing::Values(false, true),
+                       ::testing::Values(ov::test::utils::DecompressionType::full, ov::test::utils::DecompressionType::scalar),
+                       ::testing::Values(ov::test::utils::DecompressionType::full),
+                       ::testing::Values(true),
+                       ::testing::Values(false),
+                       ::testing::Values(false),
+                       ::testing::Values(128, std::numeric_limits<uint64_t>::max()),
+                       ::testing::Values(2.0f)),
     MatmulWeightsDecompression::get_test_case_name);
 
 // Precomputed reduction is applied only to 8-bit weights, sub-byte weights check that it is skipped
