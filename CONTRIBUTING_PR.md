@@ -52,11 +52,6 @@ Regardless of the automated tests, you should ensure the quality of your changes
      and results in the PR description.
    * If a test is not applicable or cannot be run on your available platform,
      please explain why and identify any remaining validation needs.
-* Before opening a PR, we recommend running an AI-assisted review of your local
-  changes using the [OpenVINO code review skill](./.claude/skills/code-review/SKILL.md).
-  Please address the relevant findings, and explain any remaining concerns
-  or why a suggested change was not adopted.
-  AI review complements, rather than replaces, human validation.
 * For performance or accuracy fixes, please provide before-and-after
   performance and accuracy data for the affected workloads, using a
   comparable baseline and configuration. Include the baseline revision,
