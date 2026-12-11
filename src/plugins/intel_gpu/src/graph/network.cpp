@@ -280,6 +280,8 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
       _enable_profiling(program->get_config().get_enable_profiling()),
       _reset_arguments(true),
       _shape_predictor(new ShapePredictor(&program->get_engine(), program->get_config().get_shape_predictor_settings())) {
+    _frozen_verify = ov::util::getenv_bool("OV_GPU_FROZEN_VERIFY", false);
+    _disable_frozen_prepare = ov::util::getenv_bool("OV_GPU_DISABLE_FROZEN_PREPARE", false);
     if (!_internal) {
         net_id = get_unique_net_id();
     }
@@ -462,13 +464,18 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
                              get_engine().is_the_same_buffer(*prev_mem, *new_mem) &&
                              compare_expanded_layout(prev_mem->get_layout(), new_mem->get_layout());
     if (!same_buffer) {
-        invalidate_recording();
+        if (_record_replay_session) {
+            _record_replay_session->invalidate();
+        }
+        // No MEMORY_CHANGED flag here: consumers of input_layout (including via cbo chains) always have has_mutable_input() == true and are
+        // re-prepared anyway, while unrelated Frozen branches stay Frozen when dynamic inputs (e.g., attention_mask) rebind per decode step.
     }
 
     if (was_unallocated) {
         // The initial set_arguments() skipped nodes whose dep buffer was null —
         // force a fresh rebind now that the buffer is available.
         _reset_arguments = true;
+        _force_full_prepare = true;
     }
 
     // Update the shared mem type hint for the surfaces lock fast-path in execute().
@@ -907,6 +914,10 @@ void network::build_insts_deps() {
         inst.second->init_users();
         inst.second->configure_shape_of_dependencies();
     }
+    // Needs all the users/deps of the whole network to be built, so it runs in a separate loop
+    for (auto& inst : _primitives) {
+        inst.second->init_prepare_skip_static();
+    }
 }
 
 void network::build_exec_order() {
@@ -999,6 +1010,8 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
         cursor->release_and_clear_output_memory();
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on compute node " << cursor->id() << std::endl;
     }
+    // The cleared memory must be re-acquired by a full prepare on the next iteration
+    invalidate_recording();
 }
 
 void network::register_output_memory_block(const primitive_id& id, ov::intel_gpu::OutputMemoryBlock* block) {
@@ -1379,6 +1392,7 @@ std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const ke
 
 void network::execute_impl(const std::vector<event::ptr>& events) {
     bool is_recording = false;
+    _last_frozen_prepare_skips = 0;
     if (_record_replay_session) {
         if (_record_replay_session->replay(events, _exec_order)) {
             return;
@@ -1387,6 +1401,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         is_recording = true;
     }
     try {
+        const bool had_reset_arguments = _reset_arguments;
         set_arguments();
         _static_impls_ahead_predicted.clear();
         _static_impls_ahead.clear();
@@ -1397,6 +1412,11 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         const bool needs_flushing = _is_dynamic;
         const size_t flush_frequency = needs_flushing ? 16 : 0;
         size_t executed_prims = 0;
+        // The prepare-skip replays the prepare results of the previous execution, so it is enabled only when the graph state
+        // (impls, memory bindings, input buffers) is known to be unchanged since then.
+        const bool enable_frozen = !is_recording && !_disable_frozen_prepare && !had_reset_arguments && (get_stream().get_queue_type() == QueueTypes::in_order) &&
+                                   !_enable_profiling && !is_debug_dump_enabled() && !_force_full_prepare;
+        size_t frozen_skips = 0;
 
         for (auto& inst : _exec_order) {
             NODE_DEBUG(*inst);
@@ -1411,19 +1431,33 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                 inst->add_dep_events(events);
             }
 
-            inst->prepare_primitive();
-            inst->execute();
+            if (enable_frozen && inst->can_skip_prepare()) {
+                if (_frozen_verify) {
+                    inst->verify_frozen_prepare();
+                } else {
+                    inst->prepare_events_only();
+                }
+                inst->execute();
+                frozen_skips++;
+            } else {
+                inst->prepare_primitive();
+                inst->execute();
+            }
 
             executed_prims++;
             if (needs_flushing && executed_prims % flush_frequency == 0) {
                 get_stream().flush();
             }
         }
+        _last_frozen_prepare_skips = frozen_skips;
     } catch (...) {
         if (is_recording) {
             _record_replay_session->end_recording();
             _record_replay_session->invalidate();
         }
+        _force_full_prepare = true;
+        // Flags of the nodes executed before the exception are intentionally kept: MEMORY_CHANGED / SHAPE_CHANGED
+        // must survive into the retry so their consumers are not left bound to stale buffers.
         throw;
     }
     if (is_recording) {
@@ -1439,12 +1473,22 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     for (auto& inst : _exec_order) {
         inst->reset_flags();
     }
+    _force_full_prepare = false;
 }
 
 void network::invalidate_recording() {
+    _force_full_prepare = true;
     if (_record_replay_session) {
         _record_replay_session->invalidate();
     }
+}
+
+bool network::is_debug_dump_enabled() const {
+    // Release builds have no debug caps at all, so the options are queried under the same guard as in the network destructor
+    const bool debug_dump_enabled = GPU_DEBUG_VALUE_OR(!get_config().get_dump_tensors_path().empty() || !get_config().get_dump_profiling_data_path().empty() ||
+                                                           !get_config().get_average_counters().empty() || get_config().get_validate_output_buffer() > 0,
+                                                       false);
+    return debug_dump_enabled;
 }
 
 void network::prepare_record_replay() {

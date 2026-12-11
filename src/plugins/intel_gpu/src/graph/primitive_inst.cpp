@@ -1692,7 +1692,7 @@ bool primitive_inst::can_create_static_impl_ahead() const {
     return true;
 }
 
-bool primitive_inst::use_async_compilation() {
+bool primitive_inst::use_async_compilation() const {
     GPU_DEBUG_IF(get_config().get_disable_async_compilation()) {
         return false;
     }
@@ -2635,6 +2635,123 @@ static bool has_non_constant_weights(const program_node& node) {
     return weightable && !node.get_dependency(node.get_primitive()->input.size()).is_constant();
 }
 
+static bool has_any_dynamic_padding(const kernel_impl_params& params) {
+    for (const auto& l : params.input_layouts) {
+        if (l.data_padding.is_dynamic()) {
+            return true;
+        }
+    }
+    for (const auto& l : params.output_layouts) {
+        if (l.data_padding.is_dynamic()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void primitive_inst::init_prepare_skip_static() {
+    _can_skip_prepare_static = false;
+    if (!supports_prepare_skip() || !has_node()) {
+        return;
+    }
+    if (is_input() || is_output() || has_mutable_input()) {
+        return;
+    }
+    const auto& node = get_node();
+    if (node.is_in_shape_of_subgraph() || node.is_runtime_skippable()) {
+        return;
+    }
+    if (has_inner_networks() || has_non_constant_weights(node)) {
+        return;
+    }
+    for (auto dep_idx : node.get_shape_infer_dependencies()) {
+        if (dep_idx >= node.get_dependencies().size() || !node.get_dependency(dep_idx).is_constant()) {
+            return;
+        }
+    }
+    for (const auto* u : get_user_insts()) {
+        if (!u || !u->has_node()) {
+            continue;
+        }
+        const auto& unode = u->get_node();
+        if ((unode.is_type<concatenation>() && unode.can_be_optimized() && unode.is_runtime_skippable()) ||
+            (unode.is_type<reorder>() && unode.can_be_optimized() && unode.is_runtime_skippable()) || (unode.is_type<crop>() && unode.can_be_optimized())) {
+            return;
+        }
+    }
+    _can_skip_prepare_static = true;
+}
+
+bool primitive_inst::can_skip_prepare() const {
+    if (!_can_skip_prepare_static) {
+        return false;
+    }
+    if (!_has_valid_input || has_mutable_input()) {
+        return false;
+    }
+    if (!_impl || _impl->is_cpu() || !_impl->supports_replay()) {
+        return false;
+    }
+    if (_impl->is_dynamic() && use_async_compilation()) {
+        return false;
+    }
+    if (_use_shared_kernels || _use_unfused_subgraph || _output_reallocation_requested || _remote_permute_output_alias) {
+        return false;
+    }
+    if (_outputs.empty() || !_outputs[0]) {
+        return false;
+    }
+    if (_impl_params->output_layouts.empty() || !_impl_params->output_layouts[0].is_static() || _impl_params->output_layouts[0].count() == 0) {
+        return false;
+    }
+    if (has_any_dynamic_padding(*_impl_params)) {
+        return false;
+    }
+    if (can_be_optimized() && needs_completion_event()) {
+        return false;
+    }
+    if (get_flag(ExecutionFlags::SHAPE_CHANGED) || get_flag(ExecutionFlags::MEMORY_CHANGED) || get_flag(ExecutionFlags::IMPL_CHANGED) ||
+        get_flag(ExecutionFlags::SKIP)) {
+        return false;
+    }
+    // A dependency changed its shape/memory in this iteration: prepare_primitive() would have propagated it to this primitive
+    // and its optimized_out dependencies, so the whole chain needs the full prepare.
+    auto has_dirty_dep = [](const primitive_inst* inst, const auto& self) -> bool {
+        for (const auto& dep : inst->_deps) {
+            const primitive_inst* dep_inst = dep.first;
+            if (dep_inst->get_flag(ExecutionFlags::SHAPE_CHANGED) || dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
+                return true;
+            }
+            if (dep_inst->can_be_optimized() && self(dep_inst, self)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (has_dirty_dep(this, has_dirty_dep)) {
+        return false;
+    }
+    // Same guard as prepare_primitive(): only dynamic non-optimized nodes may need their output reset. Checked after the O(1) flag checks
+    // and has_dirty_dep above, so static/cbo nodes never pay the user-walk cost of need_reset_output_memory().
+    if (is_dynamic() && !can_be_optimized() && need_reset_output_memory()) {
+        return false;
+    }
+    return true;
+}
+
+void primitive_inst::prepare_events_only() {
+    if (!_exec_deps.empty()) {
+        // Prepare dependencies events in case of OOO queue, CPU implementation,
+        // or optimized_out impl which has CPU users (needs_completion_event() && !is_output() condition)
+        const bool out_of_order_queue = get_network().get_stream().get_queue_type() == QueueTypes::out_of_order;
+        if (out_of_order_queue || (_impl->is_cpu() && !can_be_optimized()) || (can_be_optimized() && needs_completion_event() && !is_output())) {
+            for (auto& input : _exec_deps) {
+                add_dep_event(input->get_impl_params()->out_event);
+            }
+        }
+    }
+}
+
 void primitive_inst::prepare_primitive() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::prepare"));
     const auto& primitive_id = id();
@@ -2837,16 +2954,7 @@ void primitive_inst::prepare_primitive() {
     GPU_DEBUG_TRACE << id() << ": execute " << _impl->get_kernel_name() << " (is_dynamic=" << _impl->is_dynamic() << ", "
                     << "can_be_optimized=" << can_be_optimized() << ")" << std::endl;
 
-    const bool out_of_order_queue = get_network().get_stream().get_queue_type() == QueueTypes::out_of_order;
-    if (!_exec_deps.empty()) {
-        // Prepare dependencies events in case of OOO queue, CPU implementation,
-        // or optimized_out impl which has CPU users (needs_completion_event() && !is_output() condition)
-        if (out_of_order_queue || (_impl->is_cpu() && !can_be_optimized()) || (can_be_optimized() && needs_completion_event() && !is_output())) {
-            for (auto& input : _exec_deps) {
-                add_dep_event(input->get_impl_params()->out_event);
-            }
-        }
-    }
+    prepare_events_only();
 
     // After all dependencies are configured, check if the current primitive instance requires its output memory to be reset (e.g., when its user
     // is a convolution that requires zeroed-out data paddings)
@@ -2855,6 +2963,7 @@ void primitive_inst::prepare_primitive() {
         const auto skip_concat = users.size() == 1 && users.front()->get_node().is_type<concatenation>() && users.front()->get_node().is_runtime_skippable() &&
                                  users.front()->_allocation_done_by_other;
         const auto skip_reset = skip_concat;
+        const bool out_of_order_queue = get_network().get_stream().get_queue_type() == QueueTypes::out_of_order;
 
         if (!skip_reset) {
             for (const auto& output : _outputs) {
@@ -2872,10 +2981,90 @@ void primitive_inst::prepare_primitive() {
 
     // Replace multiple events with single grouped event in case of barriers synchronization to prevent `_last_barrier_ev` usage as a dependency
     // event of optimized_out instance's users, which may lead to unwanted extra synchronization of CPU impls with GPU kernels
-    if (get_node().is_in_shape_of_subgraph() && can_be_optimized() && _impl_params->dep_events.size() > 1 && out_of_order_queue) {
+    if (get_node().is_in_shape_of_subgraph() && can_be_optimized() && _impl_params->dep_events.size() > 1 &&
+        get_network().get_stream().get_queue_type() == QueueTypes::out_of_order) {
         auto grouped_ev = get_network().get_stream().group_events(_impl_params->dep_events);
         _impl_params->dep_events = {grouped_ev};
     }
+}
+
+void primitive_inst::verify_frozen_prepare() {
+    const auto prev_impl = _impl.get();
+    const bool prev_dynamic = _impl ? _impl->is_dynamic() : false;
+    const bool prev_optimized = can_be_optimized();
+    const auto prev_in_layouts = _impl_params->input_layouts;
+    const auto prev_out_layouts = _impl_params->output_layouts;
+    const auto prev_flags = _impl_params->flags;
+    const auto prev_shape_info = _shape_info_memory ? _shape_info_memory->buffer_ptr() : nullptr;
+    const bool prev_use_unfused = _use_unfused_subgraph;
+    const bool prev_mem_allocated = _mem_allocated;
+    std::vector<const void*> prev_intermediates;
+    prev_intermediates.reserve(_intermediates_memory.size());
+    for (const auto& mem : _intermediates_memory) {
+        prev_intermediates.push_back(mem ? mem->buffer_ptr() : nullptr);
+    }
+    std::vector<const void*> prev_outputs;
+    prev_outputs.reserve(_outputs.size());
+    for (const auto& output : _outputs) {
+        prev_outputs.push_back(output ? output->buffer_ptr() : nullptr);
+    }
+    auto dep_buffer_ptr = [](const primitive_inst* dep_inst, int32_t idx) -> const void* {
+        if (idx < 0 || static_cast<size_t>(idx) >= dep_inst->outputs_memory_count()) {
+            return nullptr;
+        }
+        auto mem = dep_inst->output_memory_ptr(idx);
+        return mem ? mem->buffer_ptr() : nullptr;
+    };
+    std::vector<const void*> prev_deps;
+    prev_deps.reserve(_deps.size());
+    for (const auto& dep : _deps) {
+        prev_deps.push_back(dep_buffer_ptr(dep.first, dep.second));
+    }
+
+    prepare_primitive();
+
+    std::string diffs;
+    auto check = [&diffs](bool equal, const std::string& what) {
+        if (!equal) {
+            diffs += (diffs.empty() ? "" : "; ") + what;
+        }
+    };
+
+    check(_impl.get() == prev_impl, "impl pointer changed");
+    check((_impl ? _impl->is_dynamic() : false) == prev_dynamic, "impl is_dynamic changed");
+    check(can_be_optimized() == prev_optimized, "can_be_optimized changed");
+    check(_impl_params->flags == prev_flags, "impl flags changed from " + prev_flags.to_string() + " to " + _impl_params->flags.to_string());
+    check(_impl_params->input_layouts.size() == prev_in_layouts.size(), "input layouts count changed");
+    for (size_t i = 0; i < prev_in_layouts.size() && i < _impl_params->input_layouts.size(); ++i) {
+        const auto& cur = _impl_params->input_layouts[i];
+        check(cur.identical(prev_in_layouts[i]),
+              "input layout[" + std::to_string(i) + "] " + prev_in_layouts[i].to_short_string() + " -> " + cur.to_short_string());
+    }
+    check(_impl_params->output_layouts.size() == prev_out_layouts.size(), "output layouts count changed");
+    for (size_t i = 0; i < prev_out_layouts.size() && i < _impl_params->output_layouts.size(); ++i) {
+        const auto& cur = _impl_params->output_layouts[i];
+        check(cur.identical(prev_out_layouts[i]),
+              "output layout[" + std::to_string(i) + "] " + prev_out_layouts[i].to_short_string() + " -> " + cur.to_short_string());
+    }
+    check(_outputs.size() == prev_outputs.size(), "outputs count changed");
+    for (size_t i = 0; i < prev_outputs.size() && i < _outputs.size(); ++i) {
+        const void* cur_ptr = _outputs[i] ? _outputs[i]->buffer_ptr() : nullptr;
+        check(cur_ptr == prev_outputs[i], "output buffer[" + std::to_string(i) + "] changed");
+    }
+    check(_deps.size() == prev_deps.size(), "dependencies count changed");
+    for (size_t i = 0; i < prev_deps.size() && i < _deps.size(); ++i) {
+        check(dep_buffer_ptr(_deps[i].first, _deps[i].second) == prev_deps[i],
+              "dependency[" + std::to_string(i) + "] buffer of " + _deps[i].first->id() + " changed");
+    }
+    check((_shape_info_memory ? _shape_info_memory->buffer_ptr() : nullptr) == prev_shape_info, "shape_info memory changed");
+    check(_use_unfused_subgraph == prev_use_unfused, "use_unfused_subgraph changed");
+    check(_mem_allocated == prev_mem_allocated, "mem_allocated changed");
+    check(_intermediates_memory.size() == prev_intermediates.size(), "intermediates count changed");
+    for (size_t i = 0; i < prev_intermediates.size() && i < _intermediates_memory.size(); ++i) {
+        check((_intermediates_memory[i] ? _intermediates_memory[i]->buffer_ptr() : nullptr) == prev_intermediates[i],
+              "intermediate[" + std::to_string(i) + "] buffer changed");
+    }
+    OPENVINO_ASSERT(diffs.empty(), "[GPU][OV_GPU_FROZEN_VERIFY] ", id(), " : prepare_primitive() changed the frozen state: ", diffs);
 }
 
 void primitive_inst::execute() {

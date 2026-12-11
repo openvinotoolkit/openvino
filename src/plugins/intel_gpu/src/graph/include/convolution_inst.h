@@ -131,6 +131,7 @@ class typed_primitive_inst<convolution> : public typed_primitive_inst_base<convo
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(convolution_node const& node, kernel_impl_params const& impl_param);
     static layout calc_output_layout(convolution_node const& node, kernel_impl_params const& impl_param);

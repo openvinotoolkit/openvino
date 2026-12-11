@@ -329,6 +329,18 @@ public:
     void reset_out_event();
 
     void prepare_primitive();
+    // Set to true by the primitives which can replay prepare_primitive() results across iterations with unchanged shapes.
+    virtual bool supports_prepare_skip() const {
+        return false;
+    }
+    // Computed once in network::build_insts_deps(), after all users are known: the graph is compatible with the prepare-skip.
+    void init_prepare_skip_static();
+    // True when prepare_primitive() is guaranteed to be a no-op for the current iteration, so only its events are wired.
+    bool can_skip_prepare() const;
+    // Only the part of prepare_primitive() which sets up the dependency/out events.
+    void prepare_events_only();
+    // Runs prepare_primitive() and asserts that it changed nothing which the prepare-skip would have skipped.
+    void verify_frozen_prepare();
     void execute();
     void init_kernels(const kernels_cache& kernels_cache) {
         _impl->init_kernels(kernels_cache, *_impl_params);
@@ -426,6 +438,7 @@ protected:
     bool _allocation_done_by_other = false;
     bool _output_reallocation_requested = false;
     bool _use_shared_kernels = false;
+    bool _can_skip_prepare_static = false;
     std::unique_ptr<kernel_impl_params> _impl_params;
     std::shared_ptr<primitive_impl> _impl;
     std::shared_ptr<ImplementationsFactory> _impls_factory = nullptr;
@@ -513,7 +526,7 @@ protected:
     virtual void update_weights();
 
     static void fill_shape_info_data(const layout& runtime_layout, const layout& node_layout, int32_t* shape_info_ptr, size_t& offset);
-    bool use_async_compilation();
+    bool use_async_compilation() const;
     // if primitive_inst doesn't replace impl to new impl(static impl with opt kerenl or dynamic impl), return false
     void update_impl(bool use_async_compilation);
     bool try_bind_remote_permute_output(const layout& actual_layout);

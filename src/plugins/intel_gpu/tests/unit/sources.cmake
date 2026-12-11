@@ -6,6 +6,7 @@
 set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/bounded_shape_mem_alloc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/deconv_quantize_kernel_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/frozen_prepare_skip_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/is_valid_fusion_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/memory_realloc_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dynamic_execution/optimized_out_execution_test.cpp

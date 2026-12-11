@@ -29,6 +29,7 @@ class typed_primitive_inst<rms> : public typed_primitive_inst_base<rms> {
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(rms_node const& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(rms_node const& node, const kernel_impl_params& impl_params);

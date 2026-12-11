@@ -1,0 +1,885 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "test_utils.h"
+
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/assign.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/read_value.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
+#include <intel_gpu/primitives/reshape.hpp>
+
+#include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/plugin/variable_state.hpp"
+#include "primitive_inst.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace cldnn;
+using namespace ::tests;
+
+namespace {
+
+// Frozen prepare-skip keeps the prepared execution context of every executed node until its inputs change.
+// These tests pin the expected behaviour: steady state skips prepare and stays bitwise equal to an eager
+// (OV_GPU_DISABLE_FROZEN_PREPARE=1) reference network, while shape / buffer / variable changes re-prepare.
+constexpr const char* disable_env = "OV_GPU_DISABLE_FROZEN_PREPARE";
+constexpr const char* verify_env = "OV_GPU_FROZEN_VERIFY";
+
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value)
+        ::setenv(name, value, 1);
+    else
+        ::unsetenv(name);
+#endif
+}
+
+// Sets an environment variable for the lifetime of the guard and restores the previous value afterwards.
+// The variables are read in the network constructor, so the guard has to cover network construction.
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(const std::string& name, const char* value) : m_name(name) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_prev = prev;
+            m_had_prev = true;
+        }
+        set_env_var(m_name.c_str(), value);
+    }
+
+    ~ScopedEnvVar() { set_env_var(m_name.c_str(), m_had_prev ? m_prev.c_str() : nullptr); }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
+
+// Dump options disable the Frozen path, so the assertions below cannot be observed with them enabled.
+bool has_debug_dump_env() {
+    const auto getenv_flag = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    };
+    return getenv_flag("OV_GPU_DUMP_GRAPHS") ||
+           getenv_flag("OV_GPU_DUMP_SOURCES") ||
+           getenv_flag("OV_GPU_DUMP_RAW_KERNELS") ||
+           getenv_flag("OV_GPU_DUMP_PROFILING_DATA_PATH") ||
+           getenv_flag("OV_GPU_GRAPH_DUMP_PATH") ||
+           getenv_flag("OV_GPU_DUMP_LAYER") ||
+           getenv_flag("OV_GPU_AVERAGE_COUNTERS");
+}
+
+ExecutionConfig prepare_skip_config(QueueTypes queue_type = QueueTypes::in_order, bool enable_profiling = false) {
+    auto config = get_test_default_config(get_test_engine());
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    if (queue_type == QueueTypes::out_of_order) {
+        // oneDNN forces QueueTypes::in_order on IMMAD/XMX GPUs; it must be user-set to stay disabled.
+        config.set_user_property(ov::intel_gpu::use_onednn(false));
+    }
+    config.set_property(ov::intel_gpu::queue_type(queue_type));
+    config.set_property(ov::enable_profiling(enable_profiling));
+    return config;
+}
+
+std::vector<float> make_values(size_t count, size_t iteration) {
+    std::vector<float> values(count);
+    for (size_t i = 0; i < count; ++i) {
+        const float quantized = static_cast<float>((i + iteration * 37) % 101) * 0.5f - 25.f;
+        values[i] = quantized + static_cast<float>(iteration) * 0.125f;
+    }
+    return values;
+}
+
+std::vector<float> read_output(network& net, const primitive_id& id) {
+    net.get_stream().finish();
+    auto output = net.get_output_memory(id);
+    mem_lock<float, mem_lock_type::read> lock(output, net.get_stream());
+    return std::vector<float>(lock.begin(), lock.end());
+}
+
+void expect_bitwise_equal(const std::vector<float>& actual,
+                          const std::vector<float>& expected,
+                          const std::string& step) {
+    ASSERT_EQ(actual.size(), expected.size()) << step;
+    if (std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) != 0) {
+        size_t first_diff = 0;
+        while (first_diff < actual.size() && std::memcmp(&actual[first_diff], &expected[first_diff], sizeof(float)) == 0) {
+            ++first_diff;
+        }
+        FAIL() << "Frozen prepare-skip output is not bitwise equal to the eager reference: " << step
+               << " (first diff at idx " << first_diff << ": actual=" << actual[first_diff]
+               << " expected=" << expected[first_diff] << ")";
+    }
+}
+
+// Copies new values into the buffer the network already holds, so the input buffer is kept and an
+// unchanged shape can take the Frozen path.
+void refill_input(network& net, const primitive_id& id, const std::vector<float>& values) {
+    auto mem = net.get_primitive(id)->output_memory_ptr();
+    ASSERT_NE(mem, nullptr);
+    ASSERT_EQ(mem->get_layout().count(), values.size());
+    mem_lock<float, mem_lock_type::write> lock(mem, net.get_stream());
+    std::copy(values.begin(), values.end(), lock.begin());
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Steady state topology: input_layout -> fully_connected -> eltwise(bias) -> activation
+// ---------------------------------------------------------------------------------------------------
+constexpr int64_t hidden = 32;
+
+topology make_static_fc_topology(float bias_value) {
+    auto& engine = get_test_engine();
+    auto weights_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> weights(weights_mem->get_layout().count());
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = static_cast<float>((i % 17) + 1) * 0.01f;
+    set_values(weights_mem, weights);
+
+    auto bias_mem = engine.allocate_memory({{hidden}, data_types::f32, format::bfyx});
+    set_values(bias_mem, std::vector<float>(hidden, bias_value));
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, hidden}, data_types::f32, format::bfyx}),
+                    data("weight", weights_mem),
+                    data("bias_const", bias_mem),
+                    fully_connected("fc", input_info("input"), "weight", "", 2),
+                    eltwise("add_bias", input_info("fc"), input_info("bias_const"), eltwise_mode::sum),
+                    activation("act", input_info("add_bias"), activation_func::relu));
+}
+
+// input_layout(static shape) -> fully_connected -> eltwise(bias) -> eltwise(scale) -> activation.
+// 'fc' consumes the network input and so is Live by construction, while 'add_bias' neither consumes the input
+// directly nor produces a network output, so it is a Frozen node unrelated to the input rebind.
+topology make_static_input_topology(float bias_value) {
+    auto& engine = get_test_engine();
+    auto weights_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> weights(weights_mem->get_layout().count());
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = static_cast<float>((i % 17) + 1) * 0.01f;
+    set_values(weights_mem, weights);
+
+    auto bias_mem = engine.allocate_memory({{hidden}, data_types::f32, format::bfyx});
+    set_values(bias_mem, std::vector<float>(hidden, bias_value));
+
+    auto scale_mem = engine.allocate_memory({{hidden}, data_types::f32, format::bfyx});
+    std::vector<float> scale(hidden);
+    for (size_t i = 0; i < scale.size(); ++i)
+        scale[i] = 1.f + static_cast<float>(i % 3) * 0.5f;
+    set_values(scale_mem, scale);
+
+    return topology(input_layout("input", layout{{1, hidden}, data_types::f32, format::bfyx}),
+                    data("weight", weights_mem),
+                    data("bias_const", bias_mem),
+                    data("scale_const", scale_mem),
+                    fully_connected("fc", input_info("input"), "weight", "", 2),
+                    eltwise("add_bias", input_info("fc"), input_info("bias_const"), eltwise_mode::sum),
+                    eltwise("scale", input_info("add_bias"), input_info("scale_const"), eltwise_mode::prod),
+                    activation("act", input_info("scale"), activation_func::relu));
+}
+
+// input_layout -> fully_connected -> eltwise(bias) -> activation, with a dynamic feature dimension so that a
+// Prefill (N x H) <-> Decode (1 x H) switch changes the shape of the whole cone.
+topology make_dynamic_fc_topology() {
+    auto& engine = get_test_engine();
+    auto weights_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> weights(weights_mem->get_layout().count());
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = (static_cast<float>(i * 37 % 23) / 23.f - 0.5f) * 0.02f;
+    set_values(weights_mem, weights);
+
+    auto bias_mem = engine.allocate_memory({{hidden}, data_types::f32, format::bfyx});
+    set_values(bias_mem, std::vector<float>(hidden, 0.125f));
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, -1}, data_types::f32, format::bfyx}),
+                    data("weight", weights_mem),
+                    data("bias_const", bias_mem),
+                    fully_connected("fc", input_info("input"), "weight", "", 2),
+                    eltwise("add_bias", input_info("fc"), input_info("bias_const"), eltwise_mode::sum),
+                    activation("act", input_info("add_bias"), activation_func::relu));
+}
+
+// input_layout -> eltwise -> reshape(constant target shape) -> eltwise -> activation
+// The constant-shape reshape aliases its input buffer (cbo) across dynamic batch shapes.
+topology make_cbo_alias_topology() {
+    auto& engine = get_test_engine();
+
+    auto scale_mem = engine.allocate_memory({{1, 1, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> scale(hidden);
+    for (size_t i = 0; i < scale.size(); ++i)
+        scale[i] = 1.f + static_cast<float>(i % 5) * 0.25f;
+    set_values(scale_mem, scale);
+
+    auto shift_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(shift_mem, std::vector<float>(hidden, 1.5f));
+
+    return topology(input_layout("input", layout{ov::PartialShape{-1, 4, hidden}, data_types::f32, format::bfyx}),
+                    data("scale_const", scale_mem),
+                    data("shift_const", shift_mem),
+                    eltwise("scale", input_info("input"), input_info("scale_const"), eltwise_mode::prod),
+                    reshape("reshape", input_info("scale"), true, {-1, hidden}, ov::PartialShape{-1, hidden}),
+                    eltwise("shift", input_info("reshape"), input_info("shift_const"), eltwise_mode::sum),
+                    activation("act", input_info("shift"), activation_func::relu));
+}
+
+// read_value -> eltwise(+ input) -> eltwise(+ bias) -> activation -> assign & output.
+// Each inference accumulates the input into the variable state and exposes the result.
+const std::string state_var_id = "frozen_prepare_skip_state";
+
+topology make_stateful_topology() {
+    auto& engine = get_test_engine();
+    const auto var_layout = layout{{1, hidden}, data_types::f32, format::bfyx};
+
+    auto bias_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(bias_mem, std::vector<float>(hidden, 0.25f));
+
+    return topology(input_layout("input", var_layout),
+                    input_layout("init", var_layout),
+                    data("bias_const", bias_mem),
+                    read_value("state", {input_info("init")}, state_var_id, {var_layout}),
+                    eltwise("add_in", input_info("state"), input_info("input"), eltwise_mode::sum),
+                    eltwise("add", input_info("add_in"), input_info("bias_const"), eltwise_mode::sum),
+                    activation("act", input_info("add"), activation_func::relu),
+                    assign("assign_state", {input_info("act")}, state_var_id, var_layout),
+                    reorder("output", input_info("act"), format::bfyx, data_types::f32));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------------
+TEST(frozen_prepare_skip_test, steady_state_skips_prepare_and_matches_eager_bitwise) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    network::ptr eager;
+    network::ptr frozen;
+    {
+        ScopedEnvVar disable(disable_env, "1");
+        eager = std::make_shared<network>(engine, make_static_fc_topology(0.5f), prepare_skip_config());
+    }
+    {
+        ScopedEnvVar disable(disable_env, "0");
+        frozen = std::make_shared<network>(engine, make_static_fc_topology(0.5f), prepare_skip_config());
+    }
+
+    auto input_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+    set_values(input_mem, make_values(static_cast<size_t>(hidden) * hidden, 0));
+    eager->set_input_data("input", input_mem);
+    frozen->set_input_data("input", input_mem);
+
+    constexpr size_t iterations = 4;
+    for (size_t iter = 0; iter < iterations; ++iter) {
+        if (iter > 0) {
+            // Same buffer, new content: the input stays in place, so the Frozen path can be taken.
+            const auto values = make_values(static_cast<size_t>(hidden) * hidden, iter);
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        }
+
+        std::map<primitive_id, network_output> outputs;
+        OV_ASSERT_NO_THROW(outputs = frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        expect_bitwise_equal(read_output(*frozen, "act"),
+                             read_output(*eager, "act"),
+                             "iteration " + std::to_string(iter));
+
+        const std::string step = "iteration " + std::to_string(iter);
+        if (iter == 0)
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step << ": initial full prepare";
+        else
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+        // The eager reference never takes the Frozen path.
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << step;
+    }
+}
+
+TEST(frozen_prepare_skip_test, shape_change_invalidates_and_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_dynamic_fc_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    struct step_desc {
+        int64_t len;  // sequence length: shape A = Prefill, shape B = Decode
+        bool expect_skips;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {8, false, "step 0: shape A, initial full prepare"},
+        {8, true, "step 1: shape A, steady state"},
+        {1, false, "step 2: shape B invalidates the frozen cone"},
+        {1, true, "step 3: shape B self-heals back to Frozen"},
+        {8, false, "step 4: shape A invalidates again"},
+        {8, true, "step 5: shape A self-heals back to Frozen"},
+    };
+
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const auto values = make_values(static_cast<size_t>(desc.len) * hidden, step);
+        const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+        if (same_shape_as_prev) {
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        } else {
+            for (auto* net : {frozen.get(), eager.get()}) {
+                auto mem = engine.allocate_memory({{desc.len, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_out = read_output(*frozen, "act");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "act"), desc.name);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.len) * hidden) << desc.name;
+
+        if (desc.expect_skips)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << desc.name;
+    }
+}
+
+TEST(frozen_prepare_skip_test, cbo_alias_chain_and_reshape_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_cbo_alias_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    const int64_t inner = 4 * hidden;
+    struct step_desc {
+        int64_t len;
+        bool expect_skips;
+        const char* name;
+    };
+    const std::vector<step_desc> steps = {
+        {4, false, "shape A full prepare"},
+        {4, true, "shape A steady state over the aliased reshape"},
+        {1, false, "shape B invalidates reshape chain"},
+        {1, true, "shape B steady state"},
+        {4, false, "shape A again"},
+        {4, true, "shape A steady state again"},
+    };
+
+    for (size_t step = 0; step < steps.size(); ++step) {
+        const auto& desc = steps[step];
+        const auto values = make_values(static_cast<size_t>(desc.len) * inner, step + 3);
+        const bool same_shape_as_prev = step > 0 && steps[step - 1].len == desc.len;
+        if (same_shape_as_prev) {
+            refill_input(*frozen, "input", values);
+            refill_input(*eager, "input", values);
+        } else {
+            for (auto* net : {frozen.get(), eager.get()}) {
+                auto mem = engine.allocate_memory({{desc.len, 4, hidden}, data_types::f32, format::bfyx});
+                set_values(mem, values);
+                net->set_input_data("input", mem);
+            }
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+
+        const auto frozen_out = read_output(*frozen, "act");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "act"), desc.name);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(desc.len) * inner) << desc.name;
+
+        if (desc.expect_skips)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << desc.name;
+    }
+}
+
+TEST(frozen_prepare_skip_test, frozen_verify_mode_zero_diff) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager, bool profiling) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_dynamic_fc_topology(), prepare_skip_config(QueueTypes::in_order, profiling));
+        return net;
+    };
+    auto frozen = make_net(false, false);
+    auto eager = make_net(true, false);
+    // Cross-check against an eager network with a different execution path (profiling events).
+    auto eager_profiling = make_net(true, true);
+
+    const auto set_new_input = [&](network& net, int64_t len, const std::vector<float>& values) {
+        auto mem = engine.allocate_memory({{len, hidden}, data_types::f32, format::bfyx});
+        set_values(mem, values);
+        net.set_input_data("input", mem);
+    };
+
+    const auto run_all = [&](const std::string& step) {
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        OV_ASSERT_NO_THROW(eager_profiling->execute());
+        const auto reference = read_output(*eager, "act");
+        expect_bitwise_equal(read_output(*frozen, "act"), reference, step);
+        // Profiling only adds events, the numbers must not change.
+        expect_bitwise_equal(read_output(*eager_profiling, "act"), reference, step);
+    };
+
+    // Step 0: shape A, initial full prepare.
+    const auto values_a = make_values(static_cast<size_t>(hidden) * hidden, 11);
+    for (auto* net : {frozen.get(), eager.get(), eager_profiling.get()})
+        set_new_input(*net, hidden, values_a);
+    run_all("initial full prepare");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u);
+
+    // Step 1: steady state on the same buffer.
+    for (auto* net : {frozen.get(), eager.get(), eager_profiling.get()})
+        refill_input(*net, "input", make_values(static_cast<size_t>(hidden) * hidden, 12));
+    run_all("steady state after initial prepare");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u);
+
+    // Step 2: shape switch.
+    for (auto* net : {frozen.get(), eager.get(), eager_profiling.get()})
+        set_new_input(*net, 1, make_values(hidden, 13));
+    run_all("shape switch");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u);
+
+    // Step 3: external buffer rebind with the same shape - localized MEMORY_CHANGED only re-prepares
+    // the direct consumer ('fc'), while downstream nodes ('add_bias') whose own input buffer/shape
+    // did not change remain Frozen under OV_GPU_FROZEN_VERIFY=1.
+    for (auto* net : {frozen.get(), eager.get(), eager_profiling.get()})
+        set_new_input(*net, 1, make_values(hidden, 14));
+    run_all("external buffer rebind");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u);
+
+    // Step 4: steady state after the rebind - full Frozen skip count restored.
+    for (auto* net : {frozen.get(), eager.get(), eager_profiling.get()})
+        refill_input(*net, "input", make_values(hidden, 15));
+    run_all("steady state after rebind");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u);
+}
+
+TEST(frozen_prepare_skip_test, localized_input_rebind_preserves_unrelated_frozen_branch) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    auto weights_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+    std::vector<float> weights(weights_mem->get_layout().count());
+    for (size_t i = 0; i < weights.size(); ++i)
+        weights[i] = (static_cast<float>(i * 13 % 19) / 19.f - 0.5f) * 0.02f;
+    set_values(weights_mem, weights);
+
+    auto bias_mem = engine.allocate_memory({{hidden}, data_types::f32, format::bfyx});
+    set_values(bias_mem, std::vector<float>(hidden, 0.25f));
+
+    // Two independent input branches merged at output:
+    //   branch A (steady): input_a -> fc_a -> add_a -> merge (output)
+    //   branch B (rebound every step): input_b -> act_b -> merge (output)
+    auto make_two_branch_topology = [&]() {
+        return topology(input_layout("input_a", layout{ov::PartialShape{-1, hidden}, data_types::f32, format::bfyx}),
+                        input_layout("input_b", layout{ov::PartialShape{-1, hidden}, data_types::f32, format::bfyx}),
+                        data("weight", weights_mem),
+                        data("bias_const", bias_mem),
+                        fully_connected("fc_a", input_info("input_a"), "weight", "", 2),
+                        eltwise("add_a", input_info("fc_a"), input_info("bias_const"), eltwise_mode::sum),
+                        activation("act_b", input_info("input_b"), activation_func::relu),
+                        eltwise("merge", input_info("add_a"), input_info("act_b"), eltwise_mode::sum));
+    };
+
+    network::ptr frozen;
+    network::ptr eager;
+    {
+        ScopedEnvVar disable(disable_env, "0");
+        frozen = std::make_shared<network>(engine, make_two_branch_topology(), prepare_skip_config());
+    }
+    {
+        ScopedEnvVar disable(disable_env, "1");
+        eager = std::make_shared<network>(engine, make_two_branch_topology(), prepare_skip_config());
+    }
+
+    auto mem_a = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    auto mem_b0 = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(mem_a, make_values(hidden, 1));
+    set_values(mem_b0, make_values(hidden, 2));
+    for (auto* net : {frozen.get(), eager.get()}) {
+        net->set_input_data("input_a", mem_a);
+        net->set_input_data("input_b", mem_b0);
+    }
+
+    // Step 0: initial full prepare.
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "merge"), read_output(*eager, "merge"), "two-branch step 0");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u);
+
+    // Steps 1..3: rebind ONLY input_b to a brand-new buffer every step (mimicking attention_mask rebind);
+    // input_a's branch (fc_a, add_a) must stay Frozen while act_b re-prepares with the new buffer.
+    for (size_t iter = 1; iter <= 3; ++iter) {
+        const auto vals_a = make_values(hidden, 10 + iter);
+        refill_input(*frozen, "input_a", vals_a);
+        refill_input(*eager, "input_a", vals_a);
+
+        const auto vals_b = make_values(hidden, 20 + iter);
+        for (auto* net : {frozen.get(), eager.get()}) {
+            auto fresh_b = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+            set_values(fresh_b, vals_b);
+            net->set_input_data("input_b", fresh_b);
+        }
+
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        expect_bitwise_equal(read_output(*frozen, "merge"), read_output(*eager, "merge"), "two-branch step " + std::to_string(iter));
+        EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "unrelated branch must remain Frozen on step " << iter;
+    }
+}
+
+TEST(frozen_prepare_skip_test, out_of_order_queue_and_profiling_disable_frozen) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    auto& engine = get_test_engine();
+    struct variant {
+        QueueTypes queue_type;
+        bool profiling;
+        const char* name;
+    };
+    const std::vector<variant> variants = {
+        {QueueTypes::out_of_order, false, "out-of-order queue"},
+        {QueueTypes::in_order, true, "profiling enabled"},
+    };
+
+    for (const auto& v : variants) {
+        // The networks of a previous variant must be gone before the next one is built.
+        const auto make_net = [&](bool eager, const ExecutionConfig& config) {
+            network::ptr net;
+            ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+            net = std::make_shared<network>(engine, make_static_fc_topology(0.5f), config);
+            return net;
+        };
+        const auto config = prepare_skip_config(v.queue_type, v.profiling);
+        auto frozen = make_net(false, config);
+        auto eager = make_net(true, config);
+        ASSERT_EQ(frozen->get_stream().get_queue_type(), v.queue_type) << v.name;
+
+        auto input_mem = engine.allocate_memory({{hidden, hidden}, data_types::f32, format::bfyx});
+        set_values(input_mem, make_values(static_cast<size_t>(hidden) * hidden, 0));
+        frozen->set_input_data("input", input_mem);
+        eager->set_input_data("input", input_mem);
+
+        for (size_t iter = 0; iter < 4; ++iter) {
+            if (iter > 0) {
+                const auto values = make_values(static_cast<size_t>(hidden) * hidden, iter);
+                refill_input(*frozen, "input", values);
+                refill_input(*eager, "input", values);
+            }
+            OV_ASSERT_NO_THROW(frozen->execute());
+            OV_ASSERT_NO_THROW(eager->execute());
+
+            const std::string step = std::string(v.name) + ", iteration " + std::to_string(iter);
+            expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), step);
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+        }
+    }
+}
+
+TEST(frozen_prepare_skip_test, stateful_reset_state_with_frozen_verify) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU",
+                                                                      std::vector<cldnn::device::ptr>{engine.get_device()});
+    const auto var_layout = layout{{1, hidden}, data_types::f32, format::bfyx};
+
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_stateful_topology(), prepare_skip_config());
+        auto variable = std::make_shared<ov::intel_gpu::VariableState>(ov::intel_gpu::VariableStateInfo{state_var_id, var_layout},
+                                                                     context,
+                                                                     net->get_shape_predictor());
+        net->set_variable(state_var_id, variable);
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    auto init_mem = engine.allocate_memory(var_layout);
+    set_values(init_mem, std::vector<float>(hidden, 0.f));
+    auto input_mem = engine.allocate_memory(var_layout);
+    set_values(input_mem, make_values(hidden, 0));
+    for (auto* net : {frozen.get(), eager.get()}) {
+        net->set_input_data("init", init_mem);
+        net->set_input_data("input", input_mem);
+    }
+
+    const auto run_step = [&](const std::string& step, bool expect_skips) {
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        expect_bitwise_equal(read_output(*frozen, "output"), read_output(*eager, "output"), step);
+        if (expect_skips)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+    };
+
+    const auto refill_both = [&](size_t step) {
+        const auto values = make_values(hidden, step);
+        refill_input(*frozen, "input", values);
+        refill_input(*eager, "input", values);
+    };
+
+    // Step 0: initial full prepare, the variable is loaded and updated by the network itself.
+    run_step("initial state", false);
+    // Steps 1..2: steady state reads the variable assigned by the previous inference.
+    for (size_t step = 1; step <= 2; ++step) {
+        refill_both(step);
+        run_step("steady state " + std::to_string(step), true);
+    }
+
+    // Step 3: reset the variable through the state object; both networks must agree afterwards
+    // under OV_GPU_FROZEN_VERIFY=1.
+    for (auto* net : {frozen.get(), eager.get()})
+        OV_ASSERT_NO_THROW(net->get_variables().at(state_var_id)->reset());
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "output"), read_output(*eager, "output"), "after variable reset");
+
+    // Steps 4..6: keep running, the network must self-heal back into the Frozen path.
+    for (size_t step = 3; step <= 5; ++step) {
+        refill_both(step + 10);
+        run_step("steady state after reset " + std::to_string(step), true);
+    }
+}
+
+// A brand-new input buffer on a static-shape topology: the input consumer ('fc') always has has_mutable_input() == true,
+// while the downstream Frozen node ('add_bias') is unrelated to the input buffer and must stay Frozen.
+TEST(frozen_prepare_skip_test, static_input_rebind_matches_eager_bitwise) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_static_input_topology(0.5f), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    constexpr size_t count = static_cast<size_t>(hidden);
+    auto input_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(input_mem, make_values(count, 0));
+    frozen->set_input_data("input", input_mem);
+    eager->set_input_data("input", input_mem);
+
+    const auto run_step = [&](const std::string& step) {
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        const auto frozen_out = read_output(*frozen, "act");
+        expect_bitwise_equal(frozen_out, read_output(*eager, "act"), step);
+        EXPECT_EQ(frozen_out.size(), static_cast<size_t>(hidden)) << step;
+    };
+
+    // Step 0: initial full prepare.
+    run_step("step 0: initial full prepare");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << "step 0: initial full prepare";
+
+    // Step 1: steady state on the same buffer.
+    refill_input(*frozen, "input", make_values(count, 1));
+    refill_input(*eager, "input", make_values(count, 1));
+    run_step("step 1: steady state");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 1: steady state";
+
+    // Step 2: brand-new input buffer with different values. 'fc' is re-prepared as a mutable-input consumer,
+    // 'add_bias' and the nodes below it keep their prepared state.
+    for (auto* net : {frozen.get(), eager.get()}) {
+        auto fresh = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+        set_values(fresh, make_values(count, 2));
+        net->set_input_data("input", fresh);
+    }
+    run_step("step 2: new input buffer");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 2: unrelated downstream node must remain Frozen";
+
+    // Step 3: same buffer again, the whole cone is Frozen again.
+    refill_input(*frozen, "input", make_values(count, 3));
+    refill_input(*eager, "input", make_values(count, 3));
+    run_step("step 3: steady state after the rebind");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 3: steady state after the rebind";
+}
+
+// Re-binding the network output buffer invalidates the replay recording, so the next execution is a full prepare,
+// and the one after it falls back into the Frozen path.
+TEST(frozen_prepare_skip_test, output_memory_rebind_invalidates_and_self_heals) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_static_fc_topology(0.5f), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    constexpr size_t count = static_cast<size_t>(hidden);
+    auto input_mem = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+    set_values(input_mem, make_values(count, 0));
+    frozen->set_input_data("input", input_mem);
+    eager->set_input_data("input", input_mem);
+
+    const auto run_step = [&](const std::string& step, bool expect_skips) {
+        OV_ASSERT_NO_THROW(frozen->execute());
+        OV_ASSERT_NO_THROW(eager->execute());
+        expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), step);
+        if (expect_skips)
+            EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+        else
+            EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << step;
+    };
+
+    // Step 0: initial full prepare.
+    run_step("step 0: initial full prepare", false);
+
+    // Step 1: steady state.
+    refill_input(*frozen, "input", make_values(count, 1));
+    refill_input(*eager, "input", make_values(count, 1));
+    run_step("step 1: steady state", true);
+
+    // Step 2: new output buffer with the layout the graph produces - every node is re-prepared.
+    for (auto* net : {frozen.get(), eager.get()}) {
+        auto new_out = engine.allocate_memory({{1, hidden}, data_types::f32, format::bfyx});
+        {
+            mem_lock<float, mem_lock_type::write> lock(new_out, net->get_stream());
+            std::fill(lock.begin(), lock.end(), 0.f);
+        }
+        net->set_output_memory("act", new_out);
+    }
+    run_step("step 2: output buffer rebind", false);
+
+    // Step 3: same input buffer again, the network self-heals into the Frozen path.
+    refill_input(*frozen, "input", make_values(count, 2));
+    refill_input(*eager, "input", make_values(count, 2));
+    run_step("step 3: steady state after the output rebind", true);
+}
+
+// An exception thrown by prepare_primitive() (here: an FC feature dimension that does not match the weight) forces a
+// full prepare on the retry. The input flags produced before the exception are not discarded, so the retry is correct.
+TEST(frozen_prepare_skip_test, exception_forces_full_prepare_and_recovers_on_retry) {
+    if (has_debug_dump_env())
+        GTEST_SKIP() << "Dump options disable the Frozen prepare-skip path";
+
+    ScopedEnvVar verify(verify_env, "1");
+
+    auto& engine = get_test_engine();
+    const auto make_net = [&](bool eager) {
+        network::ptr net;
+        ScopedEnvVar disable(disable_env, eager ? "1" : "0");
+        net = std::make_shared<network>(engine, make_dynamic_fc_topology(), prepare_skip_config());
+        return net;
+    };
+    auto frozen = make_net(false);
+    auto eager = make_net(true);
+
+    const auto set_new_input = [&](network& net, int64_t len, size_t iteration) {
+        auto mem = engine.allocate_memory({{len, hidden}, data_types::f32, format::bfyx});
+        set_values(mem, make_values(static_cast<size_t>(len) * hidden, iteration));
+        net.set_input_data("input", mem);
+    };
+    const auto refill_both = [&](size_t iteration) {
+        const auto values = make_values(static_cast<size_t>(4) * hidden, iteration);
+        refill_input(*frozen, "input", values);
+        refill_input(*eager, "input", values);
+    };
+
+    // Step 0: valid decode shape, initial full prepare.
+    for (auto* net : {frozen.get(), eager.get()})
+        set_new_input(*net, 1, 0);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "step 0: initial full prepare");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << "step 0: initial full prepare";
+
+    // Step 1: valid decode shape, steady state.
+    refill_input(*frozen, "input", make_values(hidden, 1));
+    refill_input(*eager, "input", make_values(hidden, 1));
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "step 1: steady state");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 1: steady state";
+
+    // Step 2: FC rejects a feature dimension that does not match its {hidden, hidden} weight.
+    {
+        auto bad_mem = engine.allocate_memory({{1, hidden + 1}, data_types::f32, format::bfyx});
+        set_values(bad_mem, make_values(static_cast<size_t>(hidden + 1), 2));
+        frozen->set_input_data("input", bad_mem);
+    }
+    EXPECT_ANY_THROW(frozen->execute()) << "step 2: the invalid feature dimension must throw";
+
+    // Step 3: retry with another valid shape - the forced full prepare runs and the result must match eager.
+    for (auto* net : {frozen.get(), eager.get()})
+        set_new_input(*net, 4, 3);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "step 3: retry after the exception");
+    EXPECT_EQ(frozen->get_last_frozen_prepare_skips(), 0u) << "step 3: full prepare forced after the exception";
+    EXPECT_EQ(eager->get_last_frozen_prepare_skips(), 0u) << "step 3: full prepare forced after the exception";
+
+    // Step 4: steady state on the retried shape, the Frozen path self-heals.
+    refill_both(4);
+    OV_ASSERT_NO_THROW(frozen->execute());
+    OV_ASSERT_NO_THROW(eager->execute());
+    expect_bitwise_equal(read_output(*frozen, "act"), read_output(*eager, "act"), "step 4: steady state after retry");
+    EXPECT_GT(frozen->get_last_frozen_prepare_skips(), 0u) << "step 4: steady state after retry";
+}
+
+}  // namespace

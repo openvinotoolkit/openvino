@@ -38,6 +38,7 @@ class typed_primitive_inst<swiglu> : public typed_primitive_inst_base<swiglu> {
     using parent::parent;
 
 public:
+    bool supports_prepare_skip() const override { return true; }
     template<typename ShapeType>
     static std::vector<layout> calc_output_layouts(swiglu_node const& /*node*/, const kernel_impl_params& impl_params);
     static layout calc_output_layout(swiglu_node const& node, kernel_impl_params const& impl_params);

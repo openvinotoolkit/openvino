@@ -179,6 +179,10 @@ public:
     void validate_primitives();
     void preallocate_shape_info_buffers();
     void set_arguments();
+    /// @brief Number of primitives that skipped prepare_primitive() via the Frozen fast path in the last execute_impl() call.
+    size_t get_last_frozen_prepare_skips() const {
+        return _last_frozen_prepare_skips;
+    }
     // Implementation specific calls
     bool does_node_need_lockable_output(const primitive_id& id) const;
     // Returns whether the buffer of network output `output_id` may be the buffer of network input `input_id`.
@@ -276,6 +280,11 @@ private:
     bool _enable_profiling = false;
     bool _reset_arguments;
     bool _reuse_variable_mem = false;
+    // The prepare-skip is enabled only from the second execution of the same graph state, see execute_impl()
+    bool _force_full_prepare = true;
+    bool _frozen_verify = false;
+    bool _disable_frozen_prepare = false;
+    size_t _last_frozen_prepare_skips = 0;
 
     /* Common memory pointer for shape_info */
     memory::ptr _shape_info_ptr;
@@ -321,6 +330,8 @@ private:
 
     /// @brief Invalidate the recording of the previous iteration
     void invalidate_recording();
+    /// @brief True when the debug caps which inspect primitives' state need the full prepare on each iteration
+    bool is_debug_dump_enabled() const;
     /// @brief Prepares record and replay session
     /// @note expects that exec_order is constructed
     void prepare_record_replay();
