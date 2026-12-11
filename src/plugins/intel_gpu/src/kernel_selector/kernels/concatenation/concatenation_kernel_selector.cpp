@@ -9,6 +9,7 @@
 #include "concatenation_kernel_b_fs_yx_fsv16.h"
 #include "concatenation_kernel_b_fs_yx_fsv32.h"
 #include "concatenation_kernel_fs_b_yx_fsv32.h"
+#include "concatenation_kernel_channels_last.h"
 
 namespace kernel_selector {
 concatenation_kernel_selector::concatenation_kernel_selector() {
@@ -18,6 +19,7 @@ concatenation_kernel_selector::concatenation_kernel_selector() {
     Attach<ConcatenationKernel_b_fs_yx_fsv16>();
     Attach<ConcatenationKernel_b_fs_yx_fsv32>();
     Attach<ConcatenationKernel_fs_b_yx_fsv32>();
+    Attach<ConcatenationKernel_channels_last>();
 }
 
 KernelsData concatenation_kernel_selector::GetBestKernels(const Params& params) const {

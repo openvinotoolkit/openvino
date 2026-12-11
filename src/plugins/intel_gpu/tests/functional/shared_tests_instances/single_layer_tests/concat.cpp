@@ -71,7 +71,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_Concat8D, ConcatLayerTest,
                                 ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         ConcatLayerTest::getTestCaseName);
 
-// 5D feature-axis concat with aligned and misaligned channel splits.
+// 5D feature-axis concat with aligned and misaligned channel splits (blocked and channels-last paths).
 std::vector<std::vector<ov::Shape>> inShapes5DFeature = {
         {{1, 32, 6, 10, 8}, {1, 24, 6, 10, 8}},
         {{1, 8, 12, 10, 8}, {1, 8, 12, 10, 8}},

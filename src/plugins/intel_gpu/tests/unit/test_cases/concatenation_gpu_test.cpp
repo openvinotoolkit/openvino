@@ -2933,7 +2933,7 @@ TEST(concat_gpu_dynamic, shape_agnostic_fsv16_misaligned_features_f16) {
     }
 }
 
-// 5D feature-axis concat through a forced kernel, including
+// 5D feature-axis concat through a forced kernel (blocked fsv16 or channels-last), including
 // channel splits that are not multiples of 16; the result must equal the plain bfzyx concat.
 struct concat_5d_forced_params {
     data_types dt;
@@ -3017,4 +3017,9 @@ INSTANTIATE_TEST_SUITE_P(concat_5d_forced_kernel, concat_5d_forced_kernel_test,
         concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {16, 5, 19}, {3, 4, 6}, 1},
         // Misaligned full_write path (>= 32 channels after offset 8); TILE_XY=2 tiles cross Y/Z boundaries
         concat_5d_forced_params{data_types::f16, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2},
-        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2}));
+        concat_5d_forced_params{data_types::f32, format::b_fs_zyx_fsv16, "concatenation_gpu_blocked", {8, 32}, {6, 3, 3}, 2},
+        concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {8, 8}, {6, 10, 8}, 1},
+        concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {3, 5, 2}, {5, 7, 9}, 2},
+        concat_5d_forced_params{data_types::f32, format::bzyxf, "concatenation_gpu_channels_last", {16, 1}, {4, 4, 4}, 1},
+        // more than 4 inputs: one kernel per input
+        concat_5d_forced_params{data_types::f16, format::bzyxf, "concatenation_gpu_channels_last", {3, 5, 2, 8, 4}, {3, 5, 7}, 2}));
