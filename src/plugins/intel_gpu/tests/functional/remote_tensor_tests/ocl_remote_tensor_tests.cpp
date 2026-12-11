@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef OV_GPU_WITH_OCL_RT
-
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -42,6 +40,10 @@ protected:
     std::shared_ptr<ov::Model> fn_ptr;
 
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+
         fn_ptr = ov::test::utils::make_split_multi_conv_concat();
     }
 };
@@ -78,6 +80,12 @@ std::ostream& operator<<(std::ostream& stream, RemoteTensorSharingType sharing_t
 
 class OVRemotePermuteOutput_Test : public ov::test::TestsCommon, public testing::WithParamInterface<bool> {
 protected:
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
+
     void* memory_handle(ov::Tensor tensor) {
         if (GetParam()) {
             auto usm_tensor = tensor.as<ov::intel_gpu::ocl::USMTensor>();
@@ -205,6 +213,9 @@ protected:
 
 public:
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         deviceName = ov::test::utils::DEVICE_GPU;
 
         const auto& [sharing_type, with_auto_batching, is_dynamic] = this->GetParam();
@@ -748,6 +759,9 @@ INSTANTIATE_TEST_SUITE_P(
         OVRemoteTensorInputBlob_Test::getTestCaseName);
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -796,6 +810,9 @@ TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
 }
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorDerivedSizeRoundTripReusesBuffer) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -828,6 +845,9 @@ TEST(OVRemoteTensorTests, smoke_cpuVaTensorDerivedSizeRoundTripReusesBuffer) {
 }
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorEmptyShapeReportsImportedSize) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -864,6 +884,9 @@ TEST(OVRemoteTensorTests, smoke_MixedTensorTypes) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto model = ov::test::behavior::getDefaultNGraphFunctionForTheDevice();
     std::map<size_t, ov::PartialShape> dynamic_shape = {{0, ov::PartialShape::dynamic(4)}};
@@ -987,6 +1010,9 @@ protected:
 
 public:
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         fn_ptr = ov::test::utils::make_split_multi_conv_concat();
         deviceName = ov::test::utils::DEVICE_GPU;
         auto with_auto_batching = this->GetParam();
@@ -2016,6 +2042,9 @@ TEST_F(OVRemoteTensor_Test, NV12toBGR_buffer) {
 
 class OVRemoteTensorBatched_Test : public ov::test::TestsCommon, public testing::WithParamInterface<size_t> {
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         num_batch = this->GetParam();
     };
 public:
@@ -2572,6 +2601,9 @@ TEST(OVRemoteContextGPU, smoke_CustomContextDeviceNames) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2605,6 +2637,9 @@ TEST(OVRemoteContextGPU, smoke_CantCreateContextForNullHandle) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     OV_EXPECT_THROW(ov::intel_gpu::ocl::ClContext(core, nullptr, 0), ov::Exception, HasSubstr("Can't create shared OCL context as user handle is nullptr!"));
 }
@@ -2613,6 +2648,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextPerDevice) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2640,6 +2678,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextCaching) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2681,6 +2722,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextSingleDevice) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
 
     auto default_ctx = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
@@ -2727,6 +2771,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteTensorSetShape) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2741,6 +2788,9 @@ TEST(RemoteTensor, smoke_CopyToEmptyTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2757,6 +2807,9 @@ TEST(RemoteTensor, smoke_CopyScalar) {
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
     const ov::Shape scalar_shape{};
     constexpr float expected = 3.25f;
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     ov::Tensor input(ov::element::f32, scalar_shape);
     *input.data<float>() = expected;
@@ -2776,6 +2829,11 @@ TEST(RemoteTensor, smoke_CopyScalar) {
 using SubByteTensorParams = std::tuple<ov::element::Type, ov::Shape>;
 
 struct RemoteTensorSubByteStrides : ::testing::TestWithParam<SubByteTensorParams> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
     static std::string getTestCaseName(const ::testing::TestParamInfo<SubByteTensorParams>& obj) {
         const auto& [et, shape] = obj.param;
         std::ostringstream name;
@@ -2834,6 +2892,9 @@ TEST(RemoteTensor, smoke_EmptyRoiTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     auto empty_remote_tensor = ov::RemoteTensor();
 
@@ -2849,7 +2910,13 @@ struct TestParams {
     ov::Coordinate end;
 };
 
-struct RemoteTensor : ::testing::TestWithParam<std::tuple<ov::element::Type, RemoteTensorSharingType, TestParams>> {};
+struct RemoteTensor : ::testing::TestWithParam<std::tuple<ov::element::Type, RemoteTensorSharingType, TestParams>> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
+};
 
 namespace {
 template <class T>
@@ -2937,6 +3004,9 @@ TEST(RemoteTensor, smoke_LockableHandling) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     auto core = ov::Core();
     auto remote_context = core.get_default_context(ov::test::utils::DEVICE_GPU);
@@ -3131,6 +3201,11 @@ void expect_bytes_eq(const ov::Tensor& expected, const ov::Tensor& actual) {
 using RemoteTensorSubByteParams = std::tuple<ov::element::Type, RemoteTensorSharingType, ov::Shape>;
 
 struct RemoteTensorSubByte : ::testing::TestWithParam<RemoteTensorSubByteParams> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
     static std::string getTestCaseName(const testing::TestParamInfo<RemoteTensorSubByteParams>& obj) {
         const auto& [type, sharing_type, shape] = obj.param;
         std::ostringstream result;
@@ -3225,6 +3300,9 @@ TEST(RemoteTensor, smoke_CanSetRoiRemoteTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto model = ov::test::behavior::getDefaultNGraphFunctionForTheDevice();
 
@@ -3308,6 +3386,9 @@ protected:
 
 public:
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         deviceName = ov::test::utils::DEVICE_GPU;
         std::tie(element_type) = this->GetParam();
         config = {ov::hint::inference_precision(ov::element::f16),
@@ -3386,6 +3467,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_RemoteTensorDataType, OVRemoteTensorDataType_Test
                          OVRemoteTensorDataType_Test::getTestCaseName);
 
 TEST(GpuRemoteTensorFromCpu, smoke_allocAlignedCPUMemory) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     uint32_t cacheline_size = core.get_property(target_device, ov::intel_gpu::cacheline_size);
@@ -3427,6 +3511,9 @@ TEST(GpuRemoteTensorFromCpu, smoke_allocAlignedCPUMemory) {
 }
 
 TEST(GpuRemoteTensorFromCpu, smoke_reuseImportOfSameCPUMemory) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     uint32_t cacheline_size = core.get_property(target_device, ov::intel_gpu::cacheline_size);
@@ -3502,6 +3589,9 @@ protected:
 };
 
 TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCache) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     const ov::Shape shape{buffer_size / sizeof(float)};
@@ -3573,6 +3663,8 @@ TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCach
                                                                        ov::intel_gpu::AccessMode::READ)),
                  ov::Exception);
 }
+
+
 #endif  // !defined(_WIN32)
 
 
@@ -3589,6 +3681,9 @@ protected:
     std::filesystem::path m_file_path;
 
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
         m_file_path = ov::test::utils::generateTestFilePrefix() + ".bin";
     }
 
@@ -3729,5 +3824,3 @@ INSTANTIATE_TEST_SUITE_P(smoke_mmapFileMemory,
                          GpuRemoteTensorFromFile,
                          ::testing::ValuesIn(generate_mmap_file_memory_params()),
                          GpuRemoteTensorFromFile::getTestCaseName);
-
-#endif  // OV_GPU_WITH_OCL_RT
