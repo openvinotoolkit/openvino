@@ -8,6 +8,10 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +23,7 @@
 #include "intel_gpu/runtime/memory.hpp"
 #include "primitive_inst.h"
 #include "registry/registry.hpp"
+#include "ternocl_int2_dpas_prefill.hpp"
 #include "ternocl_int2_kernels.inc"  // generated from TERNOCL_ROOT (CMakeLists.txt)
 
 namespace cldnn {
@@ -339,7 +344,29 @@ std::string tile_options(const MtTile& t) {
            " -DWG_N=" + std::to_string(t.wg_n) + " -cl-intel-256-GRF-per-thread";
 }
 
-enum class TernoclKernel { upcvt, quant, int8_gemm, fwht };
+// ternocl_prequant_prefill_min_m (0 = off): from that many rows on, the pre-quantized int8 DPAS GEMM
+// (ternocl_int2_dpas_prefill.hpp). Long-K FCs (down projection) at M >= 512 take a tall tile walked column-first:
+// 2 row blocks x 8 sub-groups stacked = 128 x 16 (5120 x 17408, M 1024: 3.3-3.5 ms vs 4.3 TernOCL; at M 256 the
+// wide tile is faster, 0.7 vs 1.1 ms). Others: 4 row blocks x 8 sub-groups side by side = 32 x 128, row-first.
+bool prequant_tall(const FcShape& s) {
+    return s.K >= 2 * s.N && s.M >= 512;
+}
+size_t prequant_rows(const FcShape& s) {
+    return prequant_tall(s) ? 128 : 32;
+}
+size_t prequant_cols(const FcShape& s) {
+    return prequant_tall(s) ? 16 : 128;
+}
+// M padded to whole row tiles: the quantized activations of the padding rows are zeros.
+size_t prequant_padded_m(const FcShape& s) {
+    return ceil_div(s.M, prequant_rows(s)) * prequant_rows(s);
+}
+// u2 takes whole column tiles.
+bool prequant_takes(const FcShape& s, uint32_t min_m) {
+    return min_m != 0 && s.M >= min_m && s.N % prequant_cols(s) == 0 && s.K % kTernoclGroupSize == 0;
+}
+
+enum class TernoclKernel { upcvt, quant, int8_gemm, fwht, pq_weights_to_rows, pq_scales_to_rows, pq_quant, pq_gemm, pq_gemm_tall };
 
 // One kernel per program: TERNOCL_SELECT_KERNELS drops the other kernels of the source.
 // The tile depends only on (K, N, launch class, device), so a stage serves every M of its class.
@@ -402,6 +429,23 @@ public:
                 wgs.global = {s.M * (s.K / 1024) * 128, 1, 1};
                 scalars = {static_cast<int32_t>(s.K), params.typed_desc<fully_connected>()->hadamard_signs.empty() ? 0 : 1};
                 break;
+            case TernoclKernel::pq_weights_to_rows:
+            case TernoclKernel::pq_scales_to_rows:
+                wgs.global = {s.N, kind == TernoclKernel::pq_weights_to_rows ? s.K / kTernoclPackFactor : s.K / kTernoclGroupSize, 1};
+                wgs.local = {s.N % 16 == 0 ? size_t{16} : size_t{1}, 1, 1};
+                break;
+            case TernoclKernel::pq_quant:
+                // One sub-group per (row < Mp, group).
+                wgs.global = {prequant_padded_m(s) * (s.K / kTernoclGroupSize) * 16, 1, 1};
+                wgs.local = {128, 1, 1};
+                scalars = {static_cast<int32_t>(s.M), static_cast<int32_t>(prequant_padded_m(s))};
+                break;
+            case TernoclKernel::pq_gemm:
+            case TernoclKernel::pq_gemm_tall:
+                wgs.global = {(prequant_padded_m(s) / prequant_rows(s)) * ceil_div(s.N, prequant_cols(s)) * 128, 1, 1};
+                wgs.local = {128, 1, 1};
+                scalars = {static_cast<int32_t>(s.M), static_cast<int32_t>(prequant_padded_m(s))};
+                break;
             }
             kd.params.scalars.clear();
             for (const auto v : scalars) {
@@ -414,7 +458,7 @@ public:
     }
 
 protected:
-    // Inputs: {A, B, S, Other, Bias, Hadamard signs}. Scratch: {[rotated A], [SA]}.
+    // Inputs: {A, B, S, Other, Bias, Hadamard signs, B rows, S rows}. Scratch: {[rotated A], [SA] or [XD, XS, XZ]}.
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using T = ArgumentDescriptor::Types;
         const bool rotated = params.typed_desc<fully_connected>()->hadamard_block != 0;
@@ -429,6 +473,28 @@ protected:
             return {a, a, sa, {T::INPUT, 1}, {T::INPUT, 2}, {T::OUTPUT, 0}, {T::INPUT, 3}, {T::INPUT, 4}, {T::SCALAR, 0}, {T::SCALAR, 1}, {T::SCALAR, 2}};
         case TernoclKernel::fwht:  // x, signs, H_1024(s * x) / 32, K, has_signs
             return {{T::INPUT, 0}, {T::INPUT, 5}, {T::INTERNAL_BUFFER, 0}, {T::SCALAR, 0}, {T::SCALAR, 1}};
+        case TernoclKernel::pq_weights_to_rows:  // packed B, B rows
+            return {{T::INPUT, 1}, {T::INPUT, 6}};
+        case TernoclKernel::pq_scales_to_rows:  // S, S rows
+            return {{T::INPUT, 2}, {T::INPUT, 7}};
+        case TernoclKernel::pq_quant: {  // A, XS, XZ, XD, M, Mp
+            const uint32_t base = rotated ? 1U : 0U;
+            return {a, {T::INTERNAL_BUFFER, base + 1}, {T::INTERNAL_BUFFER, base + 2}, {T::INTERNAL_BUFFER, base}, {T::SCALAR, 0}, {T::SCALAR, 1}};
+        }
+        case TernoclKernel::pq_gemm:
+        case TernoclKernel::pq_gemm_tall: {  // XD, XS, XZ, B rows, S rows, C, Other, Bias, M, Mp
+            const uint32_t base = rotated ? 1U : 0U;
+            return {{T::INTERNAL_BUFFER, base},
+                    {T::INTERNAL_BUFFER, base + 1},
+                    {T::INTERNAL_BUFFER, base + 2},
+                    {T::INPUT, 6},
+                    {T::INPUT, 7},
+                    {T::OUTPUT, 0},
+                    {T::INPUT, 3},
+                    {T::INPUT, 4},
+                    {T::SCALAR, 0},
+                    {T::SCALAR, 1}};
+        }
         }
         OPENVINO_THROW("[GPU] ternocl int2: unknown kernel");
     }
@@ -461,6 +527,13 @@ protected:
             return opts + " -cl-fp32-correctly-rounded-divide-sqrt -DQMODE=1" + tile_options(int8_tile(s.K, s.N, m_cls)) + epi;
         case TernoclKernel::fwht:
             return opts;
+        case TernoclKernel::pq_weights_to_rows:
+        case TernoclKernel::pq_scales_to_rows:
+        case TernoclKernel::pq_quant:
+        case TernoclKernel::pq_gemm:
+        case TernoclKernel::pq_gemm_tall:
+            opts += " -cl-intel-256-GRF-per-thread -DN=" + std::to_string(s.N) + " -DK=" + std::to_string(s.K) + epi;
+            return opts + (m_kind == TernoclKernel::pq_gemm_tall ? " -DRB=2 -DSGR=8 -DROWFAST=0" : " -DRB=4 -DSGR=1 -DROWFAST=1");
         }
         OPENVINO_THROW("[GPU] ternocl int2: unknown kernel");
     }
@@ -476,6 +549,16 @@ private:
             return "int8_" + std::to_string(class_index(cls));
         case TernoclKernel::fwht:
             return "fwht";
+        case TernoclKernel::pq_weights_to_rows:
+            return "pq_wrows";
+        case TernoclKernel::pq_scales_to_rows:
+            return "pq_srows";
+        case TernoclKernel::pq_quant:
+            return "pq_quant";
+        case TernoclKernel::pq_gemm:
+            return "pq_gemm";
+        case TernoclKernel::pq_gemm_tall:
+            return "pq_gemm_tall";
         }
         return {};
     }
@@ -490,6 +573,15 @@ private:
             return "int2_int8_gemm_mt";
         case TernoclKernel::fwht:
             return "hadamard_fwht_1024";
+        case TernoclKernel::pq_weights_to_rows:
+            return "weights_to_rows";
+        case TernoclKernel::pq_scales_to_rows:
+            return "scales_to_rows";
+        case TernoclKernel::pq_quant:
+            return "quant_a";
+        case TernoclKernel::pq_gemm:
+        case TernoclKernel::pq_gemm_tall:
+            return "gemm";
         }
         return {};
     }
@@ -503,6 +595,12 @@ private:
             return kTernoclInt8Source;
         case TernoclKernel::fwht:
             return kTernoclFwhtSource;
+        case TernoclKernel::pq_weights_to_rows:
+        case TernoclKernel::pq_scales_to_rows:
+        case TernoclKernel::pq_quant:
+        case TernoclKernel::pq_gemm:
+        case TernoclKernel::pq_gemm_tall:
+            return kTernoclDpasPrefillSource;
         }
         return "";
     }
@@ -513,7 +611,8 @@ private:
 
 }  // namespace
 
-// Stages: the up-convert GEMM per launch class, the int8 prefill (quant_a + GEMM per M-tiled class)
+// Stages: the up-convert GEMM per launch class, the int8 prefill (quant_a + GEMM per M-tiled class),
+// the opt-in pre-quantized int8 DPAS prefill (one-time weight / scale relayouts, quant_a, GEMM per tile shape)
 // and the FWHT of rotated-basis checkpoints. A dynamic-shape impl builds all classes and picks one
 // per execution. A static-shape impl builds only its own class.
 class fully_connected_ternocl_int2 : public PrimitiveImplOCL {
@@ -525,6 +624,12 @@ public:
     Stage::Ptr quant = make_stage<TernoclStageGenerator>(TernoclKernel::quant, LaunchClass::gemv_m1);
     std::array<Stage::Ptr, kTiledClasses> int8_gemm = make_stages<kTiledClasses>(TernoclKernel::int8_gemm, kGemvClasses);
     Stage::Ptr fwht = make_stage<TernoclStageGenerator>(TernoclKernel::fwht, LaunchClass::gemv_m1);
+    // Pre-quantized int8 DPAS prefill: the relayouts run once per weights buffer, not per execution.
+    Stage::Ptr pq_weights_to_rows = make_stage<TernoclStageGenerator>(TernoclKernel::pq_weights_to_rows, LaunchClass::gemv_m1);
+    Stage::Ptr pq_scales_to_rows = make_stage<TernoclStageGenerator>(TernoclKernel::pq_scales_to_rows, LaunchClass::gemv_m1);
+    Stage::Ptr pq_quant = make_stage<TernoclStageGenerator>(TernoclKernel::pq_quant, LaunchClass::gemv_m1);
+    Stage::Ptr pq_gemm = make_stage<TernoclStageGenerator>(TernoclKernel::pq_gemm, LaunchClass::gemv_m1);
+    Stage::Ptr pq_gemm_tall = make_stage<TernoclStageGenerator>(TernoclKernel::pq_gemm_tall, LaunchClass::gemv_m1);
 
     fully_connected_ternocl_int2() : PrimitiveImplOCL("ternocl_int2") {}
     fully_connected_ternocl_int2(const program_node& node, const RuntimeParams& params) : fully_connected_ternocl_int2() {
@@ -535,6 +640,7 @@ public:
         packed_layout.format = format::is_os_yx_isv16_ternary;
         _weights_reorder_params = std::make_shared<WeightsReorderParams>(wei_layout, packed_layout);
         const bool int8 = node.get_program().get_config().get_ternocl_int2_int8_prefill();
+        _pq_min_m = node.get_program().get_config().get_ternocl_prequant_prefill_min_m();
         auto add = [&](Stage::Ptr& stage) {
             add_stage(stage, params);
             OPENVINO_ASSERT(has_stage(stage), "[GPU] ternocl int2: failed to generate a kernel for ", node.id());
@@ -552,9 +658,29 @@ public:
                     add(stage);
                 }
             }
+            // The wide tile needs whole 128-column tiles, the tall one (long K, M >= 512) 16-column ones.
+            const auto s = fc_shape(params);
+            const bool wide = s.N % 128 == 0, tall = s.K >= 2 * s.N;
+            if (_pq_min_m != 0 && s.K % kTernoclGroupSize == 0 && (wide || tall)) {
+                add(pq_weights_to_rows);
+                add(pq_scales_to_rows);
+                add(pq_quant);
+                if (wide) {
+                    add(pq_gemm);
+                }
+                if (tall) {
+                    add(pq_gemm_tall);
+                }
+            }
         } else {
-            const auto cls = launch_class(fc_shape(params).M);
-            if (int8 && !is_gemv(cls)) {
+            const auto s = fc_shape(params);
+            const auto cls = launch_class(s.M);
+            if (prequant_takes(s, _pq_min_m)) {
+                add(pq_weights_to_rows);
+                add(pq_scales_to_rows);
+                add(pq_quant);
+                add(prequant_tall(s) ? pq_gemm_tall : pq_gemm);
+            } else if (int8 && !is_gemv(cls)) {
                 add(quant);
                 add(int8_gemm[tiled_band(cls)]);
             } else {
@@ -566,11 +692,24 @@ public:
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
         auto copy = make_deep_copy<fully_connected_ternocl_int2>(this);
         copy->_had_signs = _had_signs;
+        copy->_pq_min_m = _pq_min_m;
+        copy->_pq = _pq;
         return copy;
     }
 
+    void save(cldnn::BinaryOutputBuffer& ob) const override {
+        PrimitiveImplOCL::save(ob);
+        ob << _pq_min_m;
+    }
+
+    void load(cldnn::BinaryInputBuffer& ib) override {
+        PrimitiveImplOCL::load(ib);
+        ib >> _pq_min_m;
+    }
+
     // Scratch comes from the network memory pool, so it is shared across primitives
-    // and resized with M: [had] f16 [M, K] rotated activation, [int8] f16 [K/128, LDSA(M)] scales.
+    // and resized with M: [had] f16 [M, K] rotated activation, [int8] f16 [K/128, LDSA(M)] scales,
+    // [pre-quantized] int8 [Mp, K] activations in the DPAS A layout, f32 [K/128, Mp] scales and scale * sum.
     std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
         if (params.output_layouts[0].is_dynamic()) {
             return {};
@@ -580,7 +719,12 @@ public:
         if (has_stage(fwht)) {
             descs.emplace_back(s.M * s.K, ov::element::f16);
         }
-        if (runs_int8(s.M)) {
+        if (runs_prequant(s)) {
+            const size_t Mp = prequant_padded_m(s);
+            descs.emplace_back(Mp * s.K, ov::element::i8);
+            descs.emplace_back((s.K / kTernoclGroupSize) * Mp, ov::element::f32);
+            descs.emplace_back((s.K / kTernoclGroupSize) * Mp, ov::element::f32);
+        } else if (runs_int8(s.M)) {
             descs.emplace_back((s.K / kTernoclGroupSize) * ((s.M + 31) & ~size_t{31}), ov::element::f16);
         }
         return descs;
@@ -588,15 +732,24 @@ public:
 
     [[nodiscard]] std::vector<size_t> get_stages_execution_order(const kernel_impl_params& params) const override {
         if (!is_dynamic()) {
-            return _order;
+            // The relayouts are not part of an execution (see bind_prequant_rows).
+            std::vector<size_t> order;
+            std::copy_if(_order.begin(), _order.end(), std::back_inserter(order), [this](size_t i) {
+                return i != stage_index(pq_weights_to_rows) && i != stage_index(pq_scales_to_rows);
+            });
+            return order;
         }
-        const size_t M = fc_shape(params).M;
+        const auto s = fc_shape(params);
+        const size_t M = s.M;
         const auto cls = launch_class(M);
         std::vector<size_t> order;
         if (has_stage(fwht)) {
             order.push_back(stage_index(fwht));
         }
-        if (runs_int8(M)) {
+        if (runs_prequant(s)) {
+            order.push_back(stage_index(pq_quant));
+            order.push_back(stage_index(prequant_tall(s) ? pq_gemm_tall : pq_gemm));
+        } else if (runs_int8(M)) {
             order.push_back(stage_index(quant));
             order.push_back(stage_index(int8_gemm[tiled_band(cls)]));
         } else {
@@ -629,6 +782,9 @@ public:
                 }
             }
         }
+        if (runs_prequant(fc_shape(*instance.get_impl_params()))) {
+            bind_prequant_rows(instance, deps);
+        }
         event::ptr ev;
         for (const auto i : get_stages_execution_order(*instance.get_impl_params())) {
             ev = execute_stage(deps, instance, *_stages[i]);
@@ -646,13 +802,15 @@ public:
         const size_t scale_dep = params.typed_desc<fully_connected>()->bias.is_valid() ? 3 : 2;
 
         kernel_arguments_data args;
-        // Unused Other / Bias / signs slots are never read, but need a valid buffer.
+        // Unused Other / Bias / signs / row-copy slots are never read, but need a valid buffer.
         args.inputs = {in,
                        fc.weights_memory(),
                        instance.dep_memory_ptr(scale_dep),
                        ternocl_postop_reads_other(ep.postop) ? instance.dep_memory_ptr(ep.other_dep) : in,
                        ep.postop == TernoclPostop::bias ? fc.bias_memory() : in,
-                       _had_signs ? _had_signs : in};
+                       _had_signs ? _had_signs : in,
+                       _pq_rows.weights ? _pq_rows.weights : in,
+                       _pq_rows.scales ? _pq_rows.scales : in};
         args.outputs = {instance.output_memory_ptr(0)};
         const auto& scratch = instance.get_intermediates_memories();
         args.intermediates = {scratch.begin(), scratch.end()};
@@ -662,6 +820,57 @@ public:
 private:
     // hadamard_signs as i8 [K], uploaded at the first execution.
     memory::ptr _had_signs;
+
+    // ternocl_prequant_prefill_min_m of the program (0 = off).
+    uint32_t _pq_min_m = 0;
+    // Row-major copies for the pre-quantized prefill: weights as codes [N, K/16] words, scales f16 [N, K/128].
+    struct PrequantRows {
+        memory::ptr weights, scales;
+    };
+    // Shared by the clones of an impl. The copies are keyed by the weights buffer, so nodes that share an impl
+    // through the impl cache keep their own; they live as long as the impl and its clones.
+    struct PrequantState {
+        std::mutex m;
+        std::map<const void*, PrequantRows> rows;
+    };
+    std::shared_ptr<PrequantState> _pq = std::make_shared<PrequantState>();
+    // The copies the stage arguments are bound to.
+    PrequantRows _pq_rows;
+
+    // Binds the row-major copies of this node's weights, building them on the network stream at their first use.
+    void bind_prequant_rows(primitive_inst& instance, std::vector<event::ptr>& deps) {
+        const auto& fc = static_cast<const fully_connected_inst&>(instance);
+        const auto wmem = fc.weights_memory();
+        const auto s = fc_shape(*instance.get_impl_params());
+        // The device buffer, so the memory objects of one shared constant map to one copy.
+        const void* key = wmem->buffer_ptr() != nullptr ? wmem->buffer_ptr() : static_cast<const void*>(wmem.get());
+        std::lock_guard<std::mutex> lock(_pq->m);
+        auto it = _pq->rows.find(key);
+        const bool build = it == _pq->rows.end();
+        if (build) {
+            auto& engine = instance.get_network().get_engine();
+            PrequantRows rows;
+            rows.weights = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(s.N * s.K / 4)}, data_types::u8, format::bfyx},
+                                                  allocation_type::usm_device,
+                                                  false);
+            rows.scales = engine.allocate_memory(layout{ov::PartialShape{static_cast<int64_t>(s.N * (s.K / kTernoclGroupSize))}, data_types::f16, format::bfyx},
+                                                 allocation_type::usm_device,
+                                                 false);
+            it = _pq->rows.emplace(key, rows).first;
+        }
+        if (build || _pq_rows.weights != it->second.weights || _pq_rows.scales != it->second.scales) {
+            _pq_rows = it->second;
+            for (auto& stage : _stages) {
+                stage->kd.need_args_update = true;
+            }
+        }
+        if (build) {
+            for (auto* stage : {pq_weights_to_rows.get(), pq_scales_to_rows.get()}) {
+                stage->kd.need_dispatch_data_update = true;
+                deps = {execute_stage(deps, instance, *stage)};
+            }
+        }
+    }
 
     template <size_t Count>
     std::array<Stage::Ptr, Count> make_stages(TernoclKernel kind, size_t first_class) {
@@ -679,6 +888,15 @@ private:
     // The int8 prefill runs when its stages are built and M is in an M-tiled class.
     [[nodiscard]] bool runs_int8(size_t M) const {
         return has_stage(quant) && (!is_dynamic() || !is_gemv(launch_class(M)));
+    }
+
+    // The pre-quantized prefill runs when its stages are built, M reaches ternocl_prequant_prefill_min_m and
+    // the GEMM of M's tile shape is built.
+    [[nodiscard]] bool runs_prequant(const FcShape& s) const {
+        if (!has_stage(pq_quant)) {
+            return false;
+        }
+        return !is_dynamic() || (prequant_takes(s, _pq_min_m) && has_stage(prequant_tall(s) ? pq_gemm_tall : pq_gemm));
     }
 };
 
@@ -703,6 +921,7 @@ std::unique_ptr<primitive_impl> TernoclInt2FCImplementationManager::create_impl(
     GPU_DEBUG_TRACE << "[ternocl-int2] create " << node.id() << " N=" << fc_shape(params).N << " K=" << fc_shape(params).K
                     << " postop=" << static_cast<int>(epilogue(params).postop) << " out_f32=" << epilogue(params).out_f32
                     << " hadamard=" << desc->hadamard_block << " int8_prefill=" << node.get_program().get_config().get_ternocl_int2_int8_prefill()
+                    << " prequant_prefill_min_m=" << node.get_program().get_config().get_ternocl_prequant_prefill_min_m()
                     << (params.is_dynamic() ? " dynamic" : " static") << std::endl;
 
     return std::make_unique<fully_connected_ternocl_int2>(node, params);
