@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-09-11-11-281-48747160896",
+  "timestamp": "2026-12-11T09:11:11Z",
+  "run_id": "48747160896",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48747160896",
+  "workflow_name": "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)",
+  "pr_number": "40921",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40921",
+  "author": "alvoron",
+  "category": "Code Issue",
+  "title": "ARM CPU functional test conv_fq.cpp fails to compile: no match for operator<< on pair<PartialShape, vector<Shape>>",
+  "signature": "no match for operator<< operand types are std::basic_ostream<char> and const std::pair<ov::PartialShape, std::vector<ov::Shape>>|Code Issue",
+  "signature_hash": "c421f352d6e444cb",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Cmake build - OpenVINO fails compiling ov_cpu_func_tests: conv_fq.cpp.o has no match for operator<< at conv_fq.cpp:401 and :505; ninja stopped"
+    },
+    {
+      "name": "ci/gha_overall_status_ubuntu_22_arm64_cross_compilation",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "conv_fq.cpp:401:26: error: no match for 'operator<<' (operand types are 'std::basic_ostream<char>' and 'const std::pair<ov::PartialShape, std::vector<ov::Shape> >')",
+    "conv_fq.cpp:505:26: error: no match for 'operator<<' (operand types are 'std::basic_ostream<char>' and 'std::tuple_element<0, const std::tuple<std::pair<ov::PartialShape, std::vector<ov::Shape> >, bool> >::type' {aka 'const std::pair<ov::PartialShape, std::vector<ov::Shape> >'})",
+    "conv_fq.cpp:40:22: note: candidate: 'std::ostream& ov::test::{anonymous}::operator<<(std::ostream&, ov::test::{anonymous}::ConvType)'",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Deterministic compile error in the ARM-only CPU functional test src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/arm/conv_fq.cpp. ConvAndFQ::getTestCaseName streams an ov::test::InputShape (std::pair<ov::PartialShape, std::vector<ov::Shape>>) into std::ostream, but no matching operator<< is found. The compiler candidate list contains only the anonymous-namespace operator<<(std::ostream&, ConvType) at conv_fq.cpp:40, and the ov::test InputShape overload declared in ov_subgraph.hpp does not appear as a candidate at all. So the declaration is not visible in that translation unit at the merge-group base. This is NOT verified: the merge-group commit source could not be read (integrity-filtered), the local checkout is an older snapshot, and current master's conv_fq.cpp differs from the build-time file (build-time line 401 is obj.param, not present on master). An earlier name-hiding theory is not supported by the candidate list, because an anonymous-namespace overload does not hide a same-scope overload. PR 40921 changes only src/common/transformations and src/plugins/intel_gpu SDPA generator files and does not touch this code. The same signature was recorded earlier today on merge-queue runs 48742168636 (PR 40383) and 48745247253 (PR 41005), so master is broken for this ARM64 job until conv_fq.cpp is fixed. The cuInit messages in the log are benign CUDA probing noise and are not causal.",
+  "reproduction_steps": "Configure the Linux ARM64 cross-compilation build (aarch64-linux-gnu GCC 11, ENABLE_TESTS=ON) at commit 17768dcaa1fa0bf6a9ef7617baf98d15d1dc77cd and build target ov_cpu_func_tests; conv_fq.cpp.o fails to compile. Requires the aarch64 cross toolchain.",
+  "recommended_actions": [
+    "Fix conv_fq.cpp on master so the InputShape operator<< is visible next to the ConvType overload, for example by adding a using-declaration for ov::test::operator<< inside the anonymous namespace, or by streaming the InputShape through the explicit ov::test overload.",
+    "Land the master fix first, then re-queue PR 40921. No change is needed in the PR itself.",
+    "Add a compile check of the ARM CPU subgraph tests to pre-merge CI for changes under src/plugins/intel_cpu/tests."
+  ],
+  "prevention_strategies": "Avoid defining operator<< overloads in anonymous namespaces that shadow overloads of the enclosing namespace for shared test types; add explicit using-declarations when mixing them. Build the ARM64 cross-compiled ov_cpu_func_tests target for changes that touch shared test headers or ARM test sources before merging.",
+  "historical_context": "Signature c421f352d6e444cb, 4th recorded occurrence. First seen 2026-12-10T16:36:07Z (run 48588063061, PR 39662). Then run 48742168636 (PR 40383, 2026-12-11T08:34:25Z), run 48745247253 (PR 41005, 2026-12-11T08:53:30Z), and this run (PR 40921). Each occurrence is on a different PR, which points to a persistent master-side breakage rather than a PR regression. Category is Code Issue, so no rerun candidate is proposed."
+}
