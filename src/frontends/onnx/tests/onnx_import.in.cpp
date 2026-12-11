@@ -8290,7 +8290,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_alpha_opset28) {
         Shape{8},
         {-1.9609375f, -1.5546875f, -0.78515625f, -0.443359375f, 0.f, 0.5f, 3.f, 1000.f});
 
-    test_case.run();
+    // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_opset28) {
@@ -8303,7 +8304,8 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_opset28) {
         Shape{8},
         {-1.f, -0.98046875f, -0.6328125f, -0.2216796875f, 0.f, 0.25f, 1.f, 1000.f});
 
-    test_case.run();
+    // Backends rounding each op to bf16 may differ from the reference by one bf16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - BFLOAT_MANTISSA_BITS + 1);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_alpha_opset28) {
