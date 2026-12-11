@@ -63,12 +63,4 @@ OutputVector translate_unique2(const NodeContext& context) {
     return result;
 }
 
-OutputVector translate_unique2_fx(const NodeContext& context) {
-    // aten._unique2.default(Tensor self, bool sorted=True, bool return_inverse=False, bool return_counts=False)
-    //   -> Tuple[Tensor, Tensor, Tensor]
-    // The FX graph consumes the tuple through getitem, so the three tensors have to be
-    // packed into a list output rather than returned as three separate node outputs.
-    return {context.mark_node(make_list_construct(translate_unique2(context)))};
-}
-
 }  // namespace ov::frontend::pytorch::op
