@@ -23,6 +23,10 @@
 #    error "Split GEMV iterations require the group size to be SUBGROUP_SIZE"
 #endif
 
+#ifndef U4_GROUP_LOAD8
+#    define U4_GROUP_LOAD8 0
+#endif
+
 // Expert slots per token of the batched GEMV buffers: MAX_TOPK, plus one with the shared expert. The work-groups map to
 // them through moe_grid_map().
 #if SHARED_EXPERT_ENABLE
@@ -481,7 +485,15 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
 #if HAS_ZP
         __global uchar* Z = zps + (zp_int4 ? n / 2 : n);
 #endif
+    #if U4_GROUP_LOAD8
+        unroll_for(int gb = 0; gb < K / FAKE_GROUP_SIZE; gb += 8) {
+            uchar8 batch0 = intel_sub_group_block_read_uc8(B + gb * FAKE_GROUP_SIZE / 2);
+            uchar8 batch1 = intel_sub_group_block_read_uc8(B + K / 2 + gb * FAKE_GROUP_SIZE / 2);
+            unroll_for(int gg = 0; gg < 8; ++gg) {
+            const int gk = gb + gg;
+    #else
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
+    #endif
 #    if !GATE_UP_SPLIT
             int scale_offset = (gk * FAKE_GROUP_SIZE / GATE_UP_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
@@ -542,8 +554,13 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
             half sum0;
             half sum1;
             half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+#if U4_GROUP_LOAD8
+            uchar b = batch0[gg];
+            uchar b2 = batch1[gg];
+#else
             uchar b = intel_sub_group_block_read_uc((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
             uchar b2 = intel_sub_group_block_read_uc((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+#endif
 
             sum0 = fma(a.s0, (DEQUANT_4BIT_LO(b)), (half)0);
             sum0 = fma(a.s1, (DEQUANT_4BIT_HI(b)), sum0);
@@ -595,6 +612,9 @@ inline void FUNC(gate_up_gemv_n2x_u4)(const __global uchar* weight,
 #    endif
         }
 
+    #if U4_GROUP_LOAD8
+        }
+    #endif
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
@@ -1137,7 +1157,15 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
 #endif
         float sum_all0 = 0;
         float sum_all1 = 0;
+    #if U4_GROUP_LOAD8
+        unroll_for(int gb = 0; gb < K / FAKE_GROUP_SIZE; gb += 8) {
+            uchar8 batch0 = intel_sub_group_block_read_uc8(B + gb * FAKE_GROUP_SIZE / 2);
+            uchar8 batch1 = intel_sub_group_block_read_uc8(B + K / 2 + gb * FAKE_GROUP_SIZE / 2);
+            unroll_for(int gg = 0; gg < 8; ++gg) {
+            const int gk = gb + gg;
+    #else
         unroll_for(int gk = 0; gk < K / FAKE_GROUP_SIZE; gk++) {
+    #endif
 #    if !DOWN_SPLIT
             int scale_offset = (gk * FAKE_GROUP_SIZE / DOWN_GROUP_SIZE) * N;
             half s0 = S[scale_offset];
@@ -1198,8 +1226,13 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
             half sum0;
             half sum1;
             half2 a = as_half2(_sub_group_block_read_slm_us2((const __local ushort*)x2 + gk * FAKE_GROUP_SIZE));
+#if U4_GROUP_LOAD8
+            uchar b = batch0[gg];
+            uchar b2 = batch1[gg];
+#else
             uchar b = intel_sub_group_block_read_uc((const __global uchar*)B + gk * FAKE_GROUP_SIZE / 2);
             uchar b2 = intel_sub_group_block_read_uc((const __global uchar*)(B + (K / 2) + gk * FAKE_GROUP_SIZE / 2));
+#endif
 
             sum0 = fma(a.s0, (DEQUANT_4BIT_LO(b)), (half)0);
             sum0 = fma(a.s1, (DEQUANT_4BIT_HI(b)), sum0);
@@ -1250,6 +1283,9 @@ inline void FUNC(down_gemv_n2x_u4)(const __global uchar* weight,
 #endif
 #    endif
         }
+#if U4_GROUP_LOAD8
+    }
+#endif
         sum_all0 = sub_group_reduce_add(sum_all0);
         sum_all1 = sub_group_reduce_add(sum_all1);
         if (id_local == 0) {
