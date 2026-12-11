@@ -430,6 +430,50 @@ TEST(select_eltwise_fusion_regression, i8_sum_keeps_wrapping) {
     verify_integer_select_post_op_fused(data_types::i8, eltwise_mode::sum, std::vector<int8_t>{100, 0}, std::vector<int8_t>{100, 0}, -56.0f);
 }
 
+TEST(select_eltwise_fusion_regression, i64_output_sum_is_not_fused_into_select) {
+    auto& engine = get_test_engine();
+    const layout select_layout{ov::Shape{1, 1, 1, 1}, data_types::i32, format::bfyx};
+    const layout mask_layout{ov::Shape{1, 1, 1, 1}, data_types::i8, format::bfyx};
+    const layout peer_layout{ov::Shape{1, 1, 1, 1}, data_types::i64, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(select_layout);
+    auto other = engine.allocate_memory(select_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>{1});
+    set_values(lhs, std::vector<int32_t>{3});
+    set_values(other, std::vector<int32_t>{0});
+    set_values(peer, std::vector<int64_t>{2});
+
+    topology topology(input_layout("mask", mask_layout),
+                      input_layout("lhs", select_layout),
+                      input_layout("other", select_layout),
+                      input_layout("peer", peer_layout),
+                      cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                      eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::sum, data_types::i64),
+                      reorder("out", input_info("arithmetic"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network net(engine, topology, config);
+    net.set_input_data("mask", mask);
+    net.set_input_data("lhs", lhs);
+    net.set_input_data("other", other);
+    net.set_input_data("peer", peer);
+
+    const auto primitive_infos = net.get_primitives_info();
+    const auto select_info = std::find_if(primitive_infos.begin(), primitive_infos.end(), [](const primitive_info& info) {
+        return info.original_id == "select";
+    });
+    ASSERT_NE(select_info, primitive_infos.end());
+    EXPECT_EQ(std::find(select_info->c_fused_ids.begin(), select_info->c_fused_ids.end(), "arithmetic"), select_info->c_fused_ids.end());
+
+    const auto outputs = net.execute();
+    const auto values = get_output_values_to_float(net, outputs.at("out"));
+    ASSERT_FALSE(values.empty());
+    EXPECT_FLOAT_EQ(values[0], 5.0f);
+}
+
 TEST(select_eltwise_fusion_regression, i32_python_division_keeps_floor_semantics) {
     verify_integer_select_division(true, -3.0f);
 }
@@ -783,6 +827,46 @@ TEST(select_eltwise_fusion_regression, permute_host_vector_f16_to_bf16_output) {
     for (const auto value : values) {
         EXPECT_FLOAT_EQ(value, 0.000347137451171875f);
     }
+}
+
+TEST(select_eltwise_fusion_regression, permute_host_bf16_to_f32_output_decodes_before_conversion) {
+    auto& engine = get_test_engine();
+    const layout data_layout{ov::Shape{1, 1, 1, 1}, data_types::bf16, format::bfyx};
+    const layout peer_layout{ov::Shape{1, 1, 1, 1}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(data_layout);
+    auto peer = engine.allocate_memory(peer_layout);
+    set_values(input, std::vector<ov::bfloat16>{ov::bfloat16(1.0f)});
+    set_values(peer, std::vector<float>{1.0f});
+
+    auto permute_host = permute("permute_host", input_info("input"), {0, 1, 2, 3});
+    permute_host.output_data_types = {data_types::f32};
+    topology topology(input_layout("input", data_layout),
+                      input_layout("peer", peer_layout),
+                      permute_host,
+                      eltwise("add", {input_info("permute_host"), input_info("peer")}, eltwise_mode::sum, data_types::f32),
+                      reorder("out", input_info("add"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"permute_host", ov::intel_gpu::ImplementationDesc{format::bfyx, "permute_ref"}}}));
+    network net(engine, topology, config);
+    net.set_input_data("input", input);
+    net.set_input_data("peer", peer);
+
+    const auto primitive_infos = net.get_primitives_info();
+    const auto host_info = std::find_if(primitive_infos.begin(), primitive_infos.end(), [](const primitive_info& info) {
+        return std::find(info.c_fused_ids.begin(), info.c_fused_ids.end(), "add") != info.c_fused_ids.end();
+    });
+    ASSERT_NE(host_info, primitive_infos.end());
+    EXPECT_EQ(host_info->type_id, "permute");
+    EXPECT_NE(host_info->kernel_id.find("permute_ref"), std::string::npos);
+
+    const auto outputs = net.execute();
+    const auto values = get_output_values_to_float(net, outputs.at("out"));
+    ASSERT_FALSE(values.empty());
+    EXPECT_FLOAT_EQ(values[0], 2.0f);
 }
 
 TEST(select_eltwise_fusion_regression, integer_interpolating_resample_post_op_is_not_fused) {

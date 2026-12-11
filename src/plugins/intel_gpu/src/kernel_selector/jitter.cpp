@@ -2219,11 +2219,11 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
         }();
         auto input_type = get_input_graph_type(dep);
         const auto variable_type = dep.dep_type == kernel_selector::DepType::ORIGINAL ? in_type : input_type;
+        input_name = DecodeComputeType(input_name, variable_type, vec_size);
         if (variable_type != input_type) {
             input_name = ConvertToType(input_name, input_type, vec_size);
+            input_name = DecodeComputeType(input_name, input_type, vec_size);
         }
-        // Decode bf16 inputs
-        input_name = DecodeComputeType(input_name, input_type, vec_size);
         input_type = GetComputeDatatype(input_type);
 
         if (input_type != accumulator_type) {

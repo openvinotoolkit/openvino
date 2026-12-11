@@ -917,7 +917,11 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return false;
         };
 
-        auto select_supports_fusings = [](select_node& node) -> bool {
+        auto select_supports_fusings = [](select_node& node, data_types post_op_output_type) -> bool {
+            if (!cldnn::one_of(post_op_output_type, {data_types::f32, data_types::f16, data_types::bf16, data_types::i32, data_types::i8, data_types::u8})) {
+                return false;
+            }
+
             // The fused-op code skips a fused reorder, so an eltwise fused after it would miss its type conversion.
             const auto& fused_prims = node.get_fused_primitives();
             return std::none_of(fused_prims.begin(), fused_prims.end(), [](const fused_primitive_desc& fd) {
@@ -1279,7 +1283,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     (parents[i].first->is_type<gather>()) || (parents[i].first->is_type<reduce>() && reduce_supports_fusings(parents[i].first->as<reduce>())) ||
                     (parents[i].first->is_type<lrn>()) || (parents[i].first->is_type<lora>() && lora_supports_fusings(parents[i].first->as<lora>())) ||
                     (parents[i].first->is_type<broadcast>() && broadcast_supports_fusings(parents[i].first->as<broadcast>())) ||
-                    (parents[i].first->is_type<select>() && select_supports_fusings(parents[i].first->as<select>()));
+                    (parents[i].first->is_type<select>() && select_supports_fusings(parents[i].first->as<select>(), node.get_output_layout().data_type));
             }
 
             // Disable fusion to a node on constant path when second input is in data flow
