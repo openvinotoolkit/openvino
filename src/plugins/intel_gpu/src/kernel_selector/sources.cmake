@@ -933,6 +933,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16_accumulate.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16_reduce.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_b_fs_yx_fsv16_stats.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_bzyxf.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/mvn_gpu_ref_across_channels.cl
