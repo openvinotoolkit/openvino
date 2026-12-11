@@ -29,6 +29,7 @@ public:
      * @param graph Object holding the graph handle along with distinct fields for metadata
      * @param config Custom configuration object
      * @param batchSize Optional batch size value.
+     * @param inPlaceInputs The indices of the inputs the compiled model writes into.
      */
     CompiledModel(const std::shared_ptr<const ov::Model>& model,
                   const std::shared_ptr<const ov::IPlugin>& plugin,
@@ -36,7 +37,8 @@ public:
                   const std::shared_ptr<IGraph>& graph,
                   const Config& config,
                   const ov::AnyMap& properties,
-                  const std::optional<int64_t>& batchSize);
+                  const std::optional<int64_t>& batchSize,
+                  std::vector<uint32_t> inPlaceInputs = {});
 
     CompiledModel(const CompiledModel&) = delete;
 
@@ -58,6 +60,8 @@ public:
 
     const std::shared_ptr<IGraph>& get_graph() const override;
 
+    const std::vector<uint32_t>& get_in_place_inputs() const override;
+
     void release_memory() override;
 
 private:
@@ -72,6 +76,7 @@ private:
     const std::shared_ptr<IEngineDevice> _device;
     std::shared_ptr<IGraph> _graph;
     std::optional<int64_t> _batchSize;
+    std::vector<uint32_t> _inPlaceInputs;
 
     std::unique_ptr<CompiledModelPropertyManager> _propertiesManager;
 

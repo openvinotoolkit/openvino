@@ -53,6 +53,9 @@ void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest
             _logger.debug("sync_zero_tensor_with_graph - exception caught while trying to create a Level Zero tensor "
                           "from the user tensor: %s",
                           exception.what());
+            if (foundPort.is_input() && _isInPlaceInput.at(foundPort.idx)) {
+                throw_in_place_input_not_zero_copy(foundPort.idx, exception.what());
+            }
 
             // Check if the current Level Zero tensor was previously shared with the user. If so, it cannot be reused;
             // allocate a new tensor to back up the user tensor (which cannot be imported or used directly).
@@ -94,6 +97,8 @@ void ZeroDynamicInferRequest::sync_zero_tensor_with_graph(const ZeroInferRequest
                                                   levelZeroTensor);
             }
         }
+    } else if (foundPort.is_input() && _isInPlaceInput.at(foundPort.idx)) {
+        throw_in_place_input_not_zero_copy(foundPort.idx, "The driver cannot update the graph arguments.");
     }
     if (!_pipelineIsCreated) {
         // If pipeline is not created, need to predict real output shape

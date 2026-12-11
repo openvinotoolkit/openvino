@@ -421,6 +421,14 @@ Example:
         </filters>
     </skip_config>
 
+    <!-- E#244289 -->
+    <skip_config>
+        <message>The prebuilt NPU compiler has no PagedAttention support. Remove once the compiler pinned in download_compiler_libs.cmake compiles PagedAttention models.</message>
+        <filters>
+            <filter>.*InferPagedAttentionTests.*</filter>
+        </filters>
+    </skip_config>
+
     <!-- C#199570  -->
     <skip_config>
         <message>Tests with abnomally large durations, covered by the remaining HostCompile tests</message>

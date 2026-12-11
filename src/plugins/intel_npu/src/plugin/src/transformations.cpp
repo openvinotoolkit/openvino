@@ -6,14 +6,141 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <sstream>
+#include <string>
+#include <vector>
 
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/core/layout.hpp"
+#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/pass/manager.hpp"
+#include "openvino/xml_util/xml_serialize_util.hpp"
+#include "transformations/paged_attention/convert_pagedattn_inputs.hpp"
 
 namespace intel_npu {
+
+namespace {
+
+// The cache layout of the PagedAttentionDMA kernel (vpux paged_attention_utils.hpp). Element `i` of a dims order is the
+// position of logical dim `i` of [NumBlocks, NumKVHeads, BlockSize, HeadSize] in the cache Parameter.
+const std::vector<size_t> PAGED_ATTENTION_KEY_CACHE_ORDER = {0, 1, 2, 3};
+const std::vector<size_t> PAGED_ATTENTION_VALUE_CACHE_ORDER = {0, 1, 3, 2};
+
+std::string dims_order_to_string(const std::vector<size_t>& order) {
+    std::ostringstream stream;
+    for (size_t i = 0; i < order.size(); ++i) {
+        stream << (i == 0 ? "" : ",") << order[i];
+    }
+    return stream.str();
+}
+
+bool is_paged_attention(const std::shared_ptr<ov::Node>& node) {
+    return ov::is_type<ov::op::PagedAttentionExtension>(node);
+}
+
+constexpr size_t PAGED_ATTENTION_KEY_CACHE_PORT = 3;
+constexpr size_t PAGED_ATTENTION_VALUE_CACHE_PORT = 4;
+
+std::shared_ptr<ov::op::v0::Parameter> get_cache_parameter(const std::shared_ptr<ov::Node>& pagedAttention,
+                                                           size_t port) {
+    return ov::as_type_ptr<ov::op::v0::Parameter>(pagedAttention->get_input_node_shared_ptr(port));
+}
+
+// SDPAToPagedAttention leaves the caches of dynamic type. A cache of a static type was typed by the caller, who also
+// owns its shape and dims order.
+bool is_caller_typed(const std::shared_ptr<ov::op::v0::Parameter>& cache) {
+    return cache == nullptr || cache->get_element_type().is_static();
+}
+
+}  // namespace
+
+bool has_paged_attention(const std::shared_ptr<const ov::Model>& model) {
+    const auto ops = model->get_ops();
+    return std::any_of(ops.begin(), ops.end(), is_paged_attention);
+}
+
+std::shared_ptr<const ov::Model> convert_paged_attention_inputs(const std::shared_ptr<const ov::Model>& model) {
+    if (!has_paged_attention(model)) {
+        return model;
+    }
+
+    auto converted = model->clone();
+    // ConvertPagedAttnInputs retypes every cache, so the caller-typed ones are put back after it.
+    std::map<std::shared_ptr<ov::op::v0::Parameter>, std::pair<ov::element::Type, ov::PartialShape>> callerTypedCaches;
+    // Per PagedAttention node: whether its key cache and its value cache are converted here.
+    std::map<std::shared_ptr<ov::Node>, std::pair<bool, bool>> convertedCaches;
+    for (const auto& op : converted->get_ops()) {
+        if (!is_paged_attention(op)) {
+            continue;
+        }
+        const auto keyCache = get_cache_parameter(op, PAGED_ATTENTION_KEY_CACHE_PORT);
+        const auto valueCache = get_cache_parameter(op, PAGED_ATTENTION_VALUE_CACHE_PORT);
+        for (const auto& cache : {keyCache, valueCache}) {
+            if (cache != nullptr && is_caller_typed(cache)) {
+                callerTypedCaches.emplace(cache, std::make_pair(cache->get_element_type(), cache->get_partial_shape()));
+            }
+        }
+        if (!is_caller_typed(keyCache) || !is_caller_typed(valueCache)) {
+            convertedCaches[op] = {!is_caller_typed(keyCache), !is_caller_typed(valueCache)};
+        }
+    }
+    if (convertedCaches.empty()) {
+        return model;
+    }
+
+    ov::pass::ConvertPagedAttnInputs::KVCacheConfig config;
+    config.keyCachePrecision = ov::element::f16;
+    config.valueCachePrecision = ov::element::f16;
+    config.inferencePrecision = ov::element::f16;
+    config.keyCacheBlockSize = PAGED_ATTENTION_BLOCK_SIZE;
+    config.valueCacheBlockSize = PAGED_ATTENTION_BLOCK_SIZE;
+    config.keyCacheDimOrder = PAGED_ATTENTION_KEY_CACHE_ORDER;
+    config.valueCacheDimOrder = PAGED_ATTENTION_VALUE_CACHE_ORDER;
+    // An f16 cache has no quantization parameters, so the head and block sizes stay as they are.
+    const auto keepCacheDims = [](const ov::element::Type&, bool, size_t, int64_t&, int64_t&) {};
+
+    ov::pass::Manager manager(std::make_shared<ov::pass::PassConfig>(), "NPU:convert_paged_attention_inputs");
+    manager.register_pass<ov::pass::ConvertPagedAttnInputs>(config, keepCacheDims);
+    manager.run_passes(converted);
+
+    for (const auto& [cache, typeAndShape] : callerTypedCaches) {
+        cache->set_element_type(typeAndShape.first);
+        cache->set_partial_shape(typeAndShape.second);
+        cache->validate_and_infer_types();
+    }
+    converted->validate_nodes_and_infer_types();
+
+    const auto keyCacheOrder = dims_order_to_string(PAGED_ATTENTION_KEY_CACHE_ORDER);
+    const auto valueCacheOrder = dims_order_to_string(PAGED_ATTENTION_VALUE_CACHE_ORDER);
+    for (const auto& [op, keyAndValueConverted] : convertedCaches) {
+        if (keyAndValueConverted.first) {
+            ov::util::rt_info_set_user_data(op->get_rt_info(), "key_cache_dim_order", keyCacheOrder);
+        }
+        if (keyAndValueConverted.second) {
+            ov::util::rt_info_set_user_data(op->get_rt_info(), "value_cache_dim_order", valueCacheOrder);
+        }
+    }
+    return converted;
+}
+
+std::vector<uint32_t> get_paged_attention_cache_inputs(const std::shared_ptr<const ov::Model>& model) {
+    std::set<uint32_t> cacheInputs;
+    for (const auto& op : model->get_ops()) {
+        if (!is_paged_attention(op)) {
+            continue;
+        }
+        for (const size_t port : {PAGED_ATTENTION_KEY_CACHE_PORT, PAGED_ATTENTION_VALUE_CACHE_PORT}) {
+            const auto parameter = get_cache_parameter(op, port);
+            if (parameter != nullptr) {
+                cacheInputs.insert(static_cast<uint32_t>(model->get_parameter_index(parameter)));
+            }
+        }
+    }
+    return {cacheInputs.begin(), cacheInputs.end()};
+}
 
 bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>& model,
                                          ov::intel_npu::CompilerType compilerType,
@@ -40,6 +167,12 @@ bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>&
     const auto& modelInputs = model->inputs();
     if (!std::all_of(modelInputs.begin(), modelInputs.end(), hasStaticRank)) {
         return false;
+    }
+
+    // PagedAttention runs on NPU only through HostCompile. Its token, sequence and block dims are all dim 0, which
+    // the rule below would take for a batch.
+    if (has_paged_attention(model)) {
+        return true;
     }
 
     return std::any_of(modelInputs.begin(), modelInputs.end(), isDynamicPort);

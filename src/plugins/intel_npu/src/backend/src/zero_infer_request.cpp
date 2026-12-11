@@ -235,11 +235,22 @@ ZeroInferRequest::ZeroInferRequest(const std::shared_ptr<ZeroInitStructsHolder>&
       _userOutputTensors(_metadata.outputs.size(), {nullptr}),
       _levelZeroInputTensors(_metadata.inputs.size(), std::vector<std::shared_ptr<ZeroTensor>>(1, nullptr)),
       _levelZeroOutputTensors(_metadata.outputs.size(), nullptr),
+      _isInPlaceInput(_metadata.inputs.size(), false),
       _logger("ZeroInferRequest", _config.get<LOG_LEVEL>()) {
     OPENVINO_ASSERT(!get_outputs().empty(), "Inference request creation: no output found for network ", _metadata.name);
 
     if (_graph->get_kind() != GraphKind::Dynamic) {
         _batchSize = _graph->get_batch_size();
+    }
+
+    for (const uint32_t inputIndex : compiledModel->get_in_place_inputs()) {
+        OPENVINO_ASSERT(inputIndex < _isInPlaceInput.size(),
+                        "In-place input index ",
+                        inputIndex,
+                        " is out of range, the network has ",
+                        _isInPlaceInput.size(),
+                        " inputs");
+        _isInPlaceInput.at(inputIndex) = true;
     }
 
     // Create map of empty tensors and cache ports from the compiled model
@@ -586,6 +597,11 @@ void ZeroInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
         OPENVINO_THROW("Failed to set tensor. ", ex.what());
     }
 
+    ov::SoPtr<ov::ITensor> previousInPlaceTensor;
+    if (foundPort.is_input() && _isInPlaceInput.at(foundPort.idx)) {
+        previousInPlaceTensor = get_user_input(foundPort.idx);
+    }
+
     if (foundPort.is_input()) {
         std::optional<size_t> batchSizeCandidate;
         if (_graph->get_kind() != GraphKind::Dynamic) {
@@ -655,6 +671,17 @@ void ZeroInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
         // Outputs never decide the batch size of the request, the inputs do. The batch size of the output is only
         // checked against it when running, see validate_output_batch_sizes.
         _userOutputTensors.at(foundPort.idx) = tensor;
+    }
+
+    if (foundPort.is_input() && _isInPlaceInput.at(foundPort.idx)) {
+        // A rejected tensor must not replace the one the caller set before.
+        try {
+            sync_zero_tensor_with_graph(foundPort, tensor);
+        } catch (...) {
+            get_user_input(foundPort.idx) = previousInPlaceTensor;
+            throw;
+        }
+        return;
     }
 
     sync_zero_tensor_with_graph(foundPort, tensor);
@@ -929,6 +956,9 @@ void ZeroInferRequest::set_tensors(const ov::Output<const ov::Node>& port,
     OPENVINO_ASSERT(foundPort.found(), "Cannot find input tensor for port ", port);
     if (!foundPort.is_input()) {
         OPENVINO_THROW("set_input_tensors/set_tensors is not supported for output port.");
+    }
+    if (_isInPlaceInput.at(foundPort.idx)) {
+        throw_in_place_input_not_zero_copy(foundPort.idx, "set_tensors joins its tensors into one copy.");
     }
 
     check_batched_tensors(port, tensors, _metadata.inputs.at(foundPort.idx).supportsStridedLayout);
@@ -1414,6 +1444,9 @@ void ZeroInferRequest::prepare_inputs() {
 
         if (userBuffer != levelZeroBuffer) {
             OPENVINO_ASSERT(userBuffer != nullptr && levelZeroBuffer != nullptr, "Empty buffer");
+            if (_isInPlaceInput.at(inputIndex)) {
+                throw_in_place_input_not_zero_copy(inputIndex, "The tensor is not mapped into the Level Zero context.");
+            }
 
             _logger.info("prepare_inputs - tensor is not allocated in the current Level Zero context");
             OV_ITT_TASK_NEXT(ZERO_INFER, "memcpy");
@@ -1682,6 +1715,15 @@ std::shared_ptr<ZeroTensor>& ZeroInferRequest::get_level_zero_input(size_t index
 
 std::vector<std::shared_ptr<ZeroTensor>>& ZeroInferRequest::get_level_zero_inputs(size_t index) const {
     return _levelZeroInputTensors.at(index);
+}
+
+void ZeroInferRequest::throw_in_place_input_not_zero_copy(const size_t inputIndex, const std::string& reason) const {
+    OPENVINO_THROW("Input \"",
+                   _metadata.inputs.at(inputIndex).nodeFriendlyName,
+                   "\" is written in place by the compiled model (a PagedAttention cache), so the NPU must use its "
+                   "tensor without a copy. Allocate it through the remote context of the compiled model "
+                   "(create_host_tensor) or in host memory whose address and size are multiples of the page size. ",
+                   reason);
 }
 
 void ZeroInferRequest::check_network_precision(const ov::element::Type_t precision) const {
