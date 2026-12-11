@@ -210,6 +210,18 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
                       mem_type == ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER ||
                       mem_type == ov::intel_gpu::SharedMemType::USM_USER_BUFFER;
 
+#ifdef OV_GPU_WITH_SYCL_RT
+        // Only USM and SYCL buffers can be shared on the SYCL runtime. The other types are rejected here, before any
+        // handle is used or any file is mapped. OCL_BUFFER in particular must not reach the SYCL engine, which takes a
+        // shared buffer handle as a sycl::buffer*.
+        if (!is_usm && mem_type != ov::intel_gpu::SharedMemType::SYCL_BUFFER) {
+            OPENVINO_THROW_NOT_IMPLEMENTED("[GPU] Shared memory type ",
+                                           mem_type,
+                                           " is not supported on the SYCL runtime. Supported types are USM_USER_BUFFER, "
+                                           "USM_HOST_BUFFER, USM_DEVICE_BUFFER and SYCL_BUFFER");
+        }
+#endif
+
         OPENVINO_ASSERT(!is_usm || m_engine->use_unified_shared_memory(),
                         "[GPU] Can't create USM tensor as USM is not supported (or manually disabled) on current device");
 
@@ -228,10 +240,6 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContextImpl::create_tensor(const ov::element:
         cldnn::shared_handle mem = nullptr;
 
         if (ov::intel_gpu::SharedMemType::OCL_BUFFER == mem_type) {
-#ifdef OV_GPU_WITH_SYCL_RT
-            // The SYCL engine takes a shared buffer handle as a sycl::buffer*, so a cl_mem must not reach it.
-            OPENVINO_THROW_NOT_IMPLEMENTED("[GPU] OCL_BUFFER is not supported on the SYCL runtime. Use SYCL_BUFFER instead");
-#endif
             tensor_type = TensorType::BT_BUF_SHARED;
             mem = extract_object(params, ov::intel_gpu::mem_handle);
         } else if (ov::intel_gpu::SharedMemType::USM_USER_BUFFER == mem_type) {

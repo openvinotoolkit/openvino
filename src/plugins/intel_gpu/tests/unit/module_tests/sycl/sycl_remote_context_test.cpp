@@ -100,6 +100,26 @@ TEST(sycl_remote_context, create_tensor_without_params) {
     EXPECT_EQ(remote_tensor->get_original_memory()->get_allocation_type(), cldnn::allocation_type::sycl_buffer);
 }
 
+TEST(sycl_remote_context, rejects_unsupported_shared_mem_types) {
+    auto ctx = create_sycl_test_context();
+    auto context = create_sycl_remote_context(ctx);
+
+    // These types are rejected before their other parameters are read, so only shared_mem_type is given.
+    const std::vector<ov::intel_gpu::SharedMemType> unsupported_types{ov::intel_gpu::SharedMemType::OCL_BUFFER,
+                                                                      ov::intel_gpu::SharedMemType::OCL_IMAGE2D,
+                                                                      ov::intel_gpu::SharedMemType::VA_SURFACE,
+                                                                      ov::intel_gpu::SharedMemType::DX_BUFFER,
+                                                                      ov::intel_gpu::SharedMemType::BUFFER_FROM_HANDLE,
+                                                                      ov::intel_gpu::SharedMemType::CPU_VA,
+                                                                      ov::intel_gpu::SharedMemType::MMAPED_FILE};
+    for (const auto mem_type : unsupported_types) {
+        SCOPED_TRACE(ov::Any(mem_type).as<std::string>());
+        OV_EXPECT_THROW(context->create_tensor(ov::element::f32, ov::Shape{2, 3}, {ov::intel_gpu::shared_mem_type(mem_type)}),
+                        ov::NotImplemented,
+                        testing::HasSubstr("is not supported on the SYCL runtime"));
+    }
+}
+
 TEST(sycl_remote_tensor, buffer_internal_properties) {
     auto ctx = create_sycl_test_context();
     auto context = create_sycl_remote_context(ctx);
