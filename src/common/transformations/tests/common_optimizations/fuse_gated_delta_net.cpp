@@ -42,6 +42,8 @@
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/runtime/core.hpp"
 #include "transformations/convert_precision.hpp"
+#include "transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 
 namespace ov::test {
 
@@ -579,6 +581,8 @@ TEST_F(TransformationTestsF, GatedDeltaNetFusion_BuildBLHSLoopedGDNMode_F16) {
                              v_head_size,
                              ov::element::f16,
                              input_order);
+    manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<pass::AlignMixedFP32FP16Types>();
     manager.register_pass<pass::ConvertPrecision>(ov::element::f32,
                                                   ov::element::f16,
                                                   type_to_fuse_map{},

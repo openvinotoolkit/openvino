@@ -58,7 +58,9 @@
 #include <plugin/transformations/increase_rms_input_precision.hpp>
 #include <transformations/init_node_info.hpp>
 #include <transformations/convert_precision.hpp>
+#include <transformations/fp16_compression/align_mixed_fp32_fp16_types.hpp>
 #include <transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp>
+#include <transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp>
 #include <transformations/utils/utils.hpp>
 #include "openvino/pass/visualize_tree.hpp"
 
@@ -980,6 +982,8 @@ std::shared_ptr<CollectSinCosConstantsForPrecisionPreservation::ConstantSet> run
         [constants](const std::shared_ptr<const ov::Node>& node) {
             return skip_ltx_test_constant_precision_preservation(node, *constants);
         });
+    manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
+    manager.register_pass<ov::pass::AlignMixedFP32FP16Types>();
     manager.register_pass<ov::pass::ConvertPrecision>(
         precisions_map{{ov::element::f32, ov::element::f16}}, type_to_fuse_map{}, true, false, true);
     manager.register_pass<ov::pass::ConstantFolding>();
