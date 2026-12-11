@@ -16,6 +16,8 @@ class StatelessKV : public ov::op::Op {
 public:
     OPENVINO_OP("StatelessKV", "gpu_opset");
 
+    struct MinPresentLenTag {};
+
     StatelessKV() = default;
     StatelessKV(const Output<Node>& past,
                 const Output<Node>& new_token_data,
@@ -38,6 +40,13 @@ public:
                 bool is_seq_len_present_len,
                 int64_t window_size,
                 bool sliding_window_cache = false);
+    StatelessKV(const Output<Node>& past,
+                const Output<Node>& new_token_data,
+                const Output<Node>& seq_len,
+                const Output<Node>& min_present_len,
+                int64_t concat_axis,
+                bool is_seq_len_present_len,
+                MinPresentLenTag);
 
     bool visit_attributes(ov::AttributeVisitor& visitor) override;
 
@@ -99,22 +108,39 @@ public:
         return m_has_pos_idx;
     }
 
+    bool get_has_min_present_len() const {
+        return m_has_min_present_len;
+    }
+    void set_has_min_present_len(bool has_min_present_len) {
+        m_has_min_present_len = has_min_present_len;
+    }
+
+    std::optional<int64_t> get_min_present_len() const {
+        return m_min_present_len;
+    }
+    void set_min_present_len(std::optional<int64_t> min_present_len) {
+        m_min_present_len = min_present_len;
+    }
+
 protected:
     StatelessKV(const OutputVector& inputs,
                 int64_t concat_axis,
                 bool is_seq_len_present_len,
                 int64_t window_size,
                 bool has_pos_idx,
-                bool sliding_window_cache = false);
+                bool sliding_window_cache = false,
+                bool has_min_present_len = false);
 
     int64_t m_concat_axis = 0;
     std::optional<int64_t> m_update_offset;
     std::optional<int64_t> m_past_seq_len;
+    std::optional<int64_t> m_min_present_len;
     bool m_is_seq_len_present_len = true;
     int64_t m_window_size = -1;
     bool m_is_capacity_overflow = false;
     bool m_has_pos_idx = false;
     bool m_sliding_window_cache = false;
+    bool m_has_min_present_len = false;
 };
 
 std::vector<ov::PartialShape> shape_infer(const StatelessKV* op, const std::vector<ov::PartialShape>& input_shapes);
