@@ -111,8 +111,8 @@ public:
     };
     using ShapeKey = std::vector<ov::Shape>;
 
-    // Factory type for compiling the static variants. The default builds an NPUW compiled model via
-    // ICompiledModel::create(); tests may inject a factory to stub the compilation stage.
+    // Factory type for compiling the static variants. The default builds a plain NPUW CompiledModel;
+    // tests may inject a factory to stub the compilation stage.
     using CompiledModelFactory =
         std::function<std::shared_ptr<ov::ICompiledModel>(const std::shared_ptr<ov::Model>&,
                                                           const std::shared_ptr<const ov::IPlugin>&,

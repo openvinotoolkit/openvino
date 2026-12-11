@@ -95,6 +95,8 @@ struct VariantCalls {
     };
     std::vector<std::shared_ptr<ov::Model>> compiled;
     std::vector<Call> calls;
+    // Variant outputs read through the request: one per output the BAGEL request crops
+    std::size_t output_reads = 0;
 };
 
 class FakeSubInferRequest final : public ov::ISyncInferRequest {
@@ -126,6 +128,12 @@ public:
             std::iota(tensor->data<float>(), tensor->data<float>() + tensor->get_size(), stamp);
         }
         m_record->calls.push_back(std::move(call));
+    }
+    ov::SoPtr<ov::ITensor> get_tensor(const ov::Output<const ov::Node>& port) const override {
+        if (find_port(port).is_output()) {
+            ++m_record->output_reads;
+        }
+        return ov::ISyncInferRequest::get_tensor(port);
     }
     void check_tensors() const override {}
     std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override {
@@ -378,6 +386,33 @@ TEST_F(BagelInferRequestTest, MaskIsFoldedOnlyWhenThatKeepsItsMeaning) {
               expected_mask(make_lm_inputs(4, 4, 2).at("attention_mask"), 4, 4, 4, 4, true));
 }
 
+// --- Past KV ----------------------------------------------------------------
+
+// Only the padded KV rows are cleared, so a shorter context on the same variant must not see rows left
+// behind by a longer one
+TEST_F(BagelInferRequestTest, PaddedPastRowsAreClearedWhenTheContextShrinks) {
+    // The past of `P` rows per head as the variant must get it: the real rows, then zeros up to 8
+    const auto expected_past = [](std::size_t P) {
+        std::vector<float> expected;
+        for (std::size_t h = 0; h < kHeads; ++h) {
+            for (std::size_t t = 0; t < 8; ++t) {
+                for (std::size_t d = 0; d < kHeadDim; ++d) {
+                    expected.push_back(t < P ? 3000.f + static_cast<float>((h * P + t) * kHeadDim + d) : 0.f);
+                }
+            }
+        }
+        return expected;
+    };
+
+    run(make_lm_inputs(2, 8, 0));  // fills the KV bucket of 8: nothing to clear
+    EXPECT_EQ(variant_input<float>("past_key_values.0.key"), expected_past(8));
+
+    run(make_lm_inputs(2, 6, 0));  // the same variant, with 2 padded rows per head
+    ASSERT_EQ(m_record->compiled.size(), 1u);
+    EXPECT_EQ(variant_input<float>("past_key_values.0.key"), expected_past(6));
+    EXPECT_EQ(variant_input<float>("past_key_values.0.value"), expected_past(6));
+}
+
 // --- Output cropping --------------------------------------------------------
 
 TEST_F(BagelInferRequestTest, OutputsAreCroppedToTheRealShapes) {
@@ -411,6 +446,23 @@ TEST_F(BagelInferRequestTest, OutputTensorsHeldByTheCallerAreFilledInPlace) {
 
     // The compiled model has ports of its own, but callers may still pass the ones of the original model
     EXPECT_EQ(read<float>(m_request->get_tensor(find_port(m_model->outputs(), "logits"))), ramp<float>(9, 1000));
+}
+
+// The GenAI pipeline copies the KV cache after prefill and then reuses the request for the denoising steps,
+// reading only v_t: outputs read once but no longer held must not be cropped on every later call
+TEST_F(BagelInferRequestTest, OutputsReadAndReleasedAreCroppedOnlyWhenReadAgain) {
+    run(make_lm_inputs(2, 3, 0));
+    for (const auto* name : {"logits", "present.0.key", "present.0.value"}) {
+        EXPECT_FALSE(read<float>(output(name)).empty()) << name;  // the handle is dropped right away
+    }
+
+    const auto reads = m_record->output_reads;
+    run(make_lm_inputs(4, 4, 2));
+    EXPECT_EQ(output("v_t")->get_shape(), (ov::Shape{2, 4}));
+    EXPECT_EQ(m_record->output_reads - reads, 1u);  // v_t only
+
+    // Read again, a released output is cropped from the latest call
+    EXPECT_EQ(read<float>(output("present.0.key")), expected_present(1000.0f, 4, 4, 4, 4));
 }
 
 TEST_F(BagelInferRequestTest, StridedOutputTensorIsFilledRespectingItsStrides) {

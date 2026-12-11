@@ -5,7 +5,10 @@
 #include "bagel_compiled_model.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include <sstream>
 
 #include "bagel_infer_request.hpp"
@@ -51,9 +54,25 @@ std::vector<std::size_t> parse_buckets(const std::string& csv, const char* optio
     std::stringstream ss(csv);
     std::string item;
     while (std::getline(ss, item, ',')) {
-        if (!item.empty()) {
-            buckets.push_back(std::stoull(item));
+        const auto first = item.find_first_not_of(' ');
+        if (first == std::string::npos) {
+            continue;
         }
+        const auto last = item.find_last_not_of(' ');
+        // Each size must be a whole positive number that the int64 variant shapes can hold
+        std::uint64_t value = 0;
+        const auto* begin = item.data() + first;
+        const auto* end = item.data() + last + 1;
+        const auto [ptr, ec] = std::from_chars(begin, end, value);
+        OPENVINO_ASSERT(ec == std::errc() && ptr == end && value > 0 &&
+                            value <= static_cast<std::uint64_t>(std::numeric_limits<int64_t>::max()),
+                        option,
+                        " sizes must be positive integers, got '",
+                        item,
+                        "' in '",
+                        csv,
+                        "'");
+        buckets.push_back(static_cast<std::size_t>(value));
     }
     OPENVINO_ASSERT(!buckets.empty(), option, " must list at least one size, got '", csv, "'");
     std::sort(buckets.begin(), buckets.end());
@@ -82,8 +101,12 @@ std::size_t convert_index_copy_to_scatter_update(const std::shared_ptr<ov::Model
             data_shape.rank().is_dynamic() || data_shape.size() < 2) {
             continue;
         }
+        // Explicit Broadcast may expand a singleton index to several rows, which ScatterUpdate can't express:
+        // only rewrite once the index provably holds one entry per update row
         const auto& updates_shape = seu->get_input_partial_shape(2);
-        if (updates_shape.rank() != data_shape.rank() ||
+        const auto& index_len = index.get_partial_shape()[0];
+        if (updates_shape.rank() != data_shape.rank() || index_len.is_dynamic() || updates_shape[0].is_dynamic() ||
+            index_len != updates_shape[0] ||
             !std::equal(data_shape.begin() + 1, data_shape.end(), updates_shape.begin() + 1)) {
             continue;
         }
@@ -234,7 +257,7 @@ std::shared_ptr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::make_compiled_
     const std::shared_ptr<ov::Model>& model,
     const std::shared_ptr<const ov::IPlugin>& plugin,
     const ov::AnyMap& properties) {
-    return ov::npuw::ICompiledModel::create(model, plugin, properties);
+    return std::make_shared<ov::npuw::CompiledModel>(model, plugin, properties);
 }
 
 ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model>& model,
@@ -283,13 +306,6 @@ ov::npuw::BagelCompiledModel::BagelCompiledModel(const std::shared_ptr<ov::Model
     m_decode_seq_bucket = decode_bucket == m_seq_buckets.end() ? m_seq_buckets.back() : *decode_bucket;
     m_kv_buckets = parse_buckets(m_cfg.get<::intel_npu::NPUW_BAGEL_KV_BUCKETS>(), "NPUW_BAGEL_KV_BUCKETS");
     m_fold_mask = m_cfg.get<::intel_npu::NPUW_BAGEL_FOLD_MASK>();
-    if (m_mode == Mode::LANGUAGE_MODEL) {
-        m_model = m_model->clone();
-        const auto converted = convert_index_copy_to_scatter_update(m_model);
-        LOG_INFO("BagelCompiledModel: converted " << converted
-                                                  << " index_copy ScatterElementsUpdate ops to ScatterUpdate");
-    }
-
     LOG_INFO("BagelCompiledModel: " << model->get_friendly_name() << " in "
                                     << (m_mode == Mode::LANGUAGE_MODEL ? "language-model" : "per-shape")
                                     << " mode; variants are compiled on first use.");
@@ -310,6 +326,12 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::BagelCompiledModel::compile_variant(
     bool fold_mask) const {
     auto model = m_model->clone();
     model->reshape(shapes);
+    if (m_mode == Mode::LANGUAGE_MODEL) {
+        // Done on the static variant: only there can the index length be matched against the update rows
+        const auto converted = convert_index_copy_to_scatter_update(model);
+        LOG_INFO("BagelCompiledModel: converted " << converted << " index_copy ScatterElementsUpdate ops of variant "
+                                                  << tag << " to ScatterUpdate");
+    }
     if (fold_mask) {
         const auto folded = fold_key_padding_mask(model);
         LOG_INFO("BagelCompiledModel: folded the attention mask into " << folded << " SDPA ops of variant " << tag);

@@ -12,14 +12,22 @@
 #include <string>
 #include <vector>
 
+#include "compiled_model.hpp"
+#include "intel_npu/npuw_private_properties.hpp"
 #include "llm_test_helpers.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/scatter_update.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
 namespace {
 
@@ -120,6 +128,39 @@ std::vector<float> repeat_rows(const std::vector<float>& row, std::size_t rows) 
         mask.insert(mask.end(), row.begin(), row.end());
     }
     return mask;
+}
+
+// Language model with an exported index_copy: ScatterElementsUpdate(data[4, 8], Broadcast(index, ShapeOf(x_t),
+// axes_mapping = {0}), x_t, axis = 0). The index is gen_index (one entry per x_t row) or a singleton [1] constant
+// the Broadcast expands to every row
+std::shared_ptr<ov::Model> make_index_copy_model(bool singleton_index) {
+    const auto dyn = ov::Dimension::dynamic();
+    ov::ParameterVector params{make_param("und_index", ov::element::i64, {dyn}),
+                               make_param("gen_index", ov::element::i64, {dyn}),
+                               make_param("x_t", ov::element::f32, {dyn, 8})};
+    const auto data = ov::op::v0::Constant::create(ov::element::f32, {4, 8}, std::vector<float>(32, 0.f));
+    const ov::Output<ov::Node> index =
+        singleton_index ? ov::op::v0::Constant::create(ov::element::i64, {1}, {3})->output(0) : params[1]->output(0);
+    const auto bcast =
+        std::make_shared<ov::op::v1::Broadcast>(index,
+                                                std::make_shared<ov::op::v3::ShapeOf>(params[2]),
+                                                ov::op::v0::Constant::create(ov::element::i64, {1}, {0}));
+    const auto seu =
+        std::make_shared<ov::op::v12::ScatterElementsUpdate>(data,
+                                                             bcast,
+                                                             params[2],
+                                                             ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(seu)},
+                                       params,
+                                       "bagel_index_copy");
+}
+
+template <typename Op>
+std::size_t count_ops(const std::shared_ptr<ov::Model>& model) {
+    const auto ops = model->get_ops();
+    return std::count_if(ops.begin(), ops.end(), [](const auto& op) {
+        return ov::is_type<Op>(op);
+    });
 }
 
 // Without und_index and gen_index the model is compiled once per input shape
@@ -236,6 +277,43 @@ TEST_F(BagelCompiledModelTest, UserPropertiesOverrideDefaults) {
     compiled->lm_variant({4, 1, 4});
 
     EXPECT_EQ(recorder.only_call().props.at(kDevices).as<std::string>(), "CPU");
+}
+
+TEST_F(BagelCompiledModelTest, IndexCopyBecomesARowScatter) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_index_copy_model(false), {}, recorder);
+
+    compiled->lm_variant({4, 2, 4});
+
+    const auto& model = recorder.only_call().model;
+    EXPECT_EQ(count_ops<ov::op::v12::ScatterElementsUpdate>(model), 0u);
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model), 1u);
+}
+
+// A singleton index broadcast to two update rows is valid index_copy input, but ScatterUpdate would get one index
+// for two rows
+TEST_F(BagelCompiledModelTest, IndexCopyOfASingletonIndexIsKept) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_index_copy_model(true), {}, recorder);
+
+    compiled->lm_variant({4, 2, 4});
+
+    const auto& model = recorder.only_call().model;
+    EXPECT_EQ(count_ops<ov::op::v12::ScatterElementsUpdate>(model), 1u);
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model), 0u);
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+}
+
+// With a single update row the singleton index is exactly one entry per row
+TEST_F(BagelCompiledModelTest, IndexCopyOfASingletonIndexForOneRowBecomesARowScatter) {
+    RecordingFactory recorder;
+    const auto compiled = create_compiled_model(make_index_copy_model(true), {}, recorder);
+
+    compiled->lm_variant({4, 1, 4});
+
+    const auto& model = recorder.only_call().model;
+    EXPECT_EQ(count_ops<ov::op::v12::ScatterElementsUpdate>(model), 0u);
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model), 1u);
 }
 
 TEST_F(BagelCompiledModelTest, LanguageModelVariantIsReshapedToItsBucketShapes) {
@@ -530,6 +608,81 @@ TEST_F(BagelCompiledModelTest, PerShapeVariantDisablesTheOnlinePipelineAndFixesT
 
     compiled->shape_variant({ov::Shape{1, 3, 32, 32}});
     EXPECT_EQ(recorder.calls().size(), 2u);
+}
+
+// --- Dispatch ---------------------------------------------------------------
+
+// The regular dispatch asks each submodel for its execution devices.
+class CpuSubCompiledModel final : public MockSubCompiledModel {
+public:
+    using MockSubCompiledModel::MockSubCompiledModel;
+
+    ov::Any get_property(const std::string& name) const override {
+        return name == ov::execution_devices.name() ? ov::Any(std::vector<std::string>{"CPU"})
+                                                    : MockSubCompiledModel::get_property(name);
+    }
+};
+
+// The plain CompiledModel does not register the BAGEL options, so NPUW_BAGEL=NO (alone or with the
+// other BAGEL options) must compile exactly like the omitted option (the first, empty case).
+TEST(BagelDispatchTest, DisabledOptionsDoNotReachTheRegularCompiledModel) {
+    const std::vector<ov::AnyMap> extra_options = {
+        {},
+        {{"NPUW_BAGEL", "NO"}},
+        {{"NPUW_BAGEL", "NO"}, {kSeqBuckets, "4,8"}, {kKvBuckets, "4,8"}, {"NPUW_BAGEL_FOLD_MASK", "NO"}}};
+    for (const auto& extra : extra_options) {
+        auto plugin = std::make_shared<NullPlugin>();
+        auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+        plugin->set_core(core);
+        ON_CALL(*core, get_supported_property(testing::_, testing::_, testing::_))
+            .WillByDefault([](const std::string&, const ov::AnyMap& properties, const bool) {
+                return properties;
+            });
+        ON_CALL(*core, get_property(testing::_, testing::_, testing::_))
+            .WillByDefault([](const std::string&, const std::string& name, const ov::AnyMap&) -> ov::Any {
+                if (name == ov::available_devices.name()) {
+                    return std::vector<std::string>{};
+                }
+                if (name == ov::intel_npu::compiler_version.name()) {
+                    return int64_t{0};
+                }
+                if (name == ov::device::architecture.name()) {
+                    return std::string{};
+                }
+                if (name == ov::supported_properties.name() || name == ov::internal::supported_properties.name()) {
+                    return std::vector<ov::PropertyName>{};
+                }
+                return {};
+            });
+        ON_CALL(*core,
+                compile_model(testing::Matcher<const std::shared_ptr<const ov::Model>&>(testing::_),
+                              testing::Matcher<const std::string&>(testing::StrEq("CPU")),
+                              testing::Matcher<const ov::AnyMap&>(testing::_)))
+            .WillByDefault([plugin](const std::shared_ptr<const ov::Model>& submodel,
+                                    const std::string&,
+                                    const ov::AnyMap& props) {
+                return ov::SoPtr<ov::ICompiledModel>{
+                    std::make_shared<CpuSubCompiledModel>(std::const_pointer_cast<ov::Model>(submodel), plugin, props)};
+            });
+
+        ov::AnyMap props = {{"NPU_USE_NPUW", "YES"},
+                            {kDevices, "CPU"},
+                            {"NPUW_UNFOLD_IREQS", "NO"},
+                            {"NPUW_ATTN", "DYNAMIC"},
+                            {kFold, "YES"},
+                            {kOnlinePipeline, "REP"},
+                            {"NPUW_ONLINE_ISOLATE", "ATTN"},
+                            {"NPUW_ONLINE_KEEP_BLOCKS", "2"},
+                            {"NPUW_ONLINE_KEEP_BLOCK_SIZE", "1"}};
+        props.insert(extra.begin(), extra.end());
+        std::shared_ptr<ov::npuw::ICompiledModel> compiled;
+        ASSERT_NO_THROW(
+            compiled =
+                ov::npuw::ICompiledModel::create(ov::test::npuw::build_dynamic_attention_llm_model(), plugin, props))
+            << "extra options: " << extra.size();
+        ASSERT_NE(compiled, nullptr);
+        EXPECT_EQ(std::dynamic_pointer_cast<ov::npuw::BagelCompiledModel>(compiled), nullptr);
+    }
 }
 
 }  // namespace

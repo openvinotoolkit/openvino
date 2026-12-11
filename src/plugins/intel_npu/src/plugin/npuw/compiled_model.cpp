@@ -363,6 +363,12 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
         config.erase(use_vision_merger_key);
         config.erase(ov::intel_npu::npuw::vision_merger::max_len.name());
     }
+    if (!bagel_requested) {
+        config.erase(use_bagel_key);
+        config.erase(ov::intel_npu::npuw::bagel::seq_buckets.name());
+        config.erase(ov::intel_npu::npuw::bagel::kv_buckets.name());
+        config.erase(ov::intel_npu::npuw::bagel::fold_mask.name());
+    }
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;
     const bool gqa_explicitly_disabled = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == false;

@@ -55,6 +55,7 @@ private:
     void infer_language_model();
     void infer_per_shape();
     void crop_output(std::size_t idx);
+    bool keeps_tensor(std::size_t idx) const;
 
     std::shared_ptr<const BagelCompiledModel> m_compiled_model;
     std::unordered_map<std::string, std::size_t> m_input_idx;
@@ -66,9 +67,10 @@ private:
     // Language-model outputs are cropped on first read, so unread outputs (e.g. the KV cache
     // during diffusion steps) cost nothing
     std::vector<bool> m_pending;
-    // Outputs the caller has bound or retrieved: they are filled in place at the end of infer(), so the
-    // caller's buffer or handle stays valid; only the other outputs are cropped lazily
-    mutable std::vector<bool> m_exposed;
+    // Outputs the caller has bound with set_tensor(). They, and outputs whose tensor the caller still holds
+    // from get_tensor(), are filled in place at the end of infer() so the caller's buffer or handle stays
+    // valid (see keeps_tensor()); the other outputs are cropped lazily, even if they were read before
+    std::vector<bool> m_bound;
 };
 
 }  // namespace npuw

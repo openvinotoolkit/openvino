@@ -52,6 +52,15 @@ void copy_seq_block(const ov::SoPtr<ov::ITensor>& src,
     }
 }
 
+// Zeroes rows [off, off + len) on axis 2 of every head of a [1, K, len, D] tensor
+void zero_seq_block(const ov::SoPtr<ov::ITensor>& dst, std::size_t off, std::size_t len) {
+    const auto& ds = dst->get_shape();
+    const auto row_bytes = ds[3] * dst->get_element_type().size();
+    for (std::size_t h = 0; h < ds[1]; ++h) {
+        std::memset(bytes(dst) + (h * ds[2] + off) * row_bytes, 0, len * row_bytes);
+    }
+}
+
 // The raw copies above need host memory laid out contiguously
 bool is_plain_host_tensor(const ov::SoPtr<ov::ITensor>& tensor) {
     return !std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) && tensor->is_continuous();
@@ -63,7 +72,7 @@ ov::npuw::BagelInferRequest::BagelInferRequest(std::shared_ptr<const BagelCompil
     : ov::ISyncInferRequest(compiled_model),
       m_compiled_model(std::move(compiled_model)),
       m_pending(m_compiled_model->outputs().size(), false),
-      m_exposed(m_compiled_model->outputs().size(), false) {
+      m_bound(m_compiled_model->outputs().size(), false) {
     const auto& inputs = m_compiled_model->inputs();
     for (std::size_t i = 0; i < inputs.size(); ++i) {
         for (const auto& name : inputs[i].get_names()) {
@@ -341,11 +350,13 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
         if (name.rfind("past_key_values.", 0) != 0) {
             continue;
         }
+        // The real rows are overwritten, so only the padded ones are cleared: a shorter context on the same
+        // variant must not leave rows of an earlier call behind, and an exact bucket clears nothing
         auto in_past = inner_input(variant, name);
-        zero(in_past);
         if (P > 0) {
             copy_seq_block(input(name), 0, in_past, 0, P);
         }
+        zero_seq_block(in_past, P, Pb - P);
     }
 
     variant.request->infer();
@@ -353,11 +364,18 @@ void ov::npuw::BagelInferRequest::infer_language_model() {
     m_last = &variant;
     m_call = call;
     std::fill(m_pending.begin(), m_pending.end(), true);
-    for (std::size_t i = 0; i < m_exposed.size(); ++i) {
-        if (m_exposed[i]) {
+    for (std::size_t i = 0; i < m_bound.size(); ++i) {
+        if (keeps_tensor(i)) {
             crop_output(i);
         }
     }
+}
+
+// True when the output tensor must be updated in place: the caller bound it, or still holds the handle
+// get_tensor() returned. A handle that was dropped (e.g. the KV cache copied after prefill) leaves the
+// request as the only owner, so the output goes back to being cropped on read
+bool ov::npuw::BagelInferRequest::keeps_tensor(std::size_t idx) const {
+    return m_bound[idx] || get_tensor_ptr(m_compiled_model->outputs()[idx])._ptr.use_count() > 1;
 }
 
 void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
@@ -365,9 +383,10 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
     const auto& name = port.get_any_name();
     const auto& c = m_call;
     m_pending[idx] = false;
-    // An exposed output keeps its tensor and is filled in place; copy_to() resizes a dynamic destination
+    const bool keep = keeps_tensor(idx);
+    // A kept output is filled in place; copy_to() resizes a dynamic destination
     const auto publish = [&](const ov::SoPtr<ov::ITensor>& result) {
-        if (m_exposed[idx]) {
+        if (keep) {
             result->copy_to(ov::ISyncInferRequest::get_tensor(port)._ptr);
         } else {
             ov::ISyncInferRequest::set_tensor(port, result);
@@ -394,10 +413,10 @@ void ov::npuw::BagelInferRequest::crop_output(std::size_t idx) {
         OPENVINO_THROW("NPUW_BAGEL: no crop rule for output ", name);
     }
 
-    // An exposed output that is plain host memory is resized and cropped into directly, which saves a temporary
+    // A kept output that is plain host memory is resized and cropped into directly, which saves a temporary
     // of the whole output and a second copy; strided or remote storage gets a temporary that copy_to() transfers
     const auto outer = ov::ISyncInferRequest::get_tensor(port);
-    const bool in_place = m_exposed[idx] && is_plain_host_tensor(outer);
+    const bool in_place = keep && is_plain_host_tensor(outer);
     ov::SoPtr<ov::ITensor> dst = outer;
     if (in_place) {
         dst->set_shape(shape);
@@ -421,7 +440,7 @@ void ov::npuw::BagelInferRequest::set_tensor(const ov::Output<const ov::Node>& p
     // The caller's port may come from the original model, so it is resolved the way the base lookup does
     auto found = find_port(port);
     if (found.found() && found.is_output()) {
-        m_exposed[found.idx] = true;
+        m_bound[found.idx] = true;
         // A result already computed goes into the new buffer right away
         if (m_pending[found.idx]) {
             crop_output(found.idx);
@@ -435,7 +454,6 @@ ov::SoPtr<ov::ITensor> ov::npuw::BagelInferRequest::get_tensor(const ov::Output<
         if (m_pending[found.idx]) {
             const_cast<BagelInferRequest*>(this)->crop_output(found.idx);
         }
-        m_exposed[found.idx] = true;
     }
     return ov::ISyncInferRequest::get_tensor(port);
 }
