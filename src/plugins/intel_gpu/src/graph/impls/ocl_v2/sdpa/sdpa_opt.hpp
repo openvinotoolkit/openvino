@@ -49,6 +49,11 @@ struct SDPAOpt : public ImplementationManager {
     // Asymmetric planar compressed KV whose zero-point buffer is bf16: the layout dpas_sdpa_op_supported() refuses,
     // so it has to run on the regular sdpa_opt stages instead.
     [[nodiscard]] static bool has_bf16_compressed_kv_zero_point(const kernel_impl_params& params);
+    // Static head-size, alignment, work-group, and SLM budget checks for sdpa_opt; unsupported shapes fall back to sdpa_ref.
+    [[nodiscard]] static bool opt_head_sizes_supported(const kernel_impl_params& params);
+    // Single-token partition overflow (>MAX_PARTITIONS_NUM) may route to regular/indirect multi_tokens only when
+    // that stage supports the KV layout (uncompressed or per-token compressed, never per-channel compressed KV).
+    [[nodiscard]] static bool opt_single_token_overflow_uses_multi_token(const kernel_impl_params& params);
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         const auto desc = node.as<scaled_dot_product_attention>().get_primitive();
         const auto& supported_precisions = ov::intel_gpu::op::SDPA::get_supported_precisions();
@@ -80,6 +85,9 @@ struct SDPAOpt : public ImplementationManager {
         auto k_head_size = k_layout.get_partial_shape()[desc->input_k_transpose_order.back()];
         auto v_head_size = v_layout.get_partial_shape()[desc->input_v_transpose_order.back()];
         if (k_head_size.is_dynamic() || v_head_size.is_dynamic()) {
+            return false;
+        }
+        if (!opt_head_sizes_supported(*p)) {
             return false;
         }
 

@@ -21,8 +21,8 @@ namespace {
 
 ov::element::Type get_accumulator_type(const kernel_impl_params& params) {
     auto input_dt = params.get_input_layout(0).data_type;
-    // Use f32 accumulator for bf16 inputs to maintain precision
-    if (input_dt == ov::element::bf16) {
+    // Accumulate Q*K, softmax, scratch, and P*V in f32 for f16/bf16 inputs to avoid FP16 precision loss and overflow.
+    if (input_dt == ov::element::bf16 || input_dt == ov::element::f16) {
         return ov::element::f32;
     }
     return input_dt;
@@ -41,12 +41,26 @@ protected:
         jit.add(make_type_jit_constants("ACCUMULATOR", get_accumulator_type(params)));
 
         size_t data_inputs_num = get_data_inputs_num(*desc);
-        if (sdpa_has_runtime_attn_mask_input(params)) {
+        if (desc->attn_mask_val.has_value()) {
+            jit.make("STATIC_SCALAR_ATTN_MASK_VALUE", desc->attn_mask_val.value());
+        } else if (sdpa_has_runtime_attn_mask_input(params)) {
             jit.make("HAS_ATTN_MASK_INPUT", 1);
         }
         size_t scale_idx = ScaledDotProductAttentionInputIdx::SCALE;
-        if (data_inputs_num > scale_idx) {
+        if (data_inputs_num > scale_idx && !desc->scale_val.has_value()) {
             jit.make("HAS_SCALE_INPUT", 1);
+        } else if (desc->scale_val.has_value()) {
+            jit.make("STATIC_SCALE_VALUE", desc->scale_val.value());
+        }
+        if (!desc->output_transpose_order.empty()) {
+            auto extended_out_order = extend_order_in_num_heads_dim(desc->output_transpose_order);
+            const bool is_identity = (extended_out_order == std::vector<int64_t>{0, 1, 2, 3});
+            const bool is_heads_seq_swap = (extended_out_order == std::vector<int64_t>{0, 2, 1, 3});
+            OPENVINO_ASSERT(is_identity || is_heads_seq_swap,
+                            "SDPA: unsupported output_transpose_order (only identity and {0,2,1,3} heads<->seq swap are supported)");
+            if (is_heads_seq_swap) {
+                jit.make("OUTPUT_TRANSPOSE_ORDER_PRESENT", 1);
+            }
         }
         // One scale (and zp) per head-dim channel instead of per token (the GQA decomposition's quantized cache).
         if (SDPABase::has_per_channel_compressed_kv(params)) {
@@ -81,6 +95,9 @@ protected:
             if (i == ScaledDotProductAttentionInputIdx::ATTN_MASK && !sdpa_has_runtime_attn_mask_input(params)) {
                 continue;
             }
+            if (i == ScaledDotProductAttentionInputIdx::SCALE && desc->scale_val.has_value()) {
+                continue;
+            }
             args.push_back({ArgumentDescriptor::Types::INPUT, i});
         }
 
@@ -113,20 +130,29 @@ protected:
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
+        return DispatchDataFunc{[](const RuntimeParams& impl_param, KernelData& kd, ImplRuntimeParams* rt_params) {
             auto& wgs = kd.params.workGroups;
 
-            if (!params.is_dynamic()) {
+            if (!impl_param.is_dynamic()) {
+                const SDPACanonicalParams canonical(impl_param);
+                const auto& params = canonical.get();
                 auto desc = params.typed_desc<scaled_dot_product_attention>();
 
                 const auto& out_l = params.output_layouts[0];
-                auto b = extract_channel(ChannelName::BATCH, out_l);
-                auto f = extract_channel(ChannelName::FEATURE, out_l);
-                auto y = extract_channel(ChannelName::Y, out_l);
-                auto x = extract_channel(ChannelName::X, out_l);
+                const auto extended_out_order =
+                    desc->output_transpose_order.empty() ? std::vector<int64_t>{0, 1, 2, 3} : extend_order_in_num_heads_dim(desc->output_transpose_order);
+                const size_t b = ensure_positive_dim(get_batch_size(out_l, extended_out_order), "batch", "SDPA: invalid non-positive ", " in static dispatch");
+                const size_t f =
+                    ensure_positive_dim(get_num_heads(out_l, extended_out_order), "heads_num", "SDPA: invalid non-positive ", " in static dispatch");
+                const size_t y =
+                    ensure_positive_dim(get_seq_length(out_l, extended_out_order), "target_seq_len", "SDPA: invalid non-positive ", " in static dispatch");
+                const size_t x =
+                    ensure_positive_dim(get_head_size(out_l, extended_out_order), "v_head_size", "SDPA: invalid non-positive ", " in static dispatch");
+                const size_t max_wg = params.get_device_info().max_work_group_size;
+                const size_t local_x = max_wg > 0 ? std::min<size_t>(x, max_wg) : x;
 
-                wgs.global = {b * f, y, x};
-                wgs.local = {1, 1, x};
+                wgs.global = {b * f, y, local_x};
+                wgs.local = {1, 1, local_x};
             }
         }};
     }
