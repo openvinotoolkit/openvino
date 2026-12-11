@@ -11,14 +11,7 @@ using namespace cldnn;
 using namespace ov::intel_gpu;
 using namespace ::tests;
 
-class RemoteTensorStridesTest : public ::testing::Test {
-protected:
-    void SetUp() override {
-#ifdef OV_GPU_WITH_SYCL_RT
-        GTEST_SKIP() << "RemoteTensor is not supported with SYCL runtime yet";
-#endif
-    }
-};
+class RemoteTensorStridesTest : public ::testing::Test {};
 
 TEST_F(RemoteTensorStridesTest, get_strides_byte_granular_type) {
     auto& engine = get_test_engine();

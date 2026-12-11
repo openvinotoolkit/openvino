@@ -610,6 +610,7 @@ set(GPU_UNIT_TESTS_SYCL_RT_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_engine_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_events_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_kernel_builder_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_remote_context_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_usm_memory_test.cpp
 )
 if(OV_GPU_TESTS_RT STREQUAL "SYCL")
