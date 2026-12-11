@@ -43,9 +43,10 @@ const std::shared_ptr<ov::ZeroApi>& ze_api();
 uint64_t alloc_id_of(ze_context_handle_t context, void* ptr);
 
 /// One hand-over of a recorded command list to a device queue. Owned by the
-/// recording; the group polls it (watchdog), signals it (abort) and waits for
-/// it (staging growth), so the recording registers it with track() and
-/// withdraws it with untrack() before destroying it.
+/// recording; the group polls it (watchdog) and waits for it (staging growth),
+/// so the recording registers it with track() and withdraws it with untrack()
+/// before destroying it. Only the device signals `done`, also after an abort:
+/// reusing or destroying the list relies on it.
 struct Splice {
     ze_event_handle_t done{nullptr};
     /// Set while `done` belongs to a hand-over that has not been accounted for.
@@ -348,7 +349,8 @@ public:
     /// Waits until `splice` has finished on the device. Returns whether it was
     /// in flight; release_splice() must then follow. Until it does, `done`
     /// still holds the finished hand-over's timestamps. `blocked`, if given,
-    /// tells whether the device was still running it.
+    /// tells whether the device was still running it. Throws once the group is
+    /// aborted while the splice is unfinished.
     bool wait_splice(Splice& splice, uint32_t rank, uint64_t collective_id, bool* blocked = nullptr);
     /// Makes a splice wait_splice() found in flight ready for the next hand-over.
     void release_splice(Splice& splice, uint32_t rank);

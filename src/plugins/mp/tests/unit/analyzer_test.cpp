@@ -43,6 +43,16 @@ void transpose_twice(const std::shared_ptr<ov::Node>& matmul) {
     matmul->input(1).replace_source_output(std::make_shared<ov::op::v1::Transpose>(once, order));
 }
 
+/// Two transformer blocks in a row, the first one's output feeding the second.
+std::shared_ptr<ov::Model> make_two_blocks(const BlockConfig& first, const BlockConfig& second) {
+    auto front = make_transformer_block(first);
+    auto back = make_transformer_block(second);
+    for (const auto& op : back->get_ops())
+        op->set_friendly_name(op->get_friendly_name() + ".1");
+    back->get_parameters().front()->output(0).replace(front->get_results().front()->input_value(0));
+    return std::make_shared<ov::Model>(back->get_results(), front->get_parameters(), "TPTwoBlocks");
+}
+
 }  // namespace
 
 TEST(TPAnalyzerTest, FindsTheProjectionsAndTheGeometry) {
@@ -181,6 +191,22 @@ TEST(TPAnalyzerTest, RejectsKvHeadsTheRanksDoNotDivide) {
     OV_EXPECT_THROW(analyze(make_transformer_block(config), 3),
                     ov::Exception,
                     HasSubstr("Model has 12 Q heads and 2 KV heads; world size 3 does not divide them evenly"));
+}
+
+// The KV states and the cache describe every attention block with one replication factor: blocks with 2
+// and 4 KV heads are refused on four ranks, where two ranks share each of the first block's KV heads and
+// none of the second's, and accepted on two, where no rank shares one.
+TEST(TPAnalyzerTest, RejectsAttentionBlocksThatShareTheirKvHeadsDifferently) {
+    BlockConfig two;
+    two.num_heads = 12;
+    two.num_kv_heads = 2;
+    BlockConfig four = two;
+    four.num_kv_heads = 4;
+
+    EXPECT_NO_THROW(analyze(make_two_blocks(two, four), 2));
+    OV_EXPECT_THROW(analyze(make_two_blocks(two, four), 4),
+                    ov::Exception,
+                    HasSubstr("the attention blocks of a model must share their KV heads alike"));
 }
 
 // Every rank takes an equal share of the MLP in whole quantization groups: 14 groups of 32 split

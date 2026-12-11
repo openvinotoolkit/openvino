@@ -27,7 +27,7 @@ ov_add_target(
         ${CMAKE_CURRENT_SOURCE_DIR}/src/verifier.cpp
     INCLUDES
         PUBLIC
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
     LINK_LIBRARIES

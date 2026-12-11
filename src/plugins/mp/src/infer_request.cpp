@@ -86,7 +86,13 @@ public:
                         " kv heads, got ", full_shape[kHeadAxis]);
 
         const size_t head_bytes = per_head_bytes(full_shape, state->get_element_type());
-        const auto* src = static_cast<const uint8_t*>(state->data());
+        // A view, e.g. a KV cache cut along the sequence, is not dense; the slicing below needs it to be.
+        auto dense = state;
+        if (!state->is_continuous()) {
+            dense = ov::make_tensor(state->get_element_type(), full_shape);
+            state->copy_to(dense._ptr);
+        }
+        const auto* src = static_cast<const uint8_t*>(dense->data());
 
         size_t head_offset = 0;
         for (size_t slice_index = 0; slice_index < heads_per_rank.size(); ++slice_index) {
@@ -111,7 +117,11 @@ public:
         OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::state_get");
         OPENVINO_ASSERT(!m_per_rank.empty(), "[MP] variable '", get_name(), "' has no per-rank states");
         if (!m_sharded || m_per_rank.size() == 1) {
-            return m_per_rank.front()->get_state();
+            auto state = m_per_rank.front()->get_state();
+            if (!state._so) {
+                state._so = m_per_rank.front()._so;
+            }
+            return state;
         }
 
         // Every rank holds a slice of the kv heads. Stitch them back into the
@@ -221,7 +231,7 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiled_
 
     m_rank_requests.reserve(rank_compiled.size());
     for (const auto& rank_model : rank_compiled) {
-        m_rank_requests.push_back(rank_model->create_infer_request());
+        m_rank_requests.emplace_back(rank_model->create_infer_request(), rank_model._so);
     }
 
     // Pre-allocate tensors for every input. Callers are allowed to read a
@@ -360,7 +370,7 @@ ov::SoPtr<ov::ITensor> InferRequest::stage_input(size_t rank,
         slot->set_shape(shape);
     }
 
-    std::memcpy(slot->data(), user_tensor->data(), bytes);
+    user_tensor->copy_to(slot._ptr);
     return slot;
 }
 
@@ -425,8 +435,18 @@ void InferRequest::infer() {
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
+    // A rank's states, with its device's library: ov::InferRequest would attach the MP library instead.
+    const auto rank_states = [this](size_t r) {
+        auto states = m_rank_requests[r]->query_state();
+        for (auto& state : states) {
+            if (!state._so) {
+                state._so = m_rank_requests[r]._so;
+            }
+        }
+        return states;
+    };
     if (m_rank_requests.size() == 1)
-        return m_rank_requests[0]->query_state();
+        return rank_states(0);
 
     std::lock_guard<std::mutex> lk(m_state_mutex);
     if (!m_fanout_states.empty())
@@ -439,7 +459,7 @@ std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
 
     size_t expected = 0;
     for (size_t r = 0; r < m_rank_requests.size(); ++r) {
-        auto rs = m_rank_requests[r]->query_state();
+        auto rs = rank_states(r);
         if (r == 0) {
             expected = rs.size();
             grouped.reserve(expected);

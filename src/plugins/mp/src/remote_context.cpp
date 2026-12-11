@@ -34,7 +34,11 @@ ov::SoPtr<ov::IRemoteTensor> RemoteContext::create_tensor(const ov::element::Typ
 }
 
 ov::SoPtr<ov::ITensor> RemoteContext::create_host_tensor(const ov::element::Type type, const ov::Shape& shape) {
-    return m_rank0_context->create_host_tensor(type, shape);
+    auto tensor = m_rank0_context->create_host_tensor(type, shape);
+    if (!tensor._so) {
+        tensor._so = m_rank0_context._so;
+    }
+    return tensor;
 }
 
 }  // namespace ov::mp

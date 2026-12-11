@@ -771,11 +771,17 @@ bool GroupState::wait_splice(Splice& splice, uint32_t rank, uint64_t collective_
     if (blocked != nullptr) {
         *blocked = r == ZE_RESULT_NOT_READY;
     }
-    if (r == ZE_RESULT_NOT_READY) {
-        r = ze_api()->zeEventHostSynchronize(splice.done, timeout_ns());
-        if (r == ZE_RESULT_NOT_READY) {
+    // In slices, so that an abort ends the wait: it does not finish the splice, whose list may still run.
+    constexpr uint64_t slice_ns = 10'000'000;
+    const uint64_t deadline_ns = timeout_ns();
+    const auto start = std::chrono::steady_clock::now();
+    while (r == ZE_RESULT_NOT_READY) {
+        throw_if_aborted();
+        const auto waited_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        if (waited_ns >= deadline_ns) {
             fail_collective(true, collective_id, rank, "previous splice of this recording");
         }
+        r = ze_api()->zeEventHostSynchronize(splice.done, std::min(slice_ns, deadline_ns - waited_ns));
     }
     OV_ZE_EXPECT(r);
     return true;
@@ -995,10 +1001,6 @@ void GroupState::release_all_waits() {
         for (auto ev : set.ready) {
             signal(ev);
         }
-    }
-    std::lock_guard<std::mutex> lock(m_tracked_mutex);
-    for (const auto* splice : m_tracked) {
-        signal(splice->done);
     }
 }
 
