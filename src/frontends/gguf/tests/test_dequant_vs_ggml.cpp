@@ -202,7 +202,7 @@ TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments)
                  ov::Exception);
 }
 
-TEST(GGUFDequant, CpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
+void check_file_weight_query_and_compile(ov::Core& core, const std::string& device) {
     std::vector<uint8_t> payload(34, 3);
     payload[0] = 0;
     payload[1] = 0x38;
@@ -215,14 +215,29 @@ TEST(GGUFDequant, CpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
     auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
     projection->set_friendly_name("projection");
     auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
-    ov::Core core;
-    EXPECT_EQ(core.query_model(model, "CPU").count("projection"), 1);
-    auto request = core.compile_model(model, "CPU").create_infer_request();
+    EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
+    EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
+    auto request = core.compile_model(model, device).create_infer_request();
     auto input_tensor = request.get_input_tensor();
     std::fill_n(input_tensor.data<float>(), 32, 1.f);
     request.infer();
     EXPECT_FLOAT_EQ(request.get_output_tensor().data<const float>()[0], 48.f);
     EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
+}
+
+TEST(GGUFDequant, CpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
+    ov::Core core;
+    check_file_weight_query_and_compile(core, "CPU");
+}
+
+TEST(GGUFDequant, GpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device == "GPU" || device.find("GPU.") == 0;
+        }))
+        GTEST_SKIP() << "GPU device is not available";
+    check_file_weight_query_and_compile(core, "GPU");
 }
 
 // Map the test's ggml type id to the quant-type name string the frontend API expects.
