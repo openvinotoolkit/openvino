@@ -527,6 +527,66 @@ TEST(select_eltwise_fusion_regression, rank_changing_broadcast_is_not_fused_into
     EXPECT_EQ(fused_values, ref_values);
 }
 
+TEST(select_eltwise_fusion_regression, legacy_mixed_rank_peer_is_not_fused_into_select) {
+    auto& engine = get_test_engine();
+    const layout select_layout{ov::Shape{1, 2, 2, 1, 1}, data_types::f32, format::bfzyx};
+    const layout mask_layout{ov::Shape{1, 2, 2, 1, 1}, data_types::i8, format::bfzyx};
+    const layout peer_layout{ov::Shape{1, 2, 1, 1}, data_types::f32, format::bfyx};
+    auto mask = engine.allocate_memory(mask_layout);
+    auto lhs = engine.allocate_memory(select_layout);
+    auto other = engine.allocate_memory(select_layout);
+    auto ref_peer = engine.allocate_memory(peer_layout);
+    auto fused_peer = engine.allocate_memory(peer_layout);
+    set_values(mask, std::vector<int8_t>(4, 1));
+    set_values(lhs, std::vector<float>(4, 1.0f));
+    set_values(other, std::vector<float>(4, 0.0f));
+    set_values(ref_peer, std::vector<float>{2.0f, 3.0f});
+    set_values(fused_peer, std::vector<float>{2.0f, 3.0f});
+
+    topology ref_topology(input_layout("mask", mask_layout),
+                          input_layout("lhs", select_layout),
+                          input_layout("other", select_layout),
+                          data("peer", ref_peer),
+                          cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                          eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::prod, data_types::f32),
+                          reorder("out", input_info("arithmetic"), format::bfzyx, data_types::f32));
+    topology fused_topology(input_layout("mask", mask_layout),
+                            input_layout("lhs", select_layout),
+                            input_layout("other", select_layout),
+                            data("peer", fused_peer),
+                            cldnn::select("select", input_info("mask"), input_info("lhs"), input_info("other")),
+                            eltwise("arithmetic", {input_info("select"), input_info("peer")}, eltwise_mode::prod, data_types::f32),
+                            reorder("out", input_info("arithmetic"), format::bfzyx, data_types::f32));
+
+    auto ref_config = get_test_default_config(engine);
+    auto fused_config = get_test_default_config(engine);
+    ref_config.set_property(ov::intel_gpu::optimize_data(false));
+    fused_config.set_property(ov::intel_gpu::optimize_data(true));
+    ref_config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    fused_config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    network ref(engine, ref_topology, ref_config);
+    network fused(engine, fused_topology, fused_config);
+    for (auto* net : {&ref, &fused}) {
+        net->set_input_data("mask", mask);
+        net->set_input_data("lhs", lhs);
+        net->set_input_data("other", other);
+    }
+
+    const auto primitive_infos = fused.get_primitives_info();
+    const auto select_info = std::find_if(primitive_infos.begin(), primitive_infos.end(), [](const primitive_info& info) {
+        return info.type_id == "select";
+    });
+    ASSERT_NE(select_info, primitive_infos.end());
+    EXPECT_EQ(std::find(select_info->c_fused_ids.begin(), select_info->c_fused_ids.end(), "arithmetic"), select_info->c_fused_ids.end());
+
+    const auto ref_outputs = ref.execute();
+    const auto fused_outputs = fused.execute();
+    const auto ref_values = get_output_values_to_float(ref, ref_outputs.at("out"));
+    const auto fused_values = get_output_values_to_float(fused, fused_outputs.at("out"));
+    EXPECT_EQ(ref_values, std::vector<float>({2.0f, 2.0f, 3.0f, 3.0f}));
+    EXPECT_EQ(fused_values, ref_values);
+}
+
 TEST(select_eltwise_fusion_regression, i32_python_division_keeps_floor_semantics) {
     verify_integer_select_division(true, -3.0f);
 }
