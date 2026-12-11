@@ -242,6 +242,9 @@ TEST_P(ConvAndFQ, CompareWithRefs) {
 
 namespace {
 
+// The ConvType overload above lives in this unnamed namespace, so it hides ov::test::operator<< for InputShape.
+using ov::test::operator<<;
+
 #if defined(OPENVINO_ARCH_ARM64)
 const element::Type expectedFallbackPrecision = ov::with_cpu_neon_fp16() ? element::f16 : element::f32;
 
