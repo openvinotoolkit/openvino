@@ -8336,7 +8336,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_opset28) {
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_negative_alpha_opset28) {
     auto model = convert_model("celu_negative_alpha_opset28.onnx");
-    EXPECT_EQ(count_ops_of_type<op::v0::Elu>(model), 0);
+    EXPECT_EQ(count_ops_of_type<op::v0::Elu>(model), 1);
 
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_input<float>(Shape{6}, {-3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f});
@@ -8345,6 +8345,21 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_negative_alpha_opset28) {
         {-6.963377952575684f, -1.2974424362182617f, -0.5680508613586426f, 0.f, 0.5f, 3.f});
 
     test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_negative_alpha_opset28) {
+    auto model = convert_model("celu_float16_negative_alpha_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    // Near-zero inputs would collapse to 0 with exp(x / alpha) - 1 rounded to f16.
+    test_case.add_input<ov::float16>(Shape{8}, {-8.f, -3.f, -1.f, -0.0078125f, -0.000244140625f, 0.f, 0.5f, 3.f});
+    test_case.add_expected_output<ov::float16>(
+        Shape{8},
+        {-107.1875f, -6.96484375f, -1.2978515625f, -0.0078277587890625f, -0.000244140625f, 0.f, 0.5f, 3.f});
+
+    // Backends rounding each op to f16 may differ from the reference by one f16 ULP.
+    test_case.run(DOUBLE_MANTISSA_BITS - std::numeric_limits<ov::float16>::digits);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_gelu_float) {

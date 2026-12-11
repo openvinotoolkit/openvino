@@ -14,7 +14,7 @@
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/subtract.hpp"
+#include "openvino/op/negative.hpp"
 #include "utils/common.hpp"
 using namespace ov::op;
 
@@ -35,8 +35,12 @@ ov::OutputVector celu(const ov::frontend::onnx::Node& node) {
         // Only x / alpha <= 0 survives Minimum, where Elu(y) == expm1(y) without exp(y) - 1 cancellation in f16/bf16.
         expm1_node = std::make_shared<v0::Elu>(divide_node, 1.0);
     } else {
-        expm1_node = std::make_shared<v1::Subtract>(std::make_shared<v0::Exp>(divide_node),
-                                                    v0::Constant::create(data_type, ov::Shape{}, {1.0f}));
+        // Only x / alpha > 0 survives Minimum; expm1(y) == -exp(y) * Elu(-y) avoids the same cancellation there.
+        // Clamping y at 0 keeps the discarded branch finite (no 0 * inf for y == -inf).
+        auto y = std::make_shared<v1::Maximum>(divide_node, zero);
+        auto neg_exp = std::make_shared<v0::Negative>(std::make_shared<v0::Exp>(y));
+        auto elu_neg = std::make_shared<v0::Elu>(std::make_shared<v0::Negative>(y), 1.0);
+        expm1_node = std::make_shared<v1::Multiply>(neg_exp, elu_neg);
     }
     auto celu_temp = std::make_shared<v1::Multiply>(alpha_node, expm1_node);
     auto min_node = std::make_shared<v1::Minimum>(celu_temp, zero);
