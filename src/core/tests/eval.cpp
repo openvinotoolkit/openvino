@@ -31,6 +31,7 @@
 #include "openvino/op/cos.hpp"
 #include "openvino/op/cosh.hpp"
 #include "openvino/op/cum_sum.hpp"
+#include "openvino/op/elu.hpp"
 #include "openvino/op/erf.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_convert.hpp"
@@ -793,6 +794,35 @@ TEST(eval, evaluate_exp) {
                         std::exp(4.0f),
                         std::exp(5.0f)};
     ASSERT_FLOAT_VECTORS_EQ(expec, result_val);
+}
+
+TEST(eval, evaluate_elu) {
+    auto p = make_shared<ov::op::v0::Parameter>(element::f32, Shape{2, 3});
+    auto elu = make_shared<op::v0::Elu>(p, 0.5);
+    ASSERT_TRUE(elu->has_evaluate());
+    auto model = make_shared<Model>(OutputVector{elu}, ParameterVector{p});
+    auto out_vector = ov::TensorVector{ov::Tensor()};
+    auto in_vector =
+        ov::TensorVector{make_tensor<element::Type_t::f32>(Shape{2, 3}, {-2.0f, -1.0f, -0.5f, 0.0f, 1.0f, 3.0f})};
+    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
+    auto result = out_vector.at(0);
+    EXPECT_EQ(result.get_element_type(), element::f32);
+    vector<float> expec{0.5f * std::expm1(-2.0f), 0.5f * std::expm1(-1.0f), 0.5f * std::expm1(-0.5f), 0.0f, 1.0f, 3.0f};
+    ASSERT_FLOAT_VECTORS_EQ(expec, read_vector<float>(result));
+}
+
+TEST(eval, evaluate_elu_f16) {
+    auto p = make_shared<ov::op::v0::Parameter>(element::f16, Shape{4});
+    auto elu = make_shared<op::v0::Elu>(p, 1.0);
+    ASSERT_TRUE(elu->has_evaluate());
+    auto model = make_shared<Model>(OutputVector{elu}, ParameterVector{p});
+    auto out_vector = ov::TensorVector{ov::Tensor()};
+    auto in_vector = ov::TensorVector{make_tensor<element::Type_t::f16>(Shape{4}, {-1.5f, -0.25f, 0.0f, 2.0f})};
+    ASSERT_TRUE(model->evaluate(out_vector, in_vector));
+    auto result = out_vector.at(0);
+    EXPECT_EQ(result.get_element_type(), element::f16);
+    vector<float16> expec{-0.77685546875f, -0.22119140625f, 0.0f, 2.0f};
+    EXPECT_EQ(read_vector<float16>(result), expec);
 }
 
 TEST(eval, evaluate_floor) {
