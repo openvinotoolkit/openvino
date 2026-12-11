@@ -38,29 +38,6 @@ ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType q
 
 bool native_q5_k_is_symmetric(const std::string& name);
 
-// A lossy weight approximation the frontend deliberately makes, reported to the user once so a
-// later accuracy investigation starts from the right place.
-enum class LossyWeightApproximation {
-    // token_embd / output / Q6_K / Q5_K tensors requantized channel-wise to Q8_0_C.
-    Q8_0_C_REQUANT,
-    // Q4_K / Q4_1 asymmetric weights faithfully decoded and requantized group-wise to OpenVINO u4.
-    Q4_REQUANT,
-    // Q5_K asymmetric weights faithfully decoded and requantized group-wise to OpenVINO u8.
-    Q5_K_REQUANT,
-    Q5_K_SYMMETRIC_REQUANT,
-    // Q6_K / Q5_1 MoE expert weights requantized to symmetric int8 with one f16 scale per 32 weights.
-    EXPERT_Q8_0_REQUANT,
-};
-
-// Warn -- ONCE per process and per approximation kind -- that weights are being converted with a
-// lossy approximation, so generated text may differ slightly from the original GGUF weights.
-//
-// Once per process rather than once per model: the message describes a fixed property of the
-// conversion strategy, not of one tensor or one file, and a model has thousands of affected
-// weights (every Q4_K matmul), so anything finer-grained would bury the log. Call it at the point
-// the approximation is actually PERFORMED, not where its parameters are queried.
-void notify_lossy_weight_approximation(LossyWeightApproximation kind);
-
 // The tensors extracted from one GGUF weight. `scales` and `zero_point` are empty for formats
 // that do not use them.
 struct WeightTensors {

@@ -375,6 +375,7 @@ set(TRANSPOSE_SINKING_HEADERS
 )
 
 set(UTILS_HEADERS
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_quants.hpp
     # ENABLE_DEBUG_CAPS is ON
     $<$<BOOL:${ENABLE_DEBUG_CAPS}>:${CMAKE_CURRENT_LIST_DIR}/transformations/utils/extract_subgraph.hpp>
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gen_pattern.hpp

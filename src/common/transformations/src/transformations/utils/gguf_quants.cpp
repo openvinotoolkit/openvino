@@ -7,21 +7,78 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <utility>
 
-#include "gguf.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_iterator.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
-#include "weights.hpp"
+#include "transformations/utils/gguf_quants.hpp"
 
 namespace ov::frontend::gguf {
 
 using namespace std;
+
+void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
+    static std::once_flag requant_once;
+    static std::once_flag zero_point_once;
+    static std::once_flag q5_k_zero_point_once;
+    static std::once_flag q5_k_symmetric_once;
+    static std::once_flag expert_q8_0_once;
+
+    switch (kind) {
+    case LossyWeightApproximation::Q8_0_C_REQUANT:
+        std::call_once(requant_once, [] {
+            std::cerr << "[GGUF] accuracy notice: the token embedding / output / Q6_K / Q5_K weights are "
+                         "requantized channel-wise to Q8_0_C (one int8 scale per row). This is lossy, so results "
+                         "may differ slightly from the original GGUF weights. It reproduces the llama.cpp "
+                         "ggml-openvino backend's weight pipeline. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q4_REQUANT:
+        std::call_once(zero_point_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q4_K / Q4_1 weights are faithfully decoded and requantized "
+                         "group-wise to OpenVINO u4. This adds a small quantization error, so results may differ "
+                         "slightly from the original GGUF weights. The integer zero-point keeps decompression "
+                         "foldable into a compressed FullyConnected operation. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q5_K_SYMMETRIC_REQUANT:
+        std::call_once(q5_k_symmetric_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q5_K matrix weights are faithfully decoded and requantized "
+                         "to symmetric int8 with one f16 scale per 32 weights and no zero point. This adds "
+                         "quantization error, so results may differ from the original GGUF weights. "
+                         "Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::EXPERT_Q8_0_REQUANT:
+        std::call_once(expert_q8_0_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q6_K / Q5_1 MoE expert weights are faithfully decoded and "
+                         "requantized to symmetric int8 with one f16 scale per 32 weights, the grouping GPU expert "
+                         "matmuls require. This adds quantization error, so results may differ slightly from the "
+                         "original GGUF weights. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::Q5_K_REQUANT:
+        std::call_once(q5_k_zero_point_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q5_K weights are faithfully decoded and requantized group-wise "
+                         "to OpenVINO u8. This adds a small quantization error, so results may differ slightly "
+                         "from the original GGUF weights. The integer zero-point keeps decompression foldable "
+                         "into a compressed FullyConnected operation. Reported once per process."
+                      << std::endl;
+        });
+        break;
+    }
+}
 
 // K-quant 256-element super-block byte sizes (ggml layout), used by fill_* / dequant_row_* / requant.
 static constexpr uint64_t kQ4K_BLOCK_BYTES = 2 + 2 + 12 + 128;       // d + dmin + 12 scales + 128 ql

@@ -11,10 +11,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <set>
 #include <tuple>
 #include <vector>
@@ -627,69 +625,6 @@ void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model) {
 
 bool native_q5_k_is_symmetric(const std::string& name) {
     return !fractional_zero_point_enabled() && !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
-}
-
-void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
-    // Written to std::cerr, NOT OPENVINO_WARN: the latter expands to a no-op unless the build sets
-    // ENABLE_OPENVINO_DEBUG (cmake/features.cmake defaults it OFF), so in every shipped build it
-    // reaches nobody -- and this notice exists precisely to reach the user. It is a deliberate,
-    // permanent, at-most-once-per-process diagnostic, not leftover tracing.
-    //
-    // One flag per kind, so a model that hits both approximations reports both -- but each at most
-    // once, however many thousands of weights are affected.
-    static std::once_flag requant_once;
-    static std::once_flag zero_point_once;
-    static std::once_flag q5_k_zero_point_once;
-    static std::once_flag q5_k_symmetric_once;
-    static std::once_flag expert_q8_0_once;
-
-    switch (kind) {
-    case LossyWeightApproximation::Q8_0_C_REQUANT:
-        std::call_once(requant_once, [] {
-            std::cerr << "[GGUF] accuracy notice: the token embedding / output / Q6_K / Q5_K weights are "
-                         "requantized channel-wise to Q8_0_C (one int8 scale per row). This is lossy, so results "
-                         "may differ slightly from the original GGUF weights. It reproduces the llama.cpp "
-                         "ggml-openvino backend's weight pipeline. Reported once per process."
-                      << std::endl;
-        });
-        break;
-    case LossyWeightApproximation::Q4_REQUANT:
-        std::call_once(zero_point_once, [] {
-            std::cerr << "[GGUF] accuracy notice: Q4_K / Q4_1 weights are faithfully decoded and requantized "
-                         "group-wise to OpenVINO u4. This adds a small quantization error, so results may differ "
-                         "slightly from the original GGUF weights. The integer zero-point keeps decompression "
-                         "foldable into a compressed FullyConnected operation. Reported once per process."
-                      << std::endl;
-        });
-        break;
-    case LossyWeightApproximation::Q5_K_SYMMETRIC_REQUANT:
-        std::call_once(q5_k_symmetric_once, [] {
-            std::cerr << "[GGUF] accuracy notice: Q5_K matrix weights are faithfully decoded and requantized "
-                         "to symmetric int8 with one f16 scale per 32 weights and no zero point. This adds "
-                         "quantization error, so results may differ from the original GGUF weights. "
-                         "Reported once per process."
-                      << std::endl;
-        });
-        break;
-    case LossyWeightApproximation::EXPERT_Q8_0_REQUANT:
-        std::call_once(expert_q8_0_once, [] {
-            std::cerr << "[GGUF] accuracy notice: Q6_K / Q5_1 MoE expert weights are faithfully decoded and "
-                         "requantized to symmetric int8 with one f16 scale per 32 weights, the grouping GPU expert "
-                         "matmuls require. This adds quantization error, so results may differ slightly from the "
-                         "original GGUF weights. Reported once per process."
-                      << std::endl;
-        });
-        break;
-    case LossyWeightApproximation::Q5_K_REQUANT:
-        std::call_once(q5_k_zero_point_once, [] {
-            std::cerr << "[GGUF] accuracy notice: Q5_K weights are faithfully decoded and requantized group-wise "
-                         "to OpenVINO u8. This adds a small quantization error, so results may differ slightly "
-                         "from the original GGUF weights. The integer zero-point keeps decompression foldable "
-                         "into a compressed FullyConnected operation. Reported once per process."
-                      << std::endl;
-        });
-        break;
-    }
 }
 
 ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype) {
