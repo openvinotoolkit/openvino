@@ -190,6 +190,7 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
         for (auto iter = range.first; iter != range.second; ++iter) {
             auto& stored = device_bank.storage.at(iter->second);
             const auto* data = tensor.const_data_ptr();
+            bool immutable_source_match = false;
             if (data && stored.tensor) {
                 const auto meta = tensor.eval_meta();
                 if (stored.tensor.get_element_type() != meta.type ||
@@ -197,15 +198,25 @@ int64_t Bank::register_tensor(DeviceBank& device_bank,
                     stored.tensor.get_shape() != stored.lt.eval_meta().shape) {
                     continue;
                 }
+                immutable_source_match = tensor.shares_immutable_source(stored.lt);
                 // A detached source address may later be reused for different weights.
-                if (data != stored.tensor.data() &&
-                    std::memcmp(data, stored.tensor.data(), stored.tensor.get_byte_size())) {
-                    continue;
+                if (!immutable_source_match && data != stored.tensor.data()) {
+                    auto& stats = m_statistics[device].values;
+                    ++stats["source_compare_count"];
+                    stats["source_compare_candidate_bytes"] += stored.tensor.get_byte_size();
+                    if (std::memcmp(data, stored.tensor.data(), stored.tensor.get_byte_size())) {
+                        continue;
+                    }
                 }
             }
             if (stored.is_evaluated() && !compatible_with_consumer(stored.params, params, device)) {
                 copy_from_uid = iter->second;
                 continue;
+            }
+            if (immutable_source_match) {
+                auto& stats = m_statistics[device].values;
+                ++stats["immutable_source_matches"];
+                stats["immutable_source_match_bytes"] += stored.tensor.get_byte_size();
             }
             merge_tensor_params(stored.params, params, device);
             device_bank.duplicates.push_back(tensor);

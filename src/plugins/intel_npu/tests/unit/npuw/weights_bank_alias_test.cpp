@@ -6,10 +6,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -19,6 +22,7 @@
 
 #include "lazy_tensor.hpp"
 #include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
@@ -27,6 +31,7 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "serialization.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
+#include "util.hpp"
 #include "weights_bank.hpp"
 
 namespace ov::npuw::weights {
@@ -77,6 +82,54 @@ ov::AnyMap npu_input_params() {
     return {ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT)};
 }
 
+class ObservedTensor final : public ov::ITensor {
+public:
+    ObservedTensor(std::shared_ptr<ov::ITensor> tensor, std::shared_ptr<std::atomic_size_t> data_accesses)
+        : m_tensor(std::move(tensor)),
+          m_data_accesses(std::move(data_accesses)) {}
+
+    void set_shape(ov::Shape shape) override {
+        m_tensor->set_shape(std::move(shape));
+    }
+    const ov::element::Type& get_element_type() const override {
+        return m_tensor->get_element_type();
+    }
+    const ov::Shape& get_shape() const override {
+        return m_tensor->get_shape();
+    }
+    const ov::Strides& get_strides() const override {
+        return m_tensor->get_strides();
+    }
+    void* data() override {
+        ++*m_data_accesses;
+        return m_tensor->data();
+    }
+    const void* data() const override {
+        ++*m_data_accesses;
+        return m_tensor->data();
+    }
+    void* data(const ov::element::Type& type) override {
+        ++*m_data_accesses;
+        return m_tensor->data(type);
+    }
+    const void* data(const ov::element::Type& type) const override {
+        ++*m_data_accesses;
+        return m_tensor->data(type);
+    }
+    void* data_rw() override {
+        ++*m_data_accesses;
+        return m_tensor->data_rw();
+    }
+    void* data_rw(const ov::element::Type& type) override {
+        ++*m_data_accesses;
+        return m_tensor->data_rw(type);
+    }
+
+private:
+    std::shared_ptr<ov::ITensor> m_tensor;
+    std::shared_ptr<std::atomic_size_t> m_data_accesses;
+};
+
 class CountingRemoteContext final : public ov::IRemoteContext {
 public:
     const std::string& get_device_name() const override {
@@ -101,7 +154,11 @@ public:
             --*m_allocations_before_failure;
         }
         ++m_host_allocations;
-        return ov::SoPtr<ov::ITensor>(ov::make_tensor(type, shape), nullptr);
+        auto tensor = ov::make_tensor(type, shape);
+        if (m_data_accesses) {
+            tensor = std::make_shared<ObservedTensor>(std::move(tensor), m_data_accesses);
+        }
+        return ov::SoPtr<ov::ITensor>(tensor, nullptr);
     }
 
     // The next `count` allocations throw; they are not counted as allocations
@@ -117,12 +174,21 @@ public:
         return m_host_allocations;
     }
 
+    void observe_data_accesses() {
+        m_data_accesses = std::make_shared<std::atomic_size_t>(0);
+    }
+
+    std::size_t data_accesses() const {
+        return m_data_accesses->load();
+    }
+
 private:
     std::string m_name = "NPU";
     ov::AnyMap m_properties;
     std::size_t m_host_allocations = 0;
     std::size_t m_failures_left = 0;
     std::optional<std::size_t> m_allocations_before_failure;
+    std::shared_ptr<std::atomic_size_t> m_data_accesses;
 };
 
 }  // namespace
@@ -278,6 +344,187 @@ TEST_F(WeightsBankAliasTest, ViewsRegisteredInALaterPassShareTheEarlierAllocatio
     EXPECT_EQ(view_tensor.get_element_type(), ov::element::i4);
     EXPECT_EQ(view_tensor.get_byte_size(), expected.size());
     EXPECT_EQ(std::memcmp(view_tensor.data(), expected.data(), expected.size()), 0);
+}
+
+TEST_F(WeightsBankAliasTest, ReadOnlyMappedSourceDoesNotReadOwnerWhenRegisteredAgain) {
+    const auto path =
+        std::filesystem::temp_directory_path() / ("npuw_source_" + ov::npuw::util::generate_random_string() + ".bin");
+    struct RemoveFile {
+        std::filesystem::path path;
+        ~RemoveFile() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{path};
+    constexpr std::size_t count = 282;
+    const ov::Shape grouped{2, 3, 2, 128};
+    const auto weight_bytes = ov::shape_size(grouped) / 2;
+    auto expected = make_bytes({count * weight_bytes});
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<uint8_t>(expected[i] + i / weight_bytes);
+    }
+    {
+        std::ofstream file(path, std::ios::binary);
+        ASSERT_TRUE(file);
+        file.write(reinterpret_cast<const char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
+        ASSERT_TRUE(file);
+    }
+
+    auto mapped = ov::load_mmap_object(path);
+    ASSERT_TRUE(mapped->get_id());
+    auto buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped->data(), mapped->size(), mapped);
+    std::vector<std::shared_ptr<ov::op::v0::Constant>> bases;
+    std::vector<std::shared_ptr<ov::op::v0::Constant>> views;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto region =
+            std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(buffer->data() + i * weight_bytes,
+                                                                                   weight_bytes,
+                                                                                   buffer);
+        auto base = std::make_shared<ov::op::v0::Constant>(ov::element::i4, grouped, region);
+        base->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+            ov::WeightlessCacheAttribute(weight_bytes, i * weight_bytes, ov::element::i4);
+        auto reshaped = reshape_const(base, {2, 3, 256});
+        reshaped->get_rt_info() = base->get_rt_info();
+        bases.push_back(std::move(base));
+        views.push_back(std::move(reshaped));
+    }
+    auto source_buffer = ov::weight_sharing::Extension::get_constant_source_buffer(*bases.front());
+    ASSERT_TRUE(source_buffer);
+    std::weak_ptr<ov::AlignedBuffer> source_lifetime = source_buffer;
+    source_buffer.reset();
+
+    m_context->observe_data_accesses();
+    std::vector<int64_t> owner_uids;
+    std::vector<int64_t> view_uids;
+    for (const auto& base : bases) {
+        owner_uids.push_back(m_bank->registerLT(LazyTensor(base), "NPU", npu_input_params()));
+    }
+    m_bank->evaluate_and_allocate();
+    const auto accesses_before = m_context->data_accesses();
+    for (const auto& view : views) {
+        view_uids.push_back(m_bank->registerLT(LazyTensor(view), "NPU", npu_input_params()));
+    }
+    EXPECT_EQ(m_context->data_accesses(), accesses_before);
+    m_bank->evaluate_and_allocate();
+    EXPECT_EQ(m_context->host_allocations(), count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto owner = m_bank->get(owner_uids[i], "NPU");
+        const auto view = m_bank->get(view_uids[i], "NPU");
+        EXPECT_EQ(view.get_element_type(), ov::element::i4);
+        EXPECT_EQ(view.get_shape(), (ov::Shape{2, 3, 256}));
+        EXPECT_EQ(owner.data(), view.data());
+        EXPECT_EQ(std::memcmp(view.data(), expected.data() + i * weight_bytes, weight_bytes), 0);
+    }
+
+    bases.clear();
+    views.clear();
+    buffer.reset();
+    mapped.reset();
+    EXPECT_TRUE(source_lifetime.expired());
+}
+
+TEST_F(WeightsBankAliasTest, MutableDescribedSourceStillChecksChangedContents) {
+    auto source = std::make_shared<ov::AlignedBuffer>(32);
+    std::memset(source->data_as<char>(), 1, source->size());
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+        source->data(),
+        source->size(),
+        source,
+        ov::create_base_descriptor(42, 0, source));
+    const auto base = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{4, 8}, buffer);
+    m_context->observe_data_accesses();
+    const auto owner = m_bank->registerLT(LazyTensor(base), "NPU");
+    m_bank->evaluate_and_allocate();
+
+    std::memset(source->data_as<char>(), 0xAB, source->size());
+    const auto accesses_before = m_context->data_accesses();
+    const auto changed = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+    EXPECT_GT(m_context->data_accesses(), accesses_before);
+    m_bank->evaluate_and_allocate();
+    EXPECT_NE(m_bank->get(owner, "NPU").data(), m_bank->get(changed, "NPU").data());
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(changed, "NPU").data())[0], 0xAB);
+}
+
+TEST_F(WeightsBankAliasTest, WritableMappedSourceStillChecksChangedContents) {
+    const auto path =
+        std::filesystem::temp_directory_path() / ("npuw_writable_" + ov::npuw::util::generate_random_string() + ".bin");
+    struct RemoveFile {
+        std::filesystem::path path;
+        ~RemoveFile() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{path};
+    {
+        std::ofstream file(path, std::ios::binary);
+        ASSERT_TRUE(file);
+        const auto initial = make_bytes({4, 8});
+        file.write(reinterpret_cast<const char*>(initial.data()), static_cast<std::streamsize>(initial.size()));
+        ASSERT_TRUE(file);
+    }
+
+    auto mapped = ov::load_mmap_object(path, 0, std::dynamic_extent, ov::MmapMode::READ_WRITE);
+    ASSERT_FALSE(mapped->get_id());
+    auto buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped->data(), mapped->size(), mapped);
+    const auto base = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{4, 8}, buffer);
+    m_context->observe_data_accesses();
+    const auto owner = m_bank->registerLT(LazyTensor(base), "NPU");
+    m_bank->evaluate_and_allocate();
+
+    std::memset(mapped->data(), 0xAB, mapped->size());
+    const auto accesses_before = m_context->data_accesses();
+    const auto changed = m_bank->registerLT(LazyTensor(reshape_const(base, {2, 16})), "NPU");
+    EXPECT_GT(m_context->data_accesses(), accesses_before);
+    m_bank->evaluate_and_allocate();
+    EXPECT_NE(m_bank->get(owner, "NPU").data(), m_bank->get(changed, "NPU").data());
+    EXPECT_EQ(static_cast<const uint8_t*>(m_bank->get(changed, "NPU").data())[0], 0xAB);
+}
+
+TEST_F(WeightsBankAliasTest, ReusedSourceIdAndAddressDoNotIdentifyDifferentBuffers) {
+    m_context->observe_data_accesses();
+    for (const bool keep_first_source : {false, true}) {
+        SCOPED_TRACE(keep_first_source);
+        Bank bank(m_core, "", "source-id-reuse");
+        auto backing = std::make_shared<ov::AlignedBuffer>(32);
+        std::memset(backing->data_as<char>(), 1, backing->size());
+        const auto make_region = [&] {
+            auto root =
+                std::make_shared<ov::SharedBuffer<std::shared_ptr<void>>>(backing->data(),
+                                                                          backing->size(),
+                                                                          backing,
+                                                                          ov::create_base_descriptor(42, 0, nullptr));
+            auto region = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+                backing->data(),
+                backing->size(),
+                root,
+                ov::create_base_descriptor(42, 0, root));
+            return std::make_pair(root, region);
+        };
+        auto [first_root, first_region] = make_region();
+        std::weak_ptr<ov::AlignedBuffer> first_lifetime = first_root;
+        auto first_constant = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{4, 8}, first_region);
+        const auto first = bank.registerLT(LazyTensor(first_constant), "NPU");
+        bank.evaluate_and_allocate();
+        first_constant.reset();
+        first_region.reset();
+        if (!keep_first_source) {
+            first_root.reset();
+        }
+        EXPECT_EQ(first_lifetime.expired(), !keep_first_source);
+
+        std::memset(backing->data_as<char>(), 0xAB, backing->size());
+        auto [second_root, second_region] = make_region();
+        auto second_constant = std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{2, 16}, second_region);
+        const auto accesses_before = m_context->data_accesses();
+        const auto second = bank.registerLT(LazyTensor(second_constant), "NPU");
+        EXPECT_GT(m_context->data_accesses(), accesses_before);
+        EXPECT_NE(first, second);
+        bank.evaluate_and_allocate();
+        EXPECT_EQ(static_cast<const uint8_t*>(bank.get(first, "NPU").data())[0], 1);
+        EXPECT_EQ(static_cast<const uint8_t*>(bank.get(second, "NPU").data())[0], 0xAB);
+    }
 }
 
 TEST_F(WeightsBankAliasTest, ExplicitReshapeReusesAnEarlierOwner) {
