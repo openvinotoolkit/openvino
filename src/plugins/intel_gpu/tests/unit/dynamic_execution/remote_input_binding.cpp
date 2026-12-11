@@ -4,7 +4,6 @@
 
 #include <vector>
 
-#include "opencl_helper_instance.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
@@ -147,8 +146,10 @@ TEST_F(remote_input_binding, smaller_shape_with_user_queue) {
     if (!context.is<ov::intel_gpu::ocl::ClContext>()) {
         GTEST_SKIP() << "No OpenCL interoperability";
     }
-    OpenCL ocl(false);
-    ov::RemoteContext user_context = ov::intel_gpu::ocl::ClContext(core, ocl._queue.get());
+    auto gpu_context = context.as<ov::intel_gpu::ocl::ClContext>();
+    cl::Context cl_context(gpu_context.get(), true);
+    cl::CommandQueue queue(cl_context, cl_context.getInfo<CL_CONTEXT_DEVICES>()[0]);
+    ov::RemoteContext user_context = ov::intel_gpu::ocl::ClContext(core, queue.get());
     auto request = core.compile_model(model, user_context, ov::hint::inference_precision(ov::element::f32)).create_infer_request();
     auto a = user_context.create_tensor(ov::element::f32, shape);
     auto b = user_context.create_tensor(ov::element::f32, shape);
@@ -163,7 +164,7 @@ TEST_F(remote_input_binding, smaller_shape_with_user_queue) {
     fill(out, -1.0f);
     a.set_shape({1, 8});
     EXPECT_ANY_THROW(request.start_async());
-    ocl._queue.finish();
+    queue.finish();
     ov::Tensor host(ov::element::f32, shape);
     out.copy_to(host);
     for (size_t i = 0; i < host.get_size(); ++i) {
