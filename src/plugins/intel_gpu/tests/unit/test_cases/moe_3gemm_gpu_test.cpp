@@ -2207,14 +2207,22 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // ============================================================================
-// A shared expert compressed otherwise than the routed experts: 8-bit weights, compressed per output channel or in the
-// routed group size, next to 4-bit routed experts. Decode runs the shared expert in batched GEMV dispatches of its own
-// (the routed experts' kernels would decode its weights as 4-bit ones), prefill on OneDNN with its own group sizes.
+// A shared expert compressed otherwise than the routed experts: other weight width, signedness, zero point form or group
+// size (per output channel). Decode runs the shared expert in batched GEMV dispatches of its own (the routed experts'
+// kernels would decode its weights with their own compression), prefill on OneDNN with its own group sizes.
 // ============================================================================
+
+// Compression of the routed or the shared experts: symmetric ones are signed without zero points, the others unsigned
+// with zero points of the weight type.
+struct MoeExpertDtype {
+    bool is_u4;  // 4-bit weights, otherwise 8-bit
+    bool symmetric;
+};
 
 struct MoeSharedMixedDtypeParams {
     size_t seq_len;
-    bool symmetric;           // i4 routed and i8 shared experts without zero points, otherwise u4 and u8 with zero points
+    MoeExpertDtype routed;
+    MoeExpertDtype shared;
     bool shared_per_channel;  // one group per row, otherwise the routed group size
 };
 
@@ -2222,8 +2230,10 @@ class moe_3gemm_compressed_gpu_shared_mixed_dtype : public ::testing::TestWithPa
 public:
     static std::string GetTestCaseName(const testing::TestParamInfo<MoeSharedMixedDtypeParams>& obj) {
         const auto& p = obj.param;
-        return std::string(p.symmetric ? "i4_shared_i8" : "u4_shared_u8") + (p.shared_per_channel ? "_per_channel" : "_g128") + "_seq" +
-               std::to_string(p.seq_len);
+        const auto type_name = [](const MoeExpertDtype& dtype) {
+            return std::string(dtype.symmetric ? "i" : "u") + (dtype.is_u4 ? "4" : "8");
+        };
+        return type_name(p.routed) + "_shared_" + type_name(p.shared) + (p.shared_per_channel ? "_per_channel" : "_g128") + "_seq" + std::to_string(p.seq_len);
     }
 };
 
@@ -2243,11 +2253,12 @@ TEST_P(moe_3gemm_compressed_gpu_shared_mixed_dtype, accuracy) {
     config.num_experts = 4;
     config.top_k = 2;
     config.group_size = 128;
-    config.is_signed = param.symmetric;
     config.has_shared_expert = true;
-    config.is_u4 = true;
+    config.is_u4 = param.routed.is_u4;
+    config.is_signed = param.routed.symmetric;
     Moe3GemmReference routed_ref(config, rg);
-    config.is_u4 = false;
+    config.is_u4 = param.shared.is_u4;
+    config.is_signed = param.shared.symmetric;
     Moe3GemmReference shared_ref(config, rg);
 
     const size_t hidden = config.hidden_size;
@@ -2271,7 +2282,7 @@ TEST_P(moe_3gemm_compressed_gpu_shared_mixed_dtype, accuracy) {
         }
         Gemm gemm;
         gemm.group_size = group_size;
-        if (param.symmetric) {
+        if (ref.config.is_signed) {
             std::tie(gemm.q, gemm.scale) = ref.quantize_symmetric(data, gemm_experts, k, n, group_size);
         } else {
             std::tie(gemm.q, gemm.scale, gemm.zp) = ref.quantize(data, gemm_experts, k, n, group_size);
@@ -2297,7 +2308,8 @@ TEST_P(moe_3gemm_compressed_gpu_shared_mixed_dtype, accuracy) {
     const auto add_gemm = [&](const std::string& name, Moe3GemmReference& ref, const Gemm& gemm, int64_t gemm_experts, int64_t n, int64_t k) {
         const int64_t groups = k / static_cast<int64_t>(gemm.group_size);
         const bool is_u4 = ref.config.is_u4;
-        const auto weight_dt = is_u4 ? (param.symmetric ? data_types::i4 : data_types::u4) : (param.symmetric ? data_types::i8 : data_types::u8);
+        const bool symmetric = ref.config.is_signed;
+        const auto weight_dt = is_u4 ? (symmetric ? data_types::i4 : data_types::u4) : (symmetric ? data_types::i8 : data_types::u8);
         auto weight = engine.allocate_memory({weight_dt, format::bfyx, {gemm_experts, n, static_cast<int64_t>(gemm.group_size), groups}});
         set_values(weight, ref.pack(gemm.q));
         const auto fmt = groups > 1 ? format::byfx : format::bfyx;
@@ -2306,7 +2318,7 @@ TEST_P(moe_3gemm_compressed_gpu_shared_mixed_dtype, accuracy) {
         set_values(scale, gemm.scale);
         topology.add(data(name + "_weight", weight));
         topology.add(data(name + "_scale", scale));
-        if (param.symmetric) {
+        if (symmetric) {
             auto one_byte_mem = engine.allocate_memory(layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
             topology.add(data(name + "_zp", engine.reinterpret_buffer(*one_byte_mem, layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx))));
         } else {
@@ -2360,7 +2372,7 @@ TEST_P(moe_3gemm_compressed_gpu_shared_mixed_dtype, accuracy) {
     moe_config.group_size = config.group_size;
     moe_config.out_type = data_types::f16;
     moe_config.num_shared_expert = 1;
-    moe_config.has_zp = !param.symmetric;
+    moe_config.has_zp = !param.routed.symmetric || !param.shared.symmetric;
     topology.add(moe_3gemm_fused_compressed("moe", moe_inputs, moe_config));
 
     auto net_config = get_test_default_config(engine);
@@ -2393,13 +2405,29 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_compressed_gpu_shared_mixed_dtype,
                          ::testing::Values(
                              // Decode and MTP on the batched GEMV, prefill above its 32-token threshold.
-                             MoeSharedMixedDtypeParams{1, false, true},
-                             MoeSharedMixedDtypeParams{4, false, true},
-                             MoeSharedMixedDtypeParams{33, false, true},
-                             MoeSharedMixedDtypeParams{1, true, true},
-                             MoeSharedMixedDtypeParams{33, true, true},
-                             MoeSharedMixedDtypeParams{1, false, false},
-                             MoeSharedMixedDtypeParams{33, false, false}),
+                             // 8-bit shared expert next to 4-bit routed experts
+                             MoeSharedMixedDtypeParams{1, {true, false}, {false, false}, true},
+                             MoeSharedMixedDtypeParams{4, {true, false}, {false, false}, true},
+                             MoeSharedMixedDtypeParams{33, {true, false}, {false, false}, true},
+                             MoeSharedMixedDtypeParams{1, {true, true}, {false, true}, true},
+                             MoeSharedMixedDtypeParams{33, {true, true}, {false, true}, true},
+                             MoeSharedMixedDtypeParams{1, {true, false}, {false, false}, false},
+                             MoeSharedMixedDtypeParams{33, {true, false}, {false, false}, false},
+                             // 4-bit per-channel shared expert next to group-compressed 4-bit routed experts
+                             MoeSharedMixedDtypeParams{1, {true, false}, {true, false}, true},
+                             MoeSharedMixedDtypeParams{33, {true, false}, {true, false}, true},
+                             MoeSharedMixedDtypeParams{1, {true, true}, {true, true}, true},
+                             MoeSharedMixedDtypeParams{33, {true, true}, {true, true}, true},
+                             // 4-bit shared expert next to 8-bit routed experts
+                             MoeSharedMixedDtypeParams{1, {false, false}, {true, false}, true},
+                             MoeSharedMixedDtypeParams{1, {false, false}, {true, false}, false},
+                             MoeSharedMixedDtypeParams{1, {false, true}, {true, true}, true},
+                             // Other signedness and zero point form: asymmetric shared expert next to symmetric routed
+                             // experts, and the other way round
+                             MoeSharedMixedDtypeParams{1, {true, true}, {false, false}, false},
+                             MoeSharedMixedDtypeParams{33, {true, true}, {false, false}, false},
+                             MoeSharedMixedDtypeParams{1, {true, false}, {false, true}, true},
+                             MoeSharedMixedDtypeParams{33, {true, false}, {false, true}, true}),
                          moe_3gemm_compressed_gpu_shared_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic

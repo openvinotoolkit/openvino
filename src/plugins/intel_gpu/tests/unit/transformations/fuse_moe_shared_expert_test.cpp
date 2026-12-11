@@ -37,9 +37,9 @@ static ov::Output<ov::Node> create_decompression_chain(ov::element::Type wei_typ
                                                        const ov::Shape& zp_shape,
                                                        const ov::Shape& scale_shape,
                                                        const ov::Shape& reshape_target,
-                                                       float wei_val = 1.0f,
-                                                       float zp_val = 0.0f,
-                                                       float scale_val = 0.01f,
+                                                       float wei_val = 1.0F,
+                                                       float zp_val = 0.0F,
+                                                       float scale_val = 0.01F,
                                                        ov::element::Type zp_type = element::dynamic) {
     auto wei = op::v0::Constant::create(wei_type, wei_shape, {wei_val});
     auto zp = op::v0::Constant::create(zp_type == element::dynamic ? wei_type : zp_type, zp_shape, {zp_val});
@@ -570,17 +570,30 @@ protected:
 
 TEST_P(FuseMOECompressedSharedExpertTest, Fused) {}
 
-// The shared expert can use 8-bit weights with a different zero point form and per-channel compression.
-INSTANTIATE_TEST_SUITE_P(FuseMOECompressedSharedExpert,
-                         FuseMOECompressedSharedExpertTest,
-                         testing::Values(SharedExpertCase{"Symmetric", with_compression(symmetric, symmetric)},
-                                         SharedExpertCase{"U8ZeroPointsWithU4Weights", with_compression(all_gemms({element::u4, true, 128, element::u8}), {})},
-                                         SharedExpertCase{"DynamicTokens", SharedExpertConfig{}, ov::PartialShape{-1, 512}},
-                                         SharedExpertCase{"SharedU8PerChannel", with_compression({}, all_gemms(GemmCompression{element::u8, true, 0}))},
-                                         SharedExpertCase{"SharedI8PerChannelSymmetric",
-                                                          with_compression(symmetric, all_gemms(GemmCompression{element::i8, false, 0}))},
-                                         SharedExpertCase{"SharedU8NextToSymmetric", with_compression(symmetric, all_gemms(GemmCompression{element::u8}))}),
-                         case_name);
+// Zero points are per GEMM: a symmetric GEMM gets the placeholder in both the routed and the shared experts. The shared expert
+// may be compressed otherwise than the routed ones: other weight types, zero point forms and group size.
+static const ExpertCompression mixed_zero_points{GemmCompression{}, GemmCompression{}, symmetric[2]};
+
+INSTANTIATE_TEST_SUITE_P(
+    FuseMOECompressedSharedExpert,
+    FuseMOECompressedSharedExpertTest,
+    testing::Values(SharedExpertCase{"Symmetric", with_compression(symmetric, symmetric)},
+                    SharedExpertCase{"MixedZeroPoints", with_compression(mixed_zero_points, mixed_zero_points)},
+                    SharedExpertCase{"U8ZeroPointsWithU4Weights", with_compression(all_gemms({element::u4, true, 128, element::u8}), {})},
+                    SharedExpertCase{"DynamicTokens", SharedExpertConfig{}, ov::PartialShape{-1, 512}},
+                    SharedExpertCase{"SharedU4PerChannel", with_compression({}, all_gemms(GemmCompression{element::u4, true, 0}))},
+                    SharedExpertCase{"SharedU8PerChannel", with_compression({}, all_gemms(GemmCompression{element::u8, true, 0}))},
+                    SharedExpertCase{"SharedI8PerChannelSymmetric", with_compression(symmetric, all_gemms(GemmCompression{element::i8, false, 0}))},
+                    SharedExpertCase{"SharedU8NextToSymmetric", with_compression(symmetric, all_gemms(GemmCompression{element::u8}))},
+                    SharedExpertCase{"SharedSymmetricNextToMixedZeroPoints", with_compression(mixed_zero_points, symmetric)},
+                    SharedExpertCase{"SharedUnsignedNextToSignedRouted", with_compression(symmetric, all_gemms({element::u4, false}))},
+                    SharedExpertCase{"RoutedU8SharedU4", with_compression(all_gemms({element::u8}), {})},
+                    SharedExpertCase{"SharedDownWeightWidth", with_compression({}, {GemmCompression{}, GemmCompression{}, GemmCompression{element::u8}})},
+                    SharedExpertCase{"RoutedDownZeroPointPacking",
+                                     with_compression({GemmCompression{}, GemmCompression{}, {element::u4, true, 128, element::u8}}, all_gemms({element::u8}))},
+                    SharedExpertCase{"RoutedDownWeightType",
+                                     with_compression({symmetric[0], symmetric[1], {element::i8, false}}, all_gemms({element::i8, false}))}),
+    case_name);
 
 class FuseMOECompressedSharedExpertNotFusedTest : public testing::WithParamInterface<SharedExpertCase>, public TransformationTestsF {
 protected:
@@ -608,7 +621,8 @@ static SharedExpertConfig without_transpose_b() {
     return cfg;
 }
 
-// Ineligible expert combinations must keep the original shared branch.
+// Ineligible expert combinations must keep the original shared branch. Each case breaks one condition: the others hold in
+// the positive cases of the same configuration.
 INSTANTIATE_TEST_SUITE_P(
     FuseMOECompressedSharedExpert,
     FuseMOECompressedSharedExpertNotFusedTest,
@@ -616,19 +630,15 @@ INSTANTIATE_TEST_SUITE_P(
         SharedExpertCase{"WithoutGating", without_gating()},
         SharedExpertCase{"WithoutTransposeB", without_transpose_b()},
         SharedExpertCase{"SharedGroupSize", with_compression({}, all_gemms(GemmCompression{element::u4, true, 64}))},
-        SharedExpertCase{
-            "SharedGateUpCompression",
-            with_compression({}, {GemmCompression{element::u8}, GemmCompression{element::i8, true, 128, element::u8}, GemmCompression{element::u8}})},
-        SharedExpertCase{"SharedGateUpZeroPointPacking", with_compression({}, {GemmCompression{}, {element::u4, true, 128, element::u8}, GemmCompression{}})},
-        SharedExpertCase{"SharedDownWeightWidth", with_compression({}, {GemmCompression{element::u8}, {element::u8}, GemmCompression{}})},
-        SharedExpertCase{"RoutedDownZeroPointPacking",
-                         with_compression({GemmCompression{}, GemmCompression{}, {element::u4, true, 128, element::u8}}, all_gemms({element::u8}))},
-        SharedExpertCase{"RoutedDownWeightType", with_compression({symmetric[0], symmetric[1], {element::i8, false}}, all_gemms({element::i8, false}))},
-        SharedExpertCase{"ReverseMixedPrecision", with_compression(all_gemms({element::u8}), {})},
-        SharedExpertCase{"DifferentSignednessAtSameWidth", with_compression(symmetric, all_gemms({element::u4, false}))},
-        SharedExpertCase{"SharedSignedZeroPoint", with_compression(symmetric, all_gemms({element::i8}))},
+        SharedExpertCase{"SharedMixedPerChannelAndGrouped",
+                         with_compression({}, {GemmCompression{element::u4, true, 0}, GemmCompression{element::u4, true, 0}, GemmCompression{}})},
+        SharedExpertCase{"SharedGateUpSignedness",
+                         with_compression({}, {GemmCompression{element::i4, false}, GemmCompression{element::u4, false}, GemmCompression{element::u4, false}})},
+        SharedExpertCase{"SharedGateUpZeroPoint", with_compression({}, {GemmCompression{}, GemmCompression{element::u4, false}, GemmCompression{}})},
+        SharedExpertCase{"SharedZeroPointWidth", with_compression({}, all_gemms({element::u8, true, 128, element::u4}))},
         SharedExpertCase{"SharedFloatingZeroPoint", with_compression({}, all_gemms({element::u8, true, 128, element::f8e4m3}))},
-        SharedExpertCase{"RoutedSignedZeroPoint", with_compression(all_gemms({element::i4}), all_gemms({element::u8}))},
+        SharedExpertCase{"RoutedGateUpSignedness",
+                         with_compression({symmetric[0], GemmCompression{element::u4, false}, GemmCompression{element::u4, false}}, {})},
         SharedExpertCase{"RoutedU3", with_compression(all_gemms(GemmCompression{element::u3}), {})}),
     case_name);
 

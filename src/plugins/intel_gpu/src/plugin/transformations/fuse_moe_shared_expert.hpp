@@ -65,14 +65,13 @@ public:
  *    produces the MOE output shape);
  *  - the MOE and the nodes between it and the Add have no other consumer (another consumer would keep the routed-only
  *    MOE alive and compute the experts twice, or would receive the shared expert contribution);
- *  - the routed experts are 4 or 8-bit SwiGLU experts without a shared expert (the kernels apply the routed activation
- *    to the shared expert, and the u3 decode kernel takes a shared expert of the u3 layout only);
- *  - routed gate, up and down use the same weight, scale and zero point types and the configured grouping;
- *  - each shared GEMM has the shape and scale type of the routed GEMM, and uses the routed group size or a single
- *    group of a multiple of 128 (the GEMV iteration). Present zero points are unsigned integers: u4 or u8 for
- *    4-bit weights, u8 for 8-bit weights;
- *  - shared gate and up have the same weight, scale and zero point types and group size, as one kernel computes both;
- *  - shared weight types match the routed type, unless the routed weights are all 4-bit and shared weights all 8-bit;
+ *  - the routed experts are 4 or 8-bit SwiGLU experts without a shared expert, which the primitive takes (the kernels apply
+ *    the routed activation to the shared expert, and the u3 decode kernel takes a shared expert of the u3 layout only);
+ *  - the shared expert is one the primitive takes too, whatever its weight types and zero point forms are: the routed and the
+ *    shared experts are validated independently (is_supported_expert_compression). A shared expert compressed otherwise than
+ *    the routed ones, GEMM by GEMM, runs on GEMV dispatches of its own;
+ *  - each shared GEMM has the shape of the routed GEMM and one group size for all of them: the routed group size, or one
+ *    group per row (per-channel) of a multiple of 128, the K-elements of a GEMV iteration;
  *  - the shared expert is scaled by the sigmoid gate, one value per token, which the kernels always apply.
  */
 class FuseMOECompressedSharedExpert : public ov::pass::MatcherPass {
