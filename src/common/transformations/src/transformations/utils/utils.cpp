@@ -734,6 +734,24 @@ bool process_subgraph(ov::pass::ModelPass& model_pass, const std::shared_ptr<Nod
     return changed;
 }
 
+bool has_element_type(const std::shared_ptr<const ov::Model>& model, const element::Type& type) {
+    for (const auto& node : model->get_ops()) {
+        for (const auto& output : node->outputs()) {
+            if (output.get_element_type() == type) {
+                return true;
+            }
+        }
+        if (const auto& multi_subgraph_op = ov::as_type_ptr<const op::util::MultiSubGraphOp>(node)) {
+            for (const auto& sub_graph : multi_subgraph_op->get_functions()) {
+                if (sub_graph && has_element_type(sub_graph, type)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static std::string ParseSymbolVariant(std::vector<symbol_variant> values) {
     std::vector<std::string> symbol_strings;
     symbol_strings.reserve(values.size());

@@ -19,11 +19,13 @@ namespace v0 = ov::op::v0;
 
 bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(AlignMixedFP32FP16Types);
+    // Nothing to align without f32: ConvertPrecision(f32 -> f16) doesn't change such a model
+    if (!op::util::has_element_type(model, element::f32)) {
+        return false;
+    }
     bool is_changed = false;
     for (const auto& node : model->get_ordered_ops()) {
-        if (!is_conversion_disabled(node, element::f32, element::f16)) {
-            is_changed = op::util::process_subgraph(*this, node) || is_changed;
-        }
+        is_changed = op::util::process_subgraph(*this, node) || is_changed;
     }
 
     std::unordered_set<std::string> new_friendly_names;
