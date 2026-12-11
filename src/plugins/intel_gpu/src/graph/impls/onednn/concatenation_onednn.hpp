@@ -68,6 +68,11 @@ struct ConcatenationImplementationManager : public ImplementationManager {
             return false;
         }
 
+        // 5D channels-last concat is faster with the OCL channels-last kernel than oneDNN's simple concat.
+        if (out_layout.format == format::bzyxf && one_of(out_layout.data_type, {data_types::f16, data_types::f32})) {
+            return false;
+        }
+
         auto is_feature_aligned = [](const layout& l) {
             if (!format::is_blocked(l.format)) {
                 return true;
