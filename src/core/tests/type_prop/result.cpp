@@ -203,5 +203,35 @@ TEST(type_prop, result_model_clone_preserves_input_and_output_names) {
         }
     }
 }
+
+TEST(type_prop, result_copy_with_new_inputs_copies_only_result_names) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1});
+    auto source = make_shared<ov::op::v1::Add>(input, Constant::create(element::f32, {1}, {1.f}));
+    source->output(0).set_names({"parameters", "latent"});
+    auto result = make_shared<ov::op::v0::Result>(source);
+    result->output(0).set_names({"latent"});
+
+    auto new_input = make_shared<Parameter>(element::f32, Shape{1});
+    auto copy = result->copy_with_new_inputs({new_input});
+
+    EXPECT_THAT(copy->output(0).get_names(), UnorderedElementsAre("latent"));
+    EXPECT_THAT(new_input->output(0).get_names(), UnorderedElementsAre("latent"));
+    EXPECT_THAT(source->output(0).get_names(), UnorderedElementsAre("parameters", "latent"));
+    EXPECT_THAT(result->output(0).get_names(), UnorderedElementsAre("latent"));
+}
+
+TEST(type_prop, result_copy_with_new_inputs_without_own_names_copies_input_names) {
+    auto input = make_shared<Parameter>(element::f32, Shape{1});
+    auto source = make_shared<ov::op::v1::Add>(input, Constant::create(element::f32, {1}, {1.f}));
+    source->output(0).set_names({"source"});
+    auto result = make_shared<ov::op::v0::Result>(source);
+
+    auto new_input = make_shared<Parameter>(element::f32, Shape{1});
+    auto copy = result->copy_with_new_inputs({new_input});
+
+    EXPECT_THAT(copy->output(0).get_names(), UnorderedElementsAre("source"));
+    EXPECT_THAT(source->output(0).get_names(), UnorderedElementsAre("source"));
+    EXPECT_THAT(result->output(0).get_names(), UnorderedElementsAre("source"));
+}
 }  // namespace test
 }  // namespace ov

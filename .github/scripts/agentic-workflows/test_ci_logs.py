@@ -1,7 +1,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-import subprocess
+import subprocess  # nosec B404 - test only: used for mocks and exception types
 import unittest
 from unittest.mock import patch
 

@@ -33,6 +33,7 @@
 #include "pa_compiled_model.hpp"
 #include "partitioning/patterns/opt.hpp"
 #include "pipelines/kokoro/kokoro_compiled_model.hpp"
+#include "pipelines/vision_merger/vision_merger_compiled_model.hpp"
 #include "plugin.hpp"
 #include "serialization.hpp"
 #include "unfold_sync_infer_request.hpp"
@@ -340,6 +341,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     auto use_llm_key = ov::intel_npu::npuw::llm::enabled.name();
     auto use_pa_key = ov::intel_npu::npuw::pa::enabled.name();
     auto use_kokoro_key = ov::intel_npu::npuw::kokoro::enabled.name();
+    auto use_vision_merger_key = ov::intel_npu::npuw::vision_merger::enabled.name();
 
     // Drop CACHE_DIR from the config
     // If it's present we will be utilizing .*CompiledModel's import
@@ -351,6 +353,13 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     const bool llm_requested = properties.count(use_llm_key) && properties.at(use_llm_key).as<bool>() == true;
     const bool pa_requested = properties.count(use_pa_key) && properties.at(use_pa_key).as<bool>() == true;
     const bool kokoro_requested = properties.count(use_kokoro_key) && properties.at(use_kokoro_key).as<bool>() == true;
+    const bool vision_merger_requested =
+        properties.count(use_vision_merger_key) && properties.at(use_vision_merger_key).as<bool>() == true;
+    if (!vision_merger_requested) {
+        // Only the vision merger registers its options; the other front-ends reject them.
+        config.erase(use_vision_merger_key);
+        config.erase(ov::intel_npu::npuw::vision_merger::max_len.name());
+    }
 
     const bool gqa_explicitly_set = properties.count(use_gqa_key) > 0;
     const bool gqa_explicitly_disabled = gqa_explicitly_set && properties.at(use_gqa_key).as<bool>() == false;
@@ -362,6 +371,9 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
     if (flux2_requested) {
         LOG_INFO("ov::npuw::Flux2CompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::Flux2CompiledModel>(model, plugin, config);
+    } else if (vision_merger_requested) {
+        LOG_INFO("ov::npuw::VisionMergerCompiledModel will be created.");
+        compiled_model = std::make_shared<ov::npuw::VisionMergerCompiledModel>(model, plugin, config);
     } else if (gqa_requested || gqa_detected) {
         LOG_INFO("ov::npuw::GQACompiledModel will be created.");
         compiled_model = std::make_shared<ov::npuw::GQACompiledModel>(model, plugin, config);
@@ -1654,9 +1666,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     // Read the model-level metadata fields.  In v0 these were written as raw
     // s11n bytes directly into the container body; v1 wraps them in an
     // explicit META leaf child so the section tree is fully self-describing.
-    auto read_meta_fields = [&]() {
-        auto meta_stream = ov::npuw::s11n::Stream::reader(stream);
-
+    auto read_meta_fields = [&](ov::npuw::s11n::Stream meta_stream) {
         std::string model_name;
         ov::ParameterVector parameters;
         ov::NodeVector results;
@@ -1683,15 +1693,15 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     if (root.header().version == 0) {
         // v0: metadata written as raw s11n bytes at the start of the container body.
-        read_meta_fields();
+        read_meta_fields(root.reader());
     } else if (root.header().version == 1) {
         // v1: metadata wrapped in a META leaf child section.
-        ov::npuw::orc::ScopedReadSection meta(stream);
+        ov::npuw::orc::ScopedReadSection meta(stream, root.remaining());
         if (meta.header().type != ov::npuw::orc::META_SECTION_TYPE ||
             !ov::npuw::orc::has_flag(meta.header().flags, ov::npuw::orc::SectionFlag::LEAF)) {
             OPENVINO_THROW("Expected ORC NPUW metadata section, got type ", meta.header().type);
         }
-        read_meta_fields();
+        read_meta_fields(meta.reader());
         meta.expect_end();
     } else {
         OPENVINO_THROW("Unsupported ORC NPUW PartitionedModel version ", root.header().version);
@@ -1699,26 +1709,14 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
     compiled->m_import_weights_ctx = make_import_weights_ctx(properties, is_weightless, compiled->m_bf16_consts);
     bool have_weights = false;
-    auto peek_child_header = [](std::istream& child_source) {
-        const auto saved = child_source.tellg();
-        auto peek_stream = ov::npuw::s11n::Stream::reader(child_source);
-        ov::npuw::orc::SectionHeader header;
-        peek_stream & header;
-        child_source.seekg(saved);
-        return header;
-    };
-    auto consume_submodel = [&](std::istream& child_source) {
-        ov::npuw::orc::ScopedReadSection child(child_source);
-        if (child.header().type != CompiledModelDesc::kOrcType) {
-            OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
-        }
+    auto consume_submodel = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().version != CompiledModelDesc::kOrcVersion) {
             OPENVINO_THROW("Unsupported ORC NPUW subgraph version ", child.header().version);
         }
 
         compiled->m_compiled_submodels.emplace_back();
         auto& submodel = compiled->m_compiled_submodels.back();
-        auto child_stream = ov::npuw::s11n::Stream::bounded_reader(child_source, child.remaining());
+        auto child_stream = child.reader();
         ov::npuw::s11n::SubmodelDeserializeCtx submodel_ctx(
             plugin,
             submodel.compiled_model,
@@ -1732,8 +1730,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         child.expect_end();
     };
 
-    auto consume_weights_bank = [&](std::istream& child_source) {
-        ov::npuw::orc::ScopedReadSection child(child_source);
+    auto consume_weights_bank = [&](ov::npuw::orc::ScopedReadSection& child) {
         if (child.header().type != weights::Bank::kOrcType) {
             OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
         }
@@ -1741,7 +1738,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             OPENVINO_THROW("Unsupported ORC NPUW weights version ", child.header().version);
         }
 
-        auto child_stream = ov::npuw::s11n::Stream::reader(child_source);
+        auto child_stream = child.reader();
         std::string bank_name;
         child_stream & bank_name;
         compiled->m_weights_bank = ov::npuw::weights::bank(bank_name, compiled->get_plugin()->get_core(), "");
@@ -1756,37 +1753,49 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         have_weights = true;
     };
 
+    // Reads each child header once and consumes submodels; returns the first non-submodel child.
+    auto consume_submodels = [&](std::istream& source, const auto& remaining_in_parent) {
+        while (const auto available = remaining_in_parent()) {
+            ov::npuw::orc::ScopedReadSection child(source, available);
+            if (child.header().type != CompiledModelDesc::kOrcType) {
+                return std::optional<ov::npuw::orc::ScopedReadSection>(child);
+            }
+            consume_submodel(child);
+        }
+        return std::optional<ov::npuw::orc::ScopedReadSection>();
+    };
+
     if (encrypted) {
         root.expect_end();
 
         const auto decrypt_fn = decrypt ? decrypt : get_decrypt_callback_or_throw(properties);
         std::istringstream decrypted_stream(decrypt_fn(encrypted_payload));
-        while (decrypted_stream.peek() != std::char_traits<char>::eof() &&
-               peek_child_header(decrypted_stream).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(decrypted_stream);
-        }
+        auto decrypted_reader = ov::npuw::orc::Stream::reader(decrypted_stream);
+        auto bank_section = consume_submodels(decrypted_stream, [&] {
+            return decrypted_reader.remaining();
+        });
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (decrypted_stream.peek() == std::char_traits<char>::eof()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(decrypted_stream);
+            consume_weights_bank(*bank_section);
         }
     } else {
-        while (!root.done() && peek_child_header(stream).type == CompiledModelDesc::kOrcType) {
-            consume_submodel(stream);
-        }
+        auto bank_section = consume_submodels(stream, [&] {
+            return root.remaining();
+        });
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
-            if (root.done()) {
+            if (!bank_section) {
                 OPENVINO_THROW("Missing ORC weights bank container");
             }
-            consume_weights_bank(stream);
-        } else if (!root.done()) {
+            consume_weights_bank(*bank_section);
+        } else if (bank_section) {
             OPENVINO_THROW("Unexpected ORC child after CompiledModelDesc containers");
         }
         root.expect_end();

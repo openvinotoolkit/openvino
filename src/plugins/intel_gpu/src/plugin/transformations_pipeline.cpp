@@ -16,6 +16,7 @@
 #include <vector>
 #include <type_traits>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -523,10 +524,6 @@ static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
     const auto head_size = q[2].get_length();
     return head_size == k[2].get_length() && head_size == v[2].get_length() && cldnn::paged_attention::sdpa_ocl_plain_3d_head_ok(head_size);
 }
-
-namespace cldnn {
-extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-}  // namespace cldnn
 
 namespace ov::intel_gpu {
 
@@ -1171,6 +1168,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
         }
+#ifdef OV_GPU_MLIR_BACKEND_LINKED
+        else if (config.get_enable_mlir() && f16_activations_possible) {
+            // Without oneDNN, GroupedMatMulCompressed is executed by MLIR.
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+                ov::intel_gpu::mlir::get_grouped_matmul_compressed_supported_weights_types());
+            pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([](const std::shared_ptr<const ov::Node>& node) {
+                // MLIR impl only supports 2Dx3D GroupedMatMul
+                return node->get_input_partial_shape(0).rank() != 2;
+            });
+        }
+#endif  // OV_GPU_MLIR_BACKEND_LINKED
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 
