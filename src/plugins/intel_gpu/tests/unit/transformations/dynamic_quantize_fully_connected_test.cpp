@@ -28,7 +28,7 @@ struct DynamicQuantizeFCParams {
     ov::element::Type zp_type;  // ov::element::dynamic means no zero point
     bool expect_precomputed_reduction;
     ov::element::Type scale_type = ov::element::f16;
-    bool use_fp4_activations = false;  // true corresponds to ov::hint::inference_precision(f4e2m1)
+    bool use_fp4_activations = false;  // true corresponds to the dynamic_quantization_fp4_activations option
     ov::element::Type expected_act_type = ov::element::i8;
 };
 
@@ -119,7 +119,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_TransformationTests_PrecomputedReduction,
                          ::testing::ValuesIn(dynamic_quantize_fc_params),
                          DynamicQuantizeFullyConnectedTests::get_test_case_name);
 
-// fp8 and fp4 weights: no precomputed reduction, activation type depends on weights and use_fp4_activations
+// (mx)fp8 and (mx)fp4 weights: no precomputed reduction, activation type depends on weights and use_fp4_activations
 const std::vector<DynamicQuantizeFCParams> dynamic_quantize_fc_fp_params = {
     {ov::element::f8e4m3, ov::element::dynamic, false, ov::element::f16, false, ov::element::f8e4m3},
     {ov::element::f8e4m3, ov::element::dynamic, false, ov::element::f16, true, ov::element::f8e4m3},

@@ -1010,8 +1010,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         return false;
     };
     const auto fallback_precision = ov::element::f32;
-    // The f4e2m1 hint is not a compute type: get_compute_precision() maps it to f16 (f32 below if f16 is unsupported)
-    auto infer_precision = config.get_compute_precision();
+    auto infer_precision = config.get_inference_precision();
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
@@ -2023,7 +2022,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             auto dynamic_quantization_group_size = config.get_dynamic_quantization_group_size();
             auto dynamic_quantization_group_size_max = config.get_dynamic_quantization_group_size_max();
             const bool precomputed_reduction = config.get_dynamic_quantization_precomputed_reduction() != 0U;
-            const bool use_fp4_activations = config.get_inference_precision() == ov::element::f4e2m1;
+            const bool use_fp4_activations = config.get_dynamic_quantization_fp4_activations();
 
             // WA: hybrid linear-attention (Mamba2 / Gated DeltaNet) models are unstable
             // under per-token INT8 dyn-quant on `linear_attn.out_proj`. Force gs=128 for

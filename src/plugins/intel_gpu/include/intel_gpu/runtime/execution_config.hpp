@@ -36,14 +36,6 @@ struct ExecutionConfig : public ov::PluginConfig {
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();
 
-    // Floating-point type the graph is computed in. The f4e2m1 inference precision hint only selects fp4 dynamic
-    // quantization of activations, floating-point inference is then performed in f16, so consumers that need a
-    // compute type (not the hint) must use this instead of get_inference_precision().
-    ov::element::Type get_compute_precision() const {
-        const auto precision = get_inference_precision();
-        return precision == ov::element::f4e2m1 ? ov::element::f16 : precision;
-    }
-
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
     bool visit_attributes(ov::AttributeVisitor& visitor);
 
