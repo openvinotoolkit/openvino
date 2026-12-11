@@ -11,6 +11,9 @@
 namespace ov {
 namespace npuw {
 
+// Normalize restored QSA state names before applying an alternate lowering.
+bool normalize_qsa_state_names(const std::shared_ptr<ov::Model>& model);
+
 // Replaces the query-aware sparse attention (opset17 QSAPrepare -> SparseAttentionIndexer -> SparseAttention)
 // of a stateless LLM with standard operations, the attention itself becoming a dense
 // ScaledDotProductAttention over the whole KV cache:
