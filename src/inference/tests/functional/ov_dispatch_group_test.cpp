@@ -514,7 +514,6 @@ TEST_F(DispatchGroupTest, register_plugin_append_invalidates_cached_dispatch_map
 // A present but corrupt dispatch-group library must not abort AUTO probing with a raw loader error.
 #    if defined(ENABLE_AUTO)
 TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
-    // Present on disk, but not a loadable shared object.
     const auto corrupt_lib = ov::util::make_plugin_library_name(
         ov::util::make_path(ov::test::utils::getExecutableDirectory()),
         ov::test::utils::generateTestFilePrefix() + "_corrupt_dispatch_candidate" + OV_BUILD_POSTFIX);
@@ -526,6 +525,7 @@ TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
         }
     } remove_corrupt_lib{corrupt_lib};
     {
+        // Present on disk, but not a loadable shared object.
         std::ofstream f(corrupt_lib, std::ios::binary);
         f << "not a valid shared object";
     }

@@ -1,10 +1,5 @@
-// Copyright (C) 2018-2026 Intel Corporation
-// SPDX-License-Identifier: Apache-2.0
-//
-
 #include <gtest/gtest.h>
 
-#include <filesystem>
 #include <string>
 
 #include "common_test_utils/file_utils.hpp"
