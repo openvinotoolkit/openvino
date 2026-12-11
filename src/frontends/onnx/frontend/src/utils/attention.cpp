@@ -100,30 +100,28 @@ ov::Output<ov::Node> build_window_mask(const ov::Output<ov::Node>& Q,
     auto row_2d = std::make_shared<v0::Unsqueeze>(row, axis1);
     ov::Output<ov::Node> diff = std::make_shared<v1::Subtract>(col, row_2d);
 
-    // Bounds are offset + right and offset - left, kept as small (scalar or (B, 1, 1)) tensors.
-    ov::Output<ov::Node> base = offset;
+    // rel[i, j] = j - (offset + i) is compared against the window sizes directly: adding a large window size to
+    // the offset would overflow on plugins that lower i64 arithmetic to i32.
+    ov::Output<ov::Node> rel = diff;
     const bool per_batch = offset.get_node() && offset.get_partial_shape().rank() != ov::Rank(0);
     if (per_batch) {
         auto offset_shape = v0::Constant::create(ov::element::i64, ov::Shape{3}, {-1, 1, 1});
-        base = std::make_shared<v1::Reshape>(offset, offset_shape, false);  // (B, 1, 1)
+        auto offset_3d = std::make_shared<v1::Reshape>(offset, offset_shape, false);  // (B, 1, 1)
         auto axis0 = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
-        diff = std::make_shared<v0::Unsqueeze>(diff, axis0);  // (1, seq_q, seq_kv)
+        auto diff_3d = std::make_shared<v0::Unsqueeze>(diff, axis0);  // (1, seq_q, seq_kv)
+        rel = std::make_shared<v1::Subtract>(diff_3d, offset_3d);     // (B, seq_q, seq_kv)
+    } else if (offset.get_node()) {
+        rel = std::make_shared<v1::Subtract>(diff, offset);
     }
-    auto make_bound = [&base](int64_t delta) -> ov::Output<ov::Node> {
-        auto delta_const = v0::Constant::create(ov::element::i64, ov::Shape{}, {delta});
-        if (!base.get_node())
-            return delta_const;
-        if (delta == 0)
-            return base;
-        return std::make_shared<v1::Add>(base, delta_const);
-    };
 
     ov::Output<ov::Node> allowed;
     if (right >= 0) {
-        allowed = std::make_shared<v1::LessEqual>(diff, make_bound(right));
+        auto right_const = v0::Constant::create(ov::element::i64, ov::Shape{}, {right});
+        allowed = std::make_shared<v1::LessEqual>(rel, right_const);
     }
     if (left >= 0) {
-        auto lower = std::make_shared<v1::GreaterEqual>(diff, make_bound(-left));
+        auto left_const = v0::Constant::create(ov::element::i64, ov::Shape{}, {-left});
+        auto lower = std::make_shared<v1::GreaterEqual>(rel, left_const);
         allowed = allowed.get_node() ? std::make_shared<v1::LogicalAnd>(allowed, lower)->output(0) : lower->output(0);
     }
     if (per_batch) {
