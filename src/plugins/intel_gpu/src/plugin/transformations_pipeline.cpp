@@ -1014,6 +1014,7 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
         manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass
@@ -1167,6 +1168,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
         }
+#ifdef OV_GPU_MLIR_BACKEND_LINKED
+        else if (config.get_enable_mlir() && f16_activations_possible) {
+            // Without oneDNN, GroupedMatMulCompressed is executed by MLIR.
+            manager.register_pass<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>(
+                ov::intel_gpu::mlir::get_grouped_matmul_compressed_supported_weights_types());
+            pass_config->set_callback<ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed>([](const std::shared_ptr<const ov::Node>& node) {
+                // MLIR impl only supports 2Dx3D GroupedMatMul
+                return node->get_input_partial_shape(0).rank() != 2;
+            });
+        }
+#endif  // OV_GPU_MLIR_BACKEND_LINKED
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
 

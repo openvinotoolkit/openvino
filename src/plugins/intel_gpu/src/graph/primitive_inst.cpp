@@ -327,14 +327,25 @@ void primitive_inst::update_shape() {
         return;
     }
     bool input_shape_changed = false;
-    for (size_t i = 0; i < _deps.size(); i++) {
+    const auto update_input_layout = [&](size_t i) {
         auto idx = _deps[i].second;
-        auto new_shape = _deps[i].first->_impl_params->get_output_layout(idx);
+        const auto& new_shape = _deps[i].first->_impl_params->get_output_layout(idx);
         if (_impl_params->get_input_layout(i) != new_shape) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": update shape dep [" << i << "] : " << _deps[i].first->id()
                                    << " was: " << _impl_params->get_input_layout(i).to_short_string() << " now: " << new_shape.to_short_string() << std::endl;
             _impl_params->input_layouts[i] = new_shape;
             input_shape_changed = true;
+        }
+    };
+    if (!_const_deps_checked) {
+        for (size_t i = 0; i < _deps.size(); i++) {
+            update_input_layout(i);
+        }
+        _const_deps_checked = true;
+    } else {
+        // the layouts of constant dependencies never change
+        for (const size_t i : _runtime_dep_idx) {
+            update_input_layout(i);
         }
     }
     // Shape inference and impl selection of convolution / deconvolution use weights_layout. It is taken from the node,
@@ -2782,8 +2793,8 @@ void primitive_inst::prepare_primitive() {
 
     std::function<bool(const cldnn::primitive_inst*)> has_dynamic_dependencies_insts =
         [&has_dynamic_dependencies_insts](const cldnn::primitive_inst* prim_inst) {
-            return std::any_of(prim_inst->_deps.begin(), prim_inst->_deps.end(), [&has_dynamic_dependencies_insts](const auto& dep) {
-                const cldnn::primitive_inst* dep_inst = dep.first;
+            return std::any_of(prim_inst->_runtime_dep_idx.begin(), prim_inst->_runtime_dep_idx.end(), [&](size_t i) {
+                const cldnn::primitive_inst* dep_inst = prim_inst->_deps[i].first;
                 if (dep_inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) {
                     return true;
                 }
@@ -2947,6 +2958,12 @@ void primitive_inst::build_deps() {
     if (_deps.empty() && !get_node().get_dependencies().empty()) {
         _deps = get_network().get_primitives(get_node().get_dependencies());
         _exec_deps = build_exec_deps(_deps);
+        _runtime_dep_idx.clear();
+        for (size_t i = 0; i < _deps.size(); ++i) {
+            if (!_deps[i].first->get_node().is_type<data>()) {
+                _runtime_dep_idx.push_back(i);
+            }
+        }
     }
 }
 
