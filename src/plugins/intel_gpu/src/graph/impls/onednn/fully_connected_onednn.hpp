@@ -5,12 +5,17 @@
 #include "fully_connected_inst.h"
 #include "impls/onednn/utils.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
+#include "intel_gpu/primitives/quantize.hpp"
 #include "intel_gpu/runtime/utils.hpp"
 #include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/device.hpp"
 #include <memory>
 #include <cmath>
 #include <numeric>
+#include <algorithm>
 
 #define LOG_AND_RETURN_FALSE(node) do {                                         \
     GPU_DEBUG_TRACE << (node).id() << " :  Do not select onednn" << std::endl;  \
@@ -29,7 +34,8 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         assert(node.is_type<fully_connected>());
         const auto& config = node.get_program().get_config();
         const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
+        const bool is_nvidia = info.vendor_id == NVIDIA_VENDOR_ID;
+        if (!config.get_use_onednn() || (!is_nvidia && (!info.supports_immad || info.arch == gpu_arch::unknown))) {
             LOG_AND_RETURN_FALSE(node);
         }
 
@@ -143,11 +149,102 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             }
         }
 
+        if (is_nvidia && !is_supported_on_nvidia(node)) {
+            LOG_AND_RETURN_FALSE(node);
+        }
+
         if (get_shape_type() == shape_types::dynamic_shape && !supports_shape_agnostic_impl(node)) {
             LOG_AND_RETURN_FALSE(node);
         }
 
         return is_supported_post_ops(node);
+    }
+
+    // Additional restrictions of the oneDNN NVIDIA (cuDNN/cuBLAS) matmul backend. Cases it cannot run
+    // either abort inside oneDNN or fall back to the slow generic SYCL reference matmul.
+    static bool is_supported_on_nvidia(const program_node& node) {
+        const auto& fc_node = node.as<fully_connected>();
+        const auto fc_prim = fc_node.get_primitive();
+        const auto& in_layout = fc_node.get_input_layout(0);
+        const auto& out_layout = fc_node.get_output_layout(0);
+        const auto wei_layout = fc_node.weights().get_output_layout(false);
+
+        // 5D/6D format tags (abcde/abcdef) are not supported and make oneDNN abort.
+        if (in_layout.get_rank() > 4 || out_layout.get_rank() > 4) {
+            return false;
+        }
+
+        // The matmul is always built as 2D on NVIDIA, which drops padding of the input/output.
+        if (in_layout.data_padding || in_layout.data_padding.is_dynamic() || out_layout.data_padding || out_layout.data_padding.is_dynamic()) {
+            return false;
+        }
+
+        // Weights decompression scales/zero-points are not supported.
+        if (fc_prim->compressed_weights) {
+            return false;
+        }
+
+        // Weights are flattened to 2D as well, so padding is not preserved and the leading (batch) weights dims
+        // must be static 1.
+        if (wei_layout.is_dynamic() || wei_layout.data_padding || wei_layout.data_padding.is_dynamic()) {
+            return false;
+        }
+        const auto& wei_pshape = wei_layout.get_partial_shape();
+        for (size_t i = 0; i + 2 < fc_prim->weights_rank && i < wei_pshape.size(); ++i) {
+            if (wei_pshape[i].get_length() != 1) {
+                return false;
+            }
+        }
+
+        // cuDNN/cuBLAS matmul currently requires matching src/weights/dst types.
+        const auto in0_dt = in_layout.data_type;
+        const auto wei_dt = wei_layout.data_type;
+        const auto out_dt = out_layout.data_type;
+        const bool f16_case = everyone_is(data_types::f16, in0_dt, wei_dt, out_dt);
+        const bool f32_case = everyone_is(data_types::f32, in0_dt, wei_dt, out_dt);
+        const bool s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) && one_of(wei_dt, {data_types::i8, data_types::u8});
+        if (!f16_case && !f32_case && !s8_case) {
+            return false;
+        }
+
+        // Supported post-ops: a single relu/tanh/elu/logistic activation with zero alpha. Binary eltwise (sum/prod)
+        // and quantize are not supported. Other binary eltwise post-ops are created with the FC input rank, so they
+        // don't match the dst flattened to 2D.
+        int activation_count = 0;
+        for (const auto& fo : node.get_fused_primitives()) {
+            if (fo.is_type<quantize>()) {
+                return false;
+            }
+            if (fo.is_type<eltwise>()) {
+                const auto mode = fo.typed_desc<eltwise>()->mode;
+                if (mode == eltwise_mode::sum || mode == eltwise_mode::prod || fc_prim->input_size > 2) {
+                    return false;
+                }
+                if (mode == eltwise_mode::div && std::any_of(fo.inputs.begin(), fo.inputs.end(), [out_dt](const auto& input) {
+                        return input.m_element_type != out_dt;
+                    })) {
+                    return false;
+                }
+            }
+            if (fo.is_type<activation>()) {
+                const auto act_prim = fo.typed_desc<activation>();
+                const auto func = act_prim->activation_function;
+                if (func == activation_func::none) {
+                    continue;
+                }
+                if (++activation_count > 1) {
+                    return false;
+                }
+                if (!one_of(func, {activation_func::relu, activation_func::hyperbolic_tan, activation_func::elu, activation_func::logistic})) {
+                    return false;
+                }
+                if (act_prim->additional_params.a != 0.0F) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     // The shape-agnostic matmul is built once with runtime dims. oneDNN post-op attributes are not created for

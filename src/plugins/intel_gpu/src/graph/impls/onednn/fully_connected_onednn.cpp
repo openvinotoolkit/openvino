@@ -50,7 +50,10 @@ static std::pair<dnnl::memory::format_tag, dnnl::memory::format_tag> get_matmul_
 // so the shape-agnostic primitive is always built as a 2D matmul.
 static layout flatten_layout_to_2d(const layout& l, size_t logical_rank) {
     auto pshape = l.get_partial_shape();
-    if (logical_rank > 0 && pshape.size() > logical_rank) {
+    if (logical_rank > 0 && pshape.rank().is_static() && pshape.size() > logical_rank) {
+        for (size_t i = logical_rank; i < pshape.size(); ++i) {
+            OPENVINO_ASSERT(pshape[i].is_static() && pshape[i].get_length() == 1, "flatten_layout_to_2d: cannot trim non-dummy dim ", i, " of shape ", pshape);
+        }
         pshape.resize(logical_rank);
     }
     if (pshape.size() == 1) {
@@ -244,14 +247,20 @@ protected:
 
         bool is_dynamic_shape = input_layout.is_dynamic() || output_layout.is_dynamic();
 
-        if (is_dynamic_shape) {
-            if (prim_weights_rank != 2) {
-                OPENVINO_THROW("[GPU] oneDNN fully_connected dynamic shape path supports only 2D weights (weights_rank=", prim_weights_rank, ")");
-            }
+        if (is_dynamic_shape && prim_weights_rank != 2) {
+            OPENVINO_THROW("[GPU] oneDNN fully_connected dynamic shape path supports only 2D weights (weights_rank=", prim_weights_rank, ")");
+        }
+        // The NVIDIA backend (cuDNN/cuBLAS) handles FC reliably only as a 2D matmul, so static shapes are flattened there too.
+        // Leading weights dims are guaranteed to be 1 by is_supported_on_nvidia().
+        if (is_dynamic_shape || engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID) {
             if (prim_input_size > 2) {
                 input_layout = flatten_layout_to_2d(input_layout, prim_input_size);
                 output_layout = flatten_layout_to_2d(output_layout, prim_input_size);
                 prim_input_size = 2;
+            }
+            if (prim_weights_rank > 2) {
+                weights_layout = flatten_layout_to_2d(weights_layout, prim_weights_rank);
+                prim_weights_rank = 2;
             }
         }
 

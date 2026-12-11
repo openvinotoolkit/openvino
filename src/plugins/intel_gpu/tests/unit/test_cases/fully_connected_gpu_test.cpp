@@ -26,8 +26,12 @@
 #include "openvino/op/ops.hpp"
 #include "openvino/runtime/core.hpp"
 #include "primitive_inst_test_helper.h"
+#include "program_wrapper.h"
 #include "random_generator.hpp"
 #include "test_utils.h"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#    include "impls/onednn/fully_connected_onednn.hpp"
+#endif
 
 using namespace cldnn;
 using namespace ::tests;
@@ -6712,6 +6716,208 @@ TEST(smoke_fully_connected_onednn_gpu, dynamic_shape_agnostic_not_selected_on_in
     auto* impl = network->get_primitive("fc")->get_impl();
     ASSERT_NE(impl, nullptr);
     ASSERT_FALSE(impl->is_onednn() && impl->is_dynamic());
+}
+
+static void test_nvidia_static_input_and_weights(size_t rank, bool weights_transposed) {
+    auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id != NVIDIA_VENDOR_ID) {
+        GTEST_SKIP();
+    }
+
+    constexpr int64_t batch = 2;
+    constexpr int64_t feature = 3;
+    constexpr int64_t ifm = 5;
+    constexpr int64_t ofm = 7;
+    const int64_t rows = rank == 3 ? batch * feature : batch * feature * 4;
+    const ov::PartialShape input_shape = rank == 3 ? ov::PartialShape{batch, feature, ifm} : ov::PartialShape{batch, feature, 4, ifm};
+    const ov::PartialShape weights_shape = [rank, weights_transposed]() {
+        if (rank == 3) {
+            if (weights_transposed) {
+                return ov::PartialShape{1, ofm, ifm};
+            }
+            return ov::PartialShape{1, ifm, ofm};
+        }
+        if (weights_transposed) {
+            return ov::PartialShape{1, 1, ofm, ifm};
+        }
+        return ov::PartialShape{1, 1, ifm, ofm};
+    }();
+
+    auto input = engine.allocate_memory({input_shape, data_types::f32, format::bfyx});
+    auto weights = engine.allocate_memory({weights_shape, data_types::f32, format::bfyx});
+    std::vector<float> input_data(rows * ifm);
+    std::vector<float> weights_data(ofm * ifm);
+    std::iota(input_data.begin(), input_data.end(), 1.0F);
+    std::iota(weights_data.begin(), weights_data.end(), 1.0F);
+    set_values(input, input_data);
+    set_values(weights, weights_data);
+
+    topology topology(input_layout("input", input->get_layout()),
+                      data("weights", weights),
+                      fully_connected("fc", input_info("input"), "weights", "", rank, rank, weights_transposed));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    const ov::intel_gpu::ImplementationDesc impl = {format::bfyx, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", impl}}));
+
+    network network(engine, topology, config);
+    ASSERT_TRUE(network.get_primitive("fc")->get_impl()->is_onednn());
+    network.set_input_data("input", input);
+    auto output = network.execute().at("fc").get_memory();
+
+    auto expected_shape = input_shape;
+    expected_shape[rank - 1] = ofm;
+    ASSERT_EQ(output->get_layout().get_partial_shape(), expected_shape);
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    for (int64_t row = 0; row < rows; ++row) {
+        for (int64_t output_feature = 0; output_feature < ofm; ++output_feature) {
+            float expected = 0.0F;
+            for (int64_t input_feature = 0; input_feature < ifm; ++input_feature) {
+                const auto weight_idx = weights_transposed ? output_feature * ifm + input_feature : input_feature * ofm + output_feature;
+                expected += input_data[row * ifm + input_feature] * weights_data[weight_idx];
+            }
+            EXPECT_FLOAT_EQ(result[row * ofm + output_feature], expected);
+        }
+    }
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_3d_input_and_weights) {
+    test_nvidia_static_input_and_weights(3, true);
+    test_nvidia_static_input_and_weights(3, false);
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_4d_input_and_weights) {
+    test_nvidia_static_input_and_weights(4, true);
+    test_nvidia_static_input_and_weights(4, false);
+}
+
+// The NVIDIA restrictions are device independent checks of the program node, so they are checked on any device.
+static bool is_fc_supported_on_nvidia(topology& topology, const primitive_id& fused_id = {}) {
+    auto& engine = get_test_engine();
+    program prog(engine, get_test_default_config(engine));
+    for (const auto& [id, primitive] : topology.get_primitives()) {
+        prog.get_or_create(primitive);
+    }
+    for (const auto& [id, primitive] : topology.get_primitives()) {
+        auto& node = prog.get_node(id);
+        for (const auto& dep : primitive->dependencies()) {
+            program_wrapper::add_connection(prog, prog.get_node(dep.pid), node);
+        }
+    }
+
+    auto& fc_node = prog.get_node("fc");
+    auto impl_params = fc_node.get_kernel_impl_params();
+    auto output_layout = fully_connected_inst::calc_output_layouts<ov::PartialShape>(fc_node, *impl_params)[0];
+    fc_node.set_output_layout(output_layout, false);
+    if (!fused_id.empty()) {
+        const auto& fused_node = prog.get_node(fused_id);
+        fused_primitive_desc fused_desc(fused_node.get_primitive());
+        fused_desc.inputs.emplace_back(FusedInputType::ORIGINAL, 0, output_layout.data_type);
+        for (const auto& dep : fused_node.get_dependencies()) {
+            if (dep.first->id() != "fc") {
+                fused_desc.inputs.emplace_back(FusedInputType::EXTERNAL, fused_desc.inputs.size(), dep.first->get_output_layout().data_type);
+            }
+        }
+        fc_node.add_fused_primitive(fused_desc);
+    }
+    return onednn::FullyConnectedImplementationManager::is_supported_on_nvidia(fc_node);
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_restrictions_layouts) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 32, ofm = 16;
+    auto weights_f16 = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f16, format::bfyx});
+    auto weights_f32 = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f32, format::bfyx});
+
+    auto check = [&](const layout& in_layout, const memory::ptr& weights, size_t input_size) {
+        topology topology(input_layout("input", in_layout), data("weights", weights), fully_connected("fc", input_info("input"), "weights", "", input_size, 2));
+        return is_fc_supported_on_nvidia(topology);
+    };
+
+    ASSERT_TRUE(check(layout{ov::PartialShape{4, ifm}, data_types::f16, format::bfyx}, weights_f16, 2));
+    ASSERT_TRUE(check(layout{ov::PartialShape{2, 4, ifm}, data_types::f16, format::bfyx}, weights_f16, 3));
+    ASSERT_TRUE(check(layout{ov::PartialShape{4, ifm}, data_types::f32, format::bfyx}, weights_f32, 2));
+    // Mixed src/weights types
+    ASSERT_FALSE(check(layout{ov::PartialShape{4, ifm}, data_types::f32, format::bfyx}, weights_f16, 2));
+
+    auto check_output_type = [&](data_types input_type, const memory::ptr& weights, data_types output_type) {
+        topology topology(input_layout("input", layout{ov::PartialShape{4, ifm}, input_type, format::bfyx}),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", output_type, 2, 2));
+        return is_fc_supported_on_nvidia(topology);
+    };
+    ASSERT_FALSE(check_output_type(data_types::f16, weights_f16, data_types::f32));
+    ASSERT_FALSE(check_output_type(data_types::f32, weights_f32, data_types::f16));
+
+    // 5D input
+    ASSERT_FALSE(check(layout{ov::PartialShape{1, 2, 3, 4, ifm}, data_types::f16, format::bfzyx}, weights_f16, 5));
+    // Padded input
+    ASSERT_FALSE(check(layout{ov::PartialShape{4, ifm}, data_types::f16, format::bfyx, padding({0, 1}, {0, 1})}, weights_f16, 2));
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_restrictions_weights) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 32, ofm = 16;
+    const layout in_layout{ov::PartialShape{2, 4, ifm}, data_types::f16, format::bfyx};
+
+    auto check_weights_rank_3 = [&](int64_t weights_batch) {
+        auto weights = engine.allocate_memory({ov::PartialShape{weights_batch, ofm, ifm}, data_types::f16, format::bfyx});
+        topology topology(input_layout("input", in_layout), data("weights", weights), fully_connected("fc", input_info("input"), "weights", "", 3, 3));
+        return is_fc_supported_on_nvidia(topology);
+    };
+    ASSERT_TRUE(check_weights_rank_3(1));
+    ASSERT_FALSE(check_weights_rank_3(2));
+
+    auto padded_weights = engine.allocate_memory({ov::PartialShape{1, ofm, ifm}, data_types::f16, format::bfyx, padding({0, 0, 0}, {0, 0, 1})});
+    topology padded_topology(input_layout("input", in_layout),
+                             data("weights", padded_weights),
+                             fully_connected("fc", input_info("input"), "weights", "", 3, 3));
+    ASSERT_FALSE(is_fc_supported_on_nvidia(padded_topology));
+
+    // Compressed weights
+    auto weights_u8 = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::u8, format::bfyx});
+    auto scale = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f16, format::bfyx});
+    topology topology(input_layout("input", in_layout),
+                      data("weights", weights_u8),
+                      data("scale", scale),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 3, 2));
+    ASSERT_FALSE(is_fc_supported_on_nvidia(topology));
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_restrictions_post_ops) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 32, ofm = 16;
+    auto weights = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f16, format::bfyx});
+
+    auto check_activation = [&](activation_func func) {
+        topology topology(input_layout("input", layout{ov::PartialShape{4, ifm}, data_types::f16, format::bfyx}),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", 2, 2),
+                          activation("act", input_info("fc"), func),
+                          softmax("out", input_info("act"), 1));
+        return is_fc_supported_on_nvidia(topology, "act");
+    };
+    ASSERT_TRUE(check_activation(activation_func::relu));
+    ASSERT_TRUE(check_activation(activation_func::logistic));
+    ASSERT_FALSE(check_activation(activation_func::swish));
+
+    auto check_eltwise = [&](eltwise_mode mode, size_t input_size, data_types eltwise_type = data_types::f16) {
+        auto in_pshape = input_size == 2 ? ov::PartialShape{4, ifm} : ov::PartialShape{2, 4, ifm};
+        auto eltw_layout = layout{input_size == 2 ? ov::PartialShape{4, ofm} : ov::PartialShape{2, 4, ofm}, eltwise_type, format::bfyx};
+        topology topology(input_layout("input", layout{in_pshape, data_types::f16, format::bfyx}),
+                          input_layout("eltw_data", eltw_layout),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", input_size, 2),
+                          eltwise("eltw", {input_info("fc"), input_info("eltw_data")}, mode),
+                          softmax("out", input_info("eltw"), 1));
+        return is_fc_supported_on_nvidia(topology, "eltw");
+    };
+    ASSERT_TRUE(check_eltwise(eltwise_mode::div, 2));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::div, 2, data_types::f32));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::div, 3));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::sum, 2));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::prod, 2));
 }
 
 TEST(fully_connected_3d_onednn_gpu, compressed_int4_scale_static) {
