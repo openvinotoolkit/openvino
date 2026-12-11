@@ -8,10 +8,10 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/result.hpp"
-#include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/utils/utils.hpp"
 
 using namespace ov;
 
@@ -21,11 +21,8 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
     RUN_ON_MODEL_SCOPE(AlignMixedFP32FP16Types);
     bool is_changed = false;
     for (const auto& node : model->get_ordered_ops()) {
-        const auto sub_graph_node = ov::as_type_ptr<op::util::MultiSubGraphOp>(node);
-        if (sub_graph_node && !is_conversion_disabled(node, element::f32, element::f16)) {
-            for (size_t i = 0; i < sub_graph_node->get_internal_subgraphs_size(); ++i) {
-                is_changed = run_on_model(sub_graph_node->get_function(static_cast<int>(i))) || is_changed;
-            }
+        if (!is_conversion_disabled(node, element::f32, element::f16)) {
+            is_changed = op::util::process_subgraph(*this, node) || is_changed;
         }
     }
 
