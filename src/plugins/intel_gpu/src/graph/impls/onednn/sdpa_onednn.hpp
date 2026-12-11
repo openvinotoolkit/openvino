@@ -267,7 +267,7 @@ private:
             return false;
         }
 
-        if (prim.attn_mask_val.has_value() && !(prim.is_causal && *prim.attn_mask_val == 0.0F)) {
+        if (prim.attn_mask_val.has_value() && (!prim.is_causal || *prim.attn_mask_val != 0.0F)) {
             return false;
         }
 

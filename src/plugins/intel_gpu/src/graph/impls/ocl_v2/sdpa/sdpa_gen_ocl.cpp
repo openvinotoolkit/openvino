@@ -1156,7 +1156,7 @@ bool hpg_plain_prefill_ok(const kernel_impl_params& params, size_t k_head_size, 
     // a no-op and does not carry an effective mask. Nor a sliding window: the plain window with that shift is not
     // covered by the xe_hpg tests. A compressed K / V only per channel (HPG_PC, per_channel_kv_supported()): i8 or
     // 4-bit, transposed V included.
-    const bool has_effective_static_mask = desc->attn_mask_val.has_value() && !(desc->is_causal && *desc->attn_mask_val == 0.0F);
+    const bool has_effective_static_mask = desc->attn_mask_val.has_value() && (!desc->is_causal || *desc->attn_mask_val != 0.0F);
     const bool causal_with_mask = desc->is_causal && (has_effective_static_mask || sdpa_has_runtime_attn_mask_input(params));
     const bool pc = desc->is_kv_compressed && SDPABase::has_per_channel_compressed_kv(params) && per_channel_kv_supported(params);
     if (causal_with_mask || (desc->attn_mask_val.has_value() && !std::isfinite(*desc->attn_mask_val)) || has_scalar_runtime_attn_mask_input(params) ||

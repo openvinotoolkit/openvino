@@ -2006,7 +2006,7 @@ void ScaledDotProductAttention::initSupportedPrimitiveDescriptors() {
         return;
     }
     auto rtPrecision = getRuntimePrecision();
-    const size_t extraInputs = m_config.config.fuse_concat ? 3 : (m_config.config.has_valid_kv_lengths ? 1 : 0);
+    const size_t extraInputs = m_config.config.fuse_concat ? 3 : static_cast<size_t>(m_config.config.has_valid_kv_lengths);
     auto orginSDPInputNumber = getOriginalInputsNumber() - extraInputs;
 
     NodeConfig config;
@@ -2249,7 +2249,7 @@ ov::Extensions::Cpu::StridedData<float> ScaledDotProductAttention::get_per_threa
 }
 
 void ScaledDotProductAttention::execute(const dnnl::stream& strm) {
-    const size_t extraInputs = m_config.config.fuse_concat ? 3 : (m_config.config.has_valid_kv_lengths ? 1 : 0);
+    const size_t extraInputs = m_config.config.fuse_concat ? 3 : static_cast<size_t>(m_config.config.has_valid_kv_lengths);
     auto orginSDPInputNumber = getOriginalInputsNumber() - extraInputs;
     std::vector<MemoryPtr> inputs(orginSDPInputNumber);
     auto output = getDstMemoryAtPort(0);
