@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "low_precision/network_helper.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
@@ -22,6 +23,7 @@
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/block.hpp"
+#include "openvino/pass/pattern/op/pattern.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
 
@@ -73,8 +75,16 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
             return false;
         }
 
+        auto add_op = ov::as_type_ptr<ov::opset1::Add>(add);
+        OPENVINO_ASSERT(add_op, "Matched bias must be an Add");
+
+        const bool mul_is_in0 = add_op->get_input_node_ptr(0) == mul.get();
+        OPENVINO_ASSERT(mul_is_in0 || add_op->get_input_node_ptr(1) == mul.get(),
+                        "Matched Multiply must be an input of matched Add");
+        const int multiply_branch = mul_is_in0 ? 0 : 1;
+
         auto new_mul = ov::as_type_ptr<ov::opset1::Multiply>(
-            ov::pass::low_precision::NetworkHelper::swapMultiplyAndAdd(ov::as_type_ptr<ov::opset1::Add>(add), 0));
+            ov::pass::low_precision::NetworkHelper::swapMultiplyAndAdd(add_op, multiply_branch));
         if (!new_mul) {
             return false;
         }
@@ -112,7 +122,10 @@ class ConvertGemmBias : public ov::pass::MatcherPass {
 protected:
     template <class... BlockArgs>
     explicit ConvertGemmBias(const char* pass_name, BlockArgs... block_args) {
-        auto block = std::make_shared<GemmBlock>(true, block_args...);
+        // swapMultiplyAndAdd constructs the replacement Add with NUMPY broadcasting.
+        auto block = std::make_shared<GemmBlock>(true,
+                                                 ov::pass::pattern::attrs_match({{"auto_broadcast", "numpy"}}),
+                                                 block_args...);
         register_matcher(std::make_shared<ov::pass::pattern::Matcher>(block, pass_name),
                          make_int8_bias_reorder_callback(block));
     }
