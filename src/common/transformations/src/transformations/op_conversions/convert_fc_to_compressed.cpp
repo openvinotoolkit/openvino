@@ -189,6 +189,10 @@ ConvertFullyConnectedToFullyConnectedCompressed::ConvertFullyConnectedToFullyCon
         if (!fc || transformation_callback(fc)) {
             return false;
         }
+        // FullyConnectedCompressed requires real scales; an integral scale behind a Convert is left as is.
+        if (!weights_block->get_anchor("mul_const", pattern_map).value().get_element_type().is_real()) {
+            return false;
+        }
 
         bool has_transpose = weights_block->get_anchor("transpose", pattern_map).has_value();
         const auto& weights_shape = fc->get_input_shape(1);
