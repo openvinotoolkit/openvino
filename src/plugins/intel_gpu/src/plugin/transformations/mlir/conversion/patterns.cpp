@@ -6,42 +6,13 @@
 
 #include <algorithm>
 #include <functional>
-#include <openvino/op/abs.hpp>
-#include <openvino/op/add.hpp>
-#include <openvino/op/ceiling.hpp>
-#include <openvino/op/concat.hpp>
-#include <openvino/op/constant.hpp>
-#include <openvino/op/divide.hpp>
-#include <openvino/op/exp.hpp>
-#include <openvino/op/floor.hpp>
-#include <openvino/op/gather.hpp>
-#include <openvino/op/log.hpp>
-#include <openvino/op/matmul.hpp>
-#include <openvino/op/multiply.hpp>
-#include <openvino/op/negative.hpp>
-#include <openvino/op/power.hpp>
-#include <openvino/op/reduce_max.hpp>
-#include <openvino/op/reduce_mean.hpp>
-#include <openvino/op/reduce_min.hpp>
-#include <openvino/op/reduce_prod.hpp>
-#include <openvino/op/reduce_sum.hpp>
-#include <openvino/op/relu.hpp>
-#include <openvino/op/reshape.hpp>
-#include <openvino/op/scaled_dot_product_attention.hpp>
-#include <openvino/op/shape_of.hpp>
-#include <openvino/op/slice.hpp>
-#include <openvino/op/sqrt.hpp>
-#include <openvino/op/squeeze.hpp>
-#include <openvino/op/subtract.hpp>
-#include <openvino/op/tanh.hpp>
-#include <openvino/op/transpose.hpp>
-#include <openvino/op/unsqueeze.hpp>
-#include <ov_ops/rms.hpp>
 
 #include "../common/converters/binary_eltwise.hpp"
 #include "../common/converters/concat.hpp"
 #include "../common/converters/floor.hpp"
 #include "../common/converters/gather.hpp"
+#include "../common/converters/gelu.hpp"
+#include "../common/converters/grouped_matmul.hpp"
 #include "../common/converters/matmul.hpp"
 #include "../common/converters/reduce.hpp"
 #include "../common/converters/relu.hpp"
@@ -54,7 +25,43 @@
 #include "../common/converters/transpose.hpp"
 #include "../common/converters/unary_eltwise.hpp"
 #include "../common/converters/unsqueeze.hpp"
+#include "../interface/convert.hpp"
+#include "openvino/op/abs.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/ceiling.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/divide.hpp"
+#include "openvino/op/exp.hpp"
+#include "openvino/op/floor.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/gelu.hpp"
+#include "openvino/op/grouped_matmul.hpp"
+#include "openvino/op/log.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/negative.hpp"
+#include "openvino/op/power.hpp"
+#include "openvino/op/reduce_max.hpp"
+#include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reduce_min.hpp"
+#include "openvino/op/reduce_prod.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/sqrt.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/op/tanh.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "ov_ops/grouped_matmul_compressed.hpp"
+#include "ov_ops/rms.hpp"
 
 namespace ov::intel_gpu::mlir {
 
@@ -63,11 +70,42 @@ using namespace ov::op;
 
 ReluPattern::ReluPattern() : MarkPattern(wrap_type<v0::Relu>({any_input()}, elementwise_no_broadcast_predicate), ConvertRelu()) {}
 
+GeluPattern::GeluPattern() : MarkPattern(wrap_type<v0::Gelu, v7::Gelu>({any_input()}, elementwise_no_broadcast_predicate), ConvertGelu()) {}
+
 ConcatPattern::ConcatPattern() : MarkPattern(wrap_type<v0::Concat>(), ConvertConcat()) {}
 
 FloorPattern::FloorPattern() : MarkPattern(wrap_type<v0::Floor>({any_input()}), ConvertFloor()) {}
 
 GatherPattern::GatherPattern() : MarkPattern(wrap_type<v8::Gather>({any_input(), any_input(), any_input()}), ConvertGather()) {}
+
+// Declared in interface/convert.hpp: the single list used by both GroupedMatMulPattern and the plugin pipeline
+const std::vector<ov::element::Type>& get_grouped_matmul_compressed_supported_weights_types() {
+    return ConvertGroupedMatMul::supported_compressed_weights_types;
+}
+
+// linalgx.grouped_matmul covers the 2Dx3D (MoE forward pass) case only: lhs must be rank 2.
+// Both GroupedMatMul-17 and the internal GroupedMatMulCompressed are matched.
+GroupedMatMulPattern::GroupedMatMulPattern()
+    : MarkPattern(
+          [] {
+              using ov::op::internal::GroupedMatMulCompressed;
+              auto lhs = any_input(rank_equals(2) && type_matches(element::f16));
+              auto offsets = any_input(shape_matches("E"));
+              auto weights = any_input(shape_matches("E, N, K") && type_matches(element::f16));
+
+              // decompression::decompress_weights builds static indexing maps, so the weights/scale/zp must be static.
+              auto compressed_weights =
+                  any_input(has_static_shape() && shape_matches("E, N, K") && type_matches_any(get_grouped_matmul_compressed_supported_weights_types()));
+              auto scale = any_input(has_static_shape() && shape_matches("E, N, G") && type_matches(element::f16));
+              auto zero_point =
+                  any_input(has_static_shape() && shape_matches("E, N, G") && type_matches_any({element::u4, element::i4, element::u8, element::i8}));
+
+              using ov::pass::operator|;
+              return wrap_type<v17::GroupedMatMul>({lhs, weights, offsets}) |
+                     wrap_type<GroupedMatMulCompressed>({lhs, compressed_weights, offsets, scale, zero_point}) |
+                     wrap_type<GroupedMatMulCompressed>({lhs, compressed_weights, offsets, scale});
+          }(),
+          ConvertGroupedMatMul()) {}
 
 MatMulPattern::MatMulPattern()
     : MarkPattern(wrap_type<v0::MatMul>({any_input(), any_input()},
@@ -96,7 +134,15 @@ RMSPattern::RMSPattern()
                       }
                       // The converter computes the mean over the last dimension, so it must be static.
                       const auto& shape = output.get_partial_shape();
-                      if (shape[shape.rank().get_length() - 1].is_dynamic()) {
+                      const auto rank = shape.rank().get_length();
+                      if (rank == 0) {
+                          return false;
+                      }
+                      auto axis = node->get_axis();
+                      if (axis < 0) {
+                          axis += rank;
+                      }
+                      if (axis != rank - 1 || shape[rank - 1].is_dynamic()) {
                           return false;
                       }
                       // Mixed input/output precision (RMS output_type attribute) is not supported
@@ -314,28 +360,28 @@ BinaryEltwisePatternBase::BinaryEltwisePatternBase(NodeTypeInfo wrapped_type,
                       OutputVector{any_input(), any_input()}),
                   convertor) {}
 
-template <typename OVOp, typename LinalgOp>
-BinaryEltwisePattern<OVOp, LinalgOp>::BinaryEltwisePattern(const std::set<element::Type>& element_types)
-    : BinaryEltwisePatternBase(OVOp::get_type_info_static(), ConvertBinaryEltwise<LinalgOp>(), element_types) {}
+template <typename OVOp, linalg::ElementwiseKind Kind>
+BinaryEltwisePattern<OVOp, Kind>::BinaryEltwisePattern(const std::set<element::Type>& element_types)
+    : BinaryEltwisePatternBase(OVOp::get_type_info_static(), ConvertBinaryEltwise<Kind>(), element_types) {}
 
 // Explicit template instantiations
 // TODO: add signed/unsigned integers support
-template class BinaryEltwisePattern<v1::Add, linalg::AddOp>;
-template class BinaryEltwisePattern<v1::Subtract, linalg::SubOp>;
-template class BinaryEltwisePattern<v1::Multiply, linalg::MulOp>;
-template class BinaryEltwisePattern<v1::Divide, linalg::DivOp>;
-template class BinaryEltwisePattern<v1::Power, linalg::PowFOp>;
+template class BinaryEltwisePattern<v1::Add, linalg::ElementwiseKind::add>;
+template class BinaryEltwisePattern<v1::Subtract, linalg::ElementwiseKind::sub>;
+template class BinaryEltwisePattern<v1::Multiply, linalg::ElementwiseKind::mul>;
+template class BinaryEltwisePattern<v1::Divide, linalg::ElementwiseKind::div>;
+template class BinaryEltwisePattern<v1::Power, linalg::ElementwiseKind::powf>;
 
-template <typename OVOp, typename LinalgOp>
-UnaryEltwisePattern<OVOp, LinalgOp>::UnaryEltwisePattern() : MarkPattern(wrap_type<OVOp>({any_input()}), ConvertUnaryEltwise<LinalgOp>()) {}
+template <typename OVOp, linalg::ElementwiseKind Kind>
+UnaryEltwisePattern<OVOp, Kind>::UnaryEltwisePattern() : MarkPattern(wrap_type<OVOp>({any_input()}), ConvertUnaryEltwise<Kind>()) {}
 
 // Explicit template instantiations
-template class UnaryEltwisePattern<v0::Abs, linalg::AbsOp>;
-template class UnaryEltwisePattern<v0::Ceiling, linalg::CeilOp>;
-template class UnaryEltwisePattern<v0::Exp, linalg::ExpOp>;
-template class UnaryEltwisePattern<v0::Log, linalg::LogOp>;
-template class UnaryEltwisePattern<v0::Negative, linalg::NegFOp>;
-template class UnaryEltwisePattern<v0::Sqrt, linalg::SqrtOp>;
-template class UnaryEltwisePattern<v0::Tanh, linalg::TanhOp>;
+template class UnaryEltwisePattern<v0::Abs, linalg::ElementwiseKind::abs>;
+template class UnaryEltwisePattern<v0::Ceiling, linalg::ElementwiseKind::ceil>;
+template class UnaryEltwisePattern<v0::Exp, linalg::ElementwiseKind::exp>;
+template class UnaryEltwisePattern<v0::Log, linalg::ElementwiseKind::log>;
+template class UnaryEltwisePattern<v0::Negative, linalg::ElementwiseKind::negf>;
+template class UnaryEltwisePattern<v0::Sqrt, linalg::ElementwiseKind::sqrt>;
+template class UnaryEltwisePattern<v0::Tanh, linalg::ElementwiseKind::tanh>;
 
 }  // namespace ov::intel_gpu::mlir

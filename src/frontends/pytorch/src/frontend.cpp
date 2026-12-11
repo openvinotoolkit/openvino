@@ -26,8 +26,8 @@
 #include "transforms/aten_getitem_replacer.hpp"
 #include "transforms/aten_index_put_replacer.hpp"
 #include "transforms/aten_index_replacer.hpp"
+#include "transforms/canonicalize_float_precision.hpp"
 #include "transforms/dict_resolver.hpp"
-#include "transforms/einsum_list_construct.hpp"
 #include "transforms/index_loop_getitem_replacer.hpp"
 #include "transforms/listconstruct_replacer.hpp"
 #include "transforms/max_pool_dynamic_kernel_resolver.hpp"
@@ -47,9 +47,7 @@
 #include "translate_session.hpp"
 #include "unconverted_ops_report.hpp"
 
-namespace ov {
-namespace frontend {
-namespace pytorch {
+namespace ov::frontend::pytorch {
 
 namespace {
 
@@ -235,7 +233,6 @@ void FrontEnd::normalize(const std::shared_ptr<ov::Model>& model) const {
         manager.register_pass<ov::frontend::pytorch::pass::TupleUnpackInBodyReplacer>();
         manager.register_pass<ov::frontend::pass::SequenceConcatReplacer>();
         manager.register_pass<ov::frontend::pytorch::pass::AppendListUnpackReplacer>();
-        manager.register_pass<ov::frontend::pytorch::pass::AtenEinsumListConstructReplacer>();
         manager.register_pass<ov::frontend::pytorch::pass::MinMaxPrimListConstructReplacer>();
         manager.register_pass<ov::frontend::pytorch::pass::StringEqualityReplacer>();
         manager.register_pass<ov::frontend::pytorch::pass::PrimTupleUnpackReplacer>();
@@ -298,6 +295,27 @@ void FrontEnd::normalize(const std::shared_ptr<ov::Model>& model) const {
         // make validation after previously non-validated passes
         if (is_changed)
             model->validate_nodes_and_infer_types();
+    }
+
+    // A narrow default float type: f32 activations, weights kept narrow; the type stays in rt_info for the caller.
+    bool narrow_default_float_type = false;
+    if (model->has_rt_info("default_float_type")) {
+        const auto type_name = model->get_rt_info()["default_float_type"].as<std::string>();
+        const auto default_float_type = element::Type(type_name);
+        FRONT_END_GENERAL_CHECK(default_float_type.is_real(),
+                                "default_float_type must be a floating-point type, got ",
+                                type_name);
+        narrow_default_float_type = default_float_type != element::f32;
+    }
+    if (narrow_default_float_type) {
+        ov::pass::Manager manager("Frontend:Pytorch:normalize::default_float_type");
+        manager.register_pass<ov::frontend::pytorch::pass::CanonicalizeFloatPrecision>();
+        // Marks the Converts the canonicalization added.
+        manager.register_pass<ov::pass::MarkCompressedFloatConstants>();
+        // Re-enable folding of the decompression Converts, as for a model read from IR (the flag isn't
+        // serialized), so the plugin decides which to keep.
+        manager.register_pass<ov::pass::EnableDecompressionConvertConstantFolding>();
+        manager.run_passes(model);
     }
 
     // Usually if nn.Module.forward is given as a source model for conversion, there is the first Parameter
@@ -370,16 +388,20 @@ ov::frontend::InputModel::Ptr FrontEnd::load_impl(const std::vector<ov::Any>& va
 std::unordered_map<std::string, CreatorFunction> FrontEnd::get_supported_ops(
     const ov::frontend::InputModel::Ptr& model) const {
     std::unordered_map<std::string, CreatorFunction> supported_ops;
-    if (std::dynamic_pointer_cast<pytorch::InputModel>(model)->decoder_type_name() == "fx")
+    if (std::dynamic_pointer_cast<pytorch::InputModel>(model)->decoder_type_name() == "fx") {
         supported_ops = get_supported_ops_fx();
-    else
+        // FX and TorchScript names use disjoint separators (`aten.add.Tensor` vs `aten::add`), so both tables can be
+        // merged. TranslateSession::convert_node resolves an FX name to its TorchScript entry when no FX-specific
+        // translator is registered.
+        const auto ts_ops = get_supported_ops_ts();
+        supported_ops.insert(ts_ops.begin(), ts_ops.end());
+    } else {
         supported_ops = get_supported_ops_ts();
+    }
     for (const auto& ext : m_op_extension_translators) {
         supported_ops[ext.first] = ext.second;
     }
     return supported_ops;
 }
 
-}  // namespace pytorch
-}  // namespace frontend
-}  // namespace ov
+}  // namespace ov::frontend::pytorch

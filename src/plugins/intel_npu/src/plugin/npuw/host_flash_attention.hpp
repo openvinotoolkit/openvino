@@ -4,12 +4,15 @@
 
 #pragma once
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "openvino/core/except.hpp"
 #include "openvino/openvino.hpp"
+#include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
 #include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/so_ptr.hpp"
@@ -80,12 +83,42 @@ inline const char* hfa_tile_output_id_to_string(HFATileOutputId id) {
     }
 }
 
+// Extra inputs of the REGULAR tile model that carry the dequantization parameters of an int8-compressed
+// past KV cache (scale and optional zero-point of the key and of the value tile). They are not part of
+// HFATileInputId: the final tile never has them, and they are appended after the regular inputs, so they
+// are always looked up by name and never by position.
+enum class HFATileQuantInputId : uint8_t {
+    K_SCALE_TILE = 0,
+    K_ZP_TILE = 1,
+    V_SCALE_TILE = 2,
+    V_ZP_TILE = 3,
+
+    // Sentinel value for enum range
+    COUNT
+};
+
+inline const char* hfa_tile_quant_input_id_to_string(HFATileQuantInputId id) {
+    switch (id) {
+    case HFATileQuantInputId::K_SCALE_TILE:
+        return "K_SCALE_TILE";
+    case HFATileQuantInputId::K_ZP_TILE:
+        return "K_ZP_TILE";
+    case HFATileQuantInputId::V_SCALE_TILE:
+        return "V_SCALE_TILE";
+    case HFATileQuantInputId::V_ZP_TILE:
+        return "V_ZP_TILE";
+    default:
+        return "UNKNOWN";
+    }
+}
+
 namespace function {
 
 // HostFlashAttention structure definition
 struct HostFlashAttention {
     // Tiled model for flash attention execution (regular tiles)
     std::shared_ptr<ov::Model> _tile_model;
+    std::shared_ptr<ov::Model> _masked_tile_model;
 
     // Final tiled model for flash attention execution (with division and transpose)
     std::shared_ptr<ov::Model> _final_tile_model;
@@ -129,6 +162,15 @@ struct HostFlashAttention {
     std::vector<std::size_t> _past_key_block_indices;    // [block_0_idx, block_1_idx, ..., block_N_idx]
     std::vector<std::size_t> _past_value_block_indices;  // [block_0_idx, block_1_idx, ..., block_N_idx]
 
+    // int8-compressed past KV cache: the block parameters above then hold the quantized data and the
+    // parameters below hold the dequantization parameters of the same blocks, in the same order.
+    // Empty when the past KV cache is not compressed. A zero-point is optional (symmetric quantization
+    // has none); scale and zero-point sequence dimensions are the same as those of the data.
+    std::vector<std::size_t> _past_key_scale_indices;
+    std::vector<std::size_t> _past_key_zp_indices;
+    std::vector<std::size_t> _past_value_scale_indices;
+    std::vector<std::size_t> _past_value_zp_indices;
+
     // Tile model parameter index mapping
     // Maps tile parameter IDs (PAST_ACC, K_TILE, Q, etc.) to actual input indices
     // Tile model I/O: Inputs[past_acc, past_max, past_d, k_tile, v_tile, q, mask_tile]
@@ -141,6 +183,9 @@ struct HostFlashAttention {
     // Only applicable to regular tile model (final tile has single output at index 0)
     // This is created after tile model generation in from() method
     std::map<HFATileOutputId, std::size_t> _tile_output_index_map;
+
+    // Input indices of the dequantization inputs of the REGULAR tile model (empty without int8 KV)
+    std::map<HFATileQuantInputId, std::size_t> _regular_tile_quant_index_map;
 
     // Validation helpers
     bool is_valid() const {
@@ -185,6 +230,12 @@ struct HostFlashAttentionInfo {
         std::size_t present_key = 0u;
         std::size_t present_value = 0u;
         std::size_t attention_mask = 0u;
+        // Dequantization parameters of the past blocks of an int8-compressed KV cache (one entry per past
+        // block, same order as past_key_blocks / past_value_blocks); empty if the KV cache is not compressed.
+        std::vector<std::size_t> past_key_scale_blocks;
+        std::vector<std::size_t> past_key_zp_blocks;
+        std::vector<std::size_t> past_value_scale_blocks;
+        std::vector<std::size_t> past_value_zp_blocks;
     } _sdpa_indices;
 
     // Pre-cached tile input indices
@@ -196,7 +247,23 @@ struct HostFlashAttentionInfo {
         std::size_t acc = 0u;
         std::size_t max = 0u;
         std::size_t d = 0u;
+        // Dequantization inputs of the REGULAR tile model, kNoInput when the tile does not have them
+        std::size_t k_scale = std::numeric_limits<std::size_t>::max();
+        std::size_t k_zp = std::numeric_limits<std::size_t>::max();
+        std::size_t v_scale = std::numeric_limits<std::size_t>::max();
+        std::size_t v_zp = std::numeric_limits<std::size_t>::max();
     } _tile_input_indices;
+
+    static constexpr std::size_t kNoInput = std::numeric_limits<std::size_t>::max();
+
+    // Number of dequantization inputs appended to the regular tile model. The regular and the final tile
+    // models share their leading inputs, these come after them.
+    std::size_t quant_input_count() const {
+        return static_cast<std::size_t>(_tile_input_indices.k_scale != kNoInput) +
+               static_cast<std::size_t>(_tile_input_indices.k_zp != kNoInput) +
+               static_cast<std::size_t>(_tile_input_indices.v_scale != kNoInput) +
+               static_cast<std::size_t>(_tile_input_indices.v_zp != kNoInput);
+    }
 
     // Pre-cached tile output indices
     struct {
@@ -208,12 +275,18 @@ struct HostFlashAttentionInfo {
 
 // Compile-time host flash attention information
 struct HostFlashAttention {
+    // Upper bound on the number of tiles a single HFA inference may be split into. Only used to
+    // reject corrupted _context_size / _query_size combinations coming from a cache blob.
+    static constexpr std::size_t kMaxTiles = 1u << 20;
+
     // Models to compile (will be cleared after compilation)
     std::shared_ptr<ov::Model> _tile_model_to_compile;
+    std::shared_ptr<ov::Model> _masked_tile_model_to_compile;
     std::shared_ptr<ov::Model> _final_tile_model_to_compile;
 
     // Compiled tile model for NPU execution (regular tiles)
     ov::SoPtr<ov::ICompiledModel> _compiled_tile_model;
+    ov::SoPtr<ov::ICompiledModel> _compiled_masked_tile_model;
 
     // Compiled FINAL tile model for NPU execution (with division and transpose)
     ov::SoPtr<ov::ICompiledModel> _compiled_final_tile_model;
@@ -240,16 +313,24 @@ struct HostFlashAttention {
         _tile_model_to_compile.reset();  // Free memory after compilation
     }
 
+    void set_compiled_masked_tile_model(ov::SoPtr<ov::ICompiledModel> compiled_model) {
+        _compiled_masked_tile_model = std::move(compiled_model);
+        _masked_tile_model_to_compile.reset();
+    }
+
     // Set the compiled FINAL tile model and clear the model to compile
     void set_compiled_final_tile_model(ov::SoPtr<ov::ICompiledModel> compiled_model) {
         _compiled_final_tile_model = std::move(compiled_model);
         _final_tile_model_to_compile.reset();  // Free memory after compilation
     }
 
-    bool is_valid() const {
-        return _compiled_tile_model != nullptr && _compiled_final_tile_model != nullptr && _past_tile_size > 0 &&
-               _final_tile_size > 0;
+    // Past K/V split into per-block inputs by SplitKVCacheIntoBlocks.
+    bool is_block_mode() const {
+        const auto& indices = _sdpa_attention_info._sdpa_indices;
+        return indices.past_key_blocks.size() > 1 && indices.past_value_blocks.size() > 1;
     }
+
+    bool is_valid() const;
 };
 
 }  // namespace compiled
@@ -303,6 +384,7 @@ struct HFARuntimeContext {
     /// Pre-allocated buffer for mask extraction on cache miss (FINAL tile only, at most one
     /// FINAL tile call per run() so a single buffer suffices).
     ov::SoPtr<ov::ITensor> m_final_mask_tile_buffer;
+    ov::SoPtr<ov::ITensor> m_masked_mask_tile_buffer;
 
     // ============================================================================
     // State Double-Buffering Optimization
@@ -326,6 +408,7 @@ struct HFARuntimeContext {
     void initialize_mask_cache(const HFADesc& hfa_desc, const std::string& device_name, AllocatorFn allocator) {
         m_mask_tile_buffers.clear();
         m_final_mask_tile_buffer = {};
+        m_masked_mask_tile_buffer = {};
 
         // _tile_input_indices.mask is built from final_tile_model only (see
         // build_tile_param_mapping), but create_hfa_tile_model always places the first 6 params
@@ -341,9 +424,19 @@ struct HFARuntimeContext {
                 allocator(final_mask_port.get_element_type(), final_mask_port.get_shape(), device_name);
         }
 
-        // Regular tile model may omit the mask input entirely when mask-skipping is enabled.
+        // Regular tile model may omit the mask input entirely when mask-skipping is enabled. The
+        // dequantization inputs of an int8 KV cache are appended after the leading inputs, so with
+        // mask-skipping one of them (K_SCALE_TILE) lands at the mask index: only the leading inputs
+        // can hold the mask.
         const auto& regular_inputs = hfa_desc._compiled_tile_model->inputs();
-        if (mask_input_idx >= regular_inputs.size()) {
+        const size_t quant_input_count = hfa_desc._sdpa_attention_info.quant_input_count();
+        if (regular_inputs.size() < quant_input_count || mask_input_idx >= regular_inputs.size() - quant_input_count) {
+            // The masked tile model is the regular tile model with the mask input (inserted in front
+            // of the dequantization inputs, if any).
+            if (hfa_desc._compiled_masked_tile_model) {
+                const auto& mask_port = hfa_desc._compiled_masked_tile_model->inputs()[mask_input_idx];
+                m_masked_mask_tile_buffer = allocator(mask_port.get_element_type(), mask_port.get_shape(), device_name);
+            }
             return;
         }
 
@@ -360,7 +453,7 @@ struct HFARuntimeContext {
         // to be exact — context_size includes the final tile's present KV, which isn't itself
         // chunked into past_tile_size units, so the division may not be exact.
         const size_t context_size = hfa_desc._sdpa_attention_info._context_size;
-        const size_t max_num_tiles = (context_size + past_tile_size - 1) / past_tile_size;
+        const size_t max_num_tiles = context_size / past_tile_size + (context_size % past_tile_size != 0);
 
         m_mask_tile_buffers.reserve(max_num_tiles);
         for (size_t i = 0; i < max_num_tiles; ++i) {
@@ -390,6 +483,13 @@ struct HFARuntimeContext {
             throw std::runtime_error("HFA: final tile mask buffer not initialized");
         }
         return m_final_mask_tile_buffer;
+    }
+
+    ov::SoPtr<ov::ITensor> get_masked_mask_tile_buffer() const {
+        if (!m_masked_mask_tile_buffer) {
+            throw std::runtime_error("HFA: masked tile mask buffer not initialized");
+        }
+        return m_masked_mask_tile_buffer;
     }
 
     /// Number of temporary mask tile buffers
@@ -485,18 +585,25 @@ public:
     virtual void prepare(int64_t past_len) = 0;
     virtual int64_t context_length() const = 0;
 
+    int64_t history_length() const {
+        return _history_length;
+    }
+
     Case this_case() const {
         return _case;
     }
 
 protected:
     Case _case = Case::UNKNOWN;
+    int64_t _history_length = 0;
 };
 
 // Selector that processes all tiles unconditionally (no dynamic range optimization)
 class All final : public Selector {
 public:
-    void prepare(int64_t past_len) override {}
+    void prepare(int64_t past_len) override {
+        _history_length = past_len;
+    }
 
     int64_t context_length() const override {
         OPENVINO_NOT_IMPLEMENTED;
@@ -507,7 +614,6 @@ public:
 class PositionIDs final : public Selector {
     std::size_t _position_ids_idx = 0u;
     int64_t _current_length = 0;
-    int64_t _past_length = 0;
     std::size_t _original_query_length = 0u;  // original query length before PropagateSliceUp
 
     std::reference_wrapper<const ov::ISyncInferRequest> _rq;
@@ -517,6 +623,22 @@ class PositionIDs final : public Selector {
     int64_t context_length() const override;
 
 public:
+    static Selector::Ptr find(std::size_t original_query_length, const ov::ISyncInferRequest& rq);
+};
+
+// Define execution selection based on the history size alone. For a plain compiled model with no
+// "position_ids" input, driven by a host that reports the number of tokens already in the KV cache
+// through the npuw_history_size variable state (e.g. LiteRT). Prefill only, like HFA itself.
+class HistorySize final : public Selector {
+    std::size_t _original_query_length = 0u;  // original query length before PropagateSliceUp
+
+public:
+    explicit HistorySize(std::size_t original_query_length);
+    void prepare(int64_t past_len) override;
+    int64_t context_length() const override;
+
+    // Returns nullptr unless rq exposes the npuw_history_size state and the host has set it, i.e.
+    // unless the host is known to report the history. Meant to be called once, on the first infer().
     static Selector::Ptr find(std::size_t original_query_length, const ov::ISyncInferRequest& rq);
 };
 

@@ -46,19 +46,28 @@ target_link_libraries(${TARGET_NAME}
         openvino::npu_ops
 )
 
+# Embed objects directly instead of target_link_libraries so the static plugin export does not require
+# openvino_npu_transformations to be installed
+target_sources(${TARGET_NAME} PRIVATE $<TARGET_OBJECTS:openvino_npu_transformations>)
+
 target_include_directories(${TARGET_NAME}
     PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/>
+        $<TARGET_PROPERTY:openvino_npu_transformations,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 cross_compiled_file(${TARGET_NAME}
         ARCH AVX2 ANY
                     npuw/util_xarch.cpp
         API         npuw/util_xarch.hpp
-        NAME        unpack_i4i8 unpack_u4i8 unpack_i4f16 unpack_i4f16_scale unpack_i4f16_z unpack_u4f16 unpack_u4f16_scale_zp unpack_u4f16_asymm_zp unpack_u4f16_z unpack_u4f32 unpack_i8f16 unpack_i8f16_scale unpack_u8f16 to_f16 copy_row_as_column transpose_i4 transpose_f16 transpose_f32 unpack_f8f16_scale
+        NAME        unpack_i4i8 unpack_u4i8 unpack_i4f16 unpack_i4f16_scale unpack_i4f16_z unpack_u4f16 unpack_u4f16_scale_zp unpack_u4f16_asymm_zp unpack_u4f16_z unpack_u4f32 unpack_i8f16 unpack_i8f16_scale unpack_i8f16_zp unpack_u8f16 to_f16 copy_row_as_column transpose_i4 transpose_f16 transpose_f32 unpack_f8f16_scale subtract_128 rerotate_f16_rows
         NAMESPACE   ov::npuw::util::XARCH
 )
 
 ov_add_api_validator_post_build_step(TARGET ${NPU_PLUGIN_TARGET})
+
+if(BUILD_SHARED_LIBS)
+    add_dependencies(${TARGET_NAME} openvino_intel_npu_vm_runtime)
+endif()

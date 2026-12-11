@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -23,6 +24,7 @@
 // clang-format on
 #include "common_test_utils/all_close.hpp"
 #include "common_test_utils/file_utils.hpp"
+#include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/ndarray.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "common_test_utils/test_case.hpp"
@@ -33,7 +35,18 @@
 #include "gtest/gtest.h"
 #include "onnx_utils.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert_like.hpp"
+#include "openvino/op/less.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/prelu.hpp"
+#include "openvino/op/random_uniform.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_elements_update.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/softmax.hpp"
+#include "openvino/pass/constant_folding.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/util/file_util.hpp"
 
 using namespace ov;
 using namespace ov::frontend::onnx::tests;
@@ -1068,6 +1081,15 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_axis_1) {
     test_case.run(4);
 }
 
+// axis=2 is the last dimension of the rank-3 input: the flatten/unflatten Reshape pair
+// around Softmax is a no-op here, so it must be skipped (same optimization as opset 11/12).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_axis_2_no_reshape) {
+    auto model = convert_model("softmax_axis_2.onnx");
+
+    EXPECT_EQ(count_ops_of_type<op::v1::Reshape>(model), 0);
+    EXPECT_EQ(count_ops_of_type<op::v8::Softmax>(model), 1);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_axis_1_opset11) {
     // ONNX Softmax opset 11 (same semantics as opset 1-10) flattens the input to 2-D
     // [prod(d0..d_axis-1), prod(d_axis..d_rank-1)], applies softmax on the second axis and
@@ -1217,6 +1239,37 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_axis_negative_1_opset13) {
     // clang-format on
 
     test_case.run(6);
+}
+
+// opset 11/12 Softmax normally flattens to 2-D around a plain Softmax (2 Reshape nodes).
+// When the (normalized) axis is already the last dimension, that flatten/unflatten is a no-op,
+// so the translator should skip it and emit a plain Softmax directly (no Reshape at all).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_axis_negative_1_opset11_no_reshape) {
+    auto model = convert_model("softmax_axis_negative_1_opset11.onnx");
+
+    EXPECT_EQ(count_ops_of_type<op::v1::Reshape>(model), 0);
+    EXPECT_EQ(count_ops_of_type<op::v8::Softmax>(model), 1);
+}
+
+// axis=2 on a rank-4 input is NOT the last dimension, so the flatten/unflatten Reshape pair
+// around Softmax must still be present (this is the actual opset 11/12 spec behavior fixed by #37979).
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_axis_2_opset11_keeps_reshape) {
+    auto model = convert_model("softmax_axis_2_opset11.onnx");
+
+    EXPECT_EQ(count_ops_of_type<op::v1::Reshape>(model), 2);
+    EXPECT_EQ(count_ops_of_type<op::v8::Softmax>(model), 1);
+}
+
+// Opsets 1-10 allow axis == rank (flattening boundary past the last dimension): for a rank-1
+// input with axis omitted (defaults to 1, which equals the rank), this coerces to a [N, 1]
+// matrix, so every row has a single element and softmax trivially produces all ones.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_softmax_1D_no_axis) {
+    auto model = convert_model("softmax_1D_no_axis.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f, 3.0f});
+    test_case.add_expected_output<float>(Shape{3}, {1.0f, 1.0f, 1.0f});
+    test_case.run();
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_sub) {
@@ -1576,6 +1629,44 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l1_18_axes_as_input_v2) {
     test_case.add_input<int64_t>({1});
 
     test_case.add_expected_output(Shape{1, 1, 3, 2}, std::vector<float>{82, 65, 152, 152, 71, 80});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_l1_13_axes_as_attribute) {
+    auto model = convert_model("reduce_l1_13_axes_as_attribute.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{1, 1, 4, 4}, {2, 1, 4, 2, 3, 1, 3, 2, 4, 2, 4, 2, 2, 2, 1, 4});
+
+    test_case.add_expected_output(Shape{1, 1, 4, 1}, std::vector<float>{9, 9, 12, 9});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_13_axes_as_attribute) {
+    auto model = convert_model("reduce_log_sum_13_axes_as_attribute.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{1, 1, 4, 4}, {2, 1, 4, 2, 3, 1, 3, 2, 4, 2, 4, 2, 2, 2, 1, 4});
+
+    test_case.add_expected_output(Shape{1, 1, 4, 1},
+                                  std::vector<float>{2.19722458f, 2.19722458f, 2.48490665f, 2.19722458f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_reduce_log_sum_exp_13_axes_as_attribute) {
+    auto model = convert_model("reduce_log_sum_exp_13_axes_as_attribute.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{1, 1, 4, 4}, {2, 1, 4, 2, 3, 1, 3, 2, 4, 2, 4, 2, 2, 2, 1, 4});
+
+    test_case.add_expected_output(Shape{1, 1, 4, 1},
+                                  std::vector<float>{4.27797842f, 3.91757584f, 4.82007504f, 4.27797842f});
 
     test_case.run();
 }
@@ -2945,6 +3036,207 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d) {
         -0., -1., -2., -3., -4., -0., -1., -2., -3., -4., -0., -1., -2., -3., -4., -0., -1., -2., -3., -4.,
         -0., -1., -2., -3., -4., -0., -1., -2., -3., -4., -0., -1., -2., -3., -4., -0., -1., -2., -3., -4.,
         -0., -1., -2., -3., -4., -0., -1., -2., -3., -4., -0., -1., -2., -3., -4., -0., -1., -2., -3., -4.};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_multiple_inputs(inputs);
+    test_case.add_expected_output(expected_output);
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d_last_dim_bcast) {
+    // Regression test for a 1-D slope whose length equals the channel dimension while the channel is not the
+    // last dimension. ONNX uses unidirectional (numpy-style) broadcasting, so the slope must be aligned with the
+    // last data dimension, matching onnxruntime and the ONNX reference evaluator (see GitHub issue #33371).
+    auto model = convert_model("prelu_1d_last_dim_bcast.onnx");
+
+    Inputs inputs;
+    // Shape{1, 3, 2, 3}
+    inputs.emplace_back(
+        std::vector<float>{-1., -2., -3., 4., -5., 6., -7., -8., -9., -1., 2., -3., -4., -5., -6., 7., -8., -9.});
+
+    // Shape{3}
+    inputs.emplace_back(std::vector<float>{1., 2., 3.});
+
+    // Shape{1, 3, 2, 3} - slope broadcast over the last dimension
+    auto expected_output =
+        std::vector<float>{-1., -4., -9., 4., -10., 6., -7., -16., -27., -1., 2., -9., -4., -10., -18., 7., -16., -27.};
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_multiple_inputs(inputs);
+    test_case.add_expected_output(expected_output);
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d_last_dim_bcast_unknown_data_rank) {
+    auto model = convert_model("prelu_1d_last_dim_bcast_unknown_data_rank.onnx");
+    ASSERT_TRUE(model->get_parameters().at(0)->get_partial_shape().rank().is_dynamic());
+
+    // Specialize only after conversion so the translator sees the unknown rank, but plugins compile static ranks.
+    model->reshape({{"X", PartialShape{1, 3, 2, 3}}});
+    ASSERT_TRUE(model->get_parameters().at(0)->get_partial_shape().rank().is_static());
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 3, 2, 3},
+                               {-1., -2., -3., 4., -5., 6., -7., -8., -9., -1., 2., -3., -4., -5., -6., 7., -8., -9.});
+    test_case.add_input<float>(Shape{3}, {1., 2., 3.});
+    // The channel and trailing dimensions are both 3, but the slope must follow the trailing dimension.
+    test_case.add_expected_output<float>(
+        Shape{1, 3, 2, 3},
+        {-1., -4., -9., 4., -10., 6., -7., -16., -27., -1., 2., -9., -4., -10., -18., 7., -16., -27.});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d_last_dim_bcast_unknown_slope_rank) {
+    auto model = convert_model("prelu_1d_last_dim_bcast_unknown_slope_rank.onnx");
+    ASSERT_TRUE(model->get_parameters().at(1)->get_partial_shape().rank().is_dynamic());
+
+    model->reshape({{"SLOPE", PartialShape{3}}});
+    ASSERT_TRUE(model->get_parameters().at(1)->get_partial_shape().rank().is_static());
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 3, 2, 3},
+                               {-1., -2., -3., 4., -5., 6., -7., -8., -9., -1., 2., -3., -4., -5., -6., 7., -8., -9.});
+    test_case.add_input<float>(Shape{3}, {1., 2., 3.});
+    test_case.add_expected_output<float>(
+        Shape{1, 3, 2, 3},
+        {-1., -4., -9., 4., -10., 6., -7., -16., -27., -1., 2., -9., -4., -10., -18., 7., -16., -27.});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d_last_dim_bcast_slope_rank_changes_after_conversion) {
+    auto model = convert_model("prelu_1d_last_dim_bcast.onnx");
+    model->reshape({{"SLOPE", PartialShape{3, 1, 1}}});
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 3, 2, 3},
+                               {-1., -2., -3., 4., -5., 6., -7., -8., -9., -1., 2., -3., -4., -5., -6., 7., -8., -9.});
+    test_case.add_input<float>(Shape{3, 1, 1}, {1., 2., 3.});
+    // Preserve [channel, 1, 1] slope axes when padding to the data rank.
+    test_case.add_expected_output<float>(
+        Shape{1, 3, 2, 3},
+        {-1., -2., -3., 4., -5., 6., -14., -16., -18., -2., 2., -6., -12., -15., -18., 7., -24., -27.});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_reject_incompatible_static_slope) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("prelu_1d_last_dim_bcast.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("X"), PartialShape{1, 3, 2, 1});
+    // Bidirectional broadcasting would expand the last data dimension from 1 to 3, which ONNX forbids.
+    OV_EXPECT_THROW_HAS_SUBSTRING(frontend->convert(input_model), ov::Exception, "cannot be broadcasted");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_reject_incompatible_specialized_slope) {
+    auto model = convert_model("prelu_1d_last_dim_bcast_unknown_data_rank.onnx");
+    OV_EXPECT_THROW_HAS_SUBSTRING(model->reshape({{"X", PartialShape{1, 3, 2, 1}}}),
+                                  ov::Exception,
+                                  "cannot be broadcasted");
+
+    model = convert_model("prelu_1d_last_dim_bcast_unknown_slope_rank.onnx");
+    OV_EXPECT_THROW_HAS_SUBSTRING(model->reshape({{"SLOPE", PartialShape{2}}}), ov::Exception, "cannot be broadcasted");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_reject_incompatible_runtime_data_shape) {
+    auto model = convert_model("prelu_1d_last_dim_bcast_unknown_data_rank.onnx");
+    const Tensor data(element::f32, Shape{1, 3, 2, 1});
+    const Tensor slope(element::f32, Shape{3});
+    TensorVector outputs{Tensor(element::f32, data.get_shape())};
+    // Evaluate without specializing the unknown rank: Broadcast must reject before PRelu can write its output.
+    OV_EXPECT_THROW_HAS_SUBSTRING(model->evaluate(outputs, TensorVector{data, slope}),
+                                  ov::Exception,
+                                  "cannot be broadcasted");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_reject_incompatible_runtime_slope_shape) {
+    auto model = convert_model("prelu_1d_last_dim_bcast_unknown_slope_rank.onnx");
+    const Tensor data(element::f32, Shape{1, 3, 2, 3});
+    const Tensor slope(element::f32, Shape{2});
+    TensorVector outputs{Tensor(element::f32, data.get_shape())};
+    OV_EXPECT_THROW_HAS_SUBSTRING(model->evaluate(outputs, TensorVector{data, slope}),
+                                  ov::Exception,
+                                  "cannot be broadcasted");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_compact_channel_constant) {
+    auto model = convert_model("prelu_compact_channel_constant.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+    const auto prelu = ov::as_type_ptr<op::v0::PRelu>(model->get_results().at(0)->input_value(0).get_node_shared_ptr());
+    ASSERT_NE(prelu, nullptr);
+    const auto constant = ov::as_type_ptr<op::v0::Constant>(prelu->get_input_node_shared_ptr(1));
+    ASSERT_NE(constant, nullptr);
+    EXPECT_EQ(constant->get_shape(), (Shape{64, 1, 1}));
+    EXPECT_EQ(constant->get_byte_size(), 64 * sizeof(float));
+
+    // The large activation shape above must not produce a large folded slope. Infer a smaller equivalent case.
+    model->reshape({{"X", PartialShape{1, 64, 2, 2}}});
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(std::vector<float>(256, -2.f));
+    test_case.add_expected_output<float>(std::vector<float>(256, -1.f));
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_compact_channel_runtime_slope) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("prelu_1d_last_dim_bcast.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("X"), PartialShape{1, 3, 2, 3});
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("SLOPE"), PartialShape{3, 1, 1});
+    auto model = frontend->convert(input_model);
+    const auto prelu = ov::as_type_ptr<op::v0::PRelu>(model->get_results().at(0)->input_value(0).get_node_shared_ptr());
+    ASSERT_NE(prelu, nullptr);
+    EXPECT_EQ(prelu->get_input_shape(1), (Shape{3, 1, 1}));
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(std::vector<float>(18, -2.f));
+    test_case.add_input<float>(std::vector<float>(3, 0.5f));
+    test_case.add_expected_output<float>(std::vector<float>(18, -1.f));
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d_singleton_constant) {
+    // Also instantiated for IE_GPU: its rank-1 lowering requires a single-element Constant slope.
+    auto model = convert_model("prelu_1d_singleton_constant.onnx");
+    ov::pass::ConstantFolding().run_on_model(model);
+    const auto prelu = ov::as_type_ptr<op::v0::PRelu>(model->get_results().at(0)->input_value(0).get_node_shared_ptr());
+    ASSERT_NE(prelu, nullptr);
+    const auto constant = ov::as_type_ptr<op::v0::Constant>(prelu->get_input_node_shared_ptr(1));
+    ASSERT_NE(constant, nullptr);
+    EXPECT_EQ(constant->get_shape(), (Shape{1}));
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(std::vector<float>(24, -2.f));
+    test_case.add_expected_output<float>(std::vector<float>(24, -1.f));
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_reject_incompatible_runtime_dimension) {
+    ov::frontend::FrontEnd::Ptr frontend;
+    auto input_model = load_model("prelu_1d_last_dim_bcast.onnx", &frontend);
+    input_model->set_partial_shape(input_model->get_place_by_tensor_name("X"), PartialShape{1, 3, 2, -1});
+    auto model = frontend->convert(input_model);
+    const Tensor data(element::f32, Shape{1, 3, 2, 1});
+    const Tensor slope(element::f32, Shape{3});
+    TensorVector outputs{Tensor(element::f32, data.get_shape())};
+    OV_EXPECT_THROW_HAS_SUBSTRING(model->evaluate(outputs, TensorVector{data, slope}),
+                                  ov::Exception,
+                                  "cannot be broadcasted");
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_prelu_1d_channel_bcast_opset6) {
+    // Regression test for the legacy PRelu-1/6 broadcasting: a rank-1 slope whose length matches the channel
+    // dimension is shared across channels (aligned with axis 1), which is the behavior of OpenVINO's v0::PRelu.
+    // Unidirectional (numpy-style) broadcasting was only introduced in PRelu-7, so opset <= 6 models must keep the
+    // per-channel semantics (mirrors the ONNX pytorch-converted test_PReLU_*d_multiparam models).
+    auto model = convert_model("prelu_1d_channel_bcast_opset6.onnx");
+
+    Inputs inputs;
+    // Shape{2, 3, 4}
+    inputs.emplace_back(std::vector<float>{-1., -2., -3., -4., 1.,  2.,  3.,  4.,  -5., -6., -7., -8.,
+                                           -1., -1., -1., -1., -2., -2., -2., -2., -3., -3., -3., -3.});
+
+    // Shape{3} - slope broadcast over the channel dimension (axis 1)
+    inputs.emplace_back(std::vector<float>{0.5, 1.0, 2.0});
+
+    // Shape{2, 3, 4}
+    auto expected_output = std::vector<float>{-0.5, -1.0, -1.5, -2.0, 1.0,  2.0,  3.0,  4.0,  -10., -12., -14., -16.,
+                                              -0.5, -0.5, -0.5, -0.5, -2.0, -2.0, -2.0, -2.0, -6.0, -6.0, -6.0, -6.0};
 
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_multiple_inputs(inputs);
@@ -4683,6 +4975,99 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_roi_align_f32) {
     test_case.run_with_tolerance_as_fp(1.0e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_roi_align_default_sampling) {
+    // ONNX RoiAlign (opset 10) spec default of sampling_ratio is 0 (adaptive sampling grid); a
+    // missing attribute must not be filled with 1 (fixed 1-point grid). Reference = onnxruntime.
+    const auto model = convert_model("roi_align_default_sampling.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 4, 4},
+                               {0.374540f,
+                                0.950714f,
+                                0.731994f,
+                                0.598658f,
+                                0.156019f,
+                                0.155995f,
+                                0.058084f,
+                                0.866176f,
+                                0.601115f,
+                                0.708073f,
+                                0.020584f,
+                                0.969910f,
+                                0.832443f,
+                                0.212339f,
+                                0.181825f,
+                                0.183405f});
+    test_case.add_input<float>(Shape{4, 4},
+                               {0.f, 0.f, 3.f, 3.f, 0.f, 1.f, 2.f, 3.f, 1.f, 0.f, 3.f, 2.f, 1.f, 1.f, 2.f, 2.f});
+    test_case.add_input<int64_t>(Shape{4}, {0, 0, 0, 0});
+    test_case.add_expected_output<float>(Shape{4, 1, 2, 2},
+                                         {0.369716f,
+                                          0.440470f,
+                                          0.530485f,
+                                          0.302502f,
+                                          0.405300f,
+                                          0.235684f,
+                                          0.588492f,
+                                          0.280705f,
+                                          0.474197f,
+                                          0.563728f,
+                                          0.235684f,
+                                          0.478689f,
+                                          0.232688f,
+                                          0.110035f,
+                                          0.435030f,
+                                          0.164983f});
+    test_case.run_with_tolerance_as_fp(1.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_roi_align_default_sampling_16) {
+    // Same as above for the opset-16 translator, which is a separate code path and additionally
+    // relies on the RoiAlign-16 default of coordinate_transformation_mode = "half_pixel".
+    // Reference = onnxruntime.
+    const auto model = convert_model("roi_align_default_sampling_16.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{1, 1, 4, 4},
+                               {0.374540f,
+                                0.950714f,
+                                0.731994f,
+                                0.598658f,
+                                0.156019f,
+                                0.155995f,
+                                0.058084f,
+                                0.866176f,
+                                0.601115f,
+                                0.708073f,
+                                0.020584f,
+                                0.969910f,
+                                0.832443f,
+                                0.212339f,
+                                0.181825f,
+                                0.183405f});
+    test_case.add_input<float>(Shape{4, 4},
+                               {0.f, 0.f, 3.f, 3.f, 0.f, 0.f, 3.5f, 3.5f, 0.5f, 0.5f, 3.f, 3.f, 0.f, 1.f, 3.f, 2.f});
+    test_case.add_input<int64_t>(Shape{4}, {0, 0, 0, 0});
+    test_case.add_expected_output<float>(Shape{4, 1, 2, 2},
+                                         {0.430037f,
+                                          0.588003f,
+                                          0.485257f,
+                                          0.239685f,
+                                          0.424741f,
+                                          0.554789f,
+                                          0.550218f,
+                                          0.321771f,
+                                          0.372996f,
+                                          0.384790f,
+                                          0.535058f,
+                                          0.230379f,
+                                          0.255657f,
+                                          0.302393f,
+                                          0.275643f,
+                                          0.178080f});
+    test_case.run_with_tolerance_as_fp(1.0e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_roialign16_avg_out_half_pixel) {
     const auto model = convert_model("roialign16_avg_out_half_pixel.onnx");
 
@@ -5832,6 +6217,216 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_random_normal_like) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_decomposition) {
+    const auto model = convert_model("bernoulli_seed_dynamic.onnx");
+
+    const auto input = std::make_shared<op::v0::Parameter>(element::f32, PartialShape{Dimension::dynamic()});
+    const auto shape = std::make_shared<op::v3::ShapeOf>(input);
+    const auto low = op::v0::Constant::create(element::f32, Shape{}, {0.0f});
+    const auto high = op::v0::Constant::create(element::f32, Shape{}, {1.0f});
+    // ONNX float seed is passed bit-wise as op_seed.
+    const float onnx_seed = 1.5f;
+    uint32_t op_seed = 0;
+    std::memcpy(&op_seed, &onnx_seed, sizeof(op_seed));
+    const auto samples = std::make_shared<op::v8::RandomUniform>(shape, low, high, element::f32, 0, op_seed);
+    const auto mask = std::make_shared<op::v1::Less>(samples, input);
+    const auto output = std::make_shared<op::v1::ConvertLike>(mask, input);
+    const auto model_ref = std::make_shared<Model>(OutputVector{output}, ParameterVector{input});
+
+    const auto res = FunctionsComparator::with_default()
+                         .enable(FunctionsComparator::ATTRIBUTES)
+                         .enable(FunctionsComparator::CONST_VALUES)
+                         .disable(FunctionsComparator::TENSOR_NAMES)(model, model_ref);
+    ASSERT_TRUE(res.valid) << res.message;
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_degenerate_probabilities) {
+    const auto model = convert_model("bernoulli.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::f32);
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape({2, 4}));
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.add_expected_output<float>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_f16) {
+    ov::frontend::FrontEnd::Ptr front_end;
+    auto input_model = load_model("bernoulli.onnx", &front_end);
+    input_model->set_element_type(input_model->get_place_by_tensor_name("x"), element::f16);
+    const auto model = front_end->convert(input_model);
+    EXPECT_EQ(model->get_output_element_type(0), element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.add_expected_output<ov::float16>(Shape{2, 4}, {0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_double_opset22) {
+    const auto model = convert_model("bernoulli_double_opset22.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::f64);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{6}, {1.0, 0.0, 1.0, 1.0, 0.0, 0.0});
+    test_case.add_expected_output<double>(Shape{6}, {1.0, 0.0, 1.0, 1.0, 0.0, 0.0});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_opset22) {
+    ov::frontend::FrontEnd::Ptr front_end;
+    auto input_model = load_model("bernoulli_double_opset22.onnx", &front_end);
+    input_model->set_element_type(input_model->get_place_by_tensor_name("x"), element::bf16);
+    const auto model = front_end->convert(input_model);
+    EXPECT_EQ(model->get_output_element_type(0), element::bf16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{6}, {1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f});
+    test_case.add_expected_output<ov::bfloat16>(Shape{6}, {1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f});
+    test_case.run();
+}
+
+// Mirrors ov::test::TestCase: TEMPLATE is not registered in ov::Core by default.
+static ov::Core create_core_with_template_plugin() {
+    ov::Core core;
+    try {
+        core.register_plugin(
+            ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                               std::string("openvino_template_plugin") + OV_BUILD_POSTFIX),
+            "TEMPLATE");
+    } catch (...) {
+    }
+    return core;
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_bf16_precision) {
+    constexpr size_t half = 20000;
+    std::vector<ov::bfloat16> probabilities(half, ov::bfloat16(1.0f / 256.0f));
+    probabilities.resize(2 * half, ov::bfloat16(1.0f));
+
+    auto core = create_core_with_template_plugin();
+    const auto infer = [&](const std::shared_ptr<Model>& model) {
+        auto request = core.compile_model(model, s_device).create_infer_request();
+        request.set_input_tensor(Tensor(element::bf16, Shape{probabilities.size()}, probabilities.data()));
+        request.infer();
+        const auto& output = request.get_output_tensor();
+        return std::vector<ov::bfloat16>(output.data<ov::bfloat16>(), output.data<ov::bfloat16>() + output.get_size());
+    };
+    const auto check_result = [&](const std::vector<ov::bfloat16>& result) {
+        ASSERT_EQ(result.size(), probabilities.size());
+        EXPECT_TRUE(std::all_of(result.begin() + half, result.end(), [](ov::bfloat16 value) {
+            return value == ov::bfloat16(1.0f);
+        }));
+        const auto low_probability_mean = std::accumulate(result.begin(),
+                                                          result.begin() + half,
+                                                          0.0f,
+                                                          [](float sum, ov::bfloat16 value) {
+                                                              return sum + static_cast<float>(value);
+                                                          }) /
+                                          half;
+        EXPECT_NEAR(low_probability_mean, 1.0f / 256.0f, 0.001f);
+    };
+
+    ov::frontend::FrontEnd::Ptr front_end;
+    auto input_model = load_model("bernoulli_seed_dynamic.onnx", &front_end);
+    input_model->set_element_type(input_model->get_place_by_tensor_name("x"), element::bf16);
+    check_result(infer(front_end->convert(input_model)));
+
+    const auto dynamic_model = convert_model("bernoulli_unknown_input_type.onnx");
+    dynamic_model->get_parameters().at(0)->set_element_type(element::bf16);
+    dynamic_model->validate_nodes_and_infer_types();
+    check_result(infer(dynamic_model));
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_dtype_int32) {
+    const auto model = convert_model("bernoulli_dtype_int32.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::i32);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f});
+    test_case.add_expected_output<int32_t>(Shape{6}, {0, 1, 1, 0, 1, 0});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_dtype_bool) {
+    const auto model = convert_model("bernoulli_dtype_bool.onnx");
+    EXPECT_EQ(model->get_output_element_type(0), element::boolean);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f});
+    test_case.add_expected_output<bool>(Shape{6}, {1, 1, 0, 0, 1, 0});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_unknown_input_type) {
+    const auto model = convert_model("bernoulli_unknown_input_type.onnx");
+    EXPECT_TRUE(model->get_output_element_type(0).is_dynamic());
+
+    model->get_parameters().at(0)->set_element_type(element::f32);
+    model->validate_nodes_and_infer_types();
+    EXPECT_EQ(model->get_output_element_type(0), element::f32);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f});
+    test_case.add_expected_output<float>(Shape{6}, {0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f});
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_seed_dynamic_shape) {
+    const auto model = convert_model("bernoulli_seed_dynamic.onnx");
+    EXPECT_EQ(model->get_output_partial_shape(0), PartialShape{Dimension::dynamic()});
+
+    // The first half is sampled with p = 0.25 and the second half with p = 0.75.
+    constexpr size_t half = 5000;
+    std::vector<float> probabilities(half, 0.25f);
+    probabilities.resize(2 * half, 0.75f);
+
+    auto core = create_core_with_template_plugin();
+    const auto infer = [&]() {
+        auto request = core.compile_model(model, s_device).create_infer_request();
+        request.set_input_tensor(ov::Tensor(element::f32, Shape{probabilities.size()}, probabilities.data()));
+        request.infer();
+        const auto& output = request.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), Shape{probabilities.size()});
+        return std::vector<float>(output.data<float>(), output.data<float>() + output.get_size());
+    };
+
+    const auto result = infer();
+    ASSERT_EQ(result.size(), probabilities.size());
+    EXPECT_EQ(result, infer()) << "The same seed must produce the same samples";
+    EXPECT_TRUE(std::all_of(result.begin(), result.end(), [](float v) {
+        return v == 0.0f || v == 1.0f;
+    }));
+
+    const auto low_p_mean = std::accumulate(result.begin(), result.begin() + half, 0.0f) / half;
+    const auto high_p_mean = std::accumulate(result.begin() + half, result.end(), 0.0f) / half;
+    EXPECT_NEAR(low_p_mean, 0.25f, 0.03f);
+    EXPECT_NEAR(high_p_mean, 0.75f, 0.03f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_bernoulli_explicit_zero_seed) {
+    const std::vector<float> probabilities(1000, 0.5f);
+    auto core = create_core_with_template_plugin();
+    const auto convert_and_infer = [&]() {
+        const auto model = convert_model("bernoulli_seed_zero.onnx");
+        EXPECT_EQ(count_ops_of_type<op::v8::RandomUniform>(model), 1);
+        for (const auto& op : model->get_ordered_ops()) {
+            if (const auto random_uniform = ov::as_type_ptr<op::v8::RandomUniform>(op)) {
+                EXPECT_NE(random_uniform->get_global_seed(), 0u);
+                EXPECT_EQ(random_uniform->get_op_seed(), 0u);
+            }
+        }
+        auto request = core.compile_model(model, s_device).create_infer_request();
+        request.set_input_tensor(Tensor(element::f32, Shape{probabilities.size()}, probabilities.data()));
+        request.infer();
+        const auto& output = request.get_output_tensor();
+        return std::vector<float>(output.data<float>(), output.data<float>() + output.get_size());
+    };
+
+    EXPECT_EQ(convert_and_infer(), convert_and_infer()) << "An explicit zero seed must be deterministic";
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_aten_embedding_bag_packed_sum_2fin) {
     const auto model = convert_model("aten_embedding_sum_packed_2in.onnx");
 
@@ -6053,6 +6648,16 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_expand_scalar_failsafe_node_ort_mem) {
     const auto input_data = std::vector<float>{1.0f};
     test_case.add_input<float>(input_data);
     // the target shape is an empty constant so the Expand operation should not modify the input shape
+    test_case.add_expected_output<float>(input_data);
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_tile_scalar_empty_repeats) {
+    const auto model = convert_model("tile_scalar_empty_repeats.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    const auto input_data = std::vector<float>{3.5f};
+    test_case.add_input<float>(input_data);
     test_case.add_expected_output<float>(input_data);
     test_case.run();
 }
@@ -6953,6 +7558,18 @@ OPENVINO_TEST(${BACKEND_NAME}, cast_float32_to_int4) {
 
     test_case.add_input<float>(Shape{4}, std::vector<float>{1.6f, 2.4f, -1.6f, -2.4f});
     test_case.add_expected_output<uint8_t>({0x22, 0xEE});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, cast_float32_to_int4_ties_to_even) {
+    // ONNX int4 casting rounds ties to the nearest even integer (docs/technical/int4.md#cast).
+    auto model = convert_model("cast_float32_to_int4_ties.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{4}, std::vector<float>{2.5f, 3.5f, -2.5f, -3.5f});
+    test_case.add_expected_output<uint8_t>({0x42, 0xCE});
 
     test_case.run();
 }
@@ -8010,6 +8627,32 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_bitshift_uint32_y) {
     test_case.run();
 }
 
+/// @brief Testing ONNX BitShift with direction="LEFT" on uint8 inputs
+/// Verifies that overflowed values wrap around (modulo 2^8) as required by the ONNX
+/// specification instead of being saturated to the maximum value of the type.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_bitshift_left_uint8) {
+    const auto model = convert_model("bitshift_left_uint8.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    test_case.add_input<uint8_t>(Shape{5}, {0, 1, 16, 128, 255});
+    test_case.add_input<uint8_t>(Shape{5}, {0, 1, 2, 3, 7});
+    test_case.add_expected_output<uint8_t>(Shape{5}, {0, 2, 64, 0, 128});
+
+    test_case.run();
+}
+
+/// @brief Testing ONNX BitShift with direction="RIGHT" on uint8 inputs
+OPENVINO_TEST(${BACKEND_NAME}, onnx_bitshift_right_uint8) {
+    const auto model = convert_model("bitshift_right_uint8.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    test_case.add_input<uint8_t>(Shape{5}, {0, 2, 64, 128, 255});
+    test_case.add_input<uint8_t>(Shape{5}, {0, 1, 2, 7, 4});
+    test_case.add_expected_output<uint8_t>(Shape{5}, {0, 1, 16, 1, 15});
+
+    test_case.run();
+}
+
 /// @brief Testing ONNX LayerNormalization with 2 inputs (no "bias" input provided)
 /// Verifies a fix for the "bias" input not treated as fully optional.
 OPENVINO_TEST(${BACKEND_NAME}, onnx_layer_normalization_unbiased) {
@@ -8070,6 +8713,132 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_rotary_embedding_identity) {
     const std::vector<float> input = {0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f, 0.8f};
     test_case.add_input<float>(Shape{1, 1, 2, 4}, input);
     test_case.add_expected_output<float>(Shape{1, 1, 2, 4}, input);
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// TensorScatter (ONNX opset-24) functional KV-cache update, `linear` mode without
+// `write_indices`. The update is appended starting at position 0, so the first
+// `sequence_length` rows of the cache are overwritten and the rest kept.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_linear) {
+    const auto model = convert_model("tensor_scatter_linear.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    // past_cache (1, 4, 2)
+    test_case.add_input<float>(Shape{1, 4, 2}, {10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f, 17.f});
+    // update (1, 2, 2)
+    test_case.add_input<float>(Shape{1, 2, 2}, {100.f, 101.f, 200.f, 201.f});
+    // write_indices default to 0 -> positions 0 and 1 are overwritten.
+    test_case.add_expected_output<float>(Shape{1, 4, 2}, {100.f, 101.f, 200.f, 201.f, 14.f, 15.f, 16.f, 17.f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// TensorScatter (ONNX opset-24) `linear` mode with per-batch `write_indices`.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_write_indices) {
+    const auto model = convert_model("tensor_scatter_write_indices.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    // past_cache (2, 4, 2)
+    test_case.add_input<float>(Shape{2, 4, 2},
+                               {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f});
+    // update (2, 2, 2)
+    test_case.add_input<float>(Shape{2, 2, 2}, {100.f, 101.f, 110.f, 111.f, 200.f, 201.f, 210.f, 211.f});
+    // write_indices (2,) -> batch 0 writes at [1,2], batch 1 writes at [2,3].
+    test_case.add_input<int64_t>(Shape{2}, {1, 2});
+    test_case.add_expected_output<float>(
+        Shape{2, 4, 2},
+        {0.f, 1.f, 100.f, 101.f, 110.f, 111.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f, 200.f, 201.f, 210.f, 211.f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// TensorScatter (ONNX opset-24) `circular` mode: write positions wrap around
+// max_sequence_length. write_indices=[3], max_sequence_length=4, sequence_length=3
+// -> positions 3, 0, 1.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_circular) {
+    const auto model = convert_model("tensor_scatter_circular.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    // past_cache (1, 4, 2)
+    test_case.add_input<float>(Shape{1, 4, 2}, {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f});
+    // update (1, 3, 2)
+    test_case.add_input<float>(Shape{1, 3, 2}, {100.f, 101.f, 110.f, 111.f, 120.f, 121.f});
+    // write_indices (1,)
+    test_case.add_input<int64_t>(Shape{1}, {3});
+    // pos3 = update0, pos0 = update1, pos1 = update2, pos2 unchanged.
+    test_case.add_expected_output<float>(Shape{1, 4, 2}, {110.f, 111.f, 120.f, 121.f, 4.f, 5.f, 100.f, 101.f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// A large circular write index must be reduced before adding sequence offsets,
+// otherwise the int64 addition can overflow and wrap to the wrong cache position.
+// INT64_MAX % 3 == 1 (a non-zero remainder), so the reduced start is position 1.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_circular_large_write_index) {
+    if (s_device == "CPU") {
+        GTEST_SKIP() << "CPU FloorMod currently loses precision for large int64 operands";
+    }
+
+    const auto model = convert_model("tensor_scatter_circular_large_write_index.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    // Cache length 3; INT64_MAX % 3 == 1, so updates land at positions 1, 2, 0.
+    test_case.add_input<float>(Shape{1, 3, 1}, {10.f, 20.f, 30.f});
+    test_case.add_input<float>(Shape{1, 3, 1}, {100.f, 200.f, 300.f});
+    test_case.add_input<int64_t>(Shape{1}, {9223372036854775807LL});
+    test_case.add_expected_output<float>(Shape{1, 3, 1}, {300.f, 100.f, 200.f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// TensorScatter (ONNX opset-24) with axis=-2 on a rank-4 KV-cache
+// (batch, num_heads, max_sequence_length, head_size). The sequence dimension is not
+// adjacent to batch, exercising the internal Transpose path. The write index depends
+// only on the batch sample, so all heads are updated at the same sequence position.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_axis_transpose) {
+    const auto model = convert_model("tensor_scatter_axis_transpose.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    // past_cache (1, 2, 3, 2)
+    test_case.add_input<float>(Shape{1, 2, 3, 2}, {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f});
+    // update (1, 2, 1, 2)
+    test_case.add_input<float>(Shape{1, 2, 1, 2}, {100.f, 101.f, 200.f, 201.f});
+    // write_indices (1,) -> sequence position 1 for every head.
+    test_case.add_input<int64_t>(Shape{1}, {1});
+    test_case.add_expected_output<float>(Shape{1, 2, 3, 2},
+                                         {0.f, 1.f, 100.f, 101.f, 4.f, 5.f, 6.f, 7.f, 200.f, 201.f, 10.f, 11.f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// TensorScatter (ONNX opset-24) `circular` mode with an empty update and a zero-length cache
+// sequence dimension. The modulo normalization must not divide by zero; the scatter is a no-op
+// that returns the cache unchanged.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_circular_empty) {
+    const auto model = convert_model("tensor_scatter_circular_empty.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    test_case.add_input<float>(Shape{1, 0, 2}, {});
+    test_case.add_input<float>(Shape{1, 0, 2}, {});
+    test_case.add_input<int64_t>(Shape{1}, {0});
+    test_case.add_expected_output<float>(Shape{1, 0, 2}, {});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+// TensorScatter (ONNX opset-24) with inputs that carry no shape metadata, so their rank is
+// unknown at conversion time. The axis normalization and the transpose permutation are then
+// constructed at runtime. axis=2 on the rank-4 input requires an actual transpose.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_tensor_scatter_dynamic_rank) {
+    if (s_device == "CPU" || s_device == "GPU") {
+        GTEST_SKIP() << "CPU and GPU plug-ins do not support Parameter operations with dynamic rank";
+    }
+
+    const auto model = convert_model("tensor_scatter_dynamic_rank.onnx");
+    auto test_case = test::TestCase(model, s_device);
+
+    // past_cache (1, 2, 3, 2)
+    test_case.add_input<float>(Shape{1, 2, 3, 2}, {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f, 10.f, 11.f});
+    // update (1, 2, 1, 2)
+    test_case.add_input<float>(Shape{1, 2, 1, 2}, {100.f, 101.f, 200.f, 201.f});
+    // write_indices (1,) -> sequence position 1 for every head.
+    test_case.add_input<int64_t>(Shape{1}, {1});
+    test_case.add_expected_output<float>(Shape{1, 2, 3, 2},
+                                         {0.f, 1.f, 100.f, 101.f, 4.f, 5.f, 6.f, 7.f, 200.f, 201.f, 10.f, 11.f});
     test_case.run_with_tolerance_as_fp(1e-5f);
 }
 
@@ -9191,6 +9960,30 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swish_opset24_beta_input) {
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_input<float>(Shape{3}, {-0.5f, 0.0f, 0.5f});
     test_case.add_expected_output<float>(Shape{3}, {-0.2036667f, 0.0f, 0.2963333f});
+
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+// Standard ONNX opset-28 SwiGLU: Y = Swish_alpha(A) * B. The translator maps the gate activation to
+// ov::op::v4::Swish and multiplies it by the value input.
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swiglu_opset28) {
+    auto model = convert_model("swiglu_opset28.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {-4.0f, -1.0f, -0.5f, 0.0f, 0.5f, 4.0f});
+    test_case.add_input<float>(Shape{6}, {2.0f, -3.0f, 0.5f, 7.0f, -1.5f, 0.25f});
+    test_case.add_expected_output<float>(Shape{6}, {-0.14389f, 0.806824f, -0.094385f, 0.0f, -0.466844f, 0.982014f});
+
+    test_case.run_with_tolerance_as_fp(2.0e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_swiglu_opset28_alpha) {
+    auto model = convert_model("swiglu_opset28_alpha.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {-4.0f, -1.0f, -0.5f, 0.0f, 0.5f, 4.0f});
+    test_case.add_input<float>(Shape{6}, {2.0f, -3.0f, 0.5f, 7.0f, -1.5f, 0.25f});
+    test_case.add_expected_output<float>(Shape{6}, {-0.0089f, 0.463396f, -0.074858f, 0.0f, -0.525425f, 0.998887f});
 
     test_case.run_with_tolerance_as_fp(2.0e-5f);
 }

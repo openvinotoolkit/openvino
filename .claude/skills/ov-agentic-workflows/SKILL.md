@@ -36,10 +36,14 @@ keys, `imports`, `safe-outputs`, tools, and the `gh aw compile` workflow.
     `${{ github.aw.import-inputs.<key> }}` is substituted at compile time in both frontmatter and body.
     They may also carry flavour-dependent frontmatter (`tools.repo-memory`, `post-steps`).
 * **Known examples today**: `ci-doctor.md` (on-demand PR investigator), `ci-doctor-mq.md` (automatic
-  merge-queue investigator), and `ci-doctor-post-commit.md` (automatic post-commit investigator,
-  report-only — never re-runs/re-queues). The latter two share their whole protocol via the
-  `ci-doctor-investigation-protocol.md` / `ci-doctor-knowledge-base.md` / `ci-doctor-reporting.md`
-  prompt fragments; their own bodies hold only workflow-specific addenda. Do not assume this is the
+  merge-queue investigator), `ci-doctor-post-commit.md` (automatic post-commit investigator,
+  report-only — never re-runs/re-queues), and `ci-doctor-remediation.md` (weekly/`workflow_dispatch`
+  maintenance job that consumes the two doctors' knowledge base read-only and opens up to 3 draft
+  remediation PRs plus a Markdown report artifact). The two automatic investigators share their whole
+  protocol via the `ci-doctor-investigation-protocol.md` / `ci-doctor-knowledge-base.md` /
+  `ci-doctor-reporting.md` prompt fragments; their own bodies hold only workflow-specific addenda.
+  `ci-doctor-remediation.md` reuses the `collect-ci-doctor-history.md` step fragment
+  (`collect_ci_doctor_history.py`) to pre-download the recent knowledge base. Do not assume this is the
   complete list — check `.github/workflows/*.md` for the current set of `gh-aw` sources, since more
   will be added over time.
 
@@ -133,6 +137,27 @@ General, applies to any agentic workflow:
 
 Known pitfalls from existing workflows (check whether they still apply, and add new ones as you find
 them — see below):
+- **Model routing** — use top-level `model: router` plus one top-level `model-routing:` block
+  (`allowed-models`, `learning`); `engine.model-routing` is deprecated. `learning: observe` adds a
+  `push_routing_history` job with `contents: write` on `memory/adaptive-routing/<workflow>`.
+  Its `allowed-models` shortlist limits only the main agent; `models.allowed` instead restricts
+  all inference requests, including sub-agents and built-in agents. All four workflows share one
+  shortlist (see the developer doc); keep them identical. The router classifies from the *rendered prompt* only;
+  files (pre-downloaded logs) and agent-job `steps.*` outputs never reach it. Feed routing signal
+  through a pre-activation job output (`needs.check_overall_status.outputs.failure_summary`),
+  bounded and sanitised (no backticks, `${{`, `{{`, multi-line values), and labelled as untrusted data.
+  The `needed_effort` output is rendered outside that block, so build it only from counts and fixed
+  strings (never log text), and keep it a hint that does not relax investigation budgets.
+- **Automatic investigation gate** — MQ and Post-Commit import `check-overall-status.md` and declare
+  `on.needs: [check_overall_status]`; preserve the `should_investigate` output guard. The API identifies
+  `Overall_Status` by its `ci/gha_overall_status*` display name, not the YAML job ID. Only `failure`
+  qualifies, including manual dispatches. Shared imports cannot define `on.steps`/`on.permissions`;
+  use an imported custom job with `on.needs` declared in each root workflow. Carry its resolved
+  repository/run/attempt outputs to the downloader and prompt; use the attempt-specific jobs endpoint,
+  since a rerun can otherwise make the downloader inspect a different attempt than the gate.
+- **PR comment collapsibles** (`ci-doctor`) — keep the overview visible and use a separate
+  collapsed-by-default `<details>` block per pipeline. HTML-escape dynamic `<summary>` text and leave
+  blank lines around the Markdown body. This GitHub-only formatting must not leak into Teams reports.
 - **Teams markdown** (`ci-doctor-mq`) — Adaptive Cards render a limited subset; use `~~~` (tilde)
   fences for log excerpts, no raw HTML (`<details>`, `<br>`, `<table>`).
 - **Signature hashing** (`ci-doctor-mq`) — the pattern hash must stay job-agnostic (normalized error +
@@ -140,11 +165,40 @@ them — see below):
 - **Read-only knowledge base** (`ci-doctor`) — must never write under `/tmp/gh-aw/repo-memory/default/`;
   only `ci-doctor-mq` (branch `memory/ci-doctor-mq`) and `ci-doctor-post-commit` (branch
   `memory/ci-doctor-post-commit`) write to their own memory branches.
+- **Rerun strings are human-approved only** (`ci-doctor-mq`, `workflow_rerunner.yml`) — the rerunner
+  restarts every failed pipeline whose log matches a string, so it reads only
+  `.github/scripts/workflow_rerun/errors_to_look_for.json` (never the memory branch). The agent must never
+  edit that file: the `rerun_search_string` in `mq/patterns/` is a candidate, submitted via
+  `propose_rerun_pattern` (`propose-rerun-pattern.md`), which opens a review PR against `master` appending
+  it with ticket `9999999`. The job authenticates with the `RERUNNER_DB_UPDATE` secret (not
+  `GITHUB_TOKEN`, whose PRs would not trigger CI).
+  Candidate and sample evidence must be single-line: normalization otherwise joins CR/LF boundaries
+  into matches the line-by-line rerunner cannot reproduce. Bare test names also match passing logs.
+  Require both job and step conclusions to be `failure`, and map the evidence line to that step:
+  downloaded logs include successful steps, and the downloaded job list includes cancelled and timed-out jobs.
+- **Compiler version drift** — before compiling, compare `gh aw version` with the setup-cli `version`
+  in [agentic_workflows_check.yml](../../../.github/workflows/agentic_workflows_check.yml).
+  If they differ, resolve the latest stable release with
+  `gh release view --repo github/gh-aw --json tagName --jq .tagName`, update the workflow's version,
+  and install that same release locally (`gh extension remove gh-aw && gh extension install
+  github/gh-aw --pin <version>`; `gh extension upgrade` has no `--pin`). Verify both versions match
+  before running `gh aw compile`. A compiler upgrade can regenerate every lock file; include all
+  affected generated files, since the CI check recompiles every workflow and rejects any diff.
+  Do not keep an older compiler just to match existing lock-file metadata. Review action-pin changes:
+  recompilation may revert Dependabot updates, and any pin correction must also be reproducible by
+  the CI compilation check.
+- **`workflow_run` branch scope** (`CTR-021`, gh-aw ≥ v0.93) — `on.workflow_run.branches` must be a
+  non-empty positive list. For merge-queue triggers use `gh-readonly-queue/**`: merge-queue runs always
+  execute on those base-repo branches, even for PRs from forks.
 - **Teams source badge** (`notify-teams.md`) — the shared Teams job is used by both `ci-doctor-mq` and
   `ci-doctor-post-commit`; each must pass the `source` input (`merge_queue` / `post_commit`) so the
   card shows the right `[MQ]` / `[PC]` badge and uploads the correctly-named statistics artifact.
 - **Secrets** — new Teams/queue-style behavior may need dedicated secrets (e.g. `TEAMS_WEBHOOK_URL`,
   `MERGE_QUEUE_TOKEN`); the default `GITHUB_TOKEN` cannot re-trigger `merge_group` runs.
+- **MQ re-add safety** — pass the pre-analysis PR `head_sha`, never a refreshed head. Re-add
+  requires the latest queue event's `reason: failed_checks` and `beforeCommit` matching the
+  run's synthetic merge-group SHA, not the PR head. Manual removals and missing evidence
+  must not enqueue. See the remediation job documentation.
 - **Import ordering** (`ci-doctor-*.md` fragments) — gh-aw inlines imported bodies *before* the
   workflow's own body, in `imports:` order; workflow-specific text can therefore only follow the shared
   protocol, never interleave with it. Keep the `name:` frontmatter key so the fragment's H1 does not
