@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-18-56-02-685-48846004216",
+  "timestamp": "2026-12-11T18:56:02Z",
+  "run_id": "48846004216",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48846004216",
+  "workflow_name": "Manylinux 2_28",
+  "pr_number": "39602",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39602",
+  "author": "PrashantTakale369",
+  "category": "Network",
+  "title": "Artifact download fails with ECONNREFUSED from GitHub artifact service on self-hosted runner",
+  "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+  "signature_hash": "1808e665f1f70825",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Python API tests - Python 3.14 / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Download OpenVINO artifacts (wheels)' failed with ListArtifacts ECONNREFUSED at 18:44:50, before any build or test step ran. Attempt 2 of the same run passed."
+    },
+    {
+      "name": "Python API tests - Python 3.13 / Python API tests",
+      "conclusion": "failure",
+      "symptom": "Step 'Download OpenVINO artifacts (wheels)' failed with ListArtifacts ECONNREFUSED at 18:44:56, before any build or test step ran. Attempt 2 of the same run passed."
+    },
+    {
+      "name": "ci/gha_overall_status_manylinux_2_28",
+      "conclusion": "failure",
+      "symptom": "Step 'Check status of all jobs' exits 1 because the upstream Python API test jobs failed. Secondary failure with no independent cause."
+    }
+  ],
+  "key_errors": [
+    "2026-12-11T18:44:50.5279112Z ##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED (job-150214411261.log:235)",
+    "2026-12-11T18:44:50.5332562Z ##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED (job-150214411261.log:237)",
+    "2026-12-11T18:44:56.4891560Z ##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED (job-150214411268.log:236)",
+    "2026-12-11T18:44:56.4945122Z ##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED (job-150214411268.log:238)",
+    "2026-12-11T18:48:35.5853941Z ##[error]Process completed with exit code 1. (job-150217173168.log:52, overall status job)"
+  ],
+  "root_cause": "The download-artifact action in the Python API test jobs could not reach GitHub's ListArtifacts endpoint from the self-hosted aks-linux runner. The request failed with ECONNREFUSED in both the Python 3.13 and 3.14 jobs within 6 seconds of each other, which points to a transient connectivity problem between the runner and the GitHub artifact service, not to the PR code. The failure happened before any build or test code ran. The PR's changes (ARM64 eltwise and CPU plugin files) do not touch the artifact path. Attempt 2 of the same run concluded success, with the same jobs passing, which confirms the failure was transient.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "No code change is needed for PR #39602. Attempt 2 passed, so the failure is transient.",
+    "No automated remediation was requested. This run is already on attempt 2, which succeeded, and the remediation job refuses runs on their second attempt.",
+    "Track recurrence of signature 1808e665f1f70825 (count 9 after this run). If it keeps appearing on aks-linux runners, raise it with the runner infrastructure team with the timestamps above.",
+    "Consider a bounded retry with backoff on the artifact download step for the Python API test jobs."
+  ],
+  "prevention_strategies": "Add a retry with backoff to the artifact download step. Keep the existing rerun pattern for 'Unable to make request' (ticket 135715, Network) in errors_to_look_for.json so transient download failures are rerun automatically.",
+  "historical_context": "Signature 1808e665f1f70825 (ListArtifacts ECONNREFUSED, Network) has been recorded 9 times since 2026-07-01, most recently in run 48800900668 and earlier in runs 48027758729, 48021884641, 41662992699, 33124736389, 29522352360, 29426291440 and 28532884711. Related signatures: FinalizeArtifact ECONNREFUSED (0c33a04c2cbe783c, 4 occurrences), CreateArtifact ECONNREFUSED (b6957c2b9e09de1c, 4 occurrences), and ListArtifacts request timeout (8330ab6cc84bf2e1). Each earlier occurrence was transient and cleared on rerun."
+}
