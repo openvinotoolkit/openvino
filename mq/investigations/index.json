@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 570,
+  "total": 571,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -6171,6 +6171,17 @@
       "category": "Infrastructure",
       "signature_hash": "6045e62488e3bf4e",
       "pr_number": "40987"
+    },
+    {
+      "investigation_id": "2026-12-11-08-34-25-742-48742168636",
+      "run_id": "48742168636",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48742168636",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-11T08:34:25Z",
+      "title": "ARM CPU functional test conv_fq.cpp fails to compile: no match for operator<< on pair<PartialShape, vector<Shape>>",
+      "category": "Code Issue",
+      "signature_hash": "c421f352d6e444cb",
+      "pr_number": "40383"
     }
   ]
 }
