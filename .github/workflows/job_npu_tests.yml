@@ -40,7 +40,7 @@ env:
 jobs:
   NPU_Models_Tests:
     name: ${{ matrix.npu-platform }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       # one runner per NPU platform; keep going even if one platform fails.
       fail-fast: false
@@ -95,6 +95,7 @@ jobs:
             .github/actions/npu_metrics_baseline/action.yml
             .github/scripts/parse_npu_compiler_log.py
             .github/scripts/compare_npu_compiler_metrics.py
+            .github/actions/setup_hf_proxy/action.yml
           sparse-checkout-cone-mode: false
           path: 'openvino'
 
@@ -105,6 +106,9 @@ jobs:
           set-pip-install-path: 'false'
           self-hosted-runner: ${{ contains(inputs.runner, 'aks') }}
           use-pip-proxy: ${{ contains(inputs.runner, 'aks') }}
+
+      - name: Setup Hugging Face proxy
+        uses: ./openvino/.github/actions/setup_hf_proxy
 
       - name: Install OpenVINO Python wheels
         uses: ./openvino/.github/actions/install_ov_wheels

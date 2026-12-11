@@ -9,7 +9,7 @@
 
 #include <intel_gpu/primitives/vl_sdpa.hpp>
 #include "vl_sdpa_inst.h"
-#include "graph/impls/ocl/kernel_selector_helper.h"
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/primitives/scaled_dot_product_attention.hpp"
 
 #include "intel_gpu/runtime/engine.hpp"
@@ -39,6 +39,10 @@
 
 #include "program_wrapper.h"
 #include "primitive_inst_test_helper.h"
+
+#include "condition_inst.h"
+#include "loop_inst.h"
+#include "mutable_data_inst.h"
 
 #include <memory>
 
@@ -938,6 +942,125 @@ TEST(prepare_buffer_fusing, disable_crop_buffer_fusing_with_shift_right_padding)
             ASSERT_EQ(output_ptr[i], expected[i]);
         }
     }
+}
+
+// A crop along axis 0 (the legacy batch axis) that feeds gemm input `crop_input`. gemm_inst::transform_input_layouts()
+// prepends 1s to a gemm input of rank < 4, so batch padding of such a crop lands on the feature or y axis of the gemm.
+// Before the fix the crop was optimized out and, for input 1, its padding was shifted once more, so the gemm read the
+// rows from offset 0. For rank < 4 the crop must be materialized; a rank-4 batch crop may stay an in-place view.
+static void test_in_place_crop_batch_axis_gemm(size_t rank, size_t crop_input, size_t offset, bool expect_optimized) {
+    auto& engine = get_test_engine();
+
+    const size_t rows = 12, crop_rows = 4;  // crop rows [offset, offset + crop_rows) of axis 0
+    // gemm a [..., m, k] x b [..., k, n]. Rank 2: axis 0 is m (input 0) or k (input 1). Rank 3/4: axis 0 is a batch axis.
+    size_t m = 3, k = 8;
+    const size_t n = 16;
+    std::vector<size_t> batch_dims;
+    if (rank == 2) {
+        (crop_input == 0 ? m : k) = crop_rows;
+    } else {
+        batch_dims = rank == 3 ? std::vector<size_t>{crop_rows} : std::vector<size_t>{crop_rows, 2};
+    }
+    auto make_shape = [&](size_t d0, size_t d1) {
+        ov::Shape shape(batch_dims.begin(), batch_dims.end());
+        shape.push_back(d0);
+        shape.push_back(d1);
+        return shape;
+    };
+    const ov::Shape gemm_shapes[2] = {make_shape(m, k), make_shape(k, n)};
+    ov::Shape full_shape = gemm_shapes[crop_input];
+    full_shape[0] = rows;
+    const size_t inner = ov::shape_size(full_shape) / rows;  // elements per row of axis 0
+
+    auto full_layout = layout{ov::PartialShape(full_shape), data_types::f32, format::bfyx};
+    auto other_layout = layout{ov::PartialShape(gemm_shapes[1 - crop_input]), data_types::f32, format::bfyx};
+    auto crop_size = layout{ov::PartialShape(gemm_shapes[crop_input]), data_types::f32, format::bfyx}.get_tensor();
+    auto full_mem = engine.allocate_memory(full_layout);
+    auto other_mem = engine.allocate_memory(other_layout);
+
+    std::vector<float> full_data(full_layout.count()), other_data(other_layout.count());
+    for (size_t i = 0; i < full_data.size(); i++)
+        full_data[i] = static_cast<float>(i / inner) + 0.01f * static_cast<float>(i % inner);  // row + position / 100
+    for (size_t i = 0; i < other_data.size(); i++)
+        other_data[i] = static_cast<float>(i % 5) - 2.f;
+    set_values(full_mem, full_data);
+    set_values(other_mem, other_data);
+
+    std::vector<input_info> gemm_inputs = {input_info("other"), input_info("other")};
+    gemm_inputs[crop_input] = input_info("crop");
+    topology topology(input_layout("full", full_layout),
+                      input_layout("other", other_layout),
+                      activation("act", input_info("full"), activation_func::relu),
+                      crop("crop", input_info("act"), crop_size, tensor(static_cast<int32_t>(offset), 0, 0, 0)),
+                      gemm("gemm", gemm_inputs, data_types::f32, false, false, 1.0f, 0.0f, rank, rank),
+                      reorder("output", input_info("gemm"), format::bfyx, data_types::f32));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("full", full_mem);
+    network.set_input_data("other", other_mem);
+    auto outputs = network.execute();
+
+    // Reference: the gemm input from the crop is rows [offset, offset + crop_rows) of axis 0 after ReLU.
+    std::vector<float> cropped(full_data.begin() + offset * inner, full_data.begin() + (offset + crop_rows) * inner);
+    for (auto& v : cropped)
+        v = std::max(v, 0.f);
+    const auto& a = crop_input == 0 ? cropped : other_data;
+    const auto& b = crop_input == 0 ? other_data : cropped;
+    const size_t batches = ov::shape_size(batch_dims);
+
+    auto output = outputs.at("output").get_memory();
+    cldnn::mem_lock<float> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), batches * m * n);
+    for (size_t bi = 0; bi < batches; bi++) {
+        for (size_t i = 0; i < m; i++) {
+            for (size_t j = 0; j < n; j++) {
+                float expected = 0.f;
+                for (size_t t = 0; t < k; t++)
+                    expected += a[(bi * m + i) * k + t] * b[(bi * k + t) * n + j];
+                ASSERT_NEAR(output_ptr[(bi * m + i) * n + j], expected, 1e-4f * std::max(1.f, std::abs(expected))) << "b=" << bi << " i=" << i << " j=" << j;
+            }
+        }
+    }
+
+    auto crop_inst = network.get_primitive("crop");
+    ASSERT_EQ(crop_inst->can_be_optimized(), expect_optimized);
+    if (expect_optimized) {
+        // The view keeps the padding on its own batch axis and shares the producer buffer.
+        const auto& pad = crop_inst->get_output_layout().data_padding;
+        ASSERT_EQ(pad._lower_size[0], static_cast<ov::Dimension::value_type>(offset));
+        ASSERT_EQ(pad._upper_size[0], static_cast<ov::Dimension::value_type>(rows - offset - crop_rows));
+        ASSERT_TRUE(engine.is_the_same_buffer(crop_inst->output_memory(), network.get_primitive("act")->output_memory()));
+    }
+}
+
+// Offsets 0, 4 and 8 of 12 rows: upper padding only, both, lower padding only.
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank2_gemm_input1) {
+    for (size_t offset : {size_t{0}, size_t{4}, size_t{8}}) {
+        SCOPED_TRACE(offset);
+        test_in_place_crop_batch_axis_gemm(2, 1, offset, false);
+    }
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank3_gemm_input1) {
+    for (size_t offset : {size_t{0}, size_t{4}, size_t{8}}) {
+        SCOPED_TRACE(offset);
+        test_in_place_crop_batch_axis_gemm(3, 1, offset, false);
+    }
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank2_gemm_input0) {
+    test_in_place_crop_batch_axis_gemm(2, 0, 4, false);
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank3_gemm_input0) {
+    test_in_place_crop_batch_axis_gemm(3, 0, 4, false);
+}
+
+// In the gemm 4D view the batch padding of a rank-4 input stays on batch, so the crop stays an in-place view.
+TEST(prepare_buffer_fusing, in_place_crop_batch_axis_rank4_gemm_input1_stays_optimized) {
+    test_in_place_crop_batch_axis_gemm(4, 1, 4, true);
 }
 
 TEST(prepare_buffer_fusing, in_place_crop_dynamic) {
@@ -3742,3 +3865,308 @@ TEST(prepare_buffer_fusing, in_place_concat_rejected_for_shape_of_subgraph_input
     ASSERT_EQ(out_ptr[2], 3.f);
     ASSERT_EQ(out_ptr[3], 4.f);
 }
+
+TEST(prepare_buffer_fusing, in_place_concat_and_crop_along_batch_feature_only_safe_index) {
+    auto& engine = get_test_engine();
+
+    const int64_t num_slices = 4;
+    const int64_t feat_size = 10;
+    auto in_layout = layout{ov::PartialShape{num_slices, feat_size}, data_types::f32, format::bfyx};
+    auto input_mem = engine.allocate_memory(in_layout);
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+    auto bound_min_mem = engine.allocate_memory({{1, 1}, data_types::f32, format::bfyx});
+    auto bound_max_mem = engine.allocate_memory({{1, 1}, data_types::f32, format::bfyx});
+
+    std::vector<float> input_data(static_cast<size_t>(num_slices * feat_size));
+    for (int64_t s = 0; s < num_slices; ++s) {
+        for (int64_t f = 0; f < feat_size; ++f) {
+            input_data[static_cast<size_t>(s * feat_size + f)] = static_cast<float>((s + 1) * 10 + f);
+        }
+    }
+    set_values(input_mem, input_data);
+    set_values<int64_t>(axis_mem, {0});
+    set_values<float>(bound_min_mem, {0.f});
+    set_values<float>(bound_max_mem, {100.f});
+
+    const auto op_mode = cldnn::crop_ngraph_op_mode::split;
+    auto offset0 = cldnn::tensor(cldnn::batch(0), cldnn::feature(0), cldnn::spatial(0, 0));
+    auto offset1 = cldnn::tensor(cldnn::batch(1), cldnn::feature(0), cldnn::spatial(0, 0));
+    auto offset2 = cldnn::tensor(cldnn::batch(2), cldnn::feature(0), cldnn::spatial(0, 0));
+    auto offset3 = cldnn::tensor(cldnn::batch(3), cldnn::feature(0), cldnn::spatial(0, 0));
+
+    topology topo(
+        input_layout("input", in_layout),
+        data("axis", axis_mem),
+        data("bound_min", bound_min_mem),
+        data("bound_max", bound_max_mem),
+        crop("split_in0", {input_info("input"), input_info("axis")}, cldnn::tensor(1), offset0, op_mode, 0, 0, num_slices),
+        crop("split_in1", {input_info("input"), input_info("axis")}, cldnn::tensor(1), offset1, op_mode, 1, 0, num_slices),
+        crop("split_in2", {input_info("input"), input_info("axis")}, cldnn::tensor(1), offset2, op_mode, 2, 0, num_slices),
+        crop("split_in3", {input_info("input"), input_info("axis")}, cldnn::tensor(1), offset3, op_mode, 3, 0, num_slices),
+        eltwise("min0", {input_info("split_in0"), input_info("bound_max")}, eltwise_mode::min),
+        eltwise("max0", {input_info("min0"), input_info("bound_min")}, eltwise_mode::max),
+        eltwise("min1", {input_info("split_in1"), input_info("bound_max")}, eltwise_mode::min),
+        eltwise("max1", {input_info("min1"), input_info("bound_min")}, eltwise_mode::max),
+        eltwise("min2", {input_info("split_in2"), input_info("bound_max")}, eltwise_mode::min),
+        eltwise("max2", {input_info("min2"), input_info("bound_min")}, eltwise_mode::max),
+        eltwise("min3", {input_info("split_in3"), input_info("bound_max")}, eltwise_mode::min),
+        eltwise("max3", {input_info("min3"), input_info("bound_min")}, eltwise_mode::max),
+        concatenation("concat", {input_info("max0"), input_info("max1"), input_info("max2"), input_info("max3")}, 0),
+        crop("area_split0", {input_info("concat"), input_info("axis")}, cldnn::tensor(1), offset0, op_mode, 0, 0, num_slices),
+        crop("area_split1", {input_info("concat"), input_info("axis")}, cldnn::tensor(1), offset1, op_mode, 1, 0, num_slices),
+        crop("area_split2", {input_info("concat"), input_info("axis")}, cldnn::tensor(1), offset2, op_mode, 2, 0, num_slices),
+        crop("area_split3", {input_info("concat"), input_info("axis")}, cldnn::tensor(1), offset3, op_mode, 3, 0, num_slices),
+        eltwise("diff_y", {input_info("area_split2"), input_info("area_split0")}, eltwise_mode::sub),
+        eltwise("diff_x", {input_info("area_split3"), input_info("area_split1")}, eltwise_mode::sub),
+        eltwise("area", {input_info("diff_y"), input_info("diff_x")}, eltwise_mode::prod),
+        reorder("output", input_info("area"), format::bfyx, data_types::f32)
+    );
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network net(engine, topo, config);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+
+    ASSERT_TRUE(net.get_primitive("concat")->can_be_optimized());
+    ASSERT_TRUE(net.get_primitive("area_split0")->can_be_optimized());
+    ASSERT_TRUE(net.get_primitive("area_split1")->can_be_optimized());
+    ASSERT_TRUE(net.get_primitive("area_split2")->can_be_optimized());
+    ASSERT_TRUE(net.get_primitive("area_split3")->can_be_optimized());
+
+    auto out_mem = outputs.at("output").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_mem->count(), static_cast<size_t>(feat_size));
+    for (int64_t f = 0; f < feat_size; ++f) {
+        const float y0 = input_data[static_cast<size_t>(0 * feat_size + f)];
+        const float x0 = input_data[static_cast<size_t>(1 * feat_size + f)];
+        const float y1 = input_data[static_cast<size_t>(2 * feat_size + f)];
+        const float x1 = input_data[static_cast<size_t>(3 * feat_size + f)];
+        const float expected = (y1 - y0) * (x1 - x0);
+        ASSERT_FLOAT_EQ(out_ptr[static_cast<size_t>(f)], expected) << "Mismatch at feature " << f;
+    }
+}
+
+TEST(prepare_buffer_fusing, in_place_crop_rejected_around_condition) {
+    auto& engine = get_test_engine();
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    const ov::PartialShape in_pshape = {-1, 4, 2};
+    const ov::PartialShape split_pshape = {-1, 4, 1};
+    auto in_mem = engine.allocate_memory({{1, 4, 2}, data_types::f32, format::bfyx});
+    auto pred_mem = engine.allocate_memory({{1}, data_types::u8, format::bfyx});
+    auto axis_mem = engine.allocate_memory({{}, data_types::i64, format::bfyx});
+
+    set_values<float>(in_mem, {1.f, 10.f, 2.f, 20.f, 3.f, 30.f, 4.f, 40.f});
+    set_values<uint8_t>(pred_mem, {1});
+    set_values<int64_t>(axis_mem, {2});
+
+    auto build_branch = [&](const std::string& prefix) {
+        topology branch_topo;
+        branch_topo.add(
+            input_layout(prefix + "_in0", {split_pshape, data_types::f32, format::bfyx}),
+            input_layout(prefix + "_in1", {split_pshape, data_types::f32, format::bfyx}),
+            concatenation(prefix + "_concat", {input_info(prefix + "_in0"), input_info(prefix + "_in1")}, 2)
+        );
+        condition::branch b;
+        b.inner_program = program::build_program(engine, branch_topo, config, false, false, true);
+        b.input_map.insert({"crop_before0", prefix + "_in0"});
+        b.input_map.insert({"crop_before1", prefix + "_in1"});
+        b.output_map.insert({0, prefix + "_concat"});
+        return b;
+    };
+
+    auto branch_true = build_branch("t");
+    auto branch_false = build_branch("f");
+
+    const auto op_mode = cldnn::crop_ngraph_op_mode::split;
+    auto offset0 = cldnn::tensor(0);
+    auto offset1 = cldnn::tensor(cldnn::batch(0), cldnn::feature(0), cldnn::spatial(0, 1));
+
+    topology topo(
+        input_layout("pred", pred_mem->get_layout()),
+        input_layout("input", {in_pshape, data_types::f32, format::bfyx}),
+        data("axis", axis_mem),
+        crop("crop_before0", {input_info("input"), input_info("axis")}, cldnn::tensor(1), offset0, op_mode, 0, 2, 2),
+        crop("crop_before1", {input_info("input"), input_info("axis")}, cldnn::tensor(1), offset1, op_mode, 1, 2, 2),
+        condition("cond", {input_info("pred"), input_info("crop_before0"), input_info("crop_before1")}, branch_true, branch_false, 1),
+        crop("crop_after0", {input_info("cond"), input_info("axis")}, cldnn::tensor(1), offset0, op_mode, 0, 2, 2),
+        crop("crop_after1", {input_info("cond"), input_info("axis")}, cldnn::tensor(1), offset1, op_mode, 1, 2, 2),
+        eltwise("sum", {input_info("crop_after0"), input_info("crop_after1")}, eltwise_mode::sum),
+        reorder("output", input_info("sum"), format::bfyx, data_types::f32)
+    );
+
+    network net(engine, topo, config);
+    net.set_input_data("pred", pred_mem);
+    net.set_input_data("input", in_mem);
+    auto outputs = net.execute();
+
+    ASSERT_FALSE(net.get_primitive("crop_before0")->can_be_optimized());
+    ASSERT_FALSE(net.get_primitive("crop_before1")->can_be_optimized());
+    ASSERT_FALSE(net.get_primitive("crop_after0")->can_be_optimized());
+    ASSERT_FALSE(net.get_primitive("crop_after1")->can_be_optimized());
+
+    auto out_mem = outputs.at("output").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_mem->count(), 4u);
+    ASSERT_FLOAT_EQ(out_ptr[0], 11.f);
+    ASSERT_FLOAT_EQ(out_ptr[1], 22.f);
+    ASSERT_FLOAT_EQ(out_ptr[2], 33.f);
+    ASSERT_FLOAT_EQ(out_ptr[3], 44.f);
+}
+
+// loop has inner networks, so it never runs do_runtime_in_place_crop() for its crop users.
+TEST(prepare_buffer_fusing, in_place_crop_rejected_after_loop) {
+    auto& engine = get_test_engine();
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    const layout in_layout{ov::PartialShape{-1, 4, 2}, data_types::f32, format::bfyx};
+    const layout scalar_layout{ov::PartialShape{}, data_types::i64, format::bfyx};
+    auto in_mem = engine.allocate_memory({{1, 4, 2}, data_types::f32, format::bfyx});
+    auto trip_count_mem = engine.allocate_memory(scalar_layout);
+    auto initial_condition_mem = engine.allocate_memory(scalar_layout);
+    auto num_iteration_mem = engine.allocate_memory(scalar_layout);
+    auto axis_mem = engine.allocate_memory(scalar_layout);
+
+    set_values<float>(in_mem, {1.f, 10.f, 2.f, 20.f, 3.f, 30.f, 4.f, 40.f});
+    set_values<int64_t>(trip_count_mem, {2});
+    set_values<int64_t>(initial_condition_mem, {1});
+    set_values<int64_t>(axis_mem, {2});
+
+    topology body_topo(
+        input_layout("body_in", in_layout),
+        eltwise("body_out", {input_info("body_in"), input_info("body_in")}, eltwise_mode::sum)
+    );
+    ExecutionConfig body_config = config;
+    body_config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"body_out"}));
+    auto body_program = program::build_program(engine, body_topo, body_config, false, false, true);
+
+    std::vector<loop::io_primitive_map> input_primitive_maps{loop::io_primitive_map("input", "body_in")};
+    std::vector<loop::io_primitive_map> output_primitive_maps{loop::io_primitive_map("loop", "body_out")};
+    std::vector<loop::backedge_mapping> back_edges{loop::backedge_mapping("body_out", "body_in")};
+
+    const auto op_mode = cldnn::crop_ngraph_op_mode::split;
+    auto offset0 = cldnn::tensor(0);
+    auto offset1 = cldnn::tensor(cldnn::batch(0), cldnn::feature(0), cldnn::spatial(0, 1));
+
+    topology topo(
+        input_layout("input", in_layout),
+        input_layout("trip_count", scalar_layout),
+        input_layout("initial_condition", scalar_layout),
+        mutable_data("num_iteration", num_iteration_mem),
+        data("axis", axis_mem),
+        loop("loop",
+             {input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("input")},
+             body_program, "trip_count", "initial_condition", "num_iteration",
+             input_primitive_maps, output_primitive_maps, back_edges, 2),
+        crop("crop0", {input_info("loop"), input_info("axis")}, cldnn::tensor(1), offset0, op_mode, 0, 2, 2),
+        crop("crop1", {input_info("loop"), input_info("axis")}, cldnn::tensor(1), offset1, op_mode, 1, 2, 2),
+        eltwise("sum", {input_info("crop0"), input_info("crop1")}, eltwise_mode::sum),
+        reorder("output", input_info("sum"), format::bfyx, data_types::f32)
+    );
+
+    network net(engine, topo, config);
+    net.set_input_data("input", in_mem);
+    net.set_input_data("trip_count", trip_count_mem);
+    net.set_input_data("initial_condition", initial_condition_mem);
+    auto outputs = net.execute();
+
+    auto out_mem = outputs.at("output").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_mem->count(), 4u);
+    // Two iterations of x + x scale the input by 4.
+    ASSERT_FLOAT_EQ(out_ptr[0], 44.f);
+    ASSERT_FLOAT_EQ(out_ptr[1], 88.f);
+    ASSERT_FLOAT_EQ(out_ptr[2], 132.f);
+    ASSERT_FLOAT_EQ(out_ptr[3], 176.f);
+
+    ASSERT_FALSE(net.get_primitive("crop0")->can_be_optimized());
+    ASSERT_FALSE(net.get_primitive("crop1")->can_be_optimized());
+}
+
+// A static crop gets its offset at build time, so it can stay in-place after loop.
+TEST(prepare_buffer_fusing, in_place_crop_kept_after_static_loop) {
+    auto& engine = get_test_engine();
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    const layout in_layout{ov::PartialShape{1, 4, 2}, data_types::f32, format::bfyx};
+    const layout scalar_layout{ov::PartialShape{}, data_types::i64, format::bfyx};
+    auto in_mem = engine.allocate_memory(in_layout);
+    auto trip_count_mem = engine.allocate_memory(scalar_layout);
+    auto initial_condition_mem = engine.allocate_memory(scalar_layout);
+    auto num_iteration_mem = engine.allocate_memory(scalar_layout);
+    auto axis_mem = engine.allocate_memory(scalar_layout);
+    auto scale_mem = engine.allocate_memory(in_layout);
+
+    set_values<int64_t>(trip_count_mem, {2});
+    set_values<int64_t>(initial_condition_mem, {1});
+    set_values<int64_t>(axis_mem, {2});
+    set_values<float>(scale_mem, std::vector<float>(8, 2.f));
+
+    // body_in has one user, so the static loop shares the external output buffer with the body (SINGLE_SHARED).
+    topology body_topo(
+        input_layout("body_in", in_layout),
+        data("body_scale", scale_mem),
+        eltwise("body_out", {input_info("body_in"), input_info("body_scale")}, eltwise_mode::prod)
+    );
+    ExecutionConfig body_config = config;
+    body_config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"body_out"}));
+    auto body_program = program::build_program(engine, body_topo, body_config, false, false, true);
+
+    std::vector<loop::io_primitive_map> input_primitive_maps{loop::io_primitive_map("input", "body_in")};
+    std::vector<loop::io_primitive_map> output_primitive_maps{loop::io_primitive_map("loop", "body_out")};
+    std::vector<loop::backedge_mapping> back_edges{loop::backedge_mapping("body_out", "body_in")};
+
+    const auto op_mode = cldnn::crop_ngraph_op_mode::split;
+    auto offset0 = cldnn::tensor(0);
+    auto offset1 = cldnn::tensor(cldnn::batch(0), cldnn::feature(0), cldnn::spatial(0, 1));
+
+    topology topo(
+        input_layout("input", in_layout),
+        input_layout("trip_count", scalar_layout),
+        input_layout("initial_condition", scalar_layout),
+        mutable_data("num_iteration", num_iteration_mem),
+        data("axis", axis_mem),
+        loop("loop",
+             {input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("input")},
+             body_program, "trip_count", "initial_condition", "num_iteration",
+             input_primitive_maps, output_primitive_maps, back_edges, 2),
+        crop("crop0", {input_info("loop"), input_info("axis")}, cldnn::tensor(1), offset0, op_mode, 0, 2, 2),
+        crop("crop1", {input_info("loop"), input_info("axis")}, cldnn::tensor(1), offset1, op_mode, 1, 2, 2),
+        eltwise("sum", {input_info("crop0"), input_info("crop1")}, eltwise_mode::sum),
+        reorder("output", input_info("sum"), format::bfyx, data_types::f32)
+    );
+
+    network net(engine, topo, config);
+    net.set_input_data("trip_count", trip_count_mem);
+    net.set_input_data("initial_condition", initial_condition_mem);
+
+    const std::vector<std::vector<float>> inputs = {{1.f, 10.f, 2.f, 20.f, 3.f, 30.f, 4.f, 40.f},
+                                                    {5.f, 50.f, 6.f, 60.f, 7.f, 70.f, 8.f, 80.f}};
+    for (const auto& in : inputs) {
+        set_values<float>(in_mem, in);
+        net.set_input_data("input", in_mem);
+        auto outputs = net.execute();
+
+        auto out_mem = outputs.at("output").get_memory();
+        cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        ASSERT_EQ(out_mem->count(), 4u);
+        // Two iterations of x * 2 scale the input by 4.
+        for (size_t f = 0; f < 4; ++f) {
+            ASSERT_FLOAT_EQ(out_ptr[f], 4.f * (in[2 * f] + in[2 * f + 1])) << "Mismatch at feature " << f;
+        }
+    }
+
+    ASSERT_TRUE(net.get_primitive("crop0")->can_be_optimized());
+    ASSERT_TRUE(net.get_primitive("crop1")->can_be_optimized());
+}
+
+

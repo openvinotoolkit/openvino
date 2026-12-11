@@ -230,7 +230,8 @@ bool gr_weight_signed(const RuntimeParams& params) {
 
 /// Input form of a READ node (the op validated that its input count is one of the forms).
 GrOp::ReadLayout gr_read_layout(const RuntimeParams& params) {
-    const auto layout = GrOp::read_layout(params.get_input_layout_size(), params.typed_desc<gated_residual>()->produce_write_gate);
+    const auto desc = params.typed_desc<gated_residual>();
+    const auto layout = GrOp::read_layout(GrOp::read_input_count(desc->mode, params.get_input_layout_size()), desc->produce_write_gate);
     OPENVINO_ASSERT(layout.has_value(), "[GPU][OCL] gated_residual: unexpected number of inputs ", params.get_input_layout_size());
     return *layout;
 }
@@ -241,6 +242,14 @@ ArgumentDescriptor gr_input(size_t idx) {
 
 ArgumentDescriptor gr_output(size_t idx) {
     return {ArgumentDescriptor::Types::OUTPUT, static_cast<uint32_t>(idx)};
+}
+
+/// The residual the READ kernels read: input 0, or R' (the WRITE half's output) of a WRITE_READ node.
+ArgumentDescriptor gr_residual_arg(const gated_residual& desc) {
+    if (desc.mode == gated_residual::Mode::WRITE_READ) {
+        return gr_output(GrOp::residual_output_idx(desc.produce_write_gate));
+    }
+    return gr_input(GrOp::ReadInputIdx::RESIDUAL);
 }
 
 ArgumentDescriptor gr_scratch(size_t idx) {
@@ -479,9 +488,9 @@ protected:
     /// Arguments of the single-dispatch READ kernels: residual, norm weight, W_down, W_up [, their scales and zero points]
     /// [, W_inject [, its scale and zero point]], mixed [, write gate], num_rows. `pd`: the f16 scratch copies of the compressed
     /// weights are read; `gate`: the kernel computes the write gate.
-    [[nodiscard]] static Arguments read_arguments(const GrOp::ReadLayout& layout, GrWType wtype, bool pd, bool gate) {
+    [[nodiscard]] static Arguments read_arguments(const gated_residual& desc, const GrOp::ReadLayout& layout, GrWType wtype, bool pd, bool gate) {
         using Idx = GrOp::ReadInputIdx;
-        Arguments args = {gr_input(Idx::RESIDUAL), gr_input(Idx::NORM_WEIGHT)};
+        Arguments args = {gr_residual_arg(desc), gr_input(Idx::NORM_WEIGHT)};
         if (pd) {
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WD_F16));
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WU_F16));
@@ -550,7 +559,8 @@ protected:
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        return read_arguments(gr_read_layout(params), gr_weight_type(params), false, params.typed_desc<gated_residual>()->produce_write_gate);
+        const auto desc = params.typed_desc<gated_residual>();
+        return read_arguments(*desc, gr_read_layout(params), gr_weight_type(params), false, desc->produce_write_gate);
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -610,6 +620,8 @@ protected:
             slm_gain = 1;
         }
         jit.make("GR_RD_SLM_GAIN", slm_gain);
+        // the predequantized W_down scratch is written in the K32 tile layout (GrDequantGenerator, packed)
+        jit.make("GR_WD_PACKED", m_pd ? 1 : 0);
         if (m_q) {
             const auto wtype = gr_weight_type(params);
             add_wq_format_constants(jit, params);
@@ -630,7 +642,7 @@ protected:
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        return read_arguments(gr_read_layout(params), m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params));
+        return read_arguments(*params.typed_desc<gated_residual>(), gr_read_layout(params), m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params));
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -675,9 +687,15 @@ protected:
         return jit;
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
-        using Idx = GrOp::WriteInputIdx;
-        return {gr_input(Idx::RESIDUAL), gr_input(Idx::SUBLAYER_Y), gr_input(Idx::WRITE_GATE), gr_output(0), gr_num_rows_arg()};
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        const auto desc = params.typed_desc<gated_residual>();
+        const size_t input_count = params.get_input_layout_size();
+        const bool fused = desc->mode == gated_residual::Mode::WRITE_READ;
+        return {gr_input(GrOp::WriteInputIdx::RESIDUAL),
+                gr_input(GrOp::sublayer_y_idx(desc->mode, input_count)),
+                gr_input(GrOp::write_gate_idx(desc->mode, input_count)),
+                gr_output(fused ? GrOp::residual_output_idx(desc->produce_write_gate) : 0),
+                gr_num_rows_arg()};
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -688,8 +706,9 @@ protected:
             const auto desc = params.typed_desc<gated_residual>();
             const size_t num_rows = rows_of(params, *desc);
             // Dynamic dims cannot be proven equal at compile time; the kernel indexes Y and the gate by the residual's row.
-            OPENVINO_ASSERT(params.get_input_layout(GrOp::WriteInputIdx::SUBLAYER_Y).count() == num_rows * desc->hidden_size &&
-                                params.get_input_layout(GrOp::WriteInputIdx::WRITE_GATE).count() == num_rows * desc->hc_count,
+            const size_t input_count = params.get_input_layout_size();
+            OPENVINO_ASSERT(params.get_input_layout(GrOp::sublayer_y_idx(desc->mode, input_count)).count() == num_rows * desc->hidden_size &&
+                                params.get_input_layout(GrOp::write_gate_idx(desc->mode, input_count)).count() == num_rows * desc->hc_count,
                             "[GPU][OCL] gated_residual (WRITE): sub-layer output and write gate must have one row per residual row");
             const size_t tile = gr_best_tile(desc->hidden_size);
             auto& wgs = kd.params.workGroups;
@@ -736,9 +755,12 @@ protected:
         return largest_divisor_up_to(nch, std::min(std::max<size_t>(1, nch / 4), std::max<size_t>(1, 32 / desc.hc_count)));
     }
 
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& /*params*/) const override {
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using Idx = GrOp::ReadInputIdx;
-        return {gr_input(Idx::RESIDUAL), gr_input(Idx::NORM_WEIGHT), gr_scratch(GatedResidualInternalBufIdx::RBAR), gr_num_rows_arg()};
+        return {gr_residual_arg(*params.typed_desc<gated_residual>()),
+                gr_input(Idx::NORM_WEIGHT),
+                gr_scratch(GatedResidualInternalBufIdx::RBAR),
+                gr_num_rows_arg()};
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -1035,9 +1057,23 @@ private:
 // ---------------------------------------------------------------------------
 class GrDequantGenerator : public GrGenerator {
 public:
-    explicit GrDequantGenerator(bool down) : GrGenerator("gr_common", down ? "down" : "up", /*large_grf=*/false), m_down(down) {}
+    /// `packed`: W_down in the K32 tile layout the single READ kernel reads (GR_DQ_PACKED in gr_common.cl); the pipeline's DOWN_PROJ
+    /// reads the row-major one.
+    explicit GrDequantGenerator(bool down, bool packed = false)
+        : GrGenerator("gr_common", suffix(down, packed), /*large_grf=*/false),
+          m_down(down),
+          m_packed(packed) {
+        OPENVINO_ASSERT(down || !packed, "[GPU][OCL] gated_residual: only W_down has a packed scratch layout");
+    }
 
 protected:
+    static const char* suffix(bool down, bool packed) {
+        if (packed) {
+            return "down_pk";
+        }
+        return down ? "down" : "up";
+    }
+
     /// W_down [L, C*D] or W_up [C*D, L] as [N, K], and the K values one lane converts per work-item
     struct Geometry {
         size_t n;
@@ -1056,6 +1092,7 @@ protected:
         auto jit = GrGenerator::get_jit_constants(params);
         const auto g = geometry(params, m_down);
         jit.make("GR_DEQUANT_WEIGHTS", 1);
+        jit.make("GR_DQ_PACKED", m_packed ? 1 : 0);
         add_wq_format_constants(jit, params);
         jit.make("GR_DQ_N", g.n);
         jit.make("GR_DQ_K", g.k);
@@ -1087,6 +1124,7 @@ protected:
 
 private:
     bool m_down;
+    bool m_packed;
 };
 
 /// Dequantizes the compressed W_inject into the f16 scratch matrix WI_F16, see gr_common.cl.
@@ -1153,6 +1191,7 @@ public:
     Stage::Ptr gr_read_dpas_q = make_stage<GrReadDpasGenerator>(true);
     // compressed weights dequantized into f16 scratch by gr_dq_*, then the f16 kernels on the scratch (see gr_pd_min_rows)
     Stage::Ptr gr_dq_down = make_stage<GrDequantGenerator>(true);
+    Stage::Ptr gr_dq_down_packed = make_stage<GrDequantGenerator>(true, true);  // for gr_read_dpas_pd
     Stage::Ptr gr_dq_up = make_stage<GrDequantGenerator>(false);
     Stage::Ptr gr_down_proj_pd = make_stage<GrDownProjGenerator>(GrTier::wide, false, true);
     Stage::Ptr gr_down_proj_pd_mid = make_stage<GrDownProjGenerator>(GrTier::mid, false, true);
@@ -1186,13 +1225,23 @@ public:
         if (desc->mode == gated_residual::Mode::WRITE) {
             return {&gr_write};
         }
+        auto stages = read_stages_for(params, rows);
+        if (desc->mode == gated_residual::Mode::WRITE_READ) {
+            // R' = R + S_prev * Y is what the READ stages read
+            stages.insert(stages.begin(), &gr_write);
+        }
+        return stages;
+    }
+
+    std::vector<Stage::Ptr*> read_stages_for(const RuntimeParams& params, size_t rows) {
         if (!can_use_dpas_gr_read(params)) {
             return {rows <= gr_decode_rows ? &gr_read_decode : &gr_read};
         }
         const auto p = read_plan(params, rows);
         std::vector<Stage::Ptr*> stages;
         if (p.pd) {
-            stages.push_back(&gr_dq_down);
+            // the single kernel reads W_down in the packed tile layout, the pipeline's DOWN_PROJ the row-major one
+            stages.push_back(p.single ? &gr_dq_down_packed : &gr_dq_down);
             stages.push_back(&gr_dq_up);
         }
         if (p.dq_inject) {
@@ -1330,9 +1379,13 @@ bool GatedResidualImplementationManager::validate_impl(const cldnn::program_node
     }
 
     const size_t input_count = node.get_dependencies().size();
+    if (desc->mode == cldnn::gated_residual::Mode::WRITE_READ && input_count <= GrOp::write_read_extra_inputs) {
+        return false;
+    }
+    const size_t read_inputs = GrOp::read_input_count(desc->mode, input_count);
     std::optional<GrOp::ReadLayout> layout;
     if (desc->mode != cldnn::gated_residual::Mode::WRITE) {
-        layout = GrOp::read_layout(input_count, desc->produce_write_gate);
+        layout = GrOp::read_layout(read_inputs, desc->produce_write_gate);
         if (!layout) {
             return false;
         }
@@ -1354,7 +1407,8 @@ bool GatedResidualImplementationManager::validate_impl(const cldnn::program_node
         return false;
     }
     for (size_t i = 0; i < input_count; i++) {
-        const bool f16_input = i == Idx::RESIDUAL || i == Idx::NORM_WEIGHT || i == Idx::SCALE_DOWN || i == Idx::SCALE_UP ||
+        // Y and the write gate of a WRITE_READ node follow the READ inputs
+        const bool f16_input = i >= read_inputs || i == Idx::RESIDUAL || i == Idx::NORM_WEIGHT || i == Idx::SCALE_DOWN || i == Idx::SCALE_UP ||
                                (desc->produce_write_gate && i == layout->scale_inject);
         if (!is_bfyx(node.get_input_layout(i), f16_input ? ov::element::f16 : wt)) {
             return false;
