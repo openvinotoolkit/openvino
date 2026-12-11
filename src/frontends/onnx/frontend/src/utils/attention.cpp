@@ -4,6 +4,7 @@
 
 #include "utils/attention.hpp"
 
+#include <cmath>
 #include <limits>
 
 #include "openvino/op/add.hpp"
@@ -19,13 +20,13 @@
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
-#include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
@@ -158,22 +159,29 @@ ov::OutputVector build_manual_attention(const ov::Output<ov::Node>& Q,
                                         int64_t qk_matmul_output_mode,
                                         bool include_safe_softmax,
                                         const ov::element::Type& softmax_precision) {
-    // 1. Q @ K^T
-    auto qk = std::make_shared<v0::MatMul>(Q, K, false, true);
-
-    // 2. Apply scale
-    std::shared_ptr<ov::Node> scaled_qk;
+    // 1-2. Scale Q and K by sqrt(scale) before Q @ K^T, as the ONNX reference does, so the unscaled product
+    // cannot overflow low-precision types when the scaled scores are finite.
+    ov::Output<ov::Node> q_factor;
+    ov::Output<ov::Node> k_factor;
     if (scale_attr != 0.0f) {
-        auto scale_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {scale_attr});
-        auto scale_node = std::make_shared<v1::ConvertLike>(scale_f32, qk);
-        scaled_qk = std::make_shared<v1::Multiply>(qk, scale_node);
+        const float sqrt_scale = std::sqrt(std::abs(scale_attr));
+        auto k_factor_f32 = v0::Constant::create(ov::element::f32, ov::Shape{}, {sqrt_scale});
+        auto q_factor_f32 =
+            v0::Constant::create(ov::element::f32, ov::Shape{}, {scale_attr < 0.0f ? -sqrt_scale : sqrt_scale});
+        k_factor = std::make_shared<v1::ConvertLike>(k_factor_f32, K);
+        q_factor = std::make_shared<v1::ConvertLike>(q_factor_f32, Q);
     } else {
-        auto q_shape = std::make_shared<v3::ShapeOf>(Q);
-        auto head_size = get_dimensions(q_shape, {3});
-        auto head_size_f = std::make_shared<v1::ConvertLike>(head_size, Q);
-        auto sqrt_head = std::make_shared<v0::Sqrt>(head_size_f);
-        scaled_qk = std::make_shared<v1::Divide>(qk, sqrt_head);
+        // sqrt(1 / sqrt(head_size)) = head_size ^ -0.25
+        auto head_size = get_dimensions(std::make_shared<v3::ShapeOf>(Q), {3});
+        auto head_size_f32 = std::make_shared<v0::Convert>(head_size, ov::element::f32);
+        auto exponent = v0::Constant::create(ov::element::f32, ov::Shape{}, {-0.25f});
+        auto factor_f32 = std::make_shared<v1::Power>(head_size_f32, exponent);
+        q_factor = std::make_shared<v1::ConvertLike>(factor_f32, Q);
+        k_factor = q_factor;
     }
+    auto scaled_q = std::make_shared<v1::Multiply>(Q, q_factor);
+    auto scaled_k = std::make_shared<v1::Multiply>(K, k_factor);
+    std::shared_ptr<ov::Node> scaled_qk = std::make_shared<v0::MatMul>(scaled_q, scaled_k, false, true);
 
     // 3. Apply softcap: softcap * tanh(scores / softcap)
     std::shared_ptr<ov::Node> capped = scaled_qk;

@@ -9932,6 +9932,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_do
     test_case.run_with_tolerance_as_fp(1e-6f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset23_softmax_precision_float_f16_dynamic_head) {
+    // f16 Y-only model on the manual path: the unscaled Q.K (64 * 32 * 32 = 65536) overflows f16, while the
+    // scaled score (8192) does not, so the scale must be applied before the MatMul.
+    auto model = convert_model("attention_opset23_softmax_precision_float_f16_dynamic_head.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    const Shape shape{1, 1, 1, 64};
+    test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(32.f)));  // Q
+    test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(32.f)));  // K
+    test_case.add_input<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(1.f)));   // V
+    test_case.add_expected_output<ov::float16>(shape, std::vector<ov::float16>(64, ov::float16(1.f)));
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_opset25_window_mask_nonpad) {
     // Attention-25 non-causal window (left=1, right=1) with an external cache and a rank-3 (heads, q, kv)
     // float mask: per-batch offset = nonpad - seq_q = [0, 2] and the (B, 1, q, kv) window mask broadcasts
