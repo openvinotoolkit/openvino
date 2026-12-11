@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-20-47-35-409-48858886851",
+  "timestamp": "2026-12-11T20:47:35Z",
+  "run_id": "48858886851",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48858886851",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "38891",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38891",
+  "author": "bumbosiepsak",
+  "category": "Dependencies",
+  "title": "PyTorch LLM tests fail: cannot import Tokenicer from tokenicer",
+  "signature": "importerror cannot import name tokenicer from tokenicer via gptqmodel models base|Dependencies",
+  "signature_hash": "75587efe606be392",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "4 failed, 3 passed in test_llm.py precommit cases (GPTQ/AWQ) with ImportError: cannot import name 'Tokenicer' from 'tokenicer'"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Overall status job exits 1 because the PyTorch Models job failed (consequence, not a separate cause)"
+    }
+  ],
+  "key_errors": [
+    "Collecting tokenicer>=0.0.12 (from gptqmodel==6.0.3->-r .../pytorch/envs/llm.txt (line 34))",
+    "Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl",
+    "gptqmodel/models/base.py, line 21: from tokenicer import Tokenicer",
+    "E           ImportError: cannot import name 'Tokenicer' from 'tokenicer' (/venv/lib/python3.11/site-packages/tokenicer/__init__.py)",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_export_model_precommit[CPU-opt_gptq-optimum-intel-internal-testing/opt-125m-gptq-4bit]",
+    "============ 4 failed, 3 passed, 31 deselected in 93.94s (0:01:33) ============="
+  ],
+  "root_cause": "tests/model_hub_tests/pytorch/envs/llm.txt hard-pins gptqmodel==6.0.3 but does not pin or bound tokenicer. gptqmodel 6.0.3 declares tokenicer>=0.0.12 and its models/base.py (line 21) runs 'from tokenicer import Tokenicer'. The install step (python3 -m pip install --no-build-isolation -r llm.txt, no constraints file) resolved tokenicer 0.1.2 (log: 'Created wheel for tokenicer: filename=tokenicer-0.1.2-py3-none-any.whl'), which does not export Tokenicer. The ImportError propagates through transformers' GPTQ quantizer and optimum.gptq, so every GPTQ/AWQ precommit case fails at model load while non-quantized cases pass (4 failed, 3 passed). PR #38891 does not touch llm.txt or any model_hub test requirement file (changed-file list from pr-info.json), and the llm.txt install command passes no constraints file, so this is a master-level dependency breakage that also reproduces on unrelated PRs in the same merge queue.",
+  "reproduction_steps": "python3 -m pip install --no-build-isolation -r tests/model_hub_tests/pytorch/envs/llm.txt, then python3 -c \"from gptqmodel.models import GPTQModel\" (fails with ImportError: cannot import name 'Tokenicer'). Equivalent: python3 -m pytest install/tests/model_hub_tests/pytorch/test_llm.py -m precommit -k 'opt_gptq or llama_awq'.",
+  "recommended_actions": [
+    "Pin tokenicer explicitly in tests/model_hub_tests/pytorch/envs/llm.txt to a release that exports Tokenicer and works with gptqmodel==6.0.3, then re-run the four failing test_llm.py precommit cases. The exact compatible version was NOT verified in this run: the package index failed TLS verification from the sandbox. Verify with: python3 -c \"from tokenicer import Tokenicer\" after installing the candidate pin.",
+    "Alternatively pin gptqmodel to a release whose models/base.py matches the resolved tokenicer, following the hard-pin rules documented in llm.txt, and re-validate the opt_gptq and llama_awq precommit cases.",
+    "Add an import smoke check (python3 -c \"from gptqmodel.models import GPTQModel\") after the LLM dependency install step so a broken resolution fails at install time with a clear message.",
+    "Do not request a plain rerun or re-queue: the failure is deterministic and recurs until llm.txt changes. It is not transient, so no automatic remediation was requested. The PR author should not need to change PR 38891 for this failure."
+  ],
+  "prevention_strategies": "Every transitive dependency that gptqmodel imports by name must be pinned or bounded in envs/llm.txt (or a constraints file) when the top-level pin is hard. Add the import smoke check above so resolution drift is reported at install time rather than as identical test failures on every PR in the merge queue.",
+  "historical_context": "Pattern 75587efe606be392 (first seen 2026-12-11T13:56:51Z) now has count 13 with this run. Earlier occurrences on the same day: runs 48782484631 (PR 39602), 48787831105 (PR 40002), 48788457055 (PR 39602), 48799301652 (PR 40002), 48800904095 (PR 40336), 48812213812 (PR 40922), 48813207049 (PR 39260), 48828657904 (PR 39260), 48827251469 (PR 40597), 48844242346 (PR 38891), 48846004469 (PR 39602), 48851431347 (PR 40981). Each prior investigation reached the same root cause and the pin has not landed yet. This is well above the 3-in-12-hours escalation threshold."
+}
