@@ -37,6 +37,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/elu.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/prelu.hpp"
@@ -8224,6 +8225,7 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float_alpha) {
 // Expected values are produced by the ONNX 1.23 reference implementation (and match ONNX Runtime for f16/f64).
 static void check_celu_element_type(const std::shared_ptr<ov::Model>& model, const element::Type& type) {
     EXPECT_EQ(model->get_output_element_type(0), type);
+    EXPECT_EQ(count_ops_of_type<op::v0::Elu>(model), 1);
     for (const auto& node : model->get_ordered_ops()) {
         EXPECT_FALSE(ov::is_type<op::v0::Convert>(node)) << *node;
         if (ov::is_type<op::v0::Constant>(node)) {
@@ -8290,17 +8292,12 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_alpha_opset28) {
 
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_input<double>(Shape{8}, {-3.0, -1.0, -0.25, -0.01, 0.0, 0.25, 1.0, 3.0});
-    test_case.add_expected_output<double>(Shape{8},
-                                          {-0.4987606239116668,
-                                           -0.43233235838169365,
-                                           -0.19673467014368332,
-                                           -0.00990066334662235,
-                                           0.0,
-                                           0.25,
-                                           1.0,
-                                           3.0});
+    test_case.add_expected_output<double>(
+        Shape{8},
+        {-0.4987606239116668, -0.43233235838169365, -0.19673467014368332, -0.00990066334662235, 0.0, 0.25, 1.0, 3.0});
 
-    test_case.run();
+    // CPU computes f64 in f32 precision.
+    test_case.run(34);
 }
 
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_opset28) {
@@ -8309,15 +8306,23 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_opset28) {
 
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_input<double>(Shape{8}, {-3.0, -1.0, -0.25, -0.01, 0.0, 0.25, 1.0, 3.0});
-    test_case.add_expected_output<double>(Shape{8},
-                                          {-0.950212931632136,
-                                           -0.6321205588285577,
-                                           -0.22119921692859512,
-                                           -0.009950166250831947,
-                                           0.0,
-                                           0.25,
-                                           1.0,
-                                           3.0});
+    test_case.add_expected_output<double>(
+        Shape{8},
+        {-0.950212931632136, -0.6321205588285577, -0.22119921692859512, -0.009950166250831947, 0.0, 0.25, 1.0, 3.0});
+
+    // CPU computes f64 in f32 precision.
+    test_case.run(34);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_negative_alpha_opset28) {
+    auto model = convert_model("celu_negative_alpha_opset28.onnx");
+    EXPECT_EQ(count_ops_of_type<op::v0::Elu>(model), 0);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>(Shape{6}, {-3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f});
+    test_case.add_expected_output<float>(
+        Shape{6},
+        {-6.963377952575684f, -1.2974424362182617f, -0.5680508613586426f, 0.f, 0.5f, 3.f});
 
     test_case.run();
 }
