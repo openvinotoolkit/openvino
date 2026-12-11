@@ -6,11 +6,12 @@
 
 #include "itt.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
-#include "openvino/op/result.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/rt_info/keep_const_precision.hpp"
 
 using namespace ov;
 
@@ -57,6 +58,9 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
     std::function<bool(const std::shared_ptr<Node>&)> insert_converts_after_if_needed =
         [&](const std::shared_ptr<Node>& node) {
             bool is_changed = false;
+            const bool can_split_constant =
+                is_type<v0::Constant>(node) && node->get_element_type() == element::f32 && !is_keep_const_precision(node);
+            std::shared_ptr<Node> constant_copy;
             for (const auto& output : node->outputs()) {
                 for (const auto& out_inputs : output.get_target_inputs()) {
                     auto out_node = out_inputs.get_node()->shared_from_this();
@@ -64,6 +68,21 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
                         continue;
                     if (!out_inputs.get_element_type().is_real())
                         continue;
+
+                    if (can_split_constant) {
+                        // Let ConvertPrecision clamp the copy when it compresses the constant to f16.
+                        // A runtime Convert would turn out-of-range values into infinities.
+                        if (!constant_copy) {
+                            constant_copy = node->clone_with_new_inputs({});
+                            constant_copy->set_friendly_name(
+                                generate_uniq_name(node->get_friendly_name() + "_compressed_to_f16"));
+                            // The clamped values cannot be reconstructed by a plain Convert on cache import.
+                            copy_runtime_info(node, constant_copy);
+                        }
+                        out_inputs.replace_source_output(constant_copy);
+                        is_changed = true;
+                        continue;
+                    }
 
                     // element_type of this convert will be changed automatically to f16 after
                     // ConvertPrecision(f32 -> f16). It's kept here f32 to keep ov::Model validatable
