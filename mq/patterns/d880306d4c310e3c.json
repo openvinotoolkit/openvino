@@ -4,10 +4,11 @@
   "signature_hash": "d880306d4c310e3c",
   "title": "OpenVINO and OpenVINO Tokenizers not binary compatible, TF string ops unconverted",
   "category": "Dependencies",
-  "count": 2,
+  "count": 3,
   "first_seen": "2026-12-11T11:52:25Z",
-  "last_seen": "2026-12-11T13:01:54Z",
+  "last_seen": "2026-12-11T13:33:22Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/48766204040",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48766204320",
     "https://github.com/openvinotoolkit/openvino/actions/runs/48766204364"
   ],
@@ -15,6 +16,7 @@
     "https://github.com/openvinotoolkit/openvino/pull/40720"
   ],
   "recent_timestamps": [
+    "2026-12-11T13:33:22Z",
     "2026-12-11T13:01:54Z",
     "2026-12-11T11:52:25Z"
   ],
