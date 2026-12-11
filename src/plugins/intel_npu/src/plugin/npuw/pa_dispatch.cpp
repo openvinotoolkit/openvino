@@ -5,6 +5,7 @@
 #include "pa_dispatch.hpp"
 
 #include <algorithm>
+#include <functional>
 
 #include "openvino/core/except.hpp"
 
@@ -22,6 +23,10 @@ void ov::npuw::pa::validate_dispatch(const Dispatch& d, std::size_t block_size, 
     // count in the last dim.
     if (d.input_ids_size >= 0) {
         expect(d.input_ids_size == n_tokens, "input_ids size != subsequence_begins token count");
+    }
+    if (!d.token_type_ids.empty()) {
+        expect(static_cast<int64_t>(d.token_type_ids.size()) == n_tokens,
+               "token_type_ids size != subsequence_begins token count");
     }
     expect(d.position_ids_token_count == n_tokens, "position_ids last dim != subsequence_begins token count");
     expect(static_cast<int64_t>(sub.size()) == n_seqs + 1, "subsequence_begins size != past_lens size + 1");
@@ -55,4 +60,56 @@ void ov::npuw::pa::validate_dispatch(const Dispatch& d, std::size_t block_size, 
             expect(idx >= 0 && idx < n_tokens, "sampled_tokens_indices out of token range");
         }
     }
+}
+
+std::vector<ov::npuw::pa::ChunkRun> ov::npuw::pa::plan_chunks(const Dispatch& d,
+                                                              const std::vector<std::size_t>& chunk_sizes) {
+    auto sizes = chunk_sizes;
+    std::sort(sizes.begin(), sizes.end(), std::greater<std::size_t>());
+    OPENVINO_ASSERT(!sizes.empty() && sizes.back() == 1u, "PA: no variant takes one token");
+
+    const auto largest_within = [&](int64_t limit) {
+        return static_cast<int64_t>(*std::find_if(sizes.begin(), sizes.end(), [&](std::size_t n) {
+            return static_cast<int64_t>(n) <= limit;
+        }));
+    };
+    const auto image = [&](int64_t token) {
+        return !d.token_type_ids.empty() && d.token_type_ids[token] != 0;
+    };
+
+    const auto& sub = d.subsequence_begins;
+    const auto is_decode = [&](int64_t s) {
+        return sub[s + 1] - sub[s] == 1;
+    };
+    std::vector<ChunkRun> runs;
+    for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
+        end = s + 1;
+        while (is_decode(s) && end < d.sequences() && is_decode(end)) {
+            ++end;
+        }
+        const auto last = static_cast<int64_t>(sub[end]);
+        for (int64_t first = sub[s]; first < last;) {
+            ChunkRun run{first, 0u};
+            auto n = largest_within(last - first);
+            while (first + n < last && image(first + n - 1) && image(first + n)) {
+                auto run_begin = first + n - 1;
+                while (run_begin > first && image(run_begin - 1)) {
+                    --run_begin;
+                }
+                auto run_end = first + n;
+                while (run_end < last && image(run_end)) {
+                    ++run_end;
+                }
+                if (run_begin == first || largest_within(last - run_begin) < run_end - run_begin) {
+                    run.splits_image_run = true;
+                    break;
+                }
+                n = largest_within(run_begin - first);
+            }
+            run.size = static_cast<std::size_t>(n);
+            runs.push_back(run);
+            first += n;
+        }
+    }
+    return runs;
 }

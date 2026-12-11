@@ -326,6 +326,7 @@ enum : std::size_t {
     BlockIndices,
     BlockIndicesBegins,
     Scale,
+    TokenTypeIds = 25,
 };
 }  // namespace PAInput
 

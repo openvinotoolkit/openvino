@@ -174,6 +174,10 @@ struct RuntimeBehaviorSpec {
     Context context;
     RuntimeBehaviorFactory factory;
     bool handles_function_prologue = false;
+    // With function pipelining, every call of the function runs on a request
+    // of its own instead of the pair the calls alternate between, so a call
+    // finds the tensors of its previous run still bound.
+    bool request_per_call = false;
 };
 
 struct CompiledPipeline {

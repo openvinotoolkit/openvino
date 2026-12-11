@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -155,12 +156,20 @@ protected:
     std::map<LinkFrom, TensorPtr> m_funcall_result;  // Provides a convenient link
 
     bool is_pipelined(std::size_t idx) const;
+    bool has_request_per_call(std::size_t real_idx) const;
+    std::size_t num_pipeline_requests(std::size_t real_idx) const;
+    void rotate_pipeline(std::size_t real_idx);
     bool m_use_function_pipelining = false;
     void propagate_params_to_subrequests() override;
     struct FuncallPipeline {
         // A "brother" subrequest for a "primary" subrequest. Initialized only
         // for function bodies (replaced_by == idx)
         RqPtr subrequest;
+
+        // The requests after `subrequest` in the call order, for a function
+        // with a request per call. Initialized only for function bodies.
+        std::deque<RqPtr> reserve;
+        bool request_per_call = false;
 
         // Index of the next subrequest in the function call pipeline, if any.
         // Initialized for all funcalls for every function.

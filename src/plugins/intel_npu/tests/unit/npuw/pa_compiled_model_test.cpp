@@ -32,6 +32,8 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/intel_npu/properties.hpp"
 #include "util.hpp"
 
 namespace {
@@ -74,6 +76,16 @@ TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32Links) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_F16IC"), "NO");
     EXPECT_EQ(str(config, "NPUW_ONLINE_NO_FOLD"), "pa");
+}
+
+TEST(PAVariantConfig, KeepsThePAOpsOnNPU) {
+    const auto config = PACompiledModel::make_variant_config({}, "NPU", "bank0", std::nullopt);
+
+    EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,CPU");
+    EXPECT_EQ(str(config, "NPUW_ONLINE_ISOLATE"), "Op:PagedAttentionExtension/pa");
+    EXPECT_EQ(config.count("NPUW_ONLINE_AVOID"), 0u);
+    EXPECT_EQ(str(config, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), "pa");
+    EXPECT_EQ(config.count("NPUW_ONLINE_NO_FOLD"), 0u);
 }
 
 TEST(PAVariantConfig, TreatsAnIndexedGPUAsAGPU) {
@@ -227,6 +239,44 @@ TEST(PAVariantModel, TakesThePerLayerInputsTokensSecond) {
     EXPECT_EQ(model->input("per_layer_inputs").get_partial_shape(),
               (ov::PartialShape{1, -1, static_cast<int64_t>(layers), hidden}));
     EXPECT_EQ(model->input("inputs_embeds").get_partial_shape(), (ov::PartialShape{1, -1, hidden}));
+}
+
+// Gemma-3's VLM language model, as build_token_type_ids_test_model() makes it.
+std::shared_ptr<ov::Model> make_pipeline_token_types_model() {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.sliding_window_size = 512;
+    cfg.use_inputs_embeds = true;
+    cfg.use_token_type_ids = true;
+    return make_pipeline_pa_model(cfg);
+}
+
+// Gemma-3's VLM language model takes token types as [tokens, 1], or all
+// dynamic. A variant takes them as [1, tokens], like its tokens, and its PA ops
+// still take them token-first.
+TEST(PAVariantModel, TakesTheTokenTypesSecondAndGivesThemToThePAOpsFirst) {
+    constexpr int64_t tokens = 8;
+    const auto cfg = ov::test::npuw::make_test_model_config();
+    const auto hidden = static_cast<int64_t>(cfg.hidden_size);
+    const auto pa_model = make_pipeline_token_types_model();
+    std::size_t typed = 0;
+    for (const auto& node : pa_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node) &&
+            !ov::op::util::is_constant(node->get_input_node_ptr(ov::npuw::util::PAInput::TokenTypeIds))) {
+            ++typed;
+        }
+    }
+    ASSERT_GT(typed, 0u) << "SDPAToPagedAttention gives the PA ops no token types";
+
+    const auto model = PACompiledModel::prepare_variant_model(pa_model);
+    EXPECT_EQ(model->input("token_type_ids").get_partial_shape(), (ov::PartialShape{1, -1}));
+    model->reshape({{"inputs_embeds", ov::PartialShape{1, tokens, hidden}},
+                    {"position_ids", ov::PartialShape{1, tokens}},
+                    {"token_type_ids", ov::PartialShape{1, tokens}}});
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            EXPECT_EQ(node->get_input_shape(ov::npuw::util::PAInput::TokenTypeIds).at(0), static_cast<std::size_t>(tokens));
+        }
+    }
 }
 
 // Cut at the pick of the sampled rows, the body returns the hidden states of
@@ -577,6 +627,37 @@ TEST(PACompiledModelEndToEnd, VariantsWriteTheLogitsIntoTheCallersTensor) {
     expect_close(prefill_and_decode(reference, 130, 13), prefill_and_decode(front_end, 130, 13, 0, feed));
 }
 
+// Gemma-3 computes the sliding window of its local layers from Constants and
+// gives its global layers a Constant 0. The variants still fold the layers and
+// match the dynamic model.
+TEST(PACompiledModelEndToEnd, VariantsServeLayersWithComputedAndConstantWindows) {
+    constexpr std::size_t kSlidingWindow = ov::npuw::util::PAInput::Scale + 1;
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.num_layers = 4;
+    const auto model = make_pipeline_pa_model(cfg);
+    std::size_t layer = 0;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        std::shared_ptr<ov::Node> window = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
+        if (layer++ != 3) {
+            const auto half = std::make_shared<ov::op::v0::Convert>(
+                ov::op::v0::Constant::create(ov::element::i64, {}, {4}),
+                ov::element::i32);
+            window = std::make_shared<ov::op::v1::Multiply>(half, ov::op::v0::Constant::create(ov::element::i32, {}, {2}));
+        }
+        node->input(kSlidingWindow).replace_source_output(window);
+    }
+    ASSERT_EQ(layer, 4u);
+    model->validate_nodes_and_infer_types();
+    ov::Core core;
+    auto reference =
+        core.compile_model(model->clone(), "CPU", {{ov::hint::inference_precision.name(), ov::element::f32}});
+    auto front_end = compile_front_end(core, model);
+    expect_close(prefill_and_decode(reference, 130, 13), prefill_and_decode(front_end, 130, 13));
+}
+
 // A block table that does not cover its context is rejected before it reaches
 // the PA device, by the device's block size.
 TEST(PACompiledModelEndToEnd, RejectsABlockTableShortOfTheContext) {
@@ -615,13 +696,94 @@ private:
     std::optional<std::string> m_old;
 };
 
-TEST(PACompiledModelEndToEnd, RejectsAPADeviceOtherThanCPUOrGPU) {
-    const ScopedEnv env("OPENVINO_NPUW_PA_DEVICE", "NPU");
+TEST(PACompiledModelEndToEnd, RejectsAPADeviceOtherThanCPUGPUOrNPU) {
+    const ScopedEnv env("OPENVINO_NPUW_PA_DEVICE", "TEMPLATE");
     const ov::AnyMap npuw = {{"NPU_USE_NPUW", "YES"}, {"NPUW_PA", "YES"}, {"NPUW_DEVICES", "CPU"}};
     ov::Core core;
     OV_EXPECT_THROW(core.compile_model(make_pipeline_pa_model(), "NPU", npuw),
                     ov::Exception,
-                    testing::HasSubstr("CPU or a GPU"));
+                    testing::HasSubstr("CPU, a GPU or NPU"));
+}
+
+// Compiles the model with its PA ops on NPU, offline: the PA blocks through the
+// plugin's compiler, without a device. E#244289: the prebuilt compiler in
+// download_compiler_libs.cmake has no PagedAttention support, so the tests that
+// compile this way stay disabled until that pin moves past it.
+ov::CompiledModel compile_with_pa_on_npu(const std::shared_ptr<ov::Model>& model, ov::AnyMap npuw = {}) {
+    const ScopedEnv env("OPENVINO_NPUW_PA_DEVICE", "NPU");
+    ov::Core core;
+    core.set_property("NPU", {{ov::intel_npu::platform.name(), ov::intel_npu::Platform::NPU5010}});
+    npuw.insert({{"NPU_USE_NPUW", "YES"}, {"NPUW_PA", "YES"}});
+    return core.compile_model(model, "NPU", npuw);
+}
+
+// The variants and their PA blocks on NPU, no 1:1 model. The caller's caches
+// take the NPU layout, and the block size is the one the compiled PA blocks
+// publish.
+TEST(PACompiledModelEndToEnd, DISABLED_RunsThePAOpsOnNPU) {
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled = compile_with_pa_on_npu(make_pipeline_pa_model()));
+
+    EXPECT_EQ(compiled.get_property(ov::execution_devices), std::vector<std::string>{"NPU"});
+    const auto runtime_model = compiled.get_runtime_model();
+    ASSERT_TRUE(runtime_model->has_rt_info(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE));
+    EXPECT_EQ(runtime_model->get_rt_info<std::size_t>(ov::exec_model_info::PAGED_ATTENTION_BLOCK_SIZE), 64u);
+    const auto key_cache = compiled.input("key_cache.0");
+    const auto value_cache = compiled.input("value_cache.0");
+    EXPECT_EQ(key_cache.get_element_type(), ov::element::f16);
+    EXPECT_EQ(value_cache.get_element_type(), ov::element::f16);
+    EXPECT_EQ(key_cache.get_partial_shape()[2], 64);
+    EXPECT_EQ(value_cache.get_partial_shape()[3], 64);
+    EXPECT_NO_THROW(compiled.output("logits"));
+}
+
+// With f32 links the PA blocks get f32 queries, keys and values. The NPU PA
+// block still takes them in f16.
+TEST(PACompiledModelEndToEnd, DISABLED_RunsThePAOpsOnNPUWithF32Links) {
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled = compile_with_pa_on_npu(make_pipeline_pa_model(), {{"NPUW_F16IC", "NO"}}));
+    EXPECT_EQ(compiled.get_property(ov::execution_devices), std::vector<std::string>{"NPU"});
+    EXPECT_NO_THROW(compiled.output("logits"));
+}
+
+// Layers with different sliding windows, as Gemma-3's local and global ones:
+// the folded PA block on NPU takes the window at run time, so the variants
+// still serve the model.
+TEST(PACompiledModelEndToEnd, DISABLED_RunsThePAOpsOfLayersWithDifferentWindowsOnNPU) {
+    constexpr std::size_t kSlidingWindow = ov::npuw::util::PAInput::Scale + 1;
+    const auto model = make_pipeline_pa_model();
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            node->input(kSlidingWindow).replace_source_output(ov::op::v0::Constant::create(ov::element::i32, {}, {16}));
+            break;
+        }
+    }
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled = compile_with_pa_on_npu(model));
+    EXPECT_EQ(compiled.get_property(ov::execution_devices), std::vector<std::string>{"NPU"});
+    EXPECT_NO_THROW(compiled.output("logits"));
+}
+
+// Gemma-3's VLM language model, token types included, runs on NPU in the
+// variants only.
+TEST(PACompiledModelEndToEnd, DISABLED_RunsThePAOpsOfAVLMWithTokenTypesOnNPU) {
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled =
+                        compile_with_pa_on_npu(make_pipeline_token_types_model()));
+    EXPECT_EQ(compiled.get_property(ov::execution_devices), std::vector<std::string>{"NPU"});
+    EXPECT_NO_THROW(compiled.input("token_type_ids"));
+    EXPECT_NO_THROW(compiled.input("inputs_embeds"));
+}
+
+// A model outside the contract of the variants has nothing to run on NPU.
+TEST(PACompiledModelEndToEnd, RefusesAModelOutsideTheVariantsWithThePAOpsOnNPU) {
+    const auto model = make_pipeline_pa_model();
+    auto extra = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    extra->output(0).get_tensor().set_names({"rope_deltas"});
+    model->add_parameters({extra});
+    OV_EXPECT_THROW(compile_with_pa_on_npu(model),
+                    ov::Exception,
+                    testing::HasSubstr("input 'rope_deltas' is not one the variants take"));
 }
 
 }  // namespace
