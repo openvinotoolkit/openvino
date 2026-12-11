@@ -80,6 +80,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_b_fs_yx_fsv32.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_base.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_base.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_bfyx_opt.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_bfyx_opt.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_depth_bfyx_no_pitch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_depth_bfyx_no_pitch.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/concatenation/concatenation_kernel_fs_b_yx_fsv32.cpp
@@ -716,6 +718,8 @@ set(GPU_KERNEL_SELECTOR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/kernels/stft/stft_kernel_ref.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/stft/stft_kernel_selector.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/stft/stft_kernel_selector.h
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/strided_slice/strided_slice_kernel_opt.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/strided_slice/strided_slice_kernel_opt.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/strided_slice/strided_slice_kernel_ref.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/strided_slice/strided_slice_kernel_ref.h
     ${CMAKE_CURRENT_LIST_DIR}/kernels/strided_slice/strided_slice_kernel_selector.cpp
@@ -764,6 +768,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/broadcast_gpu_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/bucketize_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_b_fs_yx_fsv32.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_bfyx_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_blocked.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_depth_bfyx_no_pitch.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/concatenation_gpu_fs_b_yx_fsv32.cl
@@ -1014,6 +1019,7 @@ set(GPU_KERNEL_SELECTOR_CL_KERNELS
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/sparse_fill_empty_rows_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/stft_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/stft_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/strided_slice_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/strided_slice_ref.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/swiglu_gpu_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/cl_kernels/swiglu_gpu_ref.cl

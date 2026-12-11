@@ -9,6 +9,7 @@
 #include <intel_gpu/primitives/mvn.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
 
 #include <iostream>
@@ -1704,5 +1705,266 @@ TEST(mvn_gpu_test, crop_then_mvn_last_axis_contiguous_input) {
     const float tolerance = 1e-4f;
     for (size_t i = 0; i < reference.size(); ++i) {
         ASSERT_NEAR(out_ptr[i], reference[i], tolerance) << " mismatch at index " << i;
+    }
+}
+
+namespace {
+
+void run_sd35_dynamic_mvn_2432_fused_adaln_test(bool is_caching_test) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+
+    constexpr int64_t hidden = 2432;
+    constexpr float eps = 1e-6f;
+
+    layout in_dyn_layout{ov::PartialShape{-1, -1, hidden}, data_types::f16, format::bfyx};
+    layout mod_dyn_layout{ov::PartialShape{-1, 1, hidden}, data_types::f16, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("input0", in_dyn_layout));
+    topo.add(input_layout("scale", mod_dyn_layout));
+    topo.add(input_layout("shift", mod_dyn_layout));
+    topo.add(mvn("mvn", input_info("input0"), true, eps, true, {2}));
+    topo.add(eltwise("mul", {input_info("mvn"), input_info("scale")}, eltwise_mode::prod, data_types::f16));
+    topo.add(eltwise("add", {input_info("mul"), input_info("shift")}, eltwise_mode::sum, data_types::f16));
+    topo.add(reorder("reorder", input_info("add"), format::bfyx, data_types::f16));
+
+    ExecutionConfig config_fused = get_test_default_config(engine);
+    config_fused.set_property(ov::intel_gpu::optimize_data(true));
+    config_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    ExecutionConfig config_unfused = get_test_default_config(engine);
+    config_unfused.set_property(ov::intel_gpu::optimize_data(false));
+    config_unfused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto net_fused = get_network(engine, topo, config_fused, get_test_stream_ptr(), is_caching_test);
+    auto net_unfused = get_network(engine, topo, config_unfused, get_test_stream_ptr(), is_caching_test);
+
+    auto verify_shape = [&](int64_t batch, int64_t seq) {
+        layout in0_lay{ov::PartialShape{batch, seq, hidden}, data_types::f16, format::bfyx};
+        layout mod_lay{ov::PartialShape{batch, 1, hidden}, data_types::f16, format::bfyx};
+
+        auto mem_in0 = engine.allocate_memory(in0_lay);
+        auto mem_scale = engine.allocate_memory(mod_lay);
+        auto mem_shift = engine.allocate_memory(mod_lay);
+
+        auto data_in0 = rg.generate_random_1d<ov::float16>(mem_in0->count(), -1.0f, 1.0f, 128);
+        auto data_scale = rg.generate_random_1d<ov::float16>(mem_scale->count(), -1.0f, 1.0f, 128);
+        auto data_shift = rg.generate_random_1d<ov::float16>(mem_shift->count(), -1.0f, 1.0f, 128);
+        set_values(mem_in0, data_in0);
+        set_values(mem_scale, data_scale);
+        set_values(mem_shift, data_shift);
+
+        net_fused->set_input_data("input0", mem_in0);
+        net_fused->set_input_data("scale", mem_scale);
+        net_fused->set_input_data("shift", mem_shift);
+        auto out_fused = net_fused->execute().at("reorder").get_memory();
+
+        auto mvn_inst = net_fused->get_primitive("mvn");
+        ASSERT_NE(mvn_inst, nullptr);
+        ASSERT_NE(mvn_inst->get_impl(), nullptr);
+        EXPECT_TRUE(mvn_inst->get_impl()->is_dynamic());
+        EXPECT_EQ(mvn_inst->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+
+        net_unfused->set_input_data("input0", mem_in0);
+        net_unfused->set_input_data("scale", mem_scale);
+        net_unfused->set_input_data("shift", mem_shift);
+        auto out_unfused = net_unfused->execute().at("reorder").get_memory();
+
+        EXPECT_LT(net_fused->get_executed_primitive_ids().size(), net_unfused->get_executed_primitive_ids().size());
+        ASSERT_EQ(out_fused->get_layout(), out_unfused->get_layout());
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_fused(out_fused, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_unfused(out_unfused, get_test_stream());
+        const float tolerance = 3e-3f;
+        for (size_t i = 0; i < out_fused->count(); ++i) {
+            ASSERT_NEAR(static_cast<float>(ptr_fused[i]), static_cast<float>(ptr_unfused[i]), tolerance)
+                << "Mismatch at index " << i;
+        }
+    };
+
+    verify_shape(2, 154);
+    if (!is_caching_test) {
+        verify_shape(1, 256);
+    }
+}
+
+void run_sd35_dynamic_mvn_norm_q_64_test(bool is_caching_test) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+
+    constexpr int64_t heads = 38;
+    constexpr int64_t head_dim = 64;
+    constexpr float eps = 1e-6f;
+
+    layout in_dyn_layout{ov::PartialShape{-1, heads, -1, head_dim}, data_types::f16, format::bfyx};
+
+    topology topo;
+    topo.add(input_layout("input", in_dyn_layout));
+    topo.add(mvn("mvn", input_info("input"), true, eps, true, {3}));
+
+    ExecutionConfig config_opt = get_test_default_config(engine);
+    config_opt.set_property(ov::intel_gpu::optimize_data(true));
+    config_opt.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    auto net_opt = get_network(engine, topo, config_opt, get_test_stream_ptr(), is_caching_test);
+
+    auto verify_shape = [&](int64_t batch, int64_t seq) {
+        layout in_lay{ov::PartialShape{batch, heads, seq, head_dim}, data_types::f16, format::bfyx};
+        auto mem_in = engine.allocate_memory(in_lay);
+        auto data_in = rg.generate_random_1d<ov::float16>(mem_in->count(), -2.0f, 2.0f, 128);
+        set_values(mem_in, data_in);
+
+        net_opt->set_input_data("input", mem_in);
+        auto out_opt = net_opt->execute().at("mvn").get_memory();
+
+        auto mvn_inst = net_opt->get_primitive("mvn");
+        ASSERT_NE(mvn_inst, nullptr);
+        ASSERT_NE(mvn_inst->get_impl(), nullptr);
+        EXPECT_TRUE(mvn_inst->get_impl()->is_dynamic());
+        EXPECT_EQ(mvn_inst->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_opt, get_test_stream());
+        const size_t num_rows = static_cast<size_t>(batch * heads * seq);
+        const size_t row_len = static_cast<size_t>(head_dim);
+        const float tolerance = 3e-3f;
+        for (size_t r = 0; r < num_rows; ++r) {
+            const size_t base = r * row_len;
+            float mean = 0.0f;
+            for (size_t x = 0; x < row_len; ++x) {
+                mean += static_cast<float>(data_in[base + x]);
+            }
+            mean /= static_cast<float>(row_len);
+
+            float var = 0.0f;
+            for (size_t x = 0; x < row_len; ++x) {
+                const float diff = static_cast<float>(data_in[base + x]) - mean;
+                var += diff * diff;
+            }
+            var /= static_cast<float>(row_len);
+            const float inv_std = 1.0f / std::sqrt(var + eps);
+
+            for (size_t x = 0; x < row_len; ++x) {
+                const float ref_val = (static_cast<float>(data_in[base + x]) - mean) * inv_std;
+                ASSERT_NEAR(static_cast<float>(out_ptr[base + x]), ref_val, tolerance)
+                    << "Mismatch at row=" << r << ", x=" << x;
+            }
+        }
+    };
+
+    verify_shape(1, 154);
+    if (!is_caching_test) {
+        verify_shape(2, 64);
+    }
+}
+
+}  // namespace
+
+TEST(mvn_gpu_test, sd35_dynamic_2432_fused_mul_add) {
+    run_sd35_dynamic_mvn_2432_fused_adaln_test(false);
+}
+
+TEST(mvn_gpu_test, sd35_dynamic_2432_fused_mul_add_cached) {
+    run_sd35_dynamic_mvn_2432_fused_adaln_test(true);
+}
+
+TEST(mvn_gpu_test, sd35_dynamic_38_seq_64_norm_q) {
+    run_sd35_dynamic_mvn_norm_q_64_test(false);
+}
+
+TEST(mvn_gpu_test, sd35_dynamic_38_seq_64_norm_q_cached) {
+    run_sd35_dynamic_mvn_norm_q_64_test(true);
+}
+
+TEST(mvn_gpu_test, sd35_scalar_reg_cache_bit_exact_vs_legacy) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+    constexpr float eps = 1e-6f;
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    // 1. D=2432 with fused AdaLN Mul+Add: static hidden (MVN_SCALAR_REG_CACHE) vs dynamic hidden (legacy path)
+    {
+        constexpr int64_t batch = 2, seq = 154, hidden = 2432;
+        auto build_adaln_topo = [](int64_t h_dim) {
+            ov::Dimension h = (h_dim > 0) ? ov::Dimension(h_dim) : ov::Dimension::dynamic();
+            topology topo;
+            topo.add(input_layout("input0", layout{ov::PartialShape{-1, -1, h}, data_types::f16, format::bfyx}));
+            topo.add(input_layout("scale", layout{ov::PartialShape{-1, 1, h}, data_types::f16, format::bfyx}));
+            topo.add(input_layout("shift", layout{ov::PartialShape{-1, 1, h}, data_types::f16, format::bfyx}));
+            topo.add(mvn("mvn", input_info("input0"), true, eps, true, {2}));
+            topo.add(eltwise("mul", {input_info("mvn"), input_info("scale")}, eltwise_mode::prod, data_types::f16));
+            topo.add(eltwise("add", {input_info("mul"), input_info("shift")}, eltwise_mode::sum, data_types::f16));
+            topo.add(reorder("reorder", input_info("add"), format::bfyx, data_types::f16));
+            return topo;
+        };
+
+        auto topo_reg_cache = build_adaln_topo(hidden);
+        auto topo_legacy = build_adaln_topo(-1);
+        auto net_reg_cache = get_network(engine, topo_reg_cache, config, get_test_stream_ptr(), false);
+        auto net_legacy = get_network(engine, topo_legacy, config, get_test_stream_ptr(), false);
+
+        auto mem_in0 = engine.allocate_memory(layout{ov::PartialShape{batch, seq, hidden}, data_types::f16, format::bfyx});
+        auto mem_scale = engine.allocate_memory(layout{ov::PartialShape{batch, 1, hidden}, data_types::f16, format::bfyx});
+        auto mem_shift = engine.allocate_memory(layout{ov::PartialShape{batch, 1, hidden}, data_types::f16, format::bfyx});
+        set_values(mem_in0, rg.generate_random_1d<ov::float16>(mem_in0->count(), -1.0f, 1.0f, 128));
+        set_values(mem_scale, rg.generate_random_1d<ov::float16>(mem_scale->count(), -1.0f, 1.0f, 128));
+        set_values(mem_shift, rg.generate_random_1d<ov::float16>(mem_shift->count(), -1.0f, 1.0f, 128));
+
+        net_reg_cache->set_input_data("input0", mem_in0);
+        net_reg_cache->set_input_data("scale", mem_scale);
+        net_reg_cache->set_input_data("shift", mem_shift);
+        auto out_reg_cache = net_reg_cache->execute().at("reorder").get_memory();
+
+        net_legacy->set_input_data("input0", mem_in0);
+        net_legacy->set_input_data("scale", mem_scale);
+        net_legacy->set_input_data("shift", mem_shift);
+        auto out_legacy = net_legacy->execute().at("reorder").get_memory();
+
+        ASSERT_EQ(net_reg_cache->get_primitive("mvn")->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+        ASSERT_EQ(net_legacy->get_primitive("mvn")->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+        ASSERT_EQ(out_reg_cache->count(), out_legacy->count());
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_opt(out_reg_cache, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_leg(out_legacy, get_test_stream());
+        for (size_t i = 0; i < out_reg_cache->count(); ++i) {
+            ASSERT_EQ(ptr_opt[i].to_bits(), ptr_leg[i].to_bits()) << "Bit mismatch at D=2432 index " << i;
+        }
+    }
+
+    // 2. D=64 per-head norm_q: static head_dim (MVN_SCALAR_REG_CACHE) vs dynamic head_dim (legacy path)
+    {
+        constexpr int64_t batch = 1, heads = 38, seq = 154, head_dim = 64;
+        topology topo_opt;
+        topo_opt.add(input_layout("input", layout{ov::PartialShape{-1, heads, -1, head_dim}, data_types::f16, format::bfyx}));
+        topo_opt.add(mvn("mvn", input_info("input"), true, eps, true, {3}));
+
+        topology topo_leg;
+        topo_leg.add(input_layout("input", layout{ov::PartialShape{-1, heads, -1, -1}, data_types::f16, format::bfyx}));
+        topo_leg.add(mvn("mvn", input_info("input"), true, eps, true, {3}));
+
+        auto net_opt = get_network(engine, topo_opt, config, get_test_stream_ptr(), false);
+        auto net_leg = get_network(engine, topo_leg, config, get_test_stream_ptr(), false);
+
+        auto mem_in = engine.allocate_memory(layout{ov::PartialShape{batch, heads, seq, head_dim}, data_types::f16, format::bfyx});
+        set_values(mem_in, rg.generate_random_1d<ov::float16>(mem_in->count(), -2.0f, 2.0f, 128));
+
+        net_opt->set_input_data("input", mem_in);
+        auto out_opt = net_opt->execute().at("mvn").get_memory();
+
+        net_leg->set_input_data("input", mem_in);
+        auto out_leg = net_leg->execute().at("mvn").get_memory();
+
+        ASSERT_EQ(net_opt->get_primitive("mvn")->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+        ASSERT_EQ(net_leg->get_primitive("mvn")->get_impl()->get_kernel_name(), "mvn_gpu_bfyx_opt");
+        ASSERT_EQ(out_opt->count(), out_leg->count());
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_opt(out_opt, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> ptr_leg(out_leg, get_test_stream());
+        for (size_t i = 0; i < out_opt->count(); ++i) {
+            ASSERT_EQ(ptr_opt[i].to_bits(), ptr_leg[i].to_bits()) << "Bit mismatch at D=64 index " << i;
+        }
     }
 }

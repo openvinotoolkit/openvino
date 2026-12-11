@@ -10,6 +10,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -75,7 +76,11 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/paged_gated_delta_net.hpp"
+#include "openvino/op/paged_qsa_indexer.hpp"
 #include "openvino/op/paged_sparse_attention.hpp"
+#include "openvino/op/qsa_indexer.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/sub_graph_base.hpp"
@@ -84,7 +89,10 @@
 #include "openvino/pass/backward_graph_rewrite.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/pattern/op/or.hpp"
+#include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/pass/sdpa_to_vlsdpa.hpp"
+#include "transformations/utils/utils.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "plugin/transformations/bcast_and_pad_zp_buffers.hpp"
 #include "plugin/transformations/binary_conv_to_conv.hpp"
@@ -655,6 +663,147 @@ public:
     }
 };
 
+class EliminateIdentitySlice : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("EliminateIdentitySlice");
+
+    EliminateIdentitySlice() {
+        using namespace ov::pass::pattern;
+
+        auto slice_4 = wrap_type<ov::op::v8::Slice>({any_input(), any_input(), any_input(), any_input()});
+        auto slice_5 = wrap_type<ov::op::v8::Slice>({any_input(), any_input(), any_input(), any_input(), any_input()});
+        auto ss_3 = wrap_type<ov::op::v1::StridedSlice>({any_input(), any_input(), any_input()});
+        auto ss_4 = wrap_type<ov::op::v1::StridedSlice>({any_input(), any_input(), any_input(), any_input()});
+        auto ptrn = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{slice_4, slice_5, ss_3, ss_4});
+
+        ov::matcher_pass_callback callback = [this](ov::pass::pattern::Matcher& m) {
+            const auto node = m.get_match_root();
+            if (!node || transformation_callback(node)) {
+                return false;
+            }
+
+            const auto& in_ps = node->get_input_partial_shape(0);
+            const auto& out_ps = node->get_output_partial_shape(0);
+            if (!in_ps.rank().is_static() || !out_ps.rank().is_static() || in_ps.rank() != out_ps.rank() || in_ps != out_ps) {
+                return false;
+            }
+            const int64_t rank = in_ps.rank().get_length();
+
+            auto clamp_bound = [](int64_t v, int64_t dim_len) -> int64_t {
+                if (v < 0) {
+                    return v <= -dim_len ? 0 : v + dim_len;
+                }
+                return std::min<int64_t>(v, dim_len);
+            };
+
+            if (const auto slice = ov::as_type_ptr<ov::op::v8::Slice>(node)) {
+                const auto start_c = ov::util::get_constant_from_source(slice->input_value(1));
+                const auto stop_c = ov::util::get_constant_from_source(slice->input_value(2));
+                const auto step_c = ov::util::get_constant_from_source(slice->input_value(3));
+                if (!start_c || !stop_c || !step_c) {
+                    return false;
+                }
+                const auto starts = start_c->cast_vector<int64_t>();
+                const auto stops = stop_c->cast_vector<int64_t>();
+                const auto steps = step_c->cast_vector<int64_t>();
+                if (starts.size() != stops.size() || starts.size() != steps.size()) {
+                    return false;
+                }
+
+                std::vector<int64_t> axes;
+                if (slice->get_input_size() == 5) {
+                    const auto axes_c = ov::util::get_constant_from_source(slice->input_value(4));
+                    if (!axes_c) {
+                        return false;
+                    }
+                    axes = axes_c->cast_vector<int64_t>();
+                    if (axes.size() != starts.size()) {
+                        return false;
+                    }
+                } else {
+                    axes.resize(starts.size());
+                    std::iota(axes.begin(), axes.end(), int64_t{0});
+                }
+
+                const int64_t max_int = slice->get_input_element_type(2) == ov::element::i32 ? std::numeric_limits<int32_t>::max()
+                                                                                             : std::numeric_limits<int64_t>::max();
+                for (size_t i = 0; i < axes.size(); ++i) {
+                    const int64_t axis = axes[i] < 0 ? axes[i] + rank : axes[i];
+                    if (axis < 0 || axis >= rank || steps[i] != 1) {
+                        return false;
+                    }
+                    if (starts[i] == 0 && stops[i] >= max_int) {
+                        continue;
+                    }
+                    if (!in_ps[axis].is_static()) {
+                        return false;
+                    }
+                    const int64_t dim_len = in_ps[axis].get_length();
+                    if (clamp_bound(starts[i], dim_len) != 0 || clamp_bound(stops[i], dim_len) != dim_len) {
+                        return false;
+                    }
+                }
+                return ov::replace_output_update_name(slice->output(0), slice->input_value(0));
+            }
+
+            if (const auto ss = ov::as_type_ptr<ov::op::v1::StridedSlice>(node)) {
+                auto all_zero = [](const std::vector<int64_t>& mask) {
+                    return std::all_of(mask.begin(), mask.end(), [](int64_t v) {
+                        return v == 0;
+                    });
+                };
+                if (!all_zero(ss->get_shrink_axis_mask()) || !all_zero(ss->get_new_axis_mask()) || !all_zero(ss->get_ellipsis_mask())) {
+                    return false;
+                }
+                if (ss->get_input_size() == 4 && !ov::op::util::is_constant_and_all_values_equal_int(ss->input_value(3), 1)) {
+                    return false;
+                }
+
+                const auto begin_c = ov::util::get_constant_from_source(ss->input_value(1));
+                const auto end_c = ov::util::get_constant_from_source(ss->input_value(2));
+                if (!begin_c || !end_c) {
+                    return false;
+                }
+                const auto begins = begin_c->cast_vector<int64_t>();
+                const auto ends = end_c->cast_vector<int64_t>();
+                const auto& begin_mask = ss->get_begin_mask();
+                const auto& end_mask = ss->get_end_mask();
+                const size_t num_sliced = std::max(begins.size(), ends.size());
+                if (static_cast<int64_t>(num_sliced) > rank) {
+                    return false;
+                }
+
+                const int64_t max_int = ss->get_input_element_type(2) == ov::element::i32 ? std::numeric_limits<int32_t>::max()
+                                                                                          : std::numeric_limits<int64_t>::max();
+                for (size_t i = 0; i < num_sliced; ++i) {
+                    const bool b_ignored = (i >= begins.size()) || (i < begin_mask.size() && begin_mask[i] != 0);
+                    const bool e_ignored = (i >= ends.size()) || (i < end_mask.size() && end_mask[i] != 0);
+                    const bool start_is_zero = b_ignored || begins[i] == 0;
+                    const bool end_is_max = e_ignored || ends[i] >= max_int;
+                    if (start_is_zero && end_is_max) {
+                        continue;
+                    }
+                    if (!in_ps[i].is_static()) {
+                        return false;
+                    }
+                    const int64_t dim_len = in_ps[i].get_length();
+                    if (!b_ignored && clamp_bound(begins[i], dim_len) != 0) {
+                        return false;
+                    }
+                    if (!e_ignored && clamp_bound(ends[i], dim_len) != dim_len) {
+                        return false;
+                    }
+                }
+                return ov::replace_output_update_name(ss->output(0), ss->input_value(0));
+            }
+
+            return false;
+        };
+
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(ptrn, "EliminateIdentitySlice"), callback);
+    }
+};
+
 namespace {
 
 bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
@@ -995,44 +1144,83 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     };
     manager.register_pass<ov::pass::MoveEltwiseUpThroughDataMovScalar>(allowed_data_movement_ops);
 
+    {
+        auto slice_elim = manager.register_pass<ov::pass::GraphRewrite>();
+        slice_elim->add_matcher<ov::pass::EliminateSlice>();
+        slice_elim->add_matcher<ov::pass::EliminateStridedSlice>();
+        slice_elim->add_matcher<ov::intel_gpu::EliminateIdentitySlice>();
+    }
+
     manager.register_pass<ov::pass::RoPEFusion>(true);
     manager.register_pass<ov::pass::FuseQSAIndexer>(true);
     manager.register_pass<ov::pass::FuseQSAIndexerQuery>();
-    manager.register_pass<ov::intel_gpu::FuseRoPEInputDeinterleave>();
     pass_config->disable<ov::pass::RoPEFusionGPTJ>();
     pass_config->disable<ov::pass::RoPEFusionIOSlicing>();
     pass_config->disable<ov::pass::RoPEShareCosSin>();
+    manager.run_passes(func);
 
-    manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecision>();
-    manager.register_pass<ov::intel_gpu::FuseAtan2Decomposed>();
-    manager.register_pass<ov::intel_gpu::SwooshFusion>();
-    manager.register_pass<ov::intel_gpu::SwiGluFusionWithClamp>();
+    ov::pass::Manager post_qsa_manager("GPU:ActivationsScalingPostQSA");
+    post_qsa_manager.set_per_pass_validation(false);
+    auto post_qsa_pass_config = post_qsa_manager.get_pass_config();
+    post_qsa_pass_config->set_callback<ov::pass::RoPEFusionIOSlicing>([](const std::shared_ptr<const ov::Node>& root) -> bool {
+        if (!root || root->get_output_size() != 1) {
+            return false;
+        }
+        std::deque<const ov::Node*> worklist{root.get()};
+        std::unordered_set<const ov::Node*> visited{root.get()};
+        while (!worklist.empty()) {
+            const auto* cur = worklist.front();
+            worklist.pop_front();
+            for (const auto& target_in : cur->output(0).get_target_inputs()) {
+                const auto* user = target_in.get_node();
+                if (ov::is_type<ov::op::internal::QSAIndexer>(user) || ov::is_type<ov::op::internal::PagedQSAIndexer>(user)) {
+                    return true;
+                }
+                if ((ov::is_type<ov::op::v1::Transpose>(user) || ov::is_type<ov::op::v1::Reshape>(user)) && user->get_output_size() == 1 &&
+                    visited.insert(user).second) {
+                    worklist.push_back(user);
+                }
+            }
+        }
+        return false;
+    });
+    {
+        auto post_qsa_rope = post_qsa_manager.register_pass<ov::pass::GraphRewrite>();
+        post_qsa_rope->add_matcher<ov::pass::RoPEFusionIOSlicing>();
+        post_qsa_rope->add_matcher<ov::pass::RoPEFusionPreprocess>();
+        post_qsa_rope->add_matcher<ov::intel_gpu::FuseRoPEInputDeinterleave>();
+    }
+
+    post_qsa_manager.register_pass<ov::intel_gpu::IncreasePositionIdsPrecision>();
+    post_qsa_manager.register_pass<ov::intel_gpu::FuseAtan2Decomposed>();
+    post_qsa_manager.register_pass<ov::intel_gpu::SwooshFusion>();
+    post_qsa_manager.register_pass<ov::intel_gpu::SwiGluFusionWithClamp>();
 
     // GatedResidual kernel (scalar included) needs the OpenCL subgroup extensions, else a fused node has no implementation.
     // The fusion also hides the Add / MatMul ops that the activation scaling has to rescale, so it is skipped then.
     const bool fp16_activation_scaling = config.get_activations_scale_factor() > 0.F && infer_precision == ov::element::f16;
     if (cldnn::gated_residual_caps::is_device_supported(device_info) && !fp16_activation_scaling) {
-        manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
+        post_qsa_manager.register_pass<ov::intel_gpu::GatedResidualFusion>(cldnn::gated_residual_caps::uses_dpas_kernels(device_info, config));
         // The fusion keeps the scales / zero points in the operation layout [N, G]; the kernels read [G, N].
-        manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
-        manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
+        post_qsa_manager.register_pass<ov::intel_gpu::ConvertGatedResidualScaleLayout>();
+        post_qsa_manager.register_pass<ov::intel_gpu::GatedResidualWriteReadFusion>();
     }
 
     // This Validate is needed for proper data type propagation after applying IncreasePositionIdsPrecision pass
-    manager.register_pass<ov::pass::Validate>();
+    post_qsa_manager.register_pass<ov::pass::Validate>();
 
     // After IncreasePositionIdsPrecision: its patterns match only the 3-input RoPE.
     if (config.get_enable_rms_rope_fusion()) {
-        manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
+        post_qsa_manager.register_pass<ov::intel_gpu::FuseRMSRoPE>();
     }
 
     float activations_scale_factor = config.get_activations_scale_factor();
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
-        manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
+        post_qsa_manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
     }
 
-    manager.run_passes(func);
+    post_qsa_manager.run_passes(func);
 }
 
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
@@ -2058,6 +2246,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::ExpandBroadcastReshapeSDPAFusion>();
         manager.register_pass<ov::intel_gpu::StatelessKVFusion>();
 
+        manager.register_pass<ov::intel_gpu::AWQGLUFusion>();
         manager.register_pass<ov::pass::GLUFusion>();
         // SparseAttention becomes the GPU SparseSDPA op, whose caches IndirectKVCache and KVCacheCompression handle.
         manager.register_pass<ov::intel_gpu::ConvertSparseAttentionToInternal>();

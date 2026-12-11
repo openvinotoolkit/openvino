@@ -151,55 +151,52 @@ std::optional<stateless_kv_runtime_state> stateless_kv_inst::compute_runtime_sta
 }
 
 void stateless_kv_inst::update_shape_info_tensor(const kernel_impl_params& params) {
-    if (!_shape_info_memory) {
-        allocate_shape_info_memory();
-    }
-    mem_lock<int32_t> lock(_shape_info_memory, _network.get_stream());
-    auto* shape_info_ptr = lock.data();
-    size_t offset = 0;
+    write_shape_info_with([&](int32_t* shape_info_ptr) {
+        size_t offset = 0;
 
-    const auto desc = get_typed_desc<stateless_kv>();
-    const auto node_input_layouts = get_node().get_shape_info_input_layouts();
-    for (size_t i = 0; i < get_node().get_dependencies().size(); ++i) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
-        if (i == 0 && !desc->has_pos_idx) {
-            OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv runtime state wasn't initialized during shape update");
+        const auto desc = get_typed_desc<stateless_kv>();
+        const auto node_input_layouts = get_node().get_shape_info_input_layouts();
+        for (size_t i = 0; i < get_node().get_dependencies().size(); ++i) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for input[" << i << "]" << std::endl;
+            if (i == 0 && !desc->has_pos_idx) {
+                OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv runtime state wasn't initialized during shape update");
+                const auto& state = *m_runtime_state;
+                const auto copy_len = state.is_rolling() ? 0 : state.get_new_in_present_offset();
+                const auto past_view = get_input_view(params.get_input_layout(0), desc->concat_axis, 0, copy_len);
+                fill_shape_info_data(past_view, node_input_layouts[i], shape_info_ptr, offset);
+            } else if (i == 1 && !desc->has_pos_idx) {
+                OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv runtime state wasn't initialized during shape update");
+                const auto new_view = m_runtime_state->get_new_input_layout(params.get_input_layout(1), desc->concat_axis);
+                fill_shape_info_data(new_view, node_input_layouts[i], shape_info_ptr, offset);
+            } else {
+                fill_shape_info_data(params.input_layouts[i], node_input_layouts[i], shape_info_ptr, offset);
+            }
+        }
+
+        if (desc->sliding_window_cache) {
+            OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv SWA runtime state wasn't initialized during shape update");
+            OPENVINO_ASSERT(!desc->has_pos_idx);
+            const auto sdpa_past_idx = desc->input.size();
+            OPENVINO_ASSERT(node_input_layouts.size() == sdpa_past_idx + 2);
             const auto& state = *m_runtime_state;
-            const auto copy_len = state.is_rolling() ? 0 : state.get_new_in_present_offset();
-            const auto past_view = get_input_view(params.get_input_layout(0), desc->concat_axis, 0, copy_len);
-            fill_shape_info_data(past_view, node_input_layouts[i], shape_info_ptr, offset);
-        } else if (i == 1 && !desc->has_pos_idx) {
-            OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv runtime state wasn't initialized during shape update");
-            const auto new_view = m_runtime_state->get_new_input_layout(params.get_input_layout(1), desc->concat_axis);
-            fill_shape_info_data(new_view, node_input_layouts[i], shape_info_ptr, offset);
-        } else {
-            fill_shape_info_data(params.input_layouts[i], node_input_layouts[i], shape_info_ptr, offset);
+            if (state.is_capacity_overflow()) {
+                auto past_view = state.get_past_to_sdpa_input_layout(params.get_input_layout(0), desc->concat_axis);
+                GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for SWA sdpa's past input" << std::endl;
+                fill_shape_info_data(past_view, node_input_layouts[sdpa_past_idx], shape_info_ptr, offset);
+            }
+            if (state.is_rolling()) {
+                auto sdpa_view = state.get_sdpa_to_present_input_layout(params.get_output_layout(1), desc->concat_axis);
+                GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for SWA present's sdpa input" << std::endl;
+                fill_shape_info_data(sdpa_view, node_input_layouts[sdpa_past_idx + 1], shape_info_ptr, offset);
+            }
         }
-    }
 
-    if (desc->sliding_window_cache) {
-        OPENVINO_ASSERT(m_runtime_state.has_value(), "[GPU] stateless_kv SWA runtime state wasn't initialized during shape update");
-        OPENVINO_ASSERT(!desc->has_pos_idx);
-        const auto sdpa_past_idx = desc->input.size();
-        OPENVINO_ASSERT(node_input_layouts.size() == sdpa_past_idx + 2);
-        const auto& state = *m_runtime_state;
-        if (state.is_capacity_overflow()) {
-            auto past_view = state.get_past_to_sdpa_input_layout(params.get_input_layout(0), desc->concat_axis);
-            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for SWA sdpa's past input" << std::endl;
-            fill_shape_info_data(past_view, node_input_layouts[sdpa_past_idx], shape_info_ptr, offset);
+        offset = get_node().get_total_shape_info_input_size();
+        for (size_t i = 0; i < get_node().get_output_layouts().size(); ++i) {
+            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
+            fill_shape_info_data(params.output_layouts[i], get_node().get_output_layout(i), shape_info_ptr, offset);
         }
-        if (state.is_rolling()) {
-            auto sdpa_view = state.get_sdpa_to_present_input_layout(params.get_output_layout(1), desc->concat_axis);
-            GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for SWA present's sdpa input" << std::endl;
-            fill_shape_info_data(sdpa_view, node_input_layouts[sdpa_past_idx + 1], shape_info_ptr, offset);
-        }
-    }
-
-    offset = get_node().get_total_shape_info_input_size();
-    for (size_t i = 0; i < get_node().get_output_layouts().size(); ++i) {
-        GPU_DEBUG_TRACE_DETAIL << id() << " : update shape_info for output[" << i << "]" << std::endl;
-        fill_shape_info_data(params.output_layouts[i], get_node().get_output_layout(i), shape_info_ptr, offset);
-    }
+    });
 }
 
 layout stateless_kv_inst::calc_output_layout(const stateless_kv_node& node, kernel_impl_params const& impl_param) {
