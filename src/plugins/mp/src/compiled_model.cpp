@@ -23,7 +23,11 @@ namespace {
 ov::SoPtr<ov::IRemoteContext> make_context(const std::vector<ov::SoPtr<ov::ICompiledModel>>& rank_compiled,
                                            const std::vector<std::string>& device_names) {
     OPENVINO_ASSERT(!rank_compiled.empty(), "[MP] compiled model has no ranks");
-    return {std::make_shared<RemoteContext>(device_names, rank_compiled.front()->get_context()), nullptr};
+    auto context = rank_compiled.front()->get_context();
+    if (!context._so) {
+        context._so = rank_compiled.front()._so;
+    }
+    return {std::make_shared<RemoteContext>(device_names, std::move(context)), nullptr};
 }
 
 std::vector<ov::Output<const ov::Node>> make_inputs(const std::vector<hsm::Port>& ports) {

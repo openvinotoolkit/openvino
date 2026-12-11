@@ -127,7 +127,9 @@ pace the group.
 keeps the one KV head its query heads use, `r / (N / num_kv_heads)`, and an equal share of that
 head's query group. The `N / num_kv_heads` ranks sharing a KV head compute its K/V projections
 alike and keep it in their own KV caches; the GQA expansion of a rank goes to its share of the
-group only. Any other configuration with fewer KV heads than ranks is rejected.
+group only. Any other configuration with fewer KV heads than ranks is rejected, and so is a
+model whose attention blocks would share their KV heads over different numbers of ranks: the KV
+states and the plugin-managed cache describe every block with one such number.
 
 **Fused projections** (one `qkv_proj` split into Q, K and V; one `gate_up_proj` split into gate
 and up): the weight is cut per part, so every rank holds its share of every part,
@@ -330,8 +332,8 @@ others. The work is split in two:
   that runs over those resources: the schedules, the command lists, their
   completion events and the signatures they were recorded from, one set per
   primitive instance. A recorder registers its completion events with the
-  group, which polls them (watchdog), signals them (abort) and waits for the
-  rank's last one before moving its staging.
+  group, which polls them (watchdog) and waits for the rank's last one before
+  moving its staging.
 
 The group makes every collective's lists and completion events when it is
 created, and a recorder takes its set over on first use. Creating them takes time for every
@@ -498,12 +500,14 @@ Because nothing on the host waits for the device any more, a rank that dies
 would hang the group with no deadline to catch it. A watchdog thread, started
 on the first spliced collective, polls the completion events the recordings
 registered and aborts the group if nothing advances within
-`MP_COMMUNICATION_TIMEOUT_MS`. Every abort, whoever declares it, signals every
-event of the group from the host -- peer events, gather ready events and
-completion events -- so the waiting queues drain, and the watchdog repeats that
+`MP_COMMUNICATION_TIMEOUT_MS`. Every abort, whoever declares it, signals from
+the host every event a device waits for -- peer events and gather ready events
+-- so the waiting queues drain, and the watchdog repeats that
 every 10 ms until the group goes away: a peer may still hand over a collective
 it entered before the abort, and every recording resets the events it has waited
-on. With a timeout of 0 the watchdog only does the latter.
+on. With a timeout of 0 the watchdog only does the latter. Completion events
+are left to the devices: a recording reuses or destroys its lists only once
+they have finished, and a host waiting for one gives up when the group aborts.
 What the queues produced is garbage, so the inference that ran into it throws
 once its stream has drained (`Graph::throw_if_collectives_failed()` in
 `SyncInferRequest::wait()`), every later collective throws at once, and binding

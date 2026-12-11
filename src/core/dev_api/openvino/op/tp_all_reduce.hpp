@@ -42,6 +42,7 @@ private:
 }  // namespace ov::op::internal
 
 namespace ov {
+OPENVINO_API
 std::ostream& operator<<(std::ostream& s, const ov::op::internal::ReduceOp& reduce_op);
 
 template <>

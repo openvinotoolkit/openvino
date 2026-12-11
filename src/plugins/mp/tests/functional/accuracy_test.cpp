@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <map>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -213,6 +215,76 @@ TEST_P(TPAccuracyTest, MatchesSingleDeviceAfterKvCacheTrim) {
     parallel.infer();
 
     expect_close(reference.get_output_tensor(0), parallel.get_output_tensor(0));
+}
+
+// A trim may write back a view of the state it read without copying it: set_state() then gets a state that is
+// not dense, and the scatter across the ranks has to follow its strides. Both continue from the reference's
+// trimmed cache, the reference from a dense copy and TP from the view.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceAfterSettingAStridedState) {
+    constexpr size_t trimmed_tokens = 4;
+
+    BlockConfig config;
+    config.stateful = true;
+    auto model = make_transformer_block(config);
+
+    auto [reference, parallel] = compile_both(model);
+
+    auto prefill = make_block_input(config, sequence_length, 1);
+    reference.set_input_tensor(prefill);
+    parallel.set_input_tensor(prefill);
+    reference.infer();
+    parallel.infer();
+
+    std::map<std::string, ov::VariableState> parallel_states;
+    for (auto&& state : parallel.query_state())
+        parallel_states.emplace(state.get_name(), state);
+    for (auto&& state : reference.query_state()) {
+        auto cached = to_host(state.get_state());
+        auto shape = cached.get_shape();
+        shape[2] -= trimmed_tokens;
+        ov::Tensor view(cached, ov::Coordinate(shape.size(), 0), ov::Coordinate(shape));
+        ASSERT_FALSE(view.is_continuous()) << state.get_name();
+        ov::Tensor dense(view.get_element_type(), shape);
+        view.copy_to(dense);
+
+        state.set_state(dense);
+        const auto found = parallel_states.find(state.get_name());
+        ASSERT_NE(found, parallel_states.end()) << state.get_name();
+        found->second.set_state(view);
+    }
+
+    auto next = make_block_input(config, 1, 2);
+    reference.set_input_tensor(next);
+    parallel.set_input_tensor(next);
+    reference.infer();
+    parallel.infer();
+
+    expect_close(reference.get_output_tensor(0), parallel.get_output_tensor(0));
+}
+
+// A small input is staged into the rank devices' host memory. A view of a wider tensor has to be staged by its
+// strides, not as the bytes that follow its first element.
+TEST_P(TPAccuracyTest, MatchesSingleDeviceOnAStridedInput) {
+    BlockConfig config;
+    auto model = make_transformer_block(config);
+
+    auto [reference, parallel] = compile_both(model);
+
+    constexpr size_t tokens = 4;  // [1, 4, 256] f32: 4 KiB, which is staged by default
+    const auto dense = make_block_input(config, tokens);
+    // Each token in the first half of a row twice as wide; the second half holds a value the input never has.
+    ov::Tensor wide(ov::element::f32, ov::Shape{1, tokens, 2 * config.hidden});
+    std::fill_n(wide.data<float>(), wide.get_size(), 8.0f);
+    ov::Tensor view(wide, ov::Coordinate{0, 0, 0}, ov::Coordinate{1, tokens, config.hidden});
+    ASSERT_FALSE(view.is_continuous());
+    dense.copy_to(view);
+
+    reference.set_input_tensor(dense);
+    parallel.set_input_tensor(view);
+    reference.infer();
+    parallel.infer();
+
+    expect_close(to_host(reference.get_output_tensor(0)), to_host(parallel.get_output_tensor(0)));
 }
 
 // Three groups of 64 per rank in the MLP: the packed u4 zero points of the down projection are cut

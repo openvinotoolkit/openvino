@@ -45,8 +45,8 @@ ov_add_plugin(NAME ${TARGET_NAME}
               ADD_CLANG_FORMAT)
 
 target_include_directories(${TARGET_NAME}
-    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 if(ENABLE_MP_DEBUG_CAPS)
     target_compile_definitions(${TARGET_NAME} PRIVATE MP_DEBUG_CONFIG=1)

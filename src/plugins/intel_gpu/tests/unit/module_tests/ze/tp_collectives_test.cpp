@@ -1900,6 +1900,41 @@ TEST_F(TPCollectivesTest, AbortReleasesAPeerWaitingOnTheDevice) {
     ov::zeEventPoolDestroy(pool);
 }
 
+// An abort releases what the devices wait for, never a splice's completion event: the event has to keep
+// meaning that the device is done with the list, since reusing or destroying the list relies on it. A host
+// waiting for one still gets out, with an exception.
+TEST_F(TPCollectivesTest, AbortEndsASpliceWaitWithoutFinishingTheSplice) {
+    Watchdog watchdog(30);
+    auto shared = make_shared_ctx(2);
+    // No timeout: only the abort can end the wait.
+    auto group = std::make_shared<GroupState>(shared, 2, 1, std::chrono::milliseconds{0});
+
+    ze_event_pool_desc_t epd{ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, nullptr, ZE_EVENT_POOL_FLAG_HOST_VISIBLE, 1};
+    ze_event_pool_handle_t pool = nullptr;
+    ze_device_handle_t dev0 = shared->devices[0];
+    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventPoolCreate(shared->context, &epd, 1, &dev0, &pool));
+    ze_event_desc_t ed{ZE_STRUCTURE_TYPE_EVENT_DESC, nullptr, 0, ZE_EVENT_SCOPE_FLAG_HOST, ZE_EVENT_SCOPE_FLAG_HOST};
+    cldnn::ze::mp::Splice splice;
+    ASSERT_EQ(ZE_RESULT_SUCCESS, ov::zeEventCreate(pool, &ed, &splice.done));
+    splice.in_flight.store(1);
+    group->track(&splice);
+
+    std::thread waiter([&] {
+        EXPECT_THROW(group->wait_splice(splice, 0, 0), ov::Exception);
+    });
+    // Give the waiter time to block on the event before aborting.
+    std::this_thread::sleep_for(std::chrono::milliseconds{200});
+    group->abort_all("test-initiated abort");
+    waiter.join();
+
+    EXPECT_EQ(ZE_RESULT_NOT_READY, ov::zeEventQueryStatus(splice.done));
+
+    group->untrack(0, &splice);
+    group.reset();
+    ov::zeEventDestroy(splice.done);
+    ov::zeEventPoolDestroy(pool);
+}
+
 // A finished collective stays handed over until its recording runs again, so a
 // group idling between inferences has splices out that are all done. That is
 // an idle group, not a stuck one.

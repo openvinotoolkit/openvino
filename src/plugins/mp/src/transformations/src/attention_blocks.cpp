@@ -131,6 +131,11 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
                     "N % KV heads == 0 and Q heads % N == 0). Every rank takes an equal share of the attention heads.");
     if (world_size > g.kv_heads)
         g.replicas = static_cast<uint32_t>(world_size / g.kv_heads);
+    // The KV states and the plugin-managed cache describe every block with the first block's replication.
+    OPENVINO_ASSERT(report.attention_blocks == 0 || g.replicas == report.kv_replicas,
+                    "[MP][TP] '", attention->get_friendly_name(), "' has ", g.kv_heads, " KV heads, each held by ",
+                    g.replicas, " of ", world_size, " ranks, while an earlier attention block's are each held by ",
+                    report.kv_replicas, "; the attention blocks of a model must share their KV heads alike");
 
     // Every rank owns whole query groups, or with fewer KV heads than ranks an equal share of one
     // group, next to the KV head(s) that group uses.
