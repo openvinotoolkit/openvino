@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-08-53-30-000-48745247253",
+  "timestamp": "2026-12-11T08:53:30Z",
+  "run_id": "48745247253",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48745247253",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "41005",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/41005",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "ARM CPU functional test conv_fq.cpp fails to compile: no match for operator<< on pair<PartialShape, vector<Shape>>",
+  "signature": "no match for operator<< operand types are std::basic_ostream<char> and const std::pair<ov::PartialShape, std::vector<ov::Shape>>|Code Issue",
+  "signature_hash": "c421f352d6e444cb",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Cmake build - OpenVINO: conv_fq.cpp.o fails with 'no match for operator<<' at conv_fq.cpp:401 and :505"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exits 1 because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "conv_fq.cpp:401:26: error: no match for 'operator<<' (operand types are 'std::basic_ostream<char>' and 'const std::pair<ov::PartialShape, std::vector<ov::Shape> >')",
+    "conv_fq.cpp:505:26: error: no match for 'operator<<' ... results << \"IS=\" << inputShape << \"_perChannelOutput=\" << perChannelOutput;",
+    "ninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "Deterministic compile error in the ARM-only CPU functional test src/plugins/intel_cpu/tests/functional/custom/subgraph_tests/src/arm/conv_fq.cpp (ConvZeroPointAndNonFoldableFQ / ConvInt8AndNonFoldableFQ getTestCaseName). The PR under test only changes src/plugins/intel_gpu/src/runtime/ocl/ocl_stream.cpp, so it is unrelated. The failing code is already in the merge-group base (the same error was recorded for PRs 40383 and 39662 earlier); the anonymous-namespace operator<<(ConvType) in ov::test hides ov::test::operator<<(std::ostream&, const InputShape&) for unqualified lookup, so streaming an InputShape fails. Master is effectively broken for ARM64 merge-queue builds until conv_fq.cpp is fixed.",
+  "reproduction_steps": "Build ov_cpu_func_tests for Linux ARM64 (GCC 11, ENABLE_TESTS=ON) on the merge-group commit; conv_fq.cpp.o fails to compile.",
+  "recommended_actions": [
+    "Fix conv_fq.cpp: add 'using ov::test::operator<<;' in the anonymous namespace or move operator<<(ConvType) out of it.",
+    "Re-queue PR 41005 after the base is fixed; no change needed in the PR itself."
+  ],
+  "prevention_strategies": "Compile ARM-only CPU functional tests in pre-merge CI for PRs touching the arm tests directory; avoid anonymous-namespace operator<< overloads that hide enclosing-namespace overloads.",
+  "historical_context": "Third occurrence of signature c421f352d6e444cb (runs 48588063061, 48742168636 and this one); different PRs each time, indicating a persistent base breakage."
+}
