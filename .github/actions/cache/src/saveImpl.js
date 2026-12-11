@@ -33,13 +33,17 @@ async function save() {
       return;
     }
 
+    // tar v8 silently creates an empty archive when cwd does not exist
+    if (!(await checkFileExists(toCachePath))) {
+      throw new Error(`Path to cache ${toCachePath} does not exist`);
+    }
+
     core.info(`Preparing cache archive ${tarName}`);
-    tar.c(
+    tar.createSync(
       {
         gzip: true,
         file: tarName,
-        cwd: toCachePath,
-        sync: true
+        cwd: toCachePath
       },
       ['.']
     );
