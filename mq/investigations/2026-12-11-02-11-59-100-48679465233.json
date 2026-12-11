@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-02-11-59-100-48679465233",
+  "timestamp": "2026-12-11T02:11:59Z",
+  "run_id": "48679465233",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48679465233",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40987",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40987",
+  "author": "dependabot[bot]",
+  "category": "Infrastructure",
+  "title": "TensorFlow Hub cache rename denied during Windows NPU model loading",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "Step 'TensorFlow Models Tests - NPU compile-only (convert_model)' (step 12) fails: TF Hub cannot rename its temp module directory (Access is denied) during hub.load of imagenet/efficientnet_v2_imagenet1k_b0/feature_vector"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job 'Check status of all jobs' fails because NPU Models Tests / 5020 failed"
+    }
+  ],
+  "key_errors": [
+    "E           UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\e47a9915fb5dcb706452428f29d3fc735fe0687c.299f8daa842e493584b6d38d682c4ab9.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\e47a9915fb5dcb706452428f29d3fc735fe0687c : Access is denied.",
+    "E           ; Input/output error",
+    "tensorflow_hub\\resolver.py, line 433, in atomic_download: tf.compat.v1.gfile.Rename(tmp_dir, module_dir)",
+    "install\\tests\\model_hub_tests\\models_hub_common\\multiprocessing_utils.py:73: ProcessError",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 146.74s (0:02:26) ="
+  ],
+  "root_cause": "In NPU Models Tests / 5020, step 'TensorFlow Models Tests - NPU compile-only (convert_model)' (step 12, exit code 1) ran test_convert_model_precommit[NPU-imagenet/efficientnet_v2_imagenet1k_b0/feature_vector]. The failure occurs in hub.load, before any OpenVINO conversion or NPU compilation: TensorFlow Hub resolver.py:433 atomic_download calls tf.compat.v1.gfile.Rename to publish the downloaded temp directory into the per-user Temp tfhub_modules folder. Windows returned 'Access is denied', surfaced as UnknownError / Input/output error. The following read_model step in the same job passed (1 passed, 4 skipped). The logs cannot tell whether this is a transient lock or concurrent access on the shared runner temp cache, or a persistent permission problem on the destination. The PR changes only four workflow files (Dependabot GitHub Actions bumps in code_snippets.yml, job_build_windows.yml, mac_arm64.yml and windows_arm64_vs2022_release.yml) and cannot plausibly affect TF Hub. Hugging Face proxy read timeouts appear in the same job but are not the failing error.",
+  "reproduction_steps": "N/A (requires the Windows NPU runner aks-win-4-cores-8gb-test with the shared per-user TF Hub cache; not reproducible outside CI)",
+  "recommended_actions": [
+    "Re-run the failed jobs of attempt 1 of run 48679465233 (requested via remediate_transient_failure; the job re-runs or re-queues depending on live queue status).",
+    "Point TF Hub at a job-private writable cache on the Windows NPU model-hub step (TFHUB_CACHE_DIR, as job_tensorflow_models_tests.yml already does on Linux/AKS), so the rename does not hit the shared %TEMP%\\tfhub_modules folder.",
+    "Check the aks-win-4-cores-8gb-test runner for antivirus or other processes holding locks on %TEMP%\\tfhub_modules.",
+    "Track the recurrence of signature 6045e62488e3bf4e (now 6 occurrences since 2026-12-01 across several PRs) with infrastructure owners."
+  ],
+  "prevention_strategies": "Use a job-private TF Hub cache directory on Windows NPU runners and clean stale tfhub_modules temp directories before each test job. Consider a bounded retry around hub.load in model-hub test fixtures for transient Windows file-system errors.",
+  "historical_context": "Same signature 6045e62488e3bf4e (Infrastructure) previously recorded 5 times between 2026-12-01 and 2026-12-10 in runs 46734932069, 47790631306, 47940480721, 47957339753 and 48485850279 (PRs 40519, 40663, 38530, 39624). No resolution is recorded in memory; attempt re-runs have been the only remedy so far. Related but distinct signature 3e1b5f493929bf46 (TF Hub Kaggle connection refused, Network) is not this failure."
+}
