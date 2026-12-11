@@ -17,18 +17,6 @@ using namespace ov;
 
 namespace v0 = ov::op::v0;
 
-namespace {
-bool has_f32_tensors(const std::shared_ptr<ov::Model>& model) {
-    const auto ops = model->get_ops();
-    return std::any_of(ops.begin(), ops.end(), [](const std::shared_ptr<Node>& node) {
-        const auto outputs = node->outputs();
-        return std::any_of(outputs.begin(), outputs.end(), [](const Output<Node>& output) {
-            return output.get_element_type() == element::f32;
-        });
-    });
-}
-}  // namespace
-
 bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(AlignMixedFP32FP16Types);
     bool is_changed = false;
@@ -41,10 +29,6 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
         }
     }
 
-    // There is nothing to align in a model without f32 tensors: ConvertPrecision(f32 -> f16) doesn't change it
-    if (!has_f32_tensors(model)) {
-        return is_changed;
-    }
     std::unordered_set<std::string> new_friendly_names;
 
     auto generate_uniq_name = [&new_friendly_names](const std::string& initial_name) {
