@@ -72,7 +72,7 @@ TEST(SerializeNumericLocaleTest, writes_decimal_point_for_double_attributes) {
 
     const auto data = std::make_shared<op::v0::Parameter>(element::f32, Shape{2, 4});
     const auto axes = op::v0::Constant::create(element::i64, Shape{1}, {1});
-    const auto mvn = std::make_shared<op::v6::MVN>(data, axes, true, 0.125, op::MVNEpsMode::INSIDE_SQRT);
+    const auto mvn = std::make_shared<op::v6::MVN>(data, axes, true, 0.125f, op::MVNEpsMode::INSIDE_SQRT);
     const auto model = std::make_shared<Model>(OutputVector{mvn}, ParameterVector{data});
     std::ostringstream xml;
     std::ostringstream weights;
