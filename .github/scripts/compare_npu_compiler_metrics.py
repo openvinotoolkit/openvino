@@ -104,7 +104,13 @@ def compare(baseline: dict, current: dict, thresholds: dict[str, float], baselin
             statuses = {m["status"] for m in metrics.values()}
             entry["metrics"] = metrics
             entry["status"] = (
-                "regressed" if "regressed" in statuses else "improved" if "improved" in statuses else "unchanged"
+                "regressed"
+                if "regressed" in statuses
+                else "improved"
+                if "improved" in statuses
+                else "no_data"
+                if statuses == {"no_data"}
+                else "unchanged"
             )
         entries.append(entry)
     return entries
@@ -131,7 +137,7 @@ def format_cell(metric: dict) -> str:
 
 
 def render_summary(entries: list[dict], title: str) -> str:
-    counts = {status: 0 for status in ("regressed", "improved", "unchanged", "new", "removed")}
+    counts = {status: 0 for status in ("regressed", "improved", "unchanged", "no_data", "new", "removed")}
     for entry in entries:
         counts[entry["status"]] += 1
     lines = [

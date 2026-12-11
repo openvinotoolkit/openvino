@@ -183,7 +183,7 @@ def main() -> None:
                 raise SystemExit(f"Existing test-type bucket for '{args.framework}/{args.test_type}' is not a JSON object")
             current_model = case.group("model")
             models.setdefault(current_model, default_metrics())
-            continue
+            # With -s a compiler message can follow the node ID on the same line, so fall through.
 
         if current_model is None or models is None:
             continue

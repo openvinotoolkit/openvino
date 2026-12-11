@@ -80,16 +80,18 @@ runs:
       run: |
         $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json"; "X-GitHub-Api-Version" = "2022-11-28" }
         $api = "https://api.github.com/repos/$env:REPO/actions"
-        $runsUrl = "$api/workflows/$env:WORKFLOW/runs?branch=$env:BRANCH&event=$env:EVENT&status=success&per_page=15"
-        $runs = (Invoke-RestMethod -Headers $headers -Uri $runsUrl).workflow_runs
-        Write-Host "Cache has no baseline; searching $($runs.Count) successful '$env:WORKFLOW' runs on '$env:BRANCH' ($env:EVENT) for artifact '$env:ARTIFACT'"
+        # One call lists the newest artifacts of that name; each candidate run is then checked
+        # (successful, right workflow and event) until one has the file. This keeps API usage
+        # small: typically 1 listing + 1 run lookup + the download.
+        $listUrl = "$api/artifacts?name=$env:ARTIFACT&per_page=30"
+        $candidates = (Invoke-RestMethod -Headers $headers -Uri $listUrl).artifacts |
+          Where-Object { -not $_.expired -and $_.workflow_run.head_branch -eq $env:BRANCH -and $_.workflow_run.id -ne [long]$env:GITHUB_RUN_ID }
+        Write-Host "Cache has no baseline; checking up to 15 of $(@($candidates).Count) '$env:ARTIFACT' artifacts from '$env:BRANCH' ($env:EVENT) runs of '$env:WORKFLOW'"
 
         $tmp = Join-Path $env:RUNNER_TEMP "npu_baseline_artifact"
-        foreach ($run in $runs) {
-          if ($run.id -eq [long]$env:GITHUB_RUN_ID) { continue }
-          $artifacts = (Invoke-RestMethod -Headers $headers -Uri "$api/runs/$($run.id)/artifacts?name=$env:ARTIFACT").artifacts
-          $artifact = $artifacts | Where-Object { -not $_.expired } | Select-Object -First 1
-          if (-not $artifact) { continue }
+        foreach ($artifact in @($candidates) | Select-Object -First 15) {
+          $run = Invoke-RestMethod -Headers $headers -Uri "$api/runs/$($artifact.workflow_run.id)"
+          if ($run.conclusion -ne "success" -or $run.event -ne $env:EVENT -or -not $run.path.EndsWith($env:WORKFLOW)) { continue }
 
           # The archive URL redirects to a pre-signed storage URL, which must be fetched without the token.
           # Invoke-WebRequest throws on the 302 when redirects are disabled, so use HttpClient.
@@ -150,7 +152,9 @@ runs:
       shell: pwsh
       run: |
         $current = "${{ inputs.metrics-dir }}\TEST-npu_compiler_${{ inputs.platform }}.json"
-        if (Test-Path $current) {
+        if (Test-Path "${{ inputs.metrics-dir }}\TEST-npu_compiler_parser_failed") {
+          Write-Host "::warning::The metrics parser failed in this run; the baseline is not updated."
+        } elseif (Test-Path $current) {
           New-Item -ItemType Directory -Force "${{ inputs.metrics-dir }}\npu_baseline" | Out-Null
           Copy-Item $current "${{ inputs.metrics-dir }}\npu_baseline\" -ErrorAction Stop
           "staged=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

@@ -137,6 +137,8 @@ jobs:
       # platform -> framework -> test_type -> model -> metrics.
       # NOTE (cmd.exe): the pytest exit code must be captured on its own line
       # immediately after pytest - both `type` and `python3` reset %ERRORLEVEL%.
+      # A parser failure never fails the tests; it drops a TEST-npu_compiler_parser_failed marker
+      # (checked on its own line right after the parser) so the baseline is not published.
       # `type` prints the captured log back to the Actions console (the redirect
       # would otherwise hide the test output).
 
@@ -161,6 +163,10 @@ jobs:
             --test-type convert_model ^
             --input ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_tf_convert_model_%NPU_PLATFORM%.log ^
             --output ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_%NPU_PLATFORM%.json
+          if errorlevel 1 (
+            echo ::warning::NPU compiler metrics parser failed; the baseline will not be updated by this run
+            echo failed> ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_parser_failed
+          )
           exit /b %PYTEST_EXIT_CODE%
 
       - name: TensorFlow Models Tests - NPU compile-only (read_model)
@@ -179,6 +185,10 @@ jobs:
             --test-type read_model ^
             --input ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_tf_read_model_%NPU_PLATFORM%.log ^
             --output ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_%NPU_PLATFORM%.json
+          if errorlevel 1 (
+            echo ::warning::NPU compiler metrics parser failed; the baseline will not be updated by this run
+            echo failed> ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_parser_failed
+          )
           exit /b %PYTEST_EXIT_CODE%
 
       # --- JAX ----------------------------------------------------------------
@@ -202,6 +212,10 @@ jobs:
             --test-type jax ^
             --input ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_jax_%NPU_PLATFORM%.log ^
             --output ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_%NPU_PLATFORM%.json
+          if errorlevel 1 (
+            echo ::warning::NPU compiler metrics parser failed; the baseline will not be updated by this run
+            echo failed> ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_parser_failed
+          )
           exit /b %PYTEST_EXIT_CODE%
 
       # --- PyTorch (runs after TF/JAX within the same leg) --------------------
@@ -229,6 +243,10 @@ jobs:
             --test-type pt_npu_models ^
             --input ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_pt_npu_models_%NPU_PLATFORM%.log ^
             --output ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_%NPU_PLATFORM%.json
+          if errorlevel 1 (
+            echo ::warning::NPU compiler metrics parser failed; the baseline will not be updated by this run
+            echo failed> ${{ env.INSTALL_TEST_DIR }}\TEST-npu_compiler_parser_failed
+          )
           exit /b %PYTEST_EXIT_CODE%
 
       # Report-only comparison with the restored baseline. On pushes to master this also
