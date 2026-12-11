@@ -178,7 +178,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     auto shared_reshaped_m = optional<ov::op::v1::Reshape>({shared_gated_m, any_input()});
     auto root = wrap_type<ov::op::v1::Add>({moe_reshaped_m, shared_reshaped_m});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [=, this](ov::pass::pattern::Matcher& m) {
         const auto& pm = m.get_pattern_value_map();
         const auto root_node = m.get_match_root();
         const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(pm.at(moe_m).get_node_shared_ptr());
