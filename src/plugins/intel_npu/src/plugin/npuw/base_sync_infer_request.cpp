@@ -17,6 +17,7 @@
 #include "logging.hpp"
 #include "moe/moe_subgraph.hpp"
 #include "openvino/core/parallel.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 #include "util.hpp"
 
 ov::npuw::IBaseInferRequest::IBaseInferRequest(const std::shared_ptr<ov::npuw::CompiledModel>& compiled_model)
@@ -142,6 +143,10 @@ bool ov::npuw::IBaseInferRequest::is_stored(const ov::Output<const ov::Node>& po
 
 void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const ov::Node>& port,
                                                           const ov::SoPtr<ov::ITensor>& tensor) {
+    // Remote tensors do not expose a host pointer for allocation checks.
+    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr)) {
+        return;
+    }
     for (std::size_t i = 0; i < m_npuw_model->inputs().size(); ++i) {
         if (m_npuw_model->inputs()[i] == port) {
             // This is a tricky case:

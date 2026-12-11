@@ -10,6 +10,8 @@
 #include <limits>
 #include <regex>
 
+#include "host_mask_templates.hpp"
+#include "host_mask_tensor.hpp"
 #include "infer_request_utils.hpp"
 #include "kv_cache_sliding_window_manager.hpp"
 #include "llm_block_kvcache_strategy.hpp"
@@ -606,6 +608,40 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
             auto res = m_prefill_out_ports.emplace(name, output_port);
             OPENVINO_ASSERT(res.second, "Duplicate prefill output tensor name across ports: ", name);
         }
+    }
+
+    bool host_row_initialized = false;
+    for (const auto& input_port : m_prefill_request->get_compiled_model()->inputs()) {
+        const auto dtype = input_port.get_element_type();
+        const auto& partial_shape = input_port.get_partial_shape();
+        if ((dtype != ov::element::f16 && dtype != ov::element::f32) || !partial_shape.is_static() ||
+            partial_shape.rank().get_length() != 4) {
+            continue;
+        }
+        const auto& shape = input_port.get_shape();
+        if (!input_port.get_names().count(hfa_host_mask_input_name(dtype, shape[2]))) {
+            continue;
+        }
+        const auto chunk_length = compiled_model->m_prefill_chunk_size;
+        const auto row = m_prefill_request->get_tensor(m_prefill_in_ports.at(layer_names::attention_mask));
+        OPENVINO_ASSERT(shape.size() == 4 && shape[0] == 1 && shape[1] == 1 && shape[2] > 0 &&
+                            shape[3] == row->get_size() && shape[2] <= chunk_length && chunk_length < shape[3],
+                        "NPUW_ATTN_HFA_HOST_MASK: invalid host mask input shape");
+        if (!host_row_initialized) {
+            ov::npuw::util::fill_tensor_bytes(row, 0u);
+            host_row_initialized = true;
+        }
+        auto tensor = std::make_shared<runtime::host_flash_attention::HostMaskTensor>(
+            dtype,
+            shape,
+            chunk_length,
+            [row]() {
+                return row;
+            },
+            [this]() {
+                return m_prefill_base_request->get_history_size();
+            });
+        m_prefill_request->set_tensor(input_port, {tensor, {}});
     }
 
     // NOTE: Granite-4.0-h-micro uses no Positional Encoding, it doesn't need it because

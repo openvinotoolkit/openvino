@@ -17,12 +17,15 @@
 #include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
+#include "host_mask_catalogue_models.hpp"
+#include "host_mask_templates.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "llm_test_helpers.hpp"
 #include "moe_transformations/moe_topology.hpp"
 #include "npuw_transformations/insert_vocab_sub128.hpp"
 #include "openvino/core/version.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
@@ -452,6 +455,48 @@ protected:
 
     std::shared_ptr<ov::Model> build_llm_model() const {
         return ov::test::npuw::build_llm_test_model();
+    }
+
+    std::shared_ptr<ov::Model> build_host_mask_llm_model() const {
+        auto config = ov::test::npuw::make_test_model_config();
+        config.num_layers = 3;
+        config.num_kv_heads = 2;
+        config.force_gqa_broadcast = true;
+        auto model = ov::test::npuw::build_llm_test_model(config);
+        ov::Output<ov::Node> mask;
+        size_t attention_count = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(node);
+            if (!sdpa) {
+                continue;
+            }
+            if (!mask.get_node()) {
+                auto key = sdpa->get_input_node_shared_ptr(1);
+                while (!ov::is_type<ov::op::v0::Concat>(key)) {
+                    key = key->get_input_node_shared_ptr(0);
+                }
+                mask = ov::test::npuw::host_mask_catalogue::make_mask(ov::test::npuw::host_mask_catalogue::Family::F1,
+                                                                      model->input("attention_mask"),
+                                                                      key->input_value(0),
+                                                                      model->input("input_ids"),
+                                                                      model->input("position_ids"))
+                           .root;
+            }
+            sdpa->input(3).replace_source_output(mask);
+            ++attention_count;
+        }
+        OPENVINO_ASSERT(attention_count == config.num_layers);
+        model->validate_nodes_and_infer_types();
+        return model;
+    }
+
+    static ov::AnyMap host_mask_props() {
+        return {{"NPUW_LLM_SHARED_HEAD", "NO"},
+                {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                {"NPUW_LLM_PREFILL_CHUNK_SIZE", "16"},
+                {"NPUW_LLM_PREFILL_ATTENTION_HINT", "HFA"},
+                {"NPUW_LLM_GENERATE_ATTENTION_HINT", "STATIC"},
+                {"NPUW_ATTN_HFA_FUSED", "NO"}};
     }
 
     std::shared_ptr<ov::Model> build_moe_llm_model() const {
@@ -1134,6 +1179,67 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, HfaAttentionHintsEnableAttentionIsola
         expect_prop(call->props, "NPUW_ATTN_DYN", "YES");
         expect_prop(call->props, "NPUW_ATTN_NO_COPY", "YES");
     }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, HfaHostMaskDefaultKeepsPrefillAttentionBlocks) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+    const auto props = host_mask_props();
+    ASSERT_EQ(props.count("NPUW_ATTN_HFA_HOST_MASK"), 0u);
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_host_mask_llm_model(), props, recorder));
+    const auto& prefill = require_call(recorder, "_prefill");
+    const auto& generate = require_call_containing(recorder, "_kv");
+    expect_prop(prefill.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "attn");
+    expect_missing_prop(generate.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+    EXPECT_TRUE(has_input_name(prefill.model, ov::npuw::NPUW_HFA_HOST_MASK_INPUT));
+    EXPECT_FALSE(has_input_name(generate.model, ov::npuw::NPUW_HFA_HOST_MASK_INPUT));
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, HfaHostMaskOffDoesNotTagPrefillAttentionBlocks) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+    auto props = host_mask_props();
+    props["NPUW_ATTN_HFA_HOST_MASK"] = "NO";
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_host_mask_llm_model(), props, recorder));
+    const auto& prefill = require_call(recorder, "_prefill");
+    const auto& generate = require_call_containing(recorder, "_kv");
+    expect_missing_prop(prefill.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+    expect_missing_prop(generate.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+    EXPECT_FALSE(has_input_name(prefill.model, ov::npuw::NPUW_HFA_HOST_MASK_INPUT));
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, HfaHostMaskKeepsUserTagsWithoutDuplicates) {
+    for (const std::string tags : {"custom", "attn"}) {
+        SCOPED_TRACE(tags);
+        RecordingFactory recorder;
+        std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+        auto props = host_mask_props();
+        props["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = tags;
+
+        ASSERT_NO_THROW(compiled = create_compiled_model(build_host_mask_llm_model(), props, recorder));
+        const auto& prefill = require_call(recorder, "_prefill");
+        const auto& generate = require_call_containing(recorder, "_kv");
+        expect_prop(prefill.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED", tags == "custom" ? "custom,attn" : "attn");
+        expect_prop(generate.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED", tags);
+        EXPECT_TRUE(has_input_name(prefill.model, ov::npuw::NPUW_HFA_HOST_MASK_INPUT));
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, HfaHostMaskWithoutReplacementDoesNotTagPrefillAttentionBlocks) {
+    RecordingFactory recorder;
+    std::unique_ptr<ov::npuw::LLMCompiledModel> compiled;
+    auto props = host_mask_props();
+    props["NPUW_ATTN_HFA_HOST_MASK"] = "YES";
+    props["NPUW_LLM_OPTIMIZE_V_TENSORS"] = "NO";
+
+    ASSERT_NO_THROW(compiled = create_compiled_model(build_host_mask_llm_model(), props, recorder));
+    const auto& prefill = require_call(recorder, "_prefill");
+    const auto& generate = require_call_containing(recorder, "_kv");
+    expect_missing_prop(prefill.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+    expect_missing_prop(generate.props, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+    EXPECT_FALSE(has_input_name(prefill.model, ov::npuw::NPUW_HFA_HOST_MASK_INPUT));
 }
 
 TEST_F(LLMCompiledModelFactoryOptionsTest, MoeModelKeepsHostRoutedStageIntegration) {

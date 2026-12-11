@@ -21,6 +21,7 @@
 #include "../partitioning/patterns/sdpa.hpp"
 #include "../pyramid_attention.hpp"
 #include "../serialization.hpp"
+#include "openvino/runtime/iremote_tensor.hpp"
 
 namespace ov {
 namespace npuw {
@@ -484,6 +485,16 @@ void extract_and_copy_tile(const ov::SoPtr<ov::ITensor>& source_tensor,
         OPENVINO_THROW("HFA tile extraction error: destination tensor for '",
                        tensor_name,
                        "' is not continuous - cannot perform direct copy");
+    }
+
+    if (std::dynamic_pointer_cast<ov::IRemoteTensor>(source_tensor._ptr)) {
+        OPENVINO_ASSERT(source_tensor->get_element_type() == dest_tensor->get_element_type());
+        ov::npuw::util::make_tensor_slice(source_tensor,
+                                          sequence_dim,
+                                          static_cast<uint32_t>(sequence_offset),
+                                          static_cast<uint32_t>(sequence_offset + sequence_length))
+            ->copy_to(dest_tensor._ptr);
+        return;
     }
 
     auto source_view = ov::npuw::util::view(source_tensor, sequence_dim, sequence_offset, sequence_length);
