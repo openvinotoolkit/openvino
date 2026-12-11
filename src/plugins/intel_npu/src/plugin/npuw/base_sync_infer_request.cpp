@@ -89,6 +89,14 @@ ov::SoPtr<ov::ITensor> ov::npuw::IBaseInferRequest::get_tensor(const ov::Output<
     // Output
     for (size_t i = 0; i < m_npuw_model->outputs().size(); i++) {
         if (m_npuw_model->outputs()[i] == port) {
+            if (port.get_partial_shape().is_dynamic()) {
+                const auto& from_submodel = m_npuw_model->m_outputs_to_submodels_outputs.at(i);
+                const auto sub_idx = from_submodel.first;
+                const auto sub_out_idx = from_submodel.second;
+                if (sub_idx < m_subrequests.size() && m_subrequests[sub_idx]) {
+                    return m_subrequests[sub_idx]->get_tensor(m_subrequests[sub_idx]->get_outputs().at(sub_out_idx));
+                }
+            }
             auto tensor = alloc_global_out(i);
             m_port_to_tensor[port] = TensorStorage{tensor, true};
             return m_port_to_tensor.at(port).tensor;
@@ -633,6 +641,9 @@ void ov::npuw::IBaseInferRequest::bind_global_results(std::size_t idx, RqPtr req
         std::size_t result_idx{}, sub_out_idx{};
         std::tie(result_idx, sub_out_idx) = it;
         const auto& g_port = m_npuw_model->outputs()[result_idx];
+        if (g_port.get_partial_shape().is_dynamic() && !is_stored(g_port)) {
+            continue;
+        }
         const auto& s_port = request->get_outputs()[sub_out_idx];
         request->set_tensor(s_port, get_tensor(g_port));
     }

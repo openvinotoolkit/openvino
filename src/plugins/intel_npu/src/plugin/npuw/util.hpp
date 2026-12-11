@@ -52,6 +52,14 @@ std::optional<int64_t> parse_positive_int_env_var(const std::string& str);
 // reaches a Parameter, or gives up (nullptr) if the chain branches or dead-ends.
 std::shared_ptr<ov::op::v0::Parameter> trace_back_to_parameter(std::shared_ptr<ov::Node> node);
 
+// Traces a sequence-length input back to a Parameter ONLY through provably value- and
+// position-preserving ops: lossless integral Convert and constant-auxiliary singleton-dim
+// Reshape/Squeeze/Unsqueeze. Returns nullptr for arithmetic/unary ops (e.g. Abs),
+// narrowing/sign-changing Convert, Transpose, or multi-dim Reshape.
+std::shared_ptr<ov::op::v0::Parameter> trace_back_length_parameter(
+    std::shared_ptr<ov::Node> node,
+    std::optional<int64_t> expected_elements = std::nullopt);
+
 // Forward analog of trace_back_to_parameter(): walks from `output` along pass-through ops
 // until it reaches a Result, or gives up (nullptr) on a branch/dead-end. Used to map a
 // GroupQueryAttention op's present_key/
