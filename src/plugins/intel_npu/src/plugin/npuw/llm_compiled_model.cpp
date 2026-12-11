@@ -974,9 +974,15 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     ov::npuw::ReplaceDeepstackScatterWithAdd().run_on_model(kvcache_model);
 
-    // PhiMoE selects its experts with two TopK(k=1) steps. Replace them with one TopK(k=2), so the
+    // PhiMoE selects its experts with two TopK(k=1) steps. Derive them from one TopK(k=2), so the
     // MoE patterns can find the top-k metadata. This must run before prefill/generate are cloned.
-    ov::npuw::pass::FuseSequentialTopKRouter().run_on_model(kvcache_model);
+    ov::pass::GraphRewrite router_rewrite;
+    router_rewrite.add_matcher<ov::npuw::pass::FuseSequentialTopKRouter>();
+    if (router_rewrite.run_on_model(kvcache_model)) {
+        LOG_INFO("Derived two-step MoE router selection(s) from TopK(k=2)");
+    }
+    // Classify after the rewrite above: it can make a MoE layer visible to the structural detection.
+    const bool is_moe = is_moe_model(kvcache_model);
 
     auto lm_head_model = check_and_cut_lm_head(kvcache_model, m_cfg);
 
@@ -1459,7 +1465,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         m_longrope_tables.rebuild_tables();
     }
 
-    if (is_moe_model(model)) {
+    if (is_moe) {
         // Fold shape-compute chains (ShapeOf→Gather→Concat etc.) in the prefill model before
         // online partitioning runs pattern matching (e.g. GPTOSSRouter).  Must run after
         // ReshapeToStatic has made all shapes static so that ShapeOf bounds are resolvable.
