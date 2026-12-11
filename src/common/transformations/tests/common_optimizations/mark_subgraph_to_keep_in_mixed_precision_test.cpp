@@ -1407,16 +1407,23 @@ protected:
     }
 };
 
-// The matchers of the parent also mark the bodies. Mark must erase these temporary markers (reduceop_path, range_path,
-// fq_path) from the bodies too, as the stale ones affect a later run of the pass.
+// Mark uses temporary rt_info keys (reduceop_path, range_path, fq_path) and erases them at the end of its run. Its
+// matchers also visit the bodies of the parent, so the keys must be erased from the bodies too: a stale key
+// would influence a later run of the pass.
 class MarkAndAlignBodyTests : public MarkAndAlignTests {
 protected:
     void TearDown() override {
+        // Runs the passes and compares like compare(model, model_ref). That comparison takes each rt_info key of the
+        // SECOND model (model_ref) and looks it up in the FIRST one (model). A stale key exists only in `model`
+        // (model_ref is the expected result, where the key is erased), so nothing ever looks it up and it is not
+        // reported.
         MarkAndAlignTests::TearDown();
-        // The comparison in the base TearDown only checks that every rt_info key of model_ref is present in model, so a
-        // stale key in model is not reported. The reverse comparison reports it. InitNodeInfo gives model_ref the
-        // service keys that model has from the fixture (fused_names), which the reverse comparison would miss
-        // otherwise.
+
+        // Compare the other way round: each rt_info key of `model` is looked up in `model_ref`, so a stale key is
+        // reported as missing there. The comparison of the values and of all the other things stays valid.
+        //
+        // `model` got the service keys (fused_names) from InitNodeInfo that the fixture runs on it, and `model_ref`
+        // did not, so these would be reported as missing too: run InitNodeInfo on `model_ref` as well.
         pass::InitNodeInfo().run_on_model(model_ref);
         const auto res = comparator.compare(model_ref, model);
         EXPECT_TRUE(res.valid) << res.message;
