@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -18,6 +19,8 @@
 #include "helper_ops/gguf_constant.hpp"
 #include "op_test_utils.hpp"
 #include "openvino/frontend/gguf/frontend.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/slice.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
@@ -79,8 +82,65 @@ protected:
         ASSERT_TRUE(out);
     }
 
+    void check_file_weight_parity(ov::Core& core, const std::string& device);
+
     std::string m_path;
 };
+
+void GGUFParser::check_file_weight_parity(ov::Core& core, const std::string& device) {
+    constexpr size_t width = 32;
+    constexpr size_t row_bytes = 34;
+    const std::string name = "blk.0.attn_q.weight";
+    std::vector<uint8_t> bytes(2 * row_bytes, 3);
+    std::fill(bytes.begin() + row_bytes, bytes.end(), 6);
+    bytes[0] = bytes[row_bytes] = 0;
+    bytes[1] = bytes[row_bytes + 1] = 0x38;
+    ASSERT_NO_FATAL_FAILURE(write_tensor(name, GGUF_TYPE_Q8_0, width, 2, bytes));
+
+    std::shared_ptr<GGUFConstant> weight;
+    {
+        const auto loaded = get_gguf_data(m_path);
+        weight = std::make_shared<GGUFConstant>(std::get<1>(loaded).at(name));
+    }
+    const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, width});
+    const auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+    projection->set_friendly_name("projection");
+    const auto deferred = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
+    const auto eager = deferred->clone();
+    ASSERT_TRUE(pass::MaterializeGGUFWeights().run_on_model(eager));
+    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(deferred));
+    const auto preserved = projection->get_input_node_shared_ptr(1);
+    ASSERT_TRUE(ov::is_type<ov::op::internal::GGUFFileWeight>(preserved));
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(eager), 0);
+
+    const std::array<float, 2> expected{48.f, 96.f};
+    for (const auto& model : {eager, deferred}) {
+        SCOPED_TRACE(model == eager ? "eager" : "deferred");
+        EXPECT_EQ(core.query_model(model, device).count("projection"), 1);
+        auto request = core.compile_model(model, device).create_infer_request();
+        std::fill_n(request.get_input_tensor().data<float>(), width, 1.f);
+        request.infer();
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), (ov::Shape{1, expected.size()}));
+        EXPECT_TRUE(std::equal(expected.begin(), expected.end(), output.data<const float>()));
+        EXPECT_EQ(projection->get_input_node_shared_ptr(1), preserved);
+    }
+}
+
+TEST_F(GGUFParser, FileWeightEagerDeferredCpuParity) {
+    ov::Core core;
+    check_file_weight_parity(core, "CPU");
+}
+
+TEST_F(GGUFParser, FileWeightEagerDeferredGpuParity) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) {
+            return device == "GPU" || device.find("GPU.") == 0;
+        }))
+        GTEST_SKIP() << "GPU device is not available";
+    check_file_weight_parity(core, "GPU");
+}
 
 TEST_F(GGUFParser, Q8_1PreservesCodesScalesAndIgnoresSumForAllWeightNames) {
     auto bytes = load_npy<uint8_t>("q8_1_qbytes");
