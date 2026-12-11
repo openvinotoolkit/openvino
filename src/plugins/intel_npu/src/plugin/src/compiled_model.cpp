@@ -6,7 +6,6 @@
 
 #include <cinttypes>
 #include <fstream>
-#include <iostream>
 #include <string_view>
 
 #include "async_infer_request.hpp"
@@ -124,12 +123,6 @@ void CompiledModel::export_model(std::ostream& stream) const {
         //  Write blob directly to user's output stream
         std::tie(blobSizesBeforeVersioning, initBlobSizes) = _graph->export_blob(stream);
     }
-
-    std::cout << "Blob export diagnostics: raw_export=" << (rawBlobExportRequested ? "YES" : "NO")
-              << ", compiler_payload=" << blobSizesBeforeVersioning
-              << " bytes, encrypted_payload="
-              << (blobSizeAfterEncryption.has_value() ? std::to_string(blobSizeAfterEncryption.value()) : "NO")
-              << ", metadata_requested=" << (rawBlobExportRequested ? "NO" : "YES") << std::endl;
 
     if (rawBlobExportRequested) {
         return;

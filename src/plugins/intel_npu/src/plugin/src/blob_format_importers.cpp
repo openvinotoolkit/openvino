@@ -4,11 +4,6 @@
 
 #include "blob_format_importers.hpp"
 
-#include <cstdlib>
-#include <iomanip>
-#include <iostream>
-#include <sstream>
-
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/common/parser_factory.hpp"
 #include "intel_npu/config/options.hpp"
@@ -479,19 +474,6 @@ std::unique_ptr<IBlobFormatImporter> create(BlobSource& npu_formatted_blob,
     OPENVINO_ASSERT(input_size > 0, EMPTY_BLOB_MESSAGE);
 
     const Logger logger(HANDLER_FACTORY_LOGGER_NAME.data(), config.get<LOG_LEVEL>());
-    const char* raw_import_env = std::getenv("OV_NPU_IMPORT_RAW_BLOB");
-#ifdef NPU_PLUGIN_DEVELOPER_BUILD
-    constexpr const char* developer_build = "YES";
-#else
-    constexpr const char* developer_build = "NO";
-#endif
-    std::cout << "Blob import diagnostics: size=" << input_size << " bytes, developer_build=" << developer_build
-              << ", raw_import=" << (config.get<IMPORT_RAW_BLOB>() ? "YES" : "NO")
-              << ", disable_version_check=" << (config.get<DISABLE_VERSION_CHECK>() ? "YES" : "NO")
-              << ", raw_path=" << (is_raw_blob ? "YES" : "NO")
-              << ", env_supported=" << (IMPORT_RAW_BLOB::envVar().empty() ? "NO" : "YES")
-              << ", OV_NPU_IMPORT_RAW_BLOB at import=" << (raw_import_env != nullptr ? raw_import_env : "<unset>")
-              << std::endl;
     if (is_raw_blob) {
         logger.info(BLOB_COMPATIBILITY_SKIPPED_MESSAGE.data());
 
@@ -508,14 +490,6 @@ std::unique_ptr<IBlobFormatImporter> create(BlobSource& npu_formatted_blob,
     std::string blob_magic_bytes(MAGIC_BYTES.size(), 0);
     npu_formatted_blob.read_into_buffer(blob_magic_bytes.data(), MAGIC_BYTES.size());
 
-    if (MAGIC_BYTES != blob_magic_bytes) {
-        std::ostringstream footer;
-        footer << std::hex << std::setfill('0');
-        for (const unsigned char byte : blob_magic_bytes) {
-            footer << std::setw(2) << static_cast<unsigned int>(byte);
-        }
-        std::cout << "Blob import diagnostics: footer=0x" << footer.str() << ", expected=0x4f564e5055" << std::endl;
-    }
     OPENVINO_ASSERT(MAGIC_BYTES == blob_magic_bytes, MISSING_METADATA_MESSAGE);
     npu_formatted_blob.seekg(compiler_payload_beginning, std::ios::beg);
 
