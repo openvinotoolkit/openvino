@@ -51,6 +51,23 @@ ov::ICore::~ICore() = default;
 
 namespace {
 
+// Loader failures are std::runtime_error; surface them as ov::Exception for AUTO/MULTI.
+std::shared_ptr<void> load_plugin_library(const std::filesystem::path& lib) {
+    try {
+        return ov::util::load_shared_object(lib);
+    } catch (const std::runtime_error& ex) {
+        OPENVINO_THROW("Failed to load plugin library ", lib, ": ", ex.what());
+    }
+}
+
+void* get_plugin_symbol(const std::shared_ptr<void>& so, const char* symbol_name) {
+    try {
+        return ov::util::get_symbol(so, symbol_name);
+    } catch (const std::runtime_error& ex) {
+        OPENVINO_THROW("Failed to resolve symbol ", symbol_name, " in plugin library: ", ex.what());
+    }
+}
+
 // Probe each present candidate library and merge the devices they report into one canonical
 // device list, deduped by opaque fingerprint. Probe only (no plugin engine constructed).
 std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs) {
@@ -65,11 +82,11 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
         // Only called for a dispatch group (>1 candidate), so a present candidate MUST export the
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
-        auto probe_so = ov::util::load_shared_object(lib);  // load failures propagate as-is
+        auto probe_so = load_plugin_library(lib);
         ov::EnumerateDevicesFunc* probe = nullptr;
         try {
             probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(
-                ov::util::get_symbol(probe_so, ov::enumerate_devices_function));
+                get_plugin_symbol(probe_so, ov::enumerate_devices_function));
         } catch (const std::exception& ex) {
             OPENVINO_THROW("Library ",
                            lib,
@@ -1008,9 +1025,9 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
             desc.primary().m_plugin_create_func(plugin_impl);
             plugin = Plugin{plugin_impl, {}};
         } else {
-            so = ov::util::load_shared_object(desc.primary().m_lib_location);
+            so = load_plugin_library(desc.primary().m_lib_location);
             std::shared_ptr<ov::IPlugin> plugin_impl;
-            reinterpret_cast<ov::CreatePluginFunc*>(ov::util::get_symbol(so, ov::create_plugin_function))(plugin_impl);
+            reinterpret_cast<ov::CreatePluginFunc*>(get_plugin_symbol(so, ov::create_plugin_function))(plugin_impl);
             const auto& plugin_name = plugin_impl->get_device_name();
 
             // Check that device plugin name is the same as requested for HW plugins
@@ -1146,7 +1163,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         std::move(ext.begin(), ext.end(), std::back_inserter(m_plugin_registry.at(device_name).m_extensions));
 
         return m_plugins.emplace(instance_key, plugin).first->second;
-    } catch (const std::runtime_error& ex) {
+    } catch (const ov::Exception& ex) {
         OPENVINO_THROW("Failed to create plugin ",
                        desc.primary().m_lib_location,
                        " for device ",
@@ -2304,9 +2321,12 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             ov::Plugin plugin = get_plugin(deviceNameLocal);
             versions[deviceNameLocal] = plugin.get_version();
         } catch (const ov::Exception& ex) {
-            std::string exception(ex.what());
-            const bool not_registered = exception.find("not registered in the OpenVINO Runtime") != std::string::npos;
-            if (!not_registered && !util::contains(optional_devices, deviceName_)) {
+            if (util::contains(optional_devices, deviceName_)) {
+                OPENVINO_DEBUG("get_versions: skipping AUTO candidate \"",
+                               deviceName_,
+                               "\" because its plugin is unavailable: ",
+                               ex.what());
+            } else if (std::string(ex.what()).find("not registered in the OpenVINO Runtime") == std::string::npos) {
                 throw;
             }
         }

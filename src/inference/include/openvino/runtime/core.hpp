@@ -65,6 +65,8 @@ public:
      * @brief Returns device plugins version information.
      * Device name can be complex and identify multiple devices at once like `HETERO:CPU,GPU`;
      * in this case, std::map contains multiple entries, each per device.
+     * For an `AUTO:` device string, candidates whose plugin cannot be loaded are omitted
+     * from the result so that the remaining candidates are still reported.
      *
      * @param device_name Device name to identify a plugin.
      * @return A vector of versions.

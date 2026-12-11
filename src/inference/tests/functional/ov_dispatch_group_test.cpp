@@ -16,6 +16,8 @@
 
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/util/file_util.hpp"
 
@@ -508,6 +510,43 @@ TEST_F(DispatchGroupTest, register_plugin_append_invalidates_cached_dispatch_map
     // Stale cache would still return "A"; a correctly-invalidated map re-probes and fails.
     OV_EXPECT_THROW(std::ignore = resolved_tag(core), ov::Exception, ::testing::HasSubstr("enumeration probe"));
 }
+
+// A present but corrupt dispatch-group library must not abort AUTO probing with a raw loader error.
+#    if defined(ENABLE_AUTO)
+TEST_F(DispatchGroupTest, auto_skips_corrupt_dispatch_group_candidate) {
+    // Present on disk, but not a loadable shared object.
+    const auto corrupt_lib = ov::util::make_plugin_library_name(
+        ov::util::make_path(ov::test::utils::getExecutableDirectory()),
+        ov::test::utils::generateTestFilePrefix() + "_corrupt_dispatch_candidate" + OV_BUILD_POSTFIX);
+    struct RemoveGuard {
+        std::filesystem::path path;
+        ~RemoveGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } remove_corrupt_lib{corrupt_lib};
+    {
+        std::ofstream f(corrupt_lib, std::ios::binary);
+        f << "not a valid shared object";
+    }
+    ASSERT_TRUE(ov::util::file_exists(corrupt_lib));
+
+    // Two candidates make it a dispatch group, so the probe loads the corrupt one.
+    write_registry({corrupt_lib, candidate_lib("a")});
+    script("0,aa," + std::to_string(SERVABLE), "");
+    ov::Core core;
+    core.register_plugins(xml_path.string());
+
+    const auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 18, 18});
+    const auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
+
+    // The group is skipped and AUTO reports its own error.
+    OV_EXPECT_THROW(std::ignore = core.compile_model(model, "AUTO:" + device),
+                    ov::Exception,
+                    ::testing::HasSubstr("No available device to filter AUTO plugin"));
+}
+#    endif  // ENABLE_AUTO
 
 }  // namespace
 }  // namespace ov::test
