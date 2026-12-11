@@ -65,18 +65,18 @@ cl_int set_kernel_arg(ocl_kernel_type& kernel, uint32_t idx, const cldnn::memory
     }
 
     if (mem->get_layout().format.is_image_2d()) {
-        auto buf = dynamic_cast<const ocl::gpu_image2d*>(mem.get())->get_buffer();
+        auto buf = downcast<const ocl::gpu_image2d>(*mem).get_buffer();
         GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (image) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
         return kernel.setArg(idx, buf);
     }
     if (memory_capabilities::is_usm_type(mem->get_allocation_type())) {
-        const auto* usm_mem = dynamic_cast<const ocl::gpu_usm*>(mem.get());
-        auto buf = usm_mem->get_buffer();
-        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem->get_allocation_type() << ") " << idx << " mem: " << buf.get()
+        const auto& usm_mem = downcast<const ocl::gpu_usm>(*mem);
+        auto buf = usm_mem.get_buffer();
+        GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (" << usm_mem.get_allocation_type() << ") " << idx << " mem: " << buf.get()
                                << " size: " << mem->size() << std::endl;
         return kernel.setArgUsm(idx, buf);
     }
-    auto buf = dynamic_cast<const ocl::gpu_buffer*>(mem.get())->get_buffer();
+    auto buf = downcast<const ocl::gpu_buffer>(*mem).get_buffer();
     GPU_DEBUG_TRACE_DETAIL << "kernel: " << kernel.get() << " set arg (buffer) " << idx << " mem: " << buf.get() << " size: " << mem->size() << std::endl;
     return kernel.setArg(idx, buf);
 }
