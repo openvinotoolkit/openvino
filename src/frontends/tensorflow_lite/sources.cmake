@@ -14,6 +14,7 @@ set(TENSORFLOW_LITE_FRONTEND_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/src/op/conv2d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/conv3d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/depthwise_conv2d.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/op/dynamic_update_slice.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/embedding_lookup.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/fully_connected.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/op/gather.cpp
