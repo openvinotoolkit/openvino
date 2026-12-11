@@ -35,6 +35,7 @@
 #include "gtest/gtest.h"
 #include "onnx_utils.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/less.hpp"
 #include "openvino/op/parameter.hpp"
@@ -8215,6 +8216,108 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float_alpha) {
     auto test_case = ov::test::TestCase(model, s_device);
     test_case.add_input<float>(Shape{4}, {-5.f, -4.25f, -10.f, 7.3f});
     test_case.add_expected_output<float>(Shape{4}, {-2.43337319f, -2.27243678f, -2.89297802f, 7.3f});
+
+    test_case.run();
+}
+
+// Celu-28 allows f16/bf16/f64 inputs; alpha and the helper constants must follow the input type.
+// Expected values are produced by the ONNX 1.23 reference implementation (and match ONNX Runtime for f16/f64).
+static void check_celu_element_type(const std::shared_ptr<ov::Model>& model, const element::Type& type) {
+    EXPECT_EQ(model->get_output_element_type(0), type);
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<op::v0::Convert>(node)) << *node;
+        if (ov::is_type<op::v0::Constant>(node)) {
+            EXPECT_EQ(node->get_output_element_type(0), type) << *node;
+        }
+    }
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_alpha_opset28) {
+    auto model = convert_model("celu_float16_alpha_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{8}, {-8.f, -3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f, 1000.f});
+    test_case.add_expected_output<ov::float16>(
+        Shape{8},
+        {-1.962890625f, -1.5537109375f, -0.787109375f, -0.4423828125f, 0.f, 0.5f, 3.f, 1000.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_float16_opset28) {
+    auto model = convert_model("celu_float16_opset28.onnx");
+    check_celu_element_type(model, element::f16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::float16>(Shape{8}, {-65504.f, -4.f, -1.f, -0.25f, 0.f, 0.25f, 1.f, 65504.f});
+    test_case.add_expected_output<ov::float16>(
+        Shape{8},
+        {-1.f, -0.9814453125f, -0.63232421875f, -0.22119140625f, 0.f, 0.25f, 1.f, 65504.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_alpha_opset28) {
+    auto model = convert_model("celu_bfloat16_alpha_opset28.onnx");
+    check_celu_element_type(model, element::bf16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{8}, {-8.f, -3.f, -1.f, -0.5f, 0.f, 0.5f, 3.f, 1000.f});
+    test_case.add_expected_output<ov::bfloat16>(
+        Shape{8},
+        {-1.9609375f, -1.5546875f, -0.78515625f, -0.443359375f, 0.f, 0.5f, 3.f, 1000.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_bfloat16_opset28) {
+    auto model = convert_model("celu_bfloat16_opset28.onnx");
+    check_celu_element_type(model, element::bf16);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<ov::bfloat16>(Shape{8}, {-1000.f, -4.f, -1.f, -0.25f, 0.f, 0.25f, 1.f, 1000.f});
+    test_case.add_expected_output<ov::bfloat16>(
+        Shape{8},
+        {-1.f, -0.98046875f, -0.6328125f, -0.2216796875f, 0.f, 0.25f, 1.f, 1000.f});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_alpha_opset28) {
+    auto model = convert_model("celu_double_alpha_opset28.onnx");
+    check_celu_element_type(model, element::f64);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{8}, {-3.0, -1.0, -0.25, -0.01, 0.0, 0.25, 1.0, 3.0});
+    test_case.add_expected_output<double>(Shape{8},
+                                          {-0.4987606239116668,
+                                           -0.43233235838169365,
+                                           -0.19673467014368332,
+                                           -0.00990066334662235,
+                                           0.0,
+                                           0.25,
+                                           1.0,
+                                           3.0});
+
+    test_case.run();
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_celu_double_opset28) {
+    auto model = convert_model("celu_double_opset28.onnx");
+    check_celu_element_type(model, element::f64);
+
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<double>(Shape{8}, {-3.0, -1.0, -0.25, -0.01, 0.0, 0.25, 1.0, 3.0});
+    test_case.add_expected_output<double>(Shape{8},
+                                          {-0.950212931632136,
+                                           -0.6321205588285577,
+                                           -0.22119921692859512,
+                                           -0.009950166250831947,
+                                           0.0,
+                                           0.25,
+                                           1.0,
+                                           3.0});
 
     test_case.run();
 }
