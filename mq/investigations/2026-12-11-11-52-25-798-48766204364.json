@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-11-11-52-25-798-48766204364",
+  "timestamp": "2026-12-11T11:52:25Z",
+  "run_id": "48766204364",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/48766204364",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40720",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40720",
+  "author": "mfhansen",
+  "category": "Dependencies",
+  "title": "OpenVINO and OpenVINO Tokenizers not binary compatible, TF string ops unconverted",
+  "signature": "openvino and openvino tokenizers versions are not binary compatible|Dependencies",
+  "signature_hash": "d880306d4c310e3c",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "414 failed, 4248 passed. Every failure is OVC conversion of TF string/hash-table ops (RaggedTensorToTensor, StaticRegexReplace, StringToHashBucketFast, StringLower, StringSplitV2, AsString, LookupTableFind, RaggedTensorToSparse). The log prints 'OpenVINO and OpenVINO Tokenizers versions are not binary compatible'."
+    },
+    {
+      "name": "TensorFlow Models tests / TensorFlow Models tests",
+      "conclusion": "failure",
+      "symptom": "test_read_model_precommit[CPU-mil-nce/s3d] fails: 'No conversion rule found for operations: RaggedTensorToSparse, StringLower, StringSplitV2' plus HashTableV2/LookupTableFindV2. 1 failed, 3 passed, 3 skipped."
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the two jobs above failed. It has no independent error."
+    }
+  ],
+  "key_errors": [
+    "OpenVINO and OpenVINO Tokenizers versions are not binary compatible.\nOpenVINO version:            2026.5.0-119126-263a81516c1-gh-readonly-queue/releases/2026/5/pr-40720-f1ee5774b3164bf83245d748a7efc232ab179bd2\nOpenVINO Tokenizers version: 2026.5.0.0-1-988c2f45876-releases/2026/5",
+    "E           RuntimeError: Exception from src/inference/src/cpp/core.cpp:84:\nE           Check 'false' failed at src/frontends/common_translators/src/unconverted_ops_report.cpp:150:\nE           FrontEnd API failed with OpConversionFailure:\nE           Model wasn't fully converted. Failed operations detailed log:\nE           -- Summary:\nE           -- No conversion rule found for operations: RaggedTensorToSparse, StringLower, StringSplitV2",
+    "E           multiprocessing.context.ProcessError: mil-nce/s3d running failed: (TensorFlow Models tests, test_tf_read_model.py::test_read_model_precommit[CPU-mil-nce/s3d])"
+  ],
+  "root_cause": "The OpenVINO Tokenizers extension does not match the OpenVINO build under test, so TF string and hash-table ops, which need the tokenizers extension to convert, stay unconverted. The layer job reports this directly: the OVC check in tools/ovc/openvino/tools/ovc/utils.py raises 'not binary compatible' when openvino_tokenizers._get_factory() raises RuntimeError. Versions match on the first three numbers (2026.5.0), so the mismatch is in the build provenance or ABI. The OpenVINO wheel is from merge-group commit 263a81516c1, and the tokenizers wheel (downloaded from this same run and installed without error) reports source 988c2f45876 on releases/2026/5. .github/workflows/job_tokenizers.yml builds openvino_tokenizers from ref TARGET_BRANCH (the release-branch tip), not from a commit pinned to the OpenVINO build, so the two wheels can drift apart. The PR under test (#40720) changes only docs/ files, so it does not touch TF frontend, OVC or tokenizers code. The failure is deterministic within the run and is not transient. The models job shows the same unconverted-op symptom without the binary-compat message. The likely cause is that tests/model_hub_tests/models_hub_common/test_convert_model.py imports openvino_tokenizers inside a bare try/except: pass, so a failed import is silent. This is an inference, because the import error is swallowed and not visible in the log. Confidence is Medium.",
+  "reproduction_steps": "1. Install the openvino wheel and the openvino_tokenizers wheel from the same run (install/ artifacts of run 48766204364).\n2. Run: python3 -c \"import openvino_tokenizers; openvino_tokenizers._get_factory()\" and check for RuntimeError.\n3. Run: pytest install/tests/layer_tests/tensorflow_tests/test_tf_StringLower.py -k string_lower\n4. Expected failure: 'OpenVINO and OpenVINO Tokenizers versions are not binary compatible'.",
+  "recommended_actions": [
+    "Rebuild the openvino_tokenizers wheel against the same OpenVINO commit used for the merge-queue build (263a81516c1), not against releases/2026/5 at 988c2f45876. Check the checkout ref in .github/workflows/job_tokenizers.yml.",
+    "Add a fail-fast check in the TF layer and models jobs: import openvino_tokenizers and call _get_factory() after installing the wheels, so a mismatch fails before the tests run.",
+    "Remove the bare 'except: pass' around 'import openvino_tokenizers' in tests/layer_tests/common/layer_utils.py and tests/model_hub_tests/models_hub_common/test_convert_model.py, or log the error, so import failures are visible.",
+    "Do not rerun blindly. The failure is deterministic and a rerun will reproduce it."
+  ],
+  "prevention_strategies": "Pin the openvino_tokenizers build to the same OpenVINO commit as the build it is tested against. Add a compatibility smoke check (import and _get_factory) after wheel installation in every job that uses tokenizers. Stop silently swallowing tokenizers import errors in test helpers.",
+  "historical_context": "Related tokenizers investigations: 8d60fd1266878935 (Dependencies, tokenizers wheel build needs openvino~=2026.5.0.dev, not yet on pip; 2026-08-27 and 2026-11-16). a87e95431b0e8175 (Dependencies, libopenvino.so.2640 not found in LLM accuracy tests; 2026-09-21). c903843ea6da862b (Network, openvino_tokenizers_wheel artifact ECONNREFUSED; 2026-07-13 and 2026-07-15). None of the recorded patterns contains the 'not binary compatible' message, so this signature is new. The earlier TF FE unconverted-op failures (bf24228068ce5310, cd1ffc31aa16d470) were classed as Flaky Test and were not linked to tokenizers binary compatibility."
+}
