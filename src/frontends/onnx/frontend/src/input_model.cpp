@@ -603,6 +603,7 @@ public:
     void add_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name);
     void set_name_for_operation(const Place::Ptr& operation, const std::string& new_name);
     void free_name_for_operation(const std::string& name);
+    void set_name_for_dimension(const Place::Ptr& place, size_t shape_dim_index, const std::string& dim_name);
     bool has_edited_names() const {
         return m_names_edited;
     }
@@ -978,6 +979,18 @@ ov::frontend::Place::Ptr InputModel::InputModelONNXImpl::get_place_by_operation_
     return it != m_op_places_map.end() ? it->second : nullptr;
 }
 
+// A port stands for the tensor it is connected to.
+std::shared_ptr<TensorPlace> tensor_of(const ov::frontend::Place::Ptr& place) {
+    FRONT_END_GENERAL_CHECK(place, "A pointer to place is expected.");
+    if (const auto in_port = std::dynamic_pointer_cast<InPortPlace>(place)) {
+        return castToTensorPlace(in_port->get_source_tensor());
+    }
+    if (const auto out_port = std::dynamic_pointer_cast<OutPortPlace>(place)) {
+        return castToTensorPlace(out_port->get_target_tensor());
+    }
+    return castToTensorPlace(place);
+}
+
 std::shared_ptr<OpPlace> castToOpPlace(const ov::frontend::Place::Ptr& place) {
     if (auto var_place = std::dynamic_pointer_cast<OpPlace>(place)) {
         return var_place;
@@ -986,19 +999,19 @@ std::shared_ptr<OpPlace> castToOpPlace(const ov::frontend::Place::Ptr& place) {
 }
 
 void InputModel::InputModelONNXImpl::set_partial_shape(ov::frontend::Place::Ptr place, const PartialShape& shape) {
-    castToTensorPlace(place)->set_partial_shape(shape);
+    tensor_of(place)->set_partial_shape(shape);
 }
 
 ov::PartialShape InputModel::InputModelONNXImpl::get_partial_shape(ov::frontend::Place::Ptr place) const {
-    return castToTensorPlace(place)->get_partial_shape();
+    return tensor_of(place)->get_partial_shape();
 }
 
 void InputModel::InputModelONNXImpl::set_element_type(ov::frontend::Place::Ptr place, const element::Type& type) {
-    castToTensorPlace(place)->set_element_type(type);
+    tensor_of(place)->set_element_type(type);
 }
 
 ov::element::Type InputModel::InputModelONNXImpl::get_element_type(ov::frontend::Place::Ptr place) const {
-    return castToTensorPlace(place)->get_element_type();
+    return tensor_of(place)->get_element_type();
 }
 
 void InputModel::InputModelONNXImpl::set_tensor_value(ov::frontend::Place::Ptr place, const void* value) {
@@ -1026,8 +1039,7 @@ void InputModel::InputModelONNXImpl::set_name_for_tensor(const Place::Ptr& tenso
 
 void InputModel::InputModelONNXImpl::add_name_for_tensor(const Place::Ptr& tensor, const std::string& new_name) {
     FRONT_END_GENERAL_CHECK(!new_name.empty(), "The additional tensor name cannot be empty.");
-    const auto in_port = std::dynamic_pointer_cast<InPortPlace>(tensor);
-    const auto onnx_tensor = castToTensorPlace(in_port ? in_port->get_source_tensor() : tensor);
+    const auto onnx_tensor = tensor_of(tensor);
     auto names = onnx_tensor->get_names();
     if (std::find(names.begin(), names.end(), new_name) == names.end()) {
         names.push_back(new_name);
@@ -1065,6 +1077,30 @@ void InputModel::InputModelONNXImpl::free_name_for_operation(const std::string& 
         }
     }
     m_op_places_map.erase(name);
+}
+
+void InputModel::InputModelONNXImpl::set_name_for_dimension(const Place::Ptr& place,
+                                                            size_t shape_dim_index,
+                                                            const std::string& dim_name) {
+    OPENVINO_ASSERT(!dim_name.empty(), "Dimension name must not be empty.");
+    const auto tensor = tensor_of(place);
+    const auto onnx_tensor = std::dynamic_pointer_cast<TensorONNXPlace>(tensor);
+    const bool is_initializer = onnx_tensor && (onnx_tensor->get_data() != nullptr ||
+                                                onnx_tensor->get_data_location() != nullptr ||
+                                                !onnx_tensor->get_data_any().empty());
+    OPENVINO_ASSERT(!is_initializer, "ONNX initializer shape dimension cannot be dynamic.");
+
+    // The name is not kept: a named dimension of an ONNX model is a dynamic dimension of the converted model.
+    const auto& shape = tensor->get_partial_shape();
+    std::vector<Dimension> dims;
+    if (shape.rank().is_static()) {
+        dims.assign(shape.begin(), shape.end());
+    }
+    if (dims.size() <= shape_dim_index) {
+        dims.resize(shape_dim_index + 1, Dimension::dynamic());
+    }
+    dims[shape_dim_index] = Dimension::dynamic();
+    tensor->set_partial_shape(PartialShape(dims));
 }
 
 void InputModel::InputModelONNXImpl::override_all_inputs(const std::vector<ov::frontend::Place::Ptr>& inputs) {
@@ -1215,6 +1251,10 @@ void InputModel::free_name_for_tensor(const std::string&) {
 
 void InputModel::free_name_for_operation(const std::string& name) {
     _impl->free_name_for_operation(name);
+}
+
+void InputModel::set_name_for_dimension(const Place::Ptr& place, size_t shape_dim_index, const std::string& dim_name) {
+    _impl->set_name_for_dimension(place, shape_dim_index, dim_name);
 }
 
 bool InputModel::has_edited_names() const {

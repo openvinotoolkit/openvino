@@ -1600,7 +1600,6 @@ def test_free_name_for_operation():
     assert split1.is_equal(new_split1)
 
 
-@EDITOR_XFAIL_MARK
 def test_set_name_for_dimension():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1629,7 +1628,6 @@ def test_set_name_for_dimension():
     assert "ONNX initializer shape dimension cannot be dynamic." in str(e.value)
 
 
-@EDITOR_XFAIL_MARK
 def test_set_input_partial_shape_using_input_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1693,7 +1691,6 @@ def test_set_partial_shape_with_range_and_rename_it():
     assert ov_model.input("new_in1").get_partial_shape() == ranged_shape
 
 
-@EDITOR_XFAIL_MARK
 def test_get_partial_shape_using_input_edge():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1954,7 +1951,6 @@ def test_override_cut_outputs():
     assert "The place OutputEdge{1, 0} is outdated" in str(e.value)
 
 
-@EDITOR_XFAIL_MARK
 def test_get_element_type():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)
@@ -1967,7 +1963,6 @@ def test_get_element_type():
     assert model.get_element_type(in1_output_edge) == Type.f32
 
 
-@EDITOR_XFAIL_MARK
 def test_get_element_type_int32():
     skip_if_onnx_frontend_is_disabled()
     fe = fem.load_by_framework(framework=ONNX_FRONTEND_NAME)

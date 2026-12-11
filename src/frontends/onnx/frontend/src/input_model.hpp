@@ -142,6 +142,7 @@ public:
     void set_name_for_operation(const Place::Ptr& operation, const std::string& new_name) override;
     void free_name_for_tensor(const std::string& name) override;
     void free_name_for_operation(const std::string& name) override;
+    void set_name_for_dimension(const Place::Ptr& place, size_t shape_dim_index, const std::string& dim_name) override;
 
     /// \brief True when a tensor or operation name was changed through this InputModel.
     bool has_edited_names() const;
