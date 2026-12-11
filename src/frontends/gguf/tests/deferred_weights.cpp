@@ -28,6 +28,7 @@
 #include "openvino/op/subtract.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 
 namespace {
 using namespace ov::frontend::gguf;
@@ -113,6 +114,67 @@ TEST(GGUFWeightNormalization, RawMetadataAndClonesRetainSourceStorage) {
     normalize(model);
     expect_values(evaluate(model)[0], source.values);
     EXPECT_FALSE(pass::MaterializeGGUFWeights().run_on_model(model));
+}
+
+TEST(GGUFWeightNormalization, PreserveFileWeightsUsesRowViewsAndKeepsPackedU2Eager) {
+    using Constant = ov::op::v0::Constant;
+    using FileWeight = ov::op::internal::GGUFFileWeight;
+    constexpr size_t row_bytes = 68;
+    std::shared_ptr<ov::Model> model;
+    const uint8_t* source_bytes = nullptr;
+    const auto packed_u2 = ternary(1, 0);
+    {
+        GgufWeight source;
+        source.shape = {3, 64};
+        source.qtype = GGUF_TYPE_Q8_0;
+        source.source_name = "blk.0.ffn_down.weight";
+        source.data = ov::Tensor(ov::element::u8, {3 * row_bytes});
+        auto* bytes = source.data.data<uint8_t>();
+        source_bytes = bytes;
+        const auto scale = ov::float16(0.5f).to_bits();
+        for (size_t block = 0; block < 6; ++block) {
+            std::memcpy(bytes + block * 34, &scale, sizeof(scale));
+            std::fill_n(bytes + block * 34 + 2, 32, static_cast<uint8_t>(block + 1));
+        }
+        auto leaf = std::make_shared<GGUFConstant>(source);
+        auto rows = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{row_slice(leaf, 2, 3), row_slice(leaf, 0, 1)}, 0);
+        std::vector<int64_t> columns(32);
+        std::iota(columns.begin(), columns.end(), 32);
+        auto selected = std::make_shared<ov::op::v8::Gather>(rows,
+                                                             Constant::create(ov::element::i64, {32}, columns),
+                                                             Constant::create(ov::element::i64, {}, {1}));
+        model = std::make_shared<ov::Model>(ov::OutputVector{selected, std::make_shared<GGUFConstant>(packed_u2.source)},
+                                            ov::ParameterVector{});
+    }
+    auto eager = model->clone();
+    normalize(eager);
+    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
+    EXPECT_FALSE(pass::PreserveGGUFFileWeights().run_on_model(model));
+    EXPECT_EQ(count_ops_of_type<GGUFConstant>(model), 0);
+    EXPECT_EQ(count_ops_of_type<FileWeight>(model), 1);
+    EXPECT_EQ(count_ops_of_type<ov::op::v8::Gather>(model), 0);
+    const auto weight = ov::as_type_ptr<FileWeight>(model->get_results().front()->get_input_node_shared_ptr(0));
+    ASSERT_NE(weight, nullptr);
+    ASSERT_EQ(weight->get_input_size(), 2);
+    for (size_t index = 0; index < 2; ++index) {
+        const auto fragment = ov::as_type_ptr<Constant>(weight->get_input_node_shared_ptr(index));
+        ASSERT_NE(fragment, nullptr);
+        EXPECT_EQ(fragment->get_data_ptr<uint8_t>(), source_bytes + (index == 0 ? 2 * row_bytes : 0));
+        EXPECT_EQ(fragment->get_byte_size(), row_bytes);
+    }
+    auto converted = model->clone();
+    model.reset();
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(converted));
+    const auto actual = evaluate(converted);
+    const auto expected = evaluate(eager);
+    std::vector<float> selected_values(64, 1.f);
+    std::fill_n(selected_values.begin(), 32, 3.f);
+    expect_values(actual[0], selected_values);
+    expect_values(actual[1], packed_u2.values);
+    for (size_t index = 0; index < actual.size(); ++index) {
+        ASSERT_EQ(actual[index].get_shape(), expected[index].get_shape());
+        EXPECT_EQ(std::memcmp(actual[index].data(), expected[index].data(), actual[index].get_byte_size()), 0);
+    }
 }
 
 TEST(GGUFWeightNormalization, NestedConcatSlicesAndGatherFoldBeforeRepacking) {

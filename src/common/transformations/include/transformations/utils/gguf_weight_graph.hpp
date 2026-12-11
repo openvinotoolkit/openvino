@@ -1,9 +1,13 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "openvino/core/node_output.hpp"
+#include "openvino/op/op.hpp"
+#include "openvino/pass/pass.hpp"
 #include "transformations/utils/gguf_quants.hpp"
 
 namespace ov::frontend::gguf {
@@ -14,6 +18,34 @@ struct WeightTensors {
     Tensor scales;
     Tensor zero_point;
 };
+
+// Repacked tensor types and shape divisors shared by validation and allocation.
+struct QuantLayout {
+    element::Type weight_type;
+    size_t weight_div;
+    element::Type scale_type;
+    size_t group_size;
+    bool asymmetric;
+};
+
+struct GgufWeightView {
+    const Tensor& data;
+    const Shape& shape;
+    GgufTensorType qtype;
+    const std::string& source_name;
+};
+
+struct GgufBlockLayout {
+    uint32_t items_per_block;
+    uint32_t bytes_per_block;
+};
+
+OPENVINO_API GgufBlockLayout gguf_block_layout(uint32_t type);
+OPENVINO_API size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape);
+OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name);
+OPENVINO_API WeightTensors allocate_gguf_weight(const GgufWeightView& source, const Shape& shape);
+OPENVINO_API void unpack_gguf_weight_into(const GgufWeightView& source, WeightTensors& destination);
+OPENVINO_API bool gguf_is_q2_0_family(GgufTensorType type);
 
 // Q3_K embedding tables keep centered i4 codes because plugins have no u3 Gather.
 inline bool q3_k_keeps_i4(const std::string& name) {
@@ -40,3 +72,45 @@ OPENVINO_API std::shared_ptr<Node> gather_packed_u2_rows(const Output<Node>& dat
 OPENVINO_API Output<Node> gather_weight_rows(const Output<Node>& data, const Output<Node>& indices);
 
 }  // namespace ov::frontend::gguf
+
+namespace ov::op::internal {
+
+class OPENVINO_API GGUFFileWeight : public Op {
+public:
+    OPENVINO_OP("GGUFFileWeight", "gguf_file", Op);
+
+    GGUFFileWeight() = default;
+    GGUFFileWeight(const Output<Node>& bytes,
+                   Shape shape,
+                   uint32_t type,
+                   std::string source_name,
+                   std::vector<int64_t> columns = {});
+    GGUFFileWeight(const OutputVector& fragments,
+                   Shape shape,
+                   uint32_t type,
+                   std::string source_name,
+                   std::vector<int64_t> columns = {});
+
+    bool visit_attributes(AttributeVisitor& visitor) override;
+    void validate_and_infer_types() override;
+    std::shared_ptr<Node> clone_with_new_inputs(const OutputVector& inputs) const override;
+    std::shared_ptr<Node> materialize() const;
+
+private:
+    Shape m_shape;
+    uint32_t m_type = 0;
+    std::string m_source_name;
+    std::vector<int64_t> m_columns;
+};
+
+}  // namespace ov::op::internal
+
+namespace ov::pass {
+
+class OPENVINO_API ConvertGGUFFileWeights : public ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("ConvertGGUFFileWeights");
+    bool run_on_model(const std::shared_ptr<Model>& model) override;
+};
+
+}  // namespace ov::pass

@@ -27,14 +27,41 @@
 #include "gtest/gtest.h"
 #include "op_test_utils.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/runtime/core.hpp"
 #include "quant/gguf.hpp"
 #include "quant/weights.hpp"
 
 using namespace ov::frontend::gguf;
 using ov_gguf_test::load_npy;
+
+TEST(GGUFDequant, PackedWeightSizeUsesDiskBlocks) {
+    EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_Q4_K, {2, 256}), 288);
+    EXPECT_EQ(gguf_packed_byte_size(GGUF_TYPE_Q8_1, {0, 32}), 0);
+    EXPECT_THROW(gguf_packed_byte_size(GGUF_TYPE_Q4_K, {2, 128}), ov::Exception);
+    EXPECT_THROW(gguf_packed_byte_size(GGUF_TYPE_Q4_K, {std::numeric_limits<size_t>::max(), 256}), ov::Exception);
+    EXPECT_THROW(gguf_packed_byte_size(GGUF_TYPE_F32, {std::numeric_limits<size_t>::max()}), ov::Exception);
+}
+
+TEST(GGUFDequant, FileWeightUnpackRejectsTruncatedPayload) {
+    const ov::Tensor bytes(ov::element::u8, {143});
+    const ov::Shape shape{1, 256};
+    const std::string name = "blk.0.ffn_down.weight";
+    const GgufWeightView source{bytes, shape, GGUF_TYPE_Q4_K, name};
+    auto destination = allocate_gguf_weight(source, shape);
+    EXPECT_THROW(unpack_gguf_weight_into(source, destination), ov::Exception);
+}
+
+TEST(GGUFDequant, FileWeightRejectsInvalidPayload) {
+    const auto bytes = ov::op::v0::Constant::create(ov::element::u8, {33}, {0});
+    EXPECT_THROW((ov::op::internal::GGUFFileWeight(bytes, {1, 32}, GGUF_TYPE_Q8_0, "weight")), ov::Exception);
+    const auto wrong_type = ov::op::v0::Constant::create(ov::element::i8, {34}, {0});
+    EXPECT_THROW((ov::op::internal::GGUFFileWeight(wrong_type, {1, 32}, GGUF_TYPE_Q8_0, "weight")), ov::Exception);
+}
 
 TEST(GGUFDequant, ConversionPolicyDistinguishesWeightRoles) {
     const std::string projection = "blk.0.ffn_down.weight";
@@ -89,6 +116,113 @@ std::vector<float> eval_as_f32(const std::shared_ptr<ov::Node>& node) {
         return {};
     const float* d = folded->get_data_ptr<float>();
     return std::vector<float>(d, d + ov::shape_size(folded->get_shape()));
+}
+
+TEST(GGUFDequant, FileWeightMaterializesSharedWeightOnClone) {
+    std::vector<uint8_t> payload(34, 3);
+    payload[0] = 0;
+    payload[1] = 0x38;
+    auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
+                                                                    ov::Shape{1, 32},
+                                                                    GGUF_TYPE_Q8_0,
+                                                                    "blk.0.ffn_down.weight");
+    weight->set_friendly_name("shared");
+    ASSERT_EQ(weight->get_output_shape(0), (ov::Shape{1, 32}));
+    ASSERT_EQ(weight->get_output_element_type(0), ov::element::f32);
+    auto first = std::make_shared<ov::op::v0::Result>(weight);
+    auto second = std::make_shared<ov::op::v0::Result>(weight);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{first, second}, ov::ParameterVector{});
+    auto clone = model->clone();
+
+    ov::pass::ConvertGGUFFileWeights pass;
+    ASSERT_TRUE(pass.run_on_model(clone));
+    EXPECT_FALSE(pass.run_on_model(clone));
+    EXPECT_EQ(model->get_results()[0]->get_input_node_shared_ptr(0), weight);
+    const auto converted = clone->get_results()[0]->get_input_node_shared_ptr(0);
+    EXPECT_EQ(converted, clone->get_results()[1]->get_input_node_shared_ptr(0));
+    EXPECT_EQ(converted->get_friendly_name(), "shared");
+    EXPECT_FALSE(ov::is_type<ov::op::internal::GGUFFileWeight>(converted));
+    EXPECT_EQ(eval_as_f32(converted), std::vector<float>(32, 1.5f));
+}
+
+TEST(GGUFDequant, FileWeightSelectsCompatibilityGroupsFromReorderedRowFragments) {
+    using FileWeight = ov::op::internal::GGUFFileWeight;
+    using Constant = ov::op::v0::Constant;
+    const ov::Shape shape{2, 256};
+    const std::string source_name = "output.weight";
+    constexpr size_t row_bytes = 176;
+    std::vector<uint8_t> payload(2 * row_bytes);
+    for (size_t index = 0; index < payload.size(); ++index)
+        payload[index] = static_cast<uint8_t>(index);
+    const auto scale = ov::float16(0.125f).to_bits();
+    for (size_t offset : {0, 2, 176, 178})
+        std::memcpy(payload.data() + offset, &scale, sizeof(scale));
+
+    const auto first = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes}, payload.data());
+    const auto second = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes}, payload.data() + row_bytes);
+    const ov::OutputVector fragments{second, first};
+    const ov::Tensor data(ov::element::u8, {payload.size()}, payload.data());
+    const GgufWeightView source{data, shape, GGUF_TYPE_Q5_K, source_name};
+    auto components = allocate_gguf_weight(source, shape);
+    unpack_gguf_weight_into(source, components);
+    const auto reference = eval_as_f32(make_weight_node(components, source.qtype, source.source_name));
+    ASSERT_EQ(reference.size(), 512);
+
+    auto full = std::make_shared<FileWeight>(fragments, shape, GGUF_TYPE_Q5_K, source_name);
+    auto reordered = eval_as_f32(full->materialize());
+    ASSERT_EQ(reordered.size(), reference.size());
+    std::rotate(reordered.begin(), reordered.begin() + 256, reordered.end());
+    EXPECT_EQ(reordered, reference);
+
+    std::vector<int64_t> columns;
+    for (int64_t start : {160, 32, 160})
+        for (auto column = start; column < start + 32; ++column)
+            columns.push_back(column);
+    const auto weight = std::make_shared<FileWeight>(fragments, shape, GGUF_TYPE_Q5_K, source_name, columns);
+    const auto clone = ov::as_type_ptr<FileWeight>(weight->clone_with_new_inputs(fragments));
+    ASSERT_NE(clone, nullptr);
+    EXPECT_EQ(clone->input_value(0), second->output(0));
+    EXPECT_EQ(clone->input_value(1), first->output(0));
+    EXPECT_EQ(clone->get_output_shape(0), (ov::Shape{2, columns.size()}));
+    const auto actual = eval_as_f32(clone->materialize());
+    ASSERT_EQ(actual.size(), 2 * columns.size());
+    for (size_t row = 0; row < 2; ++row)
+        for (size_t index = 0; index < columns.size(); ++index)
+            EXPECT_EQ(actual[row * columns.size() + index], reference[(1 - row) * 256 + columns[index]]);
+
+    std::swap(columns[1], columns[2]);
+    EXPECT_THROW(static_cast<void>(std::make_shared<FileWeight>(fragments, shape, GGUF_TYPE_Q5_K, source_name, columns)),
+                 ov::Exception);
+    const auto partial = std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes - 1}, payload.data());
+    const auto rest =
+        std::make_shared<Constant>(ov::element::u8, ov::Shape{row_bytes + 1}, payload.data() + row_bytes - 1);
+    EXPECT_THROW(static_cast<void>(
+                     std::make_shared<FileWeight>(ov::OutputVector{partial, rest}, shape, GGUF_TYPE_Q5_K, source_name)),
+                 ov::Exception);
+}
+
+TEST(GGUFDequant, CpuQueriesAndCompilesFileWeightWithoutMutatingModel) {
+    std::vector<uint8_t> payload(34, 3);
+    payload[0] = 0;
+    payload[1] = 0x38;
+    auto bytes = ov::op::v0::Constant::create(ov::element::u8, {payload.size()}, payload);
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
+                                                                    ov::Shape{1, 32},
+                                                                    GGUF_TYPE_Q8_0,
+                                                                    "blk.0.ffn_down.weight");
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 32});
+    auto projection = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+    projection->set_friendly_name("projection");
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
+    ov::Core core;
+    EXPECT_EQ(core.query_model(model, "CPU").count("projection"), 1);
+    auto request = core.compile_model(model, "CPU").create_infer_request();
+    auto input_tensor = request.get_input_tensor();
+    std::fill_n(input_tensor.data<float>(), 32, 1.f);
+    request.infer();
+    EXPECT_FLOAT_EQ(request.get_output_tensor().data<const float>()[0], 48.f);
+    EXPECT_EQ(projection->get_input_node_shared_ptr(1), weight);
 }
 
 // Map the test's ggml type id to the quant-type name string the frontend API expects.

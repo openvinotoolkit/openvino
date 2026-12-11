@@ -6,9 +6,13 @@
 #include <cstring>
 #include <limits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "openvino/core/attribute_visitor.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/core/model.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/decompositions/low_precision_dequantize.hpp"
@@ -21,8 +25,185 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/util/common_util.hpp"
+#include "transformations/utils/utils.hpp"
 
 namespace ov::frontend::gguf {
+
+GgufBlockLayout gguf_block_layout(uint32_t type) {
+    switch (type) {
+    case GGUF_TYPE_F32:
+        return {1, 4};
+    case GGUF_TYPE_F16:
+        return {1, 2};
+    case GGUF_TYPE_Q4_0:
+        return {32, 18};
+    case GGUF_TYPE_Q1_0:
+        return {128, 18};
+    case GGUF_TYPE_Q4_1:
+        return {32, 20};
+    case GGUF_TYPE_Q5_0:
+        return {32, 22};
+    case GGUF_TYPE_Q5_1:
+        return {32, 24};
+    case GGUF_TYPE_Q8_0:
+        return {32, 34};
+    case GGUF_TYPE_Q8_1:
+        return {32, 36};
+    case GGUF_TYPE_Q2_K:
+        return {256, 84};
+    case GGUF_TYPE_Q2_0:
+        return {64, 18};  // f16 scale + 64x 2-bit codes (16 bytes)
+    case GGUF_TYPE_PQ2_0:
+        return {128, 34};
+    case GGUF_TYPE_PTQ1_0:
+        return {128, 28};
+    case GGUF_TYPE_Q3_K:
+        return {256, 110};
+    case GGUF_TYPE_Q4_K:
+        return {256, 144};
+    case GGUF_TYPE_Q5_K:
+        return {256, 176};
+    case GGUF_TYPE_Q6_K:
+        return {256, 210};
+    case GGUF_TYPE_Q8_K:
+        return {256, 292};
+    case GGUF_TYPE_I8:
+        return {1, 1};
+    case GGUF_TYPE_I16:
+        return {1, 2};
+    case GGUF_TYPE_I32:
+        return {1, 4};
+    case GGUF_TYPE_I64:
+        return {1, 8};
+    case GGUF_TYPE_F64:
+        return {1, 8};
+    case GGUF_TYPE_BF16:
+        return {1, 2};
+    case GGUF_TYPE_MXFP4:
+        return {32, 17};  // 1-byte E8M0 scale + 16 bytes (32x 4-bit)
+    default:
+        return {0, 0};
+    }
+}
+
+size_t gguf_packed_byte_size(GgufTensorType type, const Shape& shape) {
+    const auto layout = gguf_block_layout(type);
+    OPENVINO_ASSERT(layout.items_per_block != 0, "Unsupported GGUF weight type: ", type);
+    const auto columns = shape.empty() ? size_t{1} : shape.back();
+    OPENVINO_ASSERT(columns % layout.items_per_block == 0, "GGUF weight columns are not block-aligned: ", shape);
+    if (std::find(shape.begin(), shape.end(), 0) != shape.end())
+        return 0;
+    size_t elements = 1;
+    for (const auto extent : shape) {
+        OPENVINO_ASSERT(extent <= std::numeric_limits<size_t>::max() / elements, "GGUF weight element count overflow");
+        elements *= extent;
+    }
+    const size_t blocks = elements / layout.items_per_block;
+    OPENVINO_ASSERT(blocks <= std::numeric_limits<size_t>::max() / layout.bytes_per_block,
+                    "GGUF weight byte size overflow");
+    return blocks * layout.bytes_per_block;
+}
+
+std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name) {
+    constexpr bool asymmetric = true;
+    constexpr bool symmetric = false;
+    switch (type) {
+    case GGUF_TYPE_Q4_0:
+        return QuantLayout{ov::element::i4, 1, ov::element::f16, 32, symmetric};
+    case GGUF_TYPE_Q1_0:
+        return QuantLayout{ov::element::u1, 1, ov::element::f16, 128, symmetric};
+    case GGUF_TYPE_Q3_K:
+        // Plugins have no u3 Gather; embedding tables keep centered i4 codes.
+        return QuantLayout{q3_k_keeps_i4(name) ? ov::element::i4 : ov::element::u3, 1, ov::element::f16, 16, symmetric};
+    case GGUF_TYPE_Q5_0:
+    case GGUF_TYPE_Q8_0:
+    case GGUF_TYPE_Q8_1:
+        return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric};
+    case GGUF_TYPE_Q6_K:
+        return QuantLayout{ov::element::i8, 1, ov::element::f16, 16, symmetric};
+    case GGUF_TYPE_Q8_K:
+        // 256 i8 weights + an f32 (not f16) scale + 16 i16 bsums, which the dequant ignores.
+        return QuantLayout{ov::element::i8, 1, ov::element::f32, 256, symmetric};
+    case GGUF_TYPE_Q2_K:
+        return QuantLayout{ov::element::u2, 1, ov::element::f16, 16, asymmetric};
+    case GGUF_TYPE_Q2_0:
+        return QuantLayout{ov::element::u2, 1, ov::element::f16, 64, asymmetric};
+    case GGUF_TYPE_PQ2_0:
+    case GGUF_TYPE_PTQ1_0:
+        return QuantLayout{ov::element::u2, 1, ov::element::f16, 128, asymmetric};
+    case GGUF_TYPE_Q4_1:
+    case GGUF_TYPE_Q4_K:
+        return QuantLayout{ov::element::u32, 8, ov::element::f16, 32, asymmetric};
+    case GGUF_TYPE_Q5_1:
+        return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, asymmetric};
+    case GGUF_TYPE_Q5_K:
+        return native_q5_k_is_symmetric(name) ? QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric}
+                                              : QuantLayout{ov::element::u8, 1, ov::element::f16, 32, asymmetric};
+    case GGUF_TYPE_MXFP4:
+        return QuantLayout{ov::element::f4e2m1, 1, ov::element::f8e8m0, 32, symmetric};
+    default:
+        return std::nullopt;
+    }
+}
+
+bool gguf_is_q2_0_family(GgufTensorType type) {
+    return type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_PQ2_0 || type == GGUF_TYPE_PTQ1_0;
+}
+
+WeightTensors allocate_gguf_weight(const GgufWeightView& source, const ov::Shape& shape) {
+    WeightTensors result;
+    const auto layout = quant_layout(source.qtype, source.source_name);
+    if (!layout) {
+        result.weight = ov::Tensor(source.data.get_element_type(), shape);
+        return result;
+    }
+    OPENVINO_ASSERT(!shape.empty() && shape.back() % layout->group_size == 0 && shape.back() % layout->weight_div == 0,
+                    "Invalid GGUF weight shape ",
+                    shape);
+    auto weight_shape = shape;
+    weight_shape.back() /= layout->weight_div;
+    auto scale_shape = shape;
+    scale_shape.back() /= layout->group_size;
+    result.weight = ov::Tensor(layout->weight_type, weight_shape);
+    result.scales = ov::Tensor(layout->scale_type, scale_shape);
+    if (layout->asymmetric)
+        result.zero_point = ov::Tensor(gguf_zero_point_type(source.source_name, source.qtype), scale_shape);
+    return result;
+}
+
+void unpack_gguf_weight_into(const GgufWeightView& source, WeightTensors& destination) {
+    const auto layout = quant_layout(source.qtype, source.source_name);
+    if (!layout) {
+        OPENVINO_ASSERT(source.data.get_element_type() == destination.weight.get_element_type() &&
+                        source.data.get_byte_size() == destination.weight.get_byte_size());
+        std::memcpy(destination.weight.data(), source.data.data(), source.data.get_byte_size());
+        return;
+    }
+    GgufTensor tensor;
+    tensor.type = source.qtype;
+    OPENVINO_ASSERT(source.shape.size() <= 4, "Unsupported GGUF weight rank");
+    OPENVINO_ASSERT(source.data.get_byte_size() == gguf_packed_byte_size(source.qtype, source.shape),
+                    "Invalid GGUF weight payload size: ",
+                    source.source_name);
+    tensor.ndim = static_cast<uint32_t>(source.shape.size());
+    tensor.num_weights = ov::shape_size(source.shape);
+    for (size_t i = 0; i < source.shape.size(); ++i)
+        tensor.dim[i] = source.shape[source.shape.size() - 1 - i];
+    tensor.name = source.source_name.data();
+    tensor.namelen = source.source_name.size();
+    tensor.weights_data = source.data.data<const uint8_t>();
+    tensor.bsize = source.data.get_byte_size();
+    if (source.qtype == GGUF_TYPE_Q5_K && !layout->asymmetric)
+        gguf_fill_q5_k_i8(tensor, destination.weight, destination.scales);
+    else if (source.qtype == GGUF_TYPE_MXFP4)
+        gguf_fill_mxfp4(tensor, destination.weight, destination.scales);
+    else if (gguf_is_q2_0_family(source.qtype))
+        gguf_fill_q2_0(tensor, destination.weight, destination.scales, destination.zero_point);
+    else if (layout->asymmetric)
+        gguf_fill_asym(tensor, destination.weight, destination.scales, destination.zero_point);
+    else
+        gguf_fill_sym(tensor, destination.weight, destination.scales);
+}
 
 namespace {
 
@@ -719,3 +900,158 @@ ov::Shape mxfp4_packed_shape(const ov::Shape& shape) {
 }
 
 }  // namespace ov::frontend::gguf
+
+ov::op::internal::GGUFFileWeight::GGUFFileWeight(const Output<Node>& bytes,
+                                               Shape shape,
+                                               uint32_t type,
+                                                                                             std::string source_name,
+                                                                                             std::vector<int64_t> columns)
+        : GGUFFileWeight(OutputVector{bytes}, std::move(shape), type, std::move(source_name), std::move(columns)) {}
+
+ov::op::internal::GGUFFileWeight::GGUFFileWeight(const OutputVector& fragments,
+                                                                                             Shape shape,
+                                                                                             uint32_t type,
+                                                                                             std::string source_name,
+                                                                                             std::vector<int64_t> columns)
+        : Op(fragments),
+      m_shape(std::move(shape)),
+      m_type(type),
+            m_source_name(std::move(source_name)),
+            m_columns(std::move(columns)) {
+    constructor_validate_and_infer_types();
+}
+
+bool ov::op::internal::GGUFFileWeight::visit_attributes(AttributeVisitor& visitor) {
+    visitor.on_attribute("logical_shape", m_shape);
+    visitor.on_attribute("gguf_type", m_type);
+    visitor.on_attribute("source_name", m_source_name);
+    visitor.on_attribute("columns", m_columns);
+    return true;
+}
+
+void ov::op::internal::GGUFFileWeight::validate_and_infer_types() {
+    namespace gguf = ov::frontend::gguf;
+    NODE_VALIDATION_CHECK(this, get_input_size() != 0, "Expected a GGUF payload");
+    NODE_VALIDATION_CHECK(this, !m_shape.empty() && m_shape.size() <= 4, "Invalid GGUF weight rank");
+    NODE_VALIDATION_CHECK(this,
+                          std::find(m_shape.begin(), m_shape.end(), 0) == m_shape.end(),
+                          "GGUF file weights must be nonempty");
+    const auto layout = gguf::quant_layout(m_type, m_source_name);
+    NODE_VALIDATION_CHECK(this, layout, "Unsupported GGUF weight format");
+    const auto size = gguf::gguf_packed_byte_size(static_cast<gguf::GgufTensorType>(m_type), m_shape);
+    NODE_VALIDATION_CHECK(this,
+                          m_shape.size() == 2 || (get_input_size() == 1 && m_columns.empty()),
+                          "GGUF fragments and column selection require a matrix");
+    const auto row_bytes = m_shape.size() == 2 ? size / m_shape.front() : size;
+    size_t remaining = size;
+    for (const auto& fragment : input_values()) {
+        const auto bytes = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr());
+        NODE_VALIDATION_CHECK(this,
+                              bytes && bytes->get_element_type() == element::u8 && bytes->get_shape().size() == 1,
+                              "GGUF payload must be a one-dimensional u8 Constant");
+        const auto fragment_size = bytes->get_byte_size();
+        NODE_VALIDATION_CHECK(this,
+                              fragment_size != 0 && fragment_size <= remaining && fragment_size % row_bytes == 0,
+                              "Invalid GGUF row fragment size");
+        remaining -= fragment_size;
+    }
+    NODE_VALIDATION_CHECK(this, remaining == 0, "Invalid GGUF weight payload size");
+
+    auto output_shape = m_shape;
+    if (!m_columns.empty()) {
+        const auto group_size = layout->group_size;
+        NODE_VALIDATION_CHECK(this,
+                              m_columns.size() % group_size == 0 &&
+                                  m_columns.size() <= std::numeric_limits<size_t>::max() / m_shape.front(),
+                              "Expected complete GGUF compatibility groups");
+        for (size_t index = 0; index < m_columns.size(); ++index) {
+            const auto column = m_columns[index];
+            const auto offset = index % group_size;
+            NODE_VALIDATION_CHECK(this,
+                                  column >= 0 && static_cast<size_t>(column) < m_shape.back() &&
+                                      static_cast<size_t>(column) % group_size == offset &&
+                                      column - static_cast<int64_t>(offset) == m_columns[index - offset],
+                                  "Invalid GGUF column group");
+        }
+        output_shape.back() = m_columns.size();
+    }
+    set_output_type(0, element::f32, output_shape);
+}
+
+std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::clone_with_new_inputs(const OutputVector& inputs) const {
+    check_new_args_count(this, inputs);
+    return std::make_shared<GGUFFileWeight>(inputs, m_shape, m_type, m_source_name, m_columns);
+}
+
+std::shared_ptr<ov::Node> ov::op::internal::GGUFFileWeight::materialize() const {
+    namespace gguf = ov::frontend::gguf;
+    const auto bytes = as_type_ptr<v0::Constant>(get_input_node_shared_ptr(0));
+    const auto data = bytes->get_tensor_view();
+    const gguf::GgufWeightView source{data, m_shape, static_cast<gguf::GgufTensorType>(m_type), m_source_name};
+    const auto& output_shape = get_output_shape(0);
+    auto components = gguf::allocate_gguf_weight(source, output_shape);
+    if (get_input_size() == 1 && m_columns.empty()) {
+        gguf::unpack_gguf_weight_into(source, components);
+        return gguf::make_weight_node(components, source.qtype, m_source_name);
+    }
+
+    const auto layout = gguf::quant_layout(m_type, m_source_name).value();
+    const auto row_bytes = gguf::gguf_packed_byte_size(source.qtype, {1, m_shape.back()});
+    size_t first_row = 0;
+    for (const auto& fragment : input_values()) {
+        const auto fragment_bytes = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr())->get_tensor_view();
+        const auto rows = fragment_bytes.get_byte_size() / row_bytes;
+        const Shape fragment_shape{rows, m_shape.back()};
+        const gguf::GgufWeightView fragment_source{fragment_bytes, fragment_shape, source.qtype, m_source_name};
+        const auto row_view = [&](Tensor& tensor) -> Tensor {
+            if (!tensor)
+                return {};
+            auto shape = tensor.get_shape();
+            const auto stride = tensor.get_byte_size() / shape.front();
+            shape.front() = rows;
+            return Tensor(tensor.get_element_type(), shape, static_cast<uint8_t*>(tensor.data()) + first_row * stride);
+        };
+        gguf::WeightTensors target{row_view(components.weight),
+                       row_view(components.scales),
+                       row_view(components.zero_point)};
+        if (m_columns.empty()) {
+            gguf::unpack_gguf_weight_into(fragment_source, target);
+        } else {
+            auto decoded = gguf::allocate_gguf_weight(fragment_source, fragment_shape);
+            gguf::unpack_gguf_weight_into(fragment_source, decoded);
+            const auto copy_groups = [&](const Tensor& input, Tensor& output) {
+                if (!input)
+                    return;
+                const auto group_size = layout.group_size;
+                const auto input_stride = input.get_byte_size() / rows;
+                const auto output_stride = output.get_byte_size() / rows;
+                const auto groups = m_shape.back() / group_size;
+                OPENVINO_ASSERT(input_stride % groups == 0, "GGUF groups must be byte-aligned");
+                const auto group_bytes = input_stride / groups;
+                const auto* src = static_cast<const uint8_t*>(input.data());
+                auto* dst = static_cast<uint8_t*>(output.data());
+                for (size_t row = 0; row < rows; ++row)
+                    for (size_t col = 0; col < m_columns.size(); col += group_size)
+                        std::memcpy(dst + row * output_stride + col / group_size * group_bytes,
+                                    src + row * input_stride + static_cast<size_t>(m_columns[col]) / group_size * group_bytes,
+                                    group_bytes);
+            };
+            copy_groups(decoded.weight, target.weight);
+            copy_groups(decoded.scales, target.scales);
+            copy_groups(decoded.zero_point, target.zero_point);
+        }
+        first_row += rows;
+    }
+    return gguf::make_weight_node(components, source.qtype, m_source_name);
+}
+
+bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>& model) {
+    bool changed = false;
+    for (const auto& node : model->get_ordered_ops()) {
+        changed |= op::util::process_subgraph(*this, node);
+        if (const auto weight = as_type_ptr<op::internal::GGUFFileWeight>(node)) {
+            changed |= replace_node_update_name(weight, weight->materialize());
+        }
+    }
+    return changed;
+}

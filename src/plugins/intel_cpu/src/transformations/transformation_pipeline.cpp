@@ -71,6 +71,7 @@
 #include "transformations/common_optimizations/augru_cell_fusion.hpp"
 #include "transformations/common_optimizations/common_optimizations.hpp"
 #include "transformations/common_optimizations/convert_quantize_dequantize.hpp"
+#include "transformations/utils/gguf_weight_graph.hpp"
 #include "transformations/common_optimizations/fq_mul_fusion.hpp"
 #include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
 #include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
@@ -447,6 +448,7 @@ bool Transformations::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node
 }
 
 void Transformations::UpToLpt() {
+    ov::pass::ConvertGGUFFileWeights{}.run_on_model(model);
     using namespace ov::pass::low_precision;
     static const std::set<levels>& supported_fq_levels = {levels::int4,
                                                           levels::int4_narrow_range,
