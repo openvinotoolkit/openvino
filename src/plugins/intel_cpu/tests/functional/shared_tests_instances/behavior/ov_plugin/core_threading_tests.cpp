@@ -4,6 +4,8 @@
 
 #include "behavior/ov_plugin/core_threading.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 
@@ -24,18 +26,19 @@ class LocalThreadBarrier {
 public:
     explicit LocalThreadBarrier(unsigned expected_count) : m_expected(expected_count) {}
 
-    void arrive_and_wait() {
+    // Returns false if not all threads arrived within the timeout, so a regression fails instead of hanging.
+    [[nodiscard]] bool arrive_and_wait() {
         std::unique_lock<std::mutex> lock(m_mutex);
         const unsigned generation = m_generation;
         if (++m_waiting == m_expected) {
             m_waiting = 0;
             ++m_generation;
             m_cv.notify_all();
-        } else {
-            m_cv.wait(lock, [&] {
-                return m_generation != generation;
-            });
+            return true;
         }
+        return m_cv.wait_for(lock, std::chrono::seconds(60), [&] {
+            return m_generation != generation;
+        });
     }
 
 private:
@@ -88,10 +91,14 @@ TEST_P(CoreThreadingCpuMultiAppThreadSyncTest, smoke_CpuExecNetworkMultiAppThrea
             requests[i].infer();
         }
 
+        std::atomic<bool> barrier_timed_out{false};
         auto inferViaThread = [&](unsigned int i, LocalThreadBarrier& barrier) {
             // Blocks until all threads arrive, so infer() calls launch in genuine overlap,
             // independent of noisy wall-clock timing.
-            barrier.arrive_and_wait();
+            if (!barrier.arrive_and_wait()) {
+                barrier_timed_out = true;
+                return;
+            }
             requests[i].infer();
             const auto output = requests[i].get_output_tensor(0);
             outputs[i] = ov::Tensor(output.get_element_type(), output.get_shape());
@@ -107,6 +114,7 @@ TEST_P(CoreThreadingCpuMultiAppThreadSyncTest, smoke_CpuExecNetworkMultiAppThrea
         for (auto& thread : threads) {
             thread.join();
         }
+        EXPECT_FALSE(barrier_timed_out) << "not all application threads reached the barrier";
 
         return outputs;
     };
