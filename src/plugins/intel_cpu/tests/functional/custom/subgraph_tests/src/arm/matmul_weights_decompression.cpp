@@ -200,37 +200,34 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_Kleidiai_IntegerPostOps,
     MatmulWeightsDecompression::getTestCaseName);
 
 const std::vector<MatMulDecompressionShapeParams> group_input_shape_params_kleidiai = {
-    // dynamic batch dim, multiple concrete shapes exercised, IC/group_size=64/32 -> numGroups=2
+    // dynamic batch dim, multiple concrete shapes exercised, IC/group_size=64/64 -> numGroups=1 (per-channel kernel)
     {
-        {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}}, // data_shape
-        {64, 128},  // weights_shape
-        64        // group size
+        {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}},  // data_shape
+        {64, 128},                                     // weights_shape
+        64                                             // group size
     },
-    // group size not a multiple of 32 -> fall back to FP32 path
+    // dynamic batch dim, multiple concrete shapes exercised, IC/group_size=64/32 -> numGroups=2 (group-wise kernel)
     {
-        {{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}}, // data_shape
-        {16, 32},  // weights_shape
-        16        // group size
+        {{-1, -1, -1}, {{10, 40, 64}, {11, 40, 64}}},  // data_shape
+        {64, 128},                                     // weights_shape
+        32                                             // group size
+    },
+    // group_size == IC=16 -> numGroups=1, runs the per-channel kernel
+    {
+        {{-1, -1, -1}, {{1, 4, 16}, {10, 16, 16}}},  // data_shape
+        {16, 32},                                    // weights_shape
+        16                                           // group size
     },
     // small/fast smoke case, numGroups=2
-    {
-        {{}, {{1, 1, 64}}},
-        {64, 16},
-        32
-    },
+    {{{}, {{1, 1, 64}}}, {64, 16}, 32},
     // more than 2 groups
     {
         {{}, {{1, 4, 128}}},
         {128, 64},
-        32        // numGroups=4
+        32  // numGroups=4
     },
     // degenerate: group_size == IC -> numGroups=1, falls back to the non-group kernel path
-    {
-        {{}, {{1, 4, 32}}},
-        {32, 40},
-        32
-    }
-};
+    {{{}, {{1, 4, 32}}}, {32, 40}, 32}};
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai,
                          MatmulWeightsDecompression,
@@ -245,6 +242,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai,
                                             ::testing::ValuesIn(dyn_quant_configs_kleidiai),
                                             ::testing::ValuesIn(fusing_params),
                                             ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+// KleidiAI has no group-wise kernel for groups that are not a multiple of 32, so these weights are decompressed.
+const std::vector<MatMulDecompressionShapeParams> group_input_shape_params_kleidiai_fallback = {
+    {{{-1, -1, -1}, {{1, 4, 32}, {10, 16, 32}}}, {32, 32}, 16},  // IC/group_size=32/16 -> numGroups=2
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeightsGrp_Kleidiai_fallback,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(group_input_shape_params_kleidiai_fallback),
+                                            ::testing::Values(ov::element::i4),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::ValuesIn(transpose_weights_kleidiai),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(dyn_quant_configs_kleidiai),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::getTestCaseName);
 
 const std::vector<MatMulDecompressionShapeParams> input_shapes_with_groups = {
