@@ -11,12 +11,9 @@ Provide a concise, evidence-based review of the proposed changes and their
 directly affected execution paths. Prioritize functional correctness, safety,
 compatibility, and material performance impact.
 
-This skill also supports pre-submission self-review. When preparing a PR,
-review your own local changes using the workflow below, even if no review
-was explicitly requested. Apply the same evidence standards to changes you
-authored: verify the implementation rather than relying on your original
-reasoning. Address relevant findings and report remaining validation gaps
-before opening the PR. Self-review does not replace human review or testing.
+This skill also supports pre-submission self-review. For pre-submission 
+self-review, run this skill in a fresh context (a sub-agent or a new session), 
+not in the session that wrote the code.
 
 Do not perform a broad audit of unrelated legacy code. Keep the report concise
 without shortening the investigation.
