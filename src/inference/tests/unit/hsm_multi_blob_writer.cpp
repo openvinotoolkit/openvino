@@ -278,6 +278,17 @@ TEST(HsmMultiBlobWriterTest, reserve_model_blob_that_does_not_fit_throws) {
     EXPECT_THROW(writer.reserve_model_blob(5), ov::Exception);
 }
 
+TEST(HsmMultiBlobWriterTest, discard_after_a_reserve_that_does_not_fit_keeps_the_previous_blob) {
+    std::vector<std::byte> buffer(alignment + 4);
+    auto writer = open_writer(buffer);
+    std::ranges::fill(writer.reserve_model_blob(3), std::byte{'x'});
+    EXPECT_THROW(writer.reserve_model_blob(5), ov::Exception);
+    writer.discard();
+
+    EXPECT_EQ(buffer[0], std::byte{'x'});
+    EXPECT_EQ(buffer[2], std::byte{'x'});
+}
+
 TEST(HsmMultiBlobWriterTest, begin_model_blob_on_a_buffer_writer_throws) {
     std::vector<std::byte> buffer(alignment);
     auto writer = open_writer(buffer);

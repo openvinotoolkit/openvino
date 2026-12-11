@@ -181,6 +181,7 @@ std::ostream& MultiBlobWriter::begin_model_blob() {
     OPENVINO_ASSERT(!m_writer, "HSM multi-blob writer: finalize() the shared-context blob first");
     auto* stream = std::get_if<std::ostream*>(&m_destination);
     OPENVINO_ASSERT(stream, "HSM multi-blob writer: opened on a buffer, use reserve_model_blob()");
+    m_blob_start.reset();  // a failed hand-out must not leave the previous blob as the discard() target
     m_blob_start = start_blob();
     return **stream;
 }
@@ -189,6 +190,7 @@ std::span<std::byte> MultiBlobWriter::reserve_model_blob(size_t size) {
     OPENVINO_ASSERT(!m_writer, "HSM multi-blob writer: finalize() the shared-context blob first");
     auto* buffer = std::get_if<std::span<std::byte>>(&m_destination);
     OPENVINO_ASSERT(buffer, "HSM multi-blob writer: opened on a stream, use begin_model_blob()");
+    m_blob_start.reset();  // a failed hand-out must not leave the previous blob as the discard() target
     const auto start = *start_blob();
     OPENVINO_ASSERT(size <= buffer->size() - start,
                     "HSM multi-blob writer: a blob of ",
