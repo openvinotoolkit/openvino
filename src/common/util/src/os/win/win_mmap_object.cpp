@@ -80,9 +80,6 @@ public:
     constexpr HANDLE get() const noexcept {
         return m_handle;
     }
-
-    // dropped `constexpr`: INVALID_HANDLE_VALUE comparison involves a cast that is
-    // not a constant expression for clang-based compilers (icx)
     bool valid() const {
         return valid(m_handle);
     }
