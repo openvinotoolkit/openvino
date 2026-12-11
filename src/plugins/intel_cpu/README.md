@@ -35,11 +35,11 @@ in two ways:
   longer reads: weights that a fusion replaced with a new constant, constants read only by constant nodes, and
   constants the graph copied. There is no size threshold. Ranges less than a page apart are merged, and the OS
   mapping rounds a range outwards to pages, so a page shared by two such constants is evicted too.
-* Constants of at least 1 MiB after an actual oneDNN MatMul/FullyConnected/Convolution weight repack, or after a
-  Snippets Subgraph repacks constant MatMul weights at compile time (x64). It skips shared or overlapping inputs and
-  does not issue advice on a cache hit.
-
-Eviction does not release the mapping. A later read, such as a repack to another layout, faults the original pages back in.
+* Constants of at least one page after an actual oneDNN weight repack that is expected to happen only once:
+  weights of a FullyConnected/Convolution/Deconvolution whose shapes are static, weights of a dynamic
+  FullyConnected in an LLM, or constant MatMul weights a Snippets Subgraph repacks at compile time (x64). It skips
+  shared or overlapping inputs and does not issue advice on a cache hit. Embedding tables read by Gather are never
+  evicted.
 
 ## See also
 

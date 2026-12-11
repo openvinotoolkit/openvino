@@ -31,7 +31,8 @@ class ConstantEvictionPlan {
         uintptr_t begin = 0;
         size_t size = 0;
     };
-    using Sources = std::unordered_map<ov::wsh::DataID, Source>;
+    // Keyed by the mapping base address: a source ID names a file range, so two mappings of one file share it.
+    using Sources = std::unordered_map<uintptr_t, Source>;
 
 public:
     using AddressRanges = std::vector<std::pair<uintptr_t, uintptr_t>>;
@@ -53,10 +54,12 @@ public:
             const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
             const auto end = begin + constant->get_byte_size();
             const auto id = ov::wsh::Extension::get_constant_source_id(*constant);
-            if (id != ov::wsh::invalid_source_id && !sources.count(id)) {
-                if (const auto buffer = ov::wsh::Extension::get_constant_source_buffer(*constant)) {
-                    const auto offset = static_cast<size_t>(ov::wsh::Extension::get_constant_id(*constant));
-                    sources.emplace(id, Source{buffer, begin - offset, buffer->size()});
+            if (id != ov::wsh::invalid_source_id) {
+                const auto base = begin - static_cast<size_t>(ov::wsh::Extension::get_constant_id(*constant));
+                if (!sources.count(base)) {
+                    if (const auto buffer = ov::wsh::Extension::get_constant_source_buffer(*constant)) {
+                        sources.emplace(base, Source{buffer, base, buffer->size()});
+                    }
                 }
             }
             if (body) {
@@ -83,12 +86,14 @@ public:
             return a.begin < b.begin;
         });
         uintptr_t precedingEnd = 0;
+        // The mapping ignores a range below a page, so such a constant would only cost a call.
+        const auto page = static_cast<uintptr_t>(ov::util::get_system_page_size());
         for (size_t i = 0; i < ranges.size(); ++i) {
             const auto& range = ranges[i];
             const bool overlaps =
                 precedingEnd > range.begin || (i + 1 < ranges.size() && ranges[i + 1].begin < range.end);
             precedingEnd = std::max(precedingEnd, range.end);
-            if (range.constant && !overlaps && range.end - range.begin >= minRepackBytes &&
+            if (range.constant && !overlaps && range.end - range.begin >= page &&
                 range.constant->output(0).get_target_inputs().size() == 1 &&
                 ov::wsh::Extension::get_constant_source_id(*range.constant) != ov::wsh::invalid_source_id) {
                 m_candidates.emplace(range.constant.get(), range.constant);
@@ -128,8 +133,8 @@ public:
         coalesceSorted(ranges);
     }
 
-    // Evicts, once, every source in the gaps between the ranges the graph still reads; hint_evict skips gaps below a page.
-    // `live` must be coalesced.
+    // Evicts, once, every source in the gaps between the ranges the graph still reads; hint_evict skips gaps below a
+    // page. `live` must be coalesced.
     void evictUnread(AddressRanges live) {
         const auto liveSize = static_cast<std::ptrdiff_t>(live.size());
         live.insert(live.end(), m_bodyRanges.begin(), m_bodyRanges.end());
@@ -173,8 +178,6 @@ private:
         ranges.erase(merged, ranges.end());
     }
 
-    // A layout miss rereads a repacked source, so only large constants are worth it.
-    static constexpr size_t minRepackBytes = 1U << 20;
     struct Pending {
         std::weak_ptr<const IMemory> memory;
         std::shared_ptr<ov::op::v0::Constant> constant;

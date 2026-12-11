@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "allocation_context.hpp"
+#include "config.h"
 #include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
@@ -382,7 +383,7 @@ static std::tuple<std::vector<NodePtr>, std::vector<size_t>> ExtractExecutableNo
 static ConstantEvictionPlan::AddressRanges constantRangesStillRead(const std::vector<NodePtr>& graphNodes) {
     const auto overlaps = [](const IMemory& memory, uintptr_t begin, uintptr_t end) {
         const auto data = reinterpret_cast<uintptr_t>(memory.getData());
-        return data < end && begin < data + memory.getSize();
+        return end > data && begin < data + memory.getSize();
     };
     ConstantEvictionPlan::AddressRanges live;
     for (const auto& node : graphNodes) {
@@ -448,6 +449,8 @@ void Graph::Activate() {
 
     const auto& eviction = m_context->getConstantEvictionPlan();
     if (eviction) {
+        // Bind only weights not reread after repack; a dynamic node repacks per shape, except FC in an LLM.
+        const bool llm = getConfig().modelType == Config::ModelType::LLM;
         for (const auto& node : graphNodes) {
             const auto* input = dynamic_cast<const node::Input*>(node.get());
             if (!input || !input->getConstantOp() || node->getChildEdges().size() != 1) {
@@ -461,7 +464,8 @@ void Graph::Activate() {
             const bool weightInput =
                 !consumer->isConstant() &&
                 (type == Type::Subgraph ||
-                 (port == 1 && any_of(type, Type::MatMul, Type::FullyConnected, Type::Convolution)));
+                 (port == 1 && ((type == Type::FullyConnected && (!consumer->isDynamicNode() || llm)) ||
+                                (!consumer->isDynamicNode() && any_of(type, Type::Convolution, Type::Deconvolution)))));
             if (!weightInput) {
                 continue;
             }
