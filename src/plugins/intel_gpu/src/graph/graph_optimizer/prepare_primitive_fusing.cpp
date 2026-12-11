@@ -1299,6 +1299,10 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             auto parent2 = parents[1];
 
             if (parent1.first->get_output_layout().is_static() && parent2.first->get_output_layout().is_static()) {
+                const auto output_rank = node.get_output_pshape(0).rank();
+                can_fuse_parents[0] = can_fuse_parents[0] && parent1.first->get_output_pshape(0).rank() == output_rank;
+                can_fuse_parents[1] = can_fuse_parents[1] && parent2.first->get_output_pshape(0).rank() == output_rank;
+
                 auto p1_raw_size = parent1.first->get_output_layout().get_tensor().sizes();
                 auto p2_raw_size = parent2.first->get_output_layout().get_tensor().sizes();
                 for (unsigned k = 0; k < p1_raw_size.size(); k++) {
