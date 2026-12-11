@@ -4,8 +4,6 @@ on:
   schedule:
     # run daily at 00:00 UTC
     - cron: '0 0 * * *'
-  # TODO: temporary, remove before merge
-  pull_request:
   workflow_dispatch:
     inputs:
       run-cpu-tests:

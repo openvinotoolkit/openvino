@@ -43,7 +43,7 @@ on:
         description: 'Python version to use for the tests'
         type: string
         required: false
-        default: '3.14'
+        default: '3.12'
 
 permissions: read-all
 
