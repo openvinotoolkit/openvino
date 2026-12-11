@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -28,12 +29,18 @@
 #include "npuw_transformations/reshape_to_static_gqa.hpp"
 #include "npuw_transformations/untangle_dq_scale.hpp"
 #include "openvino/core/descriptor/tensor.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/version.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/group_query_attention.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -318,6 +325,267 @@ std::function<std::string(const std::string&)> get_encrypt_callback(const ov::An
     return {};
 }
 
+// Traces a KV-cache input back to its Parameter, stepping only through shape/layout-
+// preserving passthrough ops: v0::Convert and v1::Transpose (--transpose_v).
+std::shared_ptr<ov::op::v0::Parameter> trace_kv_input_to_parameter(std::shared_ptr<ov::Node> node) {
+    while (node && !ov::is_type<ov::op::v0::Parameter>(node)) {
+        if (ov::is_type<ov::op::v1::Transpose>(node) || ov::is_type<ov::op::v0::Convert>(node)) {
+            node = node->input_value(0).get_node_shared_ptr();
+            continue;
+        }
+        return nullptr;
+    }
+    return ov::as_type_ptr<ov::op::v0::Parameter>(node);
+}
+
+// Finds all Results reachable from a GQA KV output through Convert/Transpose passthrough
+// ops only, ignoring side consumers such as ShapeOf harnesses.
+std::vector<std::shared_ptr<ov::op::v0::Result>> trace_kv_output_to_results(const ov::Output<ov::Node>& output) {
+    std::vector<std::shared_ptr<ov::op::v0::Result>> results;
+    std::unordered_set<const ov::Node*> visited;
+    std::vector<ov::Output<ov::Node>> stack{output};
+    while (!stack.empty()) {
+        auto current = stack.back();
+        stack.pop_back();
+        for (const auto& target : current.get_target_inputs()) {
+            auto node = target.get_node()->shared_from_this();
+            if (!node || !visited.insert(node.get()).second) {
+                continue;
+            }
+            if (auto result = ov::as_type_ptr<ov::op::v0::Result>(node)) {
+                results.push_back(std::move(result));
+            } else if (ov::is_type<ov::op::v1::Transpose>(node) || ov::is_type<ov::op::v0::Convert>(node)) {
+                stack.push_back(node->output(0));
+            }
+        }
+    }
+    return results;
+}
+
+bool is_scalar_integral_output(const ov::Output<ov::Node>& output) {
+    if (!output.get_element_type().is_integral_number()) {
+        return false;
+    }
+    const auto& ps = output.get_partial_shape();
+    return ps.is_static() && ov::shape_size(ps.to_shape()) == 1;
+}
+
+bool is_value_preserving_integral_convert(const ov::element::Type& src_type, const ov::element::Type& dst_type) {
+    return src_type.is_integral_number() && dst_type.is_integral_number() &&
+           src_type.is_signed() == dst_type.is_signed() && dst_type.bitwidth() >= src_type.bitwidth();
+}
+
+// Traces a GQA TOTAL_SEQUENCE_LENGTH input back to its scalar integral Parameter through
+// strictly value-preserving scalar/view ops (same-sign non-narrowing Convert, Reshape,
+// Squeeze, Unsqueeze) only. Rejects value-changing ops like ShapeOf and wrapping Converts.
+std::shared_ptr<ov::op::v0::Parameter> trace_scalar_total_to_parameter(std::shared_ptr<ov::Node> node) {
+    while (node && !ov::is_type<ov::op::v0::Parameter>(node)) {
+        if (node->get_output_size() != 1 || !is_scalar_integral_output(node->output(0))) {
+            return nullptr;
+        }
+        if (ov::is_type<ov::op::v0::Convert>(node)) {
+            if (node->get_input_size() < 1 || !is_scalar_integral_output(node->input_value(0)) ||
+                !is_value_preserving_integral_convert(node->get_input_element_type(0),
+                                                      node->get_output_element_type(0))) {
+                return nullptr;
+            }
+            node = node->input_value(0).get_node_shared_ptr();
+            continue;
+        }
+        if (ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Squeeze>(node) ||
+            ov::is_type<ov::op::v0::Unsqueeze>(node)) {
+            if (node->get_input_size() < 1 || !is_scalar_integral_output(node->input_value(0))) {
+                return nullptr;
+            }
+            node = node->input_value(0).get_node_shared_ptr();
+            continue;
+        }
+        return nullptr;
+    }
+    auto param = ov::as_type_ptr<ov::op::v0::Parameter>(node);
+    if (!param || !is_scalar_integral_output(param->output(0))) {
+        return nullptr;
+    }
+    const auto param_type = param->get_element_type();
+    if (param_type != ov::element::i32 && param_type != ov::element::i64) {
+        return nullptr;
+    }
+    return param;
+}
+
+// Detects present_key/present_value names (underscore and HF-ONNX dot style). Shared by
+// identify_case() and find_dynamic_kv_cache_output_axes() so both agree on a match.
+bool is_present_kv_cache_output_name(const std::string& name) {
+    return ov::npuw::util::contains_ignore_case(name, "present_key") ||
+           ov::npuw::util::contains_ignore_case(name, "present_value") ||
+           ov::npuw::util::contains_ignore_case(name, "present.");
+}
+
+// True if `gqa` is well-formed enough to count as real GQA evidence.
+bool is_valid_gqa_op(const ov::op::internal::GroupQueryAttention& gqa) {
+    using ov::op::internal::GroupQueryAttentionInputs;
+    constexpr size_t mandatory_inputs = static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH) + 1;
+
+    const auto num_heads = gqa.get_num_heads();
+    const auto kv_num_heads = gqa.get_kv_num_heads();
+    if (num_heads <= 0 || kv_num_heads <= 0 || num_heads % kv_num_heads != 0 ||
+        gqa.get_input_size() < mandatory_inputs) {
+        return false;  // malformed instance, doesn't count as evidence
+    }
+    if (gqa.get_do_rotary() && gqa.get_input_size() <= static_cast<size_t>(GroupQueryAttentionInputs::SIN_CACHE)) {
+        return false;  // rotary requires the cos/sin cache inputs
+    }
+    return true;
+}
+
+std::vector<std::shared_ptr<ov::op::internal::GroupQueryAttention>> find_all_valid_gqa_ops(
+    const std::shared_ptr<const ov::Model>& model) {
+    using ov::op::internal::GroupQueryAttention;
+    std::vector<std::shared_ptr<GroupQueryAttention>> result;
+    for (const auto& node : model->get_ordered_ops()) {
+        auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
+        if (gqa && is_valid_gqa_op(*gqa)) {
+            result.push_back(std::move(gqa));
+        }
+    }
+    return result;
+}
+
+// Legacy fallback: resolves the scalar integral Parameter feeding the first valid GQA
+// op's TOTAL_SEQUENCE_LENGTH input, used only when loading legacy ORC v0 blobs.
+std::optional<std::string> find_total_sequence_length_param_name(const std::shared_ptr<const ov::Model>& model) {
+    using ov::op::internal::GroupQueryAttentionInputs;
+    constexpr size_t total_seq_len_idx = static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH);
+    for (const auto& gqa : find_all_valid_gqa_ops(model)) {
+        if (gqa->get_input_size() <= total_seq_len_idx) {
+            continue;
+        }
+        if (auto param = trace_scalar_total_to_parameter(gqa->input_value(total_seq_len_idx).get_node_shared_ptr())) {
+            return param->get_friendly_name();
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<ov::Dimension> get_rank4_kv_capacity_dim(const ov::op::internal::GroupQueryAttention& gqa,
+                                                       ov::op::internal::GroupQueryAttentionInputs input) {
+    const auto idx = static_cast<size_t>(input);
+    if (gqa.get_input_size() <= idx) {
+        return std::nullopt;
+    }
+    const auto& ps = gqa.input_value(idx).get_partial_shape();
+    if (ps.rank().is_dynamic() || ps.size() != 4) {
+        return std::nullopt;
+    }
+    return ps[2];
+}
+
+struct AnalyzedGQALayers {
+    std::unordered_set<std::string> rolling_kv_cache_inputs;
+    std::unordered_set<std::string> rolling_kv_cache_outputs;
+    std::unordered_map<std::string, uint64_t> total_seq_len_max_capacities;
+};
+
+// Inspects every valid GQA op's compiled static geometry directly (independently of
+// present output publication), declining unsupported KV geometry before compilation.
+AnalyzedGQALayers analyze_gqa_layers(const std::shared_ptr<const ov::Model>& outer_model,
+                                     const std::shared_ptr<const ov::Model>& compiled_model,
+                                     const std::unordered_map<std::string, size_t>& dynamic_kv_cache_axes,
+                                     bool reshaped_dynamic) {
+    using ov::op::internal::GroupQueryAttentionInputs;
+    AnalyzedGQALayers analyzed;
+    const auto outer_gqas = find_all_valid_gqa_ops(outer_model);
+    const auto compiled_gqas = find_all_valid_gqa_ops(compiled_model);
+    OPENVINO_ASSERT(outer_gqas.size() == compiled_gqas.size(),
+                    "GQACompiledModel internal error: GQA op count changed during static reshape");
+
+    constexpr size_t total_seq_len_idx = static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH);
+    for (size_t i = 0; i < compiled_gqas.size(); ++i) {
+        const auto& outer_gqa = outer_gqas[i];
+        const auto& compiled_gqa = compiled_gqas[i];
+        const auto outer_k_dim = get_rank4_kv_capacity_dim(*outer_gqa, GroupQueryAttentionInputs::PAST_KEY);
+        const auto outer_v_dim = get_rank4_kv_capacity_dim(*outer_gqa, GroupQueryAttentionInputs::PAST_VALUE);
+        const auto compiled_k_dim = get_rank4_kv_capacity_dim(*compiled_gqa, GroupQueryAttentionInputs::PAST_KEY);
+        const auto compiled_v_dim = get_rank4_kv_capacity_dim(*compiled_gqa, GroupQueryAttentionInputs::PAST_VALUE);
+
+        if (reshaped_dynamic) {
+            if (outer_k_dim && outer_k_dim->is_dynamic()) {
+                OPENVINO_ASSERT(compiled_k_dim && compiled_k_dim->is_static(),
+                                "GQA op '",
+                                compiled_gqa->get_friendly_name(),
+                                "' past_key still has dynamic capacity after static reshape; unsupported KV geometry");
+            }
+            if (outer_v_dim && outer_v_dim->is_dynamic()) {
+                OPENVINO_ASSERT(
+                    compiled_v_dim && compiled_v_dim->is_static(),
+                    "GQA op '",
+                    compiled_gqa->get_friendly_name(),
+                    "' past_value still has dynamic capacity after static reshape; unsupported KV geometry");
+            }
+        }
+
+        std::optional<uint64_t> layer_capacity;
+        if (compiled_k_dim && compiled_k_dim->is_static()) {
+            layer_capacity = static_cast<uint64_t>(compiled_k_dim->get_length());
+        }
+        if (compiled_v_dim && compiled_v_dim->is_static()) {
+            const auto v_cap = static_cast<uint64_t>(compiled_v_dim->get_length());
+            if (layer_capacity) {
+                OPENVINO_ASSERT(*layer_capacity == v_cap,
+                                "GQA op '",
+                                compiled_gqa->get_friendly_name(),
+                                "' has mismatched compiled past_key (",
+                                *layer_capacity,
+                                ") and past_value (",
+                                v_cap,
+                                ") capacities");
+            } else {
+                layer_capacity = v_cap;
+            }
+        }
+
+        if (compiled_gqa->get_sliding_window_cache()) {
+            for (const auto& [kv_input, outer_dim] : {std::pair{GroupQueryAttentionInputs::PAST_KEY, outer_k_dim},
+                                                      std::pair{GroupQueryAttentionInputs::PAST_VALUE, outer_v_dim}}) {
+                const auto idx = static_cast<size_t>(kv_input);
+                if (outer_gqa->get_input_size() <= idx) {
+                    continue;
+                }
+                auto past_param = trace_kv_input_to_parameter(outer_gqa->input_value(idx).get_node_shared_ptr());
+                if (reshaped_dynamic && outer_dim && outer_dim->is_dynamic()) {
+                    OPENVINO_ASSERT(past_param && dynamic_kv_cache_axes.count(past_param->get_friendly_name()) != 0,
+                                    "Rolling GQA op '",
+                                    outer_gqa->get_friendly_name(),
+                                    "' has a dynamic KV input that cannot be tracked to a dynamic Parameter; refusing "
+                                    "to compile unsupported rolling KV geometry");
+                }
+                if (past_param) {
+                    analyzed.rolling_kv_cache_inputs.insert(past_param->get_friendly_name());
+                }
+            }
+            for (size_t output_idx : {size_t{1}, size_t{2}}) {
+                if (outer_gqa->get_output_size() <= output_idx) {
+                    continue;
+                }
+                for (const auto& present_result : trace_kv_output_to_results(outer_gqa->output(output_idx))) {
+                    analyzed.rolling_kv_cache_outputs.insert(present_result->get_friendly_name());
+                }
+            }
+        } else if (layer_capacity && *layer_capacity > 0 && outer_gqa->get_input_size() > total_seq_len_idx) {
+            if (auto total_param =
+                    trace_scalar_total_to_parameter(outer_gqa->input_value(total_seq_len_idx).get_node_shared_ptr())) {
+                const auto& param_name = total_param->get_friendly_name();
+                auto [it, inserted] = analyzed.total_seq_len_max_capacities.emplace(param_name, *layer_capacity);
+                if (!inserted) {
+                    it->second = std::min(it->second, *layer_capacity);
+                }
+            }
+        }
+    }
+
+    return analyzed;
+}
+
 }  // namespace
 
 // Prints a "[GQA-TRACE]" line when OPENVINO_NPUW_GQA_LOG=1 is set; no-op otherwise.
@@ -377,7 +645,8 @@ ov::npuw::GQACompiledModel::PreparedState ov::npuw::GQACompiledModel::prepare(co
     uint32_t effective_max_context_len = cfg_get<::intel_npu::NPUW_LLM_MAX_CONTEXT_LEN>(properties);
     uint32_t effective_sliding_window_size = 0;
     uint32_t effective_sliding_window_headroom = 0;
-    if (has_dynamic_max_seq_len(model)) {
+    const bool reshaped_dynamic = has_dynamic_max_seq_len(model);
+    if (reshaped_dynamic) {
         const size_t max_seq_len = gqa_ctx_len_env_override().value_or(effective_max_context_len);
         effective_max_context_len = static_cast<uint32_t>(max_seq_len);
         compiled_model = model->clone();
@@ -392,13 +661,18 @@ ov::npuw::GQACompiledModel::PreparedState ov::npuw::GQACompiledModel::prepare(co
         dynamic_kv_cache_axes = reshape_to_static_gqa.dynamic_kv_cache_axes();
     }
 
+    auto analyzed_layers = analyze_gqa_layers(model, compiled_model, dynamic_kv_cache_axes, reshaped_dynamic);
+
     return {model,
             compiled_model,
             std::move(prepared_properties),
             std::move(dynamic_kv_cache_axes),
             effective_max_context_len,
             effective_sliding_window_size,
-            effective_sliding_window_headroom};
+            effective_sliding_window_headroom,
+            std::move(analyzed_layers.rolling_kv_cache_inputs),
+            std::move(analyzed_layers.rolling_kv_cache_outputs),
+            std::move(analyzed_layers.total_seq_len_max_capacities)};
 }
 
 std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::make_compiled_model(
@@ -408,95 +682,77 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::make_compi
     return std::make_shared<ov::npuw::CompiledModel>(model, plugin, properties);
 }
 
-namespace {
-
-// Resolves the Parameter feeding the GQA op's TOTAL_SEQUENCE_LENGTH input, used to
-// compute an accurate present_key/present_value length at infer() time.
-std::optional<std::string> find_total_sequence_length_param_name(const std::shared_ptr<const ov::Model>& model) {
-    using ov::op::internal::GroupQueryAttention;
-    using ov::op::internal::GroupQueryAttentionInputs;
-    constexpr size_t total_seq_len_idx = static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH);
-    for (const auto& node : model->get_ordered_ops()) {
-        auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
-        if (!gqa || gqa->get_input_size() <= total_seq_len_idx) {
-            continue;
-        }
-        if (auto param =
-                ov::npuw::util::trace_back_to_parameter(gqa->input_value(total_seq_len_idx).get_node_shared_ptr())) {
-            return param->get_friendly_name();
-        }
+bool ov::npuw::GQACompiledModel::supports(const std::shared_ptr<const ov::Model>& model) {
+    // identify_case() classifies GQA family regardless of dynamic shapes; this wrapper is
+    // only needed when max_seq_len is actually dynamic and its dynamic KV geometry is
+    // traceable to supported Parameters.
+    if (identify_case(model) == Case::Unknown || !has_dynamic_max_seq_len(model)) {
+        return false;
     }
-    return std::nullopt;
-}
-
-// Detects present_key/present_value names (underscore and HF-ONNX dot style). Shared by
-// identify_case() and find_dynamic_kv_cache_output_axes() so both agree on a match.
-bool is_present_kv_cache_output_name(const std::string& name) {
-    return ov::npuw::util::contains_ignore_case(name, "present_key") ||
-           ov::npuw::util::contains_ignore_case(name, "present_value") ||
-           ov::npuw::util::contains_ignore_case(name, "present.");
-}
-
-// True if `gqa` is well-formed enough to count as real GQA evidence. Shared by
-// find_valid_gqa_op() and find_all_valid_gqa_ops().
-bool is_valid_gqa_op(const ov::op::internal::GroupQueryAttention& gqa) {
     using ov::op::internal::GroupQueryAttentionInputs;
-    constexpr size_t mandatory_inputs = static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH) + 1;
-
-    const auto num_heads = gqa.get_num_heads();
-    const auto kv_num_heads = gqa.get_kv_num_heads();
-    if (num_heads <= 0 || kv_num_heads <= 0 || num_heads % kv_num_heads != 0 ||
-        gqa.get_input_size() < mandatory_inputs) {
-        return false;  // malformed instance, doesn't count as evidence
-    }
-    if (gqa.get_do_rotary() && gqa.get_input_size() <= static_cast<size_t>(GroupQueryAttentionInputs::SIN_CACHE)) {
-        return false;  // rotary requires the cos/sin cache inputs
+    for (const auto& gqa : find_all_valid_gqa_ops(model)) {
+        for (auto kv_input : {GroupQueryAttentionInputs::PAST_KEY, GroupQueryAttentionInputs::PAST_VALUE}) {
+            const auto dim = get_rank4_kv_capacity_dim(*gqa, kv_input);
+            if (!dim || dim->is_static()) {
+                continue;
+            }
+            const auto param =
+                trace_kv_input_to_parameter(gqa->input_value(static_cast<size_t>(kv_input)).get_node_shared_ptr());
+            if (!param) {
+                return false;
+            }
+            const auto& name = param->get_friendly_name();
+            if (!util::contains_ignore_case(name, "past_key") && !util::contains_ignore_case(name, "past_value")) {
+                return false;
+            }
+            const auto axis = util::find_single_dynamic_axis(param->get_partial_shape());
+            if (!axis || !util::is_supported_kv_cache_capacity_axis(*axis, param->get_partial_shape().size())) {
+                return false;
+            }
+        }
     }
     return true;
 }
 
-std::vector<std::shared_ptr<ov::op::internal::GroupQueryAttention>> find_all_valid_gqa_ops(
-    const std::shared_ptr<const ov::Model>& model) {
-    using ov::op::internal::GroupQueryAttention;
-    std::vector<std::shared_ptr<GroupQueryAttention>> result;
-    for (const auto& node : model->get_ordered_ops()) {
-        auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
-        if (gqa && is_valid_gqa_op(*gqa)) {
-            result.push_back(std::move(gqa));
-        }
-    }
-    return result;
-}
-
-std::shared_ptr<ov::op::internal::GroupQueryAttention> find_valid_gqa_op(
-    const std::shared_ptr<const ov::Model>& model) {
-    using ov::op::internal::GroupQueryAttention;
-    for (const auto& node : model->get_ordered_ops()) {
-        auto gqa = ov::as_type_ptr<GroupQueryAttention>(node);
-        if (gqa && is_valid_gqa_op(*gqa)) {
-            return gqa;
-        }
-    }
-    return nullptr;
-}
-
-}  // namespace
-
-bool ov::npuw::GQACompiledModel::supports(const std::shared_ptr<const ov::Model>& model) {
-    // identify_case() classifies GQA family regardless of dynamic shapes; this wrapper is
-    // only needed when max_seq_len is actually dynamic.
-    return identify_case(model) != Case::Unknown && has_dynamic_max_seq_len(model);
-}
-
 ov::npuw::GQACompiledModel::Case ov::npuw::GQACompiledModel::identify_case(
     const std::shared_ptr<const ov::Model>& model) {
-    auto gqa = find_valid_gqa_op(model);
-    if (!gqa) {
+    std::vector<const ov::Node*> gqa_nodes;
+    for (const auto& gqa : find_all_valid_gqa_ops(model)) {
+        gqa_nodes.push_back(gqa.get());
+    }
+    if (gqa_nodes.empty()) {
         return Case::Unknown;
     }
 
-    // Each matched name must also be forward-reachable to the GQA op (not just same-named).
-    const auto* gqa_node = gqa.get();
+    // O(V+E) reachability: one reverse traversal to find all ancestors of GQA ops,
+    // and one forward traversal to find all descendants of GQA ops.
+    std::unordered_set<const ov::Node*> ancestors(gqa_nodes.begin(), gqa_nodes.end());
+    std::vector<const ov::Node*> stack(gqa_nodes.begin(), gqa_nodes.end());
+    while (!stack.empty()) {
+        const auto* cur = stack.back();
+        stack.pop_back();
+        for (const auto& in : cur->input_values()) {
+            const auto* src = in.get_node();
+            if (src && ancestors.insert(src).second) {
+                stack.push_back(src);
+            }
+        }
+    }
+
+    std::unordered_set<const ov::Node*> descendants(gqa_nodes.begin(), gqa_nodes.end());
+    stack.assign(gqa_nodes.begin(), gqa_nodes.end());
+    while (!stack.empty()) {
+        const auto* cur = stack.back();
+        stack.pop_back();
+        for (const auto& out : cur->outputs()) {
+            for (const auto& target : out.get_target_inputs()) {
+                const auto* dst = target.get_node();
+                if (dst && descendants.insert(dst).second) {
+                    stack.push_back(dst);
+                }
+            }
+        }
+    }
 
     // V2 is identified by 2-bit group-quantized (u2) weights, whatever its position signal.
     // Otherwise V1 uses `position_ids` for RoPE and V0 uses `past_seq_len`/`total_seq_len`.
@@ -506,7 +762,7 @@ ov::npuw::GQACompiledModel::Case ov::npuw::GQACompiledModel::identify_case(
     bool has_past_kv_cache = false;
     for (const auto& parameter : model->get_parameters()) {
         const auto& name = parameter->get_friendly_name();
-        if (!ov::npuw::util::reaches(parameter.get(), gqa_node)) {
+        if (ancestors.count(parameter.get()) == 0) {
             continue;
         }
         has_activation_input = has_activation_input || (name == "input_hidden_states" || name == "input_ids");
@@ -522,7 +778,7 @@ ov::npuw::GQACompiledModel::Case ov::npuw::GQACompiledModel::identify_case(
     bool has_present_kv_cache = false;
     for (const auto& result : model->get_results()) {
         const auto& name = result->get_friendly_name();
-        if (is_present_kv_cache_output_name(name) && ov::npuw::util::reaches(gqa_node, result.get())) {
+        if (is_present_kv_cache_output_name(name) && descendants.count(result.get()) != 0) {
             has_present_kv_cache = true;
             break;
         }
@@ -602,12 +858,57 @@ std::unordered_map<std::string, std::string> ov::npuw::GQACompiledModel::find_pr
             if (gqa->get_output_size() <= output_idx || gqa->get_input_size() <= past_idx) {
                 continue;
             }
-            auto past_param = ov::npuw::util::trace_back_to_parameter(gqa->input_value(past_idx).get_node_shared_ptr());
-            auto present_result = ov::npuw::util::trace_forward_to_result(gqa->output(output_idx));
-            if (!past_param || !present_result) {
+            auto past_param = trace_kv_input_to_parameter(gqa->input_value(past_idx).get_node_shared_ptr());
+            if (!past_param) {
                 continue;
             }
-            result.emplace(present_result->get_friendly_name(), past_param->get_friendly_name());
+            for (const auto& present_result : trace_kv_output_to_results(gqa->output(output_idx))) {
+                result.emplace(present_result->get_friendly_name(), past_param->get_friendly_name());
+            }
+        }
+    }
+    return result;
+}
+
+std::unordered_map<std::string, std::string> ov::npuw::GQACompiledModel::find_present_to_total_seq_len_param_names(
+    const std::shared_ptr<const ov::Model>& model) {
+    using ov::op::internal::GroupQueryAttentionInputs;
+    std::unordered_map<std::string, std::string> result;
+    for (const auto& gqa : find_all_valid_gqa_ops(model)) {
+        constexpr size_t total_seq_len_idx = static_cast<size_t>(GroupQueryAttentionInputs::TOTAL_SEQUENCE_LENGTH);
+        if (gqa->get_input_size() <= total_seq_len_idx) {
+            continue;
+        }
+        auto total_param = trace_scalar_total_to_parameter(gqa->input_value(total_seq_len_idx).get_node_shared_ptr());
+        if (!total_param) {
+            continue;
+        }
+        for (size_t output_idx : {size_t{1}, size_t{2}}) {
+            if (gqa->get_output_size() <= output_idx) {
+                continue;
+            }
+            for (const auto& present_result : trace_kv_output_to_results(gqa->output(output_idx))) {
+                result.emplace(present_result->get_friendly_name(), total_param->get_friendly_name());
+            }
+        }
+    }
+    return result;
+}
+
+std::unordered_set<std::string> ov::npuw::GQACompiledModel::find_rolling_kv_cache_output_names(
+    const std::shared_ptr<const ov::Model>& model) {
+    std::unordered_set<std::string> result;
+    for (const auto& gqa : find_all_valid_gqa_ops(model)) {
+        if (!gqa->get_sliding_window_cache()) {
+            continue;
+        }
+        for (size_t output_idx : {size_t{1}, size_t{2}}) {
+            if (gqa->get_output_size() <= output_idx) {
+                continue;
+            }
+            for (const auto& present_result : trace_kv_output_to_results(gqa->output(output_idx))) {
+                result.insert(present_result->get_friendly_name());
+            }
         }
     }
     return result;
@@ -626,6 +927,9 @@ ov::npuw::GQACompiledModel::GQACompiledModel(PreparedState prepared,
       m_inner_compiled_model(factory(prepared.compiled_model, plugin, prepared.properties)),
       m_outer_model(prepared.model),
       m_dynamic_kv_cache_axes(std::move(prepared.dynamic_kv_cache_axes)),
+      m_rolling_kv_cache_outputs(std::move(prepared.rolling_kv_cache_outputs)),
+      m_rolling_kv_cache_inputs(std::move(prepared.rolling_kv_cache_inputs)),
+      m_total_seq_len_max_capacities(std::move(prepared.total_seq_len_max_capacities)),
       m_effective_max_context_len(prepared.effective_max_context_len),
       m_effective_sliding_window_length(prepared.effective_sliding_window_length),
       m_effective_sliding_window_headroom(prepared.effective_sliding_window_headroom) {
@@ -633,34 +937,84 @@ ov::npuw::GQACompiledModel::GQACompiledModel(PreparedState prepared,
     m_dynamic_kv_cache_output_axes = find_dynamic_kv_cache_output_axes(outputs());
     m_total_seq_len_param_name = find_total_sequence_length_param_name(m_outer_model);
     m_present_to_past_param_names = find_present_to_past_param_names(m_outer_model);
+    m_present_to_total_seq_len_param_names = find_present_to_total_seq_len_param_names(m_outer_model);
 }
 
 // Used by import_model() to wrap a deserialized inner compiled model with the rebuilt
 // outer model, so a cache hit produces a fully functional GQACompiledModel.
-ov::npuw::GQACompiledModel::GQACompiledModel(const std::shared_ptr<ov::Model>& outer_model,
-                                             const std::shared_ptr<const ov::IPlugin>& plugin,
-                                             std::shared_ptr<ov::npuw::ICompiledModel> inner_compiled_model,
-                                             std::unordered_map<std::string, size_t> dynamic_kv_cache_axes,
-                                             uint32_t effective_max_context_len,
-                                             uint32_t effective_sliding_window_length,
-                                             uint32_t effective_sliding_window_headroom,
-                                             std::optional<std::string> total_seq_len_param_name,
-                                             std::unordered_map<std::string, std::string> present_to_past_param_names)
+ov::npuw::GQACompiledModel::GQACompiledModel(
+    const std::shared_ptr<ov::Model>& outer_model,
+    const std::shared_ptr<const ov::IPlugin>& plugin,
+    std::shared_ptr<ov::npuw::ICompiledModel> inner_compiled_model,
+    std::unordered_map<std::string, size_t> dynamic_kv_cache_axes,
+    uint32_t effective_max_context_len,
+    uint32_t effective_sliding_window_length,
+    uint32_t effective_sliding_window_headroom,
+    std::optional<std::string> total_seq_len_param_name,
+    std::unordered_map<std::string, std::string> present_to_past_param_names,
+    std::unordered_map<std::string, std::string> present_to_total_seq_len_param_names,
+    std::unordered_set<std::string> rolling_kv_cache_outputs,
+    std::unordered_set<std::string> rolling_kv_cache_inputs,
+    std::unordered_map<std::string, uint64_t> total_seq_len_max_capacities,
+    bool imported_v0_meta)
     : ov::npuw::ICompiledModel(outer_model, plugin),
       m_inner_compiled_model(std::move(inner_compiled_model)),
       m_outer_model(outer_model),
       m_dynamic_kv_cache_axes(std::move(dynamic_kv_cache_axes)),
+      m_rolling_kv_cache_outputs(std::move(rolling_kv_cache_outputs)),
+      m_rolling_kv_cache_inputs(std::move(rolling_kv_cache_inputs)),
+      m_total_seq_len_max_capacities(std::move(total_seq_len_max_capacities)),
+      m_imported_v0_meta(imported_v0_meta),
       m_effective_max_context_len(effective_max_context_len),
       m_effective_sliding_window_length(effective_sliding_window_length),
       m_effective_sliding_window_headroom(effective_sliding_window_headroom) {
     OPENVINO_ASSERT(m_inner_compiled_model != nullptr, "GQACompiledModel requires a valid inner compiled model");
     m_dynamic_kv_cache_output_axes = find_dynamic_kv_cache_output_axes(outputs());
-    // NOT re-derived via find_total_sequence_length_param_name()/find_present_to_past_param_names()
-    // here: outer_model on this (import) path is a dummy carcass with no real GQA ops, so
-    // those graph-walking helpers would silently find nothing. Use what was serialized
-    // from the original compile, where the real model was available.
+    // NOT re-derived via find_*() here: outer_model on this (import) path is a dummy
+    // carcass with no real GQA ops, so those graph-walking helpers would silently find
+    // nothing. Use what was serialized from the original compile, where the real model
+    // was available.
     m_total_seq_len_param_name = std::move(total_seq_len_param_name);
     m_present_to_past_param_names = std::move(present_to_past_param_names);
+    m_present_to_total_seq_len_param_names = std::move(present_to_total_seq_len_param_names);
+}
+
+bool ov::npuw::GQACompiledModel::needs_v1_meta() const {
+    if (!m_rolling_kv_cache_outputs.empty() || !m_rolling_kv_cache_inputs.empty()) {
+        return true;
+    }
+    if (m_dynamic_kv_cache_output_axes.empty() && !m_total_seq_len_max_capacities.empty()) {
+        return true;
+    }
+    if (!m_imported_v0_meta && m_total_seq_len_param_name && m_effective_max_context_len > 0 &&
+        m_total_seq_len_max_capacities.empty()) {
+        return true;
+    }
+    // If any dynamic present output has no resolved total_sequence_length while a legacy
+    // m_total_seq_len_param_name exists, v0 would falsely apply that fallback on reload.
+    if (m_total_seq_len_param_name) {
+        for (const auto& [output_name, axis] : m_dynamic_kv_cache_output_axes) {
+            (void)axis;
+            if (m_present_to_total_seq_len_param_names.count(output_name) == 0) {
+                return true;
+            }
+        }
+    }
+    for (const auto& [present_name, param_name] : m_present_to_total_seq_len_param_names) {
+        (void)present_name;
+        if (!m_total_seq_len_param_name || param_name != *m_total_seq_len_param_name) {
+            return true;
+        }
+    }
+    // Non-default per-layer capacities (e.g. app-managed sliding capacity < max_context_len
+    // or fixed static KV caches) require v1 so reload preserves exact per-layer limits.
+    for (const auto& [param_name, capacity] : m_total_seq_len_max_capacities) {
+        if (!m_total_seq_len_param_name || param_name != *m_total_seq_len_param_name ||
+            m_effective_max_context_len == 0 || capacity != static_cast<uint64_t>(m_effective_max_context_len)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Hand-rolled port serialization instead of ov::pass::Serialize: the IR writer recomputes
@@ -752,9 +1106,14 @@ void ov::npuw::GQACompiledModel::export_model(std::ostream& stream) const {
     // equivalent GQACompiledModel, not just the bare inner CompiledModel.
     auto outer_inputs = inputs();
     auto outer_outputs = outputs();
+    const ov::npuw::orc::Version write_ver = needs_v1_meta() ? 1u : 0u;
+    // Newly exported simple root-v0 blobs use META leaf version 1 (with the exact same
+    // 8 v0 fields so legacy v0 readers still load them) so new readers distinguish them
+    // from genuinely ambiguous legacy root-v0/META-v0 blobs.
+    const ov::npuw::orc::Version meta_ver = (write_ver == 0u && !m_imported_v0_meta) ? 1u : 0u;
     ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
-    ov::npuw::orc::with_section(stream, kOrcType, kOrcVersion, 0u, [&] {
-        ov::npuw::orc::with_leaf_section(stream, ov::npuw::orc::META_SECTION_TYPE, 0u, [&] {
+    ov::npuw::orc::with_section(stream, kOrcType, write_ver, 0u, [&] {
+        ov::npuw::orc::with_leaf_section(stream, ov::npuw::orc::META_SECTION_TYPE, meta_ver, [&] {
             auto meta_stream = ov::npuw::orc::Stream::writer(stream);
             GQACompiledModel::write_port_list(meta_stream, outer_inputs);
             GQACompiledModel::write_port_list(meta_stream, outer_outputs);
@@ -767,6 +1126,12 @@ void ov::npuw::GQACompiledModel::export_model(std::ostream& stream) const {
             // actual GroupQueryAttention ops for the graph-walking find_*() helpers to find.
             meta_stream & m_total_seq_len_param_name;
             meta_stream & m_present_to_past_param_names;
+            if (write_ver >= 1u) {
+                meta_stream & m_present_to_total_seq_len_param_names;
+                meta_stream & m_rolling_kv_cache_outputs;
+                meta_stream & m_rolling_kv_cache_inputs;
+                meta_stream & m_total_seq_len_max_capacities;
+            }
             GQA_TRACE("GQACompiledModel::export_model() -> wrote "
                       << outer_inputs.size() << " outer inputs, " << outer_outputs.size() << " outer outputs, "
                       << m_dynamic_kv_cache_axes.size()
@@ -775,6 +1140,11 @@ void ov::npuw::GQACompiledModel::export_model(std::ostream& stream) const {
                       << ", effective_sliding_window_headroom=" << m_effective_sliding_window_headroom
                       << ", total_seq_len_param_name=" << m_total_seq_len_param_name.value_or("<none>")
                       << ", present_to_past_param_names has " << m_present_to_past_param_names.size() << " entries"
+                      << ", present_to_total_seq_len_param_names has " << m_present_to_total_seq_len_param_names.size()
+                      << " entries, rolling_kv_cache_outputs has " << m_rolling_kv_cache_outputs.size()
+                      << " entries, rolling_kv_cache_inputs has " << m_rolling_kv_cache_inputs.size()
+                      << " entries, total_seq_len_max_capacities has " << m_total_seq_len_max_capacities.size()
+                      << " entries (v" << write_ver << ")"
                       << "; delegating to inner m_inner_compiled_model->serialize_orc_container()");
         });
         npu_compiled_model->serialize_orc_container(stream,
@@ -822,6 +1192,10 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
     uint32_t effective_sliding_window_headroom = 0;
     std::optional<std::string> total_seq_len_param_name;
     std::unordered_map<std::string, std::string> present_to_past_param_names;
+    std::unordered_map<std::string, std::string> present_to_total_seq_len_param_names;
+    std::unordered_set<std::string> rolling_kv_cache_outputs;
+    std::unordered_set<std::string> rolling_kv_cache_inputs;
+    std::unordered_map<std::string, uint64_t> total_seq_len_max_capacities;
 
     auto read_meta_fields = [&](const std::string& meta_blob) {
         auto meta_stream = ov::npuw::orc::Stream::memory_reader(meta_blob.data(), meta_blob.size());
@@ -833,6 +1207,12 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
         meta_stream & effective_sliding_window_headroom;
         meta_stream & total_seq_len_param_name;
         meta_stream & present_to_past_param_names;
+        if (root.header().version >= 1u) {
+            meta_stream & present_to_total_seq_len_param_names;
+            meta_stream & rolling_kv_cache_outputs;
+            meta_stream & rolling_kv_cache_inputs;
+            meta_stream & total_seq_len_max_capacities;
+        }
         OPENVINO_ASSERT(meta_stream.remaining() == 0, "Unexpected remaining bytes of GQACompiledModel's META section");
     };
     ov::npuw::orc::ScopedReadSection meta(stream);
@@ -841,6 +1221,7 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
         !ov::npuw::orc::has_flag(meta.header().flags, ov::npuw::orc::SectionFlag::LEAF)) {
         OPENVINO_THROW("Expected ORC NPUW metadata section, got type ", meta.header().type);
     }
+    const bool imported_v0_meta = (root.header().version == 0u && meta.header().version == 0u);
     auto meta_blob = meta.read_remaining_blob();
     read_meta_fields(meta_blob);
     meta.expect_end();
@@ -856,6 +1237,20 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
 
     auto outer_model =
         std::make_shared<ov::Model>(ov::as_output_vector(outer_results), outer_parameters, "gqa_outer_model");
+    if (root.header().version == 0u && meta.header().version >= 1u && total_seq_len_param_name) {
+        // Newly-exported simple root-v0/META-v1 blob: guaranteed non-rolling, single
+        // owning total_seq_len, and every KV capacity == effective_max_context_len.
+        const auto output_axes =
+            find_dynamic_kv_cache_output_axes(std::const_pointer_cast<const ov::Model>(outer_model)->outputs());
+        for (const auto& [output_name, axis] : output_axes) {
+            (void)axis;
+            present_to_total_seq_len_param_names.emplace(output_name, *total_seq_len_param_name);
+        }
+        if (effective_max_context_len > 0 && !output_axes.empty()) {
+            total_seq_len_max_capacities.emplace(*total_seq_len_param_name,
+                                                 static_cast<uint64_t>(effective_max_context_len));
+        }
+    }
 
     // Next child of the GQA root: the inner CompiledModel ORC container section (no file header).
     auto inner_compiled_model = ov::npuw::CompiledModel::deserialize_orc_container(stream,
@@ -878,7 +1273,12 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::GQACompiledModel::import_mod
                                                                   effective_sliding_window_length,
                                                                   effective_sliding_window_headroom,
                                                                   std::move(total_seq_len_param_name),
-                                                                  std::move(present_to_past_param_names)));
+                                                                  std::move(present_to_past_param_names),
+                                                                  std::move(present_to_total_seq_len_param_names),
+                                                                  std::move(rolling_kv_cache_outputs),
+                                                                  std::move(rolling_kv_cache_inputs),
+                                                                  std::move(total_seq_len_max_capacities),
+                                                                  imported_v0_meta));
 }
 
 std::shared_ptr<const ov::Model> ov::npuw::GQACompiledModel::get_runtime_model() const {
@@ -924,6 +1324,24 @@ void ov::npuw::GQAInferRequest::ensure_inner_request_locked() const {
     if (m_inner_request == nullptr) {
         m_inner_request = m_compiled_model->m_inner_compiled_model->create_infer_request();
         OPENVINO_ASSERT(m_inner_request != nullptr, "GQA infer request requires a valid inner request");
+        const auto& outer_inputs = m_compiled_model->inputs();
+        m_outer_input_indices.clear();
+        m_outer_input_indices.reserve(outer_inputs.size());
+        m_outer_input_indices_by_name.clear();
+        m_outer_input_indices_by_name.reserve(outer_inputs.size());
+        for (size_t i = 0; i < outer_inputs.size(); ++i) {
+            m_outer_input_indices.emplace(outer_inputs[i].get_node(), i);
+            m_outer_input_indices_by_name.emplace(outer_inputs[i].get_node()->get_friendly_name(), i);
+        }
+        const auto& outer_outputs = m_compiled_model->outputs();
+        m_outer_output_indices.clear();
+        m_outer_output_indices.reserve(outer_outputs.size());
+        m_outer_output_indices_by_name.clear();
+        m_outer_output_indices_by_name.reserve(outer_outputs.size());
+        for (size_t i = 0; i < outer_outputs.size(); ++i) {
+            m_outer_output_indices.emplace(outer_outputs[i].get_node(), i);
+            m_outer_output_indices_by_name.emplace(outer_outputs[i].get_node()->get_friendly_name(), i);
+        }
         [[maybe_unused]] const auto& inner_model = m_compiled_model->m_inner_compiled_model;
         GQA_TRACE("ensure_inner_request_locked(): created inner infer request @ "
                   << m_inner_request.get() << ", inner model has " << inner_model->inputs().size() << " inputs, "
@@ -931,26 +1349,28 @@ void ov::npuw::GQAInferRequest::ensure_inner_request_locked() const {
     }
 }
 
-// FIXME: Online search every time; a static mapping could be built once.
 const ov::Output<const ov::Node>& ov::npuw::GQAInferRequest::map_port_locked(
     const ov::Output<const ov::Node>& port) const {
     ensure_inner_request_locked();
 
-    const auto& outer_inputs = m_compiled_model->inputs();
-    const auto& inner_inputs = m_inner_request->get_compiled_model()->inputs();
-    for (size_t i = 0; i < outer_inputs.size(); ++i) {
-        if (outer_inputs[i] == port) {
-            OPENVINO_ASSERT(i < inner_inputs.size(), "Input port index is out of range in inner infer request");
-            return inner_inputs[i];
+    const auto* node = port.get_node();
+    if (auto it = m_outer_input_indices.find(node); it != m_outer_input_indices.end()) {
+        const auto& outer_inputs = m_compiled_model->inputs();
+        if (outer_inputs[it->second] == port) {
+            const auto& inner_inputs = m_inner_request->get_compiled_model()->inputs();
+            OPENVINO_ASSERT(it->second < inner_inputs.size(),
+                            "Input port index is out of range in inner infer request");
+            return inner_inputs[it->second];
         }
     }
 
-    const auto& outer_outputs = m_compiled_model->outputs();
-    const auto& inner_outputs = m_inner_request->get_compiled_model()->outputs();
-    for (size_t i = 0; i < outer_outputs.size(); ++i) {
-        if (outer_outputs[i] == port) {
-            OPENVINO_ASSERT(i < inner_outputs.size(), "Output port index is out of range in inner infer request");
-            return inner_outputs[i];
+    if (auto it = m_outer_output_indices.find(node); it != m_outer_output_indices.end()) {
+        const auto& outer_outputs = m_compiled_model->outputs();
+        if (outer_outputs[it->second] == port) {
+            const auto& inner_outputs = m_inner_request->get_compiled_model()->outputs();
+            OPENVINO_ASSERT(it->second < inner_outputs.size(),
+                            "Output port index is out of range in inner infer request");
+            return inner_outputs[it->second];
         }
     }
 
@@ -966,13 +1386,11 @@ void ov::npuw::GQAInferRequest::trace_sequence_length_inputs_locked() const {
     static constexpr std::array<const char*, 3> kCandidateNames{"seqlens_k", "past_seq_len", "total_seq_len"};
     const auto& outer_inputs = m_compiled_model->inputs();
     for (const auto* candidate : kCandidateNames) {
-        auto it = std::find_if(outer_inputs.begin(), outer_inputs.end(), [&](const auto& input) {
-            return input.get_node()->get_friendly_name() == candidate;
-        });
-        if (it == outer_inputs.end()) {
+        auto it = m_outer_input_indices_by_name.find(candidate);
+        if (it == m_outer_input_indices_by_name.end()) {
             continue;
         }
-        const auto& tensor = m_inner_request->get_tensor(map_port_locked(*it));
+        const auto& tensor = m_inner_request->get_tensor(map_port_locked(outer_inputs[it->second]));
         [[maybe_unused]] const auto value = ov::npuw::read_scalar_int_tensor(tensor);
         GQA_TRACE("pre-infer sequence-length input '" << candidate << "' shape=" << tensor->get_shape() << " value="
                                                       << (value ? std::to_string(*value) : std::string("<n/a>")));
@@ -994,16 +1412,37 @@ void ov::npuw::GQAInferRequest::trace_attention_mask_stats_locked() const {
             ov::npuw::util::contains_ignore_case(name, "past_value")) {
             continue;  // KV-cache tensor, not the mask/bias -- already traced/handled elsewhere
         }
-        auto it = std::find_if(outer_inputs.begin(), outer_inputs.end(), [&](const auto& input) {
-            return input.get_node()->get_friendly_name() == name;
-        });
-        if (it == outer_inputs.end()) {
+        auto it = m_outer_input_indices_by_name.find(name);
+        if (it == m_outer_input_indices_by_name.end()) {
             continue;
         }
-        const auto& tensor = m_inner_request->get_tensor(map_port_locked(*it));
+        const auto& tensor = m_inner_request->get_tensor(map_port_locked(outer_inputs[it->second]));
         GQA_TRACE("pre-infer attention-bias/mask input '" << name << "' axis=" << axis
                                                           << " shape=" << tensor->get_shape() << " "
                                                           << ov::npuw::tensor_stats_string(tensor));
+    }
+}
+
+void ov::npuw::GQAInferRequest::validate_total_sequence_length_capacity_locked() const {
+    if (m_compiled_model->m_imported_v0_meta) {
+        // Legacy ORC v0 blobs did not record rolling vs non-rolling per-layer capacities
+        // (even a rolling ring with capacity == max_context_len is indistinguishable from
+        // a global layer in v0); preserve old-v0 behavior without guessing.
+        return;
+    }
+    for (const auto& [param_name, capacity] : m_compiled_model->m_total_seq_len_max_capacities) {
+        const auto total_len = read_total_sequence_length_locked(param_name);
+        if (!total_len) {
+            continue;
+        }
+        OPENVINO_ASSERT(*total_len <= capacity,
+                        "GQA runtime total_sequence_length (",
+                        *total_len,
+                        ") for '",
+                        param_name,
+                        "' exceeds compiled KV-cache capacity (",
+                        capacity,
+                        ")");
     }
 }
 
@@ -1011,6 +1450,7 @@ void ov::npuw::GQAInferRequest::infer() {
     std::lock_guard<std::mutex> lock(m_mutex);
     ensure_inner_request_locked();
     sync_dynamic_kv_cache_tensors_locked();
+    validate_total_sequence_length_capacity_locked();
     trace_sequence_length_inputs_locked();
     trace_attention_mask_stats_locked();
     GQA_TRACE("GQAInferRequest::infer() -> delegating to inner request @ " << m_inner_request.get());
@@ -1030,26 +1470,95 @@ void ov::npuw::GQAInferRequest::infer() {
     refresh_present_tensors_locked();
 }
 
-// Reads the live value of the GQA op's TOTAL_SEQUENCE_LENGTH Parameter from the inner
+// Reads the live value of a specific TOTAL_SEQUENCE_LENGTH Parameter from the inner
 // request's tensor. Returns nullopt if unresolved or not a readable scalar.
-std::optional<size_t> ov::npuw::GQAInferRequest::read_total_sequence_length_locked() const {
-    const auto& param_name = m_compiled_model->m_total_seq_len_param_name;
-    if (!param_name) {
+std::optional<size_t> ov::npuw::GQAInferRequest::read_total_sequence_length_locked(
+    const std::string& param_name) const {
+    auto idx_it = m_outer_input_indices_by_name.find(param_name);
+    if (idx_it == m_outer_input_indices_by_name.end()) {
         return std::nullopt;
     }
     const auto& outer_inputs = m_compiled_model->inputs();
-    auto port_it = std::find_if(outer_inputs.begin(), outer_inputs.end(), [&](const auto& input) {
-        return input.get_node()->get_friendly_name() == *param_name;
-    });
-    if (port_it == outer_inputs.end()) {
-        return std::nullopt;
-    }
-    const auto& tensor = m_inner_request->get_tensor(map_port_locked(*port_it));
+    const auto& tensor = m_inner_request->get_tensor(map_port_locked(outer_inputs[idx_it->second]));
     auto value = ov::npuw::read_scalar_int_tensor(tensor);
     if (!value || *value < 0) {
         return std::nullopt;
     }
     return static_cast<size_t>(*value);
+}
+
+void ov::npuw::GQAInferRequest::zero_kv_cache_range(const ov::SoPtr<ov::ITensor>& dst,
+                                                    size_t axis,
+                                                    size_t start_idx,
+                                                    size_t end_idx) {
+    if (start_idx >= end_idx) {
+        return;
+    }
+    const auto& shape = dst->get_shape();
+    OPENVINO_ASSERT(shape.size() == 4u, "Expected rank-4 KV-cache tensor");
+    OPENVINO_ASSERT(axis == 2 || axis == 3, "Unsupported dynamic KV-cache axis ", axis);
+    OPENVINO_ASSERT(end_idx <= shape[axis],
+                    "Zeroing range [",
+                    start_idx,
+                    ", ",
+                    end_idx,
+                    ") exceeds tensor capacity ",
+                    shape[axis]);
+    if (dst->get_byte_size() == 0) {
+        return;
+    }
+
+    const auto& elem_type = dst->get_element_type();
+    OPENVINO_ASSERT(elem_type.bitwidth() >= CHAR_BIT, "zero_kv_cache_range requires byte-addressable element types");
+    auto* dst_p = reinterpret_cast<uint8_t*>(dst->data());
+    const auto& strides = dst->get_strides();
+    const auto elem_size = elem_type.size();
+    const auto count = end_idx - start_idx;
+
+    if (axis == 2) {
+        // [N, H, S, E]: zero rows [start_idx, end_idx) in each [N, H] plane.
+        const auto row_bytes = ov::util::get_memory_size(elem_type, shape[3]);
+        const bool dense_inner = strides[3] == elem_size;
+        const bool dense_rows = dense_inner && (strides[2] == row_bytes);
+        for (size_t n = 0; n < shape[0]; ++n) {
+            for (size_t h = 0; h < shape[1]; ++h) {
+                auto* plane_p = dst_p + n * strides[0] + h * strides[1];
+                if (dense_rows) {
+                    std::memset(plane_p + start_idx * strides[2], 0, count * row_bytes);
+                } else {
+                    for (size_t s = start_idx; s < end_idx; ++s) {
+                        auto* row_p = plane_p + s * strides[2];
+                        if (dense_inner) {
+                            std::memset(row_p, 0, row_bytes);
+                        } else {
+                            for (size_t e = 0; e < shape[3]; ++e) {
+                                std::memset(row_p + e * strides[3], 0, elem_size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // axis == 3 ([N, H, E, S]): zero [start_idx, end_idx) along each [N, H, E] row.
+    const auto slice_bytes = ov::util::get_memory_size(elem_type, count);
+    const bool dense_inner = strides[3] == elem_size;
+    for (size_t n = 0; n < shape[0]; ++n) {
+        for (size_t h = 0; h < shape[1]; ++h) {
+            for (size_t e = 0; e < shape[2]; ++e) {
+                auto* row_p = dst_p + n * strides[0] + h * strides[1] + e * strides[2];
+                if (dense_inner) {
+                    std::memset(row_p + start_idx * elem_size, 0, slice_bytes);
+                } else {
+                    for (size_t s = start_idx; s < end_idx; ++s) {
+                        std::memset(row_p + s * strides[3], 0, elem_size);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void ov::npuw::GQAInferRequest::copy_kv_cache_prefix(const ov::SoPtr<ov::ITensor>& src,
@@ -1060,26 +1569,80 @@ void ov::npuw::GQAInferRequest::copy_kv_cache_prefix(const ov::SoPtr<ov::ITensor
     const auto& dst_shape = dst->get_shape();
     OPENVINO_ASSERT(src_shape.size() == 4u && dst_shape.size() == 4u, "Expected rank-4 KV-cache tensors");
     OPENVINO_ASSERT(axis == 2 || axis == 3, "Unsupported dynamic KV-cache axis ", axis);
+    OPENVINO_ASSERT(src_shape[0] == dst_shape[0] && src_shape[1] == dst_shape[1] &&
+                    src_shape[axis == 2 ? 3 : 2] == dst_shape[axis == 2 ? 3 : 2]);
+    if (src_shape[axis] == 0 || dst_shape[axis] == 0 || src->get_byte_size() == 0 || dst->get_byte_size() == 0) {
+        return;
+    }
     if (axis == 2) {
-        // Axis 2 (not transposed): reuse the per-plane KV-cache copy helper.
-        ov::npuw::util::copy_by_planes(src, dst);
+        if (src_shape[0] == 1u && src_shape[2] <= dst_shape[2]) {
+            // Fast path for single-batch KV caches.
+            ov::npuw::util::copy_by_planes(src, dst);
+            return;
+        }
+        const auto* src_base = reinterpret_cast<const uint8_t*>(src->data());
+        auto* dst_base = reinterpret_cast<uint8_t*>(dst->data());
+        const auto& src_strides = src->get_strides();
+        const auto& dst_strides = dst->get_strides();
+        const size_t copy_rows = std::min(src_shape[2], dst_shape[2]);
+        const auto elem_type = src->get_element_type();
+        const size_t elem_size = elem_type.size();
+        const size_t row_bytes = ov::util::get_memory_size(elem_type, src_shape[3]);
+        const bool dense_inner = (src_strides[3] == elem_size) && (dst_strides[3] == elem_size);
+        OPENVINO_ASSERT(dense_inner || elem_type.bitwidth() >= CHAR_BIT,
+                        "Sub-byte tensors must have a dense innermost axis");
+        const bool dense_rows = dense_inner && (src_strides[2] == row_bytes) && (dst_strides[2] == row_bytes);
+        for (size_t n = 0; n < src_shape[0]; ++n) {
+            for (size_t h = 0; h < src_shape[1]; ++h) {
+                const auto* src_plane = src_base + n * src_strides[0] + h * src_strides[1];
+                auto* dst_plane = dst_base + n * dst_strides[0] + h * dst_strides[1];
+                if (dense_rows) {
+                    std::copy_n(src_plane, copy_rows * row_bytes, dst_plane);
+                } else {
+                    for (size_t s = 0; s < copy_rows; ++s) {
+                        const auto* src_row = src_plane + s * src_strides[2];
+                        auto* dst_row = dst_plane + s * dst_strides[2];
+                        if (dense_inner) {
+                            std::copy_n(src_row, row_bytes, dst_row);
+                        } else {
+                            for (size_t e = 0; e < src_shape[3]; ++e) {
+                                std::copy_n(src_row + e * src_strides[3], elem_size, dst_row + e * dst_strides[3]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return;
     }
     // Axis 3 (transposed V-cache): copy each row's valid-length prefix, left-aligned.
-    OPENVINO_ASSERT(src_shape[0] == 1u, "Expected batch size 1");
-    OPENVINO_ASSERT(src_shape[0] == dst_shape[0] && src_shape[1] == dst_shape[1] && src_shape[2] == dst_shape[2]);
-    const auto* src_p = reinterpret_cast<const uint8_t*>(src->data());
-    auto* dst_p = reinterpret_cast<uint8_t*>(dst->data());
-    const auto rows = src_shape[1] * src_shape[2];
-    const auto src_row_stride = src->get_strides()[2];
-    const auto dst_row_stride = dst->get_strides()[2];
+    const auto* src_base = reinterpret_cast<const uint8_t*>(src->data());
+    auto* dst_base = reinterpret_cast<uint8_t*>(dst->data());
+    const auto& src_strides = src->get_strides();
+    const auto& dst_strides = dst->get_strides();
+    const auto elem_type = src->get_element_type();
+    const size_t elem_size = elem_type.size();
+    const size_t copy_elems = std::min(src_shape[3], dst_shape[3]);
     // Use the tensors' reported shape, not get_strides(): a ROI view's stride reflects
     // the parent's full row length, not the (possibly shorter) valid length.
-    const auto row_bytes = std::min(src_shape[3], dst_shape[3]) * src->get_element_type().size();
-    for (size_t i = 0; i < rows; ++i) {
-        std::copy_n(src_p, row_bytes, dst_p);
-        src_p += src_row_stride;
-        dst_p += dst_row_stride;
+    const size_t row_bytes = ov::util::get_memory_size(elem_type, copy_elems);
+    const bool dense_inner = (src_strides[3] == elem_size) && (dst_strides[3] == elem_size);
+    OPENVINO_ASSERT(dense_inner || elem_type.bitwidth() >= CHAR_BIT,
+                    "Sub-byte tensors must have a dense innermost axis");
+    for (size_t n = 0; n < src_shape[0]; ++n) {
+        for (size_t h = 0; h < src_shape[1]; ++h) {
+            for (size_t e = 0; e < src_shape[2]; ++e) {
+                const auto* src_row = src_base + n * src_strides[0] + h * src_strides[1] + e * src_strides[2];
+                auto* dst_row = dst_base + n * dst_strides[0] + h * dst_strides[1] + e * dst_strides[2];
+                if (dense_inner) {
+                    std::copy_n(src_row, row_bytes, dst_row);
+                } else {
+                    for (size_t s = 0; s < copy_elems; ++s) {
+                        std::copy_n(src_row + s * src_strides[3], elem_size, dst_row + s * dst_strides[3]);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1105,14 +1668,14 @@ void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
     }
 
     const auto& outer_outputs = m_compiled_model->outputs();
+    const auto& present_to_total = m_compiled_model->m_present_to_total_seq_len_param_names;
+    std::unordered_map<std::string, std::optional<size_t>> total_len_cache;
     for (const auto& kv : output_axes) {
         // Pre-C++20: structured bindings can't be captured by lambdas, so use named locals.
         const auto& name = kv.first;
         const auto axis = kv.second;
-        auto port_it = std::find_if(outer_outputs.begin(), outer_outputs.end(), [&](const auto& output) {
-            return output.get_node()->get_friendly_name() == name;
-        });
-        if (port_it == outer_outputs.end()) {
+        auto idx_it = m_outer_output_indices_by_name.find(name);
+        if (idx_it == m_outer_output_indices_by_name.end()) {
             continue;
         }
         if (m_dynamic_kv_cache_output_externally_set.count(name) != 0) {
@@ -1121,7 +1684,7 @@ void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
             // directly into it during infer(), nothing to copy.
             continue;
         }
-        const auto inner_tensor = m_inner_request->get_tensor(map_port_locked(*port_it));
+        const auto inner_tensor = m_inner_request->get_tensor(map_port_locked(outer_outputs[idx_it->second]));
         const auto capacity = inner_tensor->get_shape().at(axis);
 
         // Present length = max(past_len, total_sequence_length), not just past_len (which
@@ -1135,12 +1698,32 @@ void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
         std::optional<size_t> past_len;
         const auto& present_to_past = m_compiled_model->m_present_to_past_param_names;
         if (auto past_name_it = present_to_past.find(name); past_name_it != present_to_past.end()) {
-            if (auto past_it = m_dynamic_kv_cache_tensors.find(past_name_it->second);
-                past_it != m_dynamic_kv_cache_tensors.end()) {
-                past_len = past_it->second->get_shape().at(axis);
+            const auto& past_name = past_name_it->second;
+            const auto& past_axes = m_compiled_model->m_dynamic_kv_cache_axes;
+            auto past_axis_it = past_axes.find(past_name);
+            auto past_it = m_dynamic_kv_cache_tensors.find(past_name);
+            if (past_axis_it != past_axes.end() && past_it != m_dynamic_kv_cache_tensors.end()) {
+                past_len = past_it->second->get_shape().at(past_axis_it->second);
             }
         }
-        const auto total_len = read_total_sequence_length_locked();
+        const std::string* total_param_name = nullptr;
+        bool has_owning_total_param = false;
+        if (auto total_it = present_to_total.find(name); total_it != present_to_total.end()) {
+            total_param_name = &total_it->second;
+            has_owning_total_param = true;
+        } else if (m_compiled_model->m_imported_v0_meta && m_compiled_model->m_total_seq_len_param_name) {
+            // Only legacy v0 blobs lack per-present mappings; never substitute another
+            // layer's total when this layer's total_sequence_length was unresolved.
+            total_param_name = &*m_compiled_model->m_total_seq_len_param_name;
+        }
+        std::optional<size_t> total_len;
+        if (total_param_name) {
+            auto [cache_it, inserted] = total_len_cache.emplace(*total_param_name, std::nullopt);
+            if (inserted) {
+                cache_it->second = read_total_sequence_length_locked(*total_param_name);
+            }
+            total_len = cache_it->second;
+        }
         size_t valid_len = capacity;
         if (past_len || total_len) {
             valid_len = std::min<size_t>(capacity, std::max<size_t>(past_len.value_or(0u), total_len.value_or(0u)));
@@ -1148,14 +1731,14 @@ void ov::npuw::GQAInferRequest::refresh_present_tensors_locked() const {
 
         if (m_dynamic_kv_cache_output_caller_sized.count(name) != 0) {
             // The caller bound its own present buffer, shorter than the capacity, so the
-            // inner model could not write into it: fill it here. As for any dynamic output
-            // it takes the result's shape. That is only known for certain when the paired
-            // past input is (total_sequence_length alone may belong to another layer
-            // group in models with separate sliding/full lengths); otherwise the length
-            // the caller bound is kept.
+            // inner model could not write into it: fill it here. Size to `valid_len` when
+            // the paired past input was set OR an authoritative owning total_sequence_length
+            // (> 0) was supplied; otherwise keep the caller's bound length.
             const auto& caller_tensor = m_dynamic_kv_cache_output_tensors.at(name);
             const auto bound_shape = caller_tensor->get_shape();
-            const auto target_len = past_len ? valid_len : std::min<size_t>(capacity, bound_shape.at(axis));
+            const bool has_authoritative_total = has_owning_total_param && total_len && (*total_len > 0);
+            const auto target_len =
+                (past_len || has_authoritative_total) ? valid_len : std::min<size_t>(capacity, bound_shape.at(axis));
             auto target_shape = inner_tensor->get_shape();
             target_shape.at(axis) = target_len;
             if (bound_shape != target_shape) {
@@ -1236,11 +1819,9 @@ ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_present_tensor_locked(cons
     GQA_TRACE("get_present_tensor_locked('"
               << name << "'): no refreshed tensor yet (infer() not called?), falling back to inner request tensor");
     const auto& outer_outputs = m_compiled_model->outputs();
-    auto port_it = std::find_if(outer_outputs.begin(), outer_outputs.end(), [&](const auto& output) {
-        return output.get_node()->get_friendly_name() == name;
-    });
-    OPENVINO_ASSERT(port_it != outer_outputs.end(), "GQA present output '", name, "' port not found");
-    return m_inner_request->get_tensor(map_port_locked(*port_it));
+    auto idx_it = m_outer_output_indices_by_name.find(name);
+    OPENVINO_ASSERT(idx_it != m_outer_output_indices_by_name.end(), "GQA present output '", name, "' port not found");
+    return m_inner_request->get_tensor(map_port_locked(outer_outputs[idx_it->second]));
 }
 
 ov::SoPtr<ov::ITensor> ov::npuw::GQAInferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
@@ -1336,6 +1917,16 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
                         " exceeds the static capacity (",
                         capacity,
                         ") it was compiled with");
+        if (m_compiled_model->m_rolling_kv_cache_outputs.count(name) != 0) {
+            OPENVINO_ASSERT(requested_len == capacity,
+                            "Rolling GQA present output '",
+                            name,
+                            "' length ",
+                            requested_len,
+                            " does not match compiled ring capacity (",
+                            capacity,
+                            ")");
+        }
         if (requested_len == capacity) {
             GQA_TRACE("    -> full-capacity present output, forwarding to inner request and marking externally owned");
             m_inner_request->set_tensor(inner_port, tensor);
@@ -1373,6 +1964,13 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
     const auto axis = it->second;
     const auto& inner_port = map_port_locked(port);
     const auto inner_shape = inner_port.get_shape();
+    OPENVINO_ASSERT(tensor->get_shape().size() == inner_shape.size(),
+                    "GQA input '",
+                    name,
+                    "' shape ",
+                    tensor->get_shape(),
+                    " does not match the rank of the compiled static shape ",
+                    inner_shape);
     const auto requested_len = tensor->get_shape().at(axis);
     const auto capacity = inner_shape.at(axis);
     GQA_TRACE("    -> dynamic-axis input, axis=" << axis << " requested_len=" << requested_len
@@ -1392,9 +1990,20 @@ void ov::npuw::GQAInferRequest::set_tensor(const ov::Output<const ov::Node>& por
                     " exceeds the static capacity (",
                     capacity,
                     ") it was compiled with");
+    if (m_compiled_model->m_rolling_kv_cache_inputs.count(name) != 0) {
+        OPENVINO_ASSERT(requested_len == capacity,
+                        "Rolling GQA KV-cache '",
+                        name,
+                        "' length ",
+                        requested_len,
+                        " does not match compiled ring capacity (",
+                        capacity,
+                        "); refusing to pad and alter eviction semantics");
+    }
     if (requested_len == capacity) {
-        m_inner_request->set_tensor(map_port_locked(port), tensor);
+        m_inner_request->set_tensor(inner_port, tensor);
         m_dynamic_kv_cache_private_buffers.erase(name);
+        m_dynamic_kv_cache_private_dirty_lens.erase(name);
         m_dynamic_kv_cache_tensors[name] = tensor;
         GQA_TRACE("    -> requested_len == capacity, aliased inner request tensor directly (no copy)");
         return;
@@ -1412,19 +2021,26 @@ void ov::npuw::GQAInferRequest::sync_dynamic_kv_cache_tensors_locked() const {
         const auto& name = kv.first;
         const auto axis = kv.second;
         auto tensor_it = m_dynamic_kv_cache_tensors.find(name);
-        auto port_it = std::find_if(outer_inputs.begin(), outer_inputs.end(), [&](const auto& input) {
-            return input.get_node()->get_friendly_name() == name;
-        });
-        if (port_it == outer_inputs.end()) {
+        auto idx_it = m_outer_input_indices_by_name.find(name);
+        if (idx_it == m_outer_input_indices_by_name.end()) {
             continue;
         }
-        const auto& inner_port = map_port_locked(*port_it);
+        const auto& inner_port = map_port_locked(outer_inputs[idx_it->second]);
         const auto inner_shape = inner_port.get_shape();
         // Re-check here: the tensor can still grow between set_tensor() (which checked
         // <= capacity at the time) and infer() -- e.g. a private fallback from
         // get_tensor() followed by set_shape(), or a caller tensor reshaped afterwards.
         // copy_by_planes() (axis 2) sizes each plane from the source, so an unchecked
         // over-capacity tensor here would write past the end of the static buffer.
+        if (tensor_it != m_dynamic_kv_cache_tensors.end()) {
+            OPENVINO_ASSERT(tensor_it->second->get_shape().size() == inner_shape.size(),
+                            "GQA input '",
+                            name,
+                            "' shape ",
+                            tensor_it->second->get_shape(),
+                            " does not match the rank of the compiled static shape ",
+                            inner_shape);
+        }
         const auto src_len =
             tensor_it == m_dynamic_kv_cache_tensors.end() ? 0u : tensor_it->second->get_shape().at(axis);
         const auto capacity = inner_shape.at(axis);
@@ -1436,6 +2052,17 @@ void ov::npuw::GQAInferRequest::sync_dynamic_kv_cache_tensors_locked() const {
                         " exceeds the static capacity (",
                         capacity,
                         ") it was compiled with");
+        if (tensor_it != m_dynamic_kv_cache_tensors.end() &&
+            m_compiled_model->m_rolling_kv_cache_inputs.count(name) != 0) {
+            OPENVINO_ASSERT(src_len == capacity,
+                            "Rolling GQA KV-cache '",
+                            name,
+                            "' length ",
+                            src_len,
+                            " does not match compiled ring capacity (",
+                            capacity,
+                            "); refusing to pad and alter eviction semantics");
+        }
         if (tensor_it != m_dynamic_kv_cache_tensors.end()) {
             auto expected_shape = inner_shape;
             expected_shape.at(axis) = src_len;
@@ -1447,20 +2074,26 @@ void ov::npuw::GQAInferRequest::sync_dynamic_kv_cache_tensors_locked() const {
             if (src_len == capacity) {
                 m_inner_request->set_tensor(inner_port, tensor_it->second);
                 m_dynamic_kv_cache_private_buffers.erase(name);
+                m_dynamic_kv_cache_private_dirty_lens.erase(name);
                 continue;
             }
         }
         auto& private_buffer = m_dynamic_kv_cache_private_buffers[name];
+        auto& dirty_len = m_dynamic_kv_cache_private_dirty_lens[name];
         if (!private_buffer) {
             private_buffer = ov::SoPtr<ov::ITensor>(ov::make_tensor(inner_port.get_element_type(), inner_shape));
             if (private_buffer->get_byte_size() != 0) {
                 std::memset(private_buffer->data(), 0, private_buffer->get_byte_size());
             }
+            dirty_len = 0;
+        } else if (src_len < dirty_len) {
+            zero_kv_cache_range(private_buffer, axis, src_len, dirty_len);
         }
         m_inner_request->set_tensor(inner_port, private_buffer);
-        if (tensor_it != m_dynamic_kv_cache_tensors.end()) {
+        if (tensor_it != m_dynamic_kv_cache_tensors.end() && src_len != 0) {
             ov::npuw::GQAInferRequest::copy_kv_cache_prefix(tensor_it->second, private_buffer, axis);
         }
+        dirty_len = src_len;
     }
 }
 
