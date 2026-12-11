@@ -11,6 +11,7 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/core/validation_util.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/split.hpp"
@@ -293,9 +294,8 @@ TEST_P(SplitReshapeConcatFusion, SplitSqueezeConcatFusion) {
         auto transpose = std::make_shared<opset7::Transpose>(input, transpose_order_node);
         auto reshape_shape = params.input_shape;
         reshape_shape.erase(reshape_shape.begin() + params.split_axis);
-        auto concat_axis = params.concat_axis;
-        if (concat_axis < 0)
-            concat_axis += static_cast<int>(reshape_shape.size());
+        const auto concat_axis =
+            ov::util::normalize_axis(params.concat_axis, static_cast<int64_t>(reshape_shape.size()));
         reshape_shape[concat_axis] *= params.num_splits;
         auto reshape_shape_node = opset7::Constant::create(element::i64, Shape{reshape_shape.size()}, reshape_shape);
         auto reshape = std::make_shared<opset7::Reshape>(transpose, reshape_shape_node, false);
